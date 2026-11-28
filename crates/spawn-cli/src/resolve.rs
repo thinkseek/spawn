@@ -1888,10 +1888,11 @@ mod tests {
             )
         };
 
-        // External reverse-video status bar + spinner must never masquerade as selection when choices is empty.
+        // External reverse-video status bar + braille spinner must never masquerade as selection when choices is empty.
         let external_only = make(
             "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
-             \r\n\r\n\r\n\r\n\r\n\r\n\r\n\
+             \x1b[0;7m ⠋ Working (00:01) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
              Quick safety check: Is this a project you created or one you trust?\r\n\
              y. Yes, I trust this folder\r\n\
              n. No, exit\r\n\
@@ -1899,9 +1900,34 @@ mod tests {
              Enter to confirm · Esc to cancel\r\n\
              \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
         );
+        let external_only_tick = make(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             \x1b[0;7m [status] elapsed 00:19 \x1b[0m\r\n\x1b[?9001l",
+        );
         assert!(external_only.choices().is_empty());
         assert_eq!(
+            external_only.dialog_guard(),
+            external_only_tick.dialog_guard(),
+            "external reverse-video spinner/timer tick must preserve dialog_guard"
+        );
+        assert_eq!(
             super::selected_choice_label(None, &external_only, &external_only.plain_text(), &[]),
+            None
+        );
+        assert_eq!(
+            super::selected_choice_label(
+                None,
+                &external_only_tick,
+                &external_only_tick.plain_text(),
+                &[]
+            ),
             None
         );
 
@@ -1909,7 +1935,8 @@ mod tests {
         // window, keep that selection while still dropping outside reverse-video bars.
         let with_dialog_hl = make(
             "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
-             \r\n\r\n\r\n\r\n\r\n\r\n\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
              Quick safety check: Is this a project you created or one you trust?\r\n\
              \x1b[0;7mYes, I trust this folder\x1b[0m\r\n\
              No, exit\r\n\

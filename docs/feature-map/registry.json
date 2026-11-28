@@ -3185,6 +3185,7 @@
         "web/src/components/agents/AgentsConsoleView.tsx",
         "web/src/components/fleet/ApprovalsQueue.tsx",
         "web/src/components/fleet/DigestPanel.tsx",
+        "web/src/components/fleet/FleetDetailsSection.tsx",
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/MasterComposer.tsx",
         "web/src/components/fleet/NodeRows.tsx",
