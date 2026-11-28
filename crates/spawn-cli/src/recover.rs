@@ -998,8 +998,15 @@ fn bounded(path: Path, native_bound: bool, failed_resumes: u32) -> (Path, Map<St
     (path, evidence)
 }
 
-/// Whether a free-space reading clears a disk wait: at the floor or above
-/// it, as `SPAWN_DISK_FLOOR_GB` names it.
+/// Effective execution-hold disk floor for a filesystem of `total_bytes`,
+/// reusing [`disk::Thresholds::effective_for`] so thin hosts scale identically
+/// to [`disk::Monitor`].
+pub(crate) fn effective_floor_bytes(thresholds: disk::Thresholds, total_bytes: Option<u64>) -> u64 {
+    thresholds.effective_for(total_bytes).floor
+}
+
+/// Whether a free-space reading clears a disk wait: at the effective floor or
+/// above it ([`effective_floor_bytes`]).
 pub(crate) fn disk_cleared(free: u64, floor: u64) -> bool {
     free >= floor
 }
@@ -2052,6 +2059,12 @@ fn plan_auth_retry(
     }
 }
 
+#[derive(Clone)]
+struct DiskSample {
+    reading: disk::Reading,
+    floor: u64,
+}
+
 impl One<'_> {
     /// The session's pass, in order: the outage it lived through, the next
     /// fact of its execution, then the way back from its latest
@@ -2146,10 +2159,11 @@ impl One<'_> {
         )
     }
 
-    /// A free-space reading of the workspace's filesystem, taken now: on
+    /// A free-space reading of the workspace's filesystem, taken now, paired
+    /// with its volume-scaled execution floor ([`effective_floor_bytes`]): on
     /// the workspace itself while its mount is there, else on the root that
     /// holds every workspace (the same filesystem, on this host).
-    fn disk_reading(&self) -> Option<disk::Reading> {
+    fn disk_sample(&self) -> Option<DiskSample> {
         let mounted = self
             .execution
             .workspace
@@ -2163,18 +2177,19 @@ impl One<'_> {
             .map(std::path::PathBuf::from)
             .filter(|path| path.exists());
         let path = mounted.or_else(|| self.root.map(std::path::Path::to_path_buf))?;
-        let free = disk::free_bytes(&path).ok()?;
-        Some(disk::Reading {
-            place: disk::Place {
-                label: "workspace",
-                path,
+        let measured = disk::space(&path).ok()?;
+        let total = (measured.total > 0).then_some(measured.total);
+        let floor = effective_floor_bytes(self.monitor.thresholds(), total);
+        Some(DiskSample {
+            reading: disk::Reading {
+                place: disk::Place {
+                    label: "workspace",
+                    path,
+                },
+                free: measured.free,
             },
-            free,
+            floor,
         })
-    }
-
-    fn floor_bytes() -> u64 {
-        disk::Thresholds::from_env().floor
     }
 
     /// Record one interruption of the execution: once, with its cause, its
@@ -2377,13 +2392,13 @@ impl One<'_> {
         );
         // The reading the wait is told by, taken now; the clear takes a
         // fresh one every probe.
-        if let Some(reading) = self.disk_reading() {
+        if let Some(sample) = self.disk_sample() {
             evidence.insert(
                 "path".to_string(),
-                json!(reading.place.path.display().to_string()),
+                json!(sample.reading.place.path.display().to_string()),
             );
-            evidence.insert("free_bytes".to_string(), json!(reading.free));
-            evidence.insert("floor_bytes".to_string(), json!(Self::floor_bytes()));
+            evidence.insert("free_bytes".to_string(), json!(sample.reading.free));
+            evidence.insert("floor_bytes".to_string(), json!(sample.floor));
             evidence.insert("read_at_ms".to_string(), json!(self.now_ms));
         }
         let (path, mut gains) = way(
@@ -2406,13 +2421,13 @@ impl One<'_> {
         // The reading a full disk is told by is taken now: the workspace's
         // filesystem, as the engine found it.
         let disk = if end.exit_code.is_some_and(|code| code != 0) || end.signal.is_some() {
-            self.disk_reading()
+            self.disk_sample()
         } else {
             None
         };
         let below = disk
             .as_ref()
-            .filter(|reading| reading.free < Self::floor_bytes())
+            .filter(|sample| sample.reading.free < sample.floor)
             .cloned();
         let stop = stop_fact(&self.row.stops, &self.row.session_id, self.work);
         let facts = Facts {
@@ -2425,13 +2440,14 @@ impl One<'_> {
                 self.execution.started_at_ms,
                 self.terminals.server(),
             ),
-            disk: below.as_ref(),
+            disk: below.as_ref().map(|sample| &sample.reading),
             outage: None,
             retired: self.retired.contains(&self.row.session_id),
             model_error: self.refused_turn(end),
         };
         let cause = classify(&facts);
-        let mut evidence = self.end_evidence(cause, end, &facts);
+        let disk_floor = below.as_ref().map(|sample| sample.floor);
+        let mut evidence = self.end_evidence(cause, end, &facts, disk_floor);
         let (path, mut gains) = stopped_path(
             cause,
             facts.task_cancelled(),
@@ -2463,7 +2479,13 @@ impl One<'_> {
 
     /// The evidence of an end's cause ([`classify`]): what the cause was
     /// told from, named field by field.
-    fn end_evidence(&self, cause: Cause, end: &End, facts: &Facts<'_>) -> Map<String, Value> {
+    fn end_evidence(
+        &self,
+        cause: Cause,
+        end: &End,
+        facts: &Facts<'_>,
+        disk_floor: Option<u64>,
+    ) -> Map<String, Value> {
         let mut evidence = Map::new();
         match cause {
             Cause::Stopped => {
@@ -2511,12 +2533,13 @@ impl One<'_> {
             }
             Cause::DiskFull => {
                 if let Some(reading) = facts.disk {
+                    let floor = disk_floor.unwrap_or_else(|| self.monitor.thresholds().floor);
                     evidence.insert(
                         "path".to_string(),
                         json!(reading.place.path.display().to_string()),
                     );
                     evidence.insert("free_bytes".to_string(), json!(reading.free));
-                    evidence.insert("floor_bytes".to_string(), json!(Self::floor_bytes()));
+                    evidence.insert("floor_bytes".to_string(), json!(floor));
                     evidence.insert("read_at_ms".to_string(), json!(self.now_ms));
                 }
                 if let Some(code) = end.exit_code {
@@ -2824,17 +2847,17 @@ impl One<'_> {
         if !self.probe_due(&key) {
             return None;
         }
-        let reading = self.disk_reading()?;
-        if !disk_cleared(reading.free, Self::floor_bytes()) {
+        let sample = self.disk_sample()?;
+        if !disk_cleared(sample.reading.free, sample.floor) {
             return None;
         }
         let mut evidence = Map::new();
         evidence.insert(
             "path".to_string(),
-            json!(reading.place.path.display().to_string()),
+            json!(sample.reading.place.path.display().to_string()),
         );
-        evidence.insert("free_bytes".to_string(), json!(reading.free));
-        evidence.insert("floor_bytes".to_string(), json!(Self::floor_bytes()));
+        evidence.insert("free_bytes".to_string(), json!(sample.reading.free));
+        evidence.insert("floor_bytes".to_string(), json!(sample.floor));
         evidence.insert("read_at_ms".to_string(), json!(self.now_ms));
         Some(evidence)
     }
@@ -3295,8 +3318,9 @@ mod tests {
         PlannedCommand, Recorded, RecordedEndCause, RecordedSchedule, Recovery, RecoverySchedule,
         RevivalEnv, RevivalPlan, Sent, SentOutcome, Stop, StopAction, StopFact, StopKind,
         ToolFailure, Turn, auth_retry_action, auth_retry_due, classify, counts_as_failure,
-        disk_cleared, key, model_due, model_resumes, model_retries, pending, plan_auth_retry,
-        refused, resume_due, resume_failed, retry_at, server_gone, stop_fact, visit_pass_rows, way,
+        disk_cleared, effective_floor_bytes, key, model_due, model_resumes, model_retries, pending,
+        plan_auth_retry, refused, resume_due, resume_failed, retry_at, server_gone, stop_fact,
+        visit_pass_rows, way,
     };
     use serde_json::{Value, json};
 
@@ -5263,5 +5287,50 @@ mod tests {
             |_row| Ok(Vec::new()),
         );
         assert_eq!(transport_err, Err("connection refused".to_string()));
+    }
+
+    #[test]
+    fn effective_floor_scales_on_thin_hosts_and_keeps_full_default_on_large_disks() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let defaults = crate::disk::Thresholds {
+            warn: 20 * GIB,
+            floor: 2 * GIB,
+        };
+
+        // Thin-host tmpfs (e.g. 480 MiB /tmp): proportional 1/10 floor = 48 MiB,
+        // so 400 MiB free does NOT fail as below-floor and 48 MiB clears a wait.
+        let thin_floor = effective_floor_bytes(defaults, Some(480 * MIB));
+        assert_eq!(thin_floor, 48 * MIB);
+        assert!(!disk_cleared(thin_floor - 1, thin_floor));
+        assert!(disk_cleared(thin_floor, thin_floor));
+        assert!(disk_cleared(400 * MIB, thin_floor));
+
+        // Guardrails on tiny volumes and explicit disabled floor (= 0).
+        assert_eq!(effective_floor_bytes(defaults, Some(100 * MIB)), 16 * MIB);
+        assert_eq!(effective_floor_bytes(defaults, Some(32 * MIB)), 8 * MIB);
+        let disabled = crate::disk::Thresholds { warn: 0, floor: 0 };
+        assert_eq!(effective_floor_bytes(disabled, Some(480 * MIB)), 0);
+
+        // Large-disk hosts (>= 100 GiB) keep the full 2 GiB default floor.
+        for large_total in [100 * GIB, 500 * GIB] {
+            let floor = effective_floor_bytes(defaults, Some(large_total));
+            assert_eq!(floor, 2 * GIB);
+            assert!(!disk_cleared(floor - 1, floor));
+            assert!(disk_cleared(floor, floor));
+        }
+
+        // Unknown / zero capacity falls back cleanly to the configured floor.
+        assert_eq!(effective_floor_bytes(defaults, None), 2 * GIB);
+        assert_eq!(effective_floor_bytes(defaults, Some(0)), 2 * GIB);
+
+        // Matches disk::Monitor's Thresholds::effective_for on an actual filesystem.
+        let temp_space = crate::disk::space(&std::env::temp_dir()).expect("statvfs TMPDIR");
+        let total = (temp_space.total > 0).then_some(temp_space.total);
+        let monitor = crate::disk::Monitor::with(Vec::new(), defaults);
+        assert_eq!(
+            effective_floor_bytes(monitor.thresholds(), total),
+            defaults.effective_for(total).floor
+        );
     }
 }

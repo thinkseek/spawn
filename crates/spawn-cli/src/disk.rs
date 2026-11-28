@@ -470,6 +470,11 @@ impl Monitor {
         }
     }
 
+    /// Configured (unscaled) disk thresholds watched by this monitor.
+    pub(crate) const fn thresholds(&self) -> Thresholds {
+        self.thresholds
+    }
+
     /// Read free space when [`CHECK_EVERY`] has passed, and record each
     /// crossing. Returns lines for the loop's log.
     pub(crate) fn check(&mut self, store: &PostgresStore) -> Result<Vec<String>, String> {

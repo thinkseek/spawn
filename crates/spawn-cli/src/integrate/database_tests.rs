@@ -10481,12 +10481,12 @@ fn a_second_integrator_is_refused_while_the_first_is_idle() {
     assert!(second.held.borrow().is_none(), "still refused");
 
     let started = std::time::Instant::now();
-    let refused = super::take_lock_at_start(
+    let Err(refused) = super::take_lock_at_start(
         &|| Ok(connection(&db)),
         std::time::Duration::from_millis(1200),
-    )
-    .err()
-    .expect("a start is refused past its wait");
+    ) else {
+        panic!("a start is refused past its wait");
+    };
     assert!(started.elapsed() >= std::time::Duration::from_millis(1200));
     assert!(
         refused.starts_with(&format!(
