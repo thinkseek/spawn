@@ -797,8 +797,7 @@ mod tests {
         assert_eq!(first.etag, later.etag, "the map, read later");
         assert!(later.body.contains("\"generated_at_ms\":2"));
         assert_ne!(first.etag, features(2, json!([1])).etag);
-        // Panes, /api/missions, and /api/fleet also leave their clocks and sub-MB
-        // telemetry jitter out of the tag while keeping exact values in the body.
+        // Panes and /api/missions leave their clocks out of the tag while keeping exact values in the body.
         let pane = |at: i64| {
             answer(
                 "/api/sessions/session_a/pane",
@@ -830,7 +829,10 @@ mod tests {
             )
             .etag
         );
+    }
 
+    #[test]
+    fn fleet_etag_ignores_clock_and_sub_mb_telemetry_jitter_while_keeping_body() {
         let fleet_payload = |at: i64,
                              free_bytes: i64,
                              avail_bytes: i64,

@@ -586,7 +586,7 @@ pub(crate) fn probe_now() -> Probe {
             exists: &exists,
             view: &view_now,
         },
-        crate::grading::now_ms(),
+        spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0,
     )
 }
 
