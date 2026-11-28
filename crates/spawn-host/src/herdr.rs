@@ -61,6 +61,7 @@ use spawn_core::port::{
     AgentReading, AgentStatus, Launch, Runner, ServerSeen, TerminalError, TerminalHost,
     TerminalServer,
 };
+use spawn_core::tui::{KeyChordSequence, ScreenGuard, TuiSnapshot};
 
 use crate::process::ProcessId;
 use crate::terminal_support::{HANGUP_WAIT, KILL_WAIT};
@@ -2195,6 +2196,28 @@ impl TerminalHost for HerdrPool {
         self.shard(terminal)
             .host()
             .send_keys(terminal, workspace, keys)
+    }
+
+    fn capture_snapshot(
+        &self,
+        terminal: &TerminalName,
+        workspace: &WorkspaceId,
+    ) -> Result<Option<TuiSnapshot>, TerminalError> {
+        self.shard(terminal)
+            .host()
+            .capture_snapshot(terminal, workspace)
+    }
+
+    fn send_key_chords(
+        &self,
+        terminal: &TerminalName,
+        workspace: &WorkspaceId,
+        keys: &KeyChordSequence,
+        expected_guard: Option<ScreenGuard>,
+    ) -> Result<(), TerminalError> {
+        self.shard(terminal)
+            .host()
+            .send_key_chords(terminal, workspace, keys, expected_guard)
     }
 
     fn is_alive(
