@@ -208,6 +208,25 @@ impl spawn_core::port::TerminalHost for LocalTerminalHost {
         self.inner().capture_tail(terminal, workspace, lines)
     }
 
+    fn capture_snapshot(
+        &self,
+        terminal: &TerminalName,
+        workspace: &WorkspaceId,
+    ) -> Result<Option<spawn_core::tui::TuiSnapshot>, TerminalError> {
+        self.inner().capture_snapshot(terminal, workspace)
+    }
+
+    fn send_key_chords(
+        &self,
+        terminal: &TerminalName,
+        workspace: &WorkspaceId,
+        keys: &spawn_core::tui::KeyChordSequence,
+        expected_guard: Option<spawn_core::tui::ScreenGuard>,
+    ) -> Result<(), TerminalError> {
+        self.inner()
+            .send_key_chords(terminal, workspace, keys, expected_guard)
+    }
+
     fn read_from(
         &self,
         workspace: &WorkspaceId,
@@ -318,5 +337,19 @@ mod tests {
         assert_eq!(expanded.last().map(String::as_str), Some("conv-000"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_herdr_host_returns_none_from_capture_snapshot() {
+        let herdr = crate::HerdrHost::on_session(
+            "herdr",
+            "legacy-snapshot-test",
+            crate::TerminalHostEnv::default(),
+        )
+        .expect("legacy herdr host");
+        let host = LocalTerminalHost::Herdr(herdr);
+        let term = spawn_core::id::TerminalName::new("spawn-exec_1").expect("terminal");
+        let ws = WorkspaceId::new("local:/tmp").expect("workspace");
+        assert_eq!(host.capture_snapshot(&term, &ws).expect("snapshot"), None);
     }
 }

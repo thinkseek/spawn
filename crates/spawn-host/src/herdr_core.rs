@@ -25,8 +25,10 @@ use spawn_core::port::{
     AgentReading, AgentStatus, Launch, Runner, ServerSeen, TerminalError, TerminalHost,
     TerminalServer,
 };
+use spawn_core::tui::{KeyChordSequence, ScreenGuard, TuiAction, TuiSnapshot};
 
 use crate::herdr::{launch_script, no_listener, peer_server, private, valid_session};
+use crate::herdr_global::HerdrGlobalClient;
 use crate::herdr_witness;
 use crate::process::ProcessId;
 use crate::terminal_support::{HANGUP_WAIT, KILL_WAIT, TerminalHostEnv, remove_scrubbed_env};
@@ -681,6 +683,7 @@ impl HerdrCoreHost {
             Err(call) => return Err(call.into_error("terminal.get")),
         };
         let matches_terminal = info["state"].as_str() == Some("live")
+            && info["labels"][OWNER_LABEL].as_str() == Some(self.session.as_str())
             && info["labels"][TERMINAL_LABEL].as_str() == Some(terminal.as_str())
             && (record.leader.pid <= 1
                 || info["pid"].as_u64() == Some(u64::from(record.leader.pid)));
@@ -962,6 +965,40 @@ impl TerminalHost for HerdrCoreHost {
             std::thread::sleep(KEY_PAUSE);
         }
         Ok(())
+    }
+
+    fn capture_snapshot(
+        &self,
+        terminal: &TerminalName,
+        _workspace: &WorkspaceId,
+    ) -> Result<Option<TuiSnapshot>, TerminalError> {
+        let record = self.require_live_record(terminal)?;
+        let paths = self.core_paths()?;
+        HerdrGlobalClient::at_socket(&paths.socket)
+            .snapshot(&record.address)
+            .map(Some)
+            .map_err(TerminalError::from)
+    }
+
+    fn send_key_chords(
+        &self,
+        terminal: &TerminalName,
+        _workspace: &WorkspaceId,
+        keys: &KeyChordSequence,
+        expected_guard: Option<ScreenGuard>,
+    ) -> Result<(), TerminalError> {
+        let record = self.require_live_record(terminal)?;
+        let paths = self.core_paths()?;
+        HerdrGlobalClient::at_socket(&paths.socket)
+            .execute(
+                &record.address,
+                &TuiAction::SendKeys {
+                    keys: keys.clone(),
+                    expected_guard,
+                },
+            )
+            .map(|_| ())
+            .map_err(TerminalError::from)
     }
 
     fn is_alive(
@@ -1491,5 +1528,281 @@ mod tests {
         assert!(paths.socket.ends_with("hcr/spawn-hc-test.sock"));
         assert!(paths.state.ends_with("hcs/herdr-core/spawn-hc-test"));
         assert!(paths.config.ends_with("hcc/herdr-core/config.toml"));
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mock_base(tag: &str) -> TempDirGuard {
+        use std::os::unix::fs::PermissionsExt;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = Path::new("/tmp").join(format!("shc-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hcr")).expect("create mock hcr");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("base 0700");
+        std::fs::set_permissions(dir.join("hcr"), std::fs::Permissions::from_mode(0o700))
+            .expect("hcr 0700");
+        TempDirGuard(dir)
+    }
+
+    fn write_mock_frame(
+        stream: &mut std::os::unix::net::UnixStream,
+        channel: u32,
+        kind: u8,
+        payload: &[u8],
+    ) {
+        let mut header = [0_u8; 9];
+        header[0..4].copy_from_slice(&channel.to_le_bytes());
+        header[4] = kind;
+        let len = u32::try_from(payload.len()).expect("frame len");
+        header[5..9].copy_from_slice(&len.to_le_bytes());
+        stream.write_all(&header).expect("write frame hdr");
+        stream.write_all(payload).expect("write frame body");
+    }
+
+    fn read_mock_frame(stream: &mut std::os::unix::net::UnixStream) {
+        let mut header = [0_u8; 9];
+        std::io::Read::read_exact(stream, &mut header).expect("read frame hdr");
+        let len = usize::try_from(u32::from_le_bytes([
+            header[5], header[6], header[7], header[8],
+        ]))
+        .expect("usize");
+        let mut body = vec![0_u8; len];
+        std::io::Read::read_exact(stream, &mut body).expect("read frame body");
+    }
+
+    #[derive(Clone)]
+    struct MockServerSpec {
+        owner: String,
+        terminal_label: String,
+        paint_vt: Arc<Mutex<String>>,
+        sent_keys: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    fn spawn_owner_mock_server(sock: &Path, spec: MockServerSpec) -> std::thread::JoinHandle<()> {
+        let listener = std::os::unix::net::UnixListener::bind(sock).expect("bind owner mock");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).expect("jsonrpc req");
+                let method = req["method"].as_str().unwrap_or_default();
+                if method == "__stop" {
+                    let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+                    break;
+                }
+                if method == "hello" && req["params"]["framed"] == true {
+                    let hello = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": { "generation": 1, "framed": true }
+                    });
+                    stream
+                        .write_all(format!("{hello}\n").as_bytes())
+                        .expect("write framed hello");
+                    read_mock_frame(&mut stream);
+                    let attach = serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "channel": 1 }
+                    }))
+                    .expect("attach json");
+                    let paint = spec.paint_vt.lock().expect("paint lock").clone();
+                    write_mock_frame(&mut stream, 0, 0, &attach);
+                    write_mock_frame(&mut stream, 1, 0, paint.as_bytes());
+                    write_mock_frame(&mut stream, 1, 2, &[]);
+                    continue;
+                }
+                let result = handle_mock_rpc(method, &req["params"], &spec);
+                let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                stream
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .expect("write rpc");
+            }
+        })
+    }
+
+    fn handle_mock_rpc(method: &str, params: &Value, spec: &MockServerSpec) -> Value {
+        match method {
+            "hello" => json!({ "generation": 1, "framed": false }),
+            "terminal.get" => json!({
+                "address": params["terminal"],
+                "labels": {
+                    OWNER_LABEL: spec.owner,
+                    TERMINAL_LABEL: spec.terminal_label,
+                },
+                "state": "live",
+                "pid": std::process::id(),
+                "cols": 120,
+                "rows": 40,
+            }),
+            "terminal.keys" => {
+                let keys: Vec<String> = params["keys"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                spec.sent_keys.lock().expect("keys log").push(keys);
+                json!({ "ok": true })
+            }
+            other => panic!("unexpected mock method {other}"),
+        }
+    }
+
+    fn register_record(host: &HerdrCoreHost, terminal: &TerminalName, address: &str) {
+        let state = host.state_directory(true).expect("state dir");
+        let term_dir = state.join("terminals");
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&term_dir);
+        let paths = host.core_paths().expect("core paths");
+        let stream = std::os::unix::net::UnixStream::connect(&paths.socket).expect("connect mock");
+        let server = peer_server(&stream).expect("peer server");
+        let rec = Record {
+            address: address.to_string(),
+            leader: ProcessId::of(std::process::id()),
+            server,
+        };
+        crate::process::write_private(&term_dir, terminal.as_str(), &rec.to_text())
+            .expect("write record");
+    }
+
+    #[test]
+    fn two_owners_sharing_spawn_exec_name_never_cross_read_or_collide() {
+        let base = mock_base("owners");
+        let host_a =
+            HerdrCoreHost::on_session("spawn-hc", "owner-a", crate::TerminalHostEnv::default())
+                .expect("host a")
+                .with_runtime_under(base.0.clone());
+        let host_b =
+            HerdrCoreHost::on_session("spawn-hc", "owner-b", crate::TerminalHostEnv::default())
+                .expect("host b")
+                .with_runtime_under(base.0.clone());
+
+        let spec_a = MockServerSpec {
+            owner: "owner-a".to_string(),
+            terminal_label: "spawn-exec_1".to_string(),
+            paint_vt: Arc::new(Mutex::new(
+                "\x1b[H\x1b[2JOwner A Screen\r\n  \x1b[0;7m1. Allow A\x1b[0m\r\n\x1b[2;3H\x1b[?9001l".to_string(),
+            )),
+            sent_keys: Arc::new(Mutex::new(Vec::new())),
+        };
+        let spec_b = MockServerSpec {
+            owner: "owner-b".to_string(),
+            terminal_label: "spawn-exec_1".to_string(),
+            paint_vt: Arc::new(Mutex::new(
+                "\x1b[H\x1b[2JOwner B Screen\r\n  \x1b[0;7m1. Allow B\x1b[0m\r\n\x1b[2;3H\x1b[?9001l".to_string(),
+            )),
+            sent_keys: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let sock_a = host_a.core_paths().expect("paths a").socket;
+        let sock_b = host_b.core_paths().expect("paths b").socket;
+        let srv_a = spawn_owner_mock_server(&sock_a, spec_a);
+        let srv_b = spawn_owner_mock_server(&sock_b, spec_b);
+
+        let term = TerminalName::new("spawn-exec_1").expect("terminal");
+        let ws = WorkspaceId::new("local:/tmp").expect("ws");
+        register_record(&host_a, &term, "t1");
+        register_record(&host_b, &term, "t1");
+
+        let local_a = crate::LocalTerminalHost::HerdrCore(host_a);
+        let local_b = crate::LocalTerminalHost::HerdrCore(host_b);
+        let snap_a = local_a
+            .capture_snapshot(&term, &ws)
+            .expect("cap a")
+            .expect("some a");
+        let snap_b = local_b
+            .capture_snapshot(&term, &ws)
+            .expect("cap b")
+            .expect("some b");
+        assert!(snap_a.plain_text().contains("Owner A Screen"));
+        assert!(!snap_a.plain_text().contains("Owner B Screen"));
+        assert!(snap_b.plain_text().contains("Owner B Screen"));
+
+        let _ = call_at(&sock_a, "__stop", &json!({}), CALL_LIMIT);
+        let _ = call_at(&sock_b, "__stop", &json!({}), CALL_LIMIT);
+        srv_a.join().expect("join a");
+        srv_b.join().expect("join b");
+    }
+
+    #[test]
+    fn mismatched_owner_label_refuses_and_send_key_chords_enforces_cas() {
+        let base = mock_base("cas");
+        let host =
+            HerdrCoreHost::on_session("spawn-hc", "owner-a", crate::TerminalHostEnv::default())
+                .expect("host")
+                .with_runtime_under(base.0.clone());
+        let sock = host.core_paths().expect("paths").socket;
+        let paint_vt = Arc::new(Mutex::new(
+            "\x1b[H\x1b[2JSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n\x1b[2;3H\x1b[?9001l".to_string(),
+        ));
+        let sent_keys = Arc::new(Mutex::new(Vec::new()));
+        let spec = MockServerSpec {
+            owner: "owner-b".to_string(),
+            terminal_label: "spawn-exec_1".to_string(),
+            paint_vt: Arc::clone(&paint_vt),
+            sent_keys: Arc::clone(&sent_keys),
+        };
+        let srv = spawn_owner_mock_server(&sock, spec);
+        let term = TerminalName::new("spawn-exec_1").expect("terminal");
+        let ws = WorkspaceId::new("local:/tmp").expect("ws");
+        register_record(&host, &term, "t1");
+
+        // Foreign spawn_owner label must be rejected cleanly by live_info.
+        let foreign_err = host
+            .capture_snapshot(&term, &ws)
+            .expect_err("foreign owner must fail");
+        assert!(foreign_err.0.contains("does not exist"), "{foreign_err}");
+
+        // Matching owner delivers single batch with CAS guard, then aborts on highlight shift.
+        let _ = call_at(&sock, "__stop", &json!({}), CALL_LIMIT);
+        srv.join().expect("join first");
+        let spec2 = MockServerSpec {
+            owner: "owner-a".to_string(),
+            terminal_label: "spawn-exec_1".to_string(),
+            paint_vt: Arc::clone(&paint_vt),
+            sent_keys: Arc::clone(&sent_keys),
+        };
+        let _ = std::fs::remove_file(&sock);
+        let srv2 = spawn_owner_mock_server(&sock, spec2);
+        let local = crate::LocalTerminalHost::HerdrCore(host);
+        let snap1 = local
+            .capture_snapshot(&term, &ws)
+            .expect("cap")
+            .expect("some");
+        let chords = KeyChordSequence::from_legacy_keys(&["Down", "Enter"]).expect("chords");
+        local
+            .send_key_chords(&term, &ws, &chords, Some(snap1.guard()))
+            .expect("matching guard sends single batch");
+        assert_eq!(
+            sent_keys.lock().expect("keys").as_slice(),
+            &[vec!["down".to_string(), "enter".to_string()]]
+        );
+
+        *paint_vt.lock().expect("shift") =
+            "\x1b[H\x1b[2JSelect?\r\n  1. Allow\r\n  \x1b[0;7m2. Deny\x1b[0m\r\n\x1b[3;3H\x1b[?9001l".to_string();
+        let cas_err = local
+            .send_key_chords(&term, &ws, &chords, Some(snap1.guard()))
+            .expect_err("guard shift must fail closed");
+        assert!(cas_err.0.contains("guard_mismatch"), "{cas_err}");
+        assert_eq!(sent_keys.lock().expect("keys").len(), 1);
+
+        let _ = call_at(&sock, "__stop", &json!({}), CALL_LIMIT);
+        srv2.join().expect("join second");
     }
 }

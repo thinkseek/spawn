@@ -58,9 +58,8 @@ use spawn_core::id::{
 use spawn_core::port::{AgentStatus, TerminalHost};
 use spawn_core::screen::ScreenState;
 use spawn_core::tui::{
-    KeyChord, KeyChordSequence, RawPlainSnapshot, ScreenGuard, TerminalLiveState, TuiSnapshot,
+    KeyChord, KeyChordSequence, RawPlainSnapshot, TerminalLiveState, TuiSnapshot,
 };
-use spawn_host::herdr_global::{GlobalErrorKind, HerdrGlobalClient, SocketScope};
 
 use crate::serve::approvals::{Prompt, detect, fnv1a, normalized};
 
@@ -201,44 +200,161 @@ impl Ledger {
     }
 }
 
+/// Normalized identity of an interactive dialog anchored against outside
+/// spinner/timer churn and cursor coordinate jitter while tracking choices and
+/// active selection (including SGR reverse-video highlight).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DialogIdentity {
+    pub(crate) dialog_id: String,
+    pub(crate) choices: Vec<String>,
+    pub(crate) selected: Option<String>,
+}
+
+/// Snapshot capture outcome carrying an optional non-fatal fallback diagnostic.
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedSnapshot {
+    pub(crate) snapshot: TuiSnapshot,
+    pub(crate) fallback_warning: Option<String>,
+}
+
+impl CapturedSnapshot {
+    pub(crate) fn ok(snapshot: TuiSnapshot) -> Self {
+        Self {
+            snapshot,
+            fallback_warning: None,
+        }
+    }
+}
+
 /// What the resolver makes of one pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// Press `keys` for the dialog `dialog`, optionally guarded by `expected_guard`.
+    /// Press `keys` for `dialog`, verified pre-submit against `expected_dialog`
+    /// (and requiring `StyledVt` fidelity if `require_styled` is true).
     Answer {
         dialog: String,
         keys: KeyChordSequence,
-        expected_guard: Option<ScreenGuard>,
+        expected_dialog: DialogIdentity,
+        require_styled: bool,
     },
     /// A person decides `dialog`: why.
     Escalate { dialog: String, why: String },
+    /// The dialog or selection shifted between reads; deferred and logged.
+    Drifted { dialog: String, why: String },
     /// Nothing to do (no dialog, a guard does not hold): why.
     Nothing(&'static str),
 }
 
+fn snapshot_text(engine: &str, snapshot: &TuiSnapshot) -> String {
+    spawn_core::driver::excerpt_for(Some(engine), &snapshot.plain_text())
+}
+
+fn anchored_bottom_lines<'a>(rule: &str, lines: &'a [String]) -> &'a [String] {
+    if rule == "trust_prompt"
+        && let Some(start) = lines.iter().position(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("accessing workspace:")
+                || lower.starts_with("do you trust")
+                || lower.starts_with("quick safety check:")
+        })
+        && let Some(end_rel) = lines[start..].iter().rposition(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("confirm")
+                || lower.starts_with("no, exit")
+                || lower.starts_with("yes, i trust")
+        })
+    {
+        return &lines[start..=start + end_rel];
+    }
+    &lines[lines.len().saturating_sub(8)..]
+}
+
 /// The dialog id of a pane the approvals page reads no prompt on (agy's
-/// trust dialog): its bottom lines, normalized and hashed like an item id.
+/// trust dialog): its anchored dialog lines, normalized and hashed like an item id.
 fn bottom_id(session: &str, rule: &str, pane: &str) -> String {
     let lines: Vec<String> = pane
         .lines()
         .map(normalized)
         .filter(|line| !line.is_empty())
         .collect();
-    let bottom = lines[lines.len().saturating_sub(8)..].join("\n");
+    let bottom = anchored_bottom_lines(rule, &lines).join("\n");
     format!("{session}:{:016x}", fnv1a(&format!("{rule}\n{bottom}")))
 }
 
-/// A dialog's choices, the label its cursor stands on, and its body: from
-/// the approvals page's prompt, structured snapshot choices, or from the
+fn strip_choice_prefix(raw: &str) -> String {
+    let mut cur = raw.trim();
+    while let Some(rest) = cur.strip_prefix(['>', '❯', '›', '→', '▶', '●', '▌']) {
+        cur = rest.trim_start();
+    }
+    if let Some(sep) = cur.find(['.', ')'])
+        && sep > 0
+        && cur[..sep].bytes().all(|b| b.is_ascii_digit())
+    {
+        cur = cur[sep + 1..].trim_start();
+    }
+    normalized(cur)
+}
+
+fn selected_choice_label(
+    prompt: Option<&Prompt>,
+    snapshot: &TuiSnapshot,
+    text: &str,
+    choices: &[String],
+) -> Option<String> {
+    let highlighted = snapshot.highlighted_lines();
+    let matched_hl: Vec<String> = highlighted
+        .iter()
+        .filter_map(|line| {
+            let norm = strip_choice_prefix(line);
+            choices
+                .iter()
+                .find(|choice| strip_choice_prefix(choice) == norm)
+                .cloned()
+        })
+        .collect();
+    if !matched_hl.is_empty() {
+        return Some(matched_hl.join("\n"));
+    }
+    if choices.is_empty() && !highlighted.is_empty() {
+        return Some(normalized(&highlighted.join("\n")));
+    }
+    if let Some(selected) = snapshot.selected_choice() {
+        let norm = strip_choice_prefix(&selected.label);
+        if let Some(found) = choices
+            .iter()
+            .find(|choice| strip_choice_prefix(choice) == norm)
+        {
+            return Some(found.clone());
+        }
+        return Some(selected.label.clone());
+    }
+    if let Some(prompt) = prompt {
+        return prompt.cursor.as_ref().and_then(|id| {
+            prompt
+                .choices
+                .iter()
+                .find(|choice| &choice.id == id)
+                .map(|choice| choice.label.clone())
+        });
+    }
+    text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(['>', '❯'])
+            .map(|rest| rest.trim().to_string())
+    })
+}
+
+/// A dialog's choices, the label its cursor/highlight stands on, and its body:
+/// from the approvals page's prompt, structured snapshot choices, or from the
 /// pane itself for a dialog it reads no prompt on (agy's trust dialog).
 fn dialog_parts(
     prompt: Option<&Prompt>,
     snapshot: &TuiSnapshot,
-    second: &str,
+    text: &str,
 ) -> (Vec<String>, Option<String>, Vec<String>) {
     let choices: Vec<String> = prompt.map_or_else(
         || {
-            let trust: Vec<String> = second
+            let trust: Vec<String> = text
                 .lines()
                 .map(|line| {
                     line.trim()
@@ -266,47 +382,48 @@ fn dialog_parts(
                 .collect()
         },
     );
-    let cursor: Option<String> = prompt.map_or_else(
-        || {
-            snapshot
-                .selected_choice()
-                .map(|choice| choice.label.clone())
-                .or_else(|| {
-                    second.lines().find_map(|line| {
-                        line.trim()
-                            .strip_prefix('>')
-                            .map(|rest| rest.trim().to_string())
-                    })
-                })
-        },
-        |prompt| {
-            prompt
-                .cursor
-                .as_ref()
-                .and_then(|id| {
-                    prompt
-                        .choices
-                        .iter()
-                        .find(|choice| &choice.id == id)
-                        .map(|choice| choice.label.clone())
-                })
-                .or_else(|| {
-                    snapshot
-                        .selected_choice()
-                        .map(|choice| choice.label.clone())
-                })
-        },
-    );
+    let cursor = selected_choice_label(prompt, snapshot, text, &choices);
     let body: Vec<String> = prompt.map_or_else(
-        || second.lines().map(|line| line.trim().to_string()).collect(),
+        || text.lines().map(|line| line.trim().to_string()).collect(),
         |prompt| prompt.body.clone(),
     );
     (choices, cursor, body)
 }
 
+/// Extracts normalized [`DialogIdentity`] for a snapshot (matching Read 1,
+/// Read 2, and pre-submit live verification identically).
+pub(crate) fn extract_dialog_identity(
+    session: &str,
+    engine: &str,
+    snapshot: &TuiSnapshot,
+) -> Option<DialogIdentity> {
+    let text = snapshot_text(engine, snapshot);
+    let driver = driver_or_default(engine);
+    let herdr_rule = (driver.id() != "claude").then(|| snapshot.rule()).flatten();
+    let trust_rule = herdr_rule == Some("trust_prompt");
+    let prompt = detect(&text);
+    let dialog_id = match prompt.as_ref() {
+        Some(p) => p.id(session),
+        None if trust_rule && driver.startup_answer(&text).is_some() => {
+            bottom_id(session, "trust_prompt", &text)
+        }
+        None if !trust_rule && driver.read_screen(&text).state == ScreenState::Permission => {
+            bottom_id(session, "unread", &text)
+        }
+        _ => return None,
+    };
+    let (choices, selected, _) = dialog_parts(prompt.as_ref(), snapshot, &text);
+    Some(DialogIdentity {
+        dialog_id,
+        choices,
+        selected,
+    })
+}
+
 /// What one pane, read twice as structured snapshots (`first`, then `second`),
-/// calls for: pure. Enforces matching [`SnapshotFidelity`] and matching
-/// [`ScreenGuard`] CAS tokens when `selection_observable()` holds.
+/// calls for: pure. Anchors on normalized [`DialogIdentity`] (immune to
+/// spinners, timers, status lines, and cursor coordinates) while catching
+/// fidelity downgrades, option text mutations, and reverse-video shifts.
 pub(crate) fn decide_snapshots(
     session: &str,
     engine: &str,
@@ -314,15 +431,20 @@ pub(crate) fn decide_snapshots(
     first: &TuiSnapshot,
     second: &TuiSnapshot,
 ) -> Decision {
+    let first_text = snapshot_text(engine, first);
+    let second_text = snapshot_text(engine, second);
     if first.selection_observable() != second.selection_observable() {
-        return Decision::Nothing("snapshot fidelity changed between reads");
+        let dialog = extract_dialog_identity(session, engine, first)
+            .or_else(|| extract_dialog_identity(session, engine, second))
+            .map_or_else(
+                || bottom_id(session, "fidelity", &second_text),
+                |id| id.dialog_id,
+            );
+        return Decision::Drifted {
+            dialog,
+            why: "snapshot fidelity changed between reads".to_string(),
+        };
     }
-    if first.selection_observable() && first.guard() != second.guard() {
-        return Decision::Nothing("screen guard changed between reads");
-    }
-    let expected_guard = second.selection_observable().then(|| second.guard());
-    let first_text = first.plain_text();
-    let second_text = second.plain_text();
     let driver = driver_or_default(engine);
     let screen = driver.read_screen(&second_text);
     let herdr_rule = (driver.id() != "claude").then(|| second.rule()).flatten();
@@ -338,10 +460,10 @@ pub(crate) fn decide_snapshots(
     } else if screen.state != ScreenState::Permission {
         return Decision::Nothing("the engine's own reading shows no dialog");
     }
-    let prompts: (Option<Prompt>, Option<Prompt>) = (detect(&first_text), detect(&second_text));
-    let (dialog, prompt) = match prompts {
+    let prompts = (detect(&first_text), detect(&second_text));
+    let (dialog, prompt) = match &prompts {
         (Some(one), Some(two)) if one.id(session) == two.id(session) => {
-            (two.id(session), Some(two))
+            (two.id(session), Some(two.clone()))
         }
         (None, None)
             if trust_rule
@@ -349,6 +471,12 @@ pub(crate) fn decide_snapshots(
                     == bottom_id(session, "trust_prompt", &second_text) =>
         {
             (bottom_id(session, "trust_prompt", &second_text), None)
+        }
+        (None, None) if trust_rule => {
+            return Decision::Drifted {
+                dialog: bottom_id(session, "trust_prompt", &second_text),
+                why: "trust dialog changed between reads".to_string(),
+            };
         }
         (None, None) => {
             return Decision::Escalate {
@@ -366,10 +494,15 @@ pub(crate) fn decide_snapshots(
             return Decision::Nothing("the host does not read the agent blocked by a named rule");
         }
     }
-    let (choices, cursor, body) = dialog_parts(prompt.as_ref(), second, &second_text);
-    if let Some(why) = hard_block(&second_text, &choices) {
+    let (choices1, sel1, _) = dialog_parts(prompts.0.as_ref(), first, &first_text);
+    let (choices2, sel2, body) = dialog_parts(prompt.as_ref(), second, &second_text);
+    let expected_dialog = match check_identity_pair(dialog, (choices1, sel1), (choices2, sel2)) {
+        Ok(id) => id,
+        Err(drifted) => return drifted,
+    };
+    if let Some(why) = hard_block(&second_text, &expected_dialog.choices) {
         return Decision::Escalate {
-            dialog,
+            dialog: expected_dialog.dialog_id,
             why: format!("a hard block ({why})"),
         };
     }
@@ -381,16 +514,62 @@ pub(crate) fn decide_snapshots(
     let shown = Dialog {
         rule: herdr_rule,
         kind,
-        cursor: cursor.as_deref(),
-        choices: &choices,
+        cursor: expected_dialog.selected.as_deref(),
+        choices: &expected_dialog.choices,
         body: &body,
     };
-    match table_answer(driver.id(), &shown, workspace) {
+    let answer = table_answer(driver.id(), &shown, workspace);
+    let dialog_id = expected_dialog.dialog_id.clone();
+    resolve_table_answer(
+        answer,
+        dialog_id,
+        expected_dialog,
+        second.selection_observable(),
+    )
+}
+
+fn check_identity_pair(
+    dialog: String,
+    first_parts: (Vec<String>, Option<String>),
+    second_parts: (Vec<String>, Option<String>),
+) -> Result<DialogIdentity, Decision> {
+    let id1 = DialogIdentity {
+        dialog_id: dialog.clone(),
+        choices: first_parts.0,
+        selected: first_parts.1,
+    };
+    let id2 = DialogIdentity {
+        dialog_id: dialog.clone(),
+        choices: second_parts.0,
+        selected: second_parts.1,
+    };
+    if id1 == id2 {
+        return Ok(id2);
+    }
+    let why = if id1.selected == id2.selected {
+        "dialog choices changed between reads"
+    } else {
+        "dialog selection moved between reads"
+    };
+    Err(Decision::Drifted {
+        dialog,
+        why: why.to_string(),
+    })
+}
+
+fn resolve_table_answer(
+    answer: Answer,
+    dialog: String,
+    expected_dialog: DialogIdentity,
+    require_styled: bool,
+) -> Decision {
+    match answer {
         Answer::Keys(keys) => match KeyChordSequence::from_legacy_keys(keys) {
             Ok(keys) => Decision::Answer {
                 dialog,
                 keys,
-                expected_guard,
+                expected_dialog,
+                require_styled,
             },
             Err(_) => Decision::Escalate {
                 dialog,
@@ -416,16 +595,17 @@ pub(crate) struct Live {
     pub(crate) busy: bool,
 }
 
-/// Validated answer submission payload paired with optional CAS guard.
+/// Validated answer submission payload paired with expected live dialog identity.
 struct AnswerPlan<'a> {
     dialog: &'a str,
     keys: &'a KeyChordSequence,
     named: &'a [NamedKey],
-    expected_guard: Option<ScreenGuard>,
+    expected_dialog: &'a DialogIdentity,
+    require_styled: bool,
 }
 
-/// What the step reads and writes: the store and its terminal host /
-/// `HerdrGlobalClient` in the loop, a fake in the tests.
+/// What the step reads and writes: the store and its terminal host in the loop,
+/// a fake in the tests.
 pub(crate) trait World {
     /// The store's clock.
     fn now_ms(&self) -> Result<i64, String>;
@@ -433,12 +613,8 @@ pub(crate) trait World {
     fn ledger(&self) -> Result<Ledger, String>;
     /// The live executions.
     fn live(&self) -> Result<Vec<Live>, String>;
-    /// A structured [`TuiSnapshot`] of the live execution's terminal.
-    fn capture_snapshot(&self, live: &Live) -> Result<TuiSnapshot, String>;
-    /// Pre-submit optimistic CAS guard check against the live screen.
-    fn verify_guard(&self, _live: &Live, _expected_guard: ScreenGuard) -> Result<bool, String> {
-        Ok(true)
-    }
+    /// Captures a [`CapturedSnapshot`] through the scoped terminal host.
+    fn capture_snapshot(&self, live: &Live) -> Result<CapturedSnapshot, String>;
     /// The pause between the two reads.
     fn pause(&self);
     /// The workspace the execution runs in.
@@ -474,6 +650,30 @@ impl Resolver {
         }
     }
 
+    fn capture_with_log(
+        &mut self,
+        world: &dyn World,
+        live: &Live,
+        lines: &mut Vec<String>,
+        err_subject: &str,
+        err_prefix: &str,
+    ) -> Option<TuiSnapshot> {
+        match world.capture_snapshot(live) {
+            Ok(captured) => {
+                if let Some(warn) = captured.fallback_warning {
+                    let msg = format!("resolve: {} {warn}", live.session);
+                    self.say(lines, &format!("{}:capture_fallback", live.execution), msg);
+                }
+                Some(captured.snapshot)
+            }
+            Err(err) => {
+                let msg = format!("resolve: {} {err_prefix}: {err}", live.session);
+                self.say(lines, err_subject, msg);
+                None
+            }
+        }
+    }
+
     /// One pass: every live pane read, every answer the table and the
     /// guards allow submitted. Under any mode but `all`, nothing is read and
     /// nothing is submitted.
@@ -485,73 +685,153 @@ impl Resolver {
         let now = world.now_ms()?;
         let mut ledger = world.ledger()?;
         for live in world.live()? {
-            if live.busy {
-                continue;
-            }
-            let driver = driver_or_default(&live.engine);
-            let Ok(first) = world.capture_snapshot(&live) else {
-                continue;
-            };
-            let trust = first.rule() == Some("trust_prompt");
-            if driver.read_screen(&first.plain_text()).state != ScreenState::Permission && !trust {
-                continue;
-            }
-            world.pause();
-            let Ok(second) = world.capture_snapshot(&live) else {
-                continue;
-            };
-            let workspace = world.workspace(&live)?;
-            match decide_snapshots(&live.session, &live.engine, &workspace, &first, &second) {
-                Decision::Nothing(_) => {}
-                Decision::Escalate { dialog, why } => {
-                    let line = format!("resolve: {} escalated {dialog}: {why}", live.session);
-                    self.say(&mut lines, &format!("{}:{dialog}", live.execution), line);
-                }
-                Decision::Answer {
-                    dialog,
-                    keys,
-                    expected_guard,
-                } => {
-                    let Some(named) = keys
-                        .as_slice()
-                        .iter()
-                        .map(KeyChord::to_named_key)
-                        .collect::<Option<Vec<_>>>()
-                    else {
-                        let line = format!(
-                            "resolve: {} escalated {dialog}: an answer with a VT key chord outside the audited key command set",
-                            live.session
-                        );
-                        self.say(&mut lines, &format!("{}:{dialog}", live.execution), line);
-                        continue;
-                    };
-                    if let Some(why) = ledger.breaker(&live.session, live.started_ms, now) {
-                        let line = format!(
-                            "resolve: {} breaker open, escalated {dialog}: {why}",
-                            live.session
-                        );
-                        self.say(&mut lines, &format!("{}:open", live.execution), line);
-                        continue;
-                    }
-                    let plan = AnswerPlan {
-                        dialog: &dialog,
-                        keys: &keys,
-                        named: &named,
-                        expected_guard,
-                    };
-                    if let Some(line) = self.answer(world, &mut ledger, &live, &plan, now)? {
-                        lines.push(line);
-                    }
-                }
-            }
+            self.process_live(world, &mut ledger, &live, now, &mut lines)?;
         }
         Ok(lines)
     }
 
-    /// Submit the one answer to `dialog` this execution may get, as the
-    /// log allows ([`Ledger`], `submit`'s idempotency, and optional
-    /// [`ScreenGuard`] CAS): the line to log, if any. Answered already:
-    /// nothing, and once it still shows [`STILL_SHOWS_MS`] after, one escalation.
+    fn process_live(
+        &mut self,
+        world: &dyn World,
+        ledger: &mut Ledger,
+        live: &Live,
+        now: i64,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if live.busy {
+            return Ok(());
+        }
+        let driver = driver_or_default(&live.engine);
+        let Some(first) = self.capture_with_log(
+            world,
+            live,
+            lines,
+            &format!("{}:capture_err", live.execution),
+            "could not capture screen",
+        ) else {
+            return Ok(());
+        };
+        let first_text = snapshot_text(&live.engine, &first);
+        let trust = first.rule() == Some("trust_prompt");
+        if driver.read_screen(&first_text).state != ScreenState::Permission && !trust {
+            return Ok(());
+        }
+        world.pause();
+        let Some(second) = self.capture_with_log(
+            world,
+            live,
+            lines,
+            &format!("{}:capture_err", live.execution),
+            "could not capture screen",
+        ) else {
+            return Ok(());
+        };
+        let workspace = match world.workspace(live) {
+            Ok(ws) => ws,
+            Err(err) => {
+                self.say(
+                    lines,
+                    &format!("{}:workspace_err", live.execution),
+                    format!("resolve: {} workspace error: {err}", live.session),
+                );
+                return Ok(());
+            }
+        };
+        match decide_snapshots(&live.session, &live.engine, &workspace, &first, &second) {
+            Decision::Nothing(_) => {}
+            Decision::Escalate { dialog, why } => {
+                let msg = format!("resolve: {} escalated {dialog}: {why}", live.session);
+                self.say(lines, &format!("{}:{dialog}", live.execution), msg);
+            }
+            Decision::Drifted { dialog, why } => {
+                let msg = format!("resolve: {} deferred {dialog}: {why}", live.session);
+                self.say(lines, &format!("{}:{dialog}:drift", live.execution), msg);
+            }
+            Decision::Answer {
+                dialog,
+                keys,
+                expected_dialog,
+                require_styled,
+            } => {
+                let Some(named) = keys
+                    .as_slice()
+                    .iter()
+                    .map(KeyChord::to_named_key)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    let msg = format!(
+                        "resolve: {} escalated {dialog}: an answer with a VT key chord outside the audited key command set",
+                        live.session
+                    );
+                    self.say(lines, &format!("{}:{dialog}", live.execution), msg);
+                    return Ok(());
+                };
+                if let Some(why) = ledger.breaker(&live.session, live.started_ms, now) {
+                    let msg = format!(
+                        "resolve: {} breaker open, escalated {dialog}: {why}",
+                        live.session
+                    );
+                    self.say(lines, &format!("{}:open", live.execution), msg);
+                    return Ok(());
+                }
+                let plan = AnswerPlan {
+                    dialog: &dialog,
+                    keys: &keys,
+                    named: &named,
+                    expected_dialog: &expected_dialog,
+                    require_styled,
+                };
+                if let Some(msg) = self.answer(world, ledger, live, &plan, now, lines)? {
+                    lines.push(msg);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_presubmit_dialog(
+        &mut self,
+        world: &dyn World,
+        live: &Live,
+        plan: &AnswerPlan<'_>,
+        lines: &mut Vec<String>,
+    ) -> bool {
+        let err_subject = format!("{}:{}:presubmit_err", live.execution, plan.dialog);
+        let err_prefix = format!("aborted {} before submit", plan.dialog);
+        let Some(live_snap) = self.capture_with_log(world, live, lines, &err_subject, &err_prefix)
+        else {
+            return false;
+        };
+        if plan.require_styled && !live_snap.selection_observable() {
+            self.say(
+                lines,
+                &format!("{}:{}:presubmit_fidelity", live.execution, plan.dialog),
+                format!(
+                    "resolve: {} aborted {} before submit: snapshot fidelity downgraded before submission",
+                    live.session, plan.dialog
+                ),
+            );
+            return false;
+        }
+        let live_id = extract_dialog_identity(&live.session, &live.engine, &live_snap);
+        if live_id.as_ref() != Some(plan.expected_dialog) {
+            self.say(
+                lines,
+                &format!("{}:{}:presubmit_drift", live.execution, plan.dialog),
+                format!(
+                    "resolve: {} aborted {} before submit: dialog or selection changed before submission",
+                    live.session, plan.dialog
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Submit the one answer to `dialog` this execution may get, as the log
+    /// allows ([`Ledger`], `submit`'s idempotency, and pre-submit
+    /// [`DialogIdentity`] verification): the line to log, if any. Answered
+    /// already: nothing, and once it still shows [`STILL_SHOWS_MS`] after, one escalation.
     fn answer(
         &mut self,
         world: &dyn World,
@@ -559,10 +839,9 @@ impl Resolver {
         live: &Live,
         plan: &AnswerPlan<'_>,
         now: i64,
+        lines: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
-        if let Some(want) = plan.expected_guard
-            && !world.verify_guard(live, want)?
-        {
+        if !self.verify_presubmit_dialog(world, live, plan, lines) {
             return Ok(None);
         }
         let known: HashSet<i64> = ledger.answered.iter().map(|answered| answered.id).collect();
@@ -614,6 +893,51 @@ impl Resolver {
     }
 }
 
+/// Captures a snapshot strictly through the provided owner-scoped [`TerminalHost`],
+/// falling back cleanly to `fallback_capture` if the host has no snapshot
+/// capability (`Ok(None)`) or snapshot capture fails (`Err`), surfacing a warning
+/// on error fallback so dialogs are never dropped silently.
+pub(crate) fn capture_host_snapshot<H: TerminalHost + ?Sized>(
+    host: &H,
+    terminal: &TerminalName,
+    workspace: &WorkspaceId,
+    fallback_capture: impl FnOnce() -> Result<String, String>,
+) -> Result<CapturedSnapshot, String> {
+    let fallback_snapshot = |warning: Option<String>| -> Result<CapturedSnapshot, String> {
+        let raw_text = fallback_capture()?;
+        let reading = host.agent(terminal, workspace).ok().flatten();
+        let snapshot = TuiSnapshot::from_plain_text(RawPlainSnapshot {
+            address: terminal.as_str(),
+            cols: 0,
+            rows: 0,
+            live_state: TerminalLiveState::Live { pid: None },
+            how: "screen",
+            complete: true,
+            why: None,
+            title: None,
+            raw_text: &raw_text,
+            agent: reading.as_ref().and_then(|r| r.agent.as_deref()),
+            agent_status: reading.as_ref().map_or(AgentStatus::Unknown, |r| r.status),
+            rule: reading.as_ref().and_then(|r| r.rule.as_deref()),
+            blocker_visible: reading.as_ref().is_some_and(|r| r.blocker_visible),
+        });
+        Ok(CapturedSnapshot {
+            snapshot,
+            fallback_warning: warning,
+        })
+    };
+    match host.capture_snapshot(terminal, workspace) {
+        Ok(Some(snapshot)) => Ok(CapturedSnapshot::ok(snapshot)),
+        Ok(None) => fallback_snapshot(None),
+        Err(snap_err) => fallback_snapshot(Some(format!(
+            "snapshot capture fell back to plain capture: {snap_err}"
+        )))
+        .map_err(|fb_err| {
+            format!("snapshot capture failed ({snap_err}); plain fallback failed ({fb_err})")
+        }),
+    }
+}
+
 /// The workspace an agent's executions run in (as the approvals page names
 /// it).
 fn workspace_of(agent: &str) -> Result<WorkspaceId, String> {
@@ -640,22 +964,10 @@ pub(crate) fn auto_for(mode: Mode, ledger: &Ledger, session: &str, now_ms: i64) 
     })
 }
 
-/// The loop's world: its store and its terminal host (backed by global Herdr
-/// snapshots & guard verification when available).
+/// The loop's world: its store and its owner-scoped terminal host.
 pub(crate) struct Fleet<'a> {
     pub(crate) store: &'a spawn_postgres::PostgresStore,
     pub(crate) host: &'a spawn_host::LocalTerminalHost,
-}
-
-impl Fleet<'_> {
-    fn resolve_herdr(live: &Live) -> Result<Option<(HerdrGlobalClient, String)>, String> {
-        let execution = ExecutionId::new(&live.execution).map_err(|error| error.to_string())?;
-        let terminal = TerminalName::for_execution(&execution);
-        let scope = SocketScope::resolve(None, &crate::config::herdr_discovery_env())
-            .map_err(|error| error.to_string())?;
-        HerdrGlobalClient::resolve_spawn_terminal(&scope, terminal.as_str())
-            .map_err(|error| error.to_string())
-    }
 }
 
 impl World for Fleet<'_> {
@@ -709,58 +1021,20 @@ impl World for Fleet<'_> {
         Ok(out)
     }
 
-    fn capture_snapshot(&self, live: &Live) -> Result<TuiSnapshot, String> {
-        if let Some((client, addr)) = Self::resolve_herdr(live)? {
-            return client.snapshot(&addr).map_err(|error| error.to_string());
-        }
+    fn capture_snapshot(&self, live: &Live) -> Result<CapturedSnapshot, String> {
         let execution = ExecutionId::new(&live.execution).map_err(|error| error.to_string())?;
         let session = SessionId::new(&live.session).map_err(|error| error.to_string())?;
-        let raw_text = crate::serve::approvals::capture(
-            self.host,
-            self.store,
-            &session,
-            &execution,
-            &live.agent,
-        )?;
         let terminal = TerminalName::for_execution(&execution);
-        let reading = workspace_of(&live.agent)
-            .ok()
-            .and_then(|ws| self.host.agent(&terminal, &ws).ok().flatten());
-        Ok(TuiSnapshot::from_plain_text(RawPlainSnapshot {
-            address: terminal.as_str(),
-            cols: 0,
-            rows: 0,
-            live_state: TerminalLiveState::Live { pid: None },
-            how: "screen",
-            complete: true,
-            why: None,
-            title: None,
-            raw_text: &raw_text,
-            agent: reading.as_ref().and_then(|r| r.agent.as_deref()),
-            agent_status: reading.as_ref().map_or(AgentStatus::Unknown, |r| r.status),
-            rule: reading.as_ref().and_then(|r| r.rule.as_deref()),
-            blocker_visible: reading.as_ref().is_some_and(|r| r.blocker_visible),
-        }))
-    }
-
-    fn verify_guard(&self, live: &Live, expected_guard: ScreenGuard) -> Result<bool, String> {
-        let Some((client, addr)) = Self::resolve_herdr(live)? else {
-            return Ok(false);
-        };
-        match client.verify_guard(&addr, expected_guard) {
-            Ok(()) => Ok(true),
-            Err(err)
-                if matches!(
-                    err.kind,
-                    GlobalErrorKind::GuardMismatch
-                        | GlobalErrorKind::UnobservableSelection
-                        | GlobalErrorKind::NotFound
-                ) =>
-            {
-                Ok(false)
-            }
-            Err(err) => Err(err.to_string()),
-        }
+        let workspace = self.workspace(live)?;
+        capture_host_snapshot(self.host, &terminal, &workspace, || {
+            crate::serve::approvals::capture(
+                self.host,
+                self.store,
+                &session,
+                &execution,
+                &live.agent,
+            )
+        })
     }
 
     fn pause(&self) {
@@ -790,18 +1064,19 @@ impl World for Fleet<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Decision, Ledger, Live, Mode, PRINCIPAL, Resolver, STILL_SHOWS_MS, World, auto_for,
-        decide_snapshots,
+        CapturedSnapshot, Decision, Ledger, Live, Mode, PRINCIPAL, Resolver, STILL_SHOWS_MS, World,
+        auto_for, capture_host_snapshot, decide_snapshots, extract_dialog_identity,
     };
     use serde_json::json;
     use spawn_core::command::NamedKey;
-    use spawn_core::id::WorkspaceId;
-    use spawn_core::port::{AgentReading, AgentStatus};
+    use spawn_core::id::{TerminalName, WorkspaceId};
+    use spawn_core::port::{AgentReading, AgentStatus, TerminalError, TerminalHost};
     use spawn_core::tui::{
         KeyChord, KeyChordSequence, RawPlainSnapshot, RawStyledSnapshot, SnapshotObservation,
         TerminalLiveState, TuiSnapshot,
     };
     use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
 
     fn plain_snapshot(pane: &str, reading: Option<&AgentReading>) -> TuiSnapshot {
         TuiSnapshot::from_plain_text(RawPlainSnapshot {
@@ -886,8 +1161,7 @@ mod tests {
         now: Cell<i64>,
         lives: Vec<Live>,
         pane: RefCell<String>,
-        styled_sequence: RefCell<Vec<TuiSnapshot>>,
-        guard_ok: Cell<bool>,
+        scripted: RefCell<HashMap<String, VecDeque<Result<CapturedSnapshot, String>>>>,
         reading: Option<AgentReading>,
         commands: RefCell<Vec<(String, String, i64, i64)>>,
         reads: Cell<usize>,
@@ -899,12 +1173,17 @@ mod tests {
                 now: Cell::new(1_000_000),
                 lives,
                 pane: RefCell::new(pane.to_string()),
-                styled_sequence: RefCell::new(Vec::new()),
-                guard_ok: Cell::new(true),
+                scripted: RefCell::new(HashMap::new()),
                 reading: Some(blocked("trust_prompt")),
                 commands: RefCell::new(Vec::new()),
                 reads: Cell::new(0),
             }
+        }
+
+        fn push_reads(&self, execution: &str, seq: Vec<Result<CapturedSnapshot, String>>) {
+            self.scripted
+                .borrow_mut()
+                .insert(execution.to_string(), VecDeque::from(seq));
         }
 
         fn keys(&self) -> Vec<String> {
@@ -942,20 +1221,17 @@ mod tests {
             self.read();
             Ok(self.lives.clone())
         }
-        fn capture_snapshot(&self, _live: &Live) -> Result<TuiSnapshot, String> {
+        fn capture_snapshot(&self, live: &Live) -> Result<CapturedSnapshot, String> {
             self.read();
-            let mut seq = self.styled_sequence.borrow_mut();
-            if !seq.is_empty() {
-                return Ok(seq.remove(0));
+            if let Some(seq) = self.scripted.borrow_mut().get_mut(&live.execution)
+                && let Some(item) = seq.pop_front()
+            {
+                return item;
             }
-            Ok(plain_snapshot(&self.pane.borrow(), self.reading.as_ref()))
-        }
-        fn verify_guard(
-            &self,
-            _live: &Live,
-            _expected_guard: spawn_core::tui::ScreenGuard,
-        ) -> Result<bool, String> {
-            Ok(self.guard_ok.get())
+            Ok(CapturedSnapshot::ok(plain_snapshot(
+                &self.pane.borrow(),
+                self.reading.as_ref(),
+            )))
         }
         fn pause(&self) {}
         fn workspace(&self, _live: &Live) -> Result<WorkspaceId, String> {
@@ -1164,8 +1440,11 @@ mod tests {
         let reading = blocked("trust_prompt");
         assert!(matches!(
             decide("s", "agy", &workspace(), TRUST, TRUST, Some(&reading)),
-            Decision::Answer { keys, expected_guard: None, .. }
-                if keys == KeyChordSequence::single(KeyChord::from(NamedKey::Enter))
+            Decision::Answer {
+                keys,
+                require_styled: false,
+                ..
+            } if keys == KeyChordSequence::single(KeyChord::from(NamedKey::Enter))
         ));
         let elsewhere = WorkspaceId::new("agent_b:/tmp/ws/agent_b").expect("workspace");
         assert!(matches!(
@@ -1216,20 +1495,40 @@ mod tests {
         );
     }
 
-    fn styled_trust_snapshot(select_yes: bool) -> TuiSnapshot {
-        let raw_vt = if select_yes {
-            "\x1b[H\x1b[2JAccessing workspace:\r\n\r\n/tmp/ws/agent_a\r\n\r\n\
-             Do you trust the contents of this project?\r\n\r\n\
-             Antigravity CLI requires permission to read, edit, and execute files here.\r\n\r\n\
-             \x1b[0;7m> Yes, I trust this folder\x1b[0m\r\n  No, exit\r\n\r\n  \
-             ↑/↓ Navigate · enter Confirm\r\n\x1b[9;3H\x1b[?9001l"
+    fn styled_trust_with_chrome(
+        select_yes: bool,
+        cursor: &str,
+        top_chrome: &str,
+        bottom_chrome: &str,
+        account_line: &str,
+    ) -> TuiSnapshot {
+        let choice_lines = if select_yes {
+            "\x1b[0;7m> Yes, I trust this folder\x1b[0m\r\n  No, exit"
         } else {
-            "\x1b[H\x1b[2JAccessing workspace:\r\n\r\n/tmp/ws/agent_a\r\n\r\n\
-             Do you trust the contents of this project?\r\n\r\n\
-             Antigravity CLI requires permission to read, edit, and execute files here.\r\n\r\n\
-             > Yes, I trust this folder\r\n\x1b[0;7m  No, exit\x1b[0m\r\n\r\n  \
-             ↑/↓ Navigate · enter Confirm\r\n\x1b[10;3H\x1b[?9001l"
+            "> Yes, I trust this folder\r\n\x1b[0;7m  No, exit\x1b[0m"
         };
+        let mut raw_vt = String::from("\x1b[H\x1b[2J");
+        if !account_line.is_empty() {
+            raw_vt.push_str(account_line);
+            raw_vt.push_str("\r\n");
+        }
+        if !top_chrome.is_empty() {
+            raw_vt.push_str(top_chrome);
+            raw_vt.push_str("\r\n");
+        }
+        raw_vt.push_str("Accessing workspace:\r\n\r\n/tmp/ws/agent_a\r\n\r\n");
+        raw_vt.push_str("Do you trust the contents of this project?\r\n\r\n");
+        raw_vt.push_str(
+            "Antigravity CLI requires permission to read, edit, and execute files here.\r\n\r\n",
+        );
+        raw_vt.push_str(choice_lines);
+        raw_vt.push_str("\r\n\r\n  ↑/↓ Navigate · enter Confirm");
+        if !bottom_chrome.is_empty() {
+            raw_vt.push_str("\r\n");
+            raw_vt.push_str(bottom_chrome);
+        }
+        raw_vt.push_str(cursor);
+        raw_vt.push_str("\x1b[?9001l");
         TuiSnapshot::from_styled_vt(
             RawStyledSnapshot {
                 address: "t1",
@@ -1237,7 +1536,7 @@ mod tests {
                 rows: 40,
                 live_state: TerminalLiveState::Live { pid: Some(101) },
                 title: None,
-                raw_vt,
+                raw_vt: &raw_vt,
             },
             SnapshotObservation {
                 agent: Some("agy".to_string()),
@@ -1248,55 +1547,316 @@ mod tests {
         )
     }
 
-    #[test]
-    fn decide_snapshots_rejects_guard_drift_and_fidelity_downgrade() {
-        let snap_yes = styled_trust_snapshot(true);
-        let snap_no_hl = styled_trust_snapshot(false);
-        assert_eq!(snap_yes.plain_lines(), snap_no_hl.plain_lines());
-        assert_ne!(snap_yes.guard(), snap_no_hl.guard());
-
-        assert_eq!(
-            decide_snapshots("s", "agy", &workspace(), &snap_yes, &snap_no_hl),
-            Decision::Nothing("screen guard changed between reads")
-        );
-
-        let plain = plain_snapshot(TRUST, Some(&blocked("trust_prompt")));
-        assert_eq!(
-            decide_snapshots("s", "agy", &workspace(), &snap_yes, &plain),
-            Decision::Nothing("snapshot fidelity changed between reads")
-        );
-
-        let decided = decide_snapshots("s", "agy", &workspace(), &snap_yes, &snap_yes);
-        assert!(matches!(
-            decided,
-            Decision::Answer {
-                keys,
-                expected_guard: Some(guard),
-                ..
-            } if keys == KeyChordSequence::single(KeyChord::from(NamedKey::Enter))
-                && guard == snap_yes.guard()
-        ));
+    fn styled_trust_snapshot(select_yes: bool) -> TuiSnapshot {
+        let cursor = if select_yes {
+            "\x1b[9;3H"
+        } else {
+            "\x1b[10;3H"
+        };
+        styled_trust_with_chrome(select_yes, cursor, "", "", "")
     }
 
     #[test]
-    fn resolver_enforces_pre_submit_screen_guard_cas() {
-        let snap = styled_trust_snapshot(true);
+    fn spinner_timer_and_cursor_jitter_still_answer_cleanly() {
+        let r1 = styled_trust_with_chrome(
+            true,
+            "\x1b[1;5H",
+            "⠋ Thinking... 1.0s",
+            "elapsed 1s · tokens 10",
+            "",
+        );
+        let r2 = styled_trust_with_chrome(
+            true,
+            "\x1b[2;9H",
+            "⠙ Thinking... 1.5s",
+            "elapsed 2s · tokens 12",
+            "",
+        );
+        let r3 = styled_trust_with_chrome(
+            true,
+            "\x1b[3;14H",
+            "⠹ Thinking... 2.0s",
+            "elapsed 3s · tokens 15",
+            "",
+        );
+        assert_ne!(r1.guard(), r2.guard());
+        assert_ne!(r2.guard(), r3.guard());
 
-        let aborted = Fake::new(vec![live("session_a", false)], TRUST);
-        *aborted.styled_sequence.borrow_mut() = vec![snap.clone(), snap.clone()];
-        aborted.guard_ok.set(false);
-        let lines = Resolver::new(Mode::All).step(&aborted).expect("step");
-        assert!(lines.is_empty(), "{lines:?}");
+        let decided = decide_snapshots("session_a", "agy", &workspace(), &r1, &r2);
+        assert!(matches!(
+            decided,
+            Decision::Answer {
+                require_styled: true,
+                ..
+            }
+        ));
+
+        let world = Fake::new(vec![live("session_a", false)], TRUST);
+        world.push_reads(
+            "exec_session_a",
+            vec![
+                Ok(CapturedSnapshot::ok(r1)),
+                Ok(CapturedSnapshot::ok(r2)),
+                Ok(CapturedSnapshot::ok(r3)),
+            ],
+        );
+        let lines = Resolver::new(Mode::All).step(&world).expect("step");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("answered"), "{lines:?}");
+        assert_eq!(world.keys().len(), 1);
+    }
+
+    #[test]
+    fn option_change_reverse_video_shift_and_fidelity_drop_are_intercepted_and_logged() {
+        let snap_yes = styled_trust_snapshot(true);
+        let snap_no_hl = styled_trust_snapshot(false);
+        assert_eq!(snap_yes.plain_lines(), snap_no_hl.plain_lines());
+
+        let drifted = decide_snapshots("session_a", "agy", &workspace(), &snap_yes, &snap_no_hl);
         assert!(
-            aborted.keys().is_empty(),
-            "stale/unobservable pre-submit guard must abort submit"
+            matches!(drifted, Decision::Drifted { ref why, .. } if why.contains("selection moved")),
+            "{drifted:?}"
         );
 
-        let passed = Fake::new(vec![live("session_a", false)], TRUST);
-        *passed.styled_sequence.borrow_mut() = vec![snap.clone(), snap];
-        passed.guard_ok.set(true);
-        let lines = Resolver::new(Mode::All).step(&passed).expect("step");
+        let plain = plain_snapshot(TRUST, Some(&blocked("trust_prompt")));
+        let downgraded = decide_snapshots("session_a", "agy", &workspace(), &snap_yes, &plain);
+        assert!(
+            matches!(downgraded, Decision::Drifted { ref why, .. } if why.contains("fidelity")),
+            "{downgraded:?}"
+        );
+
+        // Option text mutation between reads is intercepted & logged cleanly.
+        let mutated_text = TRUST.replace("/tmp/ws/agent_a", "/tmp/ws/other_dir");
+        let mutated_snap = plain_snapshot(&mutated_text, Some(&blocked("trust_prompt")));
+        let plain_yes = plain_snapshot(TRUST, Some(&blocked("trust_prompt")));
+        assert!(matches!(
+            decide_snapshots("session_a", "agy", &workspace(), &plain_yes, &mutated_snap),
+            Decision::Drifted { .. }
+        ));
+
+        // Pre-submit SGR highlight shift between Read 2 and Read 3 aborts submit & logs once.
+        let world = Fake::new(vec![live("session_a", false)], TRUST);
+        world.push_reads(
+            "exec_session_a",
+            vec![
+                Ok(CapturedSnapshot::ok(snap_yes.clone())),
+                Ok(CapturedSnapshot::ok(snap_yes)),
+                Ok(CapturedSnapshot::ok(snap_no_hl)),
+            ],
+        );
+        let lines = Resolver::new(Mode::All).step(&world).expect("step");
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(passed.keys().len(), 1);
+        assert!(lines[0].contains("aborted"), "{lines:?}");
+        assert!(world.keys().is_empty());
+    }
+
+    #[test]
+    fn agy_account_masking_matches_across_styled_vt_and_plain_text_fallback() {
+        let banner = "▀▀▀▀▀▀ alice@example.invalid (Pro)";
+        let styled = styled_trust_with_chrome(true, "\x1b[9;3H", "", "", banner);
+        let masked_plain =
+            spawn_core::driver::excerpt_for(Some("agy"), &format!("{banner}\n{TRUST}"));
+        let plain = plain_snapshot(&masked_plain, Some(&blocked("trust_prompt")));
+
+        let id_styled =
+            extract_dialog_identity("session_a", "agy", &styled).expect("styled dialog identity");
+        let id_plain =
+            extract_dialog_identity("session_a", "agy", &plain).expect("plain dialog identity");
+        assert_eq!(id_styled.dialog_id, id_plain.dialog_id);
+        assert_eq!(id_styled.choices, id_plain.choices);
+        assert_eq!(id_styled.selected, id_plain.selected);
+    }
+
+    #[test]
+    fn capture_and_presubmit_errors_log_and_do_not_abort_remaining_executions() {
+        let snap = styled_trust_snapshot(true);
+        let live_a = live("session_a", false);
+        let live_b = live("session_b", false);
+        let world = Fake::new(vec![live_a.clone(), live_b.clone()], TRUST);
+        world.push_reads(
+            "exec_session_a",
+            vec![
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Err("transient read failure".to_string()),
+            ],
+        );
+        world.push_reads(
+            "exec_session_b",
+            vec![
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Ok(CapturedSnapshot::ok(snap.clone())),
+            ],
+        );
+
+        let lines = Resolver::new(Mode::All)
+            .step(&world)
+            .expect("step must not abort");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("session_a") && lines[0].contains("aborted"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("session_b") && lines[1].contains("answered"),
+            "{lines:?}"
+        );
+        assert_eq!(world.keys().len(), 1);
+        assert!(world.keys()[0].starts_with("resolve:exec_session_b:"));
+
+        // Read-1 capture error logs once cleanly and still processes remaining executions.
+        let read1_world = Fake::new(vec![live_a, live_b], TRUST);
+        read1_world.push_reads(
+            "exec_session_a",
+            vec![Err("socket unreachable".to_string())],
+        );
+        read1_world.push_reads(
+            "exec_session_b",
+            vec![
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Ok(CapturedSnapshot::ok(snap.clone())),
+                Ok(CapturedSnapshot::ok(snap)),
+            ],
+        );
+        let r1_lines = Resolver::new(Mode::All)
+            .step(&read1_world)
+            .expect("read1 error must not abort");
+        assert_eq!(r1_lines.len(), 2, "{r1_lines:?}");
+        assert!(
+            r1_lines[0].contains("could not capture screen"),
+            "{r1_lines:?}"
+        );
+        assert!(r1_lines[1].contains("answered"), "{r1_lines:?}");
+    }
+
+    struct ErrSnapshotHost(AgentReading);
+
+    impl TerminalHost for ErrSnapshotHost {
+        fn start(&self, _launch: &spawn_core::port::Launch) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn stage_text(
+            &self,
+            _t: &TerminalName,
+            _w: &WorkspaceId,
+            _x: &str,
+        ) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn submit_staged(&self, _t: &TerminalName, _w: &WorkspaceId) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn send_keys(
+            &self,
+            _t: &TerminalName,
+            _w: &WorkspaceId,
+            _k: &[&str],
+        ) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn is_alive(&self, _t: &TerminalName, _w: &WorkspaceId) -> Result<bool, TerminalError> {
+            Ok(true)
+        }
+        fn capture_tail(
+            &self,
+            _t: &TerminalName,
+            _w: &WorkspaceId,
+            _l: usize,
+        ) -> Result<String, TerminalError> {
+            Ok(TRUST.to_string())
+        }
+        fn capture_snapshot(
+            &self,
+            _t: &TerminalName,
+            _w: &WorkspaceId,
+        ) -> Result<Option<TuiSnapshot>, TerminalError> {
+            Err(TerminalError("herdr-core socket unreachable".to_string()))
+        }
+        fn read_from(
+            &self,
+            _w: &WorkspaceId,
+            _p: &str,
+            _o: u64,
+        ) -> Result<Option<Vec<u8>>, TerminalError> {
+            Ok(None)
+        }
+        fn write_new(&self, _w: &WorkspaceId, _p: &str, _b: &[u8]) -> Result<bool, TerminalError> {
+            Ok(false)
+        }
+        fn terminate(&self, _t: &TerminalName, _w: &WorkspaceId) -> Result<(), TerminalError> {
+            Ok(())
+        }
+        fn agent(
+            &self,
+            _t: &TerminalName,
+            _w: &WorkspaceId,
+        ) -> Result<Option<AgentReading>, TerminalError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn non_herdr_core_host_and_snapshot_error_fallback_behave_safely() {
+        use std::os::unix::fs::PermissionsExt;
+        static LEGACY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = LEGACY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::path::Path::new("/tmp").join(format!("res-leg-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hc_dir = dir.join("herdr-core");
+        std::fs::create_dir_all(&hc_dir).expect("create mock hc runtime");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        let listener =
+            std::os::unix::net::UnixListener::bind(hc_dir.join("test-legacy.sock")).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let herdr = spawn_host::HerdrHost::on_session(
+            "herdr",
+            "test-legacy",
+            spawn_host::TerminalHostEnv {
+                xdg_runtime_dir: Some(dir.clone()),
+                ..spawn_host::TerminalHostEnv::default()
+            },
+        )
+        .expect("herdr");
+        let host = spawn_host::LocalTerminalHost::Herdr(herdr);
+        let term = TerminalName::new("spawn-exec_1").expect("term");
+        let ws = workspace();
+        let cap = capture_host_snapshot(&host, &term, &ws, || Ok(TRUST.to_string()))
+            .expect("legacy fallback");
+        assert!(cap.fallback_warning.is_none());
+        assert!(cap.snapshot.plain_text().contains("Do you trust"));
+        assert!(matches!(
+            listener.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Snapshot error must fall back cleanly with warning and Resolver::step must log it + answer.
+        let err_host = ErrSnapshotHost(blocked("trust_prompt"));
+        let r1 = capture_host_snapshot(&err_host, &term, &ws, || Ok(TRUST.to_string()))
+            .expect("fallback on err");
+        let r2 = capture_host_snapshot(&err_host, &term, &ws, || Ok(TRUST.to_string()))
+            .expect("fallback on err");
+        let r3 = capture_host_snapshot(&err_host, &term, &ws, || Ok(TRUST.to_string()))
+            .expect("fallback on err");
+        assert!(
+            r1.fallback_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("unreachable"))
+        );
+
+        let world = Fake::new(vec![live("session_a", false)], TRUST);
+        world.push_reads("exec_session_a", vec![Ok(r1), Ok(r2), Ok(r3)]);
+        let lines = Resolver::new(Mode::All).step(&world).expect("step");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("fell back") && l.contains("unreachable")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("answered")), "{lines:?}");
+        assert_eq!(world.keys().len(), 1);
     }
 }

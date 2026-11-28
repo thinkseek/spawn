@@ -1226,6 +1226,25 @@ impl TuiSnapshot {
         self.plain_lines.join("\n")
     }
 
+    /// Plain-text lines (trimmed) that carried reverse-video SGR styling in
+    /// this snapshot (`StyledVt` fidelity only; empty for `PlainTextOnly`).
+    pub fn highlighted_lines(&self) -> Vec<String> {
+        let SnapshotFidelity::StyledVt { styled_lines, .. } = &self.fidelity else {
+            return Vec::new();
+        };
+        let mut inverse = false;
+        styled_lines
+            .iter()
+            .filter_map(|raw_line| {
+                if !line_has_reverse_video_text(raw_line, &mut inverse) {
+                    return None;
+                }
+                let clean = clean_plain_line(raw_line).trim().to_string();
+                (!clean.is_empty()).then_some(clean)
+            })
+            .collect()
+    }
+
     /// First selected choice reported by this snapshot, if any.
     pub fn selected_choice(&self) -> Option<&TuiChoice> {
         self.choices.iter().find(|choice| choice.selected)
@@ -2639,5 +2658,60 @@ mod tests {
         assert_eq!(reading.status, AgentStatus::Blocked);
         assert_eq!(reading.rule.as_deref(), Some("permission_prompt"));
         assert!(reading.blocker_visible);
+    }
+
+    #[test]
+    fn highlighted_lines_tracks_unnumbered_reverse_video_and_ignores_plain_text() {
+        let trust_vt = |select_yes: bool| {
+            if select_yes {
+                "\x1b[H\x1b[2JDo you trust?\r\n\x1b[0;7m  Yes, I trust this folder\x1b[0m\r\n  No, exit\r\n\x1b[?9001l"
+            } else {
+                "\x1b[H\x1b[2JDo you trust?\r\n  Yes, I trust this folder\r\n\x1b[0;7m  No, exit\x1b[0m\r\n\x1b[?9001l"
+            }
+        };
+        let styled_yes = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 40,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: trust_vt(true),
+            },
+            SnapshotObservation::default(),
+        );
+        let styled_no = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 40,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: trust_vt(false),
+            },
+            SnapshotObservation::default(),
+        );
+        assert_eq!(
+            styled_yes.highlighted_lines(),
+            vec!["Yes, I trust this folder"]
+        );
+        assert_eq!(styled_no.highlighted_lines(), vec!["No, exit"]);
+
+        let plain = TuiSnapshot::from_plain_text(RawPlainSnapshot {
+            address: "t1",
+            cols: 120,
+            rows: 40,
+            live_state: TerminalLiveState::Live { pid: Some(7) },
+            how: "screen",
+            complete: true,
+            why: None,
+            title: None,
+            raw_text: "Do you trust?\n> Yes, I trust this folder\n  No, exit\n",
+            agent: None,
+            agent_status: AgentStatus::Unknown,
+            rule: None,
+            blocker_visible: false,
+        });
+        assert!(plain.highlighted_lines().is_empty());
     }
 }
