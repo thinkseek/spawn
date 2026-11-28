@@ -2038,8 +2038,8 @@ it per execution and prices it (objective 041;
 The Bridge stays the single state machine of every execution. What an engine
 does comes from its transcript, which the Bridge follows, and from its pane,
 which the engine's driver reads (`AgentDriver::read_screen`). On the Herdr
-terminal host (the only supported backend: unset or `SPAWN_TERMINAL_BACKEND=herdr`,
-defaulting to embedded `spawn-hc` via `SPAWN_HERDR_MODE=core`, or `legacy` for external `herdr`; `tmux` has been removed and is explicitly refused) a second witness is available: Herdr
+terminal host (the only supported backend: unset or `SPAWN_TERMINAL_BACKEND=herdr`
+using embedded `spawn-hc` via `HerdrCoreHost`; legacy external `herdr` and `tmux` have been removed and are explicitly refused) a second witness is available: Herdr
 detects the agent a pane runs and reads its state with rules of its own (its
 agent manifests; in `spawn-hc` mode, `herdr_witness` provides the host-side reading).
 That reading is a **second witness** (`TerminalHost::agent`, an `AgentReading`). It never takes over. A test host
@@ -2181,7 +2181,7 @@ transcript archive's mask roots.
 
 **Sandbox and deploy.** The gate's `bwrap` sandbox binds `spawn-hc` or legacy `herdr` from the host when present (`SPAWN_REQUIRE_HERDR=1`).
 Running agy in the fleet needs, on the host:
-- embedded `spawn-hc` (default `SPAWN_HERDR_MODE=core`, with host-side `herdr_witness`) or legacy `herdr` 0.9.5 (protocol 22, `SPAWN_HERDR_MODE=legacy`) with its antigravity-cli integration installed;
+- embedded `spawn-hc` (`HerdrCoreHost` + `HerdrPool`, with host-side `herdr_witness`);
 - agy logged in;
 - `SPAWN_TERMINAL_BACKEND=herdr` (or unset; `tmux` is removed and explicitly refused), `SPAWN_ENGINES=claude,agy` and
   `SPAWN_AGY_MODEL` in the loop's environment.

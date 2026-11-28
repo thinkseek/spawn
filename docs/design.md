@@ -109,7 +109,7 @@ Session 与 Agent 一一对应：一个 Agent 只有一个 Session，一个 Sess
 | | `finish(claimed, outcome)` | 记录结果并写 `command.finished` |
 | `WorkspaceStore` | `ensure_branch(branch, from)`、`mount`、`commit`、`unmount` | 工作区的四个动作；`ensure_branch` 返回 `Existing` 或 `Created(Fork)`，新分支建在 `from`（另一个 agent 的分支头或完整 commit id，`ForkFrom::parse` 校验）或基线，已有分支忽略 `from`；`commit` 返回 `Created(CommitId)` 或 `Unchanged` |
 | | `merge_base(workspace)` | 把基线（源的 `main`）合进已挂载、处于两轮之间空闲的工作区的分支（Bridge 不调用；集成器判 `conflict` 时、调度器给活着的 worker 键入任务前调用，见 spawn-cli 的 `main_merge`）：`Current`、`Merged{commit,files}` 或 `Conflicted{files,marked}`；内容冲突把带冲突标记的合并写进目录（`marked`），等标记解决后的 checkpoint 提交合并；目录与分支不符、或标记表达不了的冲突什么都不改。默认实现返回 `Current`（内存实现可配置结果） |
-| `TerminalHost` | `start`、`stage_text`、`submit_staged`、`submit_text`、`send_keys`、`is_alive`、`runner`、`capture_tail`、`read_from`、`write_new`、`terminate`、`terminate_waits` | 终端生命周期、两阶段输入（`stage_text` / `submit_staged`）、屏尾读取与读写引擎文件（`write_new` 只建不改：路径上已有东西时返回 false，文件整体出现或不出现；`terminate_waits` 为真的实现（`HerdrCoreHost` / `HerdrHost` / `HerdrPool`）其 `terminate` 交由后台线程等待进程退出，不占串行循环）；`start` 之后每个方法都再传一次 `WorkspaceId`，实现层不在进程间保存状态 |
+| `TerminalHost` | `start`、`stage_text`、`submit_staged`、`submit_text`、`send_keys`、`is_alive`、`runner`、`capture_tail`、`read_from`、`write_new`、`terminate`、`terminate_waits` | 终端生命周期、两阶段输入（`stage_text` / `submit_staged`）、屏尾读取与读写引擎文件（`write_new` 只建不改：路径上已有东西时返回 false，文件整体出现或不出现；`terminate_waits` 为真的实现（`HerdrCoreHost` / `HerdrPool`）其 `terminate` 交由后台线程等待进程退出，不占串行循环）；`start` 之后每个方法都再传一次 `WorkspaceId`，实现层不在进程间保存状态 |
 | `TranscriptArchive` | `copies`、`read`、`append(copy, at, bytes)`、`put_progress`、`progress` | 原生会话记录的存档（见 [storage.md](./storage.md#the-transcript-archive)）：每个 agent 的每个原生会话有编号的副本，副本只增长，`at` 不等于副本当前长度的追加被拒，已存的字节从不改写；每个原生会话一条进度记录（归档到哪、何时读过、缺的第一行的时间），本地实现在 `<root>/.transcripts`，进度记录在 `<root>/.transcripts-progress` |
 
 错误类型：
@@ -182,7 +182,7 @@ checkpoint 规则：工作区有改动才 commit，成功后写 `artifact.commit
 
 每会话一个活跃执行由日志保证，不只靠 Bridge 的内存：`Start`/`Resume` 先追上日志再查内存，日志的追加再查一次（`spawn_append_trusted`，内存实现同样）：会话最近一次执行还没有 Bridge 写的结束时拒绝 `execution.started`。被拒的启动以日志给的原因失败，卸载自己刚挂的工作区（那正是另一个执行的工作区时不卸载），不启动终端。runner 的退出报告不算结束；丢失的执行由下一个 tick 写 `execution.ended`（cause `lost`）后，会话即可再启动或恢复。
 
-“丢失”指没有 Bridge 自己启动的 runner 在跑它（issue #15）：`TerminalHost::runner` 回答 `Running`（终端活着，且由本主机的启动拉起：`HerdrCoreHost` / `HerdrHost` 结合守护进程终端列表、宿主机私有记录与启动命令行中的环境文件名 `spawn-launch-<终端>-` 核验归属）、`Gone`（终端不在）或 `Untracked`（终端在，但不托管那个 runner：窗格已死，或重启后同会话里未关联当前启动记录与 leader PID）。只有 `Running` 算在运行；其余先再读一次退出文件，没有就按 `lost` 结束，`evidence` 记下主机所见。`Start`、`Resume`、`Input` 动手前先处理会话里这样的执行（`Bridge::settle`，走正常的结束流程），而不是因为它失败、等以后的 tick：start/resume 接着做，input 失败一次（需要运行中的引擎），之后照常 resume；`Stop` 写下日志在等的结束（`stopped`，同样带 evidence）。Bridge 的视图只随折叠日志改变（它写的结束被读回后，执行才离开视图）；视图里会话没有执行时，命令向日志查询（`EventLog::open_execution`，与守卫同一规则：最近一次 `execution.started` 之后没有 Bridge 写的结束），查到就重新跟踪并警告。重启时，视图没读到其启动、但日志仍认为未结束的执行所用的挂载不算孤儿，不卸载。不受跟踪的引擎从不被静默收编：它被结束，终端被杀。
+“丢失”指没有 Bridge 自己启动的 runner 在跑它（issue #15）：`TerminalHost::runner` 回答 `Running`（终端活着，且由本主机的启动拉起：`HerdrCoreHost` 结合守护进程终端列表、宿主机私有记录与启动命令行中的环境文件名 `spawn-launch-<终端>-` 核验归属）、`Gone`（终端不在）或 `Untracked`（终端在，但不托管那个 runner：窗格已死，或重启后同会话里未关联当前启动记录与 leader PID）。只有 `Running` 算在运行；其余先再读一次退出文件，没有就按 `lost` 结束，`evidence` 记下主机所见。`Start`、`Resume`、`Input` 动手前先处理会话里这样的执行（`Bridge::settle`，走正常的结束流程），而不是因为它失败、等以后的 tick：start/resume 接着做，input 失败一次（需要运行中的引擎），之后照常 resume；`Stop` 写下日志在等的结束（`stopped`，同样带 evidence）。Bridge 的视图只随折叠日志改变（它写的结束被读回后，执行才离开视图）；视图里会话没有执行时，命令向日志查询（`EventLog::open_execution`，与守卫同一规则：最近一次 `execution.started` 之后没有 Bridge 写的结束），查到就重新跟踪并警告。重启时，视图没读到其启动、但日志仍认为未结束的执行所用的挂载不算孤儿，不卸载。不受跟踪的引擎从不被静默收编：它被结束，终端被杀。
 
 恢复：每次 `spawn tick` 是新进程，从位置 0 折叠全部事件得到活跃执行、原生会话 id 与待提交的 checkpoint。`Resume` 复用最新原生会话 id，新开 Execution 与 mount，优先 `--resume`；逻辑 Session 不变。
 
@@ -295,8 +295,8 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 
 | 部件 / 模式 | 要点 |
 | --- | --- |
-| 默认嵌入式 `herdr-core`（`HerdrCoreHost` + `spawn-hc`） | 默认 `SPAWN_HERDR_MODE=core` 驱动同级二进制 `spawn-hc`（独立进程外守护进程，UDS JSON-RPC 2.0，校验 `EXPECTED_GENERATION = 1`），宿主机侧 `herdr_witness` 检测 agent 状态；`spawn-hc serve` / `hold` 脱离 `spawn-loop` 存活 |
-| 分片与 legacy 模式 | `SPAWN_HERDR_SHARDS=1..=64`（`HerdrPool` 按终端名确定性路由到 `<session>-s0..N`）；显式 `SPAWN_HERDR_MODE=legacy` 使用外置 `herdr 0.9.5`（protocol 22 + `MANIFESTS` 钉死） |
+| 唯一嵌入式 `herdr-core`（`HerdrCoreHost` + `spawn-hc`） | 仅支持嵌入式模式（`SPAWN_HERDR_MODE=core`/未设）驱动同级二进制 `spawn-hc`（独立进程外守护进程，UDS JSON-RPC 2.0，校验 `EXPECTED_GENERATION = 1`），宿主机侧 `herdr_witness` 检测 agent 状态；`spawn-hc serve` / `hold` 脱离 `spawn-loop` 存活 |
+| 分片与已退役模式 | `SPAWN_HERDR_SHARDS=1..=64`（`HerdrPool` 按终端名确定性路由到 `<session>-s0..N`）；legacy 外置 `herdr`（`SPAWN_HERDR_MODE=legacy`）已在 `AR-4B2` 退役并显式拒绝 |
 | 两阶段输入与生命周期 | `stage_text`（暂存未打字前失败可安全重试）+ `submit_staged`（真按 Enter）、`send_keys`、`capture_tail`、`terminate`（`terminate_waits() == true`，交由后台线程 wait 进程组退出）；共享进程与私钥文件辅助在 `terminal_support` |
 | 沙箱视图（`engine_view`） | `BwrapView`（默认）与容器运行时专用的 `ContainerView`（`SPAWN_ENGINE_VIEW=container`，裸宿主机 fail-closed、`bwrap` 缺失绝不静默降级）；默认 `SPAWN_SANDBOX_INHERIT_HOST=auto`（`[sandbox].inherit_host = "auto"`）安全只读继承宿主工具链 |
 

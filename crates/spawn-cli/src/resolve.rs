@@ -316,7 +316,32 @@ fn selected_choice_label(
         return Some(matched_hl.join("\n"));
     }
     if choices.is_empty() && !highlighted.is_empty() {
-        return Some(normalized(&highlighted.join("\n")));
+        let dialog_lines: Vec<String> = snapshot
+            .dialog_plain_lines()
+            .into_iter()
+            .map(normalized)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let fallback_lines: Vec<String> = text
+            .lines()
+            .map(normalized)
+            .filter(|line| !line.is_empty() && !spawn_core::tui::is_status_chrome_line(line))
+            .collect();
+        let anchored: &[String] = if dialog_lines.is_empty() {
+            anchored_bottom_lines("", &fallback_lines)
+        } else {
+            &dialog_lines
+        };
+        let filtered: Vec<String> = highlighted
+            .into_iter()
+            .filter(|line| {
+                !spawn_core::tui::is_status_chrome_line(line)
+                    && anchored.contains(&normalized(line))
+            })
+            .collect();
+        if !filtered.is_empty() {
+            return Some(normalized(&filtered.join("\n")));
+        }
     }
     if let Some(selected) = snapshot.selected_choice() {
         let norm = strip_choice_prefix(&selected.label);
@@ -1730,9 +1755,12 @@ mod tests {
         assert!(r1_lines[1].contains("answered"), "{r1_lines:?}");
     }
 
-    struct ErrSnapshotHost(AgentReading);
+    struct StubSnapshotHost {
+        reading: AgentReading,
+        snapshot_err: Option<&'static str>,
+    }
 
-    impl TerminalHost for ErrSnapshotHost {
+    impl TerminalHost for StubSnapshotHost {
         fn start(&self, _launch: &spawn_core::port::Launch) -> Result<(), TerminalError> {
             Ok(())
         }
@@ -1771,7 +1799,10 @@ mod tests {
             _t: &TerminalName,
             _w: &WorkspaceId,
         ) -> Result<Option<TuiSnapshot>, TerminalError> {
-            Err(TerminalError("herdr-core socket unreachable".to_string()))
+            if let Some(err) = self.snapshot_err {
+                return Err(TerminalError(err.to_string()));
+            }
+            Ok(None)
         }
         fn read_from(
             &self,
@@ -1792,49 +1823,30 @@ mod tests {
             _t: &TerminalName,
             _w: &WorkspaceId,
         ) -> Result<Option<AgentReading>, TerminalError> {
-            Ok(Some(self.0.clone()))
+            Ok(Some(self.reading.clone()))
         }
     }
 
     #[test]
     fn non_herdr_core_host_and_snapshot_error_fallback_behave_safely() {
-        use std::os::unix::fs::PermissionsExt;
-        static LEGACY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = LEGACY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::path::Path::new("/tmp").join(format!("res-leg-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let hc_dir = dir.join("herdr-core");
-        std::fs::create_dir_all(&hc_dir).expect("create mock hc runtime");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("0700");
-        let listener =
-            std::os::unix::net::UnixListener::bind(hc_dir.join("test-legacy.sock")).expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
-
-        let herdr = spawn_host::HerdrHost::on_session(
-            "herdr",
-            "test-legacy",
-            spawn_host::TerminalHostEnv {
-                xdg_runtime_dir: Some(dir.clone()),
-                ..spawn_host::TerminalHostEnv::default()
-            },
-        )
-        .expect("herdr");
-        let host = spawn_host::LocalTerminalHost::Herdr(herdr);
-        let term = TerminalName::new("spawn-exec_1").expect("term");
+        let term = TerminalName::new("spawn-exec_1").expect("terminal");
         let ws = workspace();
-        let cap = capture_host_snapshot(&host, &term, &ws, || Ok(TRUST.to_string()))
-            .expect("legacy fallback");
+
+        // Host returning `Ok(None)` from `capture_snapshot` falls back to `capture_tail` cleanly.
+        let none_host = StubSnapshotHost {
+            reading: blocked("trust_prompt"),
+            snapshot_err: None,
+        };
+        let cap = capture_host_snapshot(&none_host, &term, &ws, || Ok(TRUST.to_string()))
+            .expect("none snapshot fallback");
         assert!(cap.fallback_warning.is_none());
         assert!(cap.snapshot.plain_text().contains("Do you trust"));
-        assert!(matches!(
-            listener.accept(),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ));
-        drop(listener);
-        let _ = std::fs::remove_dir_all(&dir);
 
         // Snapshot error must fall back cleanly with warning and Resolver::step must log it + answer.
-        let err_host = ErrSnapshotHost(blocked("trust_prompt"));
+        let err_host = StubSnapshotHost {
+            reading: blocked("trust_prompt"),
+            snapshot_err: Some("herdr-core socket unreachable"),
+        };
         let r1 = capture_host_snapshot(&err_host, &term, &ws, || Ok(TRUST.to_string()))
             .expect("fallback on err");
         let r2 = capture_host_snapshot(&err_host, &term, &ws, || Ok(TRUST.to_string()))
@@ -1858,5 +1870,119 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.contains("answered")), "{lines:?}");
         assert_eq!(world.keys().len(), 1);
+    }
+
+    fn styled_test_snapshot(raw_vt: &str) -> TuiSnapshot {
+        TuiSnapshot::from_styled_vt(
+            spawn_core::tui::RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 24,
+                live_state: spawn_core::tui::TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt,
+            },
+            spawn_core::tui::SnapshotObservation::default(),
+        )
+    }
+
+    #[test]
+    fn empty_choices_ignores_external_reverse_video_status_bar_but_tracks_dialog_highlight() {
+        // External reverse-video status bar + braille spinner must never masquerade as selection when choices is empty.
+        let external_only = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠋ Working (00:01) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
+        );
+        let external_only_tick = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             \x1b[0;7m [status] elapsed 00:19 \x1b[0m\r\n\x1b[?9001l",
+        );
+        assert!(external_only.choices().is_empty());
+        assert!(
+            external_only.dialog_guard().is_none() && external_only_tick.dialog_guard().is_none(),
+            "borderless snapshots must fail closed (dialog_guard() == None)"
+        );
+        assert_eq!(
+            super::selected_choice_label(None, &external_only, &external_only.plain_text(), &[]),
+            None
+        );
+        assert_eq!(
+            super::selected_choice_label(
+                None,
+                &external_only_tick,
+                &external_only_tick.plain_text(),
+                &[]
+            ),
+            None
+        );
+
+        // When an unnumbered dialog line itself carries reverse-video highlight inside the dialog
+        // window, keep that selection while still dropping outside reverse-video bars.
+        let with_dialog_hl = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             \x1b[0;7mYes, I trust this folder\x1b[0m\r\n\
+             No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
+        );
+        assert!(with_dialog_hl.choices().is_empty());
+        assert_eq!(
+            super::selected_choice_label(None, &with_dialog_hl, &with_dialog_hl.plain_text(), &[]),
+            Some("Yes, I trust this folder".to_string())
+        );
+    }
+
+    #[test]
+    fn bordered_empty_choices_dialog_guard_ignores_external_reverse_video_spinner_ticks() {
+        let bordered = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠋ Working (00:01) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             ────────────────────\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             ────────────────────\r\n\
+             \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
+        );
+        let bordered_tick = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             ────────────────────\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             ────────────────────\r\n\
+             \x1b[0;7m [status] elapsed 00:19 \x1b[0m\r\n\x1b[?9001l",
+        );
+        assert!(bordered.dialog_guard().is_some());
+        assert_eq!(
+            bordered.dialog_guard(),
+            bordered_tick.dialog_guard(),
+            "external reverse-video spinner/timer tick must preserve bordered dialog_guard"
+        );
     }
 }

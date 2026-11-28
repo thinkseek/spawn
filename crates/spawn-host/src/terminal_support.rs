@@ -10,9 +10,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use spawn_core::id::{TerminalName, WorkspaceId};
-use spawn_core::port::{LIST_DIRS_LIMIT, READ_LIMIT, TerminalError};
+use spawn_core::port::{LIST_DIRS_LIMIT, Launch, READ_LIMIT, TerminalError, TerminalServer};
 
-/// Environment inputs for terminal hosts ([`crate::HerdrHost`], [`crate::HerdrCoreHost`],
+/// Environment inputs for terminal hosts ([`crate::HerdrCoreHost`],
 /// [`crate::HerdrPool`]), injected at startup from the host configuration boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerminalHostEnv {
@@ -24,22 +24,17 @@ pub struct TerminalHostEnv {
     pub xdg_config_home: Option<PathBuf>,
     /// `$XDG_RUNTIME_DIR` override for sockets and terminal state records.
     pub xdg_runtime_dir: Option<PathBuf>,
-    /// Override for legacy `herdr` launch-clear timeout (`SPAWN_HERDR_LAUNCH_CLEAR_MS`).
-    pub launch_clear_limit: Option<Duration>,
     /// Parent environment variable keys matching controller scrub rules to strip from
     /// spawned terminal daemon child processes.
     pub scrubbed_env_keys: Vec<OsString>,
 }
 
 impl TerminalHostEnv {
-    /// Filter `keys` down to those matching [`crate::herdr::scrub`] rules so spawned
+    /// Filter `keys` down to those matching [`scrub`] rules so spawned
     /// terminal daemons never inherit controller secrets, `SPAWN_*`, `HERDR_*`, or `HC_*`.
     #[must_use]
     pub fn collect_scrubbed_keys(keys: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-        let mut out: Vec<OsString> = keys
-            .into_iter()
-            .filter(|name| crate::herdr::scrub(name))
-            .collect();
+        let mut out: Vec<OsString> = keys.into_iter().filter(|name| scrub(name)).collect();
         out.sort();
         out.dedup();
         out
@@ -68,14 +63,103 @@ pub(crate) fn remove_scrubbed_env(command: &mut Command, host_env: &TerminalHost
     }
 }
 
-/// Whether a variable of the controller's stays out of terminal hosts: every
-/// `SPAWN_*` setting (database logins, the serve token, repository and
-/// workspace root) and the secrets in [`SCRUBBED`]. A pane gets only what its
-/// launch passes explicitly; an agent that runs the black-box or e2e scripts
-/// in its pane must not reach the live fleet.
+/// Whether a variable of the controller's stays out of terminal hosts and
+/// spawned `herdr-core` processes: every `SPAWN_*` setting (database logins,
+/// the serve token, repository and workspace root), the secrets in
+/// [`SCRUBBED`], and every `HERDR_*` / `HC_*` variable. A pane gets only what
+/// its launch passes explicitly; an agent that runs the black-box or e2e
+/// scripts in its pane must not reach the live fleet or user session.
 pub(crate) fn scrub(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| name.starts_with("SPAWN_") || SCRUBBED.contains(&name))
+    name.to_str().is_some_and(|name| {
+        name.starts_with("SPAWN_")
+            || name.starts_with("HERDR_")
+            || name.starts_with("HC_")
+            || SCRUBBED.contains(&name)
+    })
+}
+
+/// Whether `name` may name Spawn's Herdr session: a plain word that is not
+/// Herdr's `default` session.
+pub(crate) fn valid_session(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "default"
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// Terminal clear sequence prepended to launch scripts so the line that ran
+/// the script is cleared before the engine starts drawing.
+const CLEAR_SCREEN: &str = "printf '\\033[H\\033[2J\\033[3J'\n";
+
+/// Builds the `/bin/sh` launch script for `launch`: clears the pane, exports
+/// `launch.environment`, unlinks itself, and `exec`s `launch.program`.
+pub(crate) fn launch_script(launch: &Launch) -> Result<String, TerminalError> {
+    let mut script = String::from(CLEAR_SCREEN);
+    script.push_str("set -a\n");
+    script.push_str(&environment_text(&launch.environment)?);
+    script.push_str("set +a\nrm -f -- \"$0\"\nexec ");
+    let mut words = vec![launch.program.clone()];
+    words.extend(launch.arguments.iter().cloned());
+    script.push_str(&spawn_core::shell::shell_join(&words));
+    script.push('\n');
+    Ok(script)
+}
+
+/// Whether a failed Unix socket connect indicates no daemon is listening there.
+pub(crate) fn no_listener(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// Verifies `path` is a directory accessible only to this user.
+pub(crate) fn private(path: &Path) -> Result<(), TerminalError> {
+    if crate::process::private_to_us(path) {
+        Ok(())
+    } else {
+        Err(TerminalError(format!(
+            "{} is not a directory only this user may enter",
+            path.display()
+        )))
+    }
+}
+
+/// Returns the peer daemon identity (`pid` and boot-relative `started_at_ms`)
+/// for a connected Unix stream belonging to this user.
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_server(stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    if peer.uid.as_raw() != crate::process::current_uid() {
+        return None;
+    }
+    let pid = u32::try_from(peer.pid.as_raw_nonzero().get()).ok()?;
+    Some(TerminalServer {
+        pid,
+        started_at_ms: started_at_ms(crate::process::start_time(pid)?)?,
+    })
+}
+
+/// Off Linux (`SO_PEERCRED` / `/proc`), the peer daemon cannot be authenticated.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<TerminalServer> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(ticks: u64) -> Option<i64> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot: i64 = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let after = i64::try_from(ticks.saturating_mul(1000) / hertz).ok()?;
+    boot.checked_mul(1000)?.checked_add(after)
 }
 
 /// How long [`spawn_core::port::TerminalHost::terminate`] waits for a killed
@@ -1088,6 +1172,29 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline && !stragglers_beneath(&elsewhere).is_empty() {
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_controllers_settings_and_herdr_s_own_stay_out_of_herdr() {
+        use std::ffi::OsStr;
+        for name in [
+            "SPAWN_DATABASE_URL",
+            "SPAWN_SERVE_TOKEN",
+            "SPAWN_HERDR_SESSION",
+            "SPAWN_HERDR_CORE_PROGRAM",
+            "PGPASSWORD",
+            "TYPESAFE_API_KEY",
+            "HERDR_SOCKET_PATH",
+            "HERDR_SESSION",
+            "HERDR_PANE_ID",
+            "HC_SOCKET",
+            "HC_SESSION",
+        ] {
+            assert!(super::scrub(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "LANG", "XDG_RUNTIME_DIR", "TERM"] {
+            assert!(!super::scrub(OsStr::new(name)), "{name}");
         }
     }
 }

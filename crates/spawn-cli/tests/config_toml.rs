@@ -375,9 +375,9 @@ fn build_full_config_fixture(dir: &Path) -> (SpawnConfig, PathBuf, PathBuf) {
 
     let toolchain_bin = dir.join("bin");
     fs::create_dir_all(&toolchain_bin).expect("bin dir");
-    let fake_herdr = toolchain_bin.join("herdr");
-    fs::write(&fake_herdr, "#!/bin/sh\nexit 0\n").expect("write fake herdr");
-    fs::set_permissions(&fake_herdr, fs::Permissions::from_mode(0o755)).expect("chmod herdr");
+    let fake_hc = toolchain_bin.join("spawn-hc");
+    fs::write(&fake_hc, "#!/bin/sh\nexit 0\n").expect("write fake spawn-hc");
+    fs::set_permissions(&fake_hc, fs::Permissions::from_mode(0o755)).expect("chmod spawn-hc");
 
     let data_dir = dir.join("instance-data");
     let toml = format!(
@@ -484,8 +484,8 @@ fn spawn_config_resolves_core_storage_terminal_and_network_env() {
     assert_eq!(resolved["SPAWN_HERDR_SESSION"], "spawn-alpha");
     assert_eq!(resolved["SPAWN_HERDR_SHARDS"], "16");
     assert_eq!(
-        resolved["SPAWN_HERDR_PROGRAM"],
-        toolchain_bin.join("herdr").display().to_string()
+        resolved["SPAWN_HERDR_CORE_PROGRAM"],
+        toolchain_bin.join("spawn-hc").display().to_string()
     );
     assert_eq!(
         resolved["PATH"],

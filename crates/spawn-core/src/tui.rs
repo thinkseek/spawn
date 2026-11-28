@@ -1298,6 +1298,116 @@ impl TuiSnapshot {
         ScreenGuard(self.snapshot_hash)
     }
 
+    /// Dialog-scoped optimistic pre-flight guard token (`StyledVt` fidelity with
+    /// complete top and bottom box borders only; `None` for `PlainTextOnly`,
+    /// borderless screens, or screens without an active enclosing border pair).
+    ///
+    /// Hashes 100% of the bordered dialog span (`top..=bottom` inclusive),
+    /// choices, selection highlight, `rule`, and `blocker_visible` state so
+    /// external spinner/timer/cursor churn does not trigger spurious guard
+    /// mismatches while any interior line, blank, command, or option shift
+    /// still aborts, and borderless screens fail closed to `FullScreen`.
+    pub fn dialog_guard(&self) -> Option<ScreenGuard> {
+        let styled_lines = self.styled_lines()?;
+        let (top, bottom) = self.bordered_dialog_span()?;
+        let indices: Vec<usize> = (top..=bottom).collect();
+        let base_idx = top;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        hash_str(&mut hash, "spawn_dialog_guard_v1");
+        hash_bytes(&mut hash, &[u8::from(self.blocker_visible)]);
+        hash_opt_str(&mut hash, self.rule.as_deref());
+        hash_u64(&mut hash, u64::try_from(indices.len()).unwrap_or(u64::MAX));
+        for &idx in &indices {
+            hash_u64(
+                &mut hash,
+                u64::try_from(idx.saturating_sub(base_idx)).unwrap_or(u64::MAX),
+            );
+            if let Some(styled) = styled_lines.get(idx) {
+                hash_str(&mut hash, styled);
+            }
+            if let Some(plain) = self.plain_lines.get(idx) {
+                hash_str(&mut hash, plain);
+            }
+        }
+        hash_u64(
+            &mut hash,
+            u64::try_from(self.choices.len()).unwrap_or(u64::MAX),
+        );
+        for choice in &self.choices {
+            hash_u64(
+                &mut hash,
+                u64::try_from(choice.line_index.saturating_sub(base_idx)).unwrap_or(u64::MAX),
+            );
+            hash_bytes(
+                &mut hash,
+                &[choice.index.unwrap_or(0), u8::from(choice.selected)],
+            );
+            hash_str(&mut hash, &choice.label);
+        }
+        Some(ScreenGuard(hash))
+    }
+
+    /// Anchored plain-text dialog lines excluding transient external chrome.
+    pub fn dialog_plain_lines(&self) -> Vec<&str> {
+        if let Some((top, bottom)) = self.bordered_dialog_span() {
+            return (top..=bottom)
+                .filter_map(|idx| self.plain_lines.get(idx).map(String::as_str))
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+        }
+        if let Some((anchor_start, anchor_end)) = self.dialog_anchors() {
+            let mut indices = collect_borderless_up(&self.plain_lines, anchor_start, 8);
+            for idx in anchor_start..=anchor_end {
+                if self
+                    .plain_lines
+                    .get(idx)
+                    .is_some_and(|line| !line.trim().is_empty())
+                {
+                    indices.push(idx);
+                }
+            }
+            indices.extend(collect_borderless_down(&self.plain_lines, anchor_end, 4));
+            return indices
+                .into_iter()
+                .filter_map(|idx| self.plain_lines.get(idx).map(String::as_str))
+                .collect();
+        }
+        if self.blocker_visible {
+            let non_chrome: Vec<usize> = self
+                .plain_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty() && !is_status_chrome_line(line))
+                .map(|(idx, _)| idx)
+                .collect();
+            let start = non_chrome.len().saturating_sub(8);
+            return non_chrome[start..]
+                .iter()
+                .filter_map(|&idx| self.plain_lines.get(idx).map(String::as_str))
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn dialog_anchors(&self) -> Option<(usize, usize)> {
+        let total = self.plain_lines.len();
+        if total == 0 {
+            return None;
+        }
+        if let (Some(min_c), Some(max_c)) = (
+            self.choices.iter().map(|c| c.line_index).min(),
+            self.choices.iter().map(|c| c.line_index).max(),
+        ) {
+            return Some((min_c.min(total - 1), max_c.min(total - 1)));
+        }
+        find_unnumbered_dialog_anchors(&self.plain_lines)
+    }
+
+    fn bordered_dialog_span(&self) -> Option<(usize, usize)> {
+        let (anchor_start, anchor_end) = self.dialog_anchors()?;
+        find_bordered_dialog_span(&self.plain_lines, anchor_start, anchor_end)
+    }
+
     /// Recomputes the canonical snapshot digest from this snapshot's fields.
     pub fn compute_hash(&self) -> u64 {
         hash_snapshot_parts(
@@ -1404,6 +1514,314 @@ fn clean_plain_line(raw: &str) -> String {
         .chars()
         .filter(|ch| !ch.is_control())
         .collect()
+}
+
+const ASCII_SPINNER_STATUS_VERBS: [&str; 9] = [
+    "thinking",
+    "working",
+    "running",
+    "loading",
+    "waiting",
+    "tokenizing",
+    "generating",
+    "reading",
+    "streaming",
+];
+
+const GLYPH_STATUS_VERBS: [&str; 14] = [
+    "thinking",
+    "working",
+    "running",
+    "loading",
+    "waiting",
+    "tokenizing",
+    "generating",
+    "streaming",
+    "brewing",
+    "churning",
+    "pondering",
+    "elapsed",
+    "status",
+    "timer",
+];
+
+const EXPLICIT_STATUS_PREFIXES: [&str; 22] = [
+    "status:",
+    "timer:",
+    "elapsed:",
+    "elapsed ",
+    "working (",
+    "working…",
+    "working...",
+    "thinking (",
+    "thinking…",
+    "thinking...",
+    "running (",
+    "running…",
+    "running...",
+    "loading (",
+    "loading…",
+    "loading...",
+    "waiting (",
+    "waiting…",
+    "waiting...",
+    "tokenizing (",
+    "generating (",
+    "streaming (",
+];
+
+fn starts_with_spinner_glyph(trimmed: &str) -> bool {
+    trimmed.chars().next().is_some_and(|ch| {
+        ('\u{2801}'..='\u{28ff}').contains(&ch)
+            || matches!(
+                ch,
+                '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵' | '⏳' | '⌛'
+            )
+    })
+}
+
+fn starts_with_status_word(text: &str, verbs: &[&str]) -> bool {
+    verbs.iter().any(|verb| {
+        text.strip_prefix(verb).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        })
+    })
+}
+
+fn starts_with_ascii_spinner_status(lower: &str) -> bool {
+    ['/', '|', '\\', '-'].into_iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && starts_with_status_word(rest.trim_start(), &ASCII_SPINNER_STATUS_VERBS)
+        })
+    })
+}
+
+/// Returns `true` when `raw` matches a transient spinner, elapsed-timer, or
+/// status chrome bar rather than interactive dialog text or options.
+pub fn is_status_chrome_line(raw: &str) -> bool {
+    let clean = clean_plain_line(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || parse_numbered_choice(trimmed).is_some() {
+        return false;
+    }
+    if starts_with_spinner_glyph(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("enter to confirm")
+        || lower.starts_with("yes, i trust")
+        || lower.starts_with("no, exit")
+    {
+        return false;
+    }
+    if starts_with_ascii_spinner_status(&lower)
+        || lower.starts_with("[status]")
+        || lower.starts_with("esc to cancel")
+        || lower.starts_with("esc to interrupt")
+    {
+        return true;
+    }
+    has_explicit_status_timer(&lower)
+}
+
+fn has_explicit_status_timer(lower: &str) -> bool {
+    let leading_tui_glyph = ['✻', '✶', '✳', '✢', '•', '⏺'].into_iter().any(|glyph| {
+        lower.strip_prefix(glyph).is_some_and(|rest| {
+            rest.starts_with(char::is_whitespace)
+                && starts_with_status_word(rest.trim_start(), &GLYPH_STATUS_VERBS)
+        })
+    });
+    let explicit_header = leading_tui_glyph
+        || EXPLICIT_STATUS_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+    if !explicit_header {
+        return false;
+    }
+    let has_clock = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':')
+        .any(|tok| {
+            let parts: Vec<&str> = tok.split(':').collect();
+            (parts.len() == 2 || parts.len() == 3)
+                && parts
+                    .iter()
+                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+    let has_seconds = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|tok| {
+            tok.strip_suffix('s').is_some_and(|digits| {
+                (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+    has_clock || has_seconds
+}
+
+fn is_dialog_border_line(raw: &str) -> bool {
+    if raw.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let trimmed = raw.trim_end();
+    let mut horizontal_bars = 0usize;
+    trimmed.chars().all(|ch| match ch {
+        '─' | '━' | '═' => {
+            horizontal_bars += 1;
+            true
+        }
+        '╭' | '╮' | '└' | '┘' | '┌' | '┐' | '╰' | '╯' => true,
+        _ => false,
+    }) && horizontal_bars >= 3
+}
+
+fn find_bordered_dialog_span(
+    plain_lines: &[String],
+    anchor_start: usize,
+    anchor_end: usize,
+) -> Option<(usize, usize)> {
+    // Unbounded upward/downward scan to paired top/bottom box borders.
+    let top = (0..anchor_start)
+        .rev()
+        .find(|&idx| is_dialog_border_line(&plain_lines[idx]))?;
+    let first_interior = ((top + 1)..anchor_start)
+        .map(|i| plain_lines[i].trim())
+        .find(|line| !line.is_empty());
+    if first_interior.is_some_and(is_status_chrome_line) {
+        return None;
+    }
+
+    let bottom = ((anchor_end + 1)..plain_lines.len())
+        .find(|&idx| is_dialog_border_line(&plain_lines[idx]))?;
+    let last_interior = ((anchor_end + 1)..bottom)
+        .rev()
+        .map(|i| plain_lines[i].trim())
+        .find(|line| !line.is_empty());
+    if last_interior.is_some_and(is_status_chrome_line) {
+        return None;
+    }
+
+    Some((top, bottom))
+}
+
+fn collect_borderless_up(
+    plain_lines: &[String],
+    anchor: usize,
+    max_non_empty: usize,
+) -> Vec<usize> {
+    let mut collected = Vec::new();
+    let mut non_empty = 0usize;
+    let mut blanks = 0usize;
+    for idx in (0..anchor).rev() {
+        let raw = &plain_lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                break;
+            }
+            continue;
+        }
+        if is_dialog_border_line(raw) {
+            collected.push(idx);
+            break;
+        }
+        if is_status_chrome_line(trimmed) {
+            continue;
+        }
+        blanks = 0;
+        collected.push(idx);
+        non_empty += 1;
+        if non_empty >= max_non_empty {
+            break;
+        }
+    }
+    collected.reverse();
+    collected
+}
+
+fn collect_borderless_down(
+    plain_lines: &[String],
+    anchor: usize,
+    max_non_empty: usize,
+) -> Vec<usize> {
+    let mut collected = Vec::new();
+    let mut non_empty = 0usize;
+    let mut blanks = 0usize;
+    for (idx, raw) in plain_lines.iter().enumerate().skip(anchor + 1) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                break;
+            }
+            continue;
+        }
+        if is_dialog_border_line(raw) {
+            collected.push(idx);
+            break;
+        }
+        if is_status_chrome_line(trimmed) {
+            continue;
+        }
+        blanks = 0;
+        collected.push(idx);
+        non_empty += 1;
+        if non_empty >= max_non_empty {
+            break;
+        }
+    }
+    collected
+}
+
+fn find_unnumbered_dialog_anchors(plain_lines: &[String]) -> Option<(usize, usize)> {
+    let trust_matches: Vec<usize> = plain_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if is_status_chrome_line(line) {
+                return None;
+            }
+            let lower = line.to_ascii_lowercase();
+            let is_trust = [
+                "do you trust",
+                "quick safety check:",
+                "accessing workspace:",
+                "yes, i trust",
+                "no, exit",
+                "enter y/n",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            is_trust.then_some(idx)
+        })
+        .collect();
+    if let (Some(&first), Some(&last)) = (trust_matches.first(), trust_matches.last()) {
+        return Some((first, last));
+    }
+    let footer_idx = plain_lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, line)| {
+            if is_status_chrome_line(line) {
+                return None;
+            }
+            let lower = line.to_ascii_lowercase();
+            let is_footer = [
+                "select with numbers [",
+                "enter to confirm",
+                "tab amend",
+                "esc skip",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+                || (lower.contains("navigate") && lower.contains("esc"));
+            is_footer.then_some(idx)
+        })?;
+    Some((footer_idx, footer_idx))
 }
 
 fn parse_herdr_first_paint(raw_vt: &str) -> (Vec<String>, Option<CursorPos>, bool) {
@@ -2713,5 +3131,322 @@ mod tests {
             blocker_visible: false,
         });
         assert!(plain.highlighted_lines().is_empty());
+        assert!(plain.dialog_guard().is_none());
+    }
+
+    #[test]
+    fn dialog_guard_ignores_spinner_timer_and_cursor_but_catches_option_and_highlight_shifts() {
+        let render = |spinner: &str,
+                      timer: &str,
+                      cursor_col: u8,
+                      select_second: bool,
+                      opts: (&str, &str)| {
+            let (first_sgr, second_sgr) = if select_second {
+                ("", "\x1b[0;7m")
+            } else {
+                ("\x1b[0;7m", "")
+            };
+            let reset_first = if select_second { "" } else { "\x1b[0m" };
+            let reset_second = if select_second { "\x1b[0m" } else { "" };
+            let raw_vt = format!(
+                "\x1b[H\x1b[2J{spinner} Working ({timer})\r\n\
+                 ────────────────────\r\n\
+                 Allow Edit src/lib.rs?\r\n\
+                   {first_sgr}1. {}{reset_first}\r\n\
+                   {second_sgr}2. {}{reset_second}\r\n\
+                 Enter to confirm · Esc to cancel\r\n\
+                 ────────────────────\r\n\
+                 \x1b[0;7m [status] elapsed {timer} \x1b[0m\r\n\
+                 \x1b[1;{cursor_col}H\x1b[?9001l",
+                opts.0, opts.1
+            );
+            TuiSnapshot::from_styled_vt(
+                RawStyledSnapshot {
+                    address: "t1",
+                    cols: 80,
+                    rows: 24,
+                    live_state: TerminalLiveState::Live { pid: Some(7) },
+                    title: None,
+                    raw_vt: &raw_vt,
+                },
+                SnapshotObservation {
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Blocked,
+                    rule: Some("permission_prompt".to_string()),
+                    blocker_visible: true,
+                },
+            )
+        };
+
+        let base = render("⠋", "00:01", 3, false, ("Allow", "Deny"));
+        let chrome_tick = render("⠹", "00:09", 14, false, ("Allow", "Deny"));
+        assert_ne!(
+            base.guard(),
+            chrome_tick.guard(),
+            "full-screen guard changes on chrome tick"
+        );
+        assert_eq!(
+            base.dialog_guard(),
+            chrome_tick.dialog_guard(),
+            "dialog_guard must ignore external spinner, timer, and cursor churn"
+        );
+        assert!(base.dialog_guard().is_some());
+
+        let highlight_shifted = render("⠹", "00:09", 14, true, ("Allow", "Deny"));
+        assert_ne!(
+            base.dialog_guard(),
+            highlight_shifted.dialog_guard(),
+            "dialog_guard must abort when reverse-video highlight moves"
+        );
+
+        let option_changed = render("⠹", "00:09", 14, false, ("Allow once", "Deny"));
+        assert_ne!(
+            base.dialog_guard(),
+            option_changed.dialog_guard(),
+            "dialog_guard must abort when choice label changes"
+        );
+    }
+
+    fn render_adversarial_bash_dialog(
+        bordered: bool,
+        cmd: &str,
+        desc: &str,
+        spinner: &str,
+        timer: &str,
+        cursor_col: u8,
+    ) -> TuiSnapshot {
+        let top_border = if bordered {
+            "────────────────────\r\n"
+        } else {
+            ""
+        };
+        let bottom_border = if bordered {
+            "────────────────────\r\n"
+        } else {
+            ""
+        };
+        let raw_vt = format!(
+            "\x1b[H\x1b[2J{spinner} Working ({timer})\r\n\
+             {top_border}\
+             Bash command\r\n\
+               {cmd}\r\n\
+               {desc}\r\n\
+             Do you want to proceed?\r\n\
+             \x1b[0;7m❯ 1. Yes\x1b[0m\r\n\
+               2. Yes, and don't ask again\r\n\
+               3. No\r\n\
+             {bottom_border}\
+             \x1b[0;7m [status] elapsed {timer} \x1b[0m\r\n\
+             \x1b[1;{cursor_col}H\x1b[?9001l"
+        );
+        TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 40,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: &raw_vt,
+            },
+            SnapshotObservation {
+                agent: Some("claude".to_string()),
+                agent_status: AgentStatus::Blocked,
+                rule: Some("permission_prompt".to_string()),
+                blocker_visible: true,
+            },
+        )
+    }
+
+    fn assert_adversarial_bash_pair(
+        name: &str,
+        cmd_a: &str,
+        cmd_b: &str,
+        desc: &str,
+        expect_pass2_cmd: Option<&str>,
+    ) {
+        let bordered_a = render_adversarial_bash_dialog(true, cmd_a, desc, "⠋", "00:01", 3);
+        let bordered_b = render_adversarial_bash_dialog(true, cmd_b, desc, "⠋", "00:01", 3);
+        let bordered_guard = bordered_a
+            .dialog_guard()
+            .unwrap_or_else(|| panic!("{name}: bordered dialog_guard must be Some"));
+        assert!(bordered_b.dialog_guard().is_some(), "{name}: b guard Some");
+        assert_ne!(
+            bordered_a.dialog_guard(),
+            bordered_b.dialog_guard(),
+            "{name}: bordered differing commands must produce distinct dialog_guards"
+        );
+        let bordered_tick = render_adversarial_bash_dialog(true, cmd_a, desc, "⠹", "00:09", 14);
+        assert_ne!(bordered_a.guard(), bordered_tick.guard());
+        assert_eq!(
+            bordered_a.dialog_guard(),
+            bordered_tick.dialog_guard(),
+            "{name}: external spinner/timer/cursor churn must preserve bordered dialog_guard"
+        );
+        let plain_lines = bordered_a.dialog_plain_lines();
+        assert!(
+            plain_lines.iter().any(|line| line.trim() == "Bash command"),
+            "{name}: bordered dialog_plain_lines must retain title: {plain_lines:?}"
+        );
+        assert!(
+            !plain_lines
+                .iter()
+                .any(|line| line.contains("Working (00:") || line.contains("[status] elapsed")),
+            "{name}: external chrome must remain excluded: {plain_lines:?}"
+        );
+
+        let borderless_a = render_adversarial_bash_dialog(false, cmd_a, desc, "⠋", "00:01", 3);
+        let borderless_b = render_adversarial_bash_dialog(false, cmd_b, desc, "⠋", "00:01", 3);
+        assert!(
+            borderless_a.dialog_guard().is_none() && borderless_b.dialog_guard().is_none(),
+            "{name}: borderless dialog_guard must fail closed (None)"
+        );
+        assert_ne!(
+            borderless_a.guard(),
+            borderless_b.guard(),
+            "{name}: FullScreen guard must distinguish borderless commands"
+        );
+        let err = crate::port::KeyGuard::Dialog(bordered_guard)
+            .verify("t1", Some(&borderless_a))
+            .expect_err("KeyGuard::Dialog must reject borderless snapshot");
+        assert!(
+            matches!(&err, crate::port::KeySendError::GuardMismatch { got, .. } if got == "dialog:none"),
+            "{name}: expected dialog:none mismatch, got {err:?}"
+        );
+        if let Some(expected_cmd) = expect_pass2_cmd {
+            let pass2 = borderless_a.dialog_plain_lines();
+            assert!(
+                pass2.iter().any(|line| line.trim() == "Bash command")
+                    && pass2.iter().any(|line| line.contains(expected_cmd)),
+                "{name}: borderless Pass 2 must skip chrome-like lines and retain title+cmd: {pass2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_guard_handles_all_seven_adversarial_bash_scenarios_fail_closed() {
+        let long_a = format!(
+            "cd /tmp/safe &&\r\n{}",
+            (1..=8)
+                .map(|i| format!("  echo {i}"))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        );
+        let long_b = format!(
+            "dangerous-cmd &&\r\n{}",
+            (1..=8)
+                .map(|i| format!("  echo {i}"))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        );
+        assert_adversarial_bash_pair("long_multiline", &long_a, &long_b, "Run the commands", None);
+
+        assert_adversarial_bash_pair(
+            "double_blank",
+            "cat <<'EOF'\r\n  echo safe\r\n\r\n\r\n  echo tail\r\n  EOF",
+            "cat <<'EOF'\r\n  dangerous-cmd\r\n\r\n\r\n  echo tail\r\n  EOF",
+            "Write a script",
+            None,
+        );
+        assert_adversarial_bash_pair(
+            "desc_dash_running",
+            "cargo test",
+            "dangerous-cmd",
+            "- running the suite",
+            Some("cargo test"),
+        );
+        assert_adversarial_bash_pair(
+            "desc_glyph_working",
+            "cargo test",
+            "dangerous-cmd",
+            "• Working (5s) on tests",
+            Some("cargo test"),
+        );
+        assert_adversarial_bash_pair(
+            "cmd_status_words",
+            "git status | grep thinking · working [status] esc to cancel 12:30 5s",
+            "dangerous-cmd | grep thinking · working [status] esc to cancel 12:30 5s",
+            "Check git status",
+            Some("git status | grep thinking"),
+        );
+        assert_adversarial_bash_pair(
+            "cmd_leading_status_prefix",
+            "elapsed 30s; echo ok",
+            "elapsed 30s; dangerous-cmd",
+            "Run timed command",
+            None,
+        );
+        assert_adversarial_bash_pair(
+            "pipe_timer",
+            "timeout 30s cargo test | tail -5",
+            "timeout 30s dangerous-cmd | tail -5",
+            "Run the tests",
+            Some("timeout 30s cargo test | tail -5"),
+        );
+    }
+
+    #[test]
+    fn bordered_dialog_guard_retains_interior_chrome_like_lines() {
+        let interior_raw = "\x1b[H\x1b[2J⠋ Working (00:01)\r\n\
+            ────────────────────\r\n\
+            Bash command\r\n\
+            \x20\x20────────────────────\r\n\
+            \x20\x20⠋ echo ok | [status] elapsed 00:02\r\n\
+            Do you want to proceed?\r\n\
+            \x1b[0;7m❯ 1. Yes\x1b[0m\r\n\
+              2. No\r\n\
+            ────────────────────\r\n\
+            \x1b[0;7m [status] elapsed 00:09 \x1b[0m\r\n\x1b[?9001l";
+        let interior_snap = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 30,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: interior_raw,
+            },
+            SnapshotObservation {
+                agent: Some("claude".to_string()),
+                agent_status: AgentStatus::Blocked,
+                rule: Some("permission_prompt".to_string()),
+                blocker_visible: true,
+            },
+        );
+        assert!(interior_snap.dialog_guard().is_some());
+        let interior_lines = interior_snap.dialog_plain_lines();
+        assert!(
+            interior_lines
+                .iter()
+                .any(|line| line.trim() == "Bash command"),
+            "bordered interior chrome-like line must not truncate title: {interior_lines:?}"
+        );
+        assert!(
+            interior_lines
+                .iter()
+                .any(|line| line.contains("echo ok | [status] elapsed 00:02")),
+            "bordered interior line must be retained in dialog_plain_lines: {interior_lines:?}"
+        );
+        assert!(
+            !interior_lines
+                .iter()
+                .any(|line| line.contains("Working (00:01)") || line.contains("elapsed 00:09")),
+            "external chrome outside bordered span must remain excluded: {interior_lines:?}"
+        );
+
+        let fake_indented_only = TuiSnapshot::from_styled_vt(
+            RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 30,
+                live_state: TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: "\x1b[H\x1b[2JBash command\r\n  ────────────────────\r\n  echo hi\r\n\x1b[0;7m❯ 1. Yes\x1b[0m\r\n  2. No\r\n────────────────────\r\n\x1b[?9001l",
+            },
+            SnapshotObservation::default(),
+        );
+        assert!(
+            fake_indented_only.dialog_guard().is_none(),
+            "indented horizontal line inside command must not forge top border"
+        );
     }
 }
