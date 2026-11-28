@@ -17130,11 +17130,13 @@ mod tests {
             crate::tui::KeyChordSequence::from_legacy_keys(&crate::screen::TRUST_KEYS)
                 .expect("trust chords")
         );
+        assert!(
+            snap_yes.dialog_guard().is_none(),
+            "borderless trust prompt must fail closed to FullScreen guard"
+        );
         assert_eq!(
             batches[0].2,
-            Some(crate::port::KeyGuard::Dialog(
-                snap_yes.dialog_guard().expect("dialog guard")
-            ))
+            Some(crate::port::KeyGuard::FullScreen(snap_yes.guard()))
         );
 
         store.set_pane(&terminal, READY);
@@ -17270,6 +17272,10 @@ mod tests {
             },
             crate::tui::SnapshotObservation::default(),
         );
+        assert!(
+            snap1.dialog_guard().is_none(),
+            "borderless snapshot must fail closed to FullScreen guard"
+        );
         let snap2 = crate::tui::TuiSnapshot::from_styled_vt(
             crate::tui::RawStyledSnapshot {
                 address: "t1",
@@ -17339,13 +17345,14 @@ mod tests {
         drive_work(&mut bridge, &store, || store.key_chord_batches().len() == 1);
         let batches = store.key_chord_batches();
         assert_eq!(batches.len(), 1);
+        let retried = styled_claude_trust(false);
+        assert!(
+            retried.dialog_guard().is_none(),
+            "borderless trust prompt must fail closed to FullScreen guard"
+        );
         assert_eq!(
             batches[0].2,
-            Some(crate::port::KeyGuard::Dialog(
-                styled_claude_trust(false)
-                    .dialog_guard()
-                    .expect("dialog guard")
-            ))
+            Some(crate::port::KeyGuard::FullScreen(retried.guard()))
         );
 
         store.set_pane(&terminal, READY);
@@ -17414,10 +17421,12 @@ mod tests {
         };
         let raw_vt = format!(
             "\x1b[H\x1b[2J{spinner} Working ({timer})\r\n\
+             ────────────────────\r\n\
              Do you want to proceed?\r\n\
              {first_hl}❯ 1. Yes{first_rst}\r\n\
              {second_hl}  2. No{second_rst}\r\n\
              Enter to confirm · Esc to cancel\r\n\
+             ────────────────────\r\n\
              \x1b[0;7m [status] elapsed {timer} \x1b[0m\r\n\
              \x1b[1;{cursor_col}H\x1b[?9001l"
         );

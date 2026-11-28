@@ -1872,24 +1872,24 @@ mod tests {
         assert_eq!(world.keys().len(), 1);
     }
 
+    fn styled_test_snapshot(raw_vt: &str) -> TuiSnapshot {
+        TuiSnapshot::from_styled_vt(
+            spawn_core::tui::RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 24,
+                live_state: spawn_core::tui::TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt,
+            },
+            spawn_core::tui::SnapshotObservation::default(),
+        )
+    }
+
     #[test]
     fn empty_choices_ignores_external_reverse_video_status_bar_but_tracks_dialog_highlight() {
-        let make = |raw_vt: &str| {
-            TuiSnapshot::from_styled_vt(
-                spawn_core::tui::RawStyledSnapshot {
-                    address: "t1",
-                    cols: 120,
-                    rows: 24,
-                    live_state: spawn_core::tui::TerminalLiveState::Live { pid: Some(7) },
-                    title: None,
-                    raw_vt,
-                },
-                spawn_core::tui::SnapshotObservation::default(),
-            )
-        };
-
         // External reverse-video status bar + braille spinner must never masquerade as selection when choices is empty.
-        let external_only = make(
+        let external_only = styled_test_snapshot(
             "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
              \x1b[0;7m ⠋ Working (00:01) \x1b[0m\r\n\
              \r\n\r\n\r\n\r\n\r\n\r\n\
@@ -1900,7 +1900,7 @@ mod tests {
              Enter to confirm · Esc to cancel\r\n\
              \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
         );
-        let external_only_tick = make(
+        let external_only_tick = styled_test_snapshot(
             "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
              \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
              \r\n\r\n\r\n\r\n\r\n\r\n\
@@ -1912,10 +1912,9 @@ mod tests {
              \x1b[0;7m [status] elapsed 00:19 \x1b[0m\r\n\x1b[?9001l",
         );
         assert!(external_only.choices().is_empty());
-        assert_eq!(
-            external_only.dialog_guard(),
-            external_only_tick.dialog_guard(),
-            "external reverse-video spinner/timer tick must preserve dialog_guard"
+        assert!(
+            external_only.dialog_guard().is_none() && external_only_tick.dialog_guard().is_none(),
+            "borderless snapshots must fail closed (dialog_guard() == None)"
         );
         assert_eq!(
             super::selected_choice_label(None, &external_only, &external_only.plain_text(), &[]),
@@ -1933,7 +1932,7 @@ mod tests {
 
         // When an unnumbered dialog line itself carries reverse-video highlight inside the dialog
         // window, keep that selection while still dropping outside reverse-video bars.
-        let with_dialog_hl = make(
+        let with_dialog_hl = styled_test_snapshot(
             "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
              \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
              \r\n\r\n\r\n\r\n\r\n\r\n\
@@ -1948,6 +1947,42 @@ mod tests {
         assert_eq!(
             super::selected_choice_label(None, &with_dialog_hl, &with_dialog_hl.plain_text(), &[]),
             Some("Yes, I trust this folder".to_string())
+        );
+    }
+
+    #[test]
+    fn bordered_empty_choices_dialog_guard_ignores_external_reverse_video_spinner_ticks() {
+        let bordered = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠋ Working (00:01) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             ────────────────────\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             ────────────────────\r\n\
+             \x1b[0;7m [status] elapsed 00:12 \x1b[0m\r\n\x1b[?9001l",
+        );
+        let bordered_tick = styled_test_snapshot(
+            "\x1b[H\x1b[2J\x1b[0;7m NORMAL | main \x1b[0m\r\n\
+             \x1b[0;7m ⠹ Working (00:09) \x1b[0m\r\n\
+             \r\n\r\n\r\n\r\n\r\n\r\n\
+             ────────────────────\r\n\
+             Quick safety check: Is this a project you created or one you trust?\r\n\
+             y. Yes, I trust this folder\r\n\
+             n. No, exit\r\n\
+             Enter y/n:\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             ────────────────────\r\n\
+             \x1b[0;7m [status] elapsed 00:19 \x1b[0m\r\n\x1b[?9001l",
+        );
+        assert!(bordered.dialog_guard().is_some());
+        assert_eq!(
+            bordered.dialog_guard(),
+            bordered_tick.dialog_guard(),
+            "external reverse-video spinner/timer tick must preserve bordered dialog_guard"
         );
     }
 }

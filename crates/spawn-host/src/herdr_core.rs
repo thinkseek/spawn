@@ -2236,21 +2236,21 @@ mod tests {
 
         // Dialog guard tolerates external spinner ticks while still rejecting highlight shifts.
         *paint_vt.lock().expect("spinner") =
-            "\x1b[H\x1b[2J⠋ Working (00:01)\r\nSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n\x1b[1;3H\x1b[?9001l".to_string();
+            "\x1b[H\x1b[2J⠋ Working (00:01)\r\n────────────────────\r\nSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n────────────────────\r\n\x1b[1;3H\x1b[?9001l".to_string();
         let dialog_base = local
             .capture_snapshot(&term, &ws)
             .expect("cap dialog")
             .expect("some dialog");
         let dialog_token = KeyGuard::Dialog(dialog_base.dialog_guard().expect("dialog guard"));
         *paint_vt.lock().expect("spinner tick") =
-            "\x1b[H\x1b[2J⠹ Working (00:08)\r\nSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n\x1b[1;12H\x1b[?9001l".to_string();
+            "\x1b[H\x1b[2J⠹ Working (00:08)\r\n────────────────────\r\nSelect?\r\n  \x1b[0;7m1. Allow\x1b[0m\r\n  2. Deny\r\n────────────────────\r\n\x1b[1;12H\x1b[?9001l".to_string();
         local
             .send_key_chords(&term, &ws, &chords, Some(dialog_token))
             .expect("dialog guard tolerates external spinner/timer/cursor churn");
         assert_eq!(sent_keys.lock().expect("keys").len(), 2);
 
         *paint_vt.lock().expect("shift") =
-            "\x1b[H\x1b[2J⠹ Working (00:08)\r\nSelect?\r\n  1. Allow\r\n  \x1b[0;7m2. Deny\x1b[0m\r\n\x1b[4;3H\x1b[?9001l".to_string();
+            "\x1b[H\x1b[2J⠹ Working (00:08)\r\n────────────────────\r\nSelect?\r\n  1. Allow\r\n  \x1b[0;7m2. Deny\x1b[0m\r\n────────────────────\r\n\x1b[4;3H\x1b[?9001l".to_string();
         let cas_err = local
             .send_key_chords(&term, &ws, &chords, Some(dialog_token))
             .expect_err("highlight shift must fail closed");
