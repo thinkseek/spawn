@@ -58,6 +58,7 @@ const LAUNCH_CLEAR_LIMIT: Duration = Duration::from_secs(2);
 const LAUNCH_CLEAR_POLL: Duration = Duration::from_millis(15);
 const RECONNECT_BASE: Duration = Duration::from_millis(50);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
+const RECONNECT_HEALTHY_WINDOW: Duration = Duration::from_secs(1);
 
 const OWNER_LABEL: &str = "spawn_owner";
 const TERMINAL_LABEL: &str = "spawn_terminal";
@@ -1808,7 +1809,10 @@ fn wait_reconnect(shared: &EventState, backoff: &mut Duration) -> bool {
 fn open_event_stream(
     socket: &Path,
     session: &str,
-) -> Option<std::io::BufReader<std::os::unix::net::UnixStream>> {
+) -> Option<(
+    std::io::BufReader<std::os::unix::net::UnixStream>,
+    std::os::unix::net::UnixStream,
+)> {
     let stream = std::os::unix::net::UnixStream::connect(socket).ok()?;
     let request = json!({
         "jsonrpc": "2.0",
@@ -1832,7 +1836,8 @@ fn open_event_stream(
     if reader.get_ref().set_read_timeout(None).is_err() {
         return None;
     }
-    Some(reader)
+    let shutdown_handle = reader.get_ref().try_clone().ok()?;
+    Some((reader, shutdown_handle))
 }
 
 fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
@@ -1847,7 +1852,7 @@ fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
         }
         drop(shared);
 
-        let Some(mut reader) = open_event_stream(socket, session) else {
+        let Some((mut reader, shutdown_handle)) = open_event_stream(socket, session) else {
             reconnected = true;
             let Some(shared) = events.upgrade() else {
                 return;
@@ -1857,7 +1862,6 @@ fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
             }
             continue;
         };
-        backoff = RECONNECT_BASE;
         {
             let Some(shared) = events.upgrade() else {
                 return;
@@ -1866,11 +1870,13 @@ fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
             if agents.stopped {
                 return;
             }
-            agents.active_stream = reader.get_ref().try_clone().ok();
+            agents.active_stream = Some(shutdown_handle);
             if std::mem::take(&mut reconnected) {
                 agents.mark_all();
             }
         }
+        let connected_at = Instant::now();
+        let mut saw_event = false;
         let mut line = String::new();
         loop {
             match reader.read_line(&mut line) {
@@ -1879,13 +1885,19 @@ fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
                     let Some(shared) = events.upgrade() else {
                         return;
                     };
-                    handle_event_line(&mut lock(&shared.agents), &line);
+                    if handle_event_line(&mut lock(&shared.agents), &line) {
+                        saw_event = true;
+                        backoff = RECONNECT_BASE;
+                    }
                     line.clear();
                 }
                 Ok(_) => {}
             }
         }
         reconnected = true;
+        if saw_event || connected_at.elapsed() >= RECONNECT_HEALTHY_WINDOW {
+            backoff = RECONNECT_BASE;
+        }
         let Some(shared) = events.upgrade() else {
             return;
         };
@@ -1896,24 +1908,25 @@ fn subscribe(socket: &Path, session: &str, events: &Weak<EventState>) {
     }
 }
 
-fn handle_event_line(agents: &mut Agents, line: &str) {
+fn handle_event_line(agents: &mut Agents, line: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return;
+        return false;
     };
     let method = value["method"].as_str().unwrap_or_default();
     if method == "missed" {
         agents.mark_all();
-        return;
+        return true;
     }
     if method != "event" {
-        return;
+        return false;
     }
     let Some(address) = value["params"]["terminal"].as_str() else {
-        return;
+        return false;
     };
     if let Some(terminal) = agents.addresses.get(address).cloned() {
         agents.mark(&terminal);
     }
+    true
 }
 
 #[cfg(test)]
@@ -2314,5 +2327,57 @@ mod tests {
             counts.iter().all(|&c| c > 0),
             "all core shards should be hit: {counts:?}"
         );
+    }
+
+    #[test]
+    fn subscribe_backs_off_when_server_closes_immediately_after_handshake() {
+        let base = mock_base("sub-backoff");
+        let sock = base.0.join("hcr/sub.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind listener");
+
+        let server = std::thread::spawn(move || {
+            let mut accepts = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept subscribe");
+                accepts.push(Instant::now());
+                let mut reader =
+                    std::io::BufReader::new(stream.try_clone().expect("clone server stream"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read subscribe req");
+                stream
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")
+                    .expect("write subscribe ack");
+                stream.flush().expect("flush subscribe ack");
+                drop(reader);
+                drop(stream);
+            }
+            drop(listener);
+            accepts
+        });
+
+        let state = Arc::new(EventState::default());
+        let weak = Arc::downgrade(&state);
+        let sub_sock = sock.clone();
+        let subscriber = std::thread::spawn(move || subscribe(&sub_sock, "spawn-test", &weak));
+
+        let accepts = server.join().expect("server join");
+        assert_eq!(accepts.len(), 3);
+        let gap_1_2 = accepts[1].duration_since(accepts[0]);
+        let gap_2_3 = accepts[2].duration_since(accepts[1]);
+        assert!(
+            gap_2_3 >= Duration::from_millis(80),
+            "expected exponential backoff (>= 80ms) after immediate EOF, got gap_1_2={gap_1_2:?} gap_2_3={gap_2_3:?}"
+        );
+
+        let stream = {
+            let mut agents = lock(&state.agents);
+            agents.stopped = true;
+            agents.active_stream.take()
+        };
+        if let Some(stream) = stream {
+            let _ = rustix::net::shutdown(&stream, rustix::net::Shutdown::Both);
+        }
+        state.wake.notify_all();
+        subscriber.join().expect("subscriber join");
     }
 }
