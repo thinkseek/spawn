@@ -42,7 +42,6 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 | git | 2.43+ (checked at start) | Branches and workspaces |
 | Claude Code | current | Default engine |
 | `agy`, `bwrap` | optional | Second engine and its sandbox |
-| herdr | 0.9.5 (optional) | Only with `SPAWN_HERDR_MODE=legacy` |
 
 ## Install
 
@@ -80,7 +79,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_AGY_MODEL` | unset | Model for agy; a start of agy is refused without it |
 | `SPAWN_ENGINE_VIEW` | `required` | Sandbox policy: `required`, `container` or `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `git` | `git`, `d6` or `auto` |
-| `SPAWN_HERDR_MODE` | `core` | `core` (sibling `spawn-hc`) or `legacy` (external `herdr`) |
+| `SPAWN_HERDR_MODE` | `core` | `core` only (embedded sibling `spawn-hc`; `legacy` retired) |
 | `SPAWN_JUDGE_URL` | unset | Optional judge service; without it the rules judge alone |
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` bind address |
 | `SPAWN_SERVE_TOKEN` | unset | Bearer token; required off loopback |

@@ -23,8 +23,9 @@ use crate::port::{
     FileWatch, ForkFrom, Hold, Launch, READ_LIMIT, Runner, ServerSeen, ShardCoverage, StoreError,
     TerminalError, TerminalHost, TranscriptArchive, WatchError, WorkspaceError, WorkspaceStore,
 };
+use crate::port::{KeyGuard, KeySendError};
 use crate::time::{Clock, Timestamp};
-use crate::tui::{KeyChord, KeyChordSequence, KeyCode, ScreenGuard, TuiSnapshot};
+use crate::tui::{KeyChord, KeyChordSequence, KeyCode, TuiSnapshot};
 
 /// A command inside the queue.
 #[derive(Debug, Clone)]
@@ -110,7 +111,7 @@ struct State {
     /// Optional structured [`TuiSnapshot`] per terminal (cleared when [`MemoryStore::set_pane`] runs).
     snapshots: HashMap<TerminalName, TuiSnapshot>,
     /// Key chord batches sent via [`TerminalHost::send_key_chords`], in order.
-    key_chord_batches: Vec<(TerminalName, KeyChordSequence, Option<ScreenGuard>)>,
+    key_chord_batches: Vec<(TerminalName, KeyChordSequence, Option<KeyGuard>)>,
     /// Text staged for a terminal's next submit.
     staged: HashMap<TerminalName, String>,
     /// For every text submitted to a terminal, in order: whether a
@@ -301,7 +302,7 @@ impl MemoryStore {
     }
 
     /// Recorded [`TerminalHost::send_key_chords`] batches, in order. Test helper.
-    pub fn key_chord_batches(&self) -> Vec<(TerminalName, KeyChordSequence, Option<ScreenGuard>)> {
+    pub fn key_chord_batches(&self) -> Vec<(TerminalName, KeyChordSequence, Option<KeyGuard>)> {
         self.lock().key_chord_batches.clone()
     }
 
@@ -1186,29 +1187,14 @@ impl TerminalHost for MemoryStore {
         terminal: &TerminalName,
         _workspace: &WorkspaceId,
         keys: &KeyChordSequence,
-        expected_guard: Option<ScreenGuard>,
-    ) -> Result<(), TerminalError> {
+        expected_guard: Option<KeyGuard>,
+    ) -> Result<(), KeySendError> {
         let mut state = self.lock();
         if !state.terminals.contains(terminal) {
-            return Err(TerminalError(format!("terminal {terminal} is gone")));
+            return Err(TerminalError(format!("terminal {terminal} is gone")).into());
         }
         if let Some(want) = expected_guard {
-            let Some(snapshot) = state.snapshots.get(terminal) else {
-                return Err(TerminalError(format!(
-                    "unobservable_selection: terminal {terminal} has no snapshot for guarded key send"
-                )));
-            };
-            if !snapshot.selection_observable() {
-                return Err(TerminalError(format!(
-                    "unobservable_selection: terminal {terminal} guarded key send rejected under PlainTextOnly fidelity"
-                )));
-            }
-            let got = snapshot.guard();
-            if got != want {
-                return Err(TerminalError(format!(
-                    "guard_mismatch: terminal {terminal} screen changed (expected {want}, got {got})"
-                )));
-            }
+            want.verify(&terminal.to_string(), state.snapshots.get(terminal))?;
         }
         let pane = state.panes.entry(terminal.clone()).or_default();
         for chord in keys.as_slice() {

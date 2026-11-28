@@ -92,11 +92,9 @@ These are not about process lifetime. They break when two versions meet.
    in the workspace); the Bridge reads it, so its path and format must stay
    the same across versions. An execution with no exit file is
    ended as `Lost` once no runner the Bridge launched runs it: its terminal
-   is gone, dead, or does not hold the launch (issue #15). `HerdrCoreHost` and
-   `HerdrHost` verify their own launch via the daemon's terminal list,
-   private host owner records, and the launch environment file name
-   (`spawn-launch-<terminal>-...`; historically introduced alongside the
-   legacy launcher since `6f677b4` on 2026-11-05). A runner launched before
+   is gone, dead, or does not hold the launch (issue #15). `HerdrCoreHost` verifies
+   its own launch via the daemon's terminal list, private host owner records, and
+   the launch environment file name (`spawn-launch-<terminal>-...`). A runner launched before
    launch-file attribution carries no such name and is ended as lost (its
    terminal killed, its final checkpoint taken) at the first tick: stop such
    executions before the deploy, or let the normal paths resume them (the
@@ -118,37 +116,25 @@ These are not about process lifetime. They break when two versions meet.
    `.spawn/report.md` convention. The engine reads them as plain text. A
    change here is hot for the dispatcher and cold for the engine only in that
    the running turn keeps the old instruction.
-9. **Herdr (`spawn-hc` / legacy `herdr`) and agy** (issue #91 P2 PR 2, single-Herdr PR #150).
-   The default `SPAWN_HERDR_MODE=core` drives the in-repo embedded
-   `herdr-core` daemon through sibling `spawn-hc` (expected OpenRPC generation
-   `EXPECTED_GENERATION = 1`, `crates/spawn-host/src/herdr_core.rs`) and
+9. **Herdr (`spawn-hc` / `herdr-core`) and agy** (issue #91 P2 PR 2, single-Herdr PR #150, legacy retirement AR-4B2).
+   Embedded `herdr-core` via sibling `spawn-hc` (`SPAWN_HERDR_MODE=core` or unset; `legacy` is retired and refused) speaks OpenRPC generation
+   `EXPECTED_GENERATION = 1` (`crates/spawn-host/src/herdr_core.rs`) and
    performs agent detection out of sandbox on the host (`herdr_witness`). Because
    `spawn-hc serve` / `spawn-hc hold` run in their own session independently
    of `spawn-loop`, restarting `spawn-loop` keeps running Agent PTYs alive;
    upgrading `spawn-hc` across incompatible generations requires stopping
-   active executions first. External legacy `herdr 0.9.5` (opt-in via
-   `SPAWN_HERDR_MODE=legacy`) speaks protocol 22 and refuses a server speaking
-   another, naming both (`[update] version_check = false`,
-   `manifest_check = false` for servers Spawn starts). The rules reading agy's
-   screen stay at `2026.10.05.1` alongside `spawn-host`'s `herdr_core` /
-   `herdr` tests. agy's transcript format is agy's, as Claude Code's is Claude
-   Code's (boundary 5). `agy_line` skips what it does not know, and reads
-   `transcript_full.jsonl`; a renamed field drops the events it carried.
-   Nothing of this runs until `SPAWN_ENGINES` names `agy`, which is unset
-   (`claude`) by default.
+   active executions first. Legacy external `herdr 0.9.5` (`crates/spawn-host/src/herdr.rs`)
+   has been retired and `SPAWN_HERDR_MODE=legacy` fails closed. The rules
+   reading agy's screen stay at `2026.10.05.1` alongside `spawn-host`'s
+   `herdr_core` / `herdr_witness` tests. agy's transcript format is agy's, as
+   Claude Code's is Claude Code's (boundary 5). `agy_line` skips what it does not
+   know, and reads `transcript_full.jsonl`; a renamed field drops the events it
+   carried. Nothing of this runs until `SPAWN_ENGINES` names `agy`, which is
+   unset (`claude`) by default.
 
-   On `SPAWN_HERDR_MODE=legacy`, every server is also checked against the
-   pinned agent detection manifests in `MANIFESTS`
-   (`crates/spawn-host/src/herdr.rs`): agy `2026.10.05.1` and claude
-   `2026.10.11.1`. A server whose active version differs, or has none, is
-   refused before anything starts. To move a legacy pin:
-   1. run `herdr server update-agent-manifests`;
-   2. re-run the fixtures and `spawn-host` `herdr` tests;
-   3. edit `MANIFESTS`.
-
-   `GET /api/capabilities` shows the active Herdr engine (`herdr-core` or legacy
-   `herdr`), binary version, expected generation or protocol/manifests, and
-   shard count (`SPAWN_HERDR_SHARDS`).
+   `GET /api/capabilities` shows the active Herdr engine (`herdr-core`),
+   binary version, expected generation, `witness: "host"`, and shard count
+   (`SPAWN_HERDR_SHARDS`).
 10. **`model_label` on `start`** (Herdr PR 4). `CommandAction::Start` has an
     optional `model_label`, left out of the JSON when absent, so a Claude
     Code start is byte for byte what it was. A Bridge built before it
@@ -230,10 +216,9 @@ backend:
      `spawn-loop`.
   2. Ensure sibling `spawn-hc` is installed next to `spawn` (`cargo install --path crates/spawn-hc`;
      `deploy/deploy.sh` and `rsi/scenarios/build` build/install both `spawn` and `spawn-hc`).
-  3. Default runtime uses embedded `herdr-core` via `spawn-hc` (`SPAWN_HERDR_MODE=core`,
-     `SPAWN_HERDR_SHARDS=1..=64`); set `SPAWN_HERDR_MODE=legacy` (with
-     `SPAWN_HERDR_PROGRAM=herdr`, protocol 22) only if an explicit external
-     `herdr` fallback is needed.
+  3. Runtime uses embedded `herdr-core` via sibling `spawn-hc` (`SPAWN_HERDR_SHARDS=1..=64`);
+     remove any legacy `SPAWN_HERDR_MODE=legacy` or `SPAWN_HERDR_PROGRAM` overrides
+     before restarting (`SPAWN_HERDR_MODE=legacy` is explicitly refused).
 
 ### Phase 2 opt-in UDS + Go front cutover (`SPAWN_DEPLOY_EDGE_MODE=go-uds`) & rollback
 
@@ -303,12 +288,10 @@ is requested (PR #159; see [deploy/systemd/README.md](../deploy/systemd/README.m
   documented in [d6-cas-v1.md](./d6-cas-v1.md).
 
 A deploy that enables agy (`SPAWN_ENGINES=claude,agy`) also needs, in the
-loop's environment, `SPAWN_AGY_MODEL` (Herdr is default via sibling `spawn-hc`,
-or legacy `herdr 0.9.5` under `SPAWN_HERDR_MODE=legacy`; optionally set
-`SPAWN_TERMINAL_BACKEND=herdr`, `SPAWN_AGY_PROGRAM`, `SPAWN_AGY_HOME`), and a
-working `bwrap` (or `SPAWN_ENGINE_VIEW=container` inside a container runtime;
-item 12 above), a logged-in agy, and Host/Herdr detection (`herdr_witness` for
-`herdr-core`, or legacy `herdr 0.9.5` integration). Without them,
+loop's environment, `SPAWN_AGY_MODEL` (Herdr uses embedded sibling `spawn-hc`;
+optionally set `SPAWN_TERMINAL_BACKEND=herdr`, `SPAWN_AGY_PROGRAM`, `SPAWN_AGY_HOME`),
+and a working `bwrap` (or `SPAWN_ENGINE_VIEW=container` inside a container runtime;
+item 12 above), a logged-in agy, and Host/Herdr detection (`herdr_witness`). Without them,
 an agy start is refused before launch, saying what is missing. Claude Code
 is unaffected. The loop probes the engines at its start and hourly
 (`<program> --version`, `agy models`; bounded, no shell, login files only

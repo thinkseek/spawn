@@ -1298,6 +1298,103 @@ impl TuiSnapshot {
         ScreenGuard(self.snapshot_hash)
     }
 
+    /// Dialog-scoped optimistic pre-flight guard token (`StyledVt` fidelity only;
+    /// `None` for `PlainTextOnly` or screens with no active dialog anchor).
+    ///
+    /// Hashes only the anchored dialog copy, choices, selection highlight,
+    /// `rule`, and `blocker_visible` state so external spinner/timer/cursor
+    /// churn does not trigger spurious guard mismatches while any dialog or
+    /// option shift still aborts.
+    pub fn dialog_guard(&self) -> Option<ScreenGuard> {
+        let styled_lines = self.styled_lines()?;
+        let indices = self.dialog_line_indices()?;
+        let base_idx = *indices.first()?;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        hash_str(&mut hash, "spawn_dialog_guard_v1");
+        hash_bytes(&mut hash, &[u8::from(self.blocker_visible)]);
+        hash_opt_str(&mut hash, self.rule.as_deref());
+        hash_u64(&mut hash, u64::try_from(indices.len()).unwrap_or(u64::MAX));
+        for &idx in &indices {
+            hash_u64(
+                &mut hash,
+                u64::try_from(idx.saturating_sub(base_idx)).unwrap_or(u64::MAX),
+            );
+            if let Some(styled) = styled_lines.get(idx) {
+                hash_str(&mut hash, styled);
+            }
+            if let Some(plain) = self.plain_lines.get(idx) {
+                hash_str(&mut hash, plain);
+            }
+        }
+        hash_u64(
+            &mut hash,
+            u64::try_from(self.choices.len()).unwrap_or(u64::MAX),
+        );
+        for choice in &self.choices {
+            hash_u64(
+                &mut hash,
+                u64::try_from(choice.line_index.saturating_sub(base_idx)).unwrap_or(u64::MAX),
+            );
+            hash_bytes(
+                &mut hash,
+                &[choice.index.unwrap_or(0), u8::from(choice.selected)],
+            );
+            hash_str(&mut hash, &choice.label);
+        }
+        Some(ScreenGuard(hash))
+    }
+
+    /// Anchored plain-text dialog lines excluding transient spinner/timer chrome.
+    pub fn dialog_plain_lines(&self) -> Vec<&str> {
+        self.dialog_line_indices()
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| self.plain_lines.get(idx).map(String::as_str))
+            .collect()
+    }
+
+    fn dialog_line_indices(&self) -> Option<Vec<usize>> {
+        let total = self.plain_lines.len();
+        if total == 0 {
+            return None;
+        }
+        let span = if let (Some(min_c), Some(max_c)) = (
+            self.choices.iter().map(|c| c.line_index).min(),
+            self.choices.iter().map(|c| c.line_index).max(),
+        ) {
+            let min_c = min_c.min(total - 1);
+            let max_c = max_c.min(total - 1);
+            Some((
+                expand_dialog_up(&self.plain_lines, min_c, 6),
+                expand_dialog_down(&self.plain_lines, max_c, 4),
+            ))
+        } else if let Some(found) = find_unnumbered_dialog_span(&self.plain_lines) {
+            Some(found)
+        } else if self.blocker_visible {
+            let non_noise: Vec<usize> = self
+                .plain_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty() && !is_status_chrome_line(line))
+                .map(|(idx, _)| idx)
+                .collect();
+            non_noise
+                .last()
+                .map(|&last| (non_noise[non_noise.len().saturating_sub(8)], last))
+        } else {
+            None
+        };
+        let (start, end) = span?;
+        let indices: Vec<usize> = (start..=end)
+            .filter(|&idx| {
+                self.plain_lines
+                    .get(idx)
+                    .is_some_and(|line| !line.trim().is_empty() && !is_status_chrome_line(line))
+            })
+            .collect();
+        (!indices.is_empty()).then_some(indices)
+    }
+
     /// Recomputes the canonical snapshot digest from this snapshot's fields.
     pub fn compute_hash(&self) -> u64 {
         hash_snapshot_parts(
@@ -1404,6 +1501,233 @@ fn clean_plain_line(raw: &str) -> String {
         .chars()
         .filter(|ch| !ch.is_control())
         .collect()
+}
+
+/// Returns `true` when `raw` matches a transient spinner, elapsed-timer, or
+/// status chrome bar rather than interactive dialog text or options.
+pub fn is_status_chrome_line(raw: &str) -> bool {
+    let clean = clean_plain_line(raw);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_numbered_choice(trimmed).is_some() {
+        return false;
+    }
+    if trimmed.chars().any(|ch| {
+        ('\u{2801}'..='\u{28ff}').contains(&ch)
+            || matches!(
+                ch,
+                '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵' | '⏳' | '⌛'
+            )
+    }) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("enter to confirm")
+        || lower.starts_with("yes, i trust")
+        || lower.starts_with("no, exit")
+    {
+        return false;
+    }
+    if ["/", "|", "\\", "-"].iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            let word = rest.trim_start();
+            [
+                "thinking",
+                "working",
+                "running",
+                "loading",
+                "waiting",
+                "tokenizing",
+                "generating",
+                "reading",
+                "streaming",
+            ]
+            .iter()
+            .any(|status| word.starts_with(status))
+        })
+    }) {
+        return true;
+    }
+    if lower.starts_with("esc to cancel")
+        || lower.starts_with("esc to interrupt")
+        || lower.contains("[status]")
+    {
+        return true;
+    }
+    has_clock_or_timer(&lower)
+}
+
+fn has_clock_or_timer(lower: &str) -> bool {
+    let status_context = [
+        "timer",
+        "elapsed",
+        "working",
+        "thinking",
+        "running",
+        "tokenizing",
+        "status",
+        "esc to interrupt",
+        "esc to cancel",
+        "|",
+        "·",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+        || lower.starts_with('[');
+    if !status_context {
+        return false;
+    }
+    let has_clock = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != ':')
+        .any(|tok| {
+            let parts: Vec<&str> = tok.split(':').collect();
+            (parts.len() == 2 || parts.len() == 3)
+                && parts
+                    .iter()
+                    .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+    let has_seconds = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|tok| {
+            tok.strip_suffix('s').is_some_and(|digits| {
+                (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+    has_clock || has_seconds
+}
+
+fn is_separator_rule(trimmed: &str) -> bool {
+    trimmed.chars().count() >= 3
+        && trimmed.chars().all(|ch| {
+            matches!(
+                ch,
+                '─' | '━'
+                    | '═'
+                    | '-'
+                    | '='
+                    | '╭'
+                    | '╮'
+                    | '└'
+                    | '┘'
+                    | '┌'
+                    | '┐'
+                    | '╰'
+                    | '╯'
+                    | '│'
+            )
+        })
+}
+
+fn expand_dialog_up(plain_lines: &[String], anchor: usize, max_non_empty: usize) -> usize {
+    let mut start = anchor;
+    let mut non_empty = 0usize;
+    let mut blanks = 0usize;
+    for idx in (0..anchor).rev() {
+        let trimmed = plain_lines[idx].trim();
+        if trimmed.is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                break;
+            }
+            continue;
+        }
+        if is_status_chrome_line(trimmed) {
+            break;
+        }
+        if is_separator_rule(trimmed) {
+            start = idx;
+            break;
+        }
+        blanks = 0;
+        non_empty += 1;
+        start = idx;
+        if non_empty >= max_non_empty {
+            break;
+        }
+    }
+    start
+}
+
+fn expand_dialog_down(plain_lines: &[String], anchor: usize, max_non_empty: usize) -> usize {
+    let mut end = anchor;
+    let mut non_empty = 0usize;
+    let mut blanks = 0usize;
+    for (idx, line) in plain_lines.iter().enumerate().skip(anchor + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                break;
+            }
+            continue;
+        }
+        if is_status_chrome_line(trimmed) {
+            break;
+        }
+        blanks = 0;
+        non_empty += 1;
+        end = idx;
+        if non_empty >= max_non_empty {
+            break;
+        }
+    }
+    end
+}
+
+fn find_unnumbered_dialog_span(plain_lines: &[String]) -> Option<(usize, usize)> {
+    let trust_matches: Vec<usize> = plain_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if is_status_chrome_line(line) {
+                return None;
+            }
+            let lower = line.to_ascii_lowercase();
+            let is_trust = [
+                "do you trust",
+                "quick safety check:",
+                "accessing workspace:",
+                "yes, i trust",
+                "no, exit",
+                "enter y/n",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle));
+            is_trust.then_some(idx)
+        })
+        .collect();
+    if let (Some(&first), Some(&last)) = (trust_matches.first(), trust_matches.last()) {
+        return Some((
+            expand_dialog_up(plain_lines, first, 4),
+            expand_dialog_down(plain_lines, last, 4),
+        ));
+    }
+    let footer_idx = plain_lines
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, line)| {
+            if is_status_chrome_line(line) {
+                return None;
+            }
+            let lower = line.to_ascii_lowercase();
+            let is_footer = [
+                "select with numbers [",
+                "enter to confirm",
+                "tab amend",
+                "esc skip",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+                || (lower.contains("navigate") && lower.contains("esc"));
+            is_footer.then_some(idx)
+        })?;
+    Some((
+        expand_dialog_up(plain_lines, footer_idx, 8),
+        expand_dialog_down(plain_lines, footer_idx, 2),
+    ))
 }
 
 fn parse_herdr_first_paint(raw_vt: &str) -> (Vec<String>, Option<CursorPos>, bool) {
@@ -2713,5 +3037,78 @@ mod tests {
             blocker_visible: false,
         });
         assert!(plain.highlighted_lines().is_empty());
+        assert!(plain.dialog_guard().is_none());
+    }
+
+    #[test]
+    fn dialog_guard_ignores_spinner_timer_and_cursor_but_catches_option_and_highlight_shifts() {
+        let render = |spinner: &str,
+                      timer: &str,
+                      cursor_col: u8,
+                      select_second: bool,
+                      opts: (&str, &str)| {
+            let (first_sgr, second_sgr) = if select_second {
+                ("", "\x1b[0;7m")
+            } else {
+                ("\x1b[0;7m", "")
+            };
+            let reset_first = if select_second { "" } else { "\x1b[0m" };
+            let reset_second = if select_second { "\x1b[0m" } else { "" };
+            let raw_vt = format!(
+                "\x1b[H\x1b[2J{spinner} Working ({timer})\r\n\
+                 ────────────────────\r\n\
+                 Allow Edit src/lib.rs?\r\n\
+                   {first_sgr}1. {}{reset_first}\r\n\
+                   {second_sgr}2. {}{reset_second}\r\n\
+                 Enter to confirm · Esc to cancel\r\n\
+                 \x1b[0;7m [status] elapsed {timer} \x1b[0m\r\n\
+                 \x1b[1;{cursor_col}H\x1b[?9001l",
+                opts.0, opts.1
+            );
+            TuiSnapshot::from_styled_vt(
+                RawStyledSnapshot {
+                    address: "t1",
+                    cols: 80,
+                    rows: 24,
+                    live_state: TerminalLiveState::Live { pid: Some(7) },
+                    title: None,
+                    raw_vt: &raw_vt,
+                },
+                SnapshotObservation {
+                    agent: Some("claude".to_string()),
+                    agent_status: AgentStatus::Blocked,
+                    rule: Some("permission_prompt".to_string()),
+                    blocker_visible: true,
+                },
+            )
+        };
+
+        let base = render("⠋", "00:01", 3, false, ("Allow", "Deny"));
+        let chrome_tick = render("⠹", "00:09", 14, false, ("Allow", "Deny"));
+        assert_ne!(
+            base.guard(),
+            chrome_tick.guard(),
+            "full-screen guard changes on chrome tick"
+        );
+        assert_eq!(
+            base.dialog_guard(),
+            chrome_tick.dialog_guard(),
+            "dialog_guard must ignore external spinner, timer, and cursor churn"
+        );
+        assert!(base.dialog_guard().is_some());
+
+        let highlight_shifted = render("⠹", "00:09", 14, true, ("Allow", "Deny"));
+        assert_ne!(
+            base.dialog_guard(),
+            highlight_shifted.dialog_guard(),
+            "dialog_guard must abort when reverse-video highlight moves"
+        );
+
+        let option_changed = render("⠹", "00:09", 14, false, ("Allow once", "Deny"));
+        assert_ne!(
+            base.dialog_guard(),
+            option_changed.dialog_guard(),
+            "dialog_guard must abort when choice label changes"
+        );
     }
 }

@@ -139,6 +139,10 @@ pub enum CommandStep {
     Pressing,
     /// The key was sent to the pane.
     Pressed,
+    /// A guarded key press aborted cleanly before touching the pane (for
+    /// example, optimistic dialog CAS failed or selection fidelity was missing),
+    /// consuming one retry slot across Bridge restarts without sending a key.
+    PressAborted,
 }
 
 /// Why a checkpoint commit was taken.

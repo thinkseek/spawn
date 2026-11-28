@@ -26,7 +26,7 @@ use spawn_host::engine_view::{
     AgyBrain, AgyDataDir, AgyWorkerHome, EnginePaths, EngineViews, HOST_DIRECTORIES, Mask,
     TMP_FALLBACK,
 };
-use spawn_host::{BwrapView, HerdrHost, Scratch, ViewConfig};
+use spawn_host::{BwrapView, HerdrCoreHost, Scratch, ViewConfig};
 
 fn required() -> bool {
     std::env::var("SPAWN_REQUIRE_HERDR").is_ok_and(|value| value == "1")
@@ -647,41 +647,69 @@ fn a_bind_that_would_uncover_a_mask_is_refused() {
 /// (a builtin: no child takes its place in the pane).
 const STUB_CLAUDE: &str = "#!/bin/sh\nprintf '> \\r\\n'\nwhile IFS= read -r line; do :; done\n";
 
-/// The installed `herdr`, checking `SPAWN_HERDR_PROGRAM` first, if any
-/// answers `--version`.
-fn herdr_program() -> Option<String> {
-    let env_program = std::env::var("SPAWN_HERDR_PROGRAM")
+/// The installed/built `spawn-hc`, checking `SPAWN_HERDR_CORE_PROGRAM`,
+/// sibling test target binaries, then `PATH`.
+fn spawn_hc_program() -> Option<String> {
+    if let Some(env_program) = std::env::var("SPAWN_HERDR_CORE_PROGRAM")
         .ok()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let home = std::env::var_os("HOME").map(|home| {
-        Path::new(&home)
-            .join(".local/bin/herdr")
-            .display()
-            .to_string()
-    });
-    env_program
+        .filter(|value| !value.is_empty())
+    {
+        return Some(env_program);
+    }
+    let sibling = std::env::current_exe().ok().into_iter().flat_map(|exe| {
+        [
+            exe.parent().map(|d| d.join("spawn-hc")),
+            exe.parent()
+                .and_then(Path::parent)
+                .map(|d| d.join("spawn-hc")),
+        ]
         .into_iter()
-        .chain(home)
-        .chain(["herdr".to_string()])
-        .find(|program| {
-            Command::new(program)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
+        .flatten()
+        .map(|p| p.display().to_string())
+    });
+    sibling.chain(["spawn-hc".to_string()]).find(|program| {
+        Command::new(program)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
 }
 
-/// A Herdr session of the test's own, stopped and deleted on drop.
-struct HerdrSession {
+/// An embedded `herdr-core` session of the test's own, stopped on drop.
+struct HerdrCoreSession {
     program: String,
     name: String,
-    runtime: PathBuf,
+    scratch: Scratch,
 }
 
-impl HerdrSession {
-    fn host(&self) -> HerdrHost {
+impl HerdrCoreSession {
+    fn new(program: String) -> Self {
+        let name = format!("spawn-view-test-{}", std::process::id());
+        // Short `/var/tmp` path keeps the Unix socket below Linux's 107-byte sun_path cap.
+        let scratch = Scratch::new_in(Path::new("/var/tmp"), "sev-hc");
+        let rt = scratch.join("run");
+        std::fs::create_dir_all(&rt).expect("runtime");
+        std::fs::set_permissions(&rt, std::fs::Permissions::from_mode(0o700)).expect("0700");
+        Self {
+            program,
+            name,
+            scratch,
+        }
+    }
+
+    fn runtime(&self) -> PathBuf {
+        self.scratch.join("run")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.runtime()
+            .join("hcr")
+            .join(format!("{}.sock", self.name))
+    }
+
+    fn host(&self) -> HerdrCoreHost {
         let host_env = spawn_host::TerminalHostEnv {
             home: std::env::var_os("HOME").map(PathBuf::from),
             scrubbed_env_keys: spawn_host::TerminalHostEnv::collect_scrubbed_keys(
@@ -689,71 +717,73 @@ impl HerdrSession {
             ),
             ..spawn_host::TerminalHostEnv::default()
         };
-        HerdrHost::on_session(&self.program, &self.name, host_env)
+        HerdrCoreHost::on_session(&self.program, &self.name, host_env)
             .expect("a valid session")
-            .with_runtime_under(self.runtime.clone())
+            .with_runtime_under(self.runtime())
             .with_terminate_waits(Duration::from_secs(3), Duration::from_secs(2))
     }
 
-    fn herdr(&self, arguments: &[&str]) {
+    fn stop(&self) {
         let mut command = Command::new(&self.program);
         command
-            .args(arguments)
+            .args(["server", "stop"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(|name| name.starts_with("HERDR_")) {
+            if name
+                .to_str()
+                .is_some_and(|name| name.starts_with("HERDR_") || name.starts_with("HC_"))
+            {
                 command.env_remove(name);
             }
         }
+        let rt = self.runtime();
+        command
+            .env("XDG_RUNTIME_DIR", rt.join("hcr"))
+            .env("XDG_STATE_HOME", rt.join("hcs"))
+            .env("XDG_CONFIG_HOME", rt.join("hcc"))
+            .env("HC_SESSION", &self.name)
+            .env("HC_SOCKET", self.socket());
         let _ = command.status();
     }
 }
 
-impl Drop for HerdrSession {
+impl Drop for HerdrCoreSession {
     fn drop(&mut self) {
-        self.herdr(&["--session", &self.name, "server", "stop"]);
+        self.stop();
         let deadline = Instant::now() + Duration::from_secs(5);
         while matches!(self.host().server(), ServerSeen::Answers(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.herdr(&["session", "delete", &self.name]);
     }
 }
 
-/// Herdr still detects an agent started inside the view (no new session,
-/// its own pid namespace), and the view hides Herdr's own session socket:
-/// a client inside cannot reach Herdr to open a pane outside the view.
+/// Embedded `herdr-core` still detects an agent started inside the view (no
+/// new session, its own pid namespace), and the view hides the host's session
+/// socket directory so a client inside cannot reach `spawn-hc` to escape.
 #[test]
 fn herdr_detects_an_agent_inside_the_view_that_cannot_reach_its_socket() {
     let _serial = exclusive();
-    let Some(program) = herdr_program() else {
+    let Some(program) = spawn_hc_program() else {
         assert!(
             !required(),
-            "SPAWN_REQUIRE_HERDR=1 and no herdr is installed"
+            "SPAWN_REQUIRE_HERDR=1 and no spawn-hc is installed/built"
         );
-        eprintln!("skipped: no herdr installed");
+        eprintln!("skipped: no spawn-hc installed/built");
         return;
     };
     let fixture = Fixture::new();
-    // The real Herdr session directory of this user is masked too.
+    let session = HerdrCoreSession::new(program);
     let real_home = PathBuf::from(std::env::var("HOME").expect("HOME"));
     let real_config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map_or_else(|| real_home.join(".config"), PathBuf::from);
     let mut config = fixture.config();
-    config.host_directories.push(real_config.join("herdr"));
+    config.host_directories.push(real_config.join("herdr-core"));
+    config.host_directories.push(session.runtime().join("hcr"));
     let Some(view) = view(config) else {
         return;
-    };
-    let runtime = fixture.scratch.join("herdr-run");
-    std::fs::create_dir(&runtime).expect("runtime");
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).expect("0700");
-    let session = HerdrSession {
-        program,
-        name: format!("spawn-view-test-{}", std::process::id()),
-        runtime,
     };
     let host = session.host();
     let bin = fixture.scratch.join("bin");
@@ -798,15 +828,14 @@ fn herdr_detects_an_agent_inside_the_view_that_cannot_reach_its_socket() {
         let reading = host
             .agent(&terminal, &id)
             .expect("agent")
-            .expect("herdr reads agents");
+            .expect("herdr-core reads agents");
         if reading.agent.is_some() || Instant::now() >= deadline {
             break reading;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(reading.agent.as_deref(), Some("claude"), "{reading:?}");
-    // The session's socket, as the host found it, is not there inside.
-    let socket = real_config.join(format!("herdr/sessions/{}/herdr.sock", session.name));
+    let socket = session.socket();
     assert!(socket.exists(), "the host's socket: {}", socket.display());
     let check = view
         .wrap(&ViewedLaunch {

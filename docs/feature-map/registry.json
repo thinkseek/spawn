@@ -1232,10 +1232,10 @@
     },
     {
       "id": "cap-herdr-runner",
-      "title": "Herdr / Embedded herdr-core Terminal Adapter, Runner & Process Lifecycle",
+      "title": "Embedded herdr-core Terminal Adapter, Runner & Process Lifecycle",
       "kind": "capability",
       "parent": "domain-host-execution",
-      "summary": "Single Herdr terminal backend (`spawn-hc` / `herdr-core` default, legacy `herdr` mode), `spawn run` wrapper, off-loop process-tree termination, filesystem watcher, zombie detection, host audit, and the filesystem view (`bwrap`, SPAWN_ENGINE_VIEW) an engine without deny rules runs in.",
+      "summary": "Single embedded `spawn-hc` (`herdr-core`) terminal backend (`HerdrCoreHost` / `HerdrPool`), `spawn run` wrapper, off-loop process-tree termination, filesystem watcher, zombie detection, host audit, and the filesystem view (`bwrap`, SPAWN_ENGINE_VIEW) an engine without deny rules runs in.",
       "files": [
         "crates/ghostty-vt/Cargo.toml",
         "crates/ghostty-vt/src/keys.rs",
@@ -1252,7 +1252,6 @@
         "crates/spawn-host/src/audit.rs",
         "crates/spawn-host/src/container.rs",
         "crates/spawn-host/src/engine_view.rs",
-        "crates/spawn-host/src/herdr.rs",
         "crates/spawn-host/src/herdr_core.rs",
         "crates/spawn-host/src/herdr_global.rs",
         "crates/spawn-host/src/herdr_witness.rs",
@@ -1263,7 +1262,6 @@
         "crates/spawn-host/src/watch.rs",
         "crates/spawn-host/tests/api.rs",
         "crates/spawn-host/tests/engine_view.rs",
-        "crates/spawn-host/tests/herdr.rs",
         "crates/spawn-host/tests/herdr_core.rs",
         "crates/spawn-host/tests/runner.rs",
         "crates/spawn-host/tests/undumpable_auxv.rs",

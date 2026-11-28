@@ -714,6 +714,116 @@ pub trait WorkspaceStore: Send + Sync {
 #[error("terminal failure: {0}")]
 pub struct TerminalError(pub String);
 
+/// Optimistic CAS guard passed to [`TerminalHost::send_key_chords`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyGuard {
+    /// Require the entire visible screen hash (`TuiSnapshot::guard`) to match.
+    FullScreen(ScreenGuard),
+    /// Require only the active dialog's anchored content, choices, and
+    /// highlight state (`TuiSnapshot::dialog_guard`) to match, ignoring
+    /// external spinner, timer, and cursor ticks.
+    Dialog(ScreenGuard),
+}
+
+impl std::fmt::Display for KeyGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FullScreen(guard) => write!(f, "full:{guard}"),
+            Self::Dialog(guard) => write!(f, "dialog:{guard}"),
+        }
+    }
+}
+
+impl KeyGuard {
+    /// Verifies that `snapshot` is `StyledVt` (`selection_observable`) and
+    /// matches this guard token for `terminal`.
+    pub fn verify(
+        self,
+        terminal: &str,
+        snapshot: Option<&crate::tui::TuiSnapshot>,
+    ) -> Result<(), KeySendError> {
+        let Some(snapshot) = snapshot else {
+            return Err(KeySendError::UnobservableSelection {
+                terminal: terminal.to_string(),
+                reason: "terminal has no snapshot for guarded key send".to_string(),
+            });
+        };
+        if !snapshot.selection_observable() {
+            return Err(KeySendError::UnobservableSelection {
+                terminal: terminal.to_string(),
+                reason: "guarded key send rejected under PlainTextOnly fidelity".to_string(),
+            });
+        }
+        match self {
+            Self::FullScreen(expected) => {
+                let got = snapshot.guard();
+                if got != expected {
+                    return Err(KeySendError::GuardMismatch {
+                        terminal: terminal.to_string(),
+                        expected: self,
+                        got: format!("full:{got}"),
+                    });
+                }
+            }
+            Self::Dialog(expected) => match snapshot.dialog_guard() {
+                Some(got) if got == expected => {}
+                Some(got) => {
+                    return Err(KeySendError::GuardMismatch {
+                        terminal: terminal.to_string(),
+                        expected: self,
+                        got: format!("dialog:{got}"),
+                    });
+                }
+                None => {
+                    return Err(KeySendError::GuardMismatch {
+                        terminal: terminal.to_string(),
+                        expected: self,
+                        got: "dialog:none".to_string(),
+                    });
+                }
+            },
+        }
+        Ok(())
+    }
+}
+
+/// Typed failure returned by [`TerminalHost::send_key_chords`].
+#[derive(Debug, Error)]
+pub enum KeySendError {
+    /// The guarded screen or dialog state drifted before keys were sent.
+    #[error("guard_mismatch: terminal {terminal} screen changed (expected {expected}, got {got})")]
+    GuardMismatch {
+        /// Terminal that drifted.
+        terminal: String,
+        /// Guard required by the caller.
+        expected: KeyGuard,
+        /// Guard observed at send time.
+        got: String,
+    },
+    /// Selection fidelity was unavailable (`PlainTextOnly` or missing snapshot).
+    #[error("unobservable_selection: terminal {terminal}: {reason}")]
+    UnobservableSelection {
+        /// Terminal whose selection state was unobservable.
+        terminal: String,
+        /// Reason selection observation failed.
+        reason: String,
+    },
+    /// Underlying terminal transport or host failure.
+    #[error(transparent)]
+    Terminal(#[from] TerminalError),
+}
+
+impl KeySendError {
+    /// True when retrying after capturing a fresh snapshot may succeed.
+    #[must_use]
+    pub const fn is_guard_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::GuardMismatch { .. } | Self::UnobservableSelection { .. }
+        )
+    }
+}
+
 /// Process to start in a new terminal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -977,25 +1087,11 @@ pub trait TerminalHost: Send + Sync {
         terminal: &TerminalName,
         workspace: &WorkspaceId,
         keys: &KeyChordSequence,
-        expected_guard: Option<ScreenGuard>,
-    ) -> Result<(), TerminalError> {
+        expected_guard: Option<KeyGuard>,
+    ) -> Result<(), KeySendError> {
         if let Some(want) = expected_guard {
-            let Some(snapshot) = self.capture_snapshot(terminal, workspace)? else {
-                return Err(TerminalError(format!(
-                    "unobservable_selection: terminal {terminal} has no snapshot for guarded key send"
-                )));
-            };
-            if !snapshot.selection_observable() {
-                return Err(TerminalError(format!(
-                    "unobservable_selection: terminal {terminal} guarded key send rejected under PlainTextOnly fidelity"
-                )));
-            }
-            let got = snapshot.guard();
-            if got != want {
-                return Err(TerminalError(format!(
-                    "guard_mismatch: terminal {terminal} screen changed (expected {want}, got {got})"
-                )));
-            }
+            let snapshot = self.capture_snapshot(terminal, workspace)?;
+            want.verify(&terminal.to_string(), snapshot.as_ref())?;
         }
         let legacy: Vec<String> = keys
             .as_slice()
@@ -1003,7 +1099,8 @@ pub trait TerminalHost: Send + Sync {
             .map(KeyChord::to_legacy_tmux_name)
             .collect();
         let refs: Vec<&str> = legacy.iter().map(String::as_str).collect();
-        self.send_keys(terminal, workspace, &refs)
+        self.send_keys(terminal, workspace, &refs)?;
+        Ok(())
     }
 
     /// The bytes of the file at `path`, as the terminal's process sees it,

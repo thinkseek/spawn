@@ -715,39 +715,6 @@ pub(crate) fn alert_untested(store: &spawn_postgres::PostgresStore) -> Option<St
     }
 }
 
-/// The terminal backend's part of the answer: Herdr with its
-/// program's version (`herdr --version`, bounded) and its running server's
-/// protocol and manifests ([`spawn_host::HerdrHost::server_facts`]), or why
-/// they could not be read.
-fn herdr_backend(herdr: &spawn_host::HerdrHost, shards: Option<usize>) -> Value {
-    let version = run_bounded(herdr.program(), &["--version"], VERSION_LIMIT);
-    let mut answer = json!({
-        "backend": "herdr",
-        "program": herdr.program(),
-        "session": herdr.session(),
-        "version": version.as_ref().ok().map(|text| text.trim().to_string()),
-        "version_error": version.err(),
-        "expected_protocol": spawn_host::herdr::PROTOCOL,
-        "pinned_manifests": spawn_host::herdr::MANIFESTS
-            .iter()
-            .map(|(agent, version)| json!({ "agent": agent, "version": version }))
-            .collect::<Vec<_>>(),
-    });
-    if let Some(count) = shards {
-        answer["shards"] = json!(count);
-    }
-    match herdr.server_facts() {
-        Ok(facts) => {
-            answer["server"] = facts;
-        }
-        Err(error) => {
-            answer["server"] = Value::Null;
-            answer["server_error"] = json!(error.0);
-        }
-    }
-    answer
-}
-
 fn herdr_core_backend(hc: &spawn_host::HerdrCoreHost, shards: Option<usize>) -> Value {
     let version = run_bounded(hc.program(), &["--version"], VERSION_LIMIT);
     let mut answer = json!({
@@ -781,17 +748,11 @@ fn terminal_backend() -> Value {
         Err(error) => return json!({ "backend": null, "error": error }),
     };
     match host {
-        spawn_host::LocalTerminalHost::Herdr(herdr) => herdr_backend(&herdr, None),
         spawn_host::LocalTerminalHost::HerdrCore(hc) => herdr_core_backend(&hc, None),
-        spawn_host::LocalTerminalHost::HerdrPool(pool) => {
-            if let Some(hc) = pool.primary_core() {
-                herdr_core_backend(hc, Some(pool.shard_count()))
-            } else if let Some(herdr) = pool.primary_legacy() {
-                herdr_backend(herdr, Some(pool.shard_count()))
-            } else {
-                json!({ "backend": "herdr", "shards": pool.shard_count() })
-            }
-        }
+        spawn_host::LocalTerminalHost::HerdrPool(pool) => match pool.primary_core() {
+            Some(hc) => herdr_core_backend(hc, Some(pool.shard_count())),
+            None => json!({ "backend": "herdr", "shards": pool.shard_count() }),
+        },
     }
 }
 
