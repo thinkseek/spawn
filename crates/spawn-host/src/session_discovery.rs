@@ -939,6 +939,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 

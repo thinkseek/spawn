@@ -19,12 +19,12 @@ use spawn_core::agent_events::{
     fuse_all_agent_events, parse_session_lines, slice_events_after_key,
     summarize_agent_observability,
 };
-use spawn_core::port::{AgentReading, AgentStatus, TerminalError};
+use spawn_core::port::{AgentReading, AgentStatus, KeyGuard, KeySendError, TerminalError};
 use spawn_core::tui::{
-    DiscoveredTerminal, ExitCause, InterruptOutcome, InterruptReport, KeyChord, RawPlainSnapshot,
-    RawStyledSnapshot, ScreenGuard, SnapshotObservation, TerminalAddress, TerminalLiveState,
-    TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome, WaitReason,
-    is_reserved_spawn_label,
+    DiscoveredTerminal, ExitCause, InterruptOutcome, InterruptReport, KeyChord, KeyChordSequence,
+    RawPlainSnapshot, RawStyledSnapshot, ScreenGuard, SnapshotObservation, TerminalAddress,
+    TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
+    WaitReason, is_reserved_spawn_label,
 };
 
 use crate::herdr_witness::{OscStatus, ProcSnapshot, inspect_process_tree_in, observe_in};
@@ -837,6 +837,34 @@ impl HerdrGlobalClient {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    /// Sends `keys` to `address` in a single `terminal.keys` RPC after verifying
+    /// `expected_guard` against a fresh styled VT snapshot, returning typed [`KeySendError`].
+    pub fn send_keys_guarded(
+        &self,
+        address: &str,
+        keys: &KeyChordSequence,
+        expected_guard: Option<KeyGuard>,
+    ) -> Result<(), KeySendError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| TerminalError(format!("invalid terminal address {address}: {msg}")))?;
+        if let Some(want) = expected_guard {
+            let actual = self.snapshot(address).map_err(TerminalError::from)?;
+            want.verify(address, Some(&actual))?;
+        }
+        let specs: Vec<String> = keys
+            .as_slice()
+            .iter()
+            .map(KeyChord::to_herdr_spec)
+            .collect();
+        self.call_rpc(
+            "terminal.keys",
+            &json!({ "terminal": address, "keys": specs }),
+            CALL_LIMIT,
+        )
+        .map_err(TerminalError::from)?;
         Ok(())
     }
 

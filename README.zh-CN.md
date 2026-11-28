@@ -42,7 +42,6 @@ Spawn 在隔离的工作区中运行编码 agent（Claude Code，可选 agy）�
 | git | 2.43+（启动时检查） | 分支与工作区 |
 | Claude Code | 当前版本 | 默认引擎 |
 | `agy`、`bwrap` | 可选 | 第二引擎及其沙箱 |
-| herdr | 0.9.5（可选） | 仅用于 `SPAWN_HERDR_MODE=legacy` |
 
 ## 安装
 
@@ -80,7 +79,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_AGY_MODEL` | 不设 | agy 的模型；不设时拒绝启动 agy |
 | `SPAWN_ENGINE_VIEW` | `required` | 沙箱策略：`required`、`container` 或 `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `git` | `git`、`d6` 或 `auto` |
-| `SPAWN_HERDR_MODE` | `core` | `core`（同级 `spawn-hc`）或 `legacy`（外部 `herdr`） |
+| `SPAWN_HERDR_MODE` | `core` | 仅支持 `core`（同级内置 `spawn-hc`；`legacy` 已退役） |
 | `SPAWN_JUDGE_URL` | 不设 | 可选判定服务；不设时只用规则判定 |
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` 绑定地址 |
 | `SPAWN_SERVE_TOKEN` | 不设 | Bearer token；非回环地址必填 |

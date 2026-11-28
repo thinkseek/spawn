@@ -1,16 +1,16 @@
-//! Host adapters: embedded `herdr-core` / legacy `herdr` terminals, the workspace stores (D6 CAS
+//! Host adapters: embedded `herdr-core` (`spawn-hc`) terminals, the workspace stores (D6 CAS
 //! default and Git border under one [`LocalWorkspaceStore`]), descriptor-safe reflink primitives,
 //! the local transcript archive, and the filesystem view (`bwrap`) an engine without deny rules runs in.
 //!
-//! The Herdr and git adapters wrap external binaries (`spawn-hc` / `herdr`,
-//! `git`) and apply uniform locale and error handling (`git` runs in the C
-//! locale via [`git_command`]).
+//! The Herdr and git adapters wrap external binaries (`spawn-hc`, `git`) and
+//! apply uniform locale and error handling (`git` runs in the C locale via
+//! [`git_command`]).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use spawn_core::id::{TerminalName, WorkspaceId};
-use spawn_core::port::TerminalError;
+use spawn_core::port::{KeyGuard, KeySendError, TerminalError};
 
 pub mod agent_files;
 pub mod archive_mask;
@@ -24,7 +24,6 @@ pub mod engine_view;
 pub mod git;
 pub mod git_border;
 pub mod git_process;
-pub mod herdr;
 pub mod herdr_core;
 pub mod herdr_global;
 pub mod herdr_witness;
@@ -72,8 +71,7 @@ pub use git_border::{BorderRefTarget, GitBorderAdapter};
 pub use git_process::git_command;
 #[cfg(any(test, feature = "testing"))]
 pub use git_process::test_git_command;
-pub use herdr::{HerdrHost, HerdrPool};
-pub use herdr_core::HerdrCoreHost;
+pub use herdr_core::{DEFAULT_SESSION, HerdrCoreHost, HerdrPool, MAX_SHARDS};
 pub use herdr_global::{HerdrDiscoveryEnv, HerdrGlobalClient};
 pub use merkle_merge::{
     ConflictKind, ConflictLabels, MergeBaseError, MergeDriver, MergeOptions, MergeShadowOutcome,
@@ -97,13 +95,11 @@ pub use workspace_rules::{
 };
 
 /// The terminal host of this machine Spawn runs on: embedded `herdr-core`
-/// (`spawn-hc`), legacy `herdr`, or pooled shards, told apart only here.
+/// (`spawn-hc`) single host or sharded pool.
 pub enum LocalTerminalHost {
-    /// Legacy external `herdr` daemon host.
-    Herdr(HerdrHost),
     /// Embedded `herdr-core` daemon host (`spawn-hc`, default).
     HerdrCore(HerdrCoreHost),
-    /// Sharded pool of `herdr` daemon hosts.
+    /// Sharded pool of embedded `herdr-core` daemon hosts (`spawn-hc`).
     HerdrPool(HerdrPool),
 }
 
@@ -113,7 +109,6 @@ impl LocalTerminalHost {
     #[must_use]
     pub fn with_files_beneath(self, projects: beneath::Beneath) -> Self {
         match self {
-            Self::Herdr(host) => Self::Herdr(host.with_files_beneath(projects)),
             Self::HerdrCore(host) => Self::HerdrCore(host.with_files_beneath(projects)),
             Self::HerdrPool(pool) => Self::HerdrPool(pool.with_files_beneath(projects)),
         }
@@ -121,7 +116,6 @@ impl LocalTerminalHost {
 
     fn inner(&self) -> &dyn spawn_core::port::TerminalHost {
         match self {
-            Self::Herdr(host) => host,
             Self::HerdrCore(host) => host,
             Self::HerdrPool(pool) => pool,
         }
@@ -221,8 +215,8 @@ impl spawn_core::port::TerminalHost for LocalTerminalHost {
         terminal: &TerminalName,
         workspace: &WorkspaceId,
         keys: &spawn_core::tui::KeyChordSequence,
-        expected_guard: Option<spawn_core::tui::ScreenGuard>,
-    ) -> Result<(), TerminalError> {
+        expected_guard: Option<KeyGuard>,
+    ) -> Result<(), KeySendError> {
         self.inner()
             .send_key_chords(terminal, workspace, keys, expected_guard)
     }
@@ -340,16 +334,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_herdr_host_returns_none_from_capture_snapshot() {
-        let herdr = crate::HerdrHost::on_session(
-            "herdr",
-            "legacy-snapshot-test",
-            crate::TerminalHostEnv::default(),
+    fn herdr_pool_local_terminal_host_delegates_session_queries() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = crate::Scratch::new_in(std::path::Path::new("/var/tmp"), "plh");
+        std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("0700");
+        let pool = super::HerdrPool::on_core_session(
+            "spawn-hc",
+            "pool-local",
+            2,
+            &crate::TerminalHostEnv::default(),
         )
-        .expect("legacy herdr host");
-        let host = LocalTerminalHost::Herdr(herdr);
+        .expect("core pool")
+        .with_runtime_under(base.path());
+        let host = LocalTerminalHost::HerdrPool(pool);
         let term = spawn_core::id::TerminalName::new("spawn-exec_1").expect("terminal");
         let ws = WorkspaceId::new("local:/tmp").expect("workspace");
-        assert_eq!(host.capture_snapshot(&term, &ws).expect("snapshot"), None);
+        assert!(!host.is_alive(&term, &ws).expect("alive"));
+        assert!(host.capture_snapshot(&term, &ws).is_err());
     }
 }
