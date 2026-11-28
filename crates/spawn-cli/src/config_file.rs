@@ -1383,10 +1383,10 @@ fn resolve_terminal_env(
     if let Some(toolchain) = &cfg.terminal.toolchain_paths
         && !toolchain.is_empty()
     {
-        if let Some(herdr_bin) = find_program_in_paths("herdr", toolchain) {
+        if let Some(hc_bin) = find_program_in_paths("spawn-hc", toolchain) {
             entries.insert(
-                "SPAWN_HERDR_PROGRAM".to_string(),
-                herdr_bin.display().to_string(),
+                "SPAWN_HERDR_CORE_PROGRAM".to_string(),
+                hc_bin.display().to_string(),
             );
         }
         let mut combined = toolchain.join(":");
@@ -2406,7 +2406,7 @@ fn render_from_host_toml(
     };
 
     let mut toolchain_dirs: Vec<String> = Vec::new();
-    for tool in ["git", "herdr", "bwrap", "claude", "agy"] {
+    for tool in ["git", "spawn-hc", "bwrap", "claude", "agy"] {
         if let Some(found) = find_program_with_common_dirs(tool, env)
             && let Some(parent) = found.parent()
         {
@@ -2949,20 +2949,20 @@ fn probe_git(toolchain_paths: &[String]) -> Value {
 }
 
 fn probe_herdr(toolchain_paths: &[String]) -> Value {
-    let program = find_tool("herdr", toolchain_paths);
+    let program = find_tool("spawn-hc", toolchain_paths);
     match run_version_cmd(&program, &["--version"]) {
         Ok(raw) => json!({
             "installed": true,
             "ok": true,
             "program": program,
             "version": raw,
-            "expected_protocol": spawn_host::herdr::PROTOCOL,
+            "expected_generation": spawn_host::herdr_core::EXPECTED_GENERATION,
         }),
         Err(error) => json!({
             "installed": false,
             "ok": false,
             "program": program,
-            "expected_protocol": spawn_host::herdr::PROTOCOL,
+            "expected_generation": spawn_host::herdr_core::EXPECTED_GENERATION,
             "error": error,
         }),
     }

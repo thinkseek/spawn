@@ -172,9 +172,6 @@ pub(crate) fn terminal_host_env() -> spawn_host::TerminalHostEnv {
         xdg_state_home: env_value("XDG_STATE_HOME").map(PathBuf::from),
         xdg_config_home: env_value("XDG_CONFIG_HOME").map(PathBuf::from),
         xdg_runtime_dir: env_value("XDG_RUNTIME_DIR").map(PathBuf::from),
-        launch_clear_limit: Some(spawn_host::herdr::launch_clear_limit_from(
-            env_value("SPAWN_HERDR_LAUNCH_CLEAR_MS").as_deref(),
-        )),
         scrubbed_env_keys: spawn_host::TerminalHostEnv::collect_scrubbed_keys(process_var_keys()),
     }
 }
@@ -1200,12 +1197,13 @@ mod tests {
     }
 
     #[test]
-    fn terminal_host_selects_core_or_legacy_herdr_modes() {
+    fn terminal_host_selects_core_herdr_mode_and_refuses_legacy() {
         use super::{HerdrMode, herdr_mode};
         assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
         assert_eq!(herdr_mode(Some("")), Ok(HerdrMode::Core));
         assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some("legacy")), Ok(HerdrMode::Legacy));
+        let legacy_err = herdr_mode(Some("legacy")).expect_err("legacy retired");
+        assert!(legacy_err.contains("retired"), "{legacy_err}");
         assert!(herdr_mode(Some("tmux")).is_err());
     }
 
@@ -1301,16 +1299,16 @@ fn check_terminal_backend(value: Option<&str>) -> Result<(), String> {
 }
 
 /// How many Herdr server shards `SPAWN_HERDR_SHARDS` configures (`1` when unset
-/// or empty; `1..=spawn_host::herdr::MAX_SHARDS`).
+/// or empty; `1..=spawn_host::MAX_SHARDS`).
 pub(crate) fn herdr_shards(value: Option<&str>) -> Result<usize, String> {
     let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) else {
         return Ok(1);
     };
     match text.parse::<usize>() {
-        Ok(shards) if (1..=spawn_host::herdr::MAX_SHARDS).contains(&shards) => Ok(shards),
+        Ok(shards) if (1..=spawn_host::MAX_SHARDS).contains(&shards) => Ok(shards),
         _ => Err(format!(
             "SPAWN_HERDR_SHARDS={text:?} must be a whole number from 1 to {}",
-            spawn_host::herdr::MAX_SHARDS
+            spawn_host::MAX_SHARDS
         )),
     }
 }
@@ -1318,19 +1316,21 @@ pub(crate) fn herdr_shards(value: Option<&str>) -> Result<usize, String> {
 /// Which Herdr implementation backs `SPAWN_TERMINAL_BACKEND=herdr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HerdrMode {
-    /// Embedded `herdr-core` daemon via `spawn-hc` (the default).
+    /// Embedded `herdr-core` daemon via `spawn-hc` (the only supported engine).
     Core,
-    /// Explicit fallback to external legacy `herdr 0.9.5`.
-    Legacy,
 }
 
 /// Selects [`HerdrMode`] from `SPAWN_HERDR_MODE` (`core` by default).
 pub(crate) fn herdr_mode(value: Option<&str>) -> Result<HerdrMode, String> {
     match value.map(str::trim) {
         None | Some("" | "core") => Ok(HerdrMode::Core),
-        Some("legacy") => Ok(HerdrMode::Legacy),
+        Some("legacy") => Err(
+            "SPAWN_HERDR_MODE=\"legacy\" is no longer supported: legacy external herdr has \
+             been retired; use core (embedded spawn-hc, the default)"
+                .to_string(),
+        ),
         Some(other) => Err(format!(
-            "SPAWN_HERDR_MODE={other:?} names no herdr engine: use core (the default) or legacy"
+            "SPAWN_HERDR_MODE={other:?} names no herdr engine: only core (the default) is supported"
         )),
     }
 }
@@ -1354,42 +1354,29 @@ fn sibling_spawn_hc() -> String {
 }
 
 /// The terminal host the environment describes: embedded `herdr-core` via
-/// `spawn-hc` by default (or external legacy `herdr 0.9.5` with
-/// `SPAWN_HERDR_MODE=legacy`) on the session `SPAWN_HERDR_SESSION` (`spawn` by
-/// default), sharded across `SPAWN_HERDR_SHARDS` independent servers when
-/// greater than 1.
+/// `spawn-hc` on the session `SPAWN_HERDR_SESSION` (`spawn` by default),
+/// sharded across `SPAWN_HERDR_SHARDS` independent servers when greater than 1.
 pub(crate) fn terminal_host() -> Result<spawn_host::LocalTerminalHost, String> {
     check_terminal_backend(env_value("SPAWN_TERMINAL_BACKEND").as_deref())?;
-    let mode = herdr_mode(env_value("SPAWN_HERDR_MODE").as_deref())?;
-    let session = env_or("SPAWN_HERDR_SESSION", spawn_host::herdr::DEFAULT_SESSION);
+    let HerdrMode::Core = herdr_mode(env_value("SPAWN_HERDR_MODE").as_deref())?;
+    let session = env_or("SPAWN_HERDR_SESSION", spawn_host::DEFAULT_SESSION);
     let shards = herdr_shards(env_value("SPAWN_HERDR_SHARDS").as_deref())?;
     let host_env = terminal_host_env();
-    Ok(match (mode, shards) {
-        (HerdrMode::Core, 1) => spawn_host::LocalTerminalHost::HerdrCore(
+    Ok(if shards == 1 {
+        spawn_host::LocalTerminalHost::HerdrCore(
             spawn_host::HerdrCoreHost::on_session(&sibling_spawn_hc(), &session, host_env)
                 .map_err(|error| format!("SPAWN_HERDR_SESSION: {}", error.0))?,
-        ),
-        (HerdrMode::Core, count) => spawn_host::LocalTerminalHost::HerdrPool(
-            spawn_host::HerdrPool::on_core_session(&sibling_spawn_hc(), &session, count, &host_env)
-                .map_err(|error| format!("SPAWN_HERDR_SESSION: {}", error.0))?,
-        ),
-        (HerdrMode::Legacy, 1) => spawn_host::LocalTerminalHost::Herdr(
-            spawn_host::HerdrHost::on_session(
-                &env_or("SPAWN_HERDR_PROGRAM", "herdr"),
+        )
+    } else {
+        spawn_host::LocalTerminalHost::HerdrPool(
+            spawn_host::HerdrPool::on_core_session(
+                &sibling_spawn_hc(),
                 &session,
-                host_env,
-            )
-            .map_err(|error| format!("SPAWN_HERDR_SESSION: {}", error.0))?,
-        ),
-        (HerdrMode::Legacy, count) => spawn_host::LocalTerminalHost::HerdrPool(
-            spawn_host::HerdrPool::on_session(
-                &env_or("SPAWN_HERDR_PROGRAM", "herdr"),
-                &session,
-                count,
+                shards,
                 &host_env,
             )
             .map_err(|error| format!("SPAWN_HERDR_SESSION: {}", error.0))?,
-        ),
+        )
     })
 }
 
@@ -1615,12 +1602,12 @@ mod workspace_tests {
     }
 
     #[test]
-    fn herdr_mode_defaults_to_core_and_allows_legacy() {
+    fn herdr_mode_defaults_to_core_and_refuses_legacy() {
         use super::{HerdrMode, herdr_mode};
         assert_eq!(herdr_mode(None), Ok(HerdrMode::Core));
         assert_eq!(herdr_mode(Some("")), Ok(HerdrMode::Core));
         assert_eq!(herdr_mode(Some(" core ")), Ok(HerdrMode::Core));
-        assert_eq!(herdr_mode(Some("legacy")), Ok(HerdrMode::Legacy));
+        assert!(herdr_mode(Some("legacy")).is_err());
         assert!(herdr_mode(Some("other")).is_err());
     }
 

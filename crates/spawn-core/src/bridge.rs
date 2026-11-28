@@ -117,15 +117,15 @@ use crate::id::{
 use crate::port::WORKSPACE_STALE;
 use crate::port::{
     AgentReading, AgentStatus, BaseMerge, Branch, CommandQueue, Commit, EngineView, EventLog,
-    FileWatch, Launch, MOUNT_CANCELLED, READ_LIMIT, Runner, ServerSeen, StoreError, TerminalError,
-    TerminalHost, TranscriptArchive, UNMOUNT_IN_USE, ViewedLaunch, WatchError, WorkspaceError,
-    WorkspaceStore,
+    FileWatch, KeyGuard, KeySendError, Launch, MOUNT_CANCELLED, READ_LIMIT, Runner, ServerSeen,
+    StoreError, TerminalError, TerminalHost, TranscriptArchive, UNMOUNT_IN_USE, ViewedLaunch,
+    WatchError, WorkspaceError, WorkspaceStore,
 };
 pub use crate::port::{BridgeShard, ShardCoverage, ShardCoveragePolicy, ShardPartition};
 use crate::screen::{ScreenState, TAIL_LINES};
 use crate::time::{Clock, SystemClock};
 use crate::transcripts::{self, ArchiveProgress};
-use crate::tui::{KeyChord, KeyChordSequence, ScreenGuard, TuiSnapshot};
+use crate::tui::{KeyChord, KeyChordSequence, TuiSnapshot};
 
 /// Final checkpoints an ending execution tries on consecutive ticks before
 /// its end counts as stalled: the terminal is killed, the workspace stays
@@ -1182,10 +1182,12 @@ enum Press {
     /// Nothing recorded: the key is due.
     #[default]
     Due,
-    /// `pressing` recorded and no `pressed`: it may have reached the pane.
+    /// `pressing` recorded and no `pressed`/`press_aborted`: it may have reached the pane.
     Pressing,
     /// `pressed`: it was sent.
     Pressed,
+    /// `press_aborted`: guarded delivery aborted before sending any key.
+    Aborted,
 }
 
 /// What a retried command's typing comes to ([`SessionView::typing`]).
@@ -1309,6 +1311,11 @@ impl SessionView {
                     CommandStep::Pressed => {
                         steps.press = Press::Pressed;
                         self.last_effect = Some(record.position);
+                    }
+                    CommandStep::PressAborted => {
+                        if steps.press != Press::Pressed {
+                            steps.press = Press::Aborted;
+                        }
                     }
                 }
             }
@@ -1510,10 +1517,9 @@ struct PromptProgress {
     attempts: usize,
     answered_trust: bool,
     trust_guard_retries: usize,
-    trust_audited_retries: usize,
     prompt_seen: bool,
     dialog: Option<String>,
-    dialog_guard: Option<ScreenGuard>,
+    dialog_guard: Option<KeyGuard>,
     last_state: ScreenState,
     last_pane: Option<String>,
     transient: Option<String>,
@@ -1525,7 +1531,6 @@ impl Default for PromptProgress {
             attempts: 0,
             answered_trust: false,
             trust_guard_retries: 0,
-            trust_audited_retries: 0,
             prompt_seen: false,
             dialog: None,
             dialog_guard: None,
@@ -1542,28 +1547,39 @@ struct CapturedScreen {
 }
 
 impl CapturedScreen {
-    fn expected_guard(&self) -> Option<ScreenGuard> {
-        self.snapshot
+    fn expected_guard(&self) -> Option<KeyGuard> {
+        let snap = self
+            .snapshot
             .as_ref()
-            .filter(|snap| snap.selection_observable())
-            .map(TuiSnapshot::guard)
+            .filter(|snap| snap.selection_observable())?;
+        Some(
+            snap.dialog_guard()
+                .map_or_else(|| KeyGuard::FullScreen(snap.guard()), KeyGuard::Dialog),
+        )
     }
 }
 
 enum DueAnswer {
     Gone,
-    Due(Option<ScreenGuard>),
+    Due(Option<KeyGuard>),
 }
 
 enum TrustAnswer {
     Sent,
-    GuardDrifted(TerminalError),
-    GuardDriftedAfterPressing(TerminalError),
-    Failed(TerminalError),
+    GuardDrifted {
+        error: KeySendError,
+        durable_retries_spent: usize,
+    },
+    Failed(KeySendError),
 }
 
-fn is_guard_retryable(error: &TerminalError) -> bool {
-    error.0.contains("guard_mismatch") || error.0.contains("unobservable_selection")
+enum TrustSlot {
+    AlreadySent,
+    Exhausted,
+    Ready {
+        prior_aborts: usize,
+        audited: Vec<Claimed>,
+    },
 }
 
 fn trust_answer_key_for(execution: &ExecutionId, step: usize, retry: usize) -> String {
@@ -5507,6 +5523,7 @@ impl Bridge {
             CommandStep::Waiting => "waiting",
             CommandStep::Pressing => "pressing",
             CommandStep::Pressed => "pressed",
+            CommandStep::PressAborted => "press_aborted",
         };
         self.append(
             &claimed.agent_id,
@@ -5564,6 +5581,13 @@ impl Bridge {
                     key.name()
                 )));
             }
+            Press::Aborted => {
+                return Ok(Outcome::Failed(format!(
+                    "the key {} aborted before sending (dialog guard drifted); it is \
+                     not sent again",
+                    key.name()
+                )));
+            }
         }
         self.step(
             claimed,
@@ -5588,6 +5612,14 @@ impl Bridge {
                 Ok(Outcome::Succeeded)
             }
             Err(error) => {
+                if error.is_guard_retryable() {
+                    self.step(
+                        claimed,
+                        Some(&active.execution_id),
+                        CommandStep::PressAborted,
+                        None,
+                    )?;
+                }
                 let gone = if self.terminal_gone(&active) {
                     "; the terminal is gone"
                 } else {
@@ -7028,25 +7060,29 @@ impl Bridge {
         claimed: &Claimed,
         active: &Active,
         pane: &str,
-        guard: Option<ScreenGuard>,
+        guard: Option<KeyGuard>,
         keys: &[&str],
         progress: &mut PromptProgress,
     ) -> Result<Handled, StoreError> {
-        if progress.dialog.as_deref() != Some(pane) || progress.dialog_guard != guard {
+        let stabilized = match guard {
+            Some(KeyGuard::Dialog(_)) => progress.dialog_guard == guard,
+            _ => progress.dialog.as_deref() == Some(pane) && progress.dialog_guard == guard,
+        };
+        if !stabilized {
             progress.dialog = Some(pane.to_string());
             progress.dialog_guard = guard;
             return Ok(self.prompt_retry(progress));
         }
-        match self.answer_trust(claimed, active, keys, guard, progress.trust_audited_retries)? {
+        match self.answer_trust(claimed, active, keys, guard)? {
             TrustAnswer::Sent => {
                 progress.answered_trust = true;
                 progress.attempts = 1;
                 Ok(self.prompt_retry(progress))
             }
-            TrustAnswer::GuardDrifted(err) => Ok(self.retry_or_fail_trust(&err, false, progress)),
-            TrustAnswer::GuardDriftedAfterPressing(err) => {
-                Ok(self.retry_or_fail_trust(&err, true, progress))
-            }
+            TrustAnswer::GuardDrifted {
+                error,
+                durable_retries_spent,
+            } => Ok(self.retry_or_fail_trust(&error, durable_retries_spent, progress)),
             TrustAnswer::Failed(err) => Ok(Handled::Finished(Outcome::Failed(format!(
                 "answer trust dialog: {err}"
             )))),
@@ -7055,15 +7091,13 @@ impl Bridge {
 
     fn retry_or_fail_trust(
         &self,
-        error: &TerminalError,
-        after_pressing: bool,
+        error: &KeySendError,
+        durable_retries_spent: usize,
         progress: &mut PromptProgress,
     ) -> Handled {
-        if progress.trust_guard_retries < MAX_TRUST_GUARD_RETRIES {
-            progress.trust_guard_retries += 1;
-            if after_pressing {
-                progress.trust_audited_retries += 1;
-            }
+        let next_retries = (progress.trust_guard_retries + 1).max(durable_retries_spent);
+        if next_retries <= MAX_TRUST_GUARD_RETRIES {
+            progress.trust_guard_retries = next_retries;
             progress.dialog = None;
             progress.dialog_guard = None;
             progress.transient = Some(format!("trust dialog changed before confirmation: {error}"));
@@ -7078,60 +7112,97 @@ impl Bridge {
     fn precheck_trust_guard(
         &self,
         active: &Active,
-        expected_guard: Option<ScreenGuard>,
-    ) -> Result<(), TerminalError> {
+        expected_guard: Option<KeyGuard>,
+    ) -> Result<(), KeySendError> {
         let Some(want) = expected_guard else {
             return Ok(());
         };
-        match self
+        let terminal = active.terminal();
+        let snap = self
             .terminals
-            .capture_snapshot(&active.terminal(), &active.workspace)?
-        {
-            Some(snap) if snap.selection_observable() && snap.guard() == want => Ok(()),
-            Some(snap) if !snap.selection_observable() => Err(TerminalError(
-                "unobservable_selection: trust dialog lost styled fidelity before confirmation"
-                    .to_string(),
-            )),
-            Some(snap) => Err(TerminalError(format!(
-                "guard_mismatch: trust dialog changed (expected {want}, got {})",
-                snap.guard()
-            ))),
-            None => Err(TerminalError(
-                "unobservable_selection: terminal lost snapshot support before trust confirmation"
-                    .to_string(),
-            )),
-        }
+            .capture_snapshot(&terminal, &active.workspace)?;
+        want.verify(&terminal.to_string(), snap.as_ref())
     }
 
-    /// The startup trust dialog's answer, audited: each key is a `key`
-    /// command of [`RESOLVE_PRINCIPAL`] (keyed [`trust_answer_key`]),
-    /// submitted, recorded `pressing`, pressed together in a single
-    /// [`KeyChordSequence`] batch (with optional [`ScreenGuard`] CAS and zero
-    /// inter-key pause), and recorded `pressed`. The commands queue behind
-    /// this start, so the Bridge claims them once the start is done, finds
-    /// them pressed and finishes them without pressing anything again. A key
-    /// recorded `pressing` or `pressed` already (a restarted Bridge on the same
-    /// dialog) presses nothing. A key Spawn has no command for (none of
-    /// today's) is pressed unaudited, as before.
+    fn next_trust_slot(
+        &self,
+        claimed: &Claimed,
+        execution: &ExecutionId,
+        named: &[NamedKey],
+    ) -> Result<TrustSlot, StoreError> {
+        let principal = Principal::new(RESOLVE_PRINCIPAL)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let mut prior_aborts = 0usize;
+        for retry in 0..=MAX_TRUST_GUARD_RETRIES {
+            let mut candidate = Vec::with_capacity(named.len());
+            for (at, key) in named.iter().enumerate() {
+                let idempotency_key =
+                    IdempotencyKey::new(trust_answer_key_for(execution, at + 1, retry))
+                        .map_err(|error| StoreError::Backend(error.to_string()))?;
+                let command_id = self.queue.submit(
+                    &principal,
+                    &Submission {
+                        agent_id: claimed.agent_id.clone(),
+                        session_id: claimed.session_id.clone(),
+                        idempotency_key,
+                        action: CommandAction::Key { key: *key },
+                    },
+                )?;
+                candidate.push(Claimed {
+                    command_id,
+                    attempt: 0,
+                    agent_id: claimed.agent_id.clone(),
+                    session_id: claimed.session_id.clone(),
+                    principal: RESOLVE_PRINCIPAL.to_string(),
+                    created_at_ms: 0,
+                    action: serde_json::Value::Null,
+                });
+            }
+            let presses: Vec<Press> = candidate
+                .iter()
+                .map(|key| self.recorded_steps(key).press)
+                .collect();
+            if presses.contains(&Press::Aborted) {
+                prior_aborts += 1;
+                continue;
+            }
+            if presses.iter().any(|press| *press != Press::Due) {
+                return Ok(TrustSlot::AlreadySent);
+            }
+            return Ok(TrustSlot::Ready {
+                prior_aborts,
+                audited: candidate,
+            });
+        }
+        Ok(TrustSlot::Exhausted)
+    }
+
+    /// The startup trust dialog's answer, audited across restarts: each key is
+    /// submitted in retry slots `0..=MAX_TRUST_GUARD_RETRIES` keyed by
+    /// [`trust_answer_key_for`], recorded `pressing`, sent together in a single
+    /// [`KeyChordSequence`] batch with [`KeyGuard`] CAS, and recorded `pressed`
+    /// (or `press_aborted` if retryable CAS drift prevented sending).
     fn answer_trust(
         &self,
         claimed: &Claimed,
         active: &Active,
         keys: &[&str],
-        expected_guard: Option<ScreenGuard>,
-        audited_retry: usize,
+        expected_guard: Option<KeyGuard>,
     ) -> Result<TrustAnswer, StoreError> {
         let chords = match KeyChordSequence::from_legacy_keys(keys) {
             Ok(chords) => chords,
             Err(err) => {
-                return Ok(TrustAnswer::Failed(TerminalError(format!(
-                    "invalid trust dialog keys: {err}"
-                ))));
+                return Ok(TrustAnswer::Failed(
+                    TerminalError(format!("invalid trust dialog keys: {err}")).into(),
+                ));
             }
         };
         if let Err(err) = self.precheck_trust_guard(active, expected_guard) {
-            return Ok(if is_guard_retryable(&err) {
-                TrustAnswer::GuardDrifted(err)
+            return Ok(if err.is_guard_retryable() {
+                TrustAnswer::GuardDrifted {
+                    error: err,
+                    durable_retries_spent: 0,
+                }
             } else {
                 TrustAnswer::Failed(err)
             });
@@ -7150,46 +7221,33 @@ impl Bridge {
                     expected_guard,
                 ) {
                     Ok(()) => TrustAnswer::Sent,
-                    Err(err) if is_guard_retryable(&err) => TrustAnswer::GuardDrifted(err),
+                    Err(err) if err.is_guard_retryable() => TrustAnswer::GuardDrifted {
+                        error: err,
+                        durable_retries_spent: 0,
+                    },
                     Err(err) => TrustAnswer::Failed(err),
                 },
             );
         };
-        let principal = Principal::new(RESOLVE_PRINCIPAL)
-            .map_err(|error| StoreError::Backend(error.to_string()))?;
-        let mut audited = Vec::with_capacity(named.len());
-        for (at, key) in named.iter().enumerate() {
-            let idempotency_key = IdempotencyKey::new(trust_answer_key_for(
-                &active.execution_id,
-                at + 1,
-                audited_retry,
-            ))
-            .map_err(|error| StoreError::Backend(error.to_string()))?;
-            let command_id = self.queue.submit(
-                &principal,
-                &Submission {
-                    agent_id: claimed.agent_id.clone(),
-                    session_id: claimed.session_id.clone(),
-                    idempotency_key,
-                    action: CommandAction::Key { key: *key },
-                },
-            )?;
-            audited.push(Claimed {
-                command_id,
-                attempt: 0,
-                agent_id: claimed.agent_id.clone(),
-                session_id: claimed.session_id.clone(),
-                principal: RESOLVE_PRINCIPAL.to_string(),
-                created_at_ms: 0,
-                action: serde_json::Value::Null,
-            });
-        }
-        if audited
-            .iter()
-            .any(|key| self.recorded_steps(key).press != Press::Due)
-        {
-            return Ok(TrustAnswer::Sent);
-        }
+        let (prior_aborts, audited) = match self.next_trust_slot(
+            claimed,
+            &active.execution_id,
+            &named,
+        )? {
+            TrustSlot::AlreadySent => return Ok(TrustAnswer::Sent),
+            TrustSlot::Exhausted => {
+                return Ok(TrustAnswer::Failed(
+                    TerminalError(format!(
+                        "guard_mismatch: trust dialog drifted across {MAX_TRUST_GUARD_RETRIES} durable retries"
+                    ))
+                    .into(),
+                ));
+            }
+            TrustSlot::Ready {
+                prior_aborts,
+                audited,
+            } => (prior_aborts, audited),
+        };
         for key in &audited {
             self.step(key, Some(&active.execution_id), CommandStep::Pressing, None)?;
         }
@@ -7205,7 +7263,20 @@ impl Bridge {
                 }
                 Ok(TrustAnswer::Sent)
             }
-            Err(err) if is_guard_retryable(&err) => Ok(TrustAnswer::GuardDriftedAfterPressing(err)),
+            Err(err) if err.is_guard_retryable() => {
+                for key in &audited {
+                    self.step(
+                        key,
+                        Some(&active.execution_id),
+                        CommandStep::PressAborted,
+                        None,
+                    )?;
+                }
+                Ok(TrustAnswer::GuardDrifted {
+                    error: err,
+                    durable_retries_spent: prior_aborts + 1,
+                })
+            }
             Err(err) => Ok(TrustAnswer::Failed(err)),
         }
     }
@@ -9649,8 +9720,8 @@ mod tests {
             terminal: &TerminalName,
             workspace: &WorkspaceId,
             keys: &crate::tui::KeyChordSequence,
-            expected_guard: Option<crate::tui::ScreenGuard>,
-        ) -> Result<(), TerminalError> {
+            expected_guard: Option<crate::port::KeyGuard>,
+        ) -> Result<(), crate::port::KeySendError> {
             self.inner
                 .send_key_chords(terminal, workspace, keys, expected_guard)?;
             self.keys.lock().expect("keys").extend(
@@ -10444,8 +10515,8 @@ mod tests {
             terminal: &TerminalName,
             workspace: &WorkspaceId,
             keys: &crate::tui::KeyChordSequence,
-            expected_guard: Option<crate::tui::ScreenGuard>,
-        ) -> Result<(), TerminalError> {
+            expected_guard: Option<crate::port::KeyGuard>,
+        ) -> Result<(), crate::port::KeySendError> {
             self.inner
                 .send_key_chords(terminal, workspace, keys, expected_guard)
         }
@@ -15622,8 +15693,8 @@ mod tests {
             terminal: &TerminalName,
             workspace: &WorkspaceId,
             keys: &crate::tui::KeyChordSequence,
-            expected_guard: Option<crate::tui::ScreenGuard>,
-        ) -> Result<(), TerminalError> {
+            expected_guard: Option<crate::port::KeyGuard>,
+        ) -> Result<(), crate::port::KeySendError> {
             self.inner
                 .send_key_chords(terminal, workspace, keys, expected_guard)
         }
@@ -16635,8 +16706,8 @@ mod tests {
             terminal: &TerminalName,
             workspace: &WorkspaceId,
             keys: &crate::tui::KeyChordSequence,
-            expected_guard: Option<crate::tui::ScreenGuard>,
-        ) -> Result<(), TerminalError> {
+            expected_guard: Option<crate::port::KeyGuard>,
+        ) -> Result<(), crate::port::KeySendError> {
             self.inner
                 .send_key_chords(terminal, workspace, keys, expected_guard)
         }
@@ -17059,7 +17130,12 @@ mod tests {
             crate::tui::KeyChordSequence::from_legacy_keys(&crate::screen::TRUST_KEYS)
                 .expect("trust chords")
         );
-        assert_eq!(batches[0].2, Some(snap_yes.guard()));
+        assert_eq!(
+            batches[0].2,
+            Some(crate::port::KeyGuard::Dialog(
+                snap_yes.dialog_guard().expect("dialog guard")
+            ))
+        );
 
         store.set_pane(&terminal, READY);
         drive_work(&mut bridge, &store, || {
@@ -17127,8 +17203,8 @@ mod tests {
             terminal: &TerminalName,
             workspace: &WorkspaceId,
             keys: &crate::tui::KeyChordSequence,
-            expected_guard: Option<crate::tui::ScreenGuard>,
-        ) -> Result<(), TerminalError> {
+            expected_guard: Option<crate::port::KeyGuard>,
+        ) -> Result<(), crate::port::KeySendError> {
             if let Some((target, mutated)) = self.shifts.lock().expect("shift").pop_front() {
                 self.inner.set_snapshot(&target, mutated);
             }
@@ -17263,7 +17339,14 @@ mod tests {
         drive_work(&mut bridge, &store, || store.key_chord_batches().len() == 1);
         let batches = store.key_chord_batches();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].2, Some(styled_claude_trust(false).guard()));
+        assert_eq!(
+            batches[0].2,
+            Some(crate::port::KeyGuard::Dialog(
+                styled_claude_trust(false)
+                    .dialog_guard()
+                    .expect("dialog guard")
+            ))
+        );
 
         store.set_pane(&terminal, READY);
         drive_work(&mut bridge, &store, || {
@@ -17314,6 +17397,288 @@ mod tests {
                 assert!(why.contains("guard_mismatch"), "{why}");
             }
             other => panic!("expected bounded trust failure, got {other:?}"),
+        }
+        assert!(store.key_chord_batches().is_empty());
+    }
+
+    fn spinner_dialog_vt(
+        spinner: &str,
+        timer: &str,
+        cursor_col: u8,
+        select_second: bool,
+    ) -> crate::tui::TuiSnapshot {
+        let (first_hl, first_rst, second_hl, second_rst) = if select_second {
+            ("", "", "\x1b[0;7m", "\x1b[0m")
+        } else {
+            ("\x1b[0;7m", "\x1b[0m", "", "")
+        };
+        let raw_vt = format!(
+            "\x1b[H\x1b[2J{spinner} Working ({timer})\r\n\
+             Do you want to proceed?\r\n\
+             {first_hl}❯ 1. Yes{first_rst}\r\n\
+             {second_hl}  2. No{second_rst}\r\n\
+             Enter to confirm · Esc to cancel\r\n\
+             \x1b[0;7m [status] elapsed {timer} \x1b[0m\r\n\
+             \x1b[1;{cursor_col}H\x1b[?9001l"
+        );
+        crate::tui::TuiSnapshot::from_styled_vt(
+            crate::tui::RawStyledSnapshot {
+                address: "t1",
+                cols: 120,
+                rows: 40,
+                live_state: crate::tui::TerminalLiveState::Live { pid: Some(7) },
+                title: None,
+                raw_vt: &raw_vt,
+            },
+            crate::tui::SnapshotObservation::default(),
+        )
+    }
+
+    #[test]
+    fn resolver_key_press_tolerates_spinner_jitter_but_rejects_selection_shift() {
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+        let host = Arc::new(ShiftingHost {
+            inner: store.clone(),
+            shifts: Mutex::new(std::collections::VecDeque::new()),
+        });
+        let id = submit_resumable_start(&store, 1, "work", READY);
+        let execution = ExecutionId::for_command(id);
+        let terminal = TerminalName::for_execution(&execution);
+        let mut bridge = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            host.clone(),
+            BridgeConfig::new("tester"),
+        )
+        .with_clock(clock);
+        drive_work(&mut bridge, &store, || {
+            command_outcome(&store, id).is_some()
+        });
+
+        let initial = spinner_dialog_vt("⠋", "00:01", 2, false);
+        let tick = spinner_dialog_vt("⠹", "00:08", 11, false);
+        assert_ne!(initial.guard(), tick.guard());
+        store.set_snapshot(&terminal, initial.clone());
+        host.shifts
+            .lock()
+            .expect("arm spinner tick")
+            .push_back((terminal.clone(), tick));
+
+        let cmd1 = submit_key(
+            &store,
+            RESOLVE_PRINCIPAL,
+            &format!("resolve:{execution}:session_1:spinner_ok:1:1"),
+            NamedKey::Digit1,
+        );
+        drive_work(&mut bridge, &store, || {
+            command_outcome(&store, cmd1).is_some()
+        });
+        assert_eq!(command_outcome(&store, cmd1), Some(Outcome::Succeeded));
+        let batches = store.key_chord_batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].2,
+            Some(crate::port::KeyGuard::Dialog(
+                initial.dialog_guard().expect("dialog guard")
+            ))
+        );
+
+        let shifted = spinner_dialog_vt("⠹", "00:09", 11, true);
+        host.shifts
+            .lock()
+            .expect("arm selection shift")
+            .push_back((terminal, shifted));
+        let cmd2 = submit_key(
+            &store,
+            RESOLVE_PRINCIPAL,
+            &format!("resolve:{execution}:session_1:shift_abort:1:1"),
+            NamedKey::Digit1,
+        );
+        drive_work(&mut bridge, &store, || {
+            command_outcome(&store, cmd2).is_some()
+        });
+        match command_outcome(&store, cmd2) {
+            Some(Outcome::Failed(why)) => assert!(why.contains("guard_mismatch"), "{why}"),
+            other => panic!("expected Outcome::Failed(guard_mismatch), got {other:?}"),
+        }
+        assert_eq!(store.key_chord_batches().len(), 1);
+        let cmd2_steps: Vec<CommandStep> = store
+            .read_global(GlobalPosition(0), 100_000)
+            .expect("read")
+            .into_iter()
+            .filter_map(|record| match record.event.kind {
+                EventKind::CommandStepped {
+                    command_id, step, ..
+                } if command_id == cmd2 => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmd2_steps,
+            vec![CommandStep::Pressing, CommandStep::PressAborted]
+        );
+    }
+
+    fn count_abort_steps(store: &MemoryStore, execution: &ExecutionId) -> usize {
+        store
+            .read_global(GlobalPosition(0), 100_000)
+            .expect("read")
+            .into_iter()
+            .filter(|record| {
+                record.event.execution_id.as_ref() == Some(execution)
+                    && matches!(
+                        record.event.kind,
+                        EventKind::CommandStepped {
+                            step: CommandStep::PressAborted,
+                            ..
+                        }
+                    )
+            })
+            .count()
+    }
+
+    #[test]
+    fn trust_dialog_retry_survives_bridge_restart() {
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+        let host = Arc::new(ShiftingHost {
+            inner: store.clone(),
+            shifts: Mutex::new(std::collections::VecDeque::new()),
+        });
+        let id = submit_resumable_start(&store, 1, "work", READY);
+        let execution = ExecutionId::for_command(id);
+        let terminal = TerminalName::for_execution(&execution);
+        let snap_yes = styled_claude_trust(true);
+        let snap_no = styled_claude_trust(false);
+        store.set_snapshot(&terminal, snap_yes);
+        host.shifts
+            .lock()
+            .expect("arm first drift")
+            .push_back((terminal.clone(), snap_no));
+
+        let mut bridge1 = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            host.clone(),
+            BridgeConfig::new("tester-1"),
+        )
+        .with_clock(clock.clone());
+        drive_work(&mut bridge1, &store, || {
+            count_abort_steps(&store, &execution) >= 2
+        });
+        drop(bridge1);
+        store.expire_leases();
+
+        let mut bridge2 = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            host,
+            BridgeConfig::new("tester-2"),
+        )
+        .with_clock(clock);
+        drive_work(&mut bridge2, &store, || {
+            store.key_chord_batches().len() == 1
+        });
+        store.set_pane(&terminal, READY);
+        drive_work(&mut bridge2, &store, || {
+            command_outcome(&store, id).is_some()
+        });
+        assert_eq!(command_outcome(&store, id), Some(Outcome::Succeeded));
+
+        let principal = Principal::new(RESOLVE_PRINCIPAL).expect("principal");
+        let slot0_cmd = store
+            .submit(
+                &principal,
+                &Submission {
+                    agent_id: resumable_agent(1),
+                    session_id: resumable_session(1),
+                    idempotency_key: IdempotencyKey::new(super::trust_answer_key(&execution, 1))
+                        .expect("key"),
+                    action: CommandAction::Key { key: NamedKey::Y },
+                },
+            )
+            .expect("existing slot 0");
+        assert!(matches!(
+            command_outcome(&store, slot0_cmd),
+            Some(Outcome::Failed(_))
+        ));
+        let r1_cmd = store
+            .submit(
+                &principal,
+                &Submission {
+                    agent_id: resumable_agent(1),
+                    session_id: resumable_session(1),
+                    idempotency_key: IdempotencyKey::new(super::trust_answer_key_for(
+                        &execution, 1, 1,
+                    ))
+                    .expect("r1 key"),
+                    action: CommandAction::Key { key: NamedKey::Y },
+                },
+            )
+            .expect("existing r1");
+        assert_eq!(command_outcome(&store, r1_cmd), Some(Outcome::Succeeded));
+    }
+
+    #[test]
+    fn trust_dialog_retry_caps_durably_across_restarts() {
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+        let host = Arc::new(ShiftingHost {
+            inner: store.clone(),
+            shifts: Mutex::new(std::collections::VecDeque::new()),
+        });
+        let id = submit_resumable_start(&store, 1, "work", READY);
+        let execution = ExecutionId::for_command(id);
+        let terminal = TerminalName::for_execution(&execution);
+        let snap_yes = styled_claude_trust(true);
+        let snap_no = styled_claude_trust(false);
+        store.set_snapshot(&terminal, snap_yes.clone());
+        {
+            let mut shifts = host.shifts.lock().expect("arm shifts");
+            shifts.push_back((terminal.clone(), snap_no.clone()));
+            shifts.push_back((terminal.clone(), snap_yes.clone()));
+        }
+
+        let mut bridge1 = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            host.clone(),
+            BridgeConfig::new("tester-1"),
+        )
+        .with_clock(clock.clone());
+        drive_work(&mut bridge1, &store, || {
+            count_abort_steps(&store, &execution) >= 4
+        });
+        drop(bridge1);
+        store.expire_leases();
+
+        {
+            let mut shifts = host.shifts.lock().expect("arm final shifts");
+            shifts.push_back((terminal.clone(), snap_no));
+            shifts.push_back((terminal, snap_yes));
+        }
+        let mut bridge2 = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            host,
+            BridgeConfig::new("tester-2"),
+        )
+        .with_clock(clock);
+        drive_work(&mut bridge2, &store, || {
+            command_outcome(&store, id).is_some()
+        });
+        match command_outcome(&store, id) {
+            Some(Outcome::Failed(why)) => {
+                assert!(why.contains("answer trust dialog"), "{why}");
+                assert!(why.contains("guard_mismatch"), "{why}");
+            }
+            other => panic!("expected durable retry cap failure, got {other:?}"),
         }
         assert!(store.key_chord_batches().is_empty());
     }
