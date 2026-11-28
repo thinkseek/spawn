@@ -731,32 +731,44 @@ state and wedges nothing:
   3.4 GiB, well inside the default floor. Routine cleanup removes only scratch untouched for a day, which no
   running gate (its wall clock, `SPAWN_GATE_WALL_CLOCK_MINUTES`, 120 minutes by default, at most) is.
 - **The loop watches free space.** Once a minute `spawn loop` reads the free
-  space of the workspace root and `TMPDIR` (`df`). A path that falls under
-  `SPAWN_DISK_WARN_GB` (default 20) GiB is recorded once as a control record
-  `host.disk {label, path, state: "low", free_bytes, warn_bytes,
-  floor_bytes}`, and once as `state: "recovered"` when it is back 1 GiB above
-  the threshold (so a path at the threshold does not flap). The latest
-  record per path is read back from the log on start, so a restart records
-  nothing twice. A path the loop no longer watches (the workspace root or
-  `TMPDIR` changed) is never read again, so a `low` record it left is closed
-  by the loop at its first check with `state: "recovered", reason:
-  "unwatched"` and the old record's numbers: its condition ends for every
-  reader of the log, and it is not told as a recovery. A path's latest record reaches the supervisor's digest
-  once: a `low` one ("disk space on this host") is a condition, kept in the
+  space and capacity of the workspace root and `TMPDIR` (`statvfs(2)`).
+  The configured warning threshold `SPAWN_DISK_WARN_GB` (default `20` GiB)
+  and floor `SPAWN_DISK_FLOOR_GB` (default `2` GiB) apply in full on volumes
+  `>= 100 GiB` (and when capacity is unknown), and cap proportionally on
+  small volumes (`warn <= total / 5` with a `64 MiB` guarded minimum;
+  `floor <= total / 10` with a `16 MiB` guarded minimum, never raising a `0`
+  setting). A path that falls under its effective warning threshold is
+  recorded once as a control record `host.disk {label, path, state: "low",
+  free_bytes, warn_bytes, floor_bytes, total_bytes?}`, and once as
+  `state: "recovered"` when it is back by the recovery hysteresis above
+  that threshold (`1 GiB` on volumes `>= 20 GiB`, scaled to `5%` clamped to
+  `1 B..=1 GiB` on smaller volumes so a small `tmpfs` can recover without
+  flapping). The latest record per path is read back from the log on start,
+  so a restart records nothing twice. A path the loop no longer watches
+  (the workspace root or `TMPDIR` changed) is never read again, so a `low`
+  record it left is closed by the loop at its first check with `state:
+  "recovered", reason: "unwatched"` and the old record's numbers: its
+  condition ends for every reader of the log, and it is not told as a
+  recovery. A path's latest record reaches the supervisor's digest once: a
+  `low` one ("disk space on this host") is a condition, kept in the
   dispatcher's plan (and the attention queue) as told and unresolved until
   the path's `recovered` record replaces it, however long that takes; a
-  `recovered` one of the last day ("disk space back on this host") is news,
-  resolved by being told. The fleet view's health carries `disk`:
-  per path its free space now (read by `spawn serve`), the thresholds and
-  its latest record, and the health strip shows it. A failure to read or
-  record is a line in the loop's log, never a failed pass.
+  `recovered` one of the last day ("disk space back on this host") is
+  news, resolved by being told. The fleet view's health carries `disk`:
+  per path its free space now (read by `spawn serve`), the effective
+  thresholds and its latest record, and the health strip shows it. A
+  failure to read or record is a line in the loop's log, never a failed
+  pass.
 - **Under the floor no new execution starts.** While any of the paths was
-  under `SPAWN_DISK_FLOOR_GB` (default 2) GiB at the latest reading, the
-  dispatcher holds its `start` and `resume` orders (decided again every
+  under its effective `SPAWN_DISK_FLOOR_GB` floor (default `2` GiB,
+  proportionally scaled on volumes under `20 GiB`) at the latest reading,
+  the dispatcher holds its `start` and `resume` orders (decided again every
   pass, so nothing is lost; the loop logs `dispatch: held N new
   execution(s)`) and residents are not revived. Running executions go on,
-  typed input, stops and digests still go, and the supervisor is still kept
-  alive so someone can act.
+  and crash recovery (`recover`) also checks the same volume-scaled effective
+  floor when classifying `disk_full` waits and probing for recovery; typed
+  input, stops and digests still go, and the supervisor is still kept alive
+  so someone can act.
 - **Routine cleanup**, daily, by `spawn-maintenance.timer`
   (`scripts/maintenance.sh`, [install](../deploy/systemd/README.md#disk-room)):
   the gate's scratch directories (exactly
