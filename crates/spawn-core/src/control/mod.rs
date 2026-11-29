@@ -15,6 +15,7 @@
 //!
 //! This module performs no IO and uses zero `unsafe` code.
 
+mod backup_drill_records;
 mod backup_records;
 mod episode;
 mod episode_parts;
@@ -43,9 +44,11 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use backup_drill_records::{
+    BackupDrillRecord, BackupDrilledControllersRecord, ControllersDrillOutcome, DrillOutcome,
+};
 pub use backup_records::{
-    BackupBundledRecord, BackupDrillRecord, BackupDrilledControllersRecord, BackupDumpedRecord,
-    BackupStoredRecord, BackupVerifiedRecord, ControllersDrillOutcome, DrillOutcome,
+    BackupBundledRecord, BackupDumpedRecord, BackupStoredRecord, BackupVerifiedRecord,
 };
 pub use episode::{TaskEpisode, TaskEpisodeView};
 pub use episode_parts::{
