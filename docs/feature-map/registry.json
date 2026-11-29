@@ -3186,7 +3186,13 @@
         "web/src/agentRuntimeApi.ts",
         "web/src/api.ts",
         "web/src/approvals.ts",
+        "web/src/components/agents/AgentComposerPanel.tsx",
+        "web/src/components/agents/AgentDiscoverySidebar.tsx",
+        "web/src/components/agents/AgentObservabilityCard.tsx",
+        "web/src/components/agents/AgentQueueInspectorCard.tsx",
+        "web/src/components/agents/AgentScreenPanel.tsx",
         "web/src/components/agents/AgentsConsoleView.tsx",
+        "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/fleet/ApprovalsQueue.tsx",
         "web/src/components/fleet/DigestPanel.tsx",
         "web/src/components/fleet/FleetDetailsSection.tsx",
@@ -3464,6 +3470,7 @@
         "web/src/token.ts",
         "web/src/validated.ts",
         "web/test/beautifulPrimitives.test.ts",
+        "web/test/drawerLayout.test.ts",
         "web/test/i18n.test.ts",
         "web/test/keys.test.ts",
         "web/test/label.test.ts",
@@ -3491,7 +3498,8 @@
           "web/test/beautifulPrimitives.test.ts",
           "web/test/token.test.ts",
           "web/test/theme.test.ts",
-          "web/test/validated.test.ts"
+          "web/test/validated.test.ts",
+          "web/test/drawerLayout.test.ts"
         ],
         "deploys": [],
         "artifacts": [

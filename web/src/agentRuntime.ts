@@ -4377,6 +4377,116 @@ export function buildSendKeysAction(params: {
   };
 }
 
+export interface KeyboardEventLike {
+  key: string;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+}
+
+const DIRECT_NAMED_KEY_MAP: Record<string, string> = {
+  Enter: "enter",
+  Tab: "tab",
+  Escape: "esc",
+  Backspace: "backspace",
+  Delete: "delete",
+  Insert: "insert",
+  Home: "home",
+  End: "end",
+  PageUp: "pageup",
+  PageDown: "pagedown",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+};
+
+const MODIFIER_ONLY_KEYS = new Set([
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "CapsLock",
+  "NumLock",
+  "ScrollLock",
+]);
+
+/** Convert a keyboard event inside Direct Keyboard mode into a validated `TuiAction`. */
+export function keyEventToHerdrAction(
+  ev: KeyboardEventLike,
+  capabilities: ActionCapabilities,
+): { ok: true; action: TuiAction } | { ok: false; ignored?: boolean; message?: string } {
+  if (ev.isComposing || ev.metaKey || ev.altKey || MODIFIER_ONLY_KEYS.has(ev.key)) {
+    return { ok: false, ignored: true };
+  }
+  if (!capabilities.canMutate) {
+    return {
+      ok: false,
+      message:
+        capabilities.readOnlyReason ??
+        (capabilities.terminalExited ? "终端已退出，不能发送按键" : "终端尚未就绪"),
+    };
+  }
+  if (ev.ctrlKey) {
+    const lower = ev.key.toLowerCase();
+    if (lower === "c") {
+      return { ok: true, action: { action: "interrupt", timeout_ms: 5_000 } };
+    }
+    const chord = normalizeKeyChord(`ctrl+${lower}`);
+    if (!chord) return { ok: false, ignored: true };
+    return buildSendKeysAction({
+      keys: [chord],
+      useGuard: capabilities.guarded.allowed,
+      capabilities,
+    });
+  }
+  const named = DIRECT_NAMED_KEY_MAP[ev.key];
+  if (named) {
+    if (named === "enter" && !capabilities.selectionObservable) {
+      return {
+        ok: true,
+        action: {
+          action: "send_text",
+          text: "\n",
+          policy: { kind: "when_unblocked" },
+        },
+      };
+    }
+    return buildSendKeysAction({
+      keys: [named],
+      useGuard: capabilities.guarded.allowed,
+      capabilities,
+    });
+  }
+  if (ev.key === " ") {
+    if (capabilities.guarded.allowed) {
+      return buildSendKeysAction({
+        keys: ["space"],
+        useGuard: true,
+        capabilities,
+      });
+    }
+    return {
+      ok: true,
+      action: {
+        action: "send_text",
+        text: " ",
+        policy: { kind: "when_unblocked" },
+      },
+    };
+  }
+  if (ev.key.length === 1) {
+    return buildSendTextAction({
+      text: ev.key,
+      mode: capabilities.guarded.allowed ? "only_if_guard" : "when_unblocked",
+      capabilities,
+    });
+  }
+  return { ok: false, ignored: true };
+}
+
 // ---------------------------------------------------------------------------
 // Styled-VT ANSI SGR Tokenizer (pure, XSS-safe span output)
 // ---------------------------------------------------------------------------
