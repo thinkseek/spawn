@@ -536,6 +536,22 @@ fn verify_ipc_node_agent_events(sock_path: &std::path::Path) {
     );
     let (st_bad, _, _) = exchange_raw(sock_path, req_bad.as_bytes());
     assert_eq!(st_bad, 400);
+
+    let limit = spawn_core::node_proto::Limit::AgentEvents.bytes();
+    let req_big = format!(
+        "POST /ipc/v1/node/agent-events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\nIdempotency-Key: ev-big\r\n\r\n",
+        limit + 1,
+    );
+    let (st_big, _, body_big) = exchange_raw(sock_path, req_big.as_bytes());
+    assert_eq!(st_big, 413);
+    let big_ans: Value = serde_json::from_slice(&body_big).unwrap();
+    assert_eq!(big_ans["code"], "payload_too_large");
+    assert!(
+        big_ans["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(&limit.to_string())),
+        "{big_ans}"
+    );
 }
 
 #[test]

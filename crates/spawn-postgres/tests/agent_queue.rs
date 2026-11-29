@@ -303,8 +303,8 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
             &batch,
         )
         .expect("ingest batch");
-    assert_eq!(first.agent_id, identity.fallback_agent.as_str());
-    assert_eq!(first.session_id, identity.fallback_session.as_str());
+    assert!(first.agent_id.starts_with("agent_term_"), "{first:?}");
+    assert!(first.session_id.starts_with("session_term_"), "{first:?}");
     assert_eq!((first.inserted, first.deduplicated), (1, 0));
 
     let second = human
@@ -375,8 +375,14 @@ fn managed_session_metadata_and_observer_session_isolation() {
             false,
         ))
         .expect("enqueue valid");
-    assert_eq!(queued.agent_id, valid_id.fallback_agent.as_str());
-    assert_eq!(queued.session_id, valid_id.fallback_session.as_str());
+    assert!(
+        queued.agent_id.starts_with("agent_term_t-managed_"),
+        "{queued:?}"
+    );
+    assert!(
+        queued.session_id.starts_with("session_term_t-managed_"),
+        "{queued:?}"
+    );
     assert_eq!(queued.managed_session_id.as_deref(), Some("session_w11"));
 
     let forged_addr = TerminalAddress::parse("t-forged").expect("addr");
@@ -396,7 +402,10 @@ fn managed_session_metadata_and_observer_session_isolation() {
             false,
         ))
         .expect("enqueue forged");
-    assert_eq!(forged.session_id, forged_id.fallback_session.as_str());
+    assert!(
+        forged.session_id.starts_with("session_term_t-forged_"),
+        "{forged:?}"
+    );
     assert_eq!(forged.managed_session_id, None);
     let worker_events = owner
         .read_global(spawn_core::event::GlobalPosition::default(), 50)

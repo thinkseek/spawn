@@ -71,8 +71,9 @@ use spawn_postgres::{
 
 use crate::gate::{self, GateFailure, Shortfall};
 
-/// Environment override for `spawn_node_failover_policy.lost_ms` (in whole seconds).
-pub(super) const NODE_LOST_SECS_ENV: &str = "SPAWN_NODE_LOST_SECS";
+/// Environment override for `spawn_node_failover_policy.lost_ms` (in whole seconds, `10..=300`).
+/// Decoupled from the SSH node watcher's `SPAWN_NODE_LOST_SECS` (`30..=86_400`).
+pub(super) const NODE_V1_LOST_SECS_ENV: &str = "SPAWN_NODE_V1_LOST_SECS";
 
 /// Environment override for `spawn_node_failover_policy.lease_ttl_ms` (in whole seconds).
 pub(super) const NODE_LEASE_TTL_SECS_ENV: &str = "SPAWN_NODE_LEASE_TTL_SECS";
@@ -1006,7 +1007,7 @@ pub(super) fn parse_failover_policy_overrides(
     let mut warnings = Vec::new();
     let overrides = FailoverPolicyOverrides {
         lost: parse_policy_bound_ms(
-            NODE_LOST_SECS_ENV,
+            NODE_V1_LOST_SECS_ENV,
             lost,
             MIN_NODE_LOST_MS,
             MAX_NODE_FAILOVER_MS,
@@ -1030,13 +1031,16 @@ pub(super) fn parse_failover_policy_overrides(
     (overrides, warnings)
 }
 
-/// Syncs `SPAWN_NODE_{LOST,LEASE_TTL,LEASE_GRACE}_SECS` into `spawn_node_failover_policy`
-/// once per process when overrides are configured (retrying on transient store errors).
+/// Syncs `SPAWN_NODE_V1_LOST_SECS`, `SPAWN_NODE_LEASE_TTL_SECS`, and
+/// `SPAWN_NODE_LEASE_GRACE_SECS` into `spawn_node_failover_policy` once per process
+/// when at least one v1 override is configured (retrying on transient store errors).
+/// Removing an environment override on a later restart does not automatically revert the
+/// persisted database row; call `spawn_node_set_failover_policy` to reset or retune it.
 pub(super) fn sync_failover_policy_from_env(store: &PostgresStore) {
     if FAILOVER_POLICY_SYNCED.load(Ordering::Acquire) {
         return;
     }
-    let lost = crate::config::env_value(NODE_LOST_SECS_ENV);
+    let lost = crate::config::env_value(NODE_V1_LOST_SECS_ENV);
     let lease_ttl = crate::config::env_value(NODE_LEASE_TTL_SECS_ENV);
     let grace = crate::config::env_value(NODE_LEASE_GRACE_SECS_ENV);
     let (overrides, warnings) =
@@ -4019,7 +4023,7 @@ pub(super) mod tests {
         let (bad, warnings) = parse_failover_policy_overrides(Some("9"), Some("14"), Some("301"));
         assert!(bad.is_empty());
         assert_eq!(warnings.len(), 3);
-        assert!(warnings[0].contains(NODE_LOST_SECS_ENV));
+        assert!(warnings[0].contains(NODE_V1_LOST_SECS_ENV));
         assert!(warnings[1].contains(NODE_LEASE_TTL_SECS_ENV));
         assert!(warnings[2].contains(NODE_LEASE_GRACE_SECS_ENV));
     }

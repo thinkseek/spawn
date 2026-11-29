@@ -1620,13 +1620,23 @@ fn node_gw_agent_events_persists_under_node_prefix_and_enforces_isolation() {
     assert_eq!(replay.answer["inserted"], 0);
     assert_eq!(replay.answer["deduplicated"], 1);
 
-    let bad_term = gw
-        .node_gw_agent_events(&node, &boot(1), "other/t7", &spoof_payload, |a| {
-            a["ok"] == true
-        })
-        .expect("slash terminal refused");
-    assert!(!bad_term.committed);
-    assert_eq!(bad_term.answer["error"], "bad_request");
+    for bad_terminal in [
+        "other/t7",
+        "-t1",
+        ".t1",
+        "_t1",
+        "\u{00a0}t1",
+        "t1\u{2028}x",
+        "t1\u{202e}x",
+    ] {
+        let bad_term = gw
+            .node_gw_agent_events(&node, &boot(1), bad_terminal, &spoof_payload, |a| {
+                a["ok"] == true
+            })
+            .expect("invalid terminal refused");
+        assert!(!bad_term.committed, "{bad_terminal:?}");
+        assert_eq!(bad_term.answer["error"], "bad_request", "{bad_terminal:?}");
+    }
 
     let stale = gw
         .node_gw_agent_events(&node, &boot(9), "t7", &spoof_payload, |a| a["ok"] == true)
@@ -1812,4 +1822,72 @@ fn node_failover_policy_compresses_mttr_allows_owner_tuning_and_spares_healthy_n
     assert_eq!((second.lost, second.fenced), (0, 1));
 
     assert_failover_policy_tuning_and_rbac(&owner, &schema, &healthy);
+}
+
+#[test]
+fn result_pending_grace_renews_while_live_up_to_bounded_cap() {
+    let (owner, schema) = store("rj_grace_renew");
+    let node = enroll(&owner, "n_grace", 25, &json!({}));
+    assert_eq!(beat_and_ensure_spec(&owner, &node, 1)["lease_ttl_s"], 30);
+
+    owner
+        .remote_job_enqueue(&mttr_job("job-grace-0001"))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let pending_beat = beat(&[], &[("job-grace-0001".to_string(), epoch)], 0, 0);
+    beat_once(&owner, &node, &boot(1), 3, &pending_beat);
+
+    let mut client = admin(&schema);
+    let g1: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+
+    // Move grace back inside lease_expires_ms + 180s cap: live beat extends it.
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms(), \
+                    grace_until_ms = {} \
+              where job_id = 'job-grace-0001'",
+            g1 - 20_000
+        ))
+        .unwrap();
+    beat_once(&owner, &node, &boot(1), 4, &pending_beat);
+    let g2: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(g2 > g1 - 20_000, "live beat must renew grace within cap");
+
+    // Push past the 180s cap: live beat must NOT renew past cap, so sweep fences it.
+    let expired_grace: i64 = client
+        .query_one(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms() - 200000, \
+                    grace_until_ms = spawn_now_ms() - 10000 \
+              where job_id = 'job-grace-0001' \
+              returning grace_until_ms",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    beat_once(&owner, &node, &boot(1), 5, &pending_beat);
+    let after_cap: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(after_cap, expired_grace, "grace must not extend past cap");
+    assert_eq!(owner.node_sweep().expect("sweep").fenced, 1);
 }

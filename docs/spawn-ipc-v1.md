@@ -93,7 +93,7 @@ Typed JSON bridges backing Go `spawn-node-gw` (`:18096`) verify-then-commit step
 | `POST /ipc/v1/node/agent-events` | `{"node_id", "boot_id", "terminal", "events"}` | `spawn_node_gw_agent_events` (node-local fused `agent.observed` ingest prefixed authoritatively with `<node_name>/<terminal>`) |
 | `POST /ipc/v1/node/cas` | `{"action": "register" \| "pin" \| "stat", "digest": "sha256:<64 hex>", "namespace": "artifacts", ...}` | Host-side CAS metadata/pin registration under `spawn-cas` `pins/.lock`; returns `{"status": "ok" \| "missing", ...}` |
 
-All 7 endpoints require `Idempotency-Key` and `Content-Length <= 4 MiB`. Large artifact streaming (`GET /node/v1/artifacts/<digest>`) and raw result log files are served locally on filesystem from shared host CAS/results directories without crossing `core.sock`.
+All 7 endpoints require `Idempotency-Key` and `Content-Length <= 4 MiB` (`POST /ipc/v1/node/agent-events` enforces the stricter `256 KiB` `Limit::AgentEvents` cap and returns `413 payload_too_large`). Large artifact streaming (`GET /node/v1/artifacts/<digest>`) and raw result log files are served locally on filesystem from shared host CAS/results directories without crossing `core.sock`.
 
 ### 3.4 `GET /ipc/v1/events?after=<id>|tail=<n>` (NDJSON Event Stream)
 

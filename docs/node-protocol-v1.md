@@ -19,12 +19,13 @@ When the proxy keeps a path prefix, the gateway strips it first: `--public-prefi
 | `POST` | `/node/v1/enroll` | whole body (seq must be 0) | 64 KiB + 1 KiB |
 | `POST` | `/node/v1/heartbeat` | whole body | 4096 B |
 | `POST` | `/node/v1/spec` | whole body | 64 KiB |
+| `POST` | `/node/v1/agent-events` | whole body | 256 KiB |
 | `POST` | `/node/v1/jobs/<job_id>/result` | the metadata line (without its `\n`) | 256 KiB + 1 + 32 MiB |
 | `GET` | `/node/v1/artifacts/<algo>:<64 hex>` | empty | 0 |
 | `GET` | `/node/v1/registry-manifest` | empty | 0 |
 
 The gateway logs in to PostgreSQL as the restricted `spawn_node_gateway_<db>` login (`SPAWN_NODE_GATEWAY_DATABASE_URL`).
-That login may call only `spawn_node_gw_enroll`, `spawn_node_gw_beat`, `spawn_node_gw_spec` and `spawn_node_gw_result`, and it can read no table.
+That login may call only `spawn_node_gw_enroll`, `spawn_node_gw_beat`, `spawn_node_gw_spec`, `spawn_node_gw_result` and `spawn_node_gw_agent_events`, and it can read no table.
 Its role defaults are `statement_timeout 5s`, `lock_timeout 2s` and `idle_in_transaction_session_timeout 5s`.
 
 ### 2.2 Request envelope
@@ -137,7 +138,7 @@ Pacing uses token buckets **per source address and per `node_id`**: 20 requests 
 The source address is the TCP peer. When the peer is loopback (a reverse proxy on this host), it is the last `X-Forwarded-For` entry, the one that proxy appended.
 
 The primary currently answers `next_beat_ms` = 5 000 whether the node is busy or idle, so work queued just after an idle beat is leased well inside the 30 s default queue wait (an idle 30 000, with ±20% node jitter, slept up to 36 s). The wire protocol still accepts any bounded `next_beat_ms`, and the frozen P6 wire vectors keep their example values.
-A node coalesces edges closer than 500 ms into one beat. A lease lives 90 s (`lease_ttl_s`) and is renewed by every beat that lists it.
+A node coalesces edges closer than 500 ms into one beat. Leases follow the database failover policy (`spawn_node_failover_policy` row `id = 1`, owner-configurable within `lost_ms` 10–300 s, `lease_ttl_ms` 15–300 s, `grace_ms` 5–300 s; compressed defaults are `30 s` lost / `30 s` `lease_ttl_s` / `30 s` grace, giving ~60 s MTTR on a dead node). Live beats listing a job in `leases` renew its lease by `lease_ttl_s`; once a job finishes or expires into `result_pending`, live beats listing it in `lease_results_pending` monotonically extend its `grace_until_ms` by `grace_ms` up to `max(grace_ms, 180 000)` ms past `lease_expires_ms` so large (<= 32 MiB) log uploads survive slow links while wedged or dead nodes still fence on schedule. Trade-off: with the 30 s default lease TTL, a control-plane or database outage longer than `lease_ttl_s` causes nodes to trigger `self_fenced` on in-flight jobs.
 
 ## 3. The verbs
 
@@ -224,6 +225,15 @@ The artifact bodies (and the `416`) are **not signed**: a node believes an artif
 The gateway reads `SPAWN_NODE_ARTIFACTS/registry-manifest.json` (at most 1 MiB). The file must be a strict JSON object with `registry` (64 lowercase hex: the `tree_sha256_v1` of the cargo registry) and `pack` (`{"digest":"sha256:<hex>","size":N}`: the packed registry, itself fetched as an artifact).
 The answer keeps the file's members, sets `"v":1` and `"server_time_ms":N`, and is `200` with `Content-Type: application/json`, `Spawn-Primary-Key` and `Spawn-Primary-Sig`.
 A missing file is a signed `404 not_found`. A file that is not a manifest is logged and answered with a signed `503 busy`.
+
+### 3.7 Remote agent observations (`POST /node/v1/agent-events`)
+
+`POST /node/v1/agent-events` (at most 256 KiB; strictly bounded to 200 events per request) pushes locally fused `agent.observed` events from a `spawn-node` host into `spawn_events`:
+
+- Request body (`NodeAgentEventsPush`): `{"v":1,"cell_id":"...","terminal":"<local>","fidelity?":"...","latest_key?":"...","events":[{"source_event_id":"...","kind":{"name":"agent.observed","detail":{...}}}]}`.
+- `terminal` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (`'/'`, `'\\'`, `'..'`, Unicode whitespace/controls, and bidi overrides are rejected with `400 bad_request`).
+- Both the gateway and the local UDS bridge (`/ipc/v1/node/agent-events`, also capped at 256 KiB) run `redact_event` before passing payloads to `spawn_node_gw_agent_events`.
+- The ledger verifies the active boot, authoritatively prepends `<node_name>/<terminal>`, strips any client-supplied `managed_session_id`, and deduplicates per `(session_id, 'observer', source_event_id)`. Drained nodes remain allowed to flush trailing terminal observations while new job grants are paused.
 
 ## The primary remote gate (design §6.1, §6.2, §12.2 S5, §12.4 M3a/M3b)
 

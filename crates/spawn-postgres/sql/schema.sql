@@ -7952,9 +7952,23 @@ begin
                       then p_beat -> 'lease_results_pending' else '[]'::jsonb end;
 
     -- A finished job whose result waits here: no longer fenced by its lease.
+    -- Once `result_pending`, subsequent live heartbeats still listing it in
+    -- `lease_results_pending` extend grace monotonically up to a hard cap of
+    -- `max(v_grace_ms, 180000)` ms past `lease_expires_ms` so large (<= 32 MiB)
+    -- uploads finish while a silent/wedged node still fences on schedule.
     update spawn_remote_jobs j
-       set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
-     where j.node_id = p_node_id and j.state = 'leased'
+       set state = 'result_pending',
+           grace_until_ms = case
+               when j.state = 'leased' then v_now + v_grace_ms
+               else greatest(
+                   coalesce(j.grace_until_ms, v_now + v_grace_ms),
+                   least(
+                       v_now + v_grace_ms,
+                       coalesce(j.lease_expires_ms, v_now) + greatest(v_grace_ms, 180000)
+                   )
+               )
+           end
+     where j.node_id = p_node_id and j.state in ('leased', 'result_pending')
        and exists (select 1 from jsonb_array_elements(v_pending) r
                     where r ->> 'job_id' = j.job_id
                       and r ->> 'lease_epoch' = j.lease_epoch::text);
@@ -8203,6 +8217,12 @@ end $$;
 -- ingest pushed by an active enrolled spawn-node host. Authoritatively binds
 -- the terminal address prefix `<node_name>/<p_terminal>` and strips any
 -- forged `managed_session_id`, guaranteeing node isolation on `spawn_events`.
+--
+-- Redaction contract (N4): this gateway-only entrypoint relies on its Rust
+-- callers (`spawn-node-gateway` and `serve/ipc/node.rs`) to invoke
+-- `spawn_core::redact::redact_event` before passing `p_payload`.
+-- Drained nodes (N5): `v_n.drained = true` is intentionally allowed here;
+-- drain stops new job leases while letting active terminals flush tail events.
 create or replace function spawn_node_gw_agent_events(
     p_node_id text, p_boot_id text, p_terminal text, p_payload jsonb
 ) returns jsonb language plpgsql security definer as $$
@@ -8251,15 +8271,12 @@ begin
                                   'server_time_ms', v_now);
     end if;
 
-    if coalesce(p_terminal, '') = '' or octet_length(p_terminal) > 128
-       or p_terminal in ('.', '..')
-       or p_terminal ~ '[/\\\x01-\x20\x7f-\x9f?#%]' then
+    if coalesce(p_terminal, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
     end if;
     v_address := v_n.name || '/' || p_terminal;
-    if coalesce(v_n.name, '') = ''
-       or v_n.name ~ '[/\\\x01-\x20\x7f-\x9f?#%]'
+    if coalesce(v_n.name, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
        or octet_length(v_address) > 256 then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
