@@ -6,7 +6,7 @@ test("Drawer isolates header overflow, expands height dynamically, enforces Clos
   const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
   const drawerIdx = ui.indexOf("export function Drawer(");
   assert.ok(drawerIdx >= 0, "Drawer component exported from ui.tsx");
-  const drawerSlice = ui.slice(drawerIdx, drawerIdx + 1800);
+  const drawerSlice = ui.slice(drawerIdx, drawerIdx + 2000);
 
   assert.ok(drawerSlice.includes("min-h-14 shrink-0"), "Drawer header uses min-h-14 instead of rigid h-14");
   assert.ok(drawerSlice.includes("env(safe-area-inset-top)"), "Drawer header pads for tablet/notch safe-area");
@@ -16,6 +16,23 @@ test("Drawer isolates header overflow, expands height dynamically, enforces Clos
     drawerSlice.includes('aria-label="Close"') && drawerSlice.includes("shrink-0") && drawerSlice.includes("pointer-coarse:size-11"),
     "Drawer Close button never shrinks and uses 44px touch target on coarse pointers",
   );
+});
+
+test("Drawer header bar never clips the Close button's focus ring", () => {
+  const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
+  const drawer = ui.slice(ui.indexOf("export function Drawer("), ui.indexOf("export function Tabs<"));
+
+  const headerBar = /<header className="([^"]*)"/.exec(drawer);
+  assert.ok(headerBar, "Drawer header bar located");
+  assert.ok(!/\boverflow-(hidden|clip|auto|scroll)\b/.test(headerBar[1]), "header bar itself does not clip");
+
+  const aside = drawer.slice(drawer.indexOf("<aside"), drawer.indexOf("<header"));
+  assert.ok(!/\boverflow-(hidden|clip)\b/.test(aside), "drawer panel does not clip its header");
+
+  const closeButton = drawer.slice(drawer.indexOf("<button"), drawer.indexOf("</button>"));
+  assert.ok(closeButton.includes('aria-label="Close"'), "Close button located");
+  assert.ok(closeButton.includes("FOCUS_RING"), "Close button shows the shared keyboard focus ring");
+  assert.ok(!closeButton.includes("outline-none"), "nothing beside the ring turns the outline off");
 });
 
 test("AgentDetail splits title row and wrapping badge bar without shrink-0 on heading so tablet Close never overlaps", () => {

@@ -6,7 +6,7 @@ import {
   SquareTerminal,
   Wrench,
 } from "lucide-react";
-import type { KeyboardEvent } from "react";
+import { useEffect, useId, useRef, type KeyboardEvent } from "react";
 
 import {
   agentSnapshotUrl,
@@ -92,6 +92,18 @@ export function AgentScreenPanel({
   onViewportKeyDown,
   locale,
 }: AgentScreenPanelProps) {
+  const directKeyboardHintId = useId();
+  const directToggleRef = useRef<HTMLButtonElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+
+  // Escape turns Direct Keyboard off from inside the viewport, which then stops
+  // being a tab stop; hand focus to the toggle so it stays on a real control.
+  useEffect(() => {
+    if (!directKeyboard && document.activeElement === viewportRef.current) {
+      directToggleRef.current?.focus();
+    }
+  }, [directKeyboard]);
+
   return (
     <>
       {/* Snapshot Metadata Card */}
@@ -347,6 +359,7 @@ export function AgentScreenPanel({
           )}
           {!isReadOnly && (
             <button
+              ref={directToggleRef}
               type="button"
               onClick={onToggleDirectKeyboard}
               aria-pressed={directKeyboard}
@@ -361,8 +374,8 @@ export function AgentScreenPanel({
               )}
               title={tr(
                 locale,
-                "点击下方终端屏幕并开启此开关，可直接把键盘按键、Enter/Tab/Esc/方向键及 Ctrl+C 实时透传给 Herdr 终端",
-                "Focus the terminal screen below with this enabled to forward Enter/Tab/Esc/Arrows/Ctrl+C directly to the Herdr terminal",
+                "开启此开关并聚焦下方终端屏幕，可把字符、Enter/Tab/方向键及 Ctrl+C 实时透传给 Herdr 终端；按 Esc 或 Shift+Tab 离开",
+                "Turn this on and focus the terminal screen below to forward characters, Enter/Tab/Arrows and Ctrl+C to the Herdr terminal; Escape or Shift+Tab leaves",
               )}
             >
               <Keyboard size={11} />
@@ -373,6 +386,18 @@ export function AgentScreenPanel({
                 : tr(locale, "直接键盘已关闭", "Direct kbd off")}
             </button>
           )}
+          {!isReadOnly && directKeyboard && (
+            <span
+              id={directKeyboardHintId}
+              className="font-mono text-micro text-muted-foreground"
+            >
+              {tr(
+                locale,
+                "直接键盘已开启。按 Esc 或 Shift+Tab 离开。",
+                "Direct Keyboard active. Press Escape or Shift+Tab to leave.",
+              )}
+            </span>
+          )}
           {scopedSnapshotState.kind === "ready" && (
             <span className="ml-auto inline-flex items-center gap-1 font-mono text-micro text-faint-foreground">
               <Clock size={11} />
@@ -382,6 +407,12 @@ export function AgentScreenPanel({
         </header>
 
         <div
+          ref={viewportRef}
+          role="group"
+          aria-label={tr(locale, "终端屏幕", "Terminal screen")}
+          aria-describedby={
+            directKeyboard && !isReadOnly ? directKeyboardHintId : undefined
+          }
           tabIndex={directKeyboard && !isReadOnly ? 0 : -1}
           onFocus={() => onViewportFocusChange(true)}
           onBlur={() => onViewportFocusChange(false)}
