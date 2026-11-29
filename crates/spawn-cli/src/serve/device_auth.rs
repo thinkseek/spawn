@@ -367,11 +367,15 @@ pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
 ///   must be exactly `http` (in any case). One that is empty or anything
 ///   else (`https`, `wss`, a typo) makes the request HTTPS.
 /// - `Forwarded`, every line ([`forwarded_is_plain_http`]): each must be
-///   well formed, and each `proto` it carries exactly `http`. A
-///   quoted-string left open, a backslash at the very end, or a `proto`
-///   with no value, a malformed one or any other scheme makes the request
-///   HTTPS. A quoted-string left open would otherwise swallow what a proxy
-///   appended after it (`for="x` and then `, proto=https`).
+///   well formed in every element and every parameter, whatever its name
+///   ([`forwarded_pair`]), and each `proto` it carries exactly `http`. A
+///   parameter that is no `name=value` (no `=`, an empty or impossible
+///   name or value, an empty element or `;` segment, a quoted-string left
+///   open or followed by more), or a `proto` of any other scheme, makes
+///   the request HTTPS. A quoted-string left open would otherwise swallow
+///   what a proxy appended after it (`for="x` and then `, proto=https`),
+///   and a line that is not what RFC 7239 writes is not one to take a
+///   scheme from.
 pub(super) fn is_https_request(request: &Request) -> bool {
     request.headers().iter().any(|hdr| {
         let value = hdr.value.as_str();
@@ -389,12 +393,14 @@ pub(super) fn is_https_request(request: &Request) -> bool {
 
 /// Whether one `Forwarded` header line (RFC 7239: comma-separated elements,
 /// one per proxy, each a semicolon-separated list of `name=value` pairs)
-/// says nothing but plain HTTP: it is well formed, and every `proto` in it,
-/// at any hop, is `http`. The parameter's name and the scheme are
+/// says nothing but plain HTTP: every element and every pair of it is well
+/// formed ([`forwarded_pair`]), whatever the pair's name, and every `proto`
+/// in it, at any hop, is `http`. The parameter's name and the scheme are
 /// case-insensitive, and the scheme may be a quoted-string. A separator
 /// inside a quoted-string (`for="[2001:db8::1]:4711"`, or text made to look
-/// like a parameter) separates nothing. A line that names no `proto` at all
-/// says nothing about the scheme.
+/// like a parameter) separates nothing. A well-formed line that names no
+/// `proto` at all says nothing about the scheme; an empty line, element or
+/// pair is not well formed.
 fn forwarded_is_plain_http(value: &str) -> bool {
     let Some(elements) = split_outside_quotes(value, ',') else {
         return false;
@@ -402,12 +408,9 @@ fn forwarded_is_plain_http(value: &str) -> bool {
     elements.into_iter().all(|element| {
         split_outside_quotes(element, ';').is_some_and(|pairs| {
             pairs.into_iter().all(|pair| {
-                let (name, scheme) = match pair.split_once('=') {
-                    Some((name, scheme)) => (name, Some(scheme)),
-                    None => (pair, None),
-                };
-                !name.trim().eq_ignore_ascii_case("proto")
-                    || scheme.is_some_and(forwarded_scheme_is_http)
+                forwarded_pair(pair).is_some_and(|(name, value)| {
+                    !name.eq_ignore_ascii_case("proto") || value.eq_ignore_ascii_case("http")
+                })
             })
         })
     })
@@ -439,25 +442,47 @@ fn split_outside_quotes(text: &str, separator: char) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-/// Whether a `proto` parameter's value, a token or a quoted-string, is
-/// exactly `http`. A quoted-string with anything outside its quotes is not.
-fn forwarded_scheme_is_http(raw: &str) -> bool {
-    let value = raw.trim();
-    let Some(opened) = value.strip_prefix('"') else {
-        return value.eq_ignore_ascii_case("http");
+/// One parameter of a `Forwarded` element as RFC 7239 writes it, its name
+/// and its value: `token "=" ( token / quoted-string )`, with nothing
+/// before, between or after them but the blanks around the whole pair. The
+/// value of a quoted-string is its contents, each quoted-pair the character
+/// it takes. None for anything else: no `=`, a name or a value that is
+/// empty or holds a character a token cannot (a blank, `:`, `"`), a
+/// quoted-string left open or followed by more.
+fn forwarded_pair(pair: &str) -> Option<(&str, String)> {
+    let (name, value) = pair.trim_matches([' ', '\t']).split_once('=')?;
+    let value = match value.strip_prefix('"') {
+        Some(opened) => quoted_string_contents(opened)?,
+        None => Some(value)
+            .filter(|token| is_http_token(token))?
+            .to_string(),
     };
-    let mut scheme = String::with_capacity(opened.len());
+    (is_http_token(name) && !value.is_empty()).then_some((name, value))
+}
+
+/// Whether `text` is an HTTP token (RFC 7230 `1*tchar`): a letter, a digit
+/// or one of ``!#$%&'*+-.^_`|~``, at least one.
+fn is_http_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// The contents of a quoted-string (RFC 7230) whose opening quote was
+/// taken off `opened`: up to its closing quote, which nothing may follow,
+/// each quoted-pair the character it takes. None when it is left open, a
+/// backslash takes nothing, something follows the closing quote, or it
+/// holds a control character other than a tab.
+fn quoted_string_contents(opened: &str) -> Option<String> {
+    let text_char = |taken: &char| *taken == '\t' || !taken.is_control();
+    let mut contents = String::with_capacity(opened.len());
     let mut chars = opened.chars();
     loop {
-        match chars.next() {
-            Some('\\') => match chars.next() {
-                Some(taken) => scheme.push(taken),
-                None => return false,
-            },
-            // The closing quote: nothing may follow it.
-            Some('"') => return chars.next().is_none() && scheme.eq_ignore_ascii_case("http"),
-            Some(plain) => scheme.push(plain),
-            None => return false,
+        match chars.next()? {
+            '\\' => contents.push(chars.next().filter(text_char)?),
+            '"' => return chars.next().is_none().then_some(contents),
+            plain => contents.push(Some(plain).filter(text_char)?),
         }
     }
 }
@@ -1470,7 +1495,6 @@ mod tests {
     #[test]
     fn forwarded_https_is_read_from_quoted_and_chained_forms() {
         for plain in [
-            "",
             "for=1.2.3.4",
             "proto=http",
             "Proto=HTTP",
@@ -1478,7 +1502,8 @@ mod tests {
             r#"PROTO="Http""#,
             "proto=http, proto=http",
             "for=1.2.3.4;proto=http;by=203.0.113.43",
-            " for=1.2.3.4 ; proto = http ",
+            // Blanks around a pair are no part of it.
+            " for=1.2.3.4 ; proto=http ",
             "for=192.0.2.43, for=198.51.100.17;by=203.0.113.60;proto=http;host=example.com",
             // Another parameter's name only looks like it.
             "xproto=https",
@@ -1537,6 +1562,105 @@ mod tests {
             r#"for="a";by="dangling\"#,
         ] {
             assert!(!forwarded_is_plain_http(https), "{https:?} fails closed");
+        }
+    }
+
+    /// Round 4: every parameter of every element is read as RFC 7239
+    /// writes it, whatever its name, before any scheme is taken from the
+    /// line. One that is no `token=token` or `token="quoted-string"` makes
+    /// the line unreadable, and so not plain HTTP, even beside a
+    /// `proto=http` and with nothing else saying HTTPS.
+    #[test]
+    fn a_malformed_forwarded_parameter_of_any_name_fails_closed() {
+        for malformed in [
+            // No `=`.
+            "badparam",
+            "badparam;proto=http",
+            "for;proto=http",
+            "proto=http;for",
+            "for=1.2.3.4, by;proto=http",
+            // An empty name or value.
+            "for=;proto=http",
+            "=x;proto=http",
+            "=;proto=http",
+            "=",
+            r#"for="";proto=http"#,
+            // Something after a quoted-string's closing quote.
+            r#"for="a"b;proto=http"#,
+            r#"for="a" b;proto=http"#,
+            r#"for="a""b";proto=http"#,
+            r#"for="a"=b;proto=http"#,
+            // An empty element, or an empty `;` segment.
+            "",
+            " ",
+            ";",
+            "proto=http;",
+            ";proto=http",
+            "for=1.2.3.4;;proto=http",
+            "for=1.2.3.4; ;proto=http",
+            "proto=http,",
+            ",proto=http",
+            "proto=http,,proto=http",
+            "proto=http, ,proto=http",
+            // A character no token holds, in a name or in a bare value.
+            "fo r=1.2.3.4;proto=http",
+            "for=1.2 3.4;proto=http",
+            "proto = http",
+            "proto =http",
+            "proto= http",
+            "for=[2001:db8:cafe::17];proto=http",
+            "for=192.0.2.43:47011;proto=http",
+            "for=a@b;proto=http",
+            "for=a/b;proto=http",
+            "f(or)=x;proto=http",
+            "for=x=y;proto=http",
+            "for=a\\b;proto=http",
+            "host=ex\u{e4}mple.com;proto=http",
+            "for=1.2.3.4\u{7f};proto=http",
+            // A control character inside a quoted-string, plain or taken
+            // by a backslash.
+            "for=\"a\u{1}b\";proto=http",
+            "for=\"a\\\u{1}b\";proto=http",
+        ] {
+            assert!(
+                !forwarded_is_plain_http(malformed),
+                "{malformed:?} fails closed"
+            );
+            // A header's value is ASCII: the one case that is not never
+            // gets as far as a request.
+            assert!(
+                !malformed.is_ascii()
+                    || is_https_request(&request_with(&[("Forwarded", malformed)])),
+                "{malformed:?} alone makes the request HTTPS"
+            );
+        }
+        // Well formed, several parameters, every `proto` plain HTTP.
+        for plain in [
+            "for=192.0.2.60;proto=http;by=203.0.113.43",
+            "for=192.0.2.60;proto=http;by=203.0.113.43;host=example.com",
+            r#"for="[2001:db8:cafe::17]:4711";proto=http;by="[2001:db8::1]""#,
+            r#"For="[2001:db8:cafe::17]";Proto="http";Host="example.com:8443""#,
+            r#"for=192.0.2.43, for="[2001:db8:cafe::17]";proto=http"#,
+            "for=_hidden, for=_SEVKISEK;proto=http",
+            "for=unknown;proto=http;by=_proxy-1",
+            "proto=http ; for=1.2.3.4 , by=10.0.0.1\t;\thost=example.com",
+            r#"for="a b";proto=http"#,
+            "for=\"tab\\\tand \\\"quote\\\"\";proto=http",
+            "a!#$%&'*+-.^_`|~9=b!#$%&'*+-.^_`|~9;proto=http",
+        ] {
+            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
+            assert!(
+                !is_https_request(&request_with(&[("Forwarded", plain)])),
+                "{plain:?} is a plain HTTP request"
+            );
+        }
+        // And the same lines saying HTTPS still say it.
+        for https in [
+            "for=192.0.2.60;proto=https;by=203.0.113.43",
+            r#"for="[2001:db8:cafe::17]:4711";proto=https"#,
+            r#"for=192.0.2.43, for="[2001:db8:cafe::17]";Proto="HTTPS""#,
+        ] {
+            assert!(!forwarded_is_plain_http(https), "{https:?} is HTTPS");
         }
     }
 
@@ -1665,6 +1789,21 @@ mod tests {
                 ("X-Forwarded-Proto", "https"),
             ],
             &[("X-Forwarded-Proto", "wss")],
+            // Round 4: a malformed parameter that is not `proto`, beside a
+            // `proto=http` and with nothing else saying HTTPS.
+            &[("Forwarded", "badparam;proto=http")],
+            &[("Forwarded", "for;proto=http")],
+            &[("Forwarded", "for=;proto=http")],
+            &[("Forwarded", "=x;proto=http")],
+            &[("Forwarded", r#"for="a"b;proto=http"#)],
+            &[("Forwarded", "for=1.2.3.4;proto=http;")],
+            &[("Forwarded", "for=1.2.3.4;;proto=http")],
+            &[("Forwarded", "for=[2001:db8::1];proto=http")],
+            &[
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+                ("Forwarded", "badparam"),
+            ],
+            &[("X-Forwarded-Proto", "http"), ("Forwarded", "badparam")],
         ] {
             let from = |origin: &'static str| {
                 let mut headers = vec![("Host", "spawn.example.com"), ("Origin", origin)];

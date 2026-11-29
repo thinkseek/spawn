@@ -21,8 +21,9 @@ use super::super::auth_token::{
 };
 use super::super::transport::BoundServer;
 use super::{
-    Clocks, Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up, cursor, listen, resync,
-    serve_stream, sse_word, stream_window,
+    Clocks, EmitOutcome, Ended, Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up,
+    cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, resync, serve_stream,
+    sse_word, stream_head, stream_window,
 };
 
 /// The front door production serves through, on a port of its own.
@@ -1152,6 +1153,130 @@ fn a_write_that_waits_at_the_deadline_is_never_finished() {
     assert!(
         !rest.contains("\"}\n\n"),
         "a frame was finished after the deadline"
+    );
+    assert!(!rest.ends_with("0\r\n\r\n"), "no end in order either");
+}
+
+/// Round 4: the deadline is held at the front door, for frames whose write
+/// ended in time too. A page stops reading while frames are written to it,
+/// until everything between the stream and the page is full; it then takes
+/// just enough for the last write to end, so every write has ended well
+/// (`Sent`) and none waits: the last frames sit at the front door, or on
+/// the bridge behind it. At the deadline the front door resets the page
+/// itself, before the stream has asked it anything; the stream, coming to
+/// its deadline late, is given no end in order; and the page, reading
+/// again after the deadline, finds the reset and never the last frame.
+#[test]
+fn a_frame_backed_up_at_the_front_door_is_never_passed_on_after_the_deadline() {
+    /// One frame's data: small beside what waits on the way.
+    const FRAME: usize = 16 * 1024;
+    let server = front_door();
+    let mut page = narrow_page(server.address().port(), "/api/stream");
+    let request = server.recv().expect("the stream's request");
+    let abort = server
+        .peers()
+        .client(&request)
+        .expect("its connection")
+        .abort;
+    let closes_at = Instant::now() + Duration::from_secs(4);
+    let deadline = StreamDeadline::Monotonic { closes_at };
+    // As `serve_stream` opens a stream: the deadline, then the head.
+    abort.bound(deadline);
+    let mut writer = TimedWriter::new(
+        request.into_writer(),
+        super::WRITE_TIMEOUT,
+        Some(abort.clone()),
+    );
+    assert_eq!(
+        emit_raw_bounded(&mut writer, &stream_head(true), deadline),
+        EmitOutcome::Sent
+    );
+    let mut seen = String::new();
+    read_to(&mut page, &mut seen, "retry: 3000\n\n");
+    // The page reads nothing from here on, and frames are written until
+    // one's write waits for it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tell, written) = std::sync::mpsc::channel();
+    let writing = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let padding = "x".repeat(FRAME);
+            let mut id = 0;
+            loop {
+                let frame = Frame {
+                    id: Some(id),
+                    event: "tool.started".to_string(),
+                    data: format!("{{\"frame\":{id},\"padding\":\"{padding}\"}}"),
+                };
+                let outcome = emit_sse_bounded(&mut writer, &frame.render(), true, deadline);
+                if outcome != EmitOutcome::Sent
+                    || tell.send(id).is_err()
+                    || stop.load(Ordering::Acquire)
+                {
+                    return (writer, outcome);
+                }
+                id += 1;
+            }
+        })
+    };
+    let mut last = None;
+    while let Ok(id) = written.recv_timeout(Duration::from_millis(500)) {
+        last = Some(id);
+    }
+    stop.store(true, Ordering::Release);
+    // That write waits: the page takes a little at a time until it ends
+    // (far less than what waits on the way: the kernel opens a sender's
+    // window again only once a few of its largest segments are read).
+    let mut little = vec![0u8; 64 * 1024];
+    let mut taken = 0;
+    loop {
+        match written.recv_timeout(Duration::from_millis(20)) {
+            Ok(id) => last = Some(id),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                page.read_exact(&mut little).expect("the page reads");
+                taken += little.len();
+            }
+        }
+    }
+    let (mut writer, outcome) = writing.join().expect("the writer's thread");
+    assert_eq!(outcome, EmitOutcome::Sent, "every frame's write ended well");
+    let last = last.expect("a frame was written");
+    assert!(
+        taken > 0,
+        "no write waited for the page: nothing is known to be on its way"
+    );
+    assert!(
+        Instant::now() < closes_at,
+        "the frames were written only after the deadline: the test proves nothing"
+    );
+    assert!(!abort.severed(), "relayed until its deadline");
+    // (a) The front door resets the page at the deadline. The stream has
+    // not come to its deadline yet: it has asked for nothing.
+    while !abort.severed() {
+        assert!(
+            Instant::now() < closes_at + Duration::from_secs(1),
+            "the front door went on holding frames for the page past its deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(Instant::now() >= closes_at, "reset before its deadline");
+    // (b) The stream comes to its deadline late, and ends as it does: no
+    // frame, and no end in order for a page that was reset.
+    assert_eq!(
+        emit_sse_bounded(&mut writer, super::PROBE_FRAME, true, deadline),
+        EmitOutcome::Expired
+    );
+    finish_chunked(writer, true, Ended::Expired);
+    // (c) Well after the deadline the page reads again, to the end.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut rest = Vec::new();
+    let clean = page.read_to_end(&mut rest).is_ok();
+    let rest = String::from_utf8_lossy(&rest);
+    assert!(!clean, "the connection was reset, not ended in order");
+    assert!(
+        !rest.contains(&format!("\"frame\":{last},")),
+        "frame {last} was written in time but reached the page after the deadline"
     );
     assert!(!rest.ends_with("0\r\n\r\n"), "no end in order either");
 }

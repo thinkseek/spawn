@@ -68,7 +68,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/features` | The feature map of every open objective mission (a mission's `--features` file), or of `?mission=`; `?limit=` (10, at most 50) | – | web (Features) |
 | GET | `/api/features/coverage` | The feature registry's file coverage (`docs/feature-map/registry.json`): wild files, stale references, features; `?mission=<id>` for that mission's project | `spawn features scan --json` | web (Coverage) |
 | GET | `/api/features/coverage/projects` | Every project the Coverage page can read, over all open objective missions | – | web (Coverage) |
-| GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry, and a device's (`sd1.`) 5 minutes after it opens, measured on the monotonic clock, so setting the system's time does not lengthen it (the page reconnects from its cursor and is verified again, against the store itself and never the verification cache, so a revoked device receives nothing past that); the deadline is the connection's: a stream that is quiet at it ends in order (the chunked end, then the close), and one whose page had stopped reading is reset there and then, so no frame a write was still waiting to send reaches the page afterwards, whenever it reads again ([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)); on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
+| GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry, and a device's (`sd1.`) 5 minutes after it opens, measured on the monotonic clock, so setting the system's time does not lengthen it (the page reconnects from its cursor and is verified again, against the store itself and never the verification cache, so a revoked device receives nothing past that); the deadline is the connection's, held by the listener itself: a stream with nothing still on its way to its page at the deadline ends in order (the chunked end, then the close), and one whose page had not been handed everything by then (it had stopped reading: a frame still waits for it at the listener, or a write still waits to send one) is reset there and then, with no end in order, so no such frame reaches the page afterwards, whenever it reads again ([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)); on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
 | GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and halted missions; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | web (Home, `approvals.ts`: the approvals queue) |
 | GET | `/api/context/digest` | The fleet in one small answer: states, nodes with power and the low-battery soft drain, open missions with their last gate failure, pending approvals, the supervisor's notes for the owner, and a Markdown `digest_text` under 4000 bytes ([`serve/digest.rs`](../crates/spawn-cli/src/serve/digest.rs)) | – | web (Home, `digest.ts`: the digest line and drawer) |
 | GET | `/api/prov/who` | Who made a file as the last recorded first-parent commit of `main` that touched it left it: that `land` or `import` Change, its entry, the `edit` revision the content came from (`origin`) and the path's history, oldest first; `?path=` (required), `?source=` (the domain `git:<source>`; every domain when empty); a `line` is 400 (a line's blame needs the repository) ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./provenance.md)) | `spawn prov who <path>[:<line>] --source <source>` (file-level from git's `main`, and a line's blame) | no web page yet |
@@ -232,7 +232,9 @@ its deadline, above. Every rule here that reads a client's address
 (`SPAWN_SERVE_OPEN_NETWORKS`, the owner's loopback client, the 16 streams
 per address) reads the address of the socket the client itself holds. A
 request that reaches the engine's loopback port without going through the
-listener is answered `403` and served nothing. In the server each client
+listener is answered `403` and served nothing: before any admission, so it
+takes no worker and no stream slot, and is `403`, never `503`, when every
+one of those is taken. In the server each client
 connection holds four file descriptors (two before this), so a unit that
 expects many clients at once raises `LimitNOFILE` accordingly.
 
@@ -258,20 +260,31 @@ HTTPS (the stricter handling) and never plain HTTP.
 - `X-Forwarded-Proto`: every header line and every comma-separated value
   must be exactly `http` (in any case). One value that is empty or anything
   else (`https`, `wss`, a typo) makes the request HTTPS.
-- `Forwarded`: every header line must be well formed, and every `proto` in
-  it, at any hop, exactly `http` (a token or a quoted-string, in any case).
-  A quoted-string left open, a backslash at the very end, a `proto` with no
-  value, a malformed one or any other scheme makes the request HTTPS. So a
-  client's `Forwarded: for="x` in front of the proxy's `, proto=https` no
-  longer hides it. A line that names no `proto` says nothing about the
-  scheme.
+- `Forwarded`: every header line must be well formed as RFC 7239 writes
+  it, in every comma-separated element and every `;`-separated parameter,
+  whatever the parameter's name: `name=value`, the name a token, the value a
+  token or a quoted-string, neither empty, blanks only around a whole
+  parameter. And every `proto` in it, at any hop, must be exactly `http` (in
+  any case). Anything else makes the request HTTPS: a parameter with no `=`
+  (`badparam`, `for;proto=http`), an empty name or value (`for=;proto=http`,
+  `=x`, `for=""`), an empty line, element or `;` segment (`proto=http;`,
+  `a=b;;c=d`, `proto=http,`), text after a closing quote (`for="a"b`), a
+  quoted-string left open or a backslash at the very end, a character a
+  token cannot hold in a bare value (a blank, `:`, `[`, `/`, `@`), or a
+  `proto` of any other scheme. So a client's `Forwarded: for="x` in front of
+  the proxy's `, proto=https` does not hide it, and a line that is not what
+  RFC 7239 writes is never one to take plain HTTP from. A well-formed line
+  that names no `proto` says nothing about the scheme.
 - The two headers are read together: either one saying HTTPS is enough.
 
 What follows for a deployment: a proxy that terminates TLS and forwards
 `X-Forwarded-Proto: https` (or `Forwarded: proto=https`) gets `Secure`
 cookies and the `https://`-only origin rule; a plain-HTTP deployment
 (loopback, an intranet address) must forward `http` or nothing, or its
-cookie is `Secure` and a browser on `http://` will not keep it.
+cookie is `Secure` and a browser on `http://` will not keep it. The same
+holds for a `Forwarded` it sends that is not well formed: an address with a
+port, or an IPv6 address, is a quoted-string (`for="[2001:db8::17]:4711"`,
+`for="192.0.2.43:47011"`), never a bare value.
 
 ## Automatic answers (`spawn-resolve`)
 

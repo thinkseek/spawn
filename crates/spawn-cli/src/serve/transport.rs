@@ -26,7 +26,9 @@
 //!   `/proc/net/tcp` check read is the one of the socket the client really
 //!   holds. A request whose address has no entry did not come through this
 //!   door (a process on this machine that reached the loopback port
-//!   itself): `handle` answers it 403 and serves nothing.
+//!   itself): `serve`'s receive loop answers it 403 before it admits any
+//!   request, so it takes no worker and no stream slot, and nothing is
+//!   served to it.
 //! - An entry names its own client only. It lives exactly as long as its
 //!   bridge's socket, whose address the kernel gives to no other
 //!   connection to tiny_http meanwhile, and the bridge is closed only once
@@ -52,13 +54,25 @@
 //! - Ending a client. [`TransportAbort::abort`] resets it now: the socket
 //!   is closed with `SO_LINGER=0`, so the kernel drops what it had not sent
 //!   and nothing reaches the client afterwards; it returns once that is
-//!   done. [`TransportAbort::finish`] ends an answer whose writer the
-//!   handler has dropped, without waiting for the client: what tiny_http
-//!   still holds of it is passed on only while the client takes it at
-//!   once (one that does not is reset), tiny_http is told the client's
-//!   end, and once it has ended the answer, or [`FINISH_GRACE`] has
-//!   passed, the connection is closed in order; it returns once nothing
-//!   more is handed to the client.
+//!   done. [`TransportAbort::finish`] ends an answer here and now, in
+//!   order if that can still be: the handler gives the answer's last bytes
+//!   instead of writing them, and the loop hands them over and closes the
+//!   connection in order only when nothing of the answer is still on its
+//!   way to the client (nothing waits here, nothing is unread on the
+//!   bridge) and the client takes them whole at once. Otherwise the client
+//!   is reset and gets neither. Either way nothing tiny_http writes
+//!   afterwards is passed on (the bridge is told the client's end and
+//!   drained); it returns once nothing more is handed to the client.
+//! - A stream's deadline is its connection's ([`TransportAbort::bound`]).
+//!   The loop holds it, wakes at it, and reads the clocks again before it
+//!   passes anything on to such a client: from the deadline on nothing
+//!   more is. A frame the handler had written in time that still waits
+//!   here, or unread on the bridge, is dropped and the client reset, there
+//!   and then, whether or not its handler has got as far as asking; a
+//!   client that then reads again finds a reset, never the frame. What the
+//!   kernel had taken for the client before the deadline stays the
+//!   client's. A connection carries one bounded stream (its answer says
+//!   `Connection: close`): bound a second time, it is reset.
 //! - An answer tiny_http has ended is whole in the kernel's hands by then
 //!   (its end is read only after the last byte was taken). The write side
 //!   is closed and the client is read (and dropped) for at most
@@ -89,6 +103,8 @@ use rustix::io::Errno;
 use rustix::net::sockopt;
 use tiny_http::{Request, Server};
 
+use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
+
 /// The most one read takes, and so the most that waits for a side that
 /// does not take it.
 const SCRATCH: usize = 64 * 1024;
@@ -103,57 +119,77 @@ const CONNECTING_MAX: usize = 64;
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// The longest a client is read after its answer's last byte.
 const LINGER: Duration = Duration::from_secs(1);
-/// The longest [`TransportAbort::finish`] waits for tiny_http to end the
-/// answer before the connection is closed in order without it.
-const FINISH_GRACE: Duration = Duration::from_millis(250);
 /// The longest a stopping door passes on the answers still under way.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// The longest a caller waits for the loop to do what it asked. The loop
 /// waits on nothing but `poll`, so this is only ever reached if it is gone.
 const ASK_WAIT: Duration = Duration::from_secs(5);
 
-/// Whether anything is still handed to one client. Set by the loop alone,
-/// once: when the client's socket is closed, or its write side is.
+/// How far the loop has got with one client, in the order it gets there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reached {
+    /// Relayed both ways, held to no deadline.
+    Relayed,
+    /// Held to its stream's deadline ([`TransportAbort::bound`]).
+    Bound,
+    /// Nothing is handed to it any more: its socket is closed, or its
+    /// write side is.
+    Severed,
+}
+
+/// Where one client has got to, for the handlers that wait for it. Set by
+/// the loop alone, and only ever forwards.
 struct Gate {
-    severed: Mutex<bool>,
+    reached: Mutex<Reached>,
     changed: Condvar,
 }
 
 impl Gate {
     fn new() -> Self {
         Self {
-            severed: Mutex::new(false),
+            reached: Mutex::new(Reached::Relayed),
             changed: Condvar::new(),
         }
     }
 
+    fn reach(&self, reached: Reached) {
+        let mut so_far = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+        if *so_far < reached {
+            *so_far = reached;
+            self.changed.notify_all();
+        }
+    }
+
     fn sever(&self) {
-        *self.severed.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_all();
+        self.reach(Reached::Severed);
     }
 
     fn severed(&self) -> bool {
-        *self.severed.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.reached.lock().unwrap_or_else(PoisonError::into_inner) == Reached::Severed
     }
 
-    /// Wait at most `at_most` for the client to be severed; whether it is.
-    fn wait(&self, at_most: Duration) -> bool {
-        let severed = self.severed.lock().unwrap_or_else(PoisonError::into_inner);
-        let (severed, _) = self
+    /// Wait at most `at_most` for the client to get as far as `reached`;
+    /// whether it has.
+    fn wait(&self, reached: Reached, at_most: Duration) -> bool {
+        let so_far = self.reached.lock().unwrap_or_else(PoisonError::into_inner);
+        let (so_far, _) = self
             .changed
-            .wait_timeout_while(severed, at_most, |severed| !*severed)
+            .wait_timeout_while(so_far, at_most, |so_far| *so_far < reached)
             .unwrap_or_else(PoisonError::into_inner);
-        *severed
+        *so_far >= reached
     }
 }
 
 /// What a handler asks the loop to do with its client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
+    /// Hold it to its stream's deadline (module doc).
+    Bound(StreamDeadline),
     /// Reset it now.
     Abort,
-    /// End its answer in order, without waiting for it (module doc).
-    Finish,
+    /// End its answer here, with these last bytes if that can still be in
+    /// order (module doc).
+    Finish(&'static [u8]),
 }
 
 /// What the loop shares with those that ask it: its wake-up, what was
@@ -189,17 +225,30 @@ pub(super) struct TransportAbort {
 }
 
 impl TransportAbort {
+    /// Hold the connection to `deadline`, its stream's (module doc). Call
+    /// it before the stream's first byte is written: when this returns the
+    /// loop holds the deadline, so no byte of the stream is passed on past
+    /// it. Nothing to hold for a stream with no deadline.
+    pub(super) fn bound(&self, deadline: StreamDeadline) {
+        if deadline != StreamDeadline::Unbounded {
+            self.ask(Ask::Bound(deadline), Reached::Bound);
+        }
+    }
+
     /// Reset the client now. When this returns its socket is closed and
     /// what the kernel had not sent is dropped: nothing reaches it later.
     pub(super) fn abort(&self) {
-        self.ask(Ask::Abort);
+        self.ask(Ask::Abort, Reached::Severed);
     }
 
-    /// End the answer in order without waiting for the client (module
-    /// doc). Call it once the handler has dropped its writer. When this
-    /// returns nothing more is handed to the client.
-    pub(super) fn finish(&self) {
-        self.ask(Ask::Finish);
+    /// End the answer here: `last`, its end, is the loop's to hand over,
+    /// never the handler's to write, and the client gets it, and a close
+    /// in order, only with nothing of the answer still on its way to it;
+    /// otherwise it is reset (module doc). Call it with no write under way
+    /// and write nothing afterwards. When this returns nothing more is
+    /// handed to the client.
+    pub(super) fn finish(&self, last: &'static [u8]) {
+        self.ask(Ask::Finish(last), Reached::Severed);
     }
 
     /// Whether nothing is handed to the client any more: it is gone, was
@@ -208,13 +257,14 @@ impl TransportAbort {
         self.gate.severed()
     }
 
-    fn ask(&self, ask: Ask) {
+    /// Ask the loop, and wait until the client has got as far as `reached`.
+    fn ask(&self, ask: Ask, reached: Reached) {
         if self.gate.severed() {
             return;
         }
         self.door.ask(self.connection, ask);
-        if !self.gate.wait(ASK_WAIT) {
-            eprintln!("serve: the transport did not end a client within {ASK_WAIT:?}");
+        if !self.gate.wait(reached, ASK_WAIT) {
+            eprintln!("serve: the transport did not do as asked ({ask:?}) within {ASK_WAIT:?}");
         }
     }
 }
@@ -364,8 +414,8 @@ impl BoundServer {
         Arc::clone(&self.peers)
     }
 
-    /// The next request; an error once the listener has failed or
-    /// [`BoundServer::unblock`] was called.
+    /// The next request; an error once the listener has failed or the
+    /// loop has ended ([`Unblock`]).
     pub(super) fn recv(&self) -> io::Result<Request> {
         self.http.recv().map_err(|error| {
             self.failed
@@ -383,8 +433,16 @@ impl BoundServer {
     }
 
     /// End one `recv` that waits, or the next.
+    #[cfg(test)]
     pub(super) fn unblock(&self) {
         self.http.unblock();
+    }
+
+    /// tiny_http's own loopback address, which no client is given: a test
+    /// connects to it to be the process that goes past the door.
+    #[cfg(test)]
+    pub(super) fn past_the_door(&self) -> Option<SocketAddr> {
+        self.http.server_addr().to_ip()
     }
 }
 
@@ -470,9 +528,9 @@ struct Open {
     client_ended: bool,
     /// And tiny_http was told so.
     bridge_told: bool,
-    /// [`TransportAbort::finish`] was asked: the client is not waited for,
-    /// and tiny_http's end only until then.
-    finishing: Option<Instant>,
+    /// The deadline of the stream it carries ([`TransportAbort::bound`]);
+    /// none for every other answer.
+    deadline: StreamDeadline,
 }
 
 /// What a turn made of an [`Open`] connection.
@@ -506,12 +564,16 @@ impl Open {
         (client, bridge)
     }
 
+    /// Whether its stream's deadline has passed, by the clocks as they
+    /// are now: from then on nothing more is passed on to the client
+    /// (module doc).
+    fn expired(&self) -> bool {
+        self.deadline != StreamDeadline::Unbounded
+            && stream_window(self.deadline, Clocks::now()) == StreamWindow::Expired
+    }
+
     fn turn(&mut self, client_ready: bool, bridge_ready: bool, scratch: &mut [u8]) -> Step {
         if !self.connected {
-            if self.finishing.is_some() {
-                // Nothing was relayed yet, so nothing is owed to it.
-                return Step::ClientGone;
-            }
             if !bridge_ready {
                 return Step::Keep;
             }
@@ -521,9 +583,13 @@ impl Open {
             self.connected = true;
             return Step::Keep;
         }
+        // The deadline before anything is passed on: what still waits
+        // here, or comes from the bridge, at or after it is dropped with
+        // the client, never handed over late.
+        let expired = self.expired();
         // tiny_http's answer first: read before anything more is written
         // to a side that may have closed.
-        if !self.down.is_empty() && self.down.flush(&self.client).is_err() {
+        if !self.down.is_empty() && (expired || self.down.flush(&self.client).is_err()) {
             return Step::ClientGone;
         }
         if self.down.is_empty() && bridge_ready {
@@ -531,6 +597,7 @@ impl Open {
                 // Read only with nothing waiting: the whole answer is in
                 // the kernel's hands by now.
                 Ok(0) => return Step::BackendEnded,
+                Ok(_) if expired => return Step::ClientGone,
                 Ok(read) => match send(&self.client, &scratch[..read]) {
                     Ok(sent) => self.down.keep(&scratch[sent..read]),
                     Err(_) => return Step::ClientGone,
@@ -538,10 +605,6 @@ impl Open {
                 Err(error) if not_now(&error) => {}
                 Err(_) => return Step::BackendBroken,
             }
-        }
-        if self.finishing.is_some() && !self.down.is_empty() {
-            // It did not take its answer's end at once: not waited for.
-            return Step::ClientGone;
         }
         if !self.up.is_empty() && self.up.flush(&self.bridge).is_err() {
             return Step::BackendBroken;
@@ -724,7 +787,8 @@ impl Relay {
 
     /// Wait for a socket that can go on, a wake-up or the next deadline.
     fn wait(&self) -> io::Result<Vec<Source>> {
-        let now = Instant::now();
+        let clocks = Clocks::now();
+        let now = clocks.monotonic;
         let mut sources = vec![Source::Wake];
         let mut fds = vec![PollFd::new(&self.woken, PollFlags::IN)];
         let mut connecting = 0;
@@ -740,7 +804,12 @@ impl Relay {
             match connection {
                 Connection::Open(open) => {
                     connecting += usize::from(!open.connected);
-                    if let Some(at) = open.finishing {
+                    // Woken at a stream's deadline: one with bytes still
+                    // waiting here is reset then (`expire`), not when its
+                    // client next reads.
+                    if let StreamWindow::Remaining(left) = stream_window(open.deadline, clocks)
+                        && let Some(at) = now.checked_add(left)
+                    {
                         sooner(at);
                     }
                     let (client, bridge) = open.interest();
@@ -860,7 +929,7 @@ impl Relay {
                 down: Pending::default(),
                 client_ended: false,
                 bridge_told: false,
-                finishing: None,
+                deadline: StreamDeadline::Unbounded,
             }),
         );
         Ok(())
@@ -978,19 +1047,25 @@ impl Relay {
             return;
         };
         let next = match (ask, connection) {
+            (Ask::Bound(deadline), Connection::Open(mut open)) => {
+                if open.deadline == StreamDeadline::Unbounded {
+                    open.deadline = deadline;
+                    open.gate.reach(Reached::Bound);
+                    Some(Connection::Open(open))
+                } else {
+                    // A second bounded stream on one connection: which of
+                    // the two deadlines an answer's bytes fall under could
+                    // not be told (module doc).
+                    self.client_gone(open)
+                }
+            }
             (Ask::Abort, Connection::Open(open)) => self.client_gone(open),
             (Ask::Abort, Connection::Tail(tail)) => {
                 reset(tail.client);
                 None
             }
-            (Ask::Finish, Connection::Open(mut open)) => {
-                open.finishing = Some(now + FINISH_GRACE);
-                // No further request of this client: tiny_http is told its
-                // end, and ends the answer once its writer is dropped.
-                open.client_ended = true;
-                self.step(open, false, true, now)
-            }
-            (Ask::Finish, connection @ Connection::Tail(_))
+            (Ask::Finish(last), Connection::Open(open)) => self.finish(open, last, now),
+            (Ask::Bound(_) | Ask::Finish(_), connection @ Connection::Tail(_))
             | (_, connection @ Connection::Drain(_)) => Some(connection),
         };
         if let Some(next) = next {
@@ -998,11 +1073,17 @@ impl Relay {
         }
     }
 
-    /// tiny_http did not end the answer within [`FINISH_GRACE`]: the
-    /// client, which has taken all it was handed, is closed in order, and
-    /// its bridge is drained.
-    fn finished(&mut self, open: Open, now: Instant) -> Option<Connection> {
-        if !open.down.is_empty() {
+    /// [`TransportAbort::finish`]: the answer ends here. `last` is handed
+    /// over and the client closed in order only when nothing of the answer
+    /// is still on its way to it (none waiting here, none unread on the
+    /// bridge) and it takes `last` whole at once; otherwise it is reset.
+    /// Either way the bridge is only drained from here on.
+    fn finish(&mut self, open: Open, last: &[u8], now: Instant) -> Option<Connection> {
+        let in_order = open.connected
+            && open.down.is_empty()
+            && !unread(&open.bridge, &mut self.scratch)
+            && matches!(send(&open.client, last), Ok(sent) if sent == last.len());
+        if !in_order {
             return self.client_gone(open);
         }
         if !open.bridge_told {
@@ -1019,13 +1100,15 @@ impl Relay {
         self.ended(open.client, &open.gate, now)
     }
 
-    /// Give up on what has had its time.
+    /// Give up on what has had its time: a client read past its linger,
+    /// and one whose stream's deadline has passed with bytes of it still
+    /// waiting here (one with none is reset by the first that come).
     fn expire(&mut self, now: Instant) {
         let late: Vec<u64> = self
             .connections
             .iter()
             .filter(|(_, connection)| match connection {
-                Connection::Open(open) => open.finishing.is_some_and(|at| at <= now),
+                Connection::Open(open) => !open.down.is_empty() && open.expired(),
                 Connection::Tail(tail) => tail.until <= now,
                 Connection::Drain(_) => false,
             })
@@ -1033,7 +1116,7 @@ impl Relay {
             .collect();
         for id in late {
             let next = match self.connections.remove(&id) {
-                Some(Connection::Open(open)) => self.finished(open, now),
+                Some(Connection::Open(open)) => self.client_gone(open),
                 Some(Connection::Tail(_)) | None => None,
                 Some(drain @ Connection::Drain(_)) => Some(drain),
             };
@@ -1041,6 +1124,18 @@ impl Relay {
                 self.connections.insert(id, next);
             }
         }
+    }
+}
+
+/// Whether `bridge` holds bytes tiny_http wrote that were not read yet,
+/// read here and dropped if so. One that cannot be read counts as holding
+/// some: what it held cannot be told.
+fn unread(mut bridge: &TcpStream, scratch: &mut [u8]) -> bool {
+    match bridge.read(scratch) {
+        // tiny_http ended its side with nothing left.
+        Ok(0) => false,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+        Ok(_) | Err(_) => true,
     }
 }
 
