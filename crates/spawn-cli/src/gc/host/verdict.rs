@@ -69,16 +69,23 @@ pub(in crate::gc) enum SkipReason {
     LivePostgresPostmaster,
     /// A live process holds it: a pid file or owner record names one, a
     /// lock file in it is held, or (Linux) a process works in it, holds a
-    /// file in it open or maps one, or a socket in it is bound.
+    /// file in it open or maps one, holds a lock on one (`/proc/locks`:
+    /// POSIX, OFD or flock), or a socket in it is bound; or (Linux) `/proc`
+    /// cannot show all of that.
     ActivePidLock,
     /// Not where it was found any more; on, in or around a protected path
     /// (D6's stores, a configured Spawn directory); or a mount point,
     /// holding one, or holding another filesystem.
     OutsideAllowedRoot,
-    /// Owned by another user: never this sweep's to remove.
+    /// Owned by another user, or something in it is: never this sweep's to
+    /// remove.
     NotOwned,
     /// A transcript (`*.jsonl`) is in it: transcripts are never removed.
     HoldsTranscript,
+    /// A directory in it could not be opened or read, or an entry in it
+    /// stated: what it holds (a transcript, a D6 store, a lock, a recent
+    /// change, another filesystem) cannot be told.
+    Unreadable,
     /// A symlink: never followed, never removed.
     SymlinkRefused,
     /// Nothing keeps it, but this is a dry run.

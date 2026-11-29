@@ -909,26 +909,34 @@ without touching immutable ledgers or active upgrades (`Part of #263`):
    - **Fail-closed**: each candidate stays for the first reason that holds,
      reported per item (`skip`: `symlink_refused`, `not_owned`,
      `outside_allowed_root`, `protected_main_checkout`, `holds_transcript`,
-     `active_cargo_process`, `live_postgres_postmaster`, `active_pid_lock`,
-     `within_ttl`, `dry_run`): a symlink; another user's; moved; on, in or
+     `unreadable`, `active_cargo_process`, `live_postgres_postmaster`,
+     `active_pid_lock`, `within_ttl`, `dry_run`): a symlink; another user's,
+     or holding any entry another user owns; moved; on, in or
      around D6's stores (`spawn-d6*` by name under any root, any tree
      holding a `.d6` state directory, and `SPAWN_D6_TMPFS_ROOT` — its
      per-branch layers hold uncommitted work behind no lock) or a configured
      Spawn directory (`SPAWN_D6_CAS_DIR`, `SPAWN_WORKSPACE_ROOT`,
      `SPAWN_RSI_DIR`, `SPAWN_BACKUP_DIR`, `FLEET_PG`, `PGDATA`, the release
      directory); a mount point, holding one or another filesystem; a
-     transcript (`*.jsonl`) inside; a held `flock`, a `*.pid` /
+     transcript (`*.jsonl`) inside; a directory inside that cannot be read or
+     an entry that cannot be stated (each candidate is walked from
+     descriptors, `openat`/`fstatat` with no symlink followed and never off
+     its filesystem, and nothing unreadable is passed over); a held `flock`,
+     a `*.pid` /
      `postmaster.pid` / socket lock naming a live (or unreadable) pid, a
      gate owner record (`.gate-owner`) of a running gate; on Linux a process
      working in it, holding a file in it open or mapped, a cargo-family
-     process naming it or working in its checkout, or a Unix socket bound
-     in it (`/proc` unreadable for this process itself keeps everything);
+     process naming it or working in its checkout, a lock on a file in it
+     (`/proc/locks`: POSIX `fcntl`, OFD and `flock` alike), or a Unix socket
+     bound in it (on Linux a missing `/proc`, or one that does not show this
+     process itself, `/proc/net/unix` or `/proc/locks`, keeps everything);
      an mtime within its TTL.
    - `--apply` removes from file descriptors: the parent and the entry are
      each checked by device and inode, directories are emptied from their
-     own descriptor (never following a symlink, never leaving the
-     filesystem, stopping at a transcript) and unlinked only while the name
-     still holds the judged directory.
+     own descriptor (every entry stated first: never following a symlink,
+     never leaving the filesystem or the user's own entries, stopping at a
+     transcript or a `.d6` store) and unlinked only while the name still
+     holds the judged directory.
 
 4. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
    - `Bridge::end()` ends an execution immediately when `Runner::Gone` and

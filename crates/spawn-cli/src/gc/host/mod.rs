@@ -12,11 +12,12 @@
 //! that holds: a symlink; another user's; moved; on, in or around a
 //! protected path (D6's `spawn-d6*` stores whatever this run's environment
 //! says, the configured Spawn directories); a mount point or holding one;
-//! a main checkout's; holding another filesystem, a D6 store or a
-//! transcript; a held lock, a running pid, owner record or postmaster, or
-//! (Linux) a process using it or a socket bound in it; a change within its
-//! TTL; else the dry run. Only `--apply` removes, from file descriptors
-//! (`remove`).
+//! a main checkout's; holding another filesystem, another user's entry, a
+//! D6 store, a transcript or anything that cannot be read (walked from
+//! descriptors, nothing passed over); a held lock, a running pid, owner
+//! record or postmaster, or (Linux) a process using it, a lock on a file
+//! in it or a socket bound in it; a change within its TTL; else the dry
+//! run. Only `--apply` removes, from file descriptors (`remove`).
 //!
 //! Modules, lowest first (acyclic): `verdict` (the algebra), `walk` (one
 //! walk of a candidate), `live` (signs of life), `rules` (TTLs, protected
@@ -41,8 +42,6 @@ use rules::Judge;
 use verdict::{Candidate, Tier};
 use walk::{Footprint, footprint};
 
-use super::paths::tree_bytes_no_follow;
-
 pub(super) use options::{HostFlags, HostPlan};
 pub(super) use report::{HostGcOutcome, print_host_report};
 pub(super) use rules::{HostFacts, MemoryPressure, Mounts, Ttls};
@@ -50,11 +49,15 @@ pub(super) use verdict::{GcDecision, GcItem, SkipReason};
 
 // What the tests build plans and facts from, beside the above.
 #[cfg(test)]
+pub(super) use live::{Procs, parse_locks, parse_sockets};
+#[cfg(test)]
 pub(super) use options::{RamAbsence, RamRoot};
 #[cfg(test)]
 pub(super) use rules::Protected;
 #[cfg(test)]
 pub(super) use verdict::GcKind;
+#[cfg(test)]
+pub(super) use walk::footprint as walk_footprint;
 
 /// Sweeps the host as `plan` says, judging by `facts` at `now`; removes
 /// only when `apply`.
@@ -83,9 +86,10 @@ pub(super) fn sweep_host(
         }
         // Each is walked just before it is judged, and removed at once.
         for candidate in order {
-            let walked = judge
-                .before_walk(candidate)
-                .map_or_else(|| Ok(footprint(&candidate.path, &candidate.meta)), Err);
+            let walked = judge.before_walk(candidate).map_or_else(
+                || Ok(footprint(&candidate.path, &candidate.meta, facts.uid)),
+                Err,
+            );
             items.push(decide(&judge, candidate, walked, apply, warnings));
         }
     }
@@ -93,12 +97,17 @@ pub(super) fn sweep_host(
 }
 
 /// What `candidate` holds, to order the RAM tier under pressure: 0 when it
-/// is refused before any walk.
+/// is refused before any walk, or by the walk (the same descriptor walk,
+/// on its own filesystem only).
 fn would_free(judge: &Judge<'_>, candidate: &Candidate) -> u64 {
     if judge.before_walk(candidate).is_some() {
         return 0;
     }
-    tree_bytes_no_follow(&candidate.path, &candidate.meta)
+    let walked = footprint(&candidate.path, &candidate.meta, judge.facts.uid);
+    if walked.refused.is_some() {
+        return 0;
+    }
+    walked.bytes
 }
 
 /// The one decision `candidate` gets, and the removal it calls for.
@@ -115,7 +124,7 @@ fn decide(
             let decision = match judge.after_walk(candidate, &walked) {
                 Some(reason) => GcDecision::Skip(reason),
                 None if !apply => GcDecision::Skip(SkipReason::DryRun),
-                None => reclaim(candidate, walked.bytes, warnings),
+                None => reclaim(candidate, walked.bytes, judge.facts.uid, warnings),
             };
             (walked.bytes, decision)
         }
@@ -128,10 +137,10 @@ fn decide(
     }
 }
 
-/// Removes `candidate` (`bytes` when judged): what it freed, or why it
-/// stays when it is not the entry judged any more.
-fn reclaim(candidate: &Candidate, bytes: u64, warnings: &mut Vec<String>) -> GcDecision {
-    match remove(candidate) {
+/// Removes `candidate` (`bytes` when judged) as the user `uid`: what it
+/// freed, or why it stays when it is not the entry judged any more.
+fn reclaim(candidate: &Candidate, bytes: u64, uid: u32, warnings: &mut Vec<String>) -> GcDecision {
+    match remove(candidate, uid) {
         Ok(()) => GcDecision::Reclaim { bytes },
         Err(Removal::Moved) => GcDecision::Skip(SkipReason::OutsideAllowedRoot),
         Err(Removal::Failed(why)) => {
@@ -140,7 +149,7 @@ fn reclaim(candidate: &Candidate, bytes: u64, warnings: &mut Vec<String>) -> GcD
                 candidate.path.display()
             ));
             let left = fs::symlink_metadata(&candidate.path)
-                .map_or(0, |meta| footprint(&candidate.path, &meta).bytes);
+                .map_or(0, |meta| footprint(&candidate.path, &meta, uid).bytes);
             GcDecision::Reclaim {
                 bytes: bytes.saturating_sub(left),
             }

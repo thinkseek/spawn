@@ -1088,6 +1088,7 @@
         "crates/spawn-cli/src/gc/tests/artifacts.rs",
         "crates/spawn-cli/src/gc/tests/host.rs",
         "crates/spawn-cli/src/gc/tests/host_guards.rs",
+        "crates/spawn-cli/src/gc/tests/host_walk.rs",
         "crates/spawn-cli/src/gc/tests/mod.rs",
         "crates/spawn-cli/src/gc/tests/options.rs",
         "crates/spawn-cli/src/gc/tests/releases.rs",
