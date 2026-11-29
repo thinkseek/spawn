@@ -149,11 +149,17 @@ export function DeviceAuthModal({
         return;
       case "cookie_not_kept":
         setActionError(
-          tr(
-            locale,
-            "浏览器未保留 Cookie（可能已禁用 Cookie），本浏览器继续使用已保存的 Token 登录。",
-            "This browser did not keep the cookie (cookies may be blocked); it stays signed in with its saved token.",
-          ),
+          bind.left_active === null
+            ? tr(
+                locale,
+                "浏览器未保留 Cookie（可能已禁用 Cookie），本浏览器继续使用已保存的 Token 登录。",
+                "This browser did not keep the cookie (cookies may be blocked); it stays signed in with its saved token.",
+              )
+            : tr(
+                locale,
+                `浏览器未保留 Cookie，本浏览器继续使用已保存的 Token 登录。为它新建的设备「${bind.device.label}」未能撤销（${bind.left_active.message}），仍处于有效状态，请在下方列表中撤销。`,
+                `This browser did not keep the cookie; it stays signed in with its saved token. The device "${bind.device.label}" made for it could not be revoked (${bind.left_active.message}) and is still active: revoke it in the list below.`,
+              ),
         );
         void loadDevices();
         return;

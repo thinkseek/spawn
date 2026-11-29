@@ -875,6 +875,51 @@ fn nothing_else_is_granted(client: &mut Client, logins: [&str; 4]) {
     assert!(powers.is_empty(), "logins with powers: {powers:?}");
 }
 
+/// What an earlier shape of the device section left behind: it granted the
+/// human login EXECUTE on the verify function, and `create or replace` keeps
+/// a function's grants. Here that grant is made again, with every other
+/// grant by name the section never makes (`others`, and public), so the next
+/// apply is seen to take each of them back.
+fn grant_as_an_earlier_device_section_did(client: &mut Client, human: &str, others: &[&String]) {
+    let others = others
+        .iter()
+        .map(|login| login.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    client
+        .batch_execute(&format!(
+            "grant execute on function spawn_verify_device_token(text)
+                to {human}, {others}, public;
+             grant execute on function spawn_human_device_tokens(text, jsonb)
+                to {others}, public"
+        ))
+        .expect("the grants of an earlier shape");
+    assert!(
+        held(client, human)
+            .functions
+            .contains(&"spawn_verify_device_token(text) EXECUTE".to_owned()),
+        "the earlier grant is in place before the apply that revokes it"
+    );
+}
+
+/// Public holds no grant on either device function.
+fn assert_public_executes_no_device_function(client: &mut Client) {
+    for function in [
+        "spawn_verify_device_token(text)",
+        "spawn_human_device_tokens(text,jsonb)",
+    ] {
+        let public_holds: bool = client
+            .query_one(
+                "select exists (select from pg_proc p cross join lateral aclexplode(p.proacl) a
+                                 where p.oid = $1::text::regprocedure and a.grantee = 0)",
+                &[&function],
+            )
+            .expect("public's grant on the function")
+            .get(0);
+        assert!(!public_holds, "public executes {function}");
+    }
+}
+
 /// Issue #98: each restricted login of a database holds exactly its grants
 /// over the schema, in a database of its own so its logins are this
 /// case's alone. The human login calls its `spawn_human_*` functions
@@ -898,13 +943,19 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
     // `grant select on all tables` takes in, from the second apply on, any
     // table made after it in the file that is not revoked again each time.
     store.migrate().expect("migrate");
-    store.migrate().expect("migrate again");
-    drop(store);
     let mut client = Client::connect(&database.url(), NoTls).expect("the owner in the database");
     let human = format!("spawn_human_{name}");
     let reader = format!("spawn_reader_{name}");
     let supervisor = format!("spawn_supervisor_{name}");
     let node_gateway = format!("spawn_node_gateway_{name}");
+    grant_as_an_earlier_device_section_did(
+        &mut client,
+        &human,
+        &[&reader, &supervisor, &node_gateway],
+    );
+    store.migrate().expect("migrate again");
+    drop(store);
+    assert_public_executes_no_device_function(&mut client);
     let gateway = ["agent_commands INSERT"];
 
     let held_human = held(&mut client, &human);

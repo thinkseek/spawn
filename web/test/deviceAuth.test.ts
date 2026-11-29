@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   bindDeviceCookieWithFetch,
+  cookieBindWarning,
   bindDeviceWithFetch,
   buildDevicePairingUrl,
   fetchAuthSessionWithFetch,
@@ -308,13 +309,59 @@ test("a cookie the browser drops is not bound, and the device minted for it is r
     ],
   );
   assert.equal(device.revoked_at_ms, 2000);
+  // Revoked again: nothing left behind, nothing to warn of.
+  assert.equal(result.kind === "cookie_not_kept" && result.left_active, null);
+  assert.equal(cookieBindWarning(result), null);
+});
+
+test("a revoke that fails after a dropped cookie is reported, and the saved token stays", async () => {
+  const { calls, device, fetcher } = bindingServer("blocked", { reused: false });
+  const SECRET = "master-secret";
+  for (const failing of [
+    {
+      name: "the server refuses",
+      revoke: async () => new Response(JSON.stringify({ error: "store busy" }), { status: 503 }),
+      left: { status: 503, message: "store busy" },
+      answer: "HTTP 503: store busy",
+    },
+    {
+      name: "the request never arrives",
+      revoke: async (): Promise<Response> => {
+        throw new TypeError("Failed to fetch");
+      },
+      left: { status: 0, message: "Failed to fetch" },
+      answer: "Failed to fetch",
+    },
+  ]) {
+    calls.length = 0;
+    const revokeFails = (url: string, init: RequestInit): Promise<Response> =>
+      url.endsWith("/revoke") ? failing.revoke() : fetcher(url, init);
+    const result = await bindDeviceCookieWithFetch(revokeFails, { label: "iPad" }, BEARER);
+    // Still not `bound`: the caller keeps its saved token, exactly as when
+    // the revoke works.
+    assert.equal(result.kind, "cookie_not_kept", failing.name);
+    assert.deepEqual(
+      result,
+      { kind: "cookie_not_kept", device, left_active: failing.left },
+      failing.name,
+    );
+    assert.equal(device.revoked_at_ms, null, "the device is still active");
+    const warning = cookieBindWarning(result);
+    assert.equal(
+      warning,
+      `device ${device.id} (${device.label}) was made for a cookie this browser did not keep and could not be revoked (${failing.answer}); it is still active, revoke it in the device list`,
+      failing.name,
+    );
+    assert.ok(!warning?.includes(SECRET), "the warning carries no credential");
+  }
 });
 
 test("a dropped cookie never revokes the caller's own device token", async () => {
   const { calls, device, fetcher } = bindingServer("blocked", { reused: true });
   const own = { Accept: "application/json", Authorization: "Bearer sd1.dev_00000000000000a1.s" };
   const result = await bindDeviceCookieWithFetch(fetcher, { mint_new: false }, own);
-  assert.equal(result.kind, "cookie_not_kept");
+  // The caller's own device: not revoked, and not reported as left behind.
+  assert.deepEqual(result, { kind: "cookie_not_kept", device, left_active: null });
   assert.equal(calls.length, 2, "bind and the check, no revoke");
   assert.equal(device.revoked_at_ms, null);
 });

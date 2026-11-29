@@ -69,10 +69,11 @@
 //!   [`KEEPALIVE`] of quiet. A stream opened with [`AuthPrincipal::ReadOnlyViewer`]
 //!   closes automatically at its `expires_at_ms` deadline so expired viewer
 //!   tokens receive no post-expiry events or probes. A stream opened by a
-//!   device (`sd1.`) closes `DEVICE_STREAM_WINDOW_MS` after it opens, so a
+//!   device (`sd1.`) closes `DEVICE_STREAM_WINDOW` after it opens, so a
 //!   device revoked meanwhile receives nothing past that; the page reconnects
-//!   from its cursor and is verified again
-//!   ([`AuthPrincipal::stream_expires_at_ms`]).
+//!   from its cursor and is verified again, against the store itself
+//!   ([`AuthPrincipal::stream_deadline`]). That window is measured on the
+//!   monotonic clock, so setting the system's time does not lengthen it.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -86,7 +87,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 use tiny_http::{Method, Request};
 
-use super::auth_token::{AuthPrincipal, current_epoch_ms};
+use super::auth_token::{AuthPrincipal, StreamDeadline, current_epoch_ms};
 use super::{AccessDenied, BAD_REQUEST, json_response, not_allowed, parameter, refuse};
 
 /// Streams served at once, beside the requests' own slots.
@@ -596,19 +597,46 @@ enum StreamWindow {
     Expired,
 }
 
-fn stream_window(deadline_ms: Option<i64>, now_ms: Option<i64>) -> StreamWindow {
-    let Some(expires_at_ms) = deadline_ms else {
-        return StreamWindow::Unbounded;
-    };
-    let Some(now) = now_ms else {
-        return StreamWindow::Expired;
-    };
-    match expires_at_ms.checked_sub(now) {
-        Some(remaining_ms) if remaining_ms > 0 => u64::try_from(remaining_ms)
-            .map_or(StreamWindow::Expired, |ms| {
-                StreamWindow::Remaining(Duration::from_millis(ms))
-            }),
-        _ => StreamWindow::Expired,
+/// One reading of both clocks a [`StreamDeadline`] is measured on. The time
+/// of day is `None` when the system's clock cannot be read.
+#[derive(Debug, Clone, Copy)]
+struct Clocks {
+    monotonic: Instant,
+    wall_ms: Option<i64>,
+}
+
+impl Clocks {
+    fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall_ms: current_epoch_ms(),
+        }
+    }
+}
+
+/// What is left of `deadline` at `now`. Each deadline is read on its own
+/// clock alone: the time of day says nothing about a device's window.
+fn stream_window(deadline: StreamDeadline, now: Clocks) -> StreamWindow {
+    match deadline {
+        StreamDeadline::Unbounded => StreamWindow::Unbounded,
+        StreamDeadline::WallClock { expires_at_ms } => {
+            let Some(now_ms) = now.wall_ms else {
+                return StreamWindow::Expired;
+            };
+            match expires_at_ms.checked_sub(now_ms) {
+                Some(remaining_ms) if remaining_ms > 0 => u64::try_from(remaining_ms)
+                    .map_or(StreamWindow::Expired, |ms| {
+                        StreamWindow::Remaining(Duration::from_millis(ms))
+                    }),
+                _ => StreamWindow::Expired,
+            }
+        }
+        StreamDeadline::Monotonic { closes_at } => {
+            match closes_at.checked_duration_since(now.monotonic) {
+                Some(remaining) if !remaining.is_zero() => StreamWindow::Remaining(remaining),
+                _ => StreamWindow::Expired,
+            }
+        }
     }
 }
 
@@ -623,8 +651,8 @@ fn encode_chunk(text: &str) -> String {
     format!("{:x}\r\n{text}\r\n", text.len())
 }
 
-fn emit_raw_bounded(writer: &mut TimedWriter, text: &str, deadline_ms: Option<i64>) -> EmitOutcome {
-    let sent = match stream_window(deadline_ms, current_epoch_ms()) {
+fn emit_raw_bounded(writer: &mut TimedWriter, text: &str, deadline: StreamDeadline) -> EmitOutcome {
+    let sent = match stream_window(deadline, Clocks::now()) {
         StreamWindow::Expired => return EmitOutcome::Expired,
         StreamWindow::Unbounded => writer.emit(text).is_ok(),
         StreamWindow::Remaining(remaining) => writer.emit_within(text, remaining).is_ok(),
@@ -640,15 +668,15 @@ fn emit_sse_bounded(
     writer: &mut TimedWriter,
     text: &str,
     chunked: bool,
-    deadline_ms: Option<i64>,
+    deadline: StreamDeadline,
 ) -> EmitOutcome {
     if text.is_empty() {
         return EmitOutcome::Sent;
     }
     if chunked {
-        emit_raw_bounded(writer, &encode_chunk(text), deadline_ms)
+        emit_raw_bounded(writer, &encode_chunk(text), deadline)
     } else {
-        emit_raw_bounded(writer, text, deadline_ms)
+        emit_raw_bounded(writer, text, deadline)
     }
 }
 
@@ -680,7 +708,7 @@ fn pump_live_frames(
     mut sent: i64,
     keepalive: Duration,
     chunked: bool,
-    deadline_ms: Option<i64>,
+    deadline: StreamDeadline,
 ) -> bool {
     // A quiet stream probes every PROBE (never less often than its
     // keepalive), and says `: keepalive` once `keepalive` has passed
@@ -688,7 +716,7 @@ fn pump_live_frames(
     let probe = PROBE.min(keepalive);
     let mut said = Instant::now();
     loop {
-        let wait = match stream_window(deadline_ms, current_epoch_ms()) {
+        let wait = match stream_window(deadline, Clocks::now()) {
             StreamWindow::Expired => return true,
             StreamWindow::Unbounded => probe,
             StreamWindow::Remaining(remaining) => probe.min(remaining),
@@ -699,7 +727,7 @@ fn pump_live_frames(
                     continue;
                 }
                 sent = frame.id.unwrap_or(sent);
-                match emit_sse_bounded(writer, &frame.render(), chunked, deadline_ms) {
+                match emit_sse_bounded(writer, &frame.render(), chunked, deadline) {
                     EmitOutcome::Sent => said = Instant::now(),
                     EmitOutcome::Expired => return true,
                     EmitOutcome::WriteFailed => return false,
@@ -707,7 +735,7 @@ fn pump_live_frames(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if matches!(
-                    stream_window(deadline_ms, current_epoch_ms()),
+                    stream_window(deadline, Clocks::now()),
                     StreamWindow::Expired
                 ) {
                     return true;
@@ -718,7 +746,7 @@ fn pump_live_frames(
                 } else {
                     PROBE_FRAME
                 };
-                match emit_sse_bounded(writer, text, chunked, deadline_ms) {
+                match emit_sse_bounded(writer, text, chunked, deadline) {
                     EmitOutcome::Sent => {}
                     EmitOutcome::Expired => return true,
                     EmitOutcome::WriteFailed => return false,
@@ -731,7 +759,7 @@ fn pump_live_frames(
                         writer,
                         &resync("slow_consumer", sent, None).render(),
                         chunked,
-                        deadline_ms,
+                        deadline,
                     ),
                     EmitOutcome::Sent | EmitOutcome::Expired
                 );
@@ -748,6 +776,8 @@ pub(super) fn stream(
     principal: &AuthPrincipal,
     shared: &super::Shared,
 ) -> Result<(), String> {
+    // Fixed once, as the stream opens: a device's window starts here.
+    let deadline = principal.stream_deadline(Instant::now());
     let pools = super::stream_pools(shared);
     let open_reader = || -> Result<super::PooledStore, String> {
         match &pools {
@@ -758,11 +788,10 @@ pub(super) fn stream(
     if let Ok(Some(ref active_pools)) = pools {
         // Shared hub listener runs strictly on `EVENTS_POOL`, leaving `READS_POOL`
         // free for transient catch-up and ordinary HTTP/IPC reads.
-        let now_ms = current_epoch_ms();
         if *request.method() == Method::Get
             && cursor(super::header(&request, "Last-Event-ID"), query).is_ok()
             && !matches!(
-                stream_window(principal.stream_expires_at_ms(now_ms), now_ms),
+                stream_window(deadline, Clocks::now()),
                 StreamWindow::Expired
             )
         {
@@ -771,7 +800,7 @@ pub(super) fn stream(
         return serve_stream(
             request,
             query,
-            principal,
+            deadline,
             &active_pools.events_hub,
             &open_reader,
             KEEPALIVE,
@@ -781,18 +810,18 @@ pub(super) fn stream(
     serve_stream(
         request,
         query,
-        principal,
+        deadline,
         &fallback_hub,
         &open_reader,
         KEEPALIVE,
     )
 }
 
-/// A stream on `hub`, its catch-up read through `open`, bounded by `principal` expiry if set.
+/// A stream on `hub`, its catch-up read through `open`, closed at `deadline`.
 pub(super) fn serve_stream<S: StoreHandle>(
     request: Request,
     query: &str,
-    principal: &AuthPrincipal,
+    deadline: StreamDeadline,
     hub: &Hub,
     open: &dyn Fn() -> Result<S, String>,
     keepalive: Duration,
@@ -810,10 +839,8 @@ pub(super) fn serve_stream<S: StoreHandle>(
                 .map_err(|error| error.to_string());
         }
     };
-    // Fixed once, as the stream opens: a device's window starts here.
-    let deadline_ms = principal.stream_expires_at_ms(current_epoch_ms());
     if matches!(
-        stream_window(deadline_ms, current_epoch_ms()),
+        stream_window(deadline, Clocks::now()),
         StreamWindow::Expired
     ) {
         return refuse(request, AccessDenied::Unauthorized);
@@ -845,7 +872,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
     };
     drop(store);
     if matches!(
-        stream_window(deadline_ms, current_epoch_ms()),
+        stream_window(deadline, Clocks::now()),
         StreamWindow::Expired
     ) {
         return refuse(request, AccessDenied::Unauthorized);
@@ -855,11 +882,11 @@ pub(super) fn serve_stream<S: StoreHandle>(
     let chunked = *request.http_version() >= tiny_http::HTTPVersion(1, 1);
     let mut writer = TimedWriter::new(request.into_writer(), WRITE_TIMEOUT);
     let head = stream_head(chunked);
-    if emit_raw_bounded(&mut writer, &head, deadline_ms) != EmitOutcome::Sent {
+    if emit_raw_bounded(&mut writer, &head, deadline) != EmitOutcome::Sent {
         return Ok(());
     }
     for frame in &first {
-        match emit_sse_bounded(&mut writer, &frame.render(), chunked, deadline_ms) {
+        match emit_sse_bounded(&mut writer, &frame.render(), chunked, deadline) {
             EmitOutcome::Sent => {}
             EmitOutcome::Expired => {
                 finish_chunked(&mut writer, chunked);
@@ -868,7 +895,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
             EmitOutcome::WriteFailed => return Ok(()),
         }
     }
-    if pump_live_frames(&live, &mut writer, sent, keepalive, chunked, deadline_ms) {
+    if pump_live_frames(&live, &mut writer, sent, keepalive, chunked, deadline) {
         finish_chunked(&mut writer, chunked);
     }
     Ok(())

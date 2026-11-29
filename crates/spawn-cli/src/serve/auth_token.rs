@@ -3,7 +3,7 @@
 //! closed [`AuthPrincipal`] authorization for `spawn serve`.
 
 use std::fmt::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::hmac;
@@ -32,8 +32,20 @@ pub(super) const MAX_VIEWER_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// How long one `/api/stream` connection of a device principal runs before it
 /// closes and the page reconnects, to be verified again: the longest a revoked
-/// device goes on receiving events ([`AuthPrincipal::stream_expires_at_ms`]).
-pub(super) const DEVICE_STREAM_WINDOW_MS: i64 = 5 * 60_000;
+/// device goes on receiving events ([`AuthPrincipal::stream_deadline`]).
+pub(super) const DEVICE_STREAM_WINDOW: Duration = Duration::from_mins(5);
+
+/// When an `/api/stream` connection must close ([`AuthPrincipal::stream_deadline`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamDeadline {
+    /// The owner's and the admin token's streams run until their client leaves.
+    Unbounded,
+    /// A viewer token's own expiry: a time of day, as the token states it.
+    WallClock { expires_at_ms: i64 },
+    /// The end of a device's window: a point on the monotonic clock, which
+    /// setting the system's time does not move.
+    Monotonic { closes_at: Instant },
+}
 
 /// Error body message returned when a `ReadOnlyViewer` attempts any mutation.
 pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
@@ -99,24 +111,26 @@ impl AuthPrincipal {
         }
     }
 
-    /// Wall-clock Unix deadline in milliseconds beyond which an `/api/stream`
-    /// connection opened at `opened_at_ms` must close (`None`: unbounded).
+    /// When an `/api/stream` connection opened at `opened` must close.
     ///
     /// A viewer token's stream ends with the token. A device's ends
-    /// [`DEVICE_STREAM_WINDOW_MS`] after it opens: a stream is authorized
+    /// [`DEVICE_STREAM_WINDOW`] after it opens: a stream is authorized
     /// once, as it opens, so without a bound a device revoked afterwards
     /// would go on receiving events for as long as it kept the connection.
     /// The page reconnects from its cursor and is verified again; a revoked
-    /// device is refused there. With no clock (`opened_at_ms` is `None`) a
-    /// device's window cannot be placed, so it is already over.
-    pub(super) const fn stream_expires_at_ms(&self, opened_at_ms: Option<i64>) -> Option<i64> {
+    /// device is refused there. The window is measured on the monotonic
+    /// clock: were it a time of day, setting the system's time back would
+    /// lengthen it. A window that cannot be placed on that clock is already
+    /// over.
+    pub(super) fn stream_deadline(&self, opened: Instant) -> StreamDeadline {
         match self {
-            Self::LocalOwner | Self::AdminToken => None,
-            Self::DeviceOperator { .. } | Self::DeviceViewer { .. } => Some(match opened_at_ms {
-                Some(opened) => opened.saturating_add(DEVICE_STREAM_WINDOW_MS),
-                None => i64::MIN,
-            }),
-            Self::ReadOnlyViewer { expires_at_ms } => Some(*expires_at_ms),
+            Self::LocalOwner | Self::AdminToken => StreamDeadline::Unbounded,
+            Self::DeviceOperator { .. } | Self::DeviceViewer { .. } => StreamDeadline::Monotonic {
+                closes_at: opened.checked_add(DEVICE_STREAM_WINDOW).unwrap_or(opened),
+            },
+            Self::ReadOnlyViewer { expires_at_ms } => StreamDeadline::WallClock {
+                expires_at_ms: *expires_at_ms,
+            },
         }
     }
 
@@ -410,17 +424,18 @@ pub(super) fn mint_device_token() -> Result<(String, Zeroizing<String>, String),
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::{
-        AuthPrincipal, DEFAULT_VIEWER_TTL_SECS, MAX_VIEWER_TTL_SECS, VIEWER_TOKEN_PREFIX,
-        ViewerTokenError, authenticate_bearer, constant_time_eq, derive_viewer_subkey,
-        mint_viewer_token, parse_ttl_secs, verify_viewer_token,
+        AuthPrincipal, DEFAULT_VIEWER_TTL_SECS, MAX_VIEWER_TTL_SECS, StreamDeadline,
+        VIEWER_TOKEN_PREFIX, ViewerTokenError, authenticate_bearer, constant_time_eq,
+        derive_viewer_subkey, mint_viewer_token, parse_ttl_secs, verify_viewer_token,
     };
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::hmac;
 
     const MASTER: &str = "super-secret-master-token-for-tests";
     const NOW: u64 = 1_795_838_000;
-    const NOW_MS: i64 = 1_795_838_000_000;
 
     #[test]
     fn ttl_parser_enforces_units_bounds_and_max_24h() {
@@ -551,9 +566,9 @@ mod tests {
         let admin = authenticate_bearer(MASTER, MASTER, Some(NOW));
         assert_eq!(admin, Some(AuthPrincipal::AdminToken));
         assert!(admin.as_ref().is_some_and(AuthPrincipal::can_mutate));
-        for opened in [Some(NOW_MS), None] {
-            assert_eq!(AuthPrincipal::LocalOwner.stream_expires_at_ms(opened), None);
-            assert_eq!(AuthPrincipal::AdminToken.stream_expires_at_ms(opened), None);
+        let opened = Instant::now();
+        for unbounded in [AuthPrincipal::LocalOwner, AuthPrincipal::AdminToken] {
+            assert_eq!(unbounded.stream_deadline(opened), StreamDeadline::Unbounded);
         }
         assert_eq!(AuthPrincipal::LocalOwner.credential_expires_at_ms(), None);
         assert_eq!(AuthPrincipal::AdminToken.credential_expires_at_ms(), None);
@@ -567,12 +582,14 @@ mod tests {
         );
         assert!(!viewer.as_ref().is_some_and(AuthPrincipal::can_mutate));
         // A viewer's stream ends with its token, whenever it was opened.
-        for opened in [Some(NOW_MS), Some(exp_ms + 1), None] {
+        for opened in [opened, opened + Duration::from_hours(2)] {
             assert_eq!(
                 viewer
                     .as_ref()
-                    .and_then(|principal| principal.stream_expires_at_ms(opened)),
-                Some(exp_ms)
+                    .map(|principal| principal.stream_deadline(opened)),
+                Some(StreamDeadline::WallClock {
+                    expires_at_ms: exp_ms
+                })
             );
         }
         assert_eq!(
@@ -644,24 +661,24 @@ mod tests {
             label: "Display".to_string(),
             via_cookie: false,
         };
-        assert_eq!(super::DEVICE_STREAM_WINDOW_MS, 300_000);
+        assert_eq!(super::DEVICE_STREAM_WINDOW, Duration::from_mins(5));
+        let opened = Instant::now();
         for device in [&operator, &viewer] {
-            // Bounded from the moment the stream opens.
+            // Bounded from the moment the stream opens, on the monotonic
+            // clock: no time of day is part of the deadline.
             assert_eq!(
-                device.stream_expires_at_ms(Some(NOW_MS)),
-                Some(NOW_MS + super::DEVICE_STREAM_WINDOW_MS)
+                device.stream_deadline(opened),
+                StreamDeadline::Monotonic {
+                    closes_at: opened + super::DEVICE_STREAM_WINDOW
+                }
             );
             // A later stream (the page's reconnect) gets a window of its own.
+            let later = opened + Duration::from_secs(1);
             assert_eq!(
-                device.stream_expires_at_ms(Some(NOW_MS + 1_000)),
-                Some(NOW_MS + 1_000 + super::DEVICE_STREAM_WINDOW_MS)
-            );
-            // No clock: bounded and already over, never unbounded.
-            assert_eq!(device.stream_expires_at_ms(None), Some(i64::MIN));
-            assert_eq!(
-                device.stream_expires_at_ms(Some(i64::MAX)),
-                Some(i64::MAX),
-                "the deadline saturates"
+                device.stream_deadline(later),
+                StreamDeadline::Monotonic {
+                    closes_at: later + super::DEVICE_STREAM_WINDOW
+                }
             );
             // The credential itself is persistent: only revocation ends it.
             assert_eq!(device.credential_expires_at_ms(), None);

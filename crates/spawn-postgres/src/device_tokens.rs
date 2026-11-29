@@ -228,7 +228,7 @@ impl PostgresStore {
         Ok(row.get(0))
     }
 
-    /// Verifies a SHA-256 token hash via `spawn_verify_device_token` (`spawn_reader` or `spawn_human`).
+    /// Verifies a SHA-256 token hash via `spawn_verify_device_token` (`spawn_reader` or the schema owner).
     pub fn verify_device_token(
         &self,
         token_hash_hex: &str,

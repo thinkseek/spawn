@@ -12255,7 +12255,11 @@ create index if not exists spawn_device_tokens_active
 -- minute for a device (a request a second would otherwise rewrite the row a
 -- second), sets that one column of that one row and nothing a caller
 -- chooses, and is skipped on a read-only server (a standby), where the
--- token still verifies.
+-- token still verifies. The minute is part of the UPDATE itself, so of
+-- several verifications racing for one stale row only the first writes: the
+-- others wait for its row lock, find the row fresh and write nothing.
+-- Like every writer it takes the shared migration lock first, so a schema
+-- apply never runs under it.
 create or replace function spawn_verify_device_token(
     p_token_hash text
 ) returns jsonb
@@ -12269,6 +12273,7 @@ begin
         raise exception '% may not verify device tokens', session_user
             using errcode = '42501';
     end if;
+    perform spawn_lock_migrate_shared();
 
     if p_token_hash is null or p_token_hash !~ '^[0-9a-f]{64}$' then
         return null;
@@ -12289,8 +12294,11 @@ begin
             update spawn_device_tokens
                set last_seen_at_ms = v_now
              where id = v_row.id
-               and revoked_at_ms is null;
-            v_row.last_seen_at_ms := v_now;
+               and revoked_at_ms is null
+               and last_seen_at_ms <= v_now - 60000;
+            if found then
+                v_row.last_seen_at_ms := v_now;
+            end if;
         exception
             when read_only_sql_transaction then
                 null;
@@ -12330,6 +12338,7 @@ begin
         raise exception '% may not manage device tokens', session_user
             using errcode = '42501';
     end if;
+    perform spawn_lock_migrate_shared();
 
     if coalesce(p_op, '') not in ('create', 'list', 'touch_ua', 'rename', 'revoke') then
         raise exception 'unknown device token operation %', quote_literal(p_op)
@@ -12459,7 +12468,15 @@ begin
         'alter function spawn_verify_device_token(text) set search_path = %I, pg_temp',
         current_schema()
     );
-    execute 'revoke execute on function spawn_verify_device_token(text) from public';
+    execute 'revoke all on function spawn_verify_device_token(text) from public';
+    -- Every apply, by name: an earlier shape of this section granted EXECUTE
+    -- to the human login, `create or replace` keeps a function's grants, and
+    -- `revoke ... from public` does not take back a grant made to a login.
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format('revoke all on function spawn_verify_device_token(text) from %I',
+                       spawn_login_role(v_login));
+    end loop;
     execute format(
         'grant execute on function spawn_verify_device_token(text) to %I',
         spawn_login_role('spawn_reader')
@@ -12469,7 +12486,12 @@ begin
         'alter function spawn_human_device_tokens(text, jsonb) set search_path = %I, pg_temp',
         current_schema()
     );
-    execute 'revoke execute on function spawn_human_device_tokens(text, jsonb) from public';
+    execute 'revoke all on function spawn_human_device_tokens(text, jsonb) from public';
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format('revoke all on function spawn_human_device_tokens(text, jsonb) from %I',
+                       spawn_login_role(v_login));
+    end loop;
     execute format(
         'grant execute on function spawn_human_device_tokens(text, jsonb) to %I',
         spawn_login_role('spawn_human')

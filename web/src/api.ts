@@ -18,6 +18,7 @@ import {
 import {
   bindDeviceCookieWithFetch,
   bindDeviceWithFetch,
+  cookieBindWarning,
   fetchAuthSessionWithFetch,
   listDevicesWithFetch,
   logoutDeviceWithFetch,
@@ -1181,8 +1182,17 @@ export async function bindDeviceCookieWithToken(
     { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
     signal,
   );
+  warnOfDeviceLeftActive(res);
   if (res.kind === "bound") advanceAuthEpoch();
   return res;
+}
+
+/** Every cookie bind says so on the console when it left a device active
+ * ([`cookieBindWarning`]): the gate and the shell's own bind go on signed in
+ * with the saved token and show no message of their own. */
+function warnOfDeviceLeftActive(result: CookieBindResult): void {
+  const warning = cookieBindWarning(result);
+  if (warning) console.warn(`spawn: ${warning}`);
 }
 
 /** Bind this browser's device cookie with the page's current credential
@@ -1192,6 +1202,7 @@ export async function bindCurrentDeviceCookie(
   signal?: AbortSignal,
 ): Promise<CookieBindResult> {
   const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  warnOfDeviceLeftActive(res);
   if (res.kind === "refused") reportUnauthorizedStatus(res.status);
   if (res.kind === "bound") advanceAuthEpoch();
   return res;
