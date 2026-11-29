@@ -1,8 +1,9 @@
 #![cfg(test)]
-//! The host sweep's walk and process facts, fail-closed: a descendant
-//! another user owns, a directory that cannot be read, `/proc/locks` and
-//! `/proc/net/unix` as parsed, a lock `/proc/locks` names, and a `/proc`
-//! that cannot show its processes, sockets or locks.
+//! The host sweep's walk, process facts and removal, fail-closed: a
+//! descendant another user owns, a directory that cannot be read,
+//! `/proc/locks` and `/proc/net/unix` as parsed, a lock `/proc/locks`
+//! names, a `/proc` that cannot show its processes, sockets or locks, and a
+//! file, directory or parent replaced between judging and removal.
 
 use std::collections::HashSet;
 use std::fs;
@@ -11,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::{
-    GcDecision, HostFacts, HostSandbox, Procs, SkipReason, TMP_OLD_SECS, TempDir, aged_tree,
-    decision_of, parse_locks, parse_sockets, sweep, sweep_at, walk_footprint, write_file,
+    GcDecision, HostFacts, HostSandbox, Judged, Procs, Removal, SkipReason, TMP_OLD_SECS, TempDir,
+    aged_tree, decision_of, parse_locks, parse_sockets, sweep, sweep_at, walk_footprint,
+    write_file,
 };
 
 const KEPT_BY_PID: GcDecision = GcDecision::Skip(SkipReason::ActivePidLock);
@@ -140,4 +142,73 @@ fn a_lock_proc_locks_names_keeps_scratch_on_linux() {
     };
     assert_eq!(decision_of(&dry, &locked), Some(expected), "a locked file");
     assert_eq!(decision_of(&dry, &free), Some(dry_run), "nothing holds it");
+}
+
+/// The owner of `path`, whom the removal runs as.
+fn owner(path: &Path) -> u32 {
+    fs::symlink_metadata(path).expect("stat owner").uid()
+}
+
+#[test]
+fn a_file_replaced_after_judging_is_left() {
+    let sandbox = HostSandbox::new("replaced_file");
+    let kept = sandbox.tmp.join("spawn-kept.log");
+    write_file(&kept, b"judged", None);
+    Judged::now(&kept)
+        .remove(owner(&kept))
+        .expect("unchanged: removed");
+    assert!(!kept.exists());
+
+    let log = sandbox.tmp.join("spawn-runner.log");
+    write_file(&log, b"judged", None);
+    let judged = Judged::now(&log);
+    // Renamed over it while the judged file is still linked: another inode.
+    let swap = sandbox.tmp.join("swap");
+    write_file(&swap, b"replacement", None);
+    fs::rename(&swap, &log).expect("replace the file");
+    let result = judged.remove(owner(&log));
+    assert!(matches!(result, Err(Removal::Moved)), "{result:?}");
+    assert_eq!(fs::read(&log).expect("replacement kept"), b"replacement");
+}
+
+#[test]
+fn a_directory_replaced_after_judging_is_left() {
+    let sandbox = HostSandbox::new("replaced_dir");
+    let kept = sandbox.tmp.join("spawn-kept");
+    aged_tree(&kept, &["a/b/f", "g"], 10, TMP_OLD_SECS);
+    Judged::now(&kept)
+        .remove(owner(&kept))
+        .expect("unchanged: removed");
+    assert!(!kept.exists());
+
+    let scratch = sandbox.tmp.join("spawn-work");
+    aged_tree(&scratch, &["judged/f"], 10, TMP_OLD_SECS);
+    let judged = Judged::now(&scratch);
+    let held = sandbox.tmp.join("held");
+    fs::rename(&scratch, &held).expect("move the judged directory");
+    write_file(&scratch.join("new/f"), b"replacement", None);
+    let result = judged.remove(owner(&scratch));
+    assert!(matches!(result, Err(Removal::Moved)), "{result:?}");
+    let replacement = fs::read(scratch.join("new/f")).expect("replacement kept");
+    assert_eq!(replacement, b"replacement");
+    assert!(
+        held.join("judged/f").exists(),
+        "the judged one is not followed"
+    );
+}
+
+#[test]
+fn a_parent_replaced_after_judging_leaves_both() {
+    let sandbox = HostSandbox::new("replaced_parent");
+    let root = sandbox.tmp.join("root");
+    let scratch = root.join("spawn-work");
+    aged_tree(&scratch, &["f"], 10, TMP_OLD_SECS);
+    let judged = Judged::now(&scratch);
+    let held = sandbox.tmp.join("held");
+    fs::rename(&root, &held).expect("move the parent");
+    write_file(&scratch.join("f"), b"replacement", None);
+    let result = judged.remove(owner(&scratch));
+    assert!(matches!(result, Err(Removal::Moved)), "{result:?}");
+    assert_eq!(fs::read(scratch.join("f")).expect("kept"), b"replacement");
+    assert!(held.join("spawn-work/f").exists(), "the judged one is left");
 }

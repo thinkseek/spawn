@@ -1,11 +1,23 @@
-//! Removing a judged candidate, the very entry judged: its parent opened
-//! by its canonical path and checked by identity, the entry opened through
-//! that descriptor without following a symlink and checked the same way, a
-//! directory emptied from its own descriptor (every entry stated first:
-//! staying on its filesystem and the user's own entries, stopping at a
-//! transcript or a D6 store), and last its name unlinked while that name
-//! still holds it. Below the parent no path is resolved again, no symlink
-//! is followed and nothing is renamed.
+//! Removing a judged candidate, the very entry judged as far as POSIX
+//! allows. Its parent is opened by its canonical path and checked by device
+//! and inode, and the entry is opened through that descriptor without
+//! following a symlink and checked the same way. A directory is emptied
+//! from its own descriptor: every entry stated first (no symlink followed),
+//! never leaving its filesystem or the user's own entries, stopping at a
+//! transcript or a D6 store; each subdirectory opened, checked by device,
+//! inode and owner, emptied, and checked again by name (device and inode)
+//! just before `unlinkat(AT_REMOVEDIR)`, which removes only an empty
+//! directory. The candidate's own name is checked the same way last. Below
+//! the parent no path is resolved again, no symlink is followed and nothing
+//! is renamed.
+//!
+//! The limit: neither POSIX nor Linux has an `unlinkat` that checks the
+//! inode it unlinks, so a rename between the last check and the unlink
+//! cannot be refused from userspace alone. Sticky tmp roots (`/tmp`,
+//! `/dev/shm`) refuse another user's rename there, and `AT_REMOVEDIR`
+//! refuses anything but an empty directory; a rename by the same user (or
+//! root) in that window is not prevented. A file's unlink has the same
+//! window after its check.
 
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
@@ -33,7 +45,7 @@ const OWNER_RWX: u32 = 0o700;
 
 /// Why a removal did not finish.
 #[derive(Debug)]
-pub(super) enum Removal {
+pub(in crate::gc) enum Removal {
     /// The entry, or its parent, is not the one judged: nothing removed.
     Moved,
     /// Stopped part way, and why: what was removed stays removed.
@@ -84,10 +96,11 @@ fn is(file: &File, id: (u64, u64)) -> bool {
 
 /// Empties the directory `dir` (shown as `shown`) from its own descriptor,
 /// each entry stated through it first (no symlink followed): a
-/// subdirectory opened through it, checked to be the entry stated, emptied
-/// and removed; anything else (a file, a symlink, a socket) unlinked. An
-/// entry on another filesystem than `root`'s, another user's than `uid`'s,
-/// a transcript or a D6 store stops it, as does one that cannot be stated.
+/// subdirectory opened through it, checked to be the entry stated and the
+/// user's, emptied, checked again by name and removed; anything else (a
+/// file, a symlink, a socket) unlinked. An entry on another filesystem
+/// than `root`'s, another user's than `uid`'s, a transcript or a D6 store
+/// stops it, as does one that cannot be stated.
 fn empty(dir: &File, root: &Stat, uid: u32, shown: &Path) -> Result<(), String> {
     let failed = |error: Errno| format!("{}: {error}", shown.display());
     writable(dir).map_err(|error| format!("{}: {error}", shown.display()))?;
@@ -99,7 +112,8 @@ fn empty(dir: &File, root: &Stat, uid: u32, shown: &Path) -> Result<(), String> 
         }
     }
     for name in names {
-        let path = shown.join(OsStr::from_bytes(name.as_bytes()));
+        let entry_name = OsStr::from_bytes(name.as_bytes());
+        let path = shown.join(entry_name);
         let failed = |error: Errno| format!("{}: {error}", path.display());
         if is_transcript(&path) {
             return Err(format!("{} is a transcript: never removed", path.display()));
@@ -122,12 +136,19 @@ fn empty(dir: &File, root: &Stat, uid: u32, shown: &Path) -> Result<(), String> 
         if name.as_bytes() == D6_STATE_DIR.as_bytes() {
             return Err(format!("{} is a D6 store's: never removed", path.display()));
         }
-        let child = open_at(dir, OsStr::from_bytes(name.as_bytes()), DIR_FLAGS).map_err(failed)?;
-        if !same_entry(&child, &stat) {
+        let child = open_at(dir, entry_name, DIR_FLAGS).map_err(failed)?;
+        let opened = rustix::fs::fstat(&child).map_err(failed)?;
+        if (opened.st_dev, opened.st_ino, opened.st_uid) != (stat.st_dev, stat.st_ino, uid) {
             return Err(format!("{} changed while it was removed", path.display()));
         }
         empty(&child, root, uid, &path)?;
         drop(child);
+        if !open_at(dir, entry_name, DIR_FLAGS).is_ok_and(|again| same_entry(&again, &stat)) {
+            return Err(format!(
+                "{}: emptied, but its name no longer holds it: what is there now is left",
+                path.display()
+            ));
+        }
         rustix::fs::unlinkat(dir, name.as_c_str(), AtFlags::REMOVEDIR).map_err(failed)?;
     }
     Ok(())
@@ -140,4 +161,31 @@ fn writable(dir: &File) -> std::io::Result<()> {
         return Ok(());
     }
     dir.set_permissions(Permissions::from_mode(mode | OWNER_RWX))
+}
+
+/// The tests' hold on a judged entry, to change the tree between judging
+/// and removing it.
+#[cfg(test)]
+pub(in crate::gc) struct Judged(Candidate);
+
+#[cfg(test)]
+impl Judged {
+    /// `path` (in a canonical parent) as a tmp root's listing finds it now.
+    pub(in crate::gc) fn now(path: &Path) -> Self {
+        let parent = path.parent().expect("a parent");
+        let parent_meta = std::fs::metadata(parent).expect("stat the parent");
+        Self(Candidate {
+            kind: super::verdict::GcKind::ExpiredScratchDir,
+            site: super::verdict::Site::Tmp,
+            parent: parent.to_path_buf(),
+            parent_id: (parent_meta.dev(), parent_meta.ino()),
+            path: path.to_path_buf(),
+            meta: std::fs::symlink_metadata(path).expect("stat the entry"),
+        })
+    }
+
+    /// Removes it, as judged, as the user `uid`.
+    pub(in crate::gc) fn remove(&self, uid: u32) -> Result<(), Removal> {
+        remove(&self.0, uid)
+    }
 }

@@ -37,12 +37,13 @@ use std::cmp::Reverse;
 use std::fs;
 use std::time::SystemTime;
 
-use remove::{Removal, remove};
+use remove::remove;
 use rules::Judge;
 use verdict::{Candidate, Tier};
 use walk::{Footprint, footprint};
 
 pub(super) use options::{HostFlags, HostPlan};
+pub(super) use remove::Removal;
 pub(super) use report::{HostGcOutcome, print_host_report};
 pub(super) use rules::{HostFacts, MemoryPressure, Mounts, Ttls};
 pub(super) use verdict::{GcDecision, GcItem, SkipReason};
@@ -52,6 +53,8 @@ pub(super) use verdict::{GcDecision, GcItem, SkipReason};
 pub(super) use live::{Procs, parse_locks, parse_sockets};
 #[cfg(test)]
 pub(super) use options::{RamAbsence, RamRoot};
+#[cfg(test)]
+pub(super) use remove::Judged;
 #[cfg(test)]
 pub(super) use rules::Protected;
 #[cfg(test)]

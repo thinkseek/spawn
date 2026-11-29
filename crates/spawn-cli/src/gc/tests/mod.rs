@@ -18,9 +18,9 @@ use spawn_postgres::ActiveRemoteJobRefs;
 use super::artifacts::sweep_artifacts;
 use super::blobs::confirm_still_expired_before_delete;
 use super::host::{
-    GcDecision, GcKind, HostFacts, HostFlags, HostGcOutcome, HostPlan, MemoryPressure, Mounts,
-    Procs, Protected, RamAbsence, RamRoot, SkipReason, Ttls, parse_locks, parse_sockets,
-    sweep_host, walk_footprint,
+    GcDecision, GcKind, HostFacts, HostFlags, HostGcOutcome, HostPlan, Judged, MemoryPressure,
+    Mounts, Procs, Protected, RamAbsence, RamRoot, Removal, SkipReason, Ttls, parse_locks,
+    parse_sockets, sweep_host, walk_footprint,
 };
 use super::options::{GcScope, parse_args};
 use super::releases::sweep_releases;

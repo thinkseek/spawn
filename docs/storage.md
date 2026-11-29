@@ -932,11 +932,20 @@ without touching immutable ledgers or active upgrades (`Part of #263`):
      process itself, `/proc/net/unix` or `/proc/locks`, keeps everything);
      an mtime within its TTL.
    - `--apply` removes from file descriptors: the parent and the entry are
-     each checked by device and inode, directories are emptied from their
-     own descriptor (every entry stated first: never following a symlink,
-     never leaving the filesystem or the user's own entries, stopping at a
-     transcript or a `.d6` store) and unlinked only while the name still
-     holds the judged directory.
+     each checked by device and inode before anything is unlinked.
+     Directories are emptied from their own descriptor (`openat` with
+     `O_NOFOLLOW`, `fstatat` with `AT_SYMLINK_NOFOLLOW`, `unlinkat`): never
+     following a symlink, never leaving the filesystem (`st_dev`) or the
+     user's own entries (`st_uid`), stopping at a transcript or a `.d6`
+     store. Each directory, the candidate included, is checked again by
+     device and inode just before `unlinkat(..., AT_REMOVEDIR)`, which
+     removes only an empty directory.
+   - The limit: neither POSIX nor Linux has an `unlinkat` that checks the
+     inode it unlinks. Sticky tmp roots (`/tmp`, `/dev/shm`) refuse another
+     user's rename, and `AT_REMOVEDIR` refuses a directory that is not empty
+     or anything that is not a directory. A rename by the same user (or
+     root) between the last check and the unlink cannot be prevented from
+     userspace alone; a file's unlink has the same window after its check.
 
 4. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
    - `Bridge::end()` ends an execution immediately when `Runner::Gone` and
