@@ -271,7 +271,7 @@ test("GradingView keeps Episode Replay status badges and counters wrapping clean
   const episodeSection = view.slice(view.indexOf("function EpisodesTimelineSection("));
   const cardHeaderSlice = episodeSection.slice(
     episodeSection.indexOf("<CardHeader"),
-    episodeSection.indexOf("/>", episodeSection.indexOf("<CardHeader")),
+    episodeSection.indexOf("{error && !data", episodeSection.indexOf("<CardHeader")),
   );
   assert.ok(
     !cardHeaderSlice.includes("parity drift") && !cardHeaderSlice.includes("compat skip"),
