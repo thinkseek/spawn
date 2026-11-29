@@ -8,7 +8,7 @@
 #   SPAWN_BIN=/path/to/spawn [SPAWN_DRILL_PG_BIN=/usr/lib/postgresql/17/bin] \
 #     deploy/test-coldstart-restore.sh
 #
-# Linux, bash 5. Needs gpg, sha256sum and one PostgreSQL installation's
+# Linux, bash 5. Needs gpg, gpgconf, ps, sha256sum and one PostgreSQL installation's
 # initdb, postgres, pg_ctl, pg_isready, psql, pg_dump and pg_restore (on
 # PATH, or in SPAWN_DRILL_PG_BIN: the drill reports its exact version), and
 # a built spawn binary (SPAWN_BIN; its init-db, node list and gc run for
@@ -39,8 +39,20 @@
 # Each cluster listens on 127.0.0.1 and a socket inside the drill's mode-700
 # directory, and runs under `timeout SPAWN_DRILL_LIFETIME` (default an hour),
 # so a drill killed before its exit trap leaves no server behind for long.
+# The exit trap stops every server the drill started, ready or not, before
+# it removes their directories.
+#
+# Isolation: no inherited PG* variable reaches a client (a PGHOSTADDR would
+# send every socket connection elsewhere); gpg runs with a GNUPGHOME of the
+# drill's own, whose agent the exit trap stops, so $HOME/.gnupg is never
+# touched. Credentials: passwords and database URLs live in mode-600 files
+# under the drill's secrets directory and are read only inside functions
+# that switch xtrace off (`local -; set +x`), so `bash -x` traces no
+# password and no URL; libpq clients log in over the trusted private socket
+# and need no password at all.
 set -euo pipefail
 umask 077
+while IFS= read -r v; do unset "$v"; done < <(compgen -e PG)
 PROG=test-coldstart-restore
 here=$(cd "$(dirname "$0")" && pwd)
 # gpg_common, env_value: the sealing options and record parser pg-backup.sh uses.
@@ -60,26 +72,55 @@ GC_OUTPUT_MAX=65536
 [ -f "$CLEAN_SCRIPT" ] || die "no clean-remigrate script at $CLEAN_SCRIPT"
 [ -z "${SPAWN_DRILL_PG_BIN-}" ] || PATH=$SPAWN_DRILL_PG_BIN:$PATH
 need_tools initdb postgres pg_ctl pg_isready psql pg_dump pg_restore timeout setsid \
-  gpg sha256sum awk sort diff cmp find od tr stat
+  gpg gpgconf ps sha256sum awk sort diff cmp find od tr stat
 [ -n "${EPOCHREALTIME-}" ] || die "bash 5 or newer is needed (EPOCHREALTIME)"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/coldstart-drill.XXXXXX")
-# Unix sockets live in a short directory of their own: a socket path has a
-# 107-byte limit, which a long TMPDIR (an agent's sandbox) exceeds.
-sockets=$(mktemp -d /tmp/csd.XXXXXX)
-declare -A PORT URL
+# Every path the exit trap removes starts empty, and the trap is set before
+# the first mktemp: a failure anywhere after it leaves nothing behind.
+work= sockets= secrets= GNUPGHOME=
+# PORT: a ready cluster's port. PID: the `timeout` that runs a started
+# postmaster (its process group leader), set before the readiness wait.
+declare -A PORT PID
+# alive PID: the process exists and is not a zombie.
+alive() { local s; s=$(ps -o stat= -p "$1" 2>/dev/null) || return 1; [[ $s != Z* ]]; }
+# stop_pg ROLE: stop that cluster's postmaster, started or ready: pg_ctl's
+# immediate stop, then SIGKILL to its process group if it is still there.
 stop_pg() {
-  local data=$work/pg/$1/data
-  [ ! -f "$data/postmaster.pid" ] || pg_ctl -D "$data" -m immediate -w stop >/dev/null 2>&1 \
-    || warn "could not stop the $1 cluster"
+  local role=$1 data=$work/pg/$1/data pid=${PID[$1]-} i
+  [ -n "$pid" ] || return 0
+  [ ! -f "$data/postmaster.pid" ] || pg_ctl -D "$data" -m immediate -w -t 20 stop >/dev/null 2>&1 || true
+  for i in $(seq 40); do alive "$pid" || break; sleep 0.25; done
+  if alive "$pid"; then
+    warn "the $role cluster did not stop; killing its process group"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    for i in $(seq 20); do alive "$pid" || break; sleep 0.25; done
+  fi
+  wait "$pid" 2>/dev/null || true
+  unset 'PID[$role]' 'PORT[$role]'
 }
 cleanup() {
   local role
-  for role in "${!PORT[@]}"; do stop_pg "$role"; done
+  if [ -n "$GNUPGHOME" ] && [ -d "$GNUPGHOME" ]; then
+    gpgconf --homedir "$GNUPGHOME" --kill gpg-agent >/dev/null 2>&1 || true
+    gpgconf --homedir "$GNUPGHOME" --remove-socketdir >/dev/null 2>&1 || true
+  fi
+  for role in "${!PID[@]}"; do stop_pg "$role"; done
   [ -z "$sockets" ] || [ ! -d "$sockets" ] || find "$sockets" -depth -delete || warn "could not remove $sockets"
   [ -z "$work" ] || [ ! -d "$work" ] || find "$work" -depth -delete || warn "could not remove $work"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/coldstart-drill.XXXXXX")
+# Unix sockets live in a short directory of their own: a socket path has a
+# 107-byte limit, which a long TMPDIR (an agent's sandbox) exceeds. The gpg
+# agent's sockets live there too, for the same reason.
+sockets=$(mktemp -d /tmp/csd.XXXXXX)
+secrets=$work/secrets
+mkdir -m 700 "$secrets" "$sockets/gnupg"
+GNUPGHOME=$sockets/gnupg
+export GNUPGHOME
 
 failed=0
 ok() { printf 'ok: %s\n' "$*"; }
@@ -87,7 +128,6 @@ bad() { printf 'FAILED: %s\n' "$*" >&2; failed=1; }
 now_ms() { local t=${EPOCHREALTIME/[.,]/}; printf '%s' "$((t / 1000))"; }
 secs() { awk -v ms="$1" 'BEGIN { printf "%.3f", ms / 1000 }'; }
 mkdir -p "$work/fp" "$work/archive-store" "$work/bin" "$work/systemctl-state" "$work/home" "$work/tmp" "$work/rsi"
-: > "$work/.secrets"
 
 # --- disposable clusters ---------------------------------------------------
 # free_port: a TCP port on 127.0.0.1 nothing answers on.
@@ -99,19 +139,35 @@ free_port() {
   done
   die "no free port found"
 }
+# new_secret FILE: a fresh random password in FILE (mode 600); its value is
+# never in a variable outside a quiet function, nor in any argv or trace.
+new_secret() { od -An -tx1 -N16 /dev/urandom | tr -d ' \n' > "$1"; }
+# dsn ROLE: the owner's database URL for that cluster. Only quiet functions
+# (xtrace off) call it, and only into an environment variable.
+dsn() {
+  local -; set +x
+  printf 'postgres://%s:%s@127.0.0.1:%s/%s?sslmode=disable' "$OWNER" "$(< "$secrets/$1.owner")" "${PORT[$1]}" "$DB"
+}
+# create_owner ROLE SOCK PORT: the owner role and its database; the password
+# reaches psql on stdin, never on a command line or in a trace.
+create_owner() {
+  local -; set +x
+  printf "create role %s login nosuperuser createrole nocreatedb password '%s';\ncreate database %s owner %s;\n" \
+    "$OWNER" "$(< "$secrets/$1.owner")" "$DB" "$OWNER" |
+    psql -XAtq -v ON_ERROR_STOP=1 -h "$2" -p "$3" -U "$ADMIN" -d postgres >/dev/null
+}
 # start_pg ROLE: a cluster whose only TCP login is scram on 127.0.0.1, with a
 # NOSUPERUSER CREATEROLE owner (what the fleet's test databases give
-# engines) owning an empty database $DB. Sets PORT[ROLE] and URL[ROLE];
-# passwords stay in this process and in no argv.
+# engines) owning an empty database $DB. Sets PID[ROLE] as soon as the
+# server is launched, PORT[ROLE] once it is ready.
 start_pg() {
-  local role=$1 dir=$work/pg/$1 sock=$sockets/$1 su_pw owner_pw port i pid
-  su_pw=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
-  owner_pw=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
-  printf '%s\n%s\n' "$su_pw" "$owner_pw" >> "$work/.secrets"
+  local role=$1 dir=$work/pg/$1 sock=$sockets/$1 port i pid
+  new_secret "$secrets/$role.su"
+  new_secret "$secrets/$role.owner"
   mkdir -p "$dir" "$sock"
   chmod 700 "$dir" "$sock"
   initdb -D "$dir/data" -U "$ADMIN" --auth-local=trust --auth-host=scram-sha-256 \
-    --pwfile=<(printf '%s\n' "$su_pw") --encoding=UTF8 --locale=C > "$dir/initdb.log" 2>&1 \
+    --pwfile="$secrets/$role.su" --encoding=UTF8 --locale=C > "$dir/initdb.log" 2>&1 \
     || die "initdb for the $role cluster failed: $(tail -3 "$dir/initdb.log")"
   port=$(free_port)
   cat >> "$dir/data/postgresql.conf" <<EOF
@@ -124,25 +180,26 @@ full_page_writes = off
 EOF
   setsid timeout "$LIFETIME" postgres -D "$dir/data" > "$dir/server.log" 2>&1 < /dev/null &
   pid=$!
+  PID[$role]=$pid
   for i in $(seq 120); do
     pg_isready -q -h "$sock" -p "$port" && break
-    kill -0 "$pid" 2>/dev/null || break
+    alive "$pid" || break
     sleep 0.25
   done
   pg_isready -q -h "$sock" -p "$port" || die "the $role cluster did not start: $(tail -3 "$dir/server.log")"
   PORT[$role]=$port
-  # The owner's password reaches psql on stdin, never on a command line.
-  printf "create role %s login nosuperuser createrole nocreatedb password '%s';\ncreate database %s owner %s;\n" \
-    "$OWNER" "$owner_pw" "$DB" "$OWNER" |
-    psql -XAtq -v ON_ERROR_STOP=1 -h "$sock" -p "$port" -U "$ADMIN" -d postgres >/dev/null \
-    || die "cannot create the owner role and database on the $role cluster"
-  URL[$role]="postgres://$OWNER:$owner_pw@127.0.0.1:$port/$DB?sslmode=disable"
+  create_owner "$role" "$sock" "$port" || die "cannot create the owner role and database on the $role cluster"
 }
 # conn ROLE: libpq flags for the owner over that cluster's private socket.
 conn() { printf '%s\n' -h "$sockets/$1" -p "${PORT[$1]}" -U "$OWNER" -d "$DB"; }
 # sql ROLE ARGS...: psql as the owner.
 sql() { local role=$1; shift; local -a c; mapfile -t c < <(conn "$role"); psql -XAtq -v ON_ERROR_STOP=1 "${c[@]}" "$@"; }
-spawn_on() { local role=$1; shift; SPAWN_DATABASE_URL=${URL[$role]} HOME=$work/home "$SPAWN_BIN" "$@"; }
+# spawn_on ROLE ARGS...: the spawn binary against that cluster (quiet: the URL).
+spawn_on() {
+  local -; set +x
+  local role=$1; shift
+  SPAWN_DATABASE_URL=$(dsn "$role") HOME=$work/home "$SPAWN_BIN" "$@"
+}
 
 # --- fingerprints ------------------------------------------------------------
 # fingerprint ROLE DIR: per public base table, the sorted md5 of each row's
@@ -315,7 +372,7 @@ ok "legacy: 4 restricted logins; grants: $(for b in "${LOGIN_BASES[@]}"; do prin
 
 # --- 2. forward: archive, then clean remigrate ----------------------------
 fwd0=$(now_ms)
-key_file=$work/backup.key.k1
+key_file=$secrets/backup.key.k1
 (set -C; head -c 32 /dev/urandom | base64 > "$key_file")
 chmod 600 "$key_file"
 ts=$(date -u +%Y%m%d-%H%M%S)
@@ -359,16 +416,22 @@ exit 64
 EOF
 chmod 700 "$work/bin/systemctl"
 
+# clean_remigrate: clean-remigrate-db.sh --execute from legacy to fresh
+# (quiet: both URLs).
+clean_remigrate() {
+  local -; set +x
+  env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
+    DRILL_SYSTEMCTL_LOG="$work/systemctl.log" DRILL_SYSTEMCTL_STATE="$work/systemctl-state" \
+    DRILL_ARCHIVE_VERIFIED="$work/archive-verified" \
+    SYSTEMCTL="$work/bin/systemctl" SPAWN_BIN="$SPAWN_BIN" PSQL="$(command -v psql)" \
+    SPAWN_DATABASE_URL="$(dsn legacy)" \
+    SPAWN_CLEAN_DATABASE_URL="$(dsn fresh)" SPAWN_CLEAN_EXPECT_DATABASE="$DB" \
+    bash "$CLEAN_SCRIPT" --execute --archive-dir "$work/remigrate-archive" \
+      --confirm-clean-remigrate="$DB" > "$work/clean.out" 2>&1
+}
 start_pg fresh
 clean_rc=0
-env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$work/home" TMPDIR="$work/tmp" \
-  DRILL_SYSTEMCTL_LOG="$work/systemctl.log" DRILL_SYSTEMCTL_STATE="$work/systemctl-state" \
-  DRILL_ARCHIVE_VERIFIED="$work/archive-verified" \
-  SYSTEMCTL="$work/bin/systemctl" SPAWN_BIN="$SPAWN_BIN" PSQL="$(command -v psql)" \
-  SPAWN_DATABASE_URL="${URL[legacy]}" \
-  SPAWN_CLEAN_DATABASE_URL="${URL[fresh]}" SPAWN_CLEAN_EXPECT_DATABASE="$DB" \
-  bash "$CLEAN_SCRIPT" --execute --archive-dir "$work/remigrate-archive" \
-    --confirm-clean-remigrate="$DB" > "$work/clean.out" 2>&1 || clean_rc=$?
+clean_remigrate || clean_rc=$?
 if [ "$clean_rc" = 0 ] && grep -q SUCCESS "$work/clean.out"; then
   ok "clean-remigrate-db.sh --execute: rc 0, init-db verified xid8, D6/provenance tables, triggers, 4 login roles"
 else
@@ -408,11 +471,11 @@ log "FORWARD door: $(secs "$fwd_ms") s (archive + clean remigrate + verification
 
 # --- 3. reverse: wipe, restore, parity --------------------------------------
 rev0=$(now_ms)
+legacy_port=${PORT[legacy]}
 stop_pg legacy
 find "$work/pg/legacy" -depth -delete
 [ ! -e "$work/pg/legacy" ] || die "the legacy cluster survived its removal"
-! pg_isready -q -h 127.0.0.1 -p "${PORT[legacy]}" || die "the legacy cluster still answers"
-unset 'PORT[legacy]'
+! pg_isready -q -h 127.0.0.1 -p "$legacy_port" || die "the legacy cluster still answers"
 ok "legacy cluster stopped and its data directory deleted"
 start_pg restored
 restored_dump=$work/restored.dump
@@ -459,13 +522,17 @@ for t in spawn_events spawn_agent_sessions spawn_session_state mission_missions 
 done
 
 # --- 4. no credential in anything the drill wrote --------------------------
-leak=0
-while IFS= read -r secret; do
-  [ -n "$secret" ] || continue
-  if grep -RqsF --exclude=.secrets -- "$secret" "$work"; then leak=1; fi
-done < "$work/.secrets"
-grep -RqsF --exclude=.secrets 'postgres://' "$work" && leak=1
-[ "$leak" = 0 ] && ok "no password or database URL in any drill output" || bad "a credential reached drill output"
+# leaked: some password, or a database URL, is in a drill file outside the
+# secrets directory (quiet: the passwords).
+leaked() {
+  local -; set +x
+  local f
+  for f in "$secrets"/*; do
+    grep -RqsF --exclude-dir=secrets -- "$(< "$f")" "$work" "$sockets" && return 0
+  done
+  grep -RqsF --exclude-dir=secrets 'postgres://' "$work" "$sockets"
+}
+leaked && bad "a credential reached drill output" || ok "no password or database URL in any drill output"
 
 [ "$failed" = 0 ] || { log "drill FAILED (PostgreSQL $pg_version)"; exit 1; }
 log "drill PASSED on PostgreSQL $pg_version: forward $(secs "$fwd_ms") s, reverse $(secs "$rev_ms") s, total $(secs $(( $(now_ms) - t0 ))) s"
