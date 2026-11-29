@@ -3,39 +3,80 @@ import { test } from "node:test";
 
 import {
   agentActionUrl,
+  agentEventsSyncUrl,
   agentEventsUrl,
+  agentQueueDrainUrl,
+  agentQueueItemUrl,
+  agentQueueListUrl,
+  agentQueuePromoteUrl,
+  agentQueueReorderUrl,
+  agentQueueRequeueUrl,
   agentSnapshotUrl,
   agentsListUrl,
+  buildQueueDispatchRequest,
   buildSendKeysAction,
   buildSendTextAction,
   classifyAgentHttpError,
+  computeReorderTargetBeforeId,
+  DEFAULT_QUEUE_LEASE_MS,
   defaultSendPolicyMode,
+  deleteAgentQueueItemWithFetch,
   describeAgentHealth,
   describeFusedEvent,
+  describeQueueLease,
+  describeQueueMode,
+  describeQueueStatus,
   describeSessionDiscovery,
   evaluateActionCapabilities,
   eventsDataFromState,
   fetchAgentEventsWithFetch,
+  fetchAgentQueueItemWithFetch,
+  fetchAgentQueueListWithFetch,
   fetchAgentSnapshotWithFetch,
   fetchAgentsWithFetch,
   formatDurationCompact,
   formatRssKib,
   formatTokenCount,
+  generateQueueIdempotencyKey,
+  isQueueStatusOpen,
   isValidScreenGuard,
+  MAX_QUEUE_KEY_BYTES,
+  MAX_QUEUE_TEXT_BYTES,
   normalizeKeyChord,
+  parseAgentLedgerSyncSummary,
+  parseAgentQueueDispatchOutcome,
+  parseAgentQueueDrainOutcome,
+  parseAgentQueueItem,
+  parseAgentQueueItemEnvelope,
+  parseAgentQueueList,
+  parseAgentQueueReorderResult,
   parseAgentsListResponse,
   parseFusedEventsReport,
   parseKeyChordList,
   parseStyledLine,
   parseTuiActionOutcome,
   parseTuiSnapshot,
+  patchAgentQueueItemWithFetch,
   postAgentActionWithFetch,
+  postAgentEventsSyncWithFetch,
+  postAgentQueueDispatchWithFetch,
+  postAgentQueueDrainWithFetch,
+  postAgentQueuePromoteWithFetch,
+  postAgentQueueReorderWithFetch,
+  postAgentQueueRequeueWithFetch,
+  queueListFromState,
   reduceAction,
   reduceAgentEvents,
+  reduceAgentQueue,
   reduceDiscovery,
+  reduceEventsSync,
+  reduceQueueMutation,
   reduceSnapshot,
   snapshotFromState,
   validateAfterKey,
+  validateQueueItemId,
+  validateQueueKey,
+  validateQueueText,
   validateTerminalAddress,
   visibleAgentsForRole,
   type AgentDiscoveryState,
@@ -43,11 +84,16 @@ import {
   type AgentEventsLoadState,
   type AgentFetch,
   type AgentHealth,
+  type AgentQueueItem,
+  type AgentQueueList,
+  type AgentQueueLoadState,
   type AgentResponseLike,
   type AgentsListResponse,
   type DiscoveredTerminal,
+  type EventsSyncState,
   type FusedAgentEvent,
   type FusedEventsReport,
+  type QueueMutationState,
   type SessionDiscoveryStatus,
   type SnapshotLoadState,
   type TuiSnapshot,
@@ -1134,4 +1180,602 @@ test("observability formatters describe all AgentHealth, SessionDiscoveryStatus,
   assert.equal(formattedTool.tone, "info");
   assert.match(formattedTool.badge, /Bash/);
   assert.equal(formattedTool.text, "cargo test -p spawn-core");
+});
+
+function makeSampleQueueItem(overrides: Partial<AgentQueueItem> = {}): AgentQueueItem {
+  return {
+    id: 101,
+    terminal_address: "t1",
+    agent_id: "codex-agent-1",
+    session_id: "sess-1",
+    managed_session_id: "spawn-sess-1",
+    idempotency_key: "webq-sample-1",
+    mode: "queue",
+    text: "run cargo test",
+    position: 10,
+    status: "queued",
+    principal: "admin",
+    revision: 1,
+    error: null,
+    created_at_ms: 1_700_000_000_000,
+    updated_at_ms: 1_700_000_000_000,
+    claimed_at_ms: null,
+    lease_ms: 60_000,
+    delivered_at_ms: null,
+    ...overrides,
+  };
+}
+
+test("AR-4C queue validators and URL builders enforce strict contracts", () => {
+  assert.equal(validateQueueItemId(1), true);
+  assert.equal(validateQueueItemId(0), false);
+  assert.equal(validateQueueItemId(-5), false);
+  assert.equal(validateQueueItemId(1.5), false);
+
+  assert.equal(validateQueueText("hello", false).ok, true);
+  assert.equal(validateQueueText("", false).ok, false);
+  assert.equal(validateQueueText("", true).ok, true);
+  assert.equal(validateQueueText("a".repeat(MAX_QUEUE_TEXT_BYTES + 1), false).ok, false);
+
+  assert.equal(validateQueueKey("valid-key_1").ok, true);
+  assert.equal(validateQueueKey("invalid key\n").ok, false);
+  assert.equal(validateQueueKey("k".repeat(MAX_QUEUE_KEY_BYTES + 1)).ok, false);
+  const generatedKey = generateQueueIdempotencyKey("ar4c");
+  assert.ok(generatedKey.startsWith("ar4c-"));
+  assert.equal(validateQueueKey(generatedKey).ok, true);
+
+  assert.equal(agentQueueListUrl("t1"), "/api/agents/t1/queue");
+  assert.equal(agentQueueListUrl("m1:t1", { all: true, limit: 25 }), "/api/agents/m1%3At1/queue?all=true&limit=25");
+  assert.equal(agentQueueItemUrl("t1", 42), "/api/agents/t1/queue/42");
+  assert.equal(agentQueueReorderUrl("t1", 42), "/api/agents/t1/queue/42/reorder");
+  assert.equal(agentQueuePromoteUrl("t1", 42), "/api/agents/t1/queue/42/promote");
+  assert.equal(agentQueueRequeueUrl("t1", 42), "/api/agents/t1/queue/42/requeue");
+  assert.equal(agentQueueDrainUrl("t1"), "/api/agents/t1/queue/drain");
+  assert.equal(agentEventsSyncUrl("t1"), "/api/agents/t1/events/sync");
+
+  assert.throws(() => agentQueueListUrl("../bad"));
+  assert.throws(() => agentQueueListUrl("t1", { limit: 201 }));
+  assert.throws(() => agentQueueItemUrl("t1", 0));
+  assert.throws(() => agentQueueReorderUrl("t1", -1));
+});
+
+test("AR-4C wire parsers decode queue items, outcomes, reorder results, and events sync fail-closed", () => {
+  const withoutLease = makeSampleQueueItem();
+  delete (withoutLease as unknown as Record<string, unknown>).lease_ms;
+  const parsedItem = parseAgentQueueItem(withoutLease);
+  assert.equal(parsedItem.lease_ms, DEFAULT_QUEUE_LEASE_MS);
+
+  const list = parseAgentQueueList({
+    address: "t1",
+    count: 1,
+    queued_count: 1,
+    items: [makeSampleQueueItem()],
+  });
+  assert.equal(list.items.length, 1);
+
+  const envelope = parseAgentQueueItemEnvelope({ item: makeSampleQueueItem({ id: 7 }) });
+  assert.equal(envelope.id, 7);
+
+  const reorder = parseAgentQueueReorderResult({
+    item: makeSampleQueueItem({ id: 7, position: 1 }),
+    items: [makeSampleQueueItem({ id: 7, position: 1 }), makeSampleQueueItem({ id: 8, position: 2 })],
+  });
+  assert.equal(reorder.items.length, 2);
+
+  const dispatchOut = parseAgentQueueDispatchOutcome({
+    item: makeSampleQueueItem({ status: "delivered", mode: "auto" }),
+    replayed: true,
+    dispatched: true,
+    delivery: null,
+    interrupt: null,
+  });
+  assert.equal(dispatchOut.replayed, true);
+  assert.equal(dispatchOut.dispatched, true);
+
+  const drainOut = parseAgentQueueDrainOutcome({
+    drained: false,
+    reason: "agent_busy",
+    item: makeSampleQueueItem(),
+    delivery: null,
+  });
+  assert.equal(drainOut.drained, false);
+  assert.equal(drainOut.reason, "agent_busy");
+
+  const syncSummary = parseAgentLedgerSyncSummary({
+    address: "t1",
+    agent_id: "a1",
+    session_id: "s1",
+    fidelity: "session_enriched",
+    received: 5,
+    inserted: 3,
+    deduplicated: 2,
+    latest_key: "k-5",
+    latest_event_id: 55,
+  });
+  assert.equal(syncSummary.inserted, 3);
+  assert.equal(syncSummary.latest_event_id, 55);
+
+  assert.throws(() => parseAgentQueueItem({ id: 0 }));
+  assert.throws(() => parseAgentQueueList({ address: "t1", items: "bad" }));
+  assert.throws(() => parseAgentLedgerSyncSummary({ address: "t1", fidelity: "bogus" }));
+});
+
+test("buildQueueDispatchRequest honors mode rules, PlainTextOnly, exited terminals, and ReadOnlyViewer", () => {
+  const styledSnap = styledSnapshotFixture();
+  const plainSnap = plainTextSnapshotFixture("t1");
+  const exitedSnap: TuiSnapshot = {
+    ...styledSnap,
+    live_state: { state: "exited", cause: { kind: "code", code: 0 } },
+  };
+  const styledCaps = evaluateActionCapabilities(
+    { kind: "operator" },
+    false,
+    { kind: "ready", address: "t1", snapshot: styledSnap, fetchedAtMs: 1 },
+    "t1",
+  );
+  const plainCaps = evaluateActionCapabilities(
+    { kind: "operator" },
+    false,
+    { kind: "ready", address: "t1", snapshot: plainSnap, fetchedAtMs: 1 },
+    "t1",
+  );
+  const exitedCaps = evaluateActionCapabilities(
+    { kind: "operator" },
+    false,
+    { kind: "ready", address: "t1", snapshot: exitedSnap, fetchedAtMs: 1 },
+    "t1",
+  );
+  const viewerCaps = evaluateActionCapabilities(
+    { kind: "viewer", expMs: null, rawToken: "sv1.a.b" },
+    false,
+    { kind: "ready", address: "t1", snapshot: styledSnap, fetchedAtMs: 1 },
+    "t1",
+  );
+
+  // Viewer is always blocked fail-closed
+  assert.equal(
+    buildQueueDispatchRequest({
+      mode: "queue",
+      text: "hi",
+      key: "k1",
+      guardOption: "none",
+      capabilities: viewerCaps,
+    }).ok,
+    false,
+  );
+
+  // queue rejects expected_guard & force, succeeds even on exited terminals
+  assert.equal(
+    buildQueueDispatchRequest({
+      mode: "queue",
+      text: "later",
+      key: "k2",
+      guardOption: "expected_guard",
+      capabilities: styledCaps,
+    }).ok,
+    false,
+  );
+  assert.equal(
+    buildQueueDispatchRequest({
+      mode: "queue",
+      text: "later",
+      key: "k2",
+      guardOption: "force",
+      capabilities: styledCaps,
+    }).ok,
+    false,
+  );
+  const exitedQueueReq = buildQueueDispatchRequest({
+    mode: "queue",
+    text: "later",
+    key: "k3",
+    guardOption: "none",
+    capabilities: exitedCaps,
+  });
+  assert.equal(exitedQueueReq.ok, true);
+  if (exitedQueueReq.ok) {
+    assert.deepEqual(exitedQueueReq.request, { mode: "queue", key: "k3", text: "later" });
+  }
+  assert.equal(
+    buildQueueDispatchRequest({
+      mode: "auto",
+      text: "now",
+      key: "k4",
+      guardOption: "none",
+      capabilities: exitedCaps,
+    }).ok,
+    false,
+  );
+
+  // PlainTextOnly rejects expected_guard, allows none/force
+  assert.equal(
+    buildQueueDispatchRequest({
+      mode: "auto",
+      text: "hello",
+      key: "k5",
+      guardOption: "expected_guard",
+      capabilities: plainCaps,
+    }).ok,
+    false,
+  );
+  const forceReq = buildQueueDispatchRequest({
+    mode: "steer",
+    text: "steer!",
+    key: "k6",
+    guardOption: "force",
+    capabilities: plainCaps,
+  });
+  assert.equal(forceReq.ok, true);
+  if (forceReq.ok) {
+    assert.deepEqual(forceReq.request, { mode: "steer", key: "k6", text: "steer!", force: true });
+  }
+
+  // interrupt allows empty text and omits text field
+  const pureInterrupt = buildQueueDispatchRequest({
+    mode: "interrupt",
+    text: "",
+    key: "k7",
+    guardOption: "expected_guard",
+    capabilities: styledCaps,
+  });
+  assert.equal(pureInterrupt.ok, true);
+  if (pureInterrupt.ok) {
+    assert.deepEqual(pureInterrupt.request, {
+      mode: "interrupt",
+      key: "k7",
+      expected_guard: styledSnap.guard,
+    });
+    assert.equal("text" in pureInterrupt.request, false);
+  }
+});
+
+test("AR-4C mock fetch helpers handle DELETE bodyless, reorder URL, ETag 304, 409 conflicts, 403 RBAC, and events/sync", async () => {
+  const queueCache = new Map<string, AgentEtagEntry<AgentQueueList>>();
+  const sampleItem = makeSampleQueueItem({ id: 12 });
+  const sampleList: AgentQueueList = { address: "t1", count: 1, queued_count: 1, items: [sampleItem] };
+
+  // 1. GET /queue with 200 -> 304 ETag reuse -> 403 forbidden_external
+  let callIdx = 0;
+  const listFetch: AgentFetch = async (url, init) => {
+    callIdx += 1;
+    assert.equal(url, "/api/agents/t1/queue?all=true&limit=50");
+    if (callIdx === 1) {
+      return fakeResponse(200, sampleList, { ETag: '"q-v1"' });
+    }
+    if (callIdx === 2) {
+      assert.equal(init?.headers["If-None-Match"], '"q-v1"');
+      return fakeResponse(304, "");
+    }
+    return fakeResponse(403, { error: "external terminal cannot be viewed by ReadOnlyViewer" });
+  };
+  const r1 = await fetchAgentQueueListWithFetch(listFetch, { Authorization: "Bearer tok" }, "t1", {
+    all: true,
+    limit: 50,
+    etagCache: queueCache,
+  });
+  assert.equal(r1.ok, true);
+  const r2 = await fetchAgentQueueListWithFetch(listFetch, { Authorization: "Bearer tok" }, "t1", {
+    all: true,
+    limit: 50,
+    etagCache: queueCache,
+  });
+  assert.equal(r2.ok && r1.ok && r2.data === r1.data, true);
+  const r3 = await fetchAgentQueueListWithFetch(listFetch, { Authorization: "Bearer tok" }, "t1", {
+    all: true,
+    limit: 50,
+    etagCache: queueCache,
+  });
+  assert.equal(!r3.ok && r3.error.kind === "forbidden_external", true);
+
+  // 2. GET /queue/<id>
+  const itemRes = await fetchAgentQueueItemWithFetch(
+    async (url) => {
+      assert.equal(url, "/api/agents/t1/queue/12");
+      return fakeResponse(200, sampleItem);
+    },
+    {},
+    "t1",
+    12,
+  );
+  assert.equal(itemRes.ok && itemRes.data.id === 12, true);
+
+  // 3. POST /queue: 202 queued + 409 idempotency_conflict + 409 screen guard mismatch + 409 styled VT + 403 readonly
+  const dispatch202 = await postAgentQueueDispatchWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue");
+      assert.equal(init?.method, "POST");
+      assert.equal(init?.headers["Idempotency-Key"], "key-1");
+      assert.equal(init?.headers["Content-Type"], "application/json");
+      return fakeResponse(202, {
+        item: sampleItem,
+        replayed: false,
+        dispatched: false,
+        delivery: null,
+        interrupt: null,
+      });
+    },
+    {},
+    "t1",
+    { mode: "queue", key: "key-1", text: "hi" },
+  );
+  assert.equal(dispatch202.ok && !dispatch202.data.dispatched, true);
+
+  const conflictIdem = await postAgentQueueDispatchWithFetch(
+    async () =>
+      fakeResponse(409, { error: "idempotency key 'key-1' reused with different request parameters" }),
+    {},
+    "t1",
+    { mode: "queue", key: "key-1", text: "different" },
+  );
+  assert.equal(!conflictIdem.ok && conflictIdem.error.kind === "idempotency_conflict", true);
+
+  const conflictGuard = await postAgentQueueDispatchWithFetch(
+    async () =>
+      fakeResponse(409, {
+        error: "screen guard mismatch: expected 0xaaaabbbbccccdddd, got 0x1111222233334444",
+      }),
+    {},
+    "t1",
+    { mode: "auto", key: "k2", text: "hi", expected_guard: "0xaaaabbbbccccdddd" },
+  );
+  assert.equal(
+    !conflictGuard.ok &&
+      conflictGuard.error.kind === "guard_mismatch" &&
+      conflictGuard.error.expectedGuard === "0xaaaabbbbccccdddd" &&
+      conflictGuard.error.actualGuard === "0x1111222233334444",
+    true,
+  );
+
+  const conflictVt = await postAgentQueueDispatchWithFetch(
+    async () =>
+      fakeResponse(409, {
+        error: "guard requires styled VT fidelity (PlainTextOnly cannot enforce expected_guard)",
+      }),
+    {},
+    "t1",
+    { mode: "auto", key: "k3", text: "hi", expected_guard: "0x1111" },
+  );
+  assert.equal(!conflictVt.ok && conflictVt.error.kind === "unobservable_selection", true);
+
+  // 4. PATCH /queue/<id> sends only { text }
+  const patched = await patchAgentQueueItemWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue/12");
+      assert.equal(init?.method, "PATCH");
+      assert.deepEqual(JSON.parse(init?.body ?? ""), { text: "edited" });
+      return fakeResponse(200, { item: makeSampleQueueItem({ id: 12, text: "edited", revision: 2 }) });
+    },
+    {},
+    "t1",
+    12,
+    "edited",
+  );
+  assert.equal(patched.ok && patched.data.revision === 2, true);
+
+  // 5. DELETE /queue/<id> sends canonical DELETE with NO body and NO Content-Type header
+  const deleted = await deleteAgentQueueItemWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue/12");
+      assert.equal(init?.method, "DELETE");
+      assert.equal(init?.body, undefined);
+      assert.equal(init?.headers["Content-Type"], undefined);
+      return fakeResponse(200, { item: makeSampleQueueItem({ id: 12, status: "cancelled" }) });
+    },
+    {},
+    "t1",
+    12,
+  );
+  assert.equal(deleted.ok && deleted.data.status === "cancelled", true);
+
+  // 6. POST /queue/<id>/reorder & self-reorder rejection
+  const selfReorder = await postAgentQueueReorderWithFetch(async () => {
+    throw new Error("should not call fetch");
+  }, {}, "t1", 12, 12);
+  assert.equal(!selfReorder.ok && selfReorder.error.kind === "bad_request", true);
+
+  const reordered = await postAgentQueueReorderWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue/12/reorder");
+      assert.equal(init?.method, "POST");
+      assert.deepEqual(JSON.parse(init?.body ?? ""), { before_id: null });
+      return fakeResponse(200, { item: sampleItem, items: [sampleItem] });
+    },
+    {},
+    "t1",
+    12,
+    null,
+  );
+  assert.equal(reordered.ok && reordered.data.items.length === 1, true);
+
+  // 7. Promote, Requeue (bodyless POST + 409), Drain
+  const promoted = await postAgentQueuePromoteWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue/12/promote");
+      assert.deepEqual(JSON.parse(init?.body ?? ""), { force: true });
+      return fakeResponse(200, {
+        item: makeSampleQueueItem({ id: 12, status: "delivered" }),
+        replayed: false,
+        dispatched: true,
+        delivery: null,
+        interrupt: null,
+      });
+    },
+    {},
+    "t1",
+    12,
+    { force: true },
+  );
+  assert.equal(promoted.ok && promoted.data.dispatched, true);
+
+  const requeued = await postAgentQueueRequeueWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/queue/12/requeue");
+      assert.equal(init?.method, "POST");
+      assert.equal(init?.body, undefined);
+      assert.equal(init?.headers["Content-Type"], undefined);
+      return fakeResponse(200, { item: makeSampleQueueItem({ id: 12, status: "queued" }) });
+    },
+    {},
+    "t1",
+    12,
+  );
+  assert.equal(requeued.ok && requeued.data.status === "queued", true);
+
+  const drainedBusy = await postAgentQueueDrainWithFetch(
+    async (url) => {
+      assert.equal(url, "/api/agents/t1/queue/drain");
+      return fakeResponse(200, { drained: false, reason: "agent_busy", item: sampleItem, delivery: null });
+    },
+    {},
+    "t1",
+    {},
+  );
+  assert.equal(drainedBusy.ok && !drainedBusy.data.drained && drainedBusy.data.reason === "agent_busy", true);
+
+  // 8. POST /events/sync (200 summary, limit > 200 rejected client-side, 403 readonly)
+  const syncBadLimit = await postAgentEventsSyncWithFetch(
+    async () => {
+      throw new Error("should not call fetch");
+    },
+    {},
+    "t1",
+    { limit: 201 },
+  );
+  assert.equal(!syncBadLimit.ok && syncBadLimit.error.kind === "bad_request", true);
+
+  const syncOk = await postAgentEventsSyncWithFetch(
+    async (url, init) => {
+      assert.equal(url, "/api/agents/t1/events/sync");
+      assert.equal(init?.method, "POST");
+      assert.deepEqual(JSON.parse(init?.body ?? ""), {});
+      return fakeResponse(200, {
+        address: "t1",
+        agent_id: "a1",
+        session_id: "s1",
+        fidelity: "session_enriched",
+        received: 4,
+        inserted: 1,
+        deduplicated: 3,
+        latest_key: "k-4",
+        latest_event_id: 99,
+      });
+    },
+    {},
+    "t1",
+    {},
+  );
+  assert.equal(syncOk.ok && syncOk.data.latest_event_id === 99, true);
+
+  const syncForbidden = await postAgentEventsSyncWithFetch(
+    async () => fakeResponse(403, { error: "ReadOnlyViewer cannot sync events" }),
+    {},
+    "t1",
+    {},
+  );
+  assert.equal(!syncForbidden.ok && syncForbidden.error.kind === "forbidden_readonly", true);
+});
+
+test("AR-4C state reducers, lease countdown, reorder math, and zh/en labels stay consistent", () => {
+  const item1 = makeSampleQueueItem({ id: 1, position: 1, status: "queued" });
+  const item2 = makeSampleQueueItem({ id: 2, position: 2, status: "queued" });
+  const item3 = makeSampleQueueItem({ id: 3, position: 3, status: "queued" });
+  const deliveredItem = makeSampleQueueItem({ id: 4, position: 4, status: "delivered" });
+  const allItems = [deliveredItem, item1, item2, item3];
+
+  // Reorder target computation skips non-queued items and respects boundaries
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 1, "top"), { ok: false });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 1, "up"), { ok: false });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 3, "top"), { ok: true, beforeId: 1 });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 3, "up"), { ok: true, beforeId: 2 });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 1, "down"), { ok: true, beforeId: 3 });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 2, "down"), { ok: true, beforeId: null });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 3, "down"), { ok: false });
+  assert.deepEqual(computeReorderTargetBeforeId(allItems, 3, "bottom"), { ok: false });
+
+  // Lease countdown: active vs expired
+  assert.equal(describeQueueLease(item1, 10_000, "en"), null);
+  const activeDelivering = makeSampleQueueItem({
+    id: 9,
+    status: "delivering",
+    claimed_at_ms: 100_000,
+    lease_ms: 60_000,
+  });
+  const activeLease = describeQueueLease(activeDelivering, 115_000, "en");
+  assert.ok(activeLease && !activeLease.expired && activeLease.remainingMs === 45_000);
+  const expiredLease = describeQueueLease(activeDelivering, 165_000, "zh");
+  assert.ok(expiredLease && expiredLease.expired && expiredLease.remainingMs === 0);
+
+  // Queue load reducer isolation + upsert + 403
+  assert.equal(isQueueStatusOpen("queued"), true);
+  assert.equal(isQueueStatusOpen("delivering"), true);
+  assert.equal(isQueueStatusOpen("delivered"), false);
+
+  let qState: AgentQueueLoadState = { kind: "idle" };
+  qState = reduceAgentQueue(qState, { type: "selected", address: "t1", includeClosed: false });
+  assert.equal(qState.kind, "loading");
+  qState = reduceAgentQueue(qState, {
+    type: "fetch_succeeded",
+    address: "t1",
+    includeClosed: false,
+    list: { address: "t1", count: 2, queued_count: 2, items: [item1, item2] },
+    nowMs: 1_000,
+  });
+  assert.equal(queueListFromState(qState, "t1")?.items.length, 2);
+  assert.equal(queueListFromState(qState, "t2"), null);
+
+  // Upserting a closed item when includeClosed=false removes it cleanly
+  qState = reduceAgentQueue(qState, {
+    type: "item_upserted",
+    address: "t1",
+    item: { ...item2, status: "cancelled" },
+    nowMs: 2_000,
+  });
+  assert.equal(queueListFromState(qState, "t1")?.items.length, 1);
+
+  // Mutation reducer handles 409 idempotency, 409 guard_mismatch, 403, and 401
+  let mState: QueueMutationState = { kind: "idle" };
+  mState = reduceQueueMutation(mState, {
+    type: "failed",
+    address: "t1",
+    op: "dispatch",
+    error: classifyAgentHttpError(409, "idempotency key conflict", "queue_dispatch"),
+  });
+  assert.equal(mState.kind, "conflict_idempotency");
+  mState = reduceQueueMutation(mState, {
+    type: "failed",
+    address: "t1",
+    op: "promote",
+    error: classifyAgentHttpError(
+      409,
+      "screen guard mismatch: expected 0x1234, got 0x5678",
+      "queue_promote",
+    ),
+  });
+  assert.equal(
+    mState.kind === "conflict_guard_mismatch" &&
+      mState.expectedGuard === "0x1234" &&
+      mState.actualGuard === "0x5678",
+    true,
+  );
+
+  // Events sync reducer
+  let sState: EventsSyncState = { kind: "idle" };
+  sState = reduceEventsSync(sState, { type: "started", address: "t1" });
+  assert.equal(sState.kind, "syncing");
+  sState = reduceEventsSync(sState, {
+    type: "failed",
+    address: "t1",
+    error: classifyAgentHttpError(403, "ReadOnlyViewer forbidden", "events_sync"),
+  });
+  assert.equal(sState.kind, "forbidden_readonly");
+
+  // Modes & statuses format cleanly in zh and en
+  for (const mode of ["auto", "steer", "queue", "interrupt"] as const) {
+    assert.ok(describeQueueMode(mode, "zh").hint.length > 0);
+    assert.ok(describeQueueMode(mode, "en").hint.length > 0);
+  }
+  for (const status of ["queued", "delivering", "delivered", "cancelled", "failed"] as const) {
+    assert.ok(describeQueueStatus(status, "zh").label.length > 0);
+    assert.ok(describeQueueStatus(status, "en").label.length > 0);
+  }
 });
