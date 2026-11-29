@@ -170,7 +170,8 @@ const MORE_USAGE: &str = concat!(
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
      spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]\n       \
      spawn auth check [--config <path>] [--json]\n       \
-     spawn gc [--apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n",
+     spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n       \
+     spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n",
     agent_cmd::agent_usage_body!("       "),
 );
 
@@ -1016,7 +1017,14 @@ mod tests {
     #[test]
     fn the_usage_names_the_gc_command_after_the_contracts_line() {
         assert!(
-            MORE_USAGE.contains("spawn gc [--apply] [--json] [--db-only | --disk-only]"),
+            MORE_USAGE
+                .contains("spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only]"),
+            "{MORE_USAGE}"
+        );
+        assert!(
+            MORE_USAGE.contains(
+                "spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>]"
+            ),
             "{MORE_USAGE}"
         );
         assert!(

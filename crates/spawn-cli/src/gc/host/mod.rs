@@ -1,0 +1,149 @@
+//! `spawn gc --host` (and `--all`): the host's own scratch, in two tiers.
+//! L0 first: Spawn's scratch directories on the RAM root (a tmpfs,
+//! `/dev/shm` by default), as memory runs out before disk does; under
+//! memory pressure the biggest go first. Then L1, the disk: Spawn's scratch
+//! directories and runner logs and the PostgreSQL test clusters in the tmp
+//! roots, and the build directories of the linked worktrees under
+//! `--worktree-root`. A tier is found, walked, judged and reclaimed before
+//! the next is walked.
+//!
+//! Fail-closed. Only entries named as Spawn's (or a `*-pg*` cluster, or a
+//! tagged `target`) are candidates, and each stays for the first reason
+//! that holds: a symlink; another user's; moved; on, in or around a
+//! protected path (D6's `spawn-d6*` stores whatever this run's environment
+//! says, the configured Spawn directories); a mount point or holding one;
+//! a main checkout's; holding another filesystem, a D6 store or a
+//! transcript; a held lock, a running pid, owner record or postmaster, or
+//! (Linux) a process using it or a socket bound in it; a change within its
+//! TTL; else the dry run. Only `--apply` removes, from file descriptors
+//! (`remove`).
+//!
+//! Modules, lowest first (acyclic): `verdict` (the algebra), `walk` (one
+//! walk of a candidate), `live` (signs of life), `rules` (TTLs, protected
+//! paths, the host's facts and the judgment), `options` (the flags and the
+//! plan they make), `finders`, `remove` and `report`; this file runs them.
+
+mod finders;
+mod live;
+mod options;
+mod remove;
+mod report;
+mod rules;
+mod verdict;
+mod walk;
+
+use std::cmp::Reverse;
+use std::fs;
+use std::time::SystemTime;
+
+use remove::{Removal, remove};
+use rules::Judge;
+use verdict::{Candidate, Tier};
+use walk::{Footprint, footprint};
+
+use super::paths::tree_bytes_no_follow;
+
+pub(super) use options::{HostFlags, HostPlan};
+pub(super) use report::{HostGcOutcome, print_host_report};
+pub(super) use rules::{HostFacts, MemoryPressure, Mounts, Ttls};
+pub(super) use verdict::{GcDecision, GcItem, SkipReason};
+
+// What the tests build plans and facts from, beside the above.
+#[cfg(test)]
+pub(super) use options::{RamAbsence, RamRoot};
+#[cfg(test)]
+pub(super) use rules::Protected;
+#[cfg(test)]
+pub(super) use verdict::GcKind;
+
+/// Sweeps the host as `plan` says, judging by `facts` at `now`; removes
+/// only when `apply`.
+pub(super) fn sweep_host(
+    plan: &HostPlan,
+    facts: &HostFacts,
+    apply: bool,
+    now: SystemTime,
+    warnings: &mut Vec<String>,
+) -> HostGcOutcome {
+    let candidates = finders::find(plan, warnings);
+    let judge = Judge {
+        ttl: plan.ttl,
+        protected: &plan.protected,
+        facts,
+        now,
+    };
+    let mut items = Vec::with_capacity(candidates.len());
+    for tier in [Tier::L0, Tier::L1] {
+        let mut order: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.kind.tier() == tier)
+            .collect();
+        if tier == Tier::L0 && facts.pressure == MemoryPressure::High {
+            order.sort_by_cached_key(|candidate| Reverse(would_free(&judge, candidate)));
+        }
+        // Each is walked just before it is judged, and removed at once.
+        for candidate in order {
+            let walked = judge
+                .before_walk(candidate)
+                .map_or_else(|| Ok(footprint(&candidate.path, &candidate.meta)), Err);
+            items.push(decide(&judge, candidate, walked, apply, warnings));
+        }
+    }
+    HostGcOutcome::new(plan, facts.pressure, items)
+}
+
+/// What `candidate` holds, to order the RAM tier under pressure: 0 when it
+/// is refused before any walk.
+fn would_free(judge: &Judge<'_>, candidate: &Candidate) -> u64 {
+    if judge.before_walk(candidate).is_some() {
+        return 0;
+    }
+    tree_bytes_no_follow(&candidate.path, &candidate.meta)
+}
+
+/// The one decision `candidate` gets, and the removal it calls for.
+fn decide(
+    judge: &Judge<'_>,
+    candidate: &Candidate,
+    walked: Result<Footprint, SkipReason>,
+    apply: bool,
+    warnings: &mut Vec<String>,
+) -> GcItem {
+    let (bytes, decision) = match walked {
+        Err(reason) => (0, GcDecision::Skip(reason)),
+        Ok(walked) => {
+            let decision = match judge.after_walk(candidate, &walked) {
+                Some(reason) => GcDecision::Skip(reason),
+                None if !apply => GcDecision::Skip(SkipReason::DryRun),
+                None => reclaim(candidate, walked.bytes, warnings),
+            };
+            (walked.bytes, decision)
+        }
+    };
+    GcItem {
+        kind: candidate.kind,
+        path: candidate.path.display().to_string(),
+        bytes,
+        decision,
+    }
+}
+
+/// Removes `candidate` (`bytes` when judged): what it freed, or why it
+/// stays when it is not the entry judged any more.
+fn reclaim(candidate: &Candidate, bytes: u64, warnings: &mut Vec<String>) -> GcDecision {
+    match remove(candidate) {
+        Ok(()) => GcDecision::Reclaim { bytes },
+        Err(Removal::Moved) => GcDecision::Skip(SkipReason::OutsideAllowedRoot),
+        Err(Removal::Failed(why)) => {
+            warnings.push(format!(
+                "host gc: removing {} stopped part way: {why}",
+                candidate.path.display()
+            ));
+            let left = fs::symlink_metadata(&candidate.path)
+                .map_or(0, |meta| footprint(&candidate.path, &meta).bytes);
+            GcDecision::Reclaim {
+                bytes: bytes.saturating_sub(left),
+            }
+        }
+    }
+}

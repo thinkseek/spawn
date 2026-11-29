@@ -3,6 +3,8 @@
 use serde::Serialize;
 use spawn_postgres::GcSweepOutcome;
 
+use super::host::{HostGcOutcome, print_host_report};
+
 /// Host release, `web-extracted/`, and legacy `web.prev`/`web.pre-symlink` GC summary.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ReleaseGcOutcome {
@@ -32,6 +34,8 @@ pub(crate) struct GcReport {
     pub(crate) db: Option<GcSweepOutcome>,
     pub(crate) releases: ReleaseGcOutcome,
     pub(crate) artifacts: ArtifactGcOutcome,
+    /// The host sweep (`--host`, `--all`); `null` when it did not run.
+    pub(super) host: Option<HostGcOutcome>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -70,6 +74,9 @@ pub(super) fn print_human_report(report: &GcReport) {
         report.artifacts.freed_bytes,
         report.artifacts.skipped_reason.as_deref().unwrap_or("none"),
     );
+    if let Some(host) = &report.host {
+        print_host_report(host);
+    }
     for w in &report.warnings {
         eprintln!("spawn gc warning: {w}");
     }
