@@ -537,9 +537,6 @@ pub struct AdvancedConfig {
     pub screen_quiet_ms: Option<u64>,
     #[serde(default)]
     pub message_taken_secs: Option<u64>,
-    /// SSH node watcher silence window before `node.lost` is recorded (`30..=86_400` s).
-    #[serde(default)]
-    pub node_lost_secs: Option<u64>,
     /// v1 fleet node silence window before `node.lost` is recorded (`10..=300` s).
     #[serde(default)]
     pub node_v1_lost_secs: Option<u64>,
@@ -1016,11 +1013,6 @@ impl SpawnConfig {
         if self.advanced.loop_interval_ms == Some(0) {
             return Err("[advanced].loop_interval_ms must be > 0".to_string());
         }
-        Self::check_optional_range(
-            self.advanced.node_lost_secs,
-            "[advanced].node_lost_secs",
-            30..=86_400,
-        )?;
         Self::check_optional_range(
             self.advanced.node_v1_lost_secs,
             "[advanced].node_v1_lost_secs",
@@ -1521,7 +1513,6 @@ fn resolve_advanced_env(adv: &AdvancedConfig, entries: &mut BTreeMap<String, Str
         ("SPAWN_LOOP_INTERVAL_MS", adv.loop_interval_ms),
         ("SPAWN_SCREEN_QUIET_MS", adv.screen_quiet_ms),
         ("SPAWN_MESSAGE_TAKEN_SECS", adv.message_taken_secs),
-        ("SPAWN_NODE_LOST_SECS", adv.node_lost_secs),
         ("SPAWN_NODE_V1_LOST_SECS", adv.node_v1_lost_secs),
         ("SPAWN_NODE_LEASE_TTL_SECS", adv.node_lease_ttl_secs),
         ("SPAWN_NODE_LEASE_GRACE_SECS", adv.node_lease_grace_secs),

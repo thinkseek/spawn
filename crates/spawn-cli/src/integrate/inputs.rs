@@ -3,7 +3,8 @@
 //! scenarios judged, the digest of the scenario set, the task's own
 //! scenario; the host, the toolchain the run printed and the runner. A
 //! verdict binds them, so two verdicts are compared only when they judged
-//! the same immutable inputs (the shadow, [`super::shadow`]).
+//! the same immutable inputs (a remote node's verdict and the primary's,
+//! [`super::remote`]).
 //!
 //! Everything is read just before the run it describes is started, never
 //! remembered from an earlier read: a controller deployed between two gates

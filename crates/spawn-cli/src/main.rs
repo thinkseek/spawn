@@ -121,12 +121,10 @@ const USAGE: &str = "usage: spawn <init-db|submit|tick|loop|mission|task|residen
 /// it to [`COMMANDS`].
 const MORE_USAGE: &str = concat!(
     "       spawn scorecard [--mission N] [--since <time>] [--until <time>] [--json] [--root <dir>]\n       \
-     spawn node add <name> --ssh <[user@]host|ssh://[user@]host[:port]> [--via <hop>[,<hop>...]] [--note <text>]\n       \
      spawn node list [--json]\n       \
      spawn node drain|undrain|remove <name>\n       \
      spawn node enroll-token <name> [--cell <cell>] [--primary-pubkey <base64url> | --primary-pubkey-file <path>]\n       \
      spawn node revoke <name>\n       \
-     spawn node probe <name> [--op inventory|beat] [--json]\n       \
      spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       \
      spawn alerts --follow [--json] [--since <event id>]\n       \
      spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \
@@ -787,12 +785,10 @@ mod tests {
     #[test]
     fn the_usage_names_the_node_command_after_the_contracts_line() {
         for line in [
-            "spawn node add <name> --ssh",
             "spawn node list [--json]",
             "spawn node drain|undrain|remove <name>",
             "spawn node enroll-token <name>",
             "spawn node revoke <name>",
-            "spawn node probe <name>",
         ] {
             assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
         }
@@ -801,6 +797,10 @@ mod tests {
             "spawn node register",
             "spawn node coord",
             "spawn node connect",
+            "spawn node add",
+            "spawn node probe",
+            "--ssh",
+            "--via",
             "--tcp",
             "--udp",
             "--coord",

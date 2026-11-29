@@ -1819,7 +1819,6 @@ schema_version = 1
 data_dir = "/srv/spawn-instance"
 
 [advanced]
-node_lost_secs = 450
 node_v1_lost_secs = 15
 node_lease_ttl_secs = 20
 node_lease_grace_secs = 10
@@ -1827,14 +1826,14 @@ node_lease_grace_secs = 10
     let cfg =
         SpawnConfig::from_toml_str_with(valid_toml, &|_| None).expect("valid failover bounds");
     let resolved = env_as_map(resolve_env_entries_with(&cfg, &|_| None).expect("resolve env"));
-    assert_eq!(resolved["SPAWN_NODE_LOST_SECS"], "450");
+    // The P1 SSH watcher's bound was retired with it (ADR-008 Purge-2B).
+    assert!(!resolved.contains_key("SPAWN_NODE_LOST_SECS"));
     assert_eq!(resolved["SPAWN_NODE_V1_LOST_SECS"], "15");
     assert_eq!(resolved["SPAWN_NODE_LEASE_TTL_SECS"], "20");
     assert_eq!(resolved["SPAWN_NODE_LEASE_GRACE_SECS"], "10");
 
     for (field, val) in [
-        ("node_lost_secs", 29),
-        ("node_lost_secs", 86_401),
+        ("node_lost_secs", 60),
         ("node_v1_lost_secs", 9),
         ("node_v1_lost_secs", 301),
         ("node_lease_ttl_secs", 14),

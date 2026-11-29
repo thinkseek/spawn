@@ -297,23 +297,6 @@ pub(crate) fn serve_pool_env() -> ServePoolEnv {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct SshForwardedEnv {
-    pub(crate) entries: [(&'static str, Option<std::ffi::OsString>); 5],
-}
-
-pub(crate) fn ssh_forwarded_env() -> SshForwardedEnv {
-    SshForwardedEnv {
-        entries: [
-            ("PATH", process_var_os("PATH")),
-            ("HOME", process_var_os("HOME")),
-            ("USER", process_var_os("USER")),
-            ("LOGNAME", process_var_os("LOGNAME")),
-            ("SSH_AUTH_SOCK", process_var_os("SSH_AUTH_SOCK")),
-        ],
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct GateLoadEnv {
     pub(crate) max_load: Option<String>,
     pub(crate) max_load_per_core: Option<String>,

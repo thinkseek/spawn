@@ -216,9 +216,10 @@
 //!   `failed_calls`; an `up` whose `down` is older than the history (a loop
 //!   restarted during a week-long outage) clears the judge's open alert.
 //! - `node_lost`, `node <name>`, key `node_lost:<name>:<its node.lost
-//!   event>` (multi-host P1): raised and cleared by the nodes' heartbeat
-//!   worker on its own connection, never this step (crate nodes.rs,
-//!   [`crate::nodes::alert_plan`]).
+//!   event>` (multi-host P1): raised and cleared only by the P1 SSH
+//!   heartbeat worker, retired in ADR-008 Purge-2B; nothing raises one now,
+//!   and this step never did (a spawn-node v1 node's liveness is its
+//!   `spawn_node_state`).
 //! - `admission_wait`, an execution's `agent_id` or a gate's `task #<id>`,
 //!   key `admission_wait:<its admission.waiting event>`: an
 //!   `admission.waiting` (029) older than `SPAWN_ALERT_ADMISSION_SECS`
