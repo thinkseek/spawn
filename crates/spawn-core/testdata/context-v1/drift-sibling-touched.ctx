@@ -1,0 +1,2 @@
+spawn-context-v1
+{"task":612,"contract":"sha256:97318c57b8b1bfbe2af1ff4e2e1b3c9527e0a9ad43a7a3572add275517ae1025","cause":{"type":"sibling_touched","task":613,"commit":"8cff12f224c336598f9469ffb0c19f4a500e960b","event":918390},"action":{"type":"replan","paths":["crates/spawn-cli/src/deliver/prompts.rs","docs/feature-map/registry.json"],"conflicts":["crates/spawn-cli/src/deliver/prompts.rs"]}}

@@ -51,6 +51,7 @@
 | `NS_BASE_CACHE` | `base-cache` | LRU (default 50 GiB) | Layer 0 `base/<commit>` caches |
 | `NS_BACKUP` | `backup` | Explicit / unquoted by default | Backup staging cache |
 | `NS_DATA` | `data` | Explicit / pin-protected | Data snapshots (`manifest-v1`) |
+| `NS_CONTEXT` | `context` | LRU (default 1 GiB); open tasks pin theirs (`pins/context/task-<id>`) | `spawn-context-v1` coordination records (`crates/spawn-core/src/coord/`); a copy of the control log, which keeps every record inline and is the truth |
 | `NS_TREE` | `tree` | **Persistent (never LRU-evicted)** | Canonical `spawn-tree-v1` & `spawn-snapshot-v1` objects |
 | `NS_BLOB` | `blob` | **Persistent (never LRU-evicted)** | File contents & FastCDC chunks referenced by trees |
 
@@ -190,7 +191,7 @@ From [`crates/spawn-cas/testdata/d6-cas-v1/manifest.json`](../crates/spawn-cas/t
 
 Spawn maintains strict physical and domain separation across all storage subsystems:
 
-1. **D6 Host CAS (`spawn-cas`, this document)**: Lives at `<cas>/{objects,chunk-index,pins,access,tmp}` with marker `.spawn-cas`. Owns `artifacts`, `base-cache`, `backup`, `data`, and persistent `tree`/`blob` (pure-D6 builds since `Purge-1` do not adopt legacy `<cas>/<2 hex>` shards; migrate pre-Purge-1 roots per [`docs/upgrading.md`](./upgrading.md)).
+1. **D6 Host CAS (`spawn-cas`, this document)**: Lives at `<cas>/{objects,chunk-index,pins,access,tmp}` with marker `.spawn-cas`. Owns `artifacts`, `base-cache`, `backup`, `data`, `context`, and persistent `tree`/`blob` (pure-D6 builds since `Purge-1` do not adopt legacy `<cas>/<2 hex>` shards; migrate pre-Purge-1 roots per [`docs/upgrading.md`](./upgrading.md)).
 2. **`fm-cas/v1` Recoverable Backup CAS (`crates/spawn-cli/src/backup/recoverable.rs`, [`docs/recoverable-storage-keys.md`](./recoverable-storage-keys.md))**: Strictly namespaced under `<store_root>/fm-cas/v1/` with `spawn.cas.v1.*` domain tags and its own `.cas.lock` / `snapshots.json`. Never overlaps runtime host CAS roots; future incompatible backup versions must advance to `fm-cas/v2`.
 3. **`spawn store` Off-Host Transcript & Session Segments (`crates/spawn-cli/src/backup/store/`)**: Upload-only encrypted backup store (`transcripts/`, `sessions/`) keyed by HMAC-SHA256 of plain segments under `.json.gpg` manifests. Completely independent of D6 runtime CAS.
 4. **Tombstoned `Spawn-Large` Git Trailer (`crates/spawn-host/src/workspace_rules.rs::LARGE_FILE_TRAILER`, [`docs/provenance.md`](./provenance.md))**: Permanently tombstoned. D6 snapshots and commits must **never** reintroduce or interpret `Spawn-Large` commit trailers (large files live transparently in D6 `spawn-chunks-v1` + `chunk-index/`, projected at Git borders via `spawn-pointer-v1`).
