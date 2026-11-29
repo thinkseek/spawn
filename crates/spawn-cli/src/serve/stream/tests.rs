@@ -243,7 +243,7 @@ fn a_whole_stream_over_http_replays_keeps_alive_and_goes_on_live() {
             serve_stream(
                 request,
                 &format!("after_event_id={first}"),
-                AuthPrincipal::LocalOwner,
+                &AuthPrincipal::LocalOwner,
                 &hub,
                 &*open,
                 Duration::from_millis(200),
@@ -415,7 +415,7 @@ fn after_an_idle_hub_a_new_stream_gets_its_first_live_event_every_round() {
                 serve_stream(
                     request,
                     "",
-                    AuthPrincipal::LocalOwner,
+                    &AuthPrincipal::LocalOwner,
                     &hub,
                     &*open,
                     Duration::from_millis(200),
@@ -518,7 +518,7 @@ fn a_stream_with_after_replays_the_events_after_it() {
             serve_stream(
                 request,
                 &query,
-                AuthPrincipal::LocalOwner,
+                &AuthPrincipal::LocalOwner,
                 &hub,
                 &*open,
                 Duration::from_millis(200),
@@ -597,7 +597,7 @@ fn churn_server(
                 let outcome = serve_stream(
                     request,
                     &query,
-                    AuthPrincipal::LocalOwner,
+                    &AuthPrincipal::LocalOwner,
                     &hub,
                     &*open,
                     super::KEEPALIVE,
@@ -740,7 +740,7 @@ fn a_quiet_stream_probes_between_keepalives() {
             serve_stream(
                 request,
                 "",
-                AuthPrincipal::LocalOwner,
+                &AuthPrincipal::LocalOwner,
                 &hub,
                 &*open,
                 keepalive,
@@ -816,7 +816,7 @@ fn run_viewer_stream_once(
             serve_stream(
                 request,
                 "",
-                AuthPrincipal::ReadOnlyViewer { expires_at_ms },
+                &AuthPrincipal::ReadOnlyViewer { expires_at_ms },
                 &hub,
                 &*open,
                 super::KEEPALIVE,

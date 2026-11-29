@@ -161,6 +161,7 @@ pub(crate) mod attention;
 mod auth_token;
 pub(crate) mod capabilities;
 pub(crate) mod core_lines;
+mod device_auth;
 mod digest;
 pub(crate) mod feature_map;
 mod gzip;
@@ -230,18 +231,24 @@ pub(super) const MAX_INPUT_TEXT: usize = 8 * 1024;
 /// The usage of `spawn serve`, the only copy (main's help reads it).
 pub(crate) const USAGE: &str = "usage: spawn serve [--address <host:port>] [--web <dir>] [--ipc [--ipc-sock <path>] [--cas <dir>]]\n      \
                                 spawn serve viewer-token [--ttl <duration>]\n      \
+                                spawn serve device-token [--label <name>] [--role operator|viewer] [--json]\n      \
                                 (the dashboard and the HTTP API, docs/api.md; --address or\n       \
                                 SPAWN_SERVE_ADDRESS, default 127.0.0.1:8787; --web or SPAWN_WEB_DIR,\n       \
                                 default web/dist; off loopback it needs SPAWN_SERVE_TOKEN;\n       \
                                 --ipc serves HTTP/1.1-over-UDS at $XDG_RUNTIME_DIR/spawn/core.sock;\n       \
                                 viewer-token mints a short-lived read-only sv1 token, default 2h, max 24h;\n       \
+                                device-token mints a persistent revocable sd1 device token in Postgres;\n       \
                                 allows all GET endpoints including live panes; rotate SPAWN_SERVE_TOKEN to revoke)";
 
-/// Dispatch `spawn serve` and `spawn serve viewer-token`.
+/// Dispatch `spawn serve`, `spawn serve viewer-token`, and `spawn serve device-token`.
 pub fn command(rest: &[String]) -> Result<i32, String> {
     if rest.first().map(String::as_str) == Some("viewer-token") {
         let flags = Flags::parse(&rest[1..])?;
         return viewer_token(&flags);
+    }
+    if rest.first().map(String::as_str) == Some("device-token") {
+        let flags = Flags::parse_with_switches(&rest[1..], &["json"])?;
+        return device_auth::device_token_cli(&flags);
     }
     serve(&Flags::parse_with_switches(rest, &["ipc"])?)
 }
@@ -354,6 +361,9 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         agent_socket: crate::config::herdr_discovery_env().hc_socket,
         local_open: crate::config::serve_local_open(),
         herdr_discovery: crate::config::herdr_discovery_env(),
+        device_cache: Arc::new(device_auth::DeviceAuthCache::new()),
+        #[cfg(test)]
+        test_devices: None,
     });
     // Listen again on the bound address, so a client's port stays right.
     let bound = server
@@ -481,6 +491,11 @@ struct Shared {
     local_open: bool,
     /// Injected global `herdr-core` discovery environment (`HC_SOCKET`, `XDG_RUNTIME_DIR`).
     herdr_discovery: spawn_host::HerdrDiscoveryEnv,
+    /// Short-lived positive verification cache for persistent `sd1.` device tokens.
+    device_cache: Arc<device_auth::DeviceAuthCache>,
+    /// In-memory device store double used by HTTP unit/integration tests in `serve.rs`.
+    #[cfg(test)]
+    test_devices: Option<Arc<device_auth::TestDeviceStore>>,
 }
 
 impl Shared {
@@ -1380,28 +1395,47 @@ fn checkout_human(shared: &Shared) -> Result<ipc::CheckedOutConn, (u16, String)>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AccessDenied {
     Unauthorized,
+    UnauthorizedInvalidCookie,
     ForbiddenHostOrOrigin,
 }
 
 /// Resolve the closed authorization principal for one HTTP/SSE request.
-/// Explicitly presented credentials never silently fall back to `LocalOwner`.
+/// Explicitly presented credentials (Bearer/`?token=` or `spawn_device_token` cookie)
+/// never silently fall back to `LocalOwner`.
 fn access(request: &Request, query: &str, shared: &Shared) -> Result<AuthPrincipal, AccessDenied> {
     let host = header(request, "Host");
     let origin = header(request, "Origin");
     let named = tokenless_request(host, origin, &shared.hosts);
     let peer = request.remote_addr().copied();
     let presented = presented_token(request, query);
+    let cookie_token = device_auth::extract_device_cookie(request);
     let Some(master) = shared.token.as_deref() else {
         if presented.is_some() {
             return Err(AccessDenied::Unauthorized);
+        }
+        if cookie_token.is_some() {
+            return Err(AccessDenied::UnauthorizedInvalidCookie);
         }
         return named
             .then_some(AuthPrincipal::LocalOwner)
             .ok_or(AccessDenied::ForbiddenHostOrOrigin);
     };
     if let Some(raw) = presented {
-        return auth_token::authenticate_bearer(raw, master, auth_token::current_epoch_secs().ok())
-            .ok_or(AccessDenied::Unauthorized);
+        if let Some(principal) =
+            auth_token::authenticate_bearer(raw, master, auth_token::current_epoch_secs().ok())
+        {
+            return Ok(principal);
+        }
+        if auth_token::is_device_token_format(raw)
+            && let Some(principal) = device_auth::verify_device_credential(raw, shared, false)
+        {
+            return Ok(principal);
+        }
+        return Err(AccessDenied::Unauthorized);
+    }
+    if let Some(raw_cookie) = cookie_token {
+        return device_auth::verify_device_credential(raw_cookie, shared, true)
+            .ok_or(AccessDenied::UnauthorizedInvalidCookie);
     }
     ((named && owners_own_request(peer, shared))
         || open_network_request(peer, host, origin, shared.port, &shared.open))
@@ -1639,10 +1673,18 @@ fn handle_api_request(
     query: &str,
     shared: &Shared,
 ) -> Result<Option<Request>, String> {
+    // Allow clearing stale/revoked device cookies unconditionally before failing closed in access().
+    if path == "/api/auth/logout" {
+        return device_auth::handle_logout(request, query, shared).map(|()| None);
+    }
     let access = match access(&request, query, shared) {
         Ok(principal) => principal,
         Err(reason) => return refuse(request, reason).map(|()| None),
     };
+    if let Some(auth_route) = device_auth::parse_auth_route(path) {
+        return device_auth::respond_auth_route(request, auth_route, query, &access, shared)
+            .map(|()| None);
+    }
     if !access.can_mutate() && !matches!(request.method(), Method::Get | Method::Head) {
         return refuse_readonly_mutation(request).map(|()| None);
     }
@@ -1672,32 +1714,32 @@ fn handle_api_request(
         return respond_storage_read(request, path, query, shared).map(|()| None);
     }
     if let Some(agent_route) = parse_agent_route(path) {
-        return respond_agent_route(request, agent_route, query, access, shared).map(|()| None);
+        return respond_agent_route(request, agent_route, query, &access, shared).map(|()| None);
     }
     let Some((method, pattern, values)) = route(path) else {
         return static_file(request, &shared.web, path).map(|()| None);
     };
     let id = values.first().copied().unwrap_or_default();
     match pattern {
-        "/api/sessions/<id>/input" => return input(request, id, access, shared).map(|()| None),
-        "/api/sessions/<id>/key" => return key(request, id, access, shared).map(|()| None),
-        "/api/missions/<id>/resume" => return resume(request, id, access, shared).map(|()| None),
+        "/api/sessions/<id>/input" => return input(request, id, &access, shared).map(|()| None),
+        "/api/sessions/<id>/key" => return key(request, id, &access, shared).map(|()| None),
+        "/api/missions/<id>/resume" => return resume(request, id, &access, shared).map(|()| None),
         "/api/sessions/<id>/restart" => {
-            return moved(request, id, "restart", access, shared).map(|()| None);
+            return moved(request, id, "restart", &access, shared).map(|()| None);
         }
         "/api/sessions/<id>/reassign" => {
-            return moved(request, id, "reassign", access, shared).map(|()| None);
+            return moved(request, id, "reassign", &access, shared).map(|()| None);
         }
-        "/api/master/message" => return master_message(request, access, shared).map(|()| None),
-        "/api/stream" => return stream::stream(request, query, access, shared).map(|()| None),
+        "/api/master/message" => return master_message(request, &access, shared).map(|()| None),
+        "/api/stream" => return stream::stream(request, query, &access, shared).map(|()| None),
         "/api/approvals/<session_id>/act" => {
-            return approvals::act(request, id, access, shared).map(|()| None);
+            return approvals::act(request, id, &access, shared).map(|()| None);
         }
         "/api/features/scan" => {
-            return feature_scan_post(request, query, access, shared).map(|()| None);
+            return feature_scan_post(request, query, &access, shared).map(|()| None);
         }
         "/api/features/associate" => {
-            return feature_associate_post(request, query, access, shared).map(|()| None);
+            return feature_associate_post(request, query, &access, shared).map(|()| None);
         }
         _ => {}
     }
@@ -1737,10 +1779,7 @@ fn handle(request: Request, shared: &Shared) -> Result<(), String> {
         request
     } else {
         if !matches!(request.method(), Method::Get | Method::Head)
-            && matches!(
-                access(&request, query, shared),
-                Ok(AuthPrincipal::ReadOnlyViewer { .. })
-            )
+            && matches!(access(&request, query, shared), Ok(ref p) if !p.can_mutate())
         {
             return refuse_readonly_mutation(request);
         }
@@ -1923,7 +1962,7 @@ pub(super) fn parse_agent_route(path: &str) -> Option<AgentRoute> {
     parse_agent_queue_subroute(rest)
 }
 
-pub(in crate::serve) fn agent_visibility(access: AuthPrincipal) -> DiscoveryScope {
+pub(in crate::serve) fn agent_visibility(access: &AuthPrincipal) -> DiscoveryScope {
     if access.can_mutate() {
         DiscoveryScope::All
     } else {
@@ -2020,7 +2059,7 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
 
 fn agent_list_answer(
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<answers::Answer, (u16, String)> {
@@ -2038,7 +2077,7 @@ fn agent_list_answer(
 
 fn agent_snapshot_answer(
     address: &TerminalAddress,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<answers::Answer, (u16, String)> {
@@ -2077,7 +2116,7 @@ fn parse_agent_after_key_query(query: &str) -> Result<Option<String>, String> {
 fn agent_events_answer(
     address: &TerminalAddress,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> Result<answers::Answer, (u16, String)> {
@@ -2197,7 +2236,7 @@ fn respond_agent_route(
     request: Request,
     route: AgentRoute,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     match route {
@@ -2275,7 +2314,7 @@ fn respond_agent_route(
 fn respond_agent_events_sync(
     mut request: Request,
     address: &TerminalAddress,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2294,7 +2333,7 @@ fn respond_agent_events_sync(
 fn respond_agent_action(
     mut request: Request,
     address: &TerminalAddress,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2318,7 +2357,7 @@ fn respond_agent_queue_route(
     mut request: Request,
     route: AgentQueueRoute,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     match route {
@@ -2380,7 +2419,7 @@ fn respond_agent_queue_item(
     mut request: Request,
     address: &TerminalAddress,
     id: i64,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     match request.method() {
@@ -2432,7 +2471,7 @@ fn respond_agent_queue_item_post(
     address: &TerminalAddress,
     id: i64,
     action: AgentQueueItemPostAction,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2535,11 +2574,20 @@ pub(super) fn reader<'a>(path: &'a str, query: &'a str) -> Option<Read<'a>> {
 /// is required or an explicit credential failed, or 403 when a token-less
 /// server rejects a non-matching Host or cross-origin Origin.
 pub(super) fn refuse(request: Request, reason: AccessDenied) -> Result<(), String> {
+    let secure = device_auth::is_https_request(&request);
     let response = match reason {
         AccessDenied::Unauthorized => {
             let challenge =
                 Header::from_bytes("WWW-Authenticate", "Bearer").expect("static header is valid");
             json_response(401, &json!({ "error": "unauthorized" })).with_header(challenge)
+        }
+        AccessDenied::UnauthorizedInvalidCookie => {
+            let challenge =
+                Header::from_bytes("WWW-Authenticate", "Bearer").expect("static header is valid");
+            let clear = device_auth::build_clear_device_cookie_header(secure);
+            json_response(401, &json!({ "error": "unauthorized" }))
+                .with_header(challenge)
+                .with_header(clear)
         }
         AccessDenied::ForbiddenHostOrOrigin => json_response(
             403,
@@ -2575,7 +2623,7 @@ fn not_allowed(allow: &'static str) -> Response<std::io::Cursor<Vec<u8>>> {
 fn input(
     mut request: Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2613,13 +2661,30 @@ struct InputBody {
 /// the write in the refusals ("an input", "a key").
 fn authorize_mutation_request(
     request: &Request,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
     what: &str,
 ) -> Result<(), (u16, String)> {
     match access {
-        AuthPrincipal::AdminToken => Ok(()),
-        AuthPrincipal::ReadOnlyViewer { .. } => {
+        AuthPrincipal::AdminToken
+        | AuthPrincipal::DeviceOperator {
+            via_cookie: false, ..
+        } => Ok(()),
+        AuthPrincipal::DeviceOperator {
+            via_cookie: true, ..
+        } => {
+            if !device_auth::same_origin_any_scheme(
+                header(request, "Host"),
+                header(request, "Origin"),
+            ) {
+                return Err((
+                    403,
+                    format!("forbidden: {what} using a device cookie needs this page's own Origin"),
+                ));
+            }
+            Ok(())
+        }
+        AuthPrincipal::ReadOnlyViewer { .. } | AuthPrincipal::DeviceViewer { .. } => {
             Err((403, auth_token::READONLY_MUTATION_ERROR.to_string()))
         }
         AuthPrincipal::LocalOwner => {
@@ -2645,7 +2710,7 @@ fn authorize_mutation_request(
 
 fn optional_json_mutation_body(
     request: &mut Request,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
     what: &str,
 ) -> Result<Vec<u8>, (u16, String)> {
@@ -2669,7 +2734,7 @@ fn optional_json_mutation_body(
 
 fn write_body(
     request: &mut Request,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
     what: &str,
 ) -> Result<(Vec<u8>, Option<String>), (u16, String)> {
@@ -2712,7 +2777,7 @@ pub(super) fn idempotency(
 fn typed(
     request: &mut Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
     let (body, header_key) = write_body(request, access, shared, "an input")?;
@@ -2816,7 +2881,7 @@ fn apply_input_body_checked(
 fn key(
     mut request: Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2852,7 +2917,7 @@ struct KeyBody {
 fn pressed(
     request: &mut Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
     let (body, header_key) = write_body(request, access, shared, "a key")?;
@@ -2910,7 +2975,7 @@ fn moved(
     mut request: Request,
     id: &str,
     action: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -2952,7 +3017,7 @@ fn move_task(
     request: &mut Request,
     id: &str,
     action: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
     let what = if action == "restart" {
@@ -3030,7 +3095,7 @@ fn apply_move_body_checked(
 /// doc), or a probe of whether one would be taken.
 fn master_message(
     mut request: Request,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -3071,7 +3136,7 @@ struct MasterBody {
 /// never refused: the only 409 is a key another request used.
 fn messaged(
     request: &mut Request,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
     let (body, header_key) = write_body(request, access, shared, "a message")?;
@@ -3148,7 +3213,7 @@ fn apply_master_body_checked(
 fn resume(
     mut request: Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -3184,7 +3249,7 @@ struct ResumeBody {
 fn resumed(
     request: &mut Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), (u16, String)> {
     let (body, header_key) = write_body(request, access, shared, "a resume")?;
@@ -3623,7 +3688,7 @@ fn coverage_projects(missions: &Value) -> Value {
 fn feature_scan_post(
     mut request: Request,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -3632,8 +3697,28 @@ fn feature_scan_post(
             .map_err(|error| error.to_string());
     }
     match access {
-        AuthPrincipal::AdminToken => {}
-        AuthPrincipal::ReadOnlyViewer { .. } => return refuse_readonly_mutation(request),
+        AuthPrincipal::AdminToken
+        | AuthPrincipal::DeviceOperator {
+            via_cookie: false, ..
+        } => {}
+        AuthPrincipal::DeviceOperator {
+            via_cookie: true, ..
+        } => {
+            if !device_auth::same_origin_any_scheme(
+                header(&request, "Host"),
+                header(&request, "Origin"),
+            ) {
+                return request
+                    .respond(json_response(
+                        403,
+                        &json!({ "error": "forbidden: a scan using a device cookie needs this page's own Origin" }),
+                    ))
+                    .map_err(|error| error.to_string());
+            }
+        }
+        AuthPrincipal::ReadOnlyViewer { .. } | AuthPrincipal::DeviceViewer { .. } => {
+            return refuse_readonly_mutation(request);
+        }
         AuthPrincipal::LocalOwner => {
             if !same_origin(header(&request, "Host"), header(&request, "Origin")) {
                 return request
@@ -3675,7 +3760,7 @@ struct FeatureAssociateBody {
 fn feature_associate_post(
     mut request: Request,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -3710,7 +3795,7 @@ impl From<(u16, String)> for FeatureAssociateRefusal {
 fn feature_associate_checked(
     request: &mut Request,
     query: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(u16, Value), FeatureAssociateRefusal> {
     let (raw_body, _) = write_body(request, access, shared, "a feature association")?;
@@ -9245,6 +9330,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         };
         let worker = std::thread::spawn(move || {
             let request = server.recv().expect("request");
@@ -9326,6 +9413,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         });
         let slots = Slots::new(limit);
         let streams = Slots::new(stream::SSE_SLOTS);
@@ -9408,6 +9497,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         });
         let address = format!("127.0.0.1:{port}");
         let slots = Slots::new(4);
@@ -10208,6 +10299,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         });
         std::thread::spawn(move || serve_requests(&server, &shared, &slots, &streams));
         port
@@ -11946,6 +12039,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         };
         let url_for_worker = reader_url.to_string();
         let worker = std::thread::spawn(move || {
@@ -12287,6 +12382,8 @@ mod tests {
                 agent_socket: None,
                 local_open: false,
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+                device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+                test_devices: None,
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
             let server_for_loop = Arc::clone(&server);
@@ -12419,6 +12516,8 @@ mod tests {
                 agent_socket: None,
                 local_open: false,
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+                device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+                test_devices: None,
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
             let server_for_loop = Arc::clone(&server);
@@ -12821,6 +12920,8 @@ mod tests {
             agent_socket,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         });
         let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
         let server_for_loop = Arc::clone(&server);
@@ -14273,6 +14374,8 @@ mod tests {
             agent_socket: None,
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: None,
         };
         let raw_req = raw.replace("PORT", &port.to_string());
         let client_handle = std::thread::spawn(move || {
@@ -14943,5 +15046,233 @@ mod tests {
         }
         assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/"), None);
         assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/5/bogus"), None);
+    }
+
+    fn send_raw_http(port: u16, raw: &str) -> (u16, String, serde_json::Value) {
+        use std::io::{Read, Write};
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .write_all(raw.replace("PORT", &port.to_string()).as_bytes())
+            .expect("send");
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).expect("read");
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        (
+            status,
+            head.to_string(),
+            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    fn extract_set_cookie(head: &str, name: &str) -> Option<String> {
+        for line in head.lines() {
+            let trimmed = line.trim_end_matches('\r');
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.eq_ignore_ascii_case("Set-Cookie")
+            {
+                let prefix = format!("{name}=");
+                if let Some(after) = v.trim_start().strip_prefix(&prefix) {
+                    let val = after.split(';').next().unwrap_or("");
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn bind_operator_device_and_check_cookie(port: u16) -> (String, String) {
+        let bind_body = r#"{"label":"My iPad"}"#;
+        let (st, head, body) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: https://127.0.0.1:PORT\r\nAuthorization: Bearer master-secret\r\nX-Forwarded-Proto: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bind_body}",
+                bind_body.len()
+            ),
+        );
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(body["device"]["role"], "operator");
+        assert_eq!(body["device"]["label"], "My iPad");
+        assert_eq!(body["cookie_bound"], true);
+        let op_id = body["device"]["id"]
+            .as_str()
+            .expect("device id")
+            .to_string();
+        let op_tok = body["token"].as_str().expect("device token").to_string();
+        assert!(op_tok.starts_with("sd1."));
+        assert!(
+            head.contains("HttpOnly")
+                && head.contains("Max-Age=315360000")
+                && head.contains("; Secure")
+        );
+        assert_eq!(
+            extract_set_cookie(&head, "spawn_device_token").as_deref(),
+            Some(op_tok.as_str())
+        );
+
+        let (st, _, sess) = send_raw_http(
+            port,
+            &format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 200, "{sess}");
+        assert_eq!(sess["authenticated"], true);
+        assert_eq!(sess["role"], "operator");
+        assert_eq!(sess["can_mutate"], true);
+        assert_eq!(sess["cookie_bound"], true);
+        assert_eq!(sess["principal"], "device_operator");
+        assert_eq!(sess["device"]["id"], op_id);
+        (op_id, op_tok)
+    }
+
+    fn assert_viewer_rbac_and_revoke(port: u16, op_id: &str, op_tok: &str) {
+        let probe_body = r#"{"probe":true}"#;
+        let viewer_bind =
+            r#"{"label":"Guest Wall","role":"viewer","set_cookie":false,"mint_new":true}"#;
+        let (st, _, vbody) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{viewer_bind}",
+                viewer_bind.len()
+            ),
+        );
+        assert_eq!(st, 201, "{vbody}");
+        let v_tok = vbody["token"].as_str().expect("viewer token").to_string();
+
+        let (st, _, vsess) = send_raw_http(
+            port,
+            &format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer {v_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 200, "{vsess}");
+        assert_eq!(vsess["role"], "viewer");
+        assert_eq!(vsess["can_mutate"], false);
+
+        let (st, _, vpost) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer {v_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                probe_body.len()
+            ),
+        );
+        assert_eq!(
+            st, 403,
+            "DeviceViewer must get 403 on Master Control: {vpost}"
+        );
+
+        let (st, head, rbody) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/auth/devices/{op_id}/revoke HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 200, "{rbody}");
+        assert!(
+            head.contains("Max-Age=0"),
+            "self-revoke must clear cookie: {head}"
+        );
+
+        let (st, head, _) = send_raw_http(
+            port,
+            &format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 401);
+        assert!(
+            head.contains("Max-Age=0"),
+            "rejected cookie must be cleared: {head}"
+        );
+
+        let (st, _, _) = send_raw_http(
+            port,
+            &format!(
+                "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer {v_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 200);
+    }
+
+    #[test]
+    fn persistent_device_cookie_authorizes_master_message_enforces_csrf_and_revokes_cleanly() {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
+        let port = server.server_addr().to_ip().expect("ip").port();
+        let test_devices = Arc::new(super::device_auth::TestDeviceStore::new());
+        let shared = Arc::new(Shared {
+            web: std::env::temp_dir(),
+            token: Some("master-secret".to_string()),
+            port: Some(port),
+            hosts: server_hosts("127.0.0.1:0", port),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+            test_devices: Some(Arc::clone(&test_devices)),
+        });
+        let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
+        let srv_loop = Arc::clone(&server);
+        let srv_shared = Arc::clone(&shared);
+        let srv_streams = Arc::clone(&streams);
+        let handle = std::thread::spawn(move || {
+            super::serve_requests_with_queue(
+                &srv_loop,
+                &srv_shared,
+                MAX_IN_FLIGHT,
+                super::MAX_REQUEST_QUEUE,
+                &srv_streams,
+            )
+        });
+
+        let (op_id, op_tok) = bind_operator_device_and_check_cookie(port);
+
+        let probe_body = r#"{"probe":true}"#;
+        let (st, _, master_probe) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: https://127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                probe_body.len()
+            ),
+        );
+        assert_ne!(
+            st, 401,
+            "device operator cookie must authenticate: {master_probe}"
+        );
+        assert_ne!(
+            st, 403,
+            "device operator cookie with same-origin must pass RBAC/CSRF: {master_probe}"
+        );
+
+        let (st, _, csrf) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: https://evil.example.com\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                probe_body.len()
+            ),
+        );
+        assert_eq!(st, 403, "cross-origin cookie POST must fail CSRF: {csrf}");
+
+        assert_viewer_rbac_and_revoke(port, &op_id, &op_tok);
+
+        let (st, head, lbody) = send_raw_http(
+            port,
+            "POST /api/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nCookie: spawn_device_token=sd1.stale.bad\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200, "{lbody}");
+        assert_eq!(lbody["signed_out"], true);
+        assert!(
+            head.contains("Max-Age=0"),
+            "logout must clear cookie: {head}"
+        );
+
+        server.unblock();
+        let _ = handle.join();
     }
 }

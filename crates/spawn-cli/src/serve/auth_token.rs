@@ -1,14 +1,22 @@
-//! Stateless HMAC-SHA256 read-only viewer tokens (`sv1.<exp>.<sig>`) and
+//! Stateless HMAC-SHA256 read-only viewer tokens (`sv1.<exp>.<sig>`),
+//! persistent device tokens (`sd1.<device_id>.<secret>`), and
 //! closed [`AuthPrincipal`] authorization for `spawn serve`.
 
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+use spawn_postgres::{DeviceTokenRecord, DeviceTokenRole, validate_device_id};
 use zeroize::Zeroizing;
 
 /// Wire prefix identifying a short-lived read-only viewer token.
 pub(super) const VIEWER_TOKEN_PREFIX: &str = "sv1";
+
+/// Wire prefix identifying a persistent per-device credential.
+pub(super) const DEVICE_TOKEN_PREFIX: &str = "sd1";
 
 /// Domain separation label binding viewer subkeys strictly to `ReadOnlyViewer`.
 const VIEWER_SUBKEY_DOMAIN: &[u8] = b"spawn.serve.readonly-viewer.hmac-sha256.v1";
@@ -26,29 +34,107 @@ pub(super) const MAX_VIEWER_TTL_SECS: u64 = 24 * 60 * 60;
 pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
 
 /// Closed authorization principal resolved for every HTTP/SSE request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AuthPrincipal {
     /// Unauthenticated owner-authorized request from loopback (`SPAWN_SERVE_LOCAL_OPEN=1`),
     /// an allowed CIDR (`SPAWN_SERVE_OPEN_NETWORKS`), or a token-less loopback server.
     LocalOwner,
     /// Caller presenting the master admin `SPAWN_SERVE_TOKEN`.
     AdminToken,
+    /// Caller presenting a bound, unrevoked persistent operator device token (`sd1.`).
+    DeviceOperator {
+        device_id: String,
+        label: String,
+        via_cookie: bool,
+    },
+    /// Caller presenting a bound, unrevoked persistent read-only device token (`sd1.`).
+    DeviceViewer {
+        device_id: String,
+        label: String,
+        via_cookie: bool,
+    },
     /// Caller presenting a verified, unexpired read-only `sv1` viewer token.
     ReadOnlyViewer { expires_at_ms: i64 },
 }
 
 impl AuthPrincipal {
-    /// Only [`Self::LocalOwner`] and [`Self::AdminToken`] may issue state mutations.
-    pub(super) const fn can_mutate(self) -> bool {
-        matches!(self, Self::LocalOwner | Self::AdminToken)
+    /// Builds the appropriate device-bound [`AuthPrincipal`] from a persisted record.
+    pub(super) fn from_device_record(record: &DeviceTokenRecord, via_cookie: bool) -> Self {
+        match record.role {
+            DeviceTokenRole::Operator => Self::DeviceOperator {
+                device_id: record.id.clone(),
+                label: record.label.clone(),
+                via_cookie,
+            },
+            DeviceTokenRole::Viewer => Self::DeviceViewer {
+                device_id: record.id.clone(),
+                label: record.label.clone(),
+                via_cookie,
+            },
+        }
+    }
+
+    /// Only owner/admin/operator principals may issue state mutations (including Master Control).
+    pub(super) const fn can_mutate(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalOwner | Self::AdminToken | Self::DeviceOperator { .. }
+        )
     }
 
     /// Wall-clock Unix deadline in milliseconds beyond which an active `/api/stream`
-    /// connection for this principal must close (`None` for unbounded principals).
-    pub(super) const fn stream_expires_at_ms(self) -> Option<i64> {
+    /// connection for this principal must close (`None` for persistent/unbounded principals).
+    pub(super) const fn stream_expires_at_ms(&self) -> Option<i64> {
         match self {
-            Self::LocalOwner | Self::AdminToken => None,
-            Self::ReadOnlyViewer { expires_at_ms } => Some(expires_at_ms),
+            Self::LocalOwner
+            | Self::AdminToken
+            | Self::DeviceOperator { .. }
+            | Self::DeviceViewer { .. } => None,
+            Self::ReadOnlyViewer { expires_at_ms } => Some(*expires_at_ms),
+        }
+    }
+
+    /// Returns true when the credential arrived via the `HttpOnly` device cookie (requires CSRF origin check on mutations).
+    pub(super) const fn is_cookie_auth(&self) -> bool {
+        matches!(
+            self,
+            Self::DeviceOperator {
+                via_cookie: true,
+                ..
+            } | Self::DeviceViewer {
+                via_cookie: true,
+                ..
+            }
+        )
+    }
+
+    /// Returns the bound device ID when authenticated via a `sd1.` device credential.
+    pub(super) fn device_id(&self) -> Option<&str> {
+        match self {
+            Self::DeviceOperator { device_id, .. } | Self::DeviceViewer { device_id, .. } => {
+                Some(device_id.as_str())
+            }
+            Self::LocalOwner | Self::AdminToken | Self::ReadOnlyViewer { .. } => None,
+        }
+    }
+
+    /// Returns `"operator"` or `"viewer"`.
+    pub(super) const fn role_name(&self) -> &'static str {
+        if self.can_mutate() {
+            "operator"
+        } else {
+            "viewer"
+        }
+    }
+
+    /// Stable machine-readable principal kind name for `/api/auth/session`.
+    pub(super) const fn principal_name(&self) -> &'static str {
+        match self {
+            Self::LocalOwner => "local_owner",
+            Self::AdminToken => "admin_token",
+            Self::DeviceOperator { .. } => "device_operator",
+            Self::DeviceViewer { .. } => "device_viewer",
+            Self::ReadOnlyViewer { .. } => "readonly_viewer",
         }
     }
 }
@@ -231,6 +317,7 @@ pub(super) fn verify_viewer_token(
 
 /// Authenticate an explicit bearer or `?token=` credential against `master_token`.
 /// Rejects everything except the exact `AdminToken` or a valid unexpired `sv1` token.
+/// Device tokens (`sd1.*`) require store verification and are checked separately in `serve::access`.
 pub(super) fn authenticate_bearer(
     candidate: &str,
     master_token: &str,
@@ -241,6 +328,58 @@ pub(super) fn authenticate_bearer(
     }
     let now = now_secs?;
     verify_viewer_token(candidate, master_token, now).ok()
+}
+
+/// Computes lowercase hex SHA-256 of a raw device credential for database lookup/storage.
+pub(super) fn hash_device_token(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Validates syntactic well-formedness of a `sd1.<device_id>.<32B_b64url>` credential.
+pub(super) fn is_device_token_format(candidate: &str) -> bool {
+    let mut parts = candidate.split('.');
+    let (Some(prefix), Some(device_id), Some(secret), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if prefix != DEVICE_TOKEN_PREFIX || validate_device_id(device_id).is_err() {
+        return false;
+    }
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(secret) else {
+        return false;
+    };
+    bytes.len() == 32 && URL_SAFE_NO_PAD.encode(&bytes) == secret
+}
+
+/// Mints a fresh persistent random device token (`sd1.<dev_id>.<secret>`), returning
+/// `(device_id, raw_token_zeroizing, sha256_hex_hash)`.
+pub(super) fn mint_device_token() -> Result<(String, Zeroizing<String>, String), String> {
+    let rng = SystemRandom::new();
+    let mut id_bytes = [0_u8; 8];
+    rng.fill(&mut id_bytes)
+        .map_err(|_| "system randomness unavailable for device id".to_string())?;
+    let mut secret_bytes = Zeroizing::new([0_u8; 32]);
+    rng.fill(&mut secret_bytes[..])
+        .map_err(|_| "system randomness unavailable for device secret".to_string())?;
+
+    let mut device_id = String::with_capacity(20);
+    device_id.push_str("dev_");
+    for byte in id_bytes {
+        let _ = write!(device_id, "{byte:02x}");
+    }
+    let secret_b64 = Zeroizing::new(URL_SAFE_NO_PAD.encode(&secret_bytes[..]));
+    let raw_token = Zeroizing::new(format!(
+        "{DEVICE_TOKEN_PREFIX}.{device_id}.{}",
+        &*secret_b64
+    ));
+    let hash_hex = hash_device_token(&raw_token);
+    Ok((device_id, raw_token, hash_hex))
 }
 
 #[cfg(test)]
@@ -384,7 +523,7 @@ mod tests {
         // authenticate_bearer principal separation & RBAC.
         let admin = authenticate_bearer(MASTER, MASTER, Some(NOW));
         assert_eq!(admin, Some(AuthPrincipal::AdminToken));
-        assert!(admin.is_some_and(AuthPrincipal::can_mutate));
+        assert!(admin.as_ref().is_some_and(AuthPrincipal::can_mutate));
         assert_eq!(AuthPrincipal::LocalOwner.stream_expires_at_ms(), None);
         assert_eq!(AuthPrincipal::AdminToken.stream_expires_at_ms(), None);
 
@@ -395,15 +534,62 @@ mod tests {
                 expires_at_ms: exp_ms
             })
         );
-        assert!(!viewer.is_some_and(AuthPrincipal::can_mutate));
+        assert!(!viewer.as_ref().is_some_and(AuthPrincipal::can_mutate));
         assert_eq!(
-            viewer.and_then(AuthPrincipal::stream_expires_at_ms),
+            viewer
+                .as_ref()
+                .and_then(AuthPrincipal::stream_expires_at_ms),
             Some(exp_ms)
         );
 
         assert_eq!(authenticate_bearer(&tok, MASTER, Some(NOW + 3_600)), None);
         assert_eq!(authenticate_bearer(&tok, MASTER, None), None);
         assert_eq!(authenticate_bearer(&tampered_exp, MASTER, Some(NOW)), None);
+    }
+
+    #[test]
+    fn device_token_mint_format_hash_and_principal_capabilities() {
+        let (dev_id, raw, hash_hex) = super::mint_device_token().expect("mint device token");
+        assert!(raw.starts_with("sd1.dev_"));
+        assert!(super::is_device_token_format(&raw));
+        assert_eq!(hash_hex.len(), 64);
+        assert_eq!(super::hash_device_token(&raw), hash_hex);
+
+        for bad in [
+            "",
+            "sv1.1795838000.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sd1.bad_id.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sd1.dev_0123456789abcdef.short",
+            &format!("sd1.{dev_id}.bad!"),
+        ] {
+            assert!(
+                !super::is_device_token_format(bad),
+                "{bad:?} must fail closed"
+            );
+        }
+
+        let op = AuthPrincipal::DeviceOperator {
+            device_id: dev_id.clone(),
+            label: "iPad".to_string(),
+            via_cookie: true,
+        };
+        assert!(op.can_mutate());
+        assert!(op.is_cookie_auth());
+        assert_eq!(op.stream_expires_at_ms(), None);
+        assert_eq!(op.device_id(), Some(dev_id.as_str()));
+        assert_eq!(op.role_name(), "operator");
+        assert_eq!(op.principal_name(), "device_operator");
+
+        let vw = AuthPrincipal::DeviceViewer {
+            device_id: dev_id.clone(),
+            label: "Display".to_string(),
+            via_cookie: false,
+        };
+        assert!(!vw.can_mutate());
+        assert!(!vw.is_cookie_auth());
+        assert_eq!(vw.stream_expires_at_ms(), None);
+        assert_eq!(vw.role_name(), "viewer");
+        assert_eq!(vw.principal_name(), "device_viewer");
     }
 
     #[test]

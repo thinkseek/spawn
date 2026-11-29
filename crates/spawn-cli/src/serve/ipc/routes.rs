@@ -426,7 +426,7 @@ fn handle_agent_ipc_route(
             }
             ipc_agent_answer_response(
                 req,
-                serve::agent_list_answer(&req.query, access, agent_socket, &discovery_env),
+                serve::agent_list_answer(&req.query, &access, agent_socket, &discovery_env),
             )
         }
         serve::AgentRoute::Snapshot { address } => {
@@ -435,7 +435,7 @@ fn handle_agent_ipc_route(
             }
             ipc_agent_answer_response(
                 req,
-                serve::agent_snapshot_answer(&address, access, agent_socket, &discovery_env),
+                serve::agent_snapshot_answer(&address, &access, agent_socket, &discovery_env),
             )
         }
         serve::AgentRoute::Events { address } => {
@@ -447,7 +447,7 @@ fn handle_agent_ipc_route(
                 serve::agent_events_answer(
                     &address,
                     &req.query,
-                    access,
+                    &access,
                     agent_socket,
                     &discovery_env,
                 ),
@@ -484,7 +484,7 @@ fn handle_agent_ipc_route(
             ))
         }
         serve::AgentRoute::Queue(queue_route) => {
-            handle_agent_ipc_queue_route(queue_route, req, state, access, &discovery_env)
+            handle_agent_ipc_queue_route(queue_route, req, state, &access, &discovery_env)
         }
     }
 }
@@ -493,7 +493,7 @@ fn handle_agent_ipc_queue_route(
     route: serve::AgentQueueRoute,
     req: &IpcRequest,
     state: &IpcState,
-    access: serve::auth_token::AuthPrincipal,
+    access: &serve::auth_token::AuthPrincipal,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> IpcResponse {
     if !matches!(req.method.as_str(), "GET" | "HEAD") && req.body.len() > 16 * 1024 {
@@ -548,7 +548,7 @@ fn handle_agent_ipc_queue_item(
     id: i64,
     req: &IpcRequest,
     state: &IpcState,
-    access: serve::auth_token::AuthPrincipal,
+    access: &serve::auth_token::AuthPrincipal,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
 ) -> IpcResponse {
     let target = ipc_queue_target(address, state, discovery_env);
