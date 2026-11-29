@@ -17,8 +17,10 @@ import {
   buildQueueDispatchRequest,
   buildSendKeysAction,
   buildSendTextAction,
+  capabilitiesOfLatestSnapshot,
   classifyAgentHttpError,
   computeReorderTargetBeforeId,
+  createActionChain,
   DEFAULT_QUEUE_LEASE_MS,
   defaultSendPolicyMode,
   deleteAgentQueueItemWithFetch,
@@ -29,9 +31,11 @@ import {
   describeQueueStatus,
   describeSessionDiscovery,
   DIRECT_KEY_QUEUE_MAX,
-  DIRECT_KEY_TEXT_MAX_BYTES,
+  describeDirectKeyNotice,
+  directKeyboardSupport,
   directKeyFromEvent,
   directKeyToAction,
+  dispatchSerializedAction,
   drainDirectKeyQueue,
   EMPTY_DIRECT_KEY_QUEUE,
   enqueueDirectKey,
@@ -47,6 +51,7 @@ import {
   formatTokenCount,
   generateQueueIdempotencyKey,
   isQueueStatusOpen,
+  isStaleSnapshotFetch,
   isValidScreenGuard,
   MAX_QUEUE_KEY_BYTES,
   MAX_QUEUE_TEXT_BYTES,
@@ -82,7 +87,7 @@ import {
   reduceSnapshot,
   resetDirectKeyQueue,
   snapshotFromState,
-  takeDirectKey,
+  takeDirectKeyBatch,
   validateAfterKey,
   validateQueueItemId,
   validateQueueKey,
@@ -100,9 +105,12 @@ import {
   type AgentResponseLike,
   type AgentsListResponse,
   type ActionCapabilities,
+  type DirectKeyBatch,
   type DirectKeyDrainStop,
   type DirectKeyInput,
+  type DirectKeyNotice,
   type DirectKeyQueue,
+  type LatestSnapshot,
   type TuiAction,
   type DiscoveredTerminal,
   type EventsSyncState,
@@ -1803,8 +1811,12 @@ test("directKeyFromEvent leaves IME, Alt/Meta and modifier-only events to the br
     { key: "x", altKey: true },
     { key: "Shift" },
     { key: "Control" },
-    { key: "F5" },
+    { key: "CapsLock" },
     { key: "Dead" },
+    { key: "Process" },
+    { key: "Unidentified" },
+    { key: "AudioVolumeUp" },
+    { key: "F13" },
   ]) {
     assert.equal(directKeyFromEvent(ev), null, JSON.stringify(ev));
   }
@@ -1814,7 +1826,7 @@ test("directKeyFromEvent never forwards a shifted named key as its unshifted sel
   // Shift+Tab stays the browser's: it is the way back out of the viewport.
   assert.equal(directKeyFromEvent({ key: "Tab", shiftKey: true }), null);
 
-  const named = [
+  const named: Array<[string, string]> = [
     ["Enter", "enter"],
     ["Tab", "tab"],
     ["Backspace", "backspace"],
@@ -1828,7 +1840,10 @@ test("directKeyFromEvent never forwards a shifted named key as its unshifted sel
     ["ArrowDown", "down"],
     ["ArrowLeft", "left"],
     ["ArrowRight", "right"],
-  ] as const;
+    [" ", "space"],
+    ...Array.from({ length: 12 }, (_, i): [string, string] => [`F${i + 1}`, `f${i + 1}`]),
+  ];
+  assert.equal(named.length, 26);
   for (const [domKey, key] of named) {
     assert.deepEqual(directKeyFromEvent({ key: domKey }), { kind: "send_key", key }, domKey);
     assert.equal(directKeyFromEvent({ key: domKey, shiftKey: true }), null, `Shift+${domKey}`);
@@ -1836,15 +1851,9 @@ test("directKeyFromEvent never forwards a shifted named key as its unshifted sel
     assert.equal(normalizeKeyChord(key), key, key);
   }
 
-  // Shift on a printable key is already in the character, so nothing is lost.
-  assert.deepEqual(directKeyFromEvent({ key: "A", shiftKey: true }), {
-    kind: "send_text",
-    text: "A",
-  });
-  assert.deepEqual(directKeyFromEvent({ key: " ", shiftKey: true }), {
-    kind: "send_text",
-    text: " ",
-  });
+  // A name that is no key at all is not looked up on Object.prototype.
+  assert.equal(directKeyFromEvent({ key: "constructor" }), null);
+  assert.equal(directKeyFromEvent({ key: "toString" }), null);
 });
 
 test("directKeyFromEvent: Escape leaves Direct Keyboard instead of reaching the agent", () => {
@@ -1881,111 +1890,199 @@ test("directKeyFromEvent keeps browser copy, paste and Ctrl+Shift shortcuts inta
   assert.equal(directKeyFromEvent({ key: "v", ctrlKey: true, metaKey: true }), null);
 
   // Other Ctrl chords still reach the terminal; unsupported ones are left alone.
-  for (const letter of ["d", "z", "l"]) {
-    assert.deepEqual(directKeyFromEvent({ key: letter, ctrlKey: true }), {
-      kind: "send_key",
-      key: `ctrl+${letter}`,
-    });
+  for (const key of ["d", "z", "l", "[", "\\", "7"]) {
+    const chord = `ctrl+${key}`;
+    assert.deepEqual(directKeyFromEvent({ key, ctrlKey: true }), { kind: "send_key", key: chord });
+    assert.equal(normalizeKeyChord(chord), chord);
   }
-  assert.equal(directKeyFromEvent({ key: "ArrowUp", ctrlKey: true }), null);
+  for (const key of ["ArrowUp", " ", "+", "!", "字"]) {
+    assert.equal(directKeyFromEvent({ key, ctrlKey: true }), null, `Ctrl+${key}`);
+  }
 });
 
-test("directKeyFromEvent counts code points, so a non-BMP key is one send_text", () => {
-  assert.equal("🚀".length, 2);
-  assert.deepEqual(directKeyFromEvent({ key: "🚀" }), { kind: "send_text", text: "🚀" });
-  assert.deepEqual(directKeyFromEvent({ key: "字" }), { kind: "send_text", text: "字" });
-  assert.deepEqual(directKeyFromEvent({ key: "a" }), { kind: "send_text", text: "a" });
-  assert.deepEqual(directKeyFromEvent({ key: " " }), { kind: "send_text", text: " " });
-  // Named keys longer than one code point are not text.
-  assert.equal(directKeyFromEvent({ key: "Unidentified" }), null);
-  assert.equal(directKeyFromEvent({ key: "AudioVolumeUp" }), null);
+/** Every printable ASCII character, U+0020 to U+007E. */
+const PRINTABLE_ASCII = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCharCode(0x20 + i));
+
+test("directKeyFromEvent turns printable keys into key chords and never into text", () => {
+  const punctuation = ["`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/"];
+  const sent: string[] = [];
+  const unsupported: string[] = [];
+  for (const ch of PRINTABLE_ASCII) {
+    const decision = directKeyFromEvent({ key: ch });
+    assert.ok(decision !== null, JSON.stringify(ch));
+    assert.ok(
+      decision.kind === "send_key" || decision.kind === "unsupported",
+      `${JSON.stringify(ch)} is a key chord or nothing, never text`,
+    );
+    if (decision.kind === "unsupported") {
+      assert.equal(decision.key, ch);
+      unsupported.push(ch);
+      continue;
+    }
+    if (decision.kind !== "send_key") continue;
+    sent.push(ch);
+    // Every chord is one `normalizeKeyChord` and `KeyChord::parse` take as is.
+    assert.equal(normalizeKeyChord(decision.key), decision.key, JSON.stringify(ch));
+    if (ch === " ") assert.equal(decision.key, "space");
+    else if (/^[A-Z]$/.test(ch)) assert.equal(decision.key, `shift+${ch.toLowerCase()}`);
+    else assert.equal(decision.key, ch);
+  }
+  assert.equal(sent.length, 1 + 26 + 26 + 10 + punctuation.length);
+  for (const ch of punctuation) assert.ok(sent.includes(ch), JSON.stringify(ch));
+  assert.deepEqual(unsupported.sort(), Array.from("!\"#$%&()*+:<>?@^_{|}~").sort());
+
+  // A backslash is one spelling end to end: the key itself, which the server's
+  // `KeyCode::from_token` reads as the same key as `backslash`.
+  assert.deepEqual(directKeyFromEvent({ key: "\\" }), { kind: "send_key", key: "\\" });
+  assert.equal(normalizeKeyChord("backslash"), "\\");
+  assert.equal(normalizeKeyChord("\\"), "\\");
+
+  // The character decides, because it already carries Shift and CapsLock.
+  assert.deepEqual(directKeyFromEvent({ key: "A", shiftKey: true }), {
+    kind: "send_key",
+    key: "shift+a",
+  });
+  assert.deepEqual(directKeyFromEvent({ key: "A" }), { kind: "send_key", key: "shift+a" });
+  assert.deepEqual(directKeyFromEvent({ key: "a", shiftKey: true }), { kind: "send_key", key: "a" });
+  assert.deepEqual(directKeyFromEvent({ key: "1", shiftKey: true }), { kind: "send_key", key: "1" });
+
+  // Shifted punctuation and anything outside ASCII has no VT chord: captured,
+  // reported, and never sent as text (send_text would press Enter after it).
+  for (const ch of Array.from("!@#$%^&*()_+{}|:\"<>?~")) {
+    assert.deepEqual(
+      directKeyFromEvent({ key: ch, shiftKey: true }),
+      { kind: "unsupported", key: ch },
+      ch,
+    );
+  }
+  assert.equal("🚀".length, 2, "one code point, two UTF-16 units");
+  for (const ch of ["🚀", "字", "é", "ß", "Ω", "¥"]) {
+    assert.deepEqual(directKeyFromEvent({ key: ch }), { kind: "unsupported", key: ch }, ch);
+  }
 });
 
-test("directKeyToAction binds inputs to the current guard, or falls back on PlainTextOnly", () => {
-  const styled = styledSnapshotFixture("t1", "0xaaaa111122223333");
-  const styledCaps = evaluateActionCapabilities(
-    { kind: "operator" },
+test("Direct Keyboard chords are exactly the keys spawn-core's KeyChord accepts", () => {
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+
+  // SendText pastes and submits; that is why Direct Keyboard has no text input.
+  assert.match(tui, /\/\/\/ Submit pasted text \+ Enter, governed strictly by \[`SendPolicy`\]\.\s+SendText \{/);
+
+  const body = /fn is_supported_key_char\(ch: char\) -> bool \{([\s\S]*?)\n\}/.exec(tui);
+  assert.ok(body, "is_supported_key_char located");
+  assert.ok(body[1].includes("ch.is_ascii_lowercase()") && body[1].includes("ch.is_ascii_digit()"));
+  const rustPunctuation = Array.from(body[1].matchAll(/'(\\.|[^'\\])'/g), (m) =>
+    m[1].startsWith("\\") ? m[1].slice(1) : m[1],
+  ).sort();
+  const webPunctuation = PRINTABLE_ASCII.filter((ch) => {
+    const decision = directKeyFromEvent({ key: ch });
+    return decision?.kind === "send_key" && !/^[A-Za-z0-9 ]$/.test(ch);
+  }).sort();
+  assert.deepEqual(webPunctuation, rustPunctuation);
+
+  // Every named token Direct Keyboard emits is a `KeyCode::from_token` arm.
+  for (const token of [
+    "enter",
+    "tab",
+    "backspace",
+    "space",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+    "backslash",
+  ]) {
+    assert.ok(tui.includes(`"${token}"`), token);
+  }
+  for (let n = 1; n <= 12; n += 1) {
+    assert.ok(tui.includes(`"f${n}" => Some(Self::F${n})`), `f${n}`);
+  }
+});
+
+function capsFor(snapshot: TuiSnapshot, role: SessionRole = { kind: "operator" }): ActionCapabilities {
+  return evaluateActionCapabilities(
+    role,
     false,
-    { kind: "ready", address: "t1", snapshot: styled, capturedAtMs: 1_000 },
-    "t1",
+    { kind: "ready", address: snapshot.address, snapshot, capturedAtMs: 1_000 },
+    snapshot.address,
   );
+}
 
-  assert.deepEqual(directKeyToAction({ kind: "interrupt" }, styledCaps), {
+const keys = (...chords: string[]): DirectKeyBatch => ({ kind: "send_keys", keys: chords });
+const namedKey = (key: string): DirectKeyInput => ({ kind: "send_key", key });
+const INTERRUPT = { kind: "interrupt" } as const;
+
+test("directKeyToAction sends guarded send_keys or an interrupt, and fails closed on PlainTextOnly", () => {
+  const styledCaps = capsFor(styledSnapshotFixture("t1", "0xaaaa111122223333"));
+  assert.equal(directKeyboardSupport(styledCaps), "keys");
+
+  assert.deepEqual(directKeyToAction(INTERRUPT, styledCaps), {
     ok: true,
     action: { action: "interrupt", timeout_ms: 5_000 },
   });
-  assert.deepEqual(directKeyToAction({ kind: "send_key", key: "enter" }, styledCaps), {
+  assert.deepEqual(directKeyToAction(keys("enter"), styledCaps), {
     ok: true,
     action: { action: "send_keys", keys: ["enter"], expected_guard: "0xaaaa111122223333" },
   });
-  assert.deepEqual(directKeyToAction({ kind: "send_key", key: "ctrl+d" }, styledCaps), {
-    ok: true,
-    action: { action: "send_keys", keys: ["ctrl+d"], expected_guard: "0xaaaa111122223333" },
-  });
-  assert.deepEqual(directKeyToAction({ kind: "send_text", text: "ls 🚀" }, styledCaps), {
+  // Keys typed in a row are one request against one guard.
+  assert.deepEqual(directKeyToAction(keys("l", "s", "space", "shift+a", "ctrl+d", "enter"), styledCaps), {
     ok: true,
     action: {
-      action: "send_text",
-      text: "ls 🚀",
-      policy: { kind: "only_if", expected_guard: "0xaaaa111122223333" },
+      action: "send_keys",
+      keys: ["l", "s", "space", "shift+a", "ctrl+d", "enter"],
+      expected_guard: "0xaaaa111122223333",
     },
   });
+  // A chord the server would reject never leaves the browser.
+  assert.equal(directKeyToAction(keys("a", "!"), styledCaps).ok, false);
 
-  // The same input binds to whichever guard is current when it is sent.
-  const later = evaluateActionCapabilities(
-    { kind: "operator" },
-    false,
-    {
-      kind: "ready",
-      address: "t1",
-      snapshot: styledSnapshotFixture("t1", "0xbbbb111122223333"),
-      capturedAtMs: 2_000,
-    },
-    "t1",
-  );
-  assert.deepEqual(directKeyToAction({ kind: "send_key", key: "enter" }, later), {
+  // The same batch binds to whichever guard is current when it is sent.
+  const later = capsFor(styledSnapshotFixture("t1", "0xbbbb111122223333"));
+  assert.deepEqual(directKeyToAction(keys("enter"), later), {
     ok: true,
     action: { action: "send_keys", keys: ["enter"], expected_guard: "0xbbbb111122223333" },
   });
 
-  // PlainTextOnly: Enter and text go out as when_unblocked text; other keys fail closed.
-  const plainCaps = evaluateActionCapabilities(
-    { kind: "operator" },
-    false,
-    {
-      kind: "ready",
-      address: "n252/t7",
-      snapshot: plainTextSnapshotFixture("n252/t7"),
-      capturedAtMs: 1_000,
-    },
-    "n252/t7",
-  );
-  assert.deepEqual(directKeyToAction({ kind: "send_key", key: "enter" }, plainCaps), {
+  // PlainTextOnly: every key fails closed, Enter included. Nothing is turned
+  // into send_text and nothing goes out unguarded; only the interrupt works.
+  const plainCaps = capsFor(plainTextSnapshotFixture("n252/t7"));
+  assert.equal(directKeyboardSupport(plainCaps), "interrupt_only");
+  for (const batch of [keys("enter"), keys("up"), keys("a"), keys("space"), keys("a", "enter")]) {
+    const refused = directKeyToAction(batch, plainCaps);
+    assert.equal(refused.ok, false, JSON.stringify(batch));
+    if (!refused.ok) assert.ok(refused.message.includes("PlainTextOnly"));
+  }
+  assert.deepEqual(directKeyToAction(INTERRUPT, plainCaps), {
     ok: true,
-    action: { action: "send_text", text: "\n", policy: { kind: "when_unblocked" } },
+    action: { action: "interrupt", timeout_ms: 5_000 },
   });
-  assert.deepEqual(directKeyToAction({ kind: "send_text", text: "x y" }, plainCaps), {
-    ok: true,
-    action: { action: "send_text", text: "x y", policy: { kind: "when_unblocked" } },
-  });
-  assert.equal(directKeyToAction({ kind: "send_key", key: "up" }, plainCaps).ok, false);
-  assert.equal(directKeyToAction({ kind: "interrupt" }, plainCaps).ok, true);
 
-  // ReadOnlyViewer fails closed for every input kind, with a reason to show.
-  const roCaps = evaluateActionCapabilities(
-    { kind: "viewer", expiresAtMs: 9_999_999_999_999 },
-    false,
-    { kind: "ready", address: "t1", snapshot: styled, capturedAtMs: 1_000 },
-    "t1",
-  );
-  for (const input of [
-    { kind: "interrupt" },
-    { kind: "send_key", key: "enter" },
-    { kind: "send_text", text: "a" },
-  ] as const) {
-    const blocked = directKeyToAction(input, roCaps);
-    assert.equal(blocked.ok, false, input.kind);
-    if (!blocked.ok) assert.ok(blocked.message.length > 0);
+  // ReadOnlyViewer and an exited terminal fail closed for every kind, with a reason.
+  const exited = styledSnapshotFixture("t1");
+  exited.live_state = { state: "exited" } as TuiSnapshot["live_state"];
+  for (const caps of [
+    capsFor(styledSnapshotFixture("t1"), { kind: "viewer", expiresAtMs: 9_999_999_999_999 }),
+    capsFor(exited),
+  ]) {
+    assert.equal(directKeyboardSupport(caps), "none");
+    for (const batch of [INTERRUPT, keys("enter")]) {
+      const blocked = directKeyToAction(batch, caps);
+      assert.equal(blocked.ok, false, batch.kind);
+      if (!blocked.ok) assert.ok(blocked.message.length > 0);
+    }
+  }
+
+  // Whatever the screen, a Direct Keyboard action is never send_text.
+  for (const caps of [styledCaps, later, plainCaps]) {
+    for (const batch of [INTERRUPT, keys("enter"), keys("a", "b")]) {
+      const built = directKeyToAction(batch, caps);
+      if (built.ok) assert.ok(["send_keys", "interrupt"].includes(built.action.action));
+    }
   }
 });
 
@@ -2004,101 +2101,63 @@ function enqueueAll(
   return queue;
 }
 
-/** Drain the queue for `address` one entry at a time, as the view does. */
-function drainAll(start: DirectKeyQueue, address: string): DirectKeyInput[] {
-  const out: DirectKeyInput[] = [];
+/** Drain the queue for `address` one batch at a time, as the view does. */
+function drainAll(start: DirectKeyQueue, address: string): DirectKeyBatch[] {
+  const out: DirectKeyBatch[] = [];
   let queue = start;
   for (;;) {
-    const taken = takeDirectKey(queue, address);
+    const taken = takeDirectKeyBatch(queue, address);
     queue = taken.queue;
     if (!taken.next) return out;
     assert.equal(taken.next.address, address);
-    out.push(taken.next.input);
+    out.push(taken.next.batch);
   }
 }
 
-const textKey = (text: string): DirectKeyInput => ({ kind: "send_text", text });
-const namedKey = (key: string): DirectKeyInput => ({ kind: "send_key", key });
-
-test("direct key queue drains one entry at a time in strict FIFO order", () => {
+test("direct key queue leaves in FIFO batches: keys in a row together, an interrupt alone", () => {
   const typed: DirectKeyInput[] = [
     namedKey("up"),
     namedKey("up"),
-    { kind: "interrupt" },
+    INTERRUPT,
     namedKey("enter"),
-    { kind: "interrupt" },
+    INTERRUPT,
+    INTERRUPT,
     namedKey("tab"),
+    namedKey("shift+a"),
+    namedKey("space"),
   ];
   const queue = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", typed);
   assert.equal(queue.address, "t1");
-  assert.equal(queue.pending.length, typed.length);
+  assert.deepEqual(queue.pending, typed, "the queue holds keystrokes, one entry each");
 
-  const first = takeDirectKey(queue, "t1");
-  assert.deepEqual(first.next, { address: "t1", input: namedKey("up") });
-  assert.equal(first.queue.pending.length, typed.length - 1);
+  const first = takeDirectKeyBatch(queue, "t1");
+  assert.deepEqual(first.next, { address: "t1", batch: keys("up", "up") });
+  assert.equal(first.queue.pending.length, typed.length - 2);
   assert.equal(first.queue.generation, queue.generation, "taking is not a reset");
 
-  assert.deepEqual(drainAll(queue, "t1"), typed);
-  assert.deepEqual(takeDirectKey(EMPTY_DIRECT_KEY_QUEUE, "t1"), {
+  assert.deepEqual(drainAll(queue, "t1"), [
+    keys("up", "up"),
+    INTERRUPT,
+    keys("enter"),
+    INTERRUPT,
+    INTERRUPT,
+    keys("tab", "shift+a", "space"),
+  ]);
+  assert.deepEqual(takeDirectKeyBatch(EMPTY_DIRECT_KEY_QUEUE, "t1"), {
     queue: EMPTY_DIRECT_KEY_QUEUE,
     next: null,
   });
+
+  // A key typed after a batch was taken starts the next request: what was
+  // taken is already on the wire.
+  let live = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [namedKey("a")]);
+  const inFlight = takeDirectKeyBatch(live, "t1");
+  assert.deepEqual(inFlight.next?.batch, keys("a"));
+  live = enqueueAll(inFlight.queue, "t1", [namedKey("b"), namedKey("c")]);
+  assert.deepEqual(drainAll(live, "t1"), [keys("b", "c")]);
 });
 
-test("direct key queue coalesces adjacent send_text but never across a key or interrupt", () => {
-  const queue = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [
-    textKey("l"),
-    textKey("s"),
-    textKey(" "),
-    textKey("🚀"),
-    namedKey("enter"),
-    textKey("y"),
-    textKey("e"),
-    { kind: "interrupt" },
-    textKey("s"),
-    namedKey("tab"),
-    namedKey("tab"),
-  ]);
-  assert.deepEqual(drainAll(queue, "t1"), [
-    textKey("ls 🚀"),
-    namedKey("enter"),
-    textKey("ye"),
-    { kind: "interrupt" },
-    textKey("s"),
-    namedKey("tab"),
-    namedKey("tab"),
-  ]);
-
-  // Text typed after an entry was taken starts a new request: what was taken is
-  // already on the wire.
-  let live = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [textKey("a")]);
-  const inFlight = takeDirectKey(live, "t1");
-  assert.deepEqual(inFlight.next?.input, textKey("a"));
-  live = enqueueAll(inFlight.queue, "t1", [textKey("b"), textKey("c")]);
-  assert.deepEqual(drainAll(live, "t1"), [textKey("bc")]);
-});
-
-test("direct key queue caps one coalesced send_text at the server's text limit", () => {
-  assert.equal(DIRECT_KEY_TEXT_MAX_BYTES, 8 * 1024);
-  let queue = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [
-    textKey("a".repeat(DIRECT_KEY_TEXT_MAX_BYTES - 4)),
-    textKey("🚀"), // 4 UTF-8 bytes: fits exactly
-  ]);
-  assert.equal(queue.pending.length, 1);
-  queue = enqueueAll(queue, "t1", [textKey("b")]);
-  assert.equal(queue.pending.length, 2, "an over-limit merge starts a new entry");
-  const drained = drainAll(queue, "t1");
-  assert.equal(drained.length, 2);
-  for (const input of drained) {
-    assert.ok(
-      input.kind === "send_text" &&
-        new TextEncoder().encode(input.text).length <= DIRECT_KEY_TEXT_MAX_BYTES,
-    );
-  }
-  assert.deepEqual(drained[1], textKey("b"));
-});
-
-test("direct key queue holds at most 64 entries and refuses the newest when full", () => {
+test("direct key queue holds at most 64 keystrokes and refuses the newest when full", () => {
   assert.equal(DIRECT_KEY_QUEUE_MAX, 64);
   const filled = enqueueAll(
     EMPTY_DIRECT_KEY_QUEUE,
@@ -2107,38 +2166,38 @@ test("direct key queue holds at most 64 entries and refuses the newest when full
   );
   assert.equal(filled.pending.length, 64);
 
-  for (const overflow of [namedKey("enter"), { kind: "interrupt" } as const, textKey("x")]) {
+  for (const overflow of [namedKey("enter"), INTERRUPT]) {
     const refused = enqueueDirectKey(filled, "t1", overflow);
     assert.equal(refused.accepted, false, overflow.kind);
     assert.deepEqual(refused.queue, filled, "a full queue keeps exactly what it held");
   }
 
-  // Text still joins a send_text tail: that adds no entry.
-  const textTail = enqueueAll(
+  // A full queue of keys is one batch of 64 chords. Even with the longest
+  // chord there is, the request stays far under the server's 16 KiB body limit
+  // (`MAX_INPUT_BODY` in crates/spawn-cli/src/serve.rs).
+  const widest = enqueueAll(
     EMPTY_DIRECT_KEY_QUEUE,
     "t1",
-    [
-      ...Array.from({ length: DIRECT_KEY_QUEUE_MAX - 1 }, () => namedKey("up")),
-      textKey("a"),
-    ],
+    Array.from({ length: DIRECT_KEY_QUEUE_MAX }, () => namedKey("ctrl+backspace")),
   );
-  assert.equal(textTail.pending.length, 64);
-  const merged = enqueueDirectKey(textTail, "t1", textKey("b"));
-  assert.equal(merged.accepted, true);
-  assert.equal(merged.queue.pending.length, 64);
-  assert.deepEqual(merged.queue.pending[63], textKey("ab"));
-  assert.equal(enqueueDirectKey(merged.queue, "t1", namedKey("enter")).accepted, false);
+  const batch = takeDirectKeyBatch(widest, "t1");
+  assert.equal(batch.queue.pending.length, 0);
+  assert.ok(batch.next);
+  const built = directKeyToAction(batch.next.batch, capsFor(styledSnapshotFixture("t1")));
+  assert.ok(built.ok && built.action.action === "send_keys");
+  if (built.ok && built.action.action === "send_keys") {
+    assert.equal(built.action.keys.length, 64);
+    assert.ok(new TextEncoder().encode(JSON.stringify(built.action)).length < 2 * 1024);
+  }
 
-  // Draining one entry makes room for exactly one more.
-  const taken = takeDirectKey(filled, "t1");
-  const refilled = enqueueDirectKey(taken.queue, "t1", namedKey("enter"));
+  // Taking a batch makes room again.
+  const refilled = enqueueDirectKey(batch.queue, "t1", namedKey("enter"));
   assert.equal(refilled.accepted, true);
-  assert.equal(refilled.queue.pending.length, 64);
-  assert.equal(enqueueDirectKey(refilled.queue, "t1", namedKey("enter")).accepted, false);
+  assert.equal(refilled.queue.pending.length, 1);
 });
 
 test("direct key queue resets on agent switch and on toggle-off, and says so to a drain in flight", () => {
-  const typed = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [textKey("deploy"), namedKey("enter")]);
+  const typed = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [namedKey("d"), namedKey("enter")]);
 
   // Toggle-off / unmount: an explicit reset drops everything and moves the generation.
   const off = resetDirectKeyQueue(typed);
@@ -2148,177 +2207,277 @@ test("direct key queue resets on agent switch and on toggle-off, and says so to 
   assert.deepEqual(drainAll(off, "t1"), []);
 
   // Agent switch seen by the drain: keys typed for t1 are never delivered to t2.
-  const switched = takeDirectKey(typed, "t2");
+  const switched = takeDirectKeyBatch(typed, "t2");
   assert.equal(switched.next, null);
   assert.deepEqual(switched.queue.pending, []);
   assert.equal(switched.queue.generation, typed.generation + 1);
-  assert.equal(takeDirectKey(typed, null).next, null);
+  // Capture is off (or the view is gone): the target is null.
+  const gone = takeDirectKeyBatch(typed, null);
+  assert.equal(gone.next, null);
+  assert.deepEqual(gone.queue.pending, []);
 
   // Agent switch seen by the next keydown: the old keys are dropped, not merged.
-  const retyped = enqueueDirectKey(typed, "t2", textKey("x"));
+  const retyped = enqueueDirectKey(typed, "t2", namedKey("x"));
   assert.equal(retyped.accepted, true);
   assert.equal(retyped.queue.address, "t2");
   assert.equal(retyped.queue.generation, typed.generation + 1);
-  assert.deepEqual(drainAll(retyped.queue, "t2"), [textKey("x")]);
+  assert.deepEqual(drainAll(retyped.queue, "t2"), [keys("x")]);
   assert.deepEqual(drainAll(retyped.queue, "t1"), []);
 
   // A drain awaiting its request compares generations to learn it was reset,
   // even when new keys for the same terminal arrived in the meantime.
-  const draining = takeDirectKey(typed, "t1");
-  const afterToggle = enqueueAll(resetDirectKeyQueue(draining.queue), "t1", [textKey("y")]);
+  const draining = takeDirectKeyBatch(typed, "t1");
+  const afterToggle = enqueueAll(resetDirectKeyQueue(draining.queue), "t1", [namedKey("y")]);
   assert.notEqual(afterToggle.generation, draining.queue.generation);
-  assert.deepEqual(drainAll(afterToggle, "t1"), [textKey("y")]);
+  assert.deepEqual(drainAll(afterToggle, "t1"), [keys("y")]);
 });
 
-/** A fake terminal behind `drainDirectKeyQueue`: records every request, moves
- * the guard after each one, and lets a test act while a request is in flight. */
-function directKeyHarness(options: {
-  selected?: string;
-  rendered?: ActionCapabilities;
-  onPost?: (call: number, h: ReturnType<typeof directKeyHarness>) => boolean | void;
-  onRefresh?: (call: number) => TuiSnapshot | null | undefined;
-} = {}) {
-  const operatorCaps = (address: string, snapshot: TuiSnapshot) =>
-    evaluateActionCapabilities(
-      { kind: "operator" },
-      false,
-      { kind: "ready", address, snapshot, capturedAtMs: 1_000 },
-      address,
-    );
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** A fake terminal host wired exactly as the view wires the real one: one
+ * shared action chain, composer actions through `dispatchSerializedAction`,
+ * Direct Keyboard through `drainDirectKeyQueue`, and one latest-snapshot cell
+ * that every reload writes and every key batch binds to.
+ *
+ * Each terminal has a guard that moves with every action it takes; a guarded
+ * action carrying any other guard is refused, as the server's 409 does. */
+function directKeyHarness(
+  options: {
+    selected?: string;
+    plainText?: readonly string[];
+    /** Runs while request `call` is in flight. `false` makes the server refuse
+     * it; throwing makes the request reject with no answer. */
+    onPost?: (call: number, h: ReturnType<typeof directKeyHarness>) => boolean | void | Promise<boolean | void>;
+    /** `false` makes reload `call` fail. */
+    onRefresh?: (call: number) => boolean | void;
+  } = {},
+) {
+  const turns = new Map<string, number>();
   const guardAfter = (n: number) => `0x${n.toString(16).padStart(16, "0")}`;
+  const guardOf = (address: string) => guardAfter(turns.get(address) ?? 0);
+  const snapshotOf = (address: string): TuiSnapshot =>
+    options.plainText?.includes(address)
+      ? plainTextSnapshotFixture(address)
+      : styledSnapshotFixture(address, guardOf(address));
+  let fetchSeq = 0;
+  const land = (address: string, seq: number, snapshot: TuiSnapshot) => {
+    if (h.selected !== address || isStaleSnapshotFetch(h.latest, address, seq)) return;
+    h.latest = { address, snapshot, seq };
+  };
+  const ports = {
+    serialized: createActionChain(),
+    async post(address: string, action: TuiAction): Promise<boolean> {
+      h.inFlight += 1;
+      h.maxInFlight = Math.max(h.maxInFlight, h.inFlight);
+      h.posts.push({ address, action });
+      h.log.push(`post ${address} ${action.action}`);
+      const call = h.posts.length;
+      try {
+        await tick();
+        const verdict = await options.onPost?.(call, h);
+        if (verdict === false) return false;
+        const expected =
+          action.action === "send_keys"
+            ? action.expected_guard
+            : action.action === "send_text" && action.policy.kind === "only_if"
+              ? action.policy.expected_guard
+              : undefined;
+        if (expected !== undefined && expected !== guardOf(address)) {
+          h.conflicts += 1;
+          return false;
+        }
+        turns.set(address, (turns.get(address) ?? 0) + 1);
+        return true;
+      } finally {
+        h.inFlight -= 1;
+      }
+    },
+    async refresh(address: string): Promise<boolean> {
+      h.refreshes.push(address);
+      h.log.push(`refresh ${address}`);
+      const call = h.refreshes.length;
+      const seq = (fetchSeq += 1);
+      await tick();
+      if (options.onRefresh?.(call) === false) return false;
+      land(address, seq, snapshotOf(address));
+      return true;
+    },
+  };
   const h = {
     queue: { current: EMPTY_DIRECT_KEY_QUEUE },
     selected: (options.selected ?? "t1") as string | null,
-    rendered:
-      options.rendered ?? operatorCaps("t1", styledSnapshotFixture("t1", guardAfter(0))),
+    capturing: true,
+    latest: null as LatestSnapshot | null,
     posts: [] as Array<{ address: string; action: TuiAction }>,
     refreshes: [] as string[],
+    log: [] as string[],
     stops: [] as Array<{ address: string; stop: DirectKeyDrainStop; dropped: number }>,
+    conflicts: 0,
     inFlight: 0,
     maxInFlight: 0,
+    guardAfter,
+    guardOf,
+    /** Select `address` and show its screen, as a poll that just landed does. */
+    select(address: string) {
+      h.selected = address;
+      land(address, (fetchSeq += 1), snapshotOf(address));
+    },
+    /** A poll: reads the screen now, and lands whenever the test says. */
+    poll(address: string): () => void {
+      const seq = (fetchSeq += 1);
+      const seen = snapshotOf(address);
+      return () => land(address, seq, seen);
+    },
+    /** The terminal moves on its own (the agent printed something). */
+    advance(address: string) {
+      turns.set(address, (turns.get(address) ?? 0) + 1);
+    },
     type(address: string, ...inputs: DirectKeyInput[]) {
       h.queue.current = enqueueAll(h.queue.current, address, inputs);
     },
     reset() {
       h.queue.current = resetDirectKeyQueue(h.queue.current);
     },
-    drain() {
+    /** Block the shared chain, as a slow action ahead in the line does. */
+    hold(): () => void {
+      const gate = deferred();
+      void ports.serialized(() => gate.promise);
+      return gate.release;
+    },
+    composer(address: string, action: TuiAction): Promise<boolean> {
+      return dispatchSerializedAction(ports, address, action);
+    },
+    drain(): Promise<void> {
       return drainDirectKeyQueue({
+        ...ports,
         queue: h.queue,
-        selectedAddress: () => h.selected,
-        renderedCapabilities: () => h.rendered,
-        capabilitiesOf: operatorCaps,
-        async post(address, action) {
-          h.inFlight += 1;
-          h.maxInFlight = Math.max(h.maxInFlight, h.inFlight);
-          h.posts.push({ address, action });
-          const call = h.posts.length;
-          await new Promise((resolve) => setTimeout(resolve, 0));
-          const verdict = options.onPost?.(call, h);
-          h.inFlight -= 1;
-          return verdict ?? true;
-        },
-        async refresh(address) {
-          h.refreshes.push(address);
-          const call = h.refreshes.length;
-          await new Promise((resolve) => setTimeout(resolve, 0));
-          const custom = options.onRefresh?.(call);
-          return custom === undefined ? styledSnapshotFixture(address, guardAfter(call)) : custom;
-        },
+        captureTarget: () => (h.capturing ? h.selected : null),
+        capabilities: (address) =>
+          capabilitiesOfLatestSnapshot({ kind: "operator" }, false, h.latest, address),
         stopped(address, stop, dropped) {
           h.stops.push({ address, stop, dropped });
         },
       });
     },
-    guardAfter,
   };
+  h.select(options.selected ?? "t1");
   return h;
 }
 
-test("drainDirectKeyQueue sends one request at a time, oldest first, each bound to the freshest guard", async () => {
+test("drainDirectKeyQueue sends one batch at a time, oldest first, each bound to the freshest guard", async () => {
   const h = directKeyHarness({
     onPost(call, self) {
-      // Keys pressed while request 1 is in flight wait their turn and coalesce.
-      if (call === 1) self.type("t1", textKey("a"), textKey("b"), namedKey("tab"));
+      // Keys pressed while request 1 is in flight wait their turn, then leave together.
+      if (call === 1) self.type("t1", namedKey("a"), namedKey("b"), namedKey("tab"));
     },
   });
-  h.type("t1", textKey("l"), textKey("s"), namedKey("enter"), { kind: "interrupt" }, textKey("x"));
+  h.type("t1", namedKey("up"), namedKey("up"), INTERRUPT, namedKey("enter"));
   await h.drain();
 
   assert.equal(h.maxInFlight, 1, "never two requests in flight");
   assert.deepEqual(h.posts, [
     {
       address: "t1",
-      action: {
-        action: "send_text",
-        text: "ls",
-        policy: { kind: "only_if", expected_guard: h.guardAfter(0) },
-      },
-    },
-    {
-      address: "t1",
-      action: { action: "send_keys", keys: ["enter"], expected_guard: h.guardAfter(1) },
+      action: { action: "send_keys", keys: ["up", "up"], expected_guard: h.guardAfter(0) },
     },
     { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 } },
     {
       address: "t1",
       action: {
-        action: "send_text",
-        text: "xab",
-        policy: { kind: "only_if", expected_guard: h.guardAfter(3) },
+        action: "send_keys",
+        keys: ["enter", "a", "b", "tab"],
+        expected_guard: h.guardAfter(2),
       },
     },
-    {
-      address: "t1",
-      action: { action: "send_keys", keys: ["tab"], expected_guard: h.guardAfter(4) },
-    },
   ]);
-  assert.equal(h.refreshes.length, 5, "one snapshot after every action");
+  assert.ok(
+    h.posts.every((p) => p.action.action !== "send_text"),
+    "Direct Keyboard never sends text",
+  );
+  assert.deepEqual(h.log, [
+    "post t1 send_keys",
+    "refresh t1",
+    "post t1 interrupt",
+    "refresh t1",
+    "post t1 send_keys",
+    "refresh t1",
+  ]);
+  assert.equal(h.conflicts, 0);
   assert.deepEqual(h.stops, []);
   assert.deepEqual(h.queue.current.pending, []);
 });
 
-test("drainDirectKeyQueue drops what is queued behind a failed, refused or unverifiable input", async () => {
+test("drainDirectKeyQueue drops what is queued behind a failed, refused or unverifiable batch", async () => {
   // The server refuses request 2: nothing typed after it is sent.
   const failed = directKeyHarness({ onPost: (call) => call !== 2 });
-  failed.type("t1", namedKey("up"), namedKey("down"), namedKey("enter"), textKey("y"));
+  failed.type("t1", namedKey("up"), INTERRUPT, namedKey("enter"), namedKey("y"));
   await failed.drain();
   assert.equal(failed.posts.length, 2);
   assert.deepEqual(failed.stops, [{ address: "t1", stop: { kind: "send_failed" }, dropped: 2 }]);
   assert.deepEqual(failed.queue.current.pending, []);
 
-  // PlainTextOnly cannot take an arrow key: it fails closed with its reason.
-  const plainCaps = evaluateActionCapabilities(
-    { kind: "operator" },
-    false,
-    {
-      kind: "ready",
-      address: "n252/t7",
-      snapshot: plainTextSnapshotFixture("n252/t7"),
-      capturedAtMs: 1_000,
+  // The screen moved under the operator: the server answers 409, the batch and
+  // what was typed behind it are dropped, and the reload inside the same link
+  // means the next burst binds to the screen as it is now.
+  const moved = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("y"));
     },
-    "n252/t7",
-  );
-  const refused = directKeyHarness({ selected: "n252/t7", rendered: plainCaps });
-  refused.type("n252/t7", namedKey("up"), textKey("x"));
+  });
+  moved.advance("t1");
+  moved.type("t1", namedKey("down"), namedKey("enter"));
+  await moved.drain();
+  assert.equal(moved.conflicts, 1);
+  assert.deepEqual(moved.stops, [{ address: "t1", stop: { kind: "send_failed" }, dropped: 1 }]);
+  assert.deepEqual(moved.log, ["post t1 send_keys", "refresh t1"]);
+  moved.type("t1", namedKey("enter"));
+  await moved.drain();
+  assert.equal(moved.conflicts, 1, "the retyped key carries the reloaded guard");
+  assert.deepEqual(moved.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: moved.guardAfter(1) },
+  });
+
+  // PlainTextOnly takes no key, Enter included: zero requests, with a reason.
+  const refused = directKeyHarness({ selected: "n252/t7", plainText: ["n252/t7"] });
+  refused.type("n252/t7", namedKey("up"), namedKey("enter"), INTERRUPT);
   await refused.drain();
   assert.equal(refused.posts.length, 0);
   assert.equal(refused.stops.length, 1);
   assert.equal(refused.stops[0].stop.kind, "refused");
   assert.equal(refused.stops[0].dropped, 1);
   if (refused.stops[0].stop.kind === "refused") {
-    assert.ok(refused.stops[0].stop.message.length > 0);
+    assert.ok(refused.stops[0].stop.message.includes("PlainTextOnly"));
   }
+  // The interrupt alone still goes through there.
+  refused.type("n252/t7", INTERRUPT);
+  await refused.drain();
+  assert.deepEqual(refused.posts, [
+    { address: "n252/t7", action: { action: "interrupt", timeout_ms: 5_000 } },
+  ]);
 
-  // No snapshot after an action means no guard for the next input.
-  const blind = directKeyHarness({ onRefresh: () => null });
-  blind.type("t1", namedKey("up"), namedKey("down"));
+  // No snapshot after an action means no guard for the next batch.
+  const blind = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("down"));
+    },
+    onRefresh: () => false,
+  });
+  blind.type("t1", namedKey("up"));
   await blind.drain();
   assert.equal(blind.posts.length, 1);
   assert.deepEqual(blind.stops, [{ address: "t1", stop: { kind: "refresh_failed" }, dropped: 1 }]);
 
-  // The last input of a burst loses nothing when its refresh fails.
-  const blindLast = directKeyHarness({ onRefresh: () => null });
+  // The last batch of a burst loses nothing when its reload fails.
+  const blindLast = directKeyHarness({ onRefresh: () => false });
   blindLast.type("t1", namedKey("up"));
   await blindLast.drain();
   assert.deepEqual(blindLast.stops, [
@@ -2330,66 +2489,48 @@ test("drainDirectKeyQueue stops delivering after a reset in flight and never cro
   // Toggle-off (or unmount) while request 1 is in flight: the rest is gone.
   const toggled = directKeyHarness({
     onPost(call, self) {
-      if (call === 1) self.reset();
+      if (call !== 1) return;
+      self.type("t1", namedKey("down"), namedKey("x"));
+      self.reset();
     },
   });
-  toggled.type("t1", namedKey("up"), namedKey("down"), textKey("x"));
+  toggled.type("t1", namedKey("up"));
   await toggled.drain();
   assert.equal(toggled.posts.length, 1);
   assert.deepEqual(toggled.stops, [], "a reset is not a failure");
   assert.deepEqual(toggled.queue.current.pending, []);
 
   // Agent switch while request 1 is in flight, before any reset ran: keys typed
-  // for t1 are dropped, and keys typed for t2 afterwards go to t2 on the
-  // rendered guard, not on t1's post-action snapshot.
+  // for t1 are dropped, not delivered to t1 and not delivered to t2.
   const switched = directKeyHarness({
     onPost(call, self) {
-      if (call === 1) {
-        self.selected = "t2";
-        self.rendered = evaluateActionCapabilities(
-          { kind: "operator" },
-          false,
-          {
-            kind: "ready",
-            address: "t2",
-            snapshot: styledSnapshotFixture("t2", "0x2222222222222222"),
-            capturedAtMs: 1_000,
-          },
-          "t2",
-        );
-      }
-      if (call === 2) throw new Error("a key typed for t1 was sent after the switch");
+      if (call !== 1) return;
+      self.type("t1", namedKey("enter"), namedKey("y"));
+      self.select("t2");
     },
   });
-  switched.type("t1", namedKey("up"), namedKey("enter"), textKey("y"));
+  switched.type("t1", namedKey("up"));
   await switched.drain();
   assert.deepEqual(
     switched.posts.map((p) => p.address),
     ["t1"],
   );
+  assert.deepEqual(switched.stops, []);
   assert.deepEqual(switched.queue.current.pending, []);
 
-  // Reset in flight, then new keys for the new agent: they drain as a new burst.
+  // Reset in flight, then new keys for the new agent: they drain as a new
+  // burst, bound to the new agent's own screen.
   const retyped = directKeyHarness({
     onPost(call, self) {
       if (call !== 1) return;
+      self.type("t1", namedKey("enter"));
       self.reset();
-      self.selected = "t2";
-      self.rendered = evaluateActionCapabilities(
-        { kind: "operator" },
-        false,
-        {
-          kind: "ready",
-          address: "t2",
-          snapshot: styledSnapshotFixture("t2", "0x2222222222222222"),
-          capturedAtMs: 1_000,
-        },
-        "t2",
-      );
+      self.select("t2");
       self.type("t2", namedKey("down"));
     },
   });
-  retyped.type("t1", namedKey("up"), namedKey("enter"));
+  retyped.advance("t2");
+  retyped.type("t1", namedKey("up"));
   await retyped.drain();
   assert.deepEqual(retyped.posts, [
     {
@@ -2398,10 +2539,298 @@ test("drainDirectKeyQueue stops delivering after a reset in flight and never cro
     },
     {
       address: "t2",
-      action: { action: "send_keys", keys: ["down"], expected_guard: "0x2222222222222222" },
+      action: { action: "send_keys", keys: ["down"], expected_guard: retyped.guardAfter(1) },
     },
   ]);
+  assert.equal(retyped.conflicts, 0);
   assert.deepEqual(retyped.stops, []);
+});
+
+test("a key that waited behind the shared chain is revalidated right before its POST: superseded means zero requests", async () => {
+  // The reviewer's case: the chain is busy, Ctrl+C is queued for t1, the
+  // operator resets and switches to t2, and only then does the chain free up.
+  const h = directKeyHarness();
+  const release = h.hold();
+  h.type("t1", INTERRUPT);
+  const drain = h.drain();
+  await tick();
+  assert.equal(h.posts.length, 0, "nothing is sent while the chain is held");
+  h.reset();
+  h.select("t2");
+  release();
+  await drain;
+  assert.deepEqual(h.posts, [], "zero requests to t1 (or anywhere)");
+  assert.deepEqual(h.stops, [], "being superseded is not a failure");
+  assert.deepEqual(h.queue.current.pending, []);
+
+  // The same, when only the selection moved and no reset has run yet.
+  const unswept = directKeyHarness();
+  const releaseUnswept = unswept.hold();
+  unswept.type("t1", INTERRUPT, namedKey("enter"));
+  const drainUnswept = unswept.drain();
+  await tick();
+  unswept.select("t2");
+  releaseUnswept();
+  await drainUnswept;
+  assert.deepEqual(unswept.posts, []);
+  assert.deepEqual(unswept.queue.current.pending, [], "the stale queue is swept, not kept");
+
+  // Direct Keyboard turned off (or the view unmounted) while the key waited.
+  const off = directKeyHarness();
+  const releaseOff = off.hold();
+  off.type("t1", namedKey("enter"));
+  const drainOff = off.drain();
+  await tick();
+  off.capturing = false;
+  releaseOff();
+  await drainOff;
+  assert.deepEqual(off.posts, []);
+  assert.deepEqual(off.queue.current.pending, []);
+
+  // Reset, switch and retype while waiting: only t2 hears anything, and only
+  // what was typed for t2.
+  const retyped = directKeyHarness();
+  const releaseRetyped = retyped.hold();
+  retyped.type("t1", INTERRUPT);
+  const drainRetyped = retyped.drain();
+  await tick();
+  retyped.reset();
+  retyped.select("t2");
+  retyped.type("t2", namedKey("down"));
+  releaseRetyped();
+  await drainRetyped;
+  assert.deepEqual(retyped.posts, [
+    {
+      address: "t2",
+      action: { action: "send_keys", keys: ["down"], expected_guard: retyped.guardAfter(0) },
+    },
+  ]);
+});
+
+test("keys queued behind a composer action bind to the guard that action left, inside the shared chain", async () => {
+  const gate = deferred();
+  const h = directKeyHarness({
+    async onPost(call) {
+      if (call === 1) await gate.promise;
+    },
+  });
+  const seenWhenTyped = h.guardOf("t1");
+
+  // The composer action is in flight and holds the chain.
+  const composer = h.composer("t1", {
+    action: "send_text",
+    text: "run the tests",
+    policy: { kind: "only_if", expected_guard: seenWhenTyped },
+  });
+  await tick();
+  assert.equal(h.posts.length, 1);
+
+  // Up and Enter are typed against the screen from before that action.
+  h.type("t1", namedKey("up"), namedKey("enter"));
+  const drain = h.drain();
+  await tick();
+  await tick();
+  assert.equal(h.posts.length, 1, "the keys wait their turn");
+
+  // The composer action lands and moves the terminal's guard.
+  gate.release();
+  assert.equal(await composer, true);
+  await drain;
+
+  const afterComposer = h.guardAfter(1);
+  assert.notEqual(afterComposer, seenWhenTyped);
+  assert.deepEqual(h.log, [
+    "post t1 send_text",
+    "refresh t1",
+    "post t1 send_keys",
+    "refresh t1",
+  ]);
+  assert.deepEqual(h.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["up", "enter"], expected_guard: afterComposer },
+  });
+  assert.equal(h.conflicts, 0, "no 409: the keys carried the reloaded guard");
+  assert.deepEqual(h.stops, []);
+
+  // A composer action the server refuses for a moved screen reloads too, so
+  // keys behind it are not doomed to the same 409.
+  const stale = directKeyHarness();
+  const staleGuard = stale.guardOf("t1");
+  stale.advance("t1");
+  const refused = stale.composer("t1", {
+    action: "send_keys",
+    keys: ["down"],
+    expected_guard: staleGuard,
+  });
+  stale.type("t1", namedKey("enter"));
+  const staleDrain = stale.drain();
+  assert.equal(await refused, false);
+  await staleDrain;
+  assert.equal(stale.conflicts, 1, "only the composer action conflicted");
+  assert.deepEqual(stale.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: stale.guardAfter(1) },
+  });
+
+  // A slow poll that began before the composer action must not put the old
+  // guard back after the action's own reload.
+  const polled = directKeyHarness();
+  const landSlowPoll = polled.poll("t1");
+  assert.equal(await polled.composer("t1", { action: "interrupt", timeout_ms: 5_000 }), true);
+  landSlowPoll();
+  polled.type("t1", namedKey("enter"));
+  await polled.drain();
+  assert.equal(polled.conflicts, 0);
+  assert.equal(polled.latest?.snapshot.guard, polled.guardAfter(2));
+});
+
+test("isStaleSnapshotFetch orders snapshot answers by when their fetch started", () => {
+  const held: LatestSnapshot = { address: "t1", snapshot: styledSnapshotFixture("t1"), seq: 5 };
+  assert.equal(isStaleSnapshotFetch(null, "t1", 1), false);
+  assert.equal(isStaleSnapshotFetch(held, "t1", 4), true, "started earlier, landed later");
+  assert.equal(isStaleSnapshotFetch(held, "t1", 6), false);
+  assert.equal(isStaleSnapshotFetch(held, "t2", 1), false, "another terminal replaces it");
+
+  // Capabilities come from the held snapshot of the asked terminal only.
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, held, "t1").canMutate, true);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, held, "t2").canMutate, false);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, null, "t1").canMutate, false);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, true, held, "t1").canMutate, false);
+});
+
+test("a rejected POST fails fast: the queue is cleared, the stop is reported, nothing escapes", async () => {
+  for (const cause of [
+    new DOMException("The operation was aborted.", "AbortError"),
+    new TypeError("Failed to fetch"),
+  ]) {
+    const h = directKeyHarness({
+      onPost(call, self) {
+        if (call !== 1) return;
+        self.type("t1", namedKey("down"), namedKey("enter"));
+        throw cause;
+      },
+    });
+    h.type("t1", namedKey("up"));
+    // The drain resolves; a rejection here would be the unhandled one.
+    await h.drain();
+    assert.equal(h.posts.length, 1, "what was typed behind the lost request is not sent");
+    assert.deepEqual(h.stops, [
+      { address: "t1", stop: { kind: "send_rejected", message: cause.message }, dropped: 2 },
+    ]);
+    assert.deepEqual(h.queue.current.pending, []);
+    assert.deepEqual(h.refreshes, [], "no reload after a request that got no answer");
+
+    // The chain is not poisoned: the next burst goes through.
+    h.type("t1", namedKey("enter"));
+    await h.drain();
+    assert.equal(h.posts.length, 2);
+    assert.equal(h.stops.length, 1);
+  }
+
+  // A rejection for a generation that was reset meanwhile is nobody's failure.
+  const superseded = directKeyHarness({
+    onPost(call, self) {
+      if (call !== 1) return;
+      self.reset();
+      self.select("t2");
+      self.type("t2", namedKey("down"));
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+  });
+  superseded.type("t1", namedKey("up"));
+  await superseded.drain();
+  assert.deepEqual(superseded.stops, []);
+  assert.deepEqual(
+    superseded.posts.map((p) => p.address),
+    ["t1", "t2"],
+    "the new burst for t2 is untouched by t1's lost request",
+  );
+
+  // A reload that throws is a failed reload, not a crash.
+  let throwRefresh = true;
+  const reloadThrows = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("down"));
+    },
+    onRefresh() {
+      if (throwRefresh) throw new TypeError("Failed to fetch");
+    },
+  });
+  reloadThrows.type("t1", namedKey("up"));
+  await reloadThrows.drain();
+  assert.deepEqual(reloadThrows.stops, [
+    { address: "t1", stop: { kind: "refresh_failed" }, dropped: 1 },
+  ]);
+  throwRefresh = false;
+
+  // A composer action whose request rejects tells its caller, and the chain
+  // carries on with whatever is behind it.
+  const composer = directKeyHarness({
+    onPost(call) {
+      if (call === 1) throw new TypeError("Failed to fetch");
+    },
+  });
+  const lost = composer.composer("t1", { action: "interrupt", timeout_ms: 5_000 });
+  composer.type("t1", namedKey("enter"));
+  const drain = composer.drain();
+  await assert.rejects(lost, /Failed to fetch/);
+  await drain;
+  assert.deepEqual(composer.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: composer.guardAfter(0) },
+  });
+});
+
+test("createActionChain runs tasks strictly one after another, through rejections", async () => {
+  const chain = createActionChain();
+  const order: string[] = [];
+  const gate = deferred();
+  const first = chain(async () => {
+    order.push("first starts");
+    await gate.promise;
+    order.push("first ends");
+    return 1;
+  });
+  const second = chain(async () => {
+    order.push("second starts");
+    throw new Error("second fails");
+  });
+  const third = chain(async () => {
+    order.push("third starts");
+    return 3;
+  });
+  await tick();
+  assert.deepEqual(order, ["first starts"]);
+  gate.release();
+  assert.equal(await first, 1);
+  await assert.rejects(second, /second fails/);
+  assert.equal(await third, 3);
+  assert.deepEqual(order, ["first starts", "first ends", "second starts", "third starts"]);
+});
+
+test("describeDirectKeyNotice words every notice in zh and en", () => {
+  const notices: DirectKeyNotice[] = [
+    { kind: "unsupported_key", key: "!" },
+    { kind: "queue_full" },
+    { kind: "stopped", stop: { kind: "refused", message: "PlainTextOnly 不能发送按键" }, dropped: 0 },
+    { kind: "stopped", stop: { kind: "send_failed" }, dropped: 3 },
+    { kind: "stopped", stop: { kind: "send_rejected", message: "Failed to fetch" }, dropped: 1 },
+    { kind: "stopped", stop: { kind: "refresh_failed" }, dropped: 2 },
+  ];
+  for (const notice of notices) {
+    const zh = describeDirectKeyNotice(notice, "zh");
+    const en = describeDirectKeyNotice(notice, "en");
+    assert.ok(zh.length > 0 && en.length > 0, notice.kind);
+    if (notice.kind === "stopped" && notice.dropped > 0) {
+      assert.ok(zh.includes(`${notice.dropped}`) && en.includes(`${notice.dropped}`));
+      assert.ok(en.includes("dropped"));
+    }
+  }
+  assert.ok(describeDirectKeyNotice(notices[0], "en").includes('"!"'));
+  assert.ok(describeDirectKeyNotice(notices[1], "en").includes("64"));
+  assert.ok(describeDirectKeyNotice(notices[2], "en").startsWith("PlainTextOnly 不能发送按键"));
+  assert.ok(!describeDirectKeyNotice(notices[2], "en").includes("dropped"));
+  assert.ok(describeDirectKeyNotice(notices[4], "en").includes("Failed to fetch"));
 });
 
 test("Direct Keyboard is opt-in and its viewport is never a keyboard trap", () => {
@@ -2425,14 +2854,23 @@ test("Direct Keyboard is opt-in and its viewport is never a keyboard trap", () =
   assert.ok(asked >= 0 && leftAlone > asked && prevented > leftAlone, "mapper, then bail, then capture");
   assert.equal(handler.split("preventDefault").length - 1, 1, "one capture point, after the bail");
   assert.ok(handler.includes("Boolean(window.getSelection()?.toString())"), "selection decides Ctrl+C");
-  assert.match(handler, /decision\.kind === "exit"\) \{\s*setDirectKeyboard\(false\);/);
-  assert.ok(!handler.includes("actionSubmitting"), "a request in flight no longer drops the key");
+  assert.match(handler, /decision\.kind === "exit"\) \{\s*switchDirectKeyboard\(false\);/);
+  assert.ok(!handler.includes("actionSubmitting"), "a request in flight does not drop the key");
   assert.ok(handler.includes("enqueueDirectKey("), "keys are queued");
 
-  // Agent switch, toggle-off and unmount all clear what is queued.
+  // Agent switch, toggle-off and unmount all clear what is queued; toggle-off
+  // also clears it at once, without waiting for the effect.
   assert.match(
     view,
     /directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],/,
+  );
+  const toggle = view.slice(
+    view.indexOf("const switchDirectKeyboard ="),
+    view.indexOf("const drainDirectKeys ="),
+  );
+  assert.match(
+    toggle,
+    /if \(!on\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
   );
 
   // The viewport names its way out, to sighted and screen-reader users alike.
@@ -2440,4 +2878,65 @@ test("Direct Keyboard is opt-in and its viewport is never a keyboard trap", () =
   assert.ok(panel.includes("id={directKeyboardHintId}"));
   assert.match(panel, /aria-describedby=\{\s*directKeyboard && !isReadOnly \? directKeyboardHintId : undefined\s*\}/);
   assert.ok(panel.includes("directToggleRef.current?.focus()"), "Escape hands focus to the toggle");
+});
+
+test("Direct Keyboard never builds send_text, shares the composer's chain, and keeps its notices to itself", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const runtime = read("../src/agentRuntime.ts");
+  const view = read("../src/components/agents/AgentsConsoleView.tsx");
+  const panel = read("../src/components/agents/AgentScreenPanel.tsx");
+
+  // No path from a keystroke to SendText: neither the pure mapper and drain
+  // nor the view's Direct Keyboard code can build one.
+  const directKeyRuntime = runtime.slice(
+    runtime.indexOf("// Direct Keyboard: keydown"),
+    runtime.indexOf("// Styled-VT ANSI SGR Tokenizer"),
+  );
+  assert.ok(directKeyRuntime.length > 2_000);
+  for (const forbidden of ["buildSendTextAction", 'action: "send_text"', 'kind: "send_text"', '"\\n"']) {
+    assert.ok(!directKeyRuntime.includes(forbidden), `runtime: ${forbidden}`);
+  }
+  const directKeyView = view.slice(
+    view.indexOf("// Direct Keyboard type-ahead."),
+    view.indexOf("const handleSendText ="),
+  );
+  assert.ok(directKeyView.includes("const handleViewportKeyDown ="));
+  for (const forbidden of ["buildSendTextAction", "send_text", "setActionState"]) {
+    assert.ok(!directKeyView.includes(forbidden), `view: ${forbidden}`);
+  }
+
+  // One chain for the view; composer actions and key batches are links of it,
+  // each with its reload inside the link.
+  assert.equal(view.split("createActionChain").length - 1, 2, "imported once, created once");
+  assert.match(view, /const \[serialized\] = useState\(createActionChain\);/);
+  assert.match(
+    view,
+    /\(\) => \(\{ serialized, post: postAction, refresh: refreshAfterAction \}\)/,
+  );
+  assert.match(view, /dispatchSerializedAction\(actionPorts, targetAddress, action\)\.catch\(/);
+  assert.match(view, /drainDirectKeyQueue\(\{\s*\.\.\.actionPorts,/);
+  assert.ok(!view.includes("actionTailRef"), "no second, private chain");
+
+  // A batch is wanted only while the view is mounted, Direct Keyboard is on
+  // and its terminal is still the selected one.
+  assert.match(
+    view,
+    /captureTarget: \(\) =>\s*mountedRef\.current && directKeyboardRef\.current\s*\? selectedRef\.current\s*: null,/,
+  );
+  // It binds to the newest snapshot, written the moment a reload lands.
+  assert.match(view, /latestSnapshotRef\.current = \{ address, snapshot: res\.data, seq \};/);
+  assert.match(view, /capabilitiesOfLatestSnapshot\(\s*liveContextRef\.current\.role,/);
+
+  // A request with no answer leaves `submitting` and is rethrown to the caller.
+  const post = view.slice(view.indexOf("const postAction ="), view.indexOf("const refreshAfterAction ="));
+  assert.match(post, /\} catch \(cause\) \{[\s\S]*throw cause;\s*\}/);
+
+  // Notices have their own state, shown as a polite live region.
+  assert.match(view, /\[directKeyNotice, setDirectKeyNotice\] = useState</);
+  assert.ok(directKeyView.includes('notice: { kind: "queue_full" }'));
+  assert.ok(directKeyView.includes('notice: { kind: "unsupported_key", key: decision.key }'));
+  assert.ok(directKeyView.includes('notice: { kind: "stopped", stop, dropped }'));
+  assert.match(panel, /directKeyNotice !== null && \(\s*<span\s*role="status"\s*aria-live="polite"/);
+  assert.ok(panel.includes('directKeyboardSupport === "interrupt_only"'));
+  assert.ok(panel.includes("only Ctrl+C (interrupt) works"));
 });
