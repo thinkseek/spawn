@@ -58,6 +58,7 @@ const loadCostView = () => import("./components/cost/CostView");
 const loadCoveragePage = () => import("./components/features/CoveragePage");
 const loadFeatureMapView = () => import("./components/features/FeatureMapView");
 const loadGradingView = () => import("./components/grading/GradingView");
+const loadHardwareView = () => import("./components/hardware/HardwareView");
 const loadMissionsView = () => import("./components/missions/MissionsView");
 const loadRsiView = () => import("./components/rsi/RsiView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
@@ -72,6 +73,7 @@ registerRouteLoaders({
   coverage: loadCoveragePage,
   features: loadFeatureMapView,
   grading: loadGradingView,
+  hardware: loadHardwareView,
   missions: loadMissionsView,
   rsi: loadRsiView,
   scorecard: loadScorecardView,
@@ -97,6 +99,9 @@ const FeatureMapView = retryableLazy(() =>
 );
 const GradingView = retryableLazy(() =>
   loadGradingView().then((module) => ({ default: module.GradingView })),
+);
+const HardwareView = retryableLazy(() =>
+  loadHardwareView().then((module) => ({ default: module.HardwareView })),
 );
 const MissionsView = retryableLazy(() =>
   loadMissionsView().then((module) => ({ default: module.MissionsView })),
@@ -161,6 +166,7 @@ function routeFromHash(): Route {
   if (hash.startsWith("#/alerts")) return { view: "alerts", agent: null };
   if (hash.startsWith("#/scorecard")) return { view: "scorecard", agent: null };
   if (hash.startsWith("#/cost")) return { view: "cost", agent: null };
+  if (hash.startsWith("#/hardware")) return { view: "hardware", agent: null };
   if (hash.startsWith("#/storage")) return { view: "storage", agent: null };
   if (hash.startsWith("#/show")) return { view: "show", agent: null };
   const match = /^#\/fleet\/(.+)$/.exec(hash);
@@ -193,6 +199,7 @@ function hashFor(route: Route): string {
   if (route.view === "alerts") return "#/alerts";
   if (route.view === "scorecard") return "#/scorecard";
   if (route.view === "cost") return "#/cost";
+  if (route.view === "hardware") return "#/hardware";
   if (route.view === "storage") return "#/storage";
   // The Show view keeps its options (`?present`, `?replay`) in its hash.
   if (route.view === "show") {
@@ -668,6 +675,7 @@ function DashboardShell({
   const showAlerts = useCallback(() => setView("alerts"), [setView]);
   const showScorecard = useCallback(() => setView("scorecard"), [setView]);
   const showCost = useCallback(() => setView("cost"), [setView]);
+  const showHardware = useCallback(() => setView("hardware"), [setView]);
   const showStorage = useCallback(() => setView("storage"), [setView]);
   const showShow = useCallback(() => setView("show"), [setView]);
   const showSessions = useCallback(() => setView("sessions"), [setView]);
@@ -764,6 +772,7 @@ function DashboardShell({
         onShowAlerts={showAlerts}
         onShowScorecard={showScorecard}
         onShowCost={showCost}
+        onShowHardware={showHardware}
         onShowStorage={showStorage}
         onShowShow={showShow}
         onShowSessions={showSessions}
@@ -792,6 +801,7 @@ function DashboardShell({
         openAlerts={openAlerts}
         onShowScorecard={showScorecard}
         onShowCost={showCost}
+        onShowHardware={showHardware}
         onShowStorage={showStorage}
         onShowShow={showShow}
         onShowSessions={showSessions}
@@ -851,6 +861,8 @@ function DashboardShell({
             <ScorecardView missions={missions.data} health={fleetPoll.data?.health ?? null} />
           ) : view === "cost" ? (
             <CostView />
+          ) : view === "hardware" ? (
+            <HardwareView />
           ) : view === "storage" ? (
             <StorageTreeView />
           ) : view === "show" ? (

@@ -273,7 +273,18 @@ fn handle_node_beat(body: &[u8], state: &IpcState) -> IpcResponse {
             |ans| ans["ok"] == true,
         )
     }) {
-        Ok(committed) => IpcResponse::json(200, &committed.answer),
+        Ok(committed) => {
+            if committed.committed
+                && committed.answer["ok"] == true
+                && let Some(name) = committed.answer["name"].as_str()
+            {
+                let at_ms = committed.answer["server_time_ms"]
+                    .as_i64()
+                    .unwrap_or_else(crate::verify::now_ms);
+                crate::serve::hardware::record_v1_beat(name, &parsed.beat, at_ms);
+            }
+            IpcResponse::json(200, &committed.answer)
+        }
         Err((status, msg)) => {
             let code = if status == 503 { "busy" } else { "internal" };
             err_json(status, code, msg)

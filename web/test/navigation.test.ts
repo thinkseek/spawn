@@ -27,7 +27,7 @@ import { agentGroupLabel } from "../src/ordering.ts";
 
 test("side-tab taxonomy cleanly separates Core, Cost, and collapsed Diagnostics", () => {
   assert.deepEqual(PRIMARY_VIEWS, ["fleet", "missions", "agents", "features"]);
-  assert.deepEqual(SECONDARY_VIEWS, ["cost"]);
+  assert.deepEqual(SECONDARY_VIEWS, ["cost", "hardware"]);
   assert.deepEqual(DIAGNOSTIC_VIEWS, [
     "grading",
     "scorecard",

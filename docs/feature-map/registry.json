@@ -3259,6 +3259,7 @@
         "crates/spawn-cli/src/serve/feature_map/truth_target.rs",
         "crates/spawn-cli/src/serve/feature_map/values.rs",
         "crates/spawn-cli/src/serve/gzip.rs",
+        "crates/spawn-cli/src/serve/hardware.rs",
         "crates/spawn-cli/src/serve/ipc/events.rs",
         "crates/spawn-cli/src/serve/ipc/http.rs",
         "crates/spawn-cli/src/serve/ipc/mod.rs",
@@ -3375,6 +3376,10 @@
         {
           "kind": "depends_on",
           "target": "cap-alerts-and-acks"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-node-registry"
         }
       ],
       "provenance": {
@@ -3459,8 +3464,11 @@
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/MasterComposer.tsx",
         "web/src/components/fleet/NodeRows.tsx",
+        "web/src/components/hardware/HardwareView.tsx",
+        "web/src/components/hardware/TelemetryChart.tsx",
         "web/src/components/storage/StorageTreeView.tsx",
         "web/src/digest.ts",
+        "web/src/hardware.ts",
         "web/src/main.tsx",
         "web/src/master.ts",
         "web/src/nodes.ts",
@@ -3477,6 +3485,7 @@
         "web/test/agentsConsoleRendered.test.ts",
         "web/test/approvals.test.ts",
         "web/test/digest.test.ts",
+        "web/test/hardware.test.ts",
         "web/test/master.test.ts",
         "web/test/nodes.test.ts",
         "web/test/outbox.test.ts",
