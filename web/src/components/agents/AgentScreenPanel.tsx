@@ -248,7 +248,7 @@ export function AgentScreenPanel({
           {scopedSnapshotState.kind === "ready" && (
             <span className="ml-auto inline-flex items-center gap-1 font-mono text-micro text-faint-foreground">
               <Clock size={11} />
-              {relativeTime(scopedSnapshotState.capturedAtMs)}
+              {relativeTime(scopedSnapshotState.capturedAtMs, locale)}
             </span>
           )}
         </header>

@@ -211,7 +211,7 @@ export function CoveragePage() {
         <div className="ml-auto flex items-center gap-2">
           {data && (
             <span className="tnum text-caption text-faint-foreground">
-              {tr(locale, `扫描于 ${relativeTime(data.report.scanned_at_ms)}`, `Scanned ${relativeTime(data.report.scanned_at_ms)}`)}
+              {tr(locale, `扫描于 ${relativeTime(data.report.scanned_at_ms, locale)}`, `Scanned ${relativeTime(data.report.scanned_at_ms, locale)}`)}
             </span>
           )}
           {data && tab === "files" && (

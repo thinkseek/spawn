@@ -141,7 +141,7 @@ function NeedRow({ item, onOpenAgent }: { item: NeedItem; onOpenAgent: (session:
         <div className="flex min-w-0 items-baseline gap-2">
           <span className="min-w-0 truncate text-label font-medium text-foreground">{item.title}</span>
           {item.since_ms !== null && (
-            <span className="tnum shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms)}</span>
+            <span className="tnum shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
           )}
         </div>
         <NeedDetail item={item} />
@@ -302,7 +302,7 @@ export function ActionRequired({
                     </span>
                     {item.detected_at_ms !== null && (
                       <span className="tnum ml-auto shrink-0 text-caption text-faint-foreground">
-                        {relativeTime(item.detected_at_ms)}
+                        {relativeTime(item.detected_at_ms, locale)}
                       </span>
                     )}
                   </div>

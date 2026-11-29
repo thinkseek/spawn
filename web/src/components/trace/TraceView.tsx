@@ -35,7 +35,7 @@ import {
   useWheelZoom,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { cx } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 import { SpanDetail } from "./SpanDetail";
 import { KIND_COLOR, KIND_LABEL, KIND_ORDER, markerColor } from "./style";
 
@@ -73,6 +73,8 @@ export function TraceView({
   commands,
   to = null,
   header,
+  sidePanelOpen = false,
+  onSpanOpen,
 }: {
   events: TimelineEvent[];
   executions: readonly KnownExecution[];
@@ -80,7 +82,13 @@ export function TraceView({
   /** The session's agent name: a person's input reads `You → <to>`. */
   to?: string | null;
   header: ReactNode;
+  /** The page's details rail is open: the span detail closes, so the two
+   * side panels never squeeze the plot together. */
+  sidePanelOpen?: boolean;
+  /** A span detail opened: the page folds its details rail away. */
+  onSpanOpen?: () => void;
 }) {
+  const { locale } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
   const gradientId = useId();
   const trace = useMemo(
@@ -116,6 +124,15 @@ export function TraceView({
   const [selected, setSelected] = useState<string | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<number | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
+  // One side panel at a time: the rail opening closes the span detail, and
+  // a span opening asks the page to fold its rail.
+  useEffect(() => {
+    if (sidePanelOpen) setSelected(null);
+  }, [sidePanelOpen]);
+  const spanOpen = selected !== null;
+  useEffect(() => {
+    if (spanOpen) onSpanOpen?.();
+  }, [spanOpen, onSpanOpen]);
 
   const rows = useMemo<Row[]>(() => {
     const list: Row[] = [];
@@ -333,7 +350,7 @@ export function TraceView({
 
   return (
     <div ref={rootRef} className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex h-11 shrink-0 items-center gap-3 px-4 sm:px-5">
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1 sm:px-5">
         {header}
         <Legend />
         <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -341,8 +358,8 @@ export function TraceView({
             <IconButton
               label={
                 folding === "on"
-                  ? "Idle folded: stretches of 10 min or more with nothing happening are marked breaks; click for a linear axis"
-                  : "Linear axis; click to fold idle stretches into breaks"
+                  ? tr(locale, "已折叠空闲时段（≥10 分钟）；点击切换线性时间轴", "Idle stretches (≥10 min) folded; click for a linear axis")
+                  : tr(locale, "线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
               }
               active={folding === "on"}
               pressed={folding === "on"}
@@ -355,15 +372,15 @@ export function TraceView({
             <IconButton
               label={
                 selected
-                  ? "Fit the selected span's execution (e)"
-                  : "Fit the current execution (e)"
+                  ? tr(locale, "适配所选 Span 的执行 (e)", "Fit the selected span's execution (e)")
+                  : tr(locale, "适配当前执行 (e)", "Fit the current execution (e)")
               }
               onClick={() => fitRun(selected)}
             >
               <Crosshair size={13} />
             </IconButton>
           )}
-          <ZoomControls view={view} fitLabel="Fit the whole session" />
+          <ZoomControls view={view} fitLabel={tr(locale, "适配整个会话", "Fit the whole session")} />
         </div>
       </div>
 
@@ -375,7 +392,7 @@ export function TraceView({
           <span className="tnum text-muted-foreground">
             {formatDuration(traceEnd - trace.start)}
           </span>
-          <span className="tnum truncate text-faint-foreground">{spanCounts(trace)}</span>
+          <span className="tnum truncate text-faint-foreground">{spanCounts(trace, locale)}</span>
         </div>
         <Overview
           lines={overviewLines}
@@ -389,7 +406,7 @@ export function TraceView({
 
       <div className="relative flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-          <AxisRow ticks={ticks} breaks={breaks} labelW={labelW} plotW={plotW} caption="Span" />
+          <AxisRow ticks={ticks} breaks={breaks} labelW={labelW} plotW={plotW} caption={tr(locale, "跨度", "Span")} />
 
           <div
             ref={scrollRef}
@@ -407,7 +424,7 @@ export function TraceView({
             <div
               ref={rowsRef}
               role="tree"
-              aria-label="Session trace"
+              aria-label={tr(locale, "会话 Trace", "Session trace")}
               tabIndex={0}
               onKeyDown={onKeyDown}
               onPointerDown={onPointerDown}
@@ -551,7 +568,7 @@ export function TraceView({
           }}
           className="absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected"
         >
-          Jump to latest
+          {tr(locale, "跳到最新", "Jump to latest")}
         </button>
       )}
     </div>
@@ -568,8 +585,9 @@ function scrollRowIntoView(element: HTMLElement | null, index: number) {
 }
 
 function Legend() {
+  const { locale } = useLocale();
   return (
-    <ul className="hidden items-center gap-3 md:flex" aria-label="Span kinds">
+    <ul className="hidden items-center gap-3 2xl:flex" aria-label={tr(locale, "Span 类型", "Span kinds")}>
       {KIND_ORDER.map((kind) => (
         <li key={kind} className="flex items-center gap-1.5 whitespace-nowrap text-caption text-muted-foreground">
           <span
@@ -577,12 +595,12 @@ function Legend() {
             className="h-1.5 w-3 rounded-full"
             style={{ background: KIND_COLOR[kind] }}
           />
-          {KIND_LABEL[kind]}
+          {KIND_LABEL[kind][locale]}
         </li>
       ))}
       <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
         <AlertTriangle size={11} className="text-destructive" aria-hidden="true" />
-        Failed
+        {tr(locale, "失败", "Failed")}
       </li>
     </ul>
   );
@@ -613,6 +631,7 @@ function RowLabel({
   onToggleRun: (id: string) => void;
   onSelect: (key: string) => void;
 }) {
+  const { locale } = useLocale();
   const span = row.span;
   const depth = span?.depth ?? 0;
   const isRun = row.run.length > 1;
@@ -620,7 +639,7 @@ function RowLabel({
   const shut = isRun ? !row.unfolded : collapsed;
   // A folded run of commands is its sender and action: their texts differ.
   const commandRun = isRun && !row.unfolded && span?.kind === "command";
-  const text = span ? (commandRun ? span.label : rowText(span, trace)) : "Session";
+  const text = span ? (commandRun ? span.label : rowText(span, trace, locale)) : tr(locale, "会话", "Session");
   const last = row.run.at(-1);
   return (
     <div
@@ -646,7 +665,15 @@ function RowLabel({
           <button
             type="button"
             tabIndex={-1}
-            aria-label={isRun ? (shut ? `List the ${row.run.length} calls` : "Fold the calls") : shut ? "Expand" : "Collapse"}
+            aria-label={
+              isRun
+                ? shut
+                  ? tr(locale, `展开 ${row.run.length} 次调用`, `List the ${row.run.length} calls`)
+                  : tr(locale, "折叠调用", "Fold the calls")
+                : shut
+                  ? tr(locale, "展开", "Expand")
+                  : tr(locale, "折叠", "Collapse")
+            }
             onClick={() => span && (isRun ? onToggleRun(span.id) : onToggle(span.id))}
             className="grid size-4 shrink-0 place-items-center rounded text-faint-foreground hover:text-foreground"
           >
@@ -706,7 +733,7 @@ function RowLabel({
                 span.kind === "tool" ? "max-w-[45%] shrink-0" : "flex-1",
               )}
             >
-              <AlertTriangle size={11} className="shrink-0 text-destructive" aria-label="Failed" />
+              <AlertTriangle size={11} className="shrink-0 text-destructive" aria-label={tr(locale, "失败", "Failed")} />
               <span className="truncate">{span.outcome}</span>
             </span>
           )}
@@ -714,10 +741,10 @@ function RowLabel({
             <span className="shrink-0 text-caption text-faint-foreground">{span.outcome}</span>
           )}
           {span?.state === "orphan" && (
-            <span className="shrink-0 text-caption text-faint-foreground">no start</span>
+            <span className="shrink-0 text-caption text-faint-foreground">{tr(locale, "无开始", "no start")}</span>
           )}
           {span?.state === "open" && span.kind !== "tool" && (
-            <span className="sr-only">running</span>
+            <span className="sr-only">{tr(locale, "运行中", "running")}</span>
           )}
 
         </button>
@@ -954,6 +981,7 @@ function Tooltip({
   now: number;
   flip: boolean;
 }) {
+  const { locale } = useLocale();
   if (!row) return null;
   let body: ReactNode;
   if (hover.marker) {
@@ -991,16 +1019,16 @@ function Tooltip({
             style={{ background: KIND_COLOR[span.kind] }}
           />
           <span className="max-w-72 truncate font-medium">
-            {folded && span.kind === "command" ? span.label : rowText(span, trace)}
+            {folded && span.kind === "command" ? span.label : rowText(span, trace, locale)}
           </span>
           <span className="shrink-0 text-white/50">
-            {folded ? `×${row.run.length} calls` : KIND_LABEL[span.kind].toLowerCase()}
+            {folded ? tr(locale, `×${row.run.length} 次调用`, `×${row.run.length} calls`) : KIND_LABEL[span.kind][locale].toLowerCase()}
           </span>
         </div>
         <div className="tnum mt-0.5 text-white/60">
           {clockTime(span.start)}
           {span.state !== "orphan" && (
-            <> → {span.end === null ? "running" : clockTime(end)}</>
+            <> → {span.end === null ? tr(locale, "运行中", "running") : clockTime(end)}</>
           )}
           {span.state !== "orphan" && <> · {formatDuration(end - span.start)}</>}
         </div>
@@ -1011,12 +1039,12 @@ function Tooltip({
           </div>
         )}
         {span.state === "orphan" && (
-          <div className="mt-0.5 text-white/60">Ended here; its start is not in the log.</div>
+          <div className="mt-0.5 text-white/60">{tr(locale, "在此结束；开始时间不在日志中。", "Ended here; its start is not in the log.")}</div>
         )}
       </>
     );
   } else {
-    body = <div>{row.markers.length} session events</div>;
+    body = <div>{tr(locale, `${row.markers.length} 条会话事件`, `${row.markers.length} session events`)}</div>;
   }
   return (
     <FloatingTip x={hover.x} y={hover.y} flip={flip}>

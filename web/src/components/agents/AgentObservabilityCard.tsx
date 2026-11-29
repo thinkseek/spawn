@@ -104,7 +104,7 @@ export function AgentObservabilityCard({
             </span>
           )}
           {lastEventMs !== null && (
-            <span className="hidden shrink-0 lg:inline">{relativeTime(lastEventMs)}</span>
+            <span className="hidden shrink-0 lg:inline">{relativeTime(lastEventMs, locale)}</span>
           )}
         </span>
         <ChevronDown
@@ -185,7 +185,7 @@ export function AgentObservabilityCard({
                       </div>
                       {ev.timestamp_ms !== null && (
                         <span className="shrink-0 font-mono text-micro text-faint-foreground">
-                          {relativeTime(ev.timestamp_ms)}
+                          {relativeTime(ev.timestamp_ms, locale)}
                         </span>
                       )}
                     </li>

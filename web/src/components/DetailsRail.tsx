@@ -4,8 +4,9 @@ import type { ReactNode } from "react";
 import type { Execution, Observation, RsiSummary, SessionDetail } from "../api";
 import { executionFields, executionLine } from "../executionFacts";
 import { relativeTime } from "../format";
+import { stateLabelUpper, type FleetState } from "../fleet";
 import { stateWords } from "../ordering";
-import { Card, CardHeader, cx } from "./ui";
+import { Card, CardHeader, cx, tr, useLocale } from "./ui";
 
 interface DetailsRailProps {
   rsi: RsiSummary | null;
@@ -26,7 +27,7 @@ export function latestExecution(detail: SessionDetail | null): Execution | null 
 /** The latest execution in one line, for the session's header
  * (design-ui-information.md §2.6: the Execution card collapsed into it):
  * "claude · running 12m" or "claude · exited 0 · 3m · stopped". The id and
- * the start are on hover here, and fields in the phone drawer. */
+ * the start are on hover here, and fields in the details panel. */
 export function ExecutionSummary({
   detail,
   className,
@@ -34,14 +35,15 @@ export function ExecutionSummary({
   detail: SessionDetail | null;
   className?: string;
 }) {
+  const { locale } = useLocale();
   const execution = latestExecution(detail);
   if (!execution) return null;
   const running = execution.ended_at_ms === null;
-  const parts = executionLine(execution, Date.now());
+  const parts = executionLine(execution, Date.now(), locale);
   return (
     <span
       className={cx("tnum inline-flex items-center gap-1.5 text-caption text-muted-foreground", className)}
-      title={`${execution.execution_id} · started ${relativeTime(execution.started_at_ms)}`}
+      title={`${execution.execution_id} · ${tr(locale, "开始于", "started")} ${relativeTime(execution.started_at_ms, locale)}`}
     >
       <Terminal size={12} aria-hidden="true" className="shrink-0 text-faint-foreground" />
       {parts.map((part, index) => (
@@ -54,15 +56,18 @@ export function ExecutionSummary({
   );
 }
 
-/** Side panel of the Sessions view; also rendered inside a drawer on phones. */
+/** The Sessions view's details panel on wide screens: folded by default,
+ * opened from the page header, and never beside an open span detail. */
 export function DetailsRail({
   rsi,
   detail,
   observation,
   className,
 }: DetailsRailProps) {
+  const { locale } = useLocale();
   return (
     <aside
+      aria-label={tr(locale, "会话详情", "Session details")}
       className={cx(
         "flex w-80 shrink-0 flex-col gap-3 overflow-y-auto border-l border-surface-border bg-app-shell p-3",
         className,
@@ -74,16 +79,17 @@ export function DetailsRail({
 }
 
 /** The rail's cards (design-ui-information.md §2.6: one useful card at a
- * time): the judgment always; the open tools only while some are open; the
+ * time): the judgement always; the open tools only while some are open; the
  * RSI card only on the resident's own trace. The execution is in the
- * header (ExecutionSummary); `withExecution` puts it here instead, for the
- * phone drawer, whose header has no room for it. */
+ * header (ExecutionSummary) on wide screens; `withExecution` puts it here
+ * too, for the phone drawer, whose header has no room for it. */
 export function RailContent({
   rsi,
   detail,
   observation,
   withExecution = false,
 }: Omit<DetailsRailProps, "className"> & { withExecution?: boolean }) {
+  const { locale } = useLocale();
   const tools = detail?.open_tools ?? [];
   const execution = withExecution ? latestExecution(detail) : null;
   const residentRsi =
@@ -96,7 +102,7 @@ export function RailContent({
       <Card>
         <CardHeader
           icon={<Eye size={14} />}
-          title="Observation"
+          title={tr(locale, "判断", "Judgement")}
           meta={
             observation && (
               <span className="font-mono text-micro text-faint-foreground">
@@ -109,17 +115,17 @@ export function RailContent({
           {observation ? (
             <>
               <Field
-                label="Judged state"
+                label={tr(locale, "状态", "State")}
                 value={
-                  <span className="font-medium capitalize">
-                    {observation.state.toLowerCase()}
+                  <span className="font-medium">
+                    {stateLabelUpper(observation.state.toUpperCase() as FleetState, locale)}
                   </span>
                 }
               />
               <div>
                 <div className="flex items-baseline justify-between gap-3">
                   <span className="text-label text-muted-foreground">
-                    Confidence
+                    {tr(locale, "置信度", "Confidence")}
                   </span>
                   <span className="tnum text-label text-foreground">
                     {Math.round(observation.confidence * 100)}%
@@ -134,31 +140,30 @@ export function RailContent({
                   />
                 </div>
               </div>
-              <Field
-                label="Based on"
-                value={<span className="tnum">seq {observation.based_on_seq}</span>}
-              />
               {observation.reason && (
-                <p className="rounded-md bg-muted px-2.5 py-2 text-caption text-foreground/80">
+                <p
+                  className="rounded-md bg-muted px-2.5 py-2 text-caption text-foreground/80"
+                  title={`seq ${observation.based_on_seq}`}
+                >
                   {observation.reason}
                 </p>
               )}
             </>
           ) : (
-            <Empty text="No judgment yet." />
+            <Empty text={tr(locale, "尚无判断", "Not judged yet")} />
           )}
         </div>
       </Card>
 
       {withExecution && execution && (
         <Card>
-          <CardHeader icon={<Terminal size={14} />} title="Execution" />
+          <CardHeader icon={<Terminal size={14} />} title={tr(locale, "执行", "Execution")} />
           <div className="space-y-2 p-4">
-            {executionFields(execution, Date.now()).map(([label, value]) => (
+            {executionFields(execution, Date.now(), locale).map(([label, value], index) => (
               <Field
                 key={label}
                 label={label}
-                value={label === "Execution" ? <span className="font-mono">{value}</span> : value}
+                value={index === 0 ? <span className="font-mono">{value}</span> : value}
               />
             ))}
           </div>
@@ -169,30 +174,23 @@ export function RailContent({
         <Card>
           <CardHeader
             icon={<Wrench size={14} />}
-            title="Open tools"
+            title={tr(locale, "进行中的工具", "Open tools")}
             meta={<span className="tnum">{tools.length}</span>}
           />
           <div className="space-y-1.5 p-3">
             {tools.map((tool) => (
               <div
                 key={`${tool.tool_use_id}-${tool.session_seq}`}
-                className="rounded-md border border-surface-border bg-page-canvas px-2.5 py-1.5"
+                className="flex items-center gap-2 rounded-md border border-surface-border bg-page-canvas px-2.5 py-1.5"
+                title={tool.tool_use_id}
               >
-                <div className="flex items-center gap-2">
-                  <span className="size-1.5 animate-spawn-pulse rounded-full bg-warning" />
-                  <span className="text-label font-medium text-foreground">
-                    {tool.tool_name}
-                  </span>
-                  <span className="tnum ml-auto font-mono text-micro text-faint-foreground">
-                    seq {tool.session_seq}
-                  </span>
-                </div>
-                <div
-                  className="mt-0.5 truncate font-mono text-micro text-muted-foreground"
-                  title={tool.tool_use_id}
-                >
-                  {tool.tool_use_id}
-                </div>
+                <span className="size-1.5 animate-spawn-pulse rounded-full bg-warning" />
+                <span className="min-w-0 truncate text-label font-medium text-foreground">
+                  {tool.tool_name}
+                </span>
+                <span className="tnum ml-auto shrink-0 font-mono text-micro text-faint-foreground">
+                  #{tool.session_seq}
+                </span>
               </div>
             ))}
           </div>
@@ -201,43 +199,39 @@ export function RailContent({
 
       {residentRsi && (
         <Card>
-          <CardHeader icon={<GitBranch size={14} />} title={`RSI · mission #${residentRsi.mission}`} />
+          <CardHeader
+            icon={<GitBranch size={14} />}
+            title={tr(locale, `RSI · 任务 #${residentRsi.mission}`, `RSI · mission #${residentRsi.mission}`)}
+          />
           <div className="space-y-2 p-4">
             <Field
-              label="Baseline"
+              label={tr(locale, "基线", "Baseline")}
               value={
                 <span className="font-mono">
                   {residentRsi.baseline ? residentRsi.baseline.slice(0, 8) : "—"}
                 </span>
               }
             />
-            <Field label="Halted" value={residentRsi.halted ?? "no"} />
+            {residentRsi.halted && <Field label={tr(locale, "已暂停", "Halted")} value={residentRsi.halted} />}
             <Field
-              label="Task"
+              label={tr(locale, "当前任务", "Task")}
               value={
                 residentRsi.open_task
                   ? `#${residentRsi.open_task.id} · ${stateWords(residentRsi.open_task.state)}`
                   : "—"
               }
             />
-            {residentRsi.open_task && (
-              <Field
-                label="Objective"
-                value={
-                  residentRsi.open_task.objective !== null
-                    ? String(residentRsi.open_task.objective)
-                    : "—"
-                }
-              />
+            {residentRsi.open_task?.last_verdict && (
+              <Field label={tr(locale, "最近结论", "Last verdict")} value={residentRsi.open_task.last_verdict} />
             )}
             <Field
-              label="Last verdict"
-              value={residentRsi.open_task?.last_verdict ?? "—"}
-            />
-            <Field
-              label="Objectives"
+              label={tr(locale, "目标", "Objectives")}
               wrap
-              value={`${residentRsi.objectives.open} open · ${residentRsi.objectives.solved} solved · ${residentRsi.objectives.met} met · ${residentRsi.objectives.owner_judged} owner`}
+              value={tr(
+                locale,
+                `${residentRsi.objectives.open} 进行中 · ${residentRsi.objectives.met} 达成`,
+                `${residentRsi.objectives.open} open · ${residentRsi.objectives.met} met`,
+              )}
             />
           </div>
         </Card>

@@ -1856,7 +1856,7 @@ export function AgentsConsoleView({
               >
                 {tr(locale, "只读", "Read-only")}
                 {role.kind === "viewer"
-                  ? ` · ${relativeTime(role.expiresAtMs)}`
+                  ? ` · ${relativeTime(role.expiresAtMs, locale)}`
                   : ""}
               </Badge>
             )}

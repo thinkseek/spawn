@@ -188,7 +188,7 @@ export function ScorecardView({
             refreshing
               ? tr(locale, "更新中…", "Updating…")
               : loaded
-                ? `${tr(locale, "更新于", "Updated")} ${relativeTime(loaded.at_ms)}`
+                ? `${tr(locale, "更新于", "Updated")} ${relativeTime(loaded.at_ms, locale)}`
                 : tr(locale, "连接中", "Connecting")
           }
         />
@@ -226,7 +226,7 @@ export function ScorecardView({
                   </span>
                   <span className="text-foreground/85"> — {scorecard.error}</span>
                   <div className="text-caption text-muted-foreground">
-                    {tr(locale, "显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms)}
+                    {tr(locale, "显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms, locale)}
                     {tr(locale, "的结果。", ".")}
                   </div>
                 </div>

@@ -99,13 +99,16 @@ export function keyLabel(name: KeyName): string {
 }
 
 /** The line under an armed panel. */
-export function keyHint(to: string): string {
-  return `Keys go to ${to}: ${KEY_NAMES.map(keyLabel).join(" ")}`;
+export function keyHint(to: string, locale: "zh" | "en" = "en"): string {
+  const keys = KEY_NAMES.map(keyLabel).join(" ");
+  return locale === "zh" ? `按键发送给 ${to}：${keys}` : `Keys go to ${to}: ${keys}`;
 }
 
 /** The line under a focused panel that is not armed. */
-export function armHint(to: string): string {
-  return `Click the screen or press Enter to send keys to ${to}`;
+export function armHint(to: string, locale: "zh" | "en" = "en"): string {
+  return locale === "zh"
+    ? `点击屏幕或按 Enter，即可向 ${to} 发送按键`
+    : `Click the screen or press Enter to send keys to ${to}`;
 }
 
 /** What `slashFocusesSearch` reads of a keydown anywhere on the page. */

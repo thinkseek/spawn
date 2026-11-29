@@ -274,7 +274,7 @@ function QueueRow({
         {item.mode !== "auto" && <Badge tone="neutral">{queueModeLabel(item.mode, locale).label}</Badge>}
         {lease && <Badge tone={lease.expired ? "danger" : "warning"}>{lease.label}</Badge>}
         <span className="ml-auto shrink-0 font-mono text-micro text-faint-foreground">
-          {relativeTime(item.updated_at_ms)}
+          {relativeTime(item.updated_at_ms, locale)}
         </span>
       </div>
 

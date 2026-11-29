@@ -158,7 +158,7 @@ export function TaskPanel({
             <div className="mt-1.5 flex items-center gap-2">
               <VerdictBadge verdict={lastVerdict.verdict} />
               <span className="tnum text-caption text-faint-foreground" title={clockTime(lastVerdict.at)}>
-                {relativeTime(lastVerdict.at)}
+                {relativeTime(lastVerdict.at, locale)}
               </span>
             </div>
             {reason && <p className="mt-1.5 text-label text-foreground/85">{reason}</p>}
@@ -273,7 +273,7 @@ export function TaskPanel({
                   <span className="font-mono text-caption">{task.metric}</span>
                 </Field>
               )}
-              {task.model === "cheap" && <Field label={tr(locale, "模型", "Model")}>cheap (DeepSeek)</Field>}
+              {task.model === "cheap" && <Field label={tr(locale, "模型", "Model")}>{tr(locale, "低成本模型", "Low-cost model")}</Field>}
               {grading && <TaskGradingDetails grading={grading} />}
             </dl>
           </Collapsible>
