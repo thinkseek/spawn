@@ -127,7 +127,8 @@ pub struct AgentInputs {
     /// First prompt sent to the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
-    /// Native session to continue; set exactly when `prompt_mode` is `resume`.
+    /// Native session to continue: non-empty when `prompt_mode` is
+    /// `resume`, absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_native_session_id: Option<String>,
     /// Model the engine is started with.
@@ -154,8 +155,9 @@ pub fn is_engine(name: &str) -> bool {
 
 impl AgentInputs {
     /// The checks the Go node makes (`ParseAgentGrantInputs`), and one it
-    /// leaves to the engine: a resumed session names its native session,
-    /// and only a resumed one does.
+    /// leaves to the engine: a resumed session names its native session (a
+    /// non-empty one), and any other session names none, not even an empty
+    /// one (the member is absent).
     pub fn validate(&self) -> Result<(), Error> {
         if !is_engine(&self.engine) {
             return Err(Error::Grant("agent engine"));
@@ -165,14 +167,11 @@ impl AgentInputs {
                 .map_err(|_| Error::Grant("agent terminal"))?;
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
-        let names_session = self
-            .resume_native_session_id
-            .as_deref()
-            .is_some_and(|id| !id.is_empty());
-        if resumes != names_session {
-            return Err(Error::Grant("agent resume_native_session_id"));
+        match (resumes, self.resume_native_session_id.as_deref()) {
+            (true, Some(id)) if !id.is_empty() => Ok(()),
+            (false, None) => Ok(()),
+            _ => Err(Error::Grant("agent resume_native_session_id")),
         }
-        Ok(())
     }
 }
 

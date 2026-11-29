@@ -1620,6 +1620,48 @@ impl Fallback {
 pub(super) const REMOTE_REQUIRED: &str =
     "no node's verdict, and this control plane judges no gate itself (remote_required)";
 
+/// The failure a gate refused on this host ends with, for `why`: an abort
+/// naming [`REMOTE_REQUIRED`], never a run here.
+pub(super) fn remote_required(why: &str) -> GateFailure {
+    GateFailure::Aborted {
+        reason: format!("{REMOTE_REQUIRED}: {why}"),
+        log: String::new(),
+    }
+}
+
+/// Where an integrator's gates are judged (`SPAWN_GATE_REMOTE`).
+#[derive(Clone)]
+pub(super) enum Route {
+    /// On this host: unset, empty or `local`; or `node`, or a value not
+    /// known, with a setting refused (said once, at the start).
+    Here,
+    /// On spawn-node v1 first ([`Primary`]); what no node gave a verdict
+    /// on goes by its [`Fallback`].
+    Nodes(Arc<Primary>),
+    /// Nowhere: `node-required` with a setting it needs missing or refused,
+    /// for `why`. A thin control plane does not fall back to judging here
+    /// because its settings are wrong: every judging is refused.
+    Refused(String),
+}
+
+impl Route {
+    /// The failure a gate this host would run on `what` ends with instead,
+    /// when no gate runs here (`node-required`, configured or refused);
+    /// None when this host judges it.
+    pub(super) fn refusal(&self, what: &str) -> Option<GateFailure> {
+        match self {
+            Self::Here => None,
+            Self::Nodes(primary) => match primary.settings.fallback {
+                Fallback::FallbackLocal => None,
+                Fallback::RemoteRequired => {
+                    Some(remote_required(&format!("{what} is queued for no node")))
+                }
+            },
+            Self::Refused(why) => Some(remote_required(why)),
+        }
+    }
+}
+
 /// `1` beside `SPAWN_GATE_REMOTE=node`: a node's rejection on the job's own
 /// inputs is believed too (M3b). Unset, empty or `0`: only an acceptance is
 /// (M3a), and a node's rejection is judged again here.
@@ -1657,6 +1699,22 @@ pub(super) struct PrimarySettings {
     pub(super) limit: Duration,
 }
 
+/// [`GATE_REMOTE_ENV`] from the environment (`lookup`): None for unset,
+/// empty and `local`, the [`Fallback`] of `node` and `node-required`, an
+/// error for any other value.
+pub(super) fn gate_remote(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Fallback>, String> {
+    match lookup(GATE_REMOTE_ENV).as_deref().map(str::trim) {
+        None | Some("" | "local") => Ok(None),
+        Some("node") => Ok(Some(Fallback::FallbackLocal)),
+        Some("node-required") => Ok(Some(Fallback::RemoteRequired)),
+        Some(other) => Err(format!(
+            "{GATE_REMOTE_ENV} is local, node or node-required, not {other:?}"
+        )),
+    }
+}
+
 /// The primary path's settings from the environment (`lookup`): None
 /// unless [`GATE_REMOTE_ENV`] is `node` or `node-required` (unset, empty and
 /// `local` are this host's gate, unchanged); an error, and no remote
@@ -1665,15 +1723,8 @@ pub(super) struct PrimarySettings {
 pub(super) fn primary_settings(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<PrimarySettings>, String> {
-    let fallback = match lookup(GATE_REMOTE_ENV).as_deref().map(str::trim) {
-        None | Some("" | "local") => return Ok(None),
-        Some("node") => Fallback::FallbackLocal,
-        Some("node-required") => Fallback::RemoteRequired,
-        Some(other) => {
-            return Err(format!(
-                "{GATE_REMOTE_ENV} is local, node or node-required, not {other:?}"
-            ));
-        }
+    let Some(fallback) = gate_remote(&lookup)? else {
+        return Ok(None);
     };
     let believe_reject = match lookup(BELIEVE_REJECT_ENV).as_deref().map(str::trim) {
         None | Some("" | "0") => false,

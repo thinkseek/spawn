@@ -395,7 +395,7 @@ fn the_primary_path_on_needs_its_directories_and_m3b_is_its_own_switch() {
         room_to_spare(),
         super::DEFAULT_GATES,
     );
-    assert!(integrator.judge.remote.is_none());
+    assert!(matches!(integrator.judge.remote, remote::Route::Here));
 }
 
 /// M3a: exit 0 `accepted` on the job's own five inputs is believed: its
@@ -1289,6 +1289,27 @@ struct World {
 
 impl World {
     fn new(case: &str, gate: &str, remote: Option<(bool, Duration)>) -> Self {
+        Self::build(case, gate, |integrator, settings, work| match remote {
+            Some((believe_reject, wait)) => integrator.with_remote_primary(
+                PrimarySettings {
+                    believe_reject,
+                    queue_wait: wait,
+                    ..settings
+                },
+                work,
+            ),
+            None => integrator,
+        })
+    }
+
+    /// A world whose integrator `configure` sets up from the one `new`
+    /// makes, the test's primary settings and the primary path's work
+    /// directory.
+    fn build(
+        case: &str,
+        gate: &str,
+        configure: impl FnOnce(Integrator, PrimarySettings, PathBuf) -> Integrator,
+    ) -> Self {
         let git = crate::sources::test_git;
         let ledger = Ledger::new(&format!("primary_e2e_{case}"));
         let dir = Scratch::new(&format!("primary-e2e-{}", case.replace('_', "-")));
@@ -1309,23 +1330,17 @@ impl World {
             .unwrap_or_default();
         let settings = settings(&dir.0, false, Duration::from_secs(30));
         let (cargo, results) = (settings.cargo_home.clone(), settings.results.clone());
-        let mut integrator = Integrator::new(
-            dir.0.join("host"),
-            gate_path,
-            path_env,
-            room_to_spare(),
-            super::DEFAULT_GATES,
+        let integrator = configure(
+            Integrator::new(
+                dir.0.join("host"),
+                gate_path,
+                path_env,
+                room_to_spare(),
+                super::DEFAULT_GATES,
+            ),
+            settings,
+            dir.0.join("host/.remote-node"),
         );
-        if let Some((believe_reject, wait)) = remote {
-            integrator = integrator.with_remote_primary(
-                PrimarySettings {
-                    believe_reject,
-                    queue_wait: wait,
-                    ..settings
-                },
-                dir.0.join("host/.remote-node"),
-            );
-        }
         let store = &ledger.store;
         let mission = store
             .mission_add("gated", &json!([source]), "human")
@@ -1745,4 +1760,161 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
         .expect("tar");
     assert!(extracted.status.success(), "{extracted:?}");
     assert_eq!(String::from_utf8_lossy(&extracted.stdout), updated_gate);
+}
+
+// ---------------------------------------------------------------------
+// node-required (owner decision 3A): a thin control plane judges no gate.
+// ---------------------------------------------------------------------
+
+/// An environment of `pairs` only.
+fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+        .collect();
+    move |name: &str| {
+        pairs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+impl World {
+    /// Main of the source moves past the work's base: the landing merge is
+    /// a real one, and a rejection of it re-judges the head alone.
+    fn advance_main(&self) {
+        let git = crate::sources::test_git;
+        let clone = self.dir.0.join("main-mover");
+        let clone_path = clone.to_string_lossy().to_string();
+        git(&["clone", "-q", &self.source, &clone_path]).expect("clone");
+        std::fs::write(clone.join("main.txt"), "main moved\n").expect("write");
+        super::tests::commit_in(&clone_path, "main moves");
+        git(&[
+            "-C",
+            &clone_path,
+            "push",
+            "-q",
+            "origin",
+            "HEAD:refs/heads/main",
+        ])
+        .expect("push main");
+    }
+}
+
+/// `SPAWN_GATE_REMOTE=node-required` with a setting refused (no
+/// directories, a relative one, M3b neither 1 nor 0) refuses every judging
+/// rather than fall back to this host: the pass runs no gate here, queues
+/// nothing, and records an abort naming remote_required. The same settings
+/// under `node` keep judging here.
+#[test]
+fn node_required_with_a_setting_refused_judges_nothing_here() {
+    let dirs = [
+        ("SPAWN_NODE_ARTIFACTS", "/a"),
+        ("SPAWN_NODE_RESULTS", "/r"),
+        ("CARGO_HOME", "/c"),
+    ];
+    let refused: [Vec<(&str, &str)>; 4] = [
+        vec![],
+        vec![
+            ("SPAWN_NODE_ARTIFACTS", "a"),
+            ("SPAWN_NODE_RESULTS", "/r"),
+            ("CARGO_HOME", "/c"),
+        ],
+        vec![("SPAWN_NODE_ARTIFACTS", "/a"), ("CARGO_HOME", "/c")],
+        [
+            dirs.as_slice(),
+            &[("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "yes")],
+        ]
+        .concat(),
+    ];
+    let scratch = Scratch::new("required-refused");
+    for settings in &refused {
+        for (mode, here) in [("node-required", false), ("node", true)] {
+            let mut pairs = settings.clone();
+            pairs.push(("SPAWN_GATE_REMOTE", mode));
+            let integrator = Integrator::new(
+                scratch.0.join("host"),
+                scratch.0.join("gate.sh"),
+                Vec::new(),
+                room_to_spare(),
+                super::DEFAULT_GATES,
+            )
+            .with_remote_primary_from(lookup(&pairs));
+            match (&integrator.judge.remote, here) {
+                (remote::Route::Here, true) => {}
+                (remote::Route::Refused(why), false) => {
+                    assert!(why.contains("SPAWN_"), "{mode} {pairs:?}: {why}");
+                }
+                _ => panic!("{mode} {pairs:?}: not where it is judged"),
+            }
+        }
+    }
+
+    let required = World::build("required_refused", &noting_gate("accepted"), |i, _, _| {
+        i.with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node-required")]))
+    });
+    required.pass();
+    assert_eq!(required.local_runs(), 0, "no gate on this host");
+    assert!(required.gate_jobs().is_empty(), "nothing queued");
+    let gated = required.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "aborted");
+    let reason = gated[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("remote_required"), "{reason}");
+    assert!(reason.contains(remote::ARTIFACTS_ENV), "{reason}");
+    assert!(required.ledger.records("task.landed").is_empty());
+
+    let fallback = World::build("node_refused", &noting_gate("accepted"), |i, _, _| {
+        i.with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node")]))
+    });
+    fallback.pass();
+    assert_eq!(fallback.local_runs(), 1, "`node` judges here");
+    assert_eq!(fallback.gated()[0]["verdict"], "accepted");
+}
+
+/// `node-required` with M3b: a node's believed rejection of a real merge
+/// would re-judge the head alone; that re-judging is refused (an abort
+/// naming remote_required and the head), never a gate on this host. Under
+/// `node` the same rejection re-judges the head here and finds the work
+/// `incompatible`, so the merge is a real one.
+#[test]
+fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
+    let world = |case: &str, fallback: remote::Fallback| {
+        let world = World::build(case, &noting_gate("accepted"), |i, settings, work| {
+            i.with_remote_primary(
+                PrimarySettings {
+                    fallback,
+                    believe_reject: true,
+                    ..settings
+                },
+                work,
+            )
+        });
+        world.advance_main();
+        world
+    };
+
+    let local = world("m3b_head_here", remote::Fallback::FallbackLocal);
+    let node = accepting(local.node("n1"), local.results.clone(), "rejected");
+    local.pass();
+    node.join().expect("the node");
+    assert_eq!(local.local_runs(), 1, "the head alone, judged here");
+    let gated = local.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "incompatible", "{gated:?}");
+
+    let required = world("m3b_head_required", remote::Fallback::RemoteRequired);
+    let node = accepting(required.node("n1"), required.results.clone(), "rejected");
+    required.pass();
+    node.join().expect("the node");
+    assert_eq!(required.local_runs(), 0, "no gate on this host");
+    let gated = required.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "aborted", "{gated:?}");
+    let reason = gated[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("remote_required"), "{reason}");
+    assert!(reason.contains("judging the head"), "{reason}");
+    assert!(gated[0]["head_base"].is_string(), "{gated:?}");
+    assert!(required.ledger.records("task.landed").is_empty());
 }

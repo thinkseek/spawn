@@ -2549,10 +2549,11 @@ struct Judge {
     /// The judging this clone takes over from an earlier integrator (D5,
     /// [`Integrator::adopt`]); None for one it starts.
     adopted: Option<Adopted>,
-    /// The candidates' gates judged on spawn-node v1 first
-    /// (`SPAWN_GATE_REMOTE=node`, [`remote::Primary`]); None (unset, empty
-    /// or `local`) judges every gate on this host, as before.
-    remote: Option<Arc<remote::Primary>>,
+    /// Where the candidates' gates are judged ([`remote::Route`]): here
+    /// (unset, empty or `local`), as before; on spawn-node v1 first
+    /// (`SPAWN_GATE_REMOTE=node` or `node-required`); or nowhere
+    /// (`node-required` with a setting refused).
+    remote: remote::Route,
     /// Owner database URL (`SPAWN_DATABASE_URL`) captured at the process boundary.
     owner_database_url: Option<String>,
     /// Resolved `PGPASSFILE` path captured at the process boundary.
@@ -2845,7 +2846,7 @@ impl Integrator {
                 stop: None,
                 units: false,
                 adopted: None,
-                remote: None,
+                remote: remote::Route::Here,
                 owner_database_url: None,
                 pg_passfile: None,
                 host_load_env: crate::config::GateLoadEnv::default(),
@@ -3369,32 +3370,51 @@ impl Integrator {
     /// What this integrator does with spawn-node v1, from the environment:
     /// the primary path ([`Self::with_remote_primary_from_env`]).
     fn with_nodes_from_env(self) -> Self {
-        self.with_remote_primary_from_env()
+        self.with_remote_primary_from(crate::config::env_value)
     }
 
     /// This integrator judging the candidates' gates on spawn-node v1 first
-    /// when `SPAWN_GATE_REMOTE=node` ([`remote::primary_settings`]). Unset,
-    /// empty or `local` changes nothing; any other value, or a setting it
-    /// needs that is missing, is said and changes nothing either.
-    fn with_remote_primary_from_env(self) -> Self {
-        match remote::primary_settings(crate::config::env_value) {
+    /// when `SPAWN_GATE_REMOTE` (in `lookup`) is `node` or `node-required`
+    /// ([`remote::primary_settings`]). Unset, empty or `local` changes
+    /// nothing. A setting refused (a value not known, a directory missing
+    /// or relative, M3b neither 1 nor 0) is said; under `node-required` it
+    /// refuses every judging ([`remote::Route::Refused`]: a thin control
+    /// plane never falls back to judging here), otherwise the gates stay
+    /// on this host.
+    fn with_remote_primary_from(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        match remote::primary_settings(&lookup) {
             Ok(Some(settings)) => {
                 println!(
                     "integrate: the candidates' gates are judged on spawn-node v1 first ({}), \
-                     a lease awaited {} s",
+                     a lease awaited {} s; {}",
                     if settings.believe_reject {
                         "M3b: a node's acceptance or rejection is believed"
                     } else {
                         "M3a: a node's acceptance is believed"
                     },
-                    settings.queue_wait.as_secs()
+                    settings.queue_wait.as_secs(),
+                    match settings.fallback {
+                        remote::Fallback::FallbackLocal => "what no node judges is judged here",
+                        remote::Fallback::RemoteRequired => {
+                            "what no node judges is refused (node-required)"
+                        }
+                    }
                 );
                 let work = self.judge.root.join(".remote-node");
                 self.with_remote_primary(settings, work)
             }
             Ok(None) => self,
             Err(error) => {
-                eprintln!("integrate: {error}; every gate is judged on this host");
+                if let Ok(Some(remote::Fallback::RemoteRequired)) = remote::gate_remote(&lookup) {
+                    eprintln!(
+                        "integrate: {error}; {}=node-required: no gate is judged on this host, \
+                         every judging is refused",
+                        remote::GATE_REMOTE_ENV
+                    );
+                    self.judge.remote = remote::Route::Refused(error);
+                } else {
+                    eprintln!("integrate: {error}; every gate is judged on this host");
+                }
                 self
             }
         }
@@ -3404,7 +3424,7 @@ impl Integrator {
     /// ([`remote::Primary`]), its snapshots in `work`.
     fn with_remote_primary(mut self, settings: remote::PrimarySettings, work: PathBuf) -> Self {
         remote::remove_tree(&work);
-        self.judge.remote = Some(Arc::new(remote::Primary::new(settings, work)));
+        self.judge.remote = remote::Route::Nodes(Arc::new(remote::Primary::new(settings, work)));
         self
     }
 
@@ -3621,7 +3641,8 @@ impl Integrator {
         self.stop_for(&urgent);
         // The primary path's jobs a predecessor queued and nobody waits for
         // any more, taken back before this integrator's first judging.
-        if self.judge.remote.is_some() && !self.remote_reclaimed.replace(true) {
+        if !matches!(self.judge.remote, remote::Route::Here) && !self.remote_reclaimed.replace(true)
+        {
             remote::Primary::reclaim_orphans(store);
         }
         let steps = self.steps(store, &pending, &owner_moved, owner_judge);
@@ -5448,6 +5469,17 @@ impl Judge {
             .cloned()
             .collect();
         let run_gate = |base: &str, judged: &str| {
+            // SPAWN_GATE_REMOTE=node-required: the head alone is not
+            // judged here either; its re-judging ends refused (an abort
+            // naming remote_required), never a gate on this host.
+            if let Some(refused) = self.remote.refusal("the head's re-judging") {
+                println!(
+                    "integrate: task {}: the head {} alone not judged (remote_required)",
+                    task.id,
+                    judged.get(..12).unwrap_or(judged)
+                );
+                return Err(refused);
+            }
             // The head's run is bound as the candidate's is: read just
             // before its gate starts.
             head_inputs.replace(Some(inputs::read(
@@ -5839,6 +5871,9 @@ impl Judge {
     /// node's test database, which is judged again here rather than become
     /// a host fault of the task. A judging stopped while it waits (an
     /// owner's urgent landing) ends as a stopped gate does: discarded.
+    /// Under `node-required` what would be judged here is refused instead
+    /// ([`remote::Fallback::RemoteRequired`]), and with a setting refused
+    /// every judging is ([`remote::Route::Refused`]).
     #[allow(clippy::too_many_arguments)]
     fn remote_primary(
         &self,
@@ -5856,10 +5891,26 @@ impl Judge {
             spawn_host::workspace::DynRefLedger,
         )>,
     ) -> Option<RemoteJudged> {
-        let primary = self.remote.as_ref()?;
         if self.adopted.is_some() {
             return None;
         }
+        let primary = match &self.remote {
+            remote::Route::Here => return None,
+            remote::Route::Nodes(primary) => primary,
+            // node-required with a setting refused: nothing is queued, and
+            // nothing is judged here (fail closed).
+            remote::Route::Refused(why) => {
+                println!(
+                    "integrate: task {}: not judged (remote_required): {why}",
+                    task.id
+                );
+                return Some(RemoteJudged {
+                    judged: Err(remote::remote_required(why)),
+                    given: inputs::known(Some(main), Some(candidate)),
+                    env: Value::Null,
+                });
+            }
+        };
         // A red main's check runs on the base before the candidate
         // (SPAWN_GATE_BASE_CHECK): a grant cannot carry it (it is not in
         // GATE_ENV, and a node refuses it), so a node would judge the
@@ -5930,10 +5981,7 @@ impl Judge {
                     task.id
                 );
                 Some(RemoteJudged {
-                    judged: Err(GateFailure::Aborted {
-                        reason: format!("{}: {why}", remote::REMOTE_REQUIRED),
-                        log: String::new(),
-                    }),
+                    judged: Err(remote::remote_required(&why)),
                     given: inputs::known(Some(main), Some(candidate)),
                     env: Value::Null,
                 })

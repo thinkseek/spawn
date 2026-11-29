@@ -12,7 +12,8 @@
 //!   ([`Isolation`]). A node without it, such as a Mac, runs only attended
 //!   sessions an operator watches (owner decision 5A).
 //! - **The grant** ([`agent_grant`]): an `agent` grant's exact fields,
-//!   validated as the Go node checks them, within 8 KiB.
+//!   validated as the Go node checks them, within 8 KiB, its own bytes
+//!   read back as a node reads them ([`read_grant`]).
 //! - **What a session cost** ([`model_usage`]): an `agent.observed` entry
 //!   of event kind [`MODEL_USAGE`] read as the [`EventKind::ModelUsage`]
 //!   the cost step folds.
@@ -140,8 +141,11 @@ pub struct AgentLease<'a> {
 
 /// An agent grant for `lease`: `inputs`, `env` (only names of
 /// [`super::grant::AGENT_GRANT_ENV`]), a wall clock of `timeout_s`, and one
-/// slot of the engine's pool. Refused when the Go node would refuse it, or
-/// when its bytes pass 8 KiB.
+/// slot of the engine's pool. Refused unless its own bytes read back
+/// ([`read_grant`]) as this very grant: strict JSON with every integer
+/// below 2^53 (a `timeout_s`, `turn_timeout_s`, epoch or deadline past it
+/// is refused here, never sent to a node that refuses it), the checks the
+/// Go node makes, within 8 KiB.
 pub fn agent_grant(
     lease: AgentLease<'_>,
     inputs: AgentInputs,
@@ -164,13 +168,8 @@ pub fn agent_grant(
         requires: None,
         artifact_urls: None,
     };
-    grant.validate()?;
-    let size = grant.to_bytes().len();
-    if size > Limit::Grant.bytes() {
-        return Err(Error::TooLarge {
-            limit: Limit::Grant,
-            size,
-        });
+    if read_grant(&grant.to_bytes())? != grant {
+        return Err(Error::Grant("agent grant read back"));
     }
     Ok(grant)
 }
@@ -433,6 +432,28 @@ mod tests {
             bad(|i| i.resume_native_session_id = Some("nat-1".into())),
             Err(Error::Grant("agent resume_native_session_id"))
         );
+        // Outside `resume` the member is absent, not even empty.
+        for mode in [
+            None,
+            Some(PromptMode::Oneshot),
+            Some(PromptMode::Interactive),
+        ] {
+            let mut empty = inputs();
+            empty.prompt_mode = mode;
+            empty.resume_native_session_id = Some(String::new());
+            assert_eq!(
+                agent_grant(lease(), empty, env(), 3600),
+                Err(Error::Grant("agent resume_native_session_id")),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            bad(|i| {
+                i.prompt_mode = Some(PromptMode::Resume);
+                i.resume_native_session_id = Some(String::new());
+            }),
+            Err(Error::Grant("agent resume_native_session_id"))
+        );
         assert!(
             bad(|i| {
                 i.prompt_mode = Some(PromptMode::Resume);
@@ -450,6 +471,59 @@ mod tests {
         // A prompt mode the Go node does not know is refused on the wire.
         let bytes = AGENT_GRANT.replace("\"oneshot\"", "\"batch\"");
         assert!(matches!(read_grant(bytes.as_bytes()), Err(Error::Shape(_))));
+    }
+
+    /// `oneshot` with `"resume_native_session_id":""` on the wire is
+    /// refused as the struct is.
+    #[test]
+    fn an_empty_resume_session_outside_resume_is_refused_on_the_wire() {
+        let bytes = AGENT_GRANT.replace(
+            "\"turn_timeout_s\":900}",
+            "\"resume_native_session_id\":\"\",\"turn_timeout_s\":900}",
+        );
+        assert_ne!(bytes, AGENT_GRANT);
+        assert_eq!(
+            read_grant(bytes.as_bytes()),
+            Err(Error::Grant("agent resume_native_session_id"))
+        );
+    }
+
+    /// Every integer of an agent grant is below 2^53, as a node reads it:
+    /// `agent_grant` refuses one past it rather than emit a grant
+    /// [`read_grant`] (or the Go node) refuses.
+    #[test]
+    fn an_agent_grant_past_the_wires_integers_is_refused_not_emitted() {
+        use super::super::codec::MAX_SAFE;
+        let inputs_at = |turn: u64| {
+            let mut inputs = inputs();
+            inputs.turn_timeout_s = Some(turn);
+            agent_grant(lease(), inputs, env(), 3600)
+        };
+        assert!(matches!(inputs_at(MAX_SAFE), Err(Error::Json(_))));
+        assert!(matches!(inputs_at(u64::MAX), Err(Error::Json(_))));
+        let largest = inputs_at(MAX_SAFE - 1).expect("the largest safe turn timeout");
+        assert_eq!(read_grant(&largest.to_bytes()), Ok(largest));
+        assert!(matches!(
+            agent_grant(lease(), inputs(), env(), MAX_SAFE),
+            Err(Error::Json(_))
+        ));
+        let past = |change: fn(&mut AgentLease<'static>)| {
+            let mut at = lease();
+            change(&mut at);
+            agent_grant(at, inputs(), env(), 3600)
+        };
+        assert!(matches!(
+            past(|l| l.lease_epoch = MAX_SAFE),
+            Err(Error::Json(_))
+        ));
+        assert!(matches!(
+            past(|l| l.attempt = MAX_SAFE),
+            Err(Error::Json(_))
+        ));
+        assert!(matches!(
+            past(|l| l.expires_ms = MAX_SAFE),
+            Err(Error::Json(_))
+        ));
     }
 
     #[test]
