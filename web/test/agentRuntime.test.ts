@@ -79,6 +79,7 @@ import {
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
   queueAnswerTouchedTerminal,
+  queueKeyServes,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -1907,7 +1908,7 @@ test("directKeyFromEvent keeps browser copy, paste and Ctrl+Shift shortcuts inta
 });
 
 /** Every printable ASCII character, U+0020 to U+007E. */
-const PRINTABLE_ASCII = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCharCode(0x20 + i));
+const PRINTABLE_ASCII = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCodePoint(0x20 + i));
 
 test("directKeyFromEvent turns printable keys into key chords and never into text", () => {
   const punctuation = ["`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/"];
@@ -2258,8 +2259,70 @@ function rustStringPatterns(pattern: string): string[] {
 }
 
 /** A char literal: one character, or `\` and what it escapes. Which escapes
- * there are is `rustChar`'s to say. */
+ * there are is `rustChar`'s to say. Every pattern built from this carries the
+ * `u` flag: "one character" is one code point, as a Rust `char` is, and not
+ * one UTF-16 unit, of which a character above U+FFFF has two. */
 const RUST_CHAR = String.raw`'(?:\\(?:'|[^'\n]+)|[^'\\\n])'`;
+
+/** True for a UTF-16 surrogate code point: no Unicode scalar value, and so no
+ * Rust `char`. */
+const isSurrogate = (codePoint: number) => codePoint >= 0xd800 && codePoint <= 0xdfff;
+
+/** The Unicode scalar value `text` is, or null when it is not exactly one:
+ * the empty string, several characters, a lone surrogate. Read by code point:
+ * `length` and `charCodeAt` count and read UTF-16 units, and say 2 and 0xD800
+ * of U+10000. */
+function scalarIn(text: string): number | null {
+  const scalar = text.codePointAt(0);
+  return scalar === undefined || String.fromCodePoint(scalar) !== text || isSurrogate(scalar) ? null : scalar;
+}
+
+const scalarName = (scalar: number) => `U+${scalar.toString(16).toUpperCase().padStart(4, "0")}`;
+
+const LAST_ASCII = 0x7f;
+
+/** A set of Rust `char`s, kept as the inclusive ranges of scalar values it is
+ * written with and never spelled out whole: one range can hold every scalar
+ * there is. */
+class RustCharSet {
+  readonly #ranges: Array<readonly [first: number, last: number]> = [];
+
+  /** Add `first..=last`, or the one char `first`. Throws for an end that is
+   * not one char, and for a range that runs backwards, which rustc rejects
+   * too (E0030): read as empty it would hide whatever it was meant to add. */
+  add(first: string, last = first): void {
+    const from = scalarIn(first);
+    const to = scalarIn(last);
+    if (from === null || to === null) {
+      throw new Error(`tui.rs: not one char: ${JSON.stringify(from === null ? first : last)}`);
+    }
+    if (to < from) {
+      throw new Error(`tui.rs: char range runs backwards: ${scalarName(from)}..=${scalarName(to)}`);
+    }
+    this.#ranges.push([from, to]);
+  }
+
+  /** True when `text` is one char, and one of the set. */
+  has(text: string): boolean {
+    const scalar = scalarIn(text);
+    return scalar !== null && this.#ranges.some(([first, last]) => scalar >= first && scalar <= last);
+  }
+
+  /** The ASCII chars of the set, each once, in code point order. */
+  ascii(): string[] {
+    return Array.from({ length: LAST_ASCII + 1 }, (_, scalar) => String.fromCodePoint(scalar)).filter((char) =>
+      this.has(char),
+    );
+  }
+
+  /** What the set holds above ASCII: of every range that reaches there, the
+   * part above U+007F. */
+  beyondAscii(): Array<readonly [first: number, last: number]> {
+    return this.#ranges
+      .filter(([, last]) => last > LAST_ASCII)
+      .map(([first, last]) => [Math.max(first, LAST_ASCII + 1), last] as const);
+  }
+}
 
 const RUST_SIMPLE_ESCAPES = new Map([
   ["0", "\u0000"],
@@ -2277,50 +2340,50 @@ const RUST_SIMPLE_ESCAPES = new Map([
  * other escape throws: none is ever read as the character behind the `\`. */
 function rustChar(literal: string): string {
   const unreadable = () => new Error(`tui.rs: unreadable char literal: ${literal}`);
-  if (!new RegExp(`^${RUST_CHAR}$`).test(literal)) throw unreadable();
+  if (!new RegExp(`^${RUST_CHAR}$`, "u").test(literal)) throw unreadable();
   const body = literal.slice(1, -1);
-  if (!body.startsWith("\\")) return body;
+  if (!body.startsWith("\\")) {
+    // One code point by the pattern above; a lone surrogate is no char.
+    if (scalarIn(body) === null) throw unreadable();
+    return body;
+  }
   const escape = body.slice(1);
   const simple = RUST_SIMPLE_ESCAPES.get(escape);
   if (simple !== undefined) return simple;
   const byte = /^x([0-7][0-9a-fA-F])$/.exec(escape);
-  if (byte) return String.fromCharCode(Number.parseInt(byte[1], 16));
+  if (byte) return String.fromCodePoint(Number.parseInt(byte[1], 16));
   const unicode = /^u\{([0-9a-fA-F]{1,6})\}$/.exec(escape);
   if (unicode) {
     const scalar = Number.parseInt(unicode[1], 16);
-    if (scalar <= 0x10ffff && !(scalar >= 0xd800 && scalar <= 0xdfff)) return String.fromCodePoint(scalar);
+    if (scalar <= 0x10ffff && !isSurrogate(scalar)) return String.fromCodePoint(scalar);
   }
   throw unreadable();
 }
-const charRange = (first: string, last: string) =>
-  Array.from({ length: last.charCodeAt(0) - first.charCodeAt(0) + 1 }, (_, i) =>
-    String.fromCharCode(first.charCodeAt(0) + i),
-  );
 
 /** The characters a Rust `bool` expression over `ch` holds for: `||` between
  * `ch.is_ascii_lowercase()`, `ch.is_ascii_digit()` and `matches!(ch, ...)`
  * over char literals and inclusive ranges. */
-function rustCharSet(expression: string): Set<string> {
-  const chars = new Set<string>();
+function rustCharSet(expression: string): RustCharSet {
+  const chars = new RustCharSet();
   let rest = oneSpaced(expression);
   for (;;) {
     const matches = new RegExp(
       String.raw`^matches!\(ch, ((?:${RUST_CHAR}(?:\.\.=${RUST_CHAR})?(?: \| )?)+)\)`,
+      "u",
     ).exec(rest);
     let read: string;
     if (rest.startsWith("ch.is_ascii_lowercase()")) {
       read = "ch.is_ascii_lowercase()";
-      for (const ch of charRange("a", "z")) chars.add(ch);
+      chars.add("a", "z");
     } else if (rest.startsWith("ch.is_ascii_digit()")) {
       read = "ch.is_ascii_digit()";
-      for (const ch of charRange("0", "9")) chars.add(ch);
+      chars.add("0", "9");
     } else if (matches) {
       read = matches[0];
       for (const item of matches[1].split(" | ")) {
-        const [first, last] = item.split("..=");
-        for (const ch of last ? charRange(rustChar(first), rustChar(last)) : [rustChar(first)]) {
-          chars.add(ch);
-        }
+        const ends = item.split("..=");
+        if (ends.length > 2) throw new Error(`tui.rs: unreadable char range: ${item}`);
+        chars.add(rustChar(ends[0]), ends[1] === undefined ? undefined : rustChar(ends[1]));
       }
     } else {
       assert.fail(`tui.rs: unreadable key char test: ${rest}`);
@@ -2334,7 +2397,7 @@ function rustCharSet(expression: string): Set<string> {
 
 interface RustKeyGrammar {
   /** `is_supported_key_char`: the single characters that are keys. */
-  keyChars: Set<string>;
+  keyChars: RustCharSet;
   /** `FunctionKey::from_lower_token`: token to variant. */
   functionKeys: Map<string, string>;
   /** `KeyCode::from_token`'s named arms: token to the key it builds. */
@@ -2398,7 +2461,7 @@ function readRustKeyGrammar(tui: string): RustKeyGrammar {
     (pattern, value) => {
       if (pattern === DIGIT_ARM_PATTERN) {
         assert.equal(oneSpaced(value), DIGIT_ARM_VALUE, "tui.rs: the digitN arm changed");
-        return charRange("0", "9").map((digit) => [`digit${digit}`, `Char(${digit})`]);
+        return Array.from("0123456789", (digit) => [`digit${digit}`, `Char(${digit})`]);
       }
       const variant = /^Ok\(Self::([A-Za-z]+)\),$/.exec(value);
       const char = new RegExp(String.raw`^Ok\(Self::Char\(KeyChar\((${RUST_CHAR})\)\)\),$`).exec(value);
@@ -2446,21 +2509,30 @@ function readRustKeyGrammar(tui: string): RustKeyGrammar {
   return { keyChars, functionKeys, named, modifiers };
 }
 
+/** Rust's `str::to_ascii_lowercase`: `A`..`Z` in lower case, and every other
+ * character as it is. `toLowerCase` is Unicode's, and turns the Kelvin sign
+ * (U+212A) into `k`. */
+const rustAsciiLowercase = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+/** Rust's `char::is_whitespace`: the Unicode property White_Space. `\s` is
+ * not that: it takes U+FEFF and leaves U+0085. */
+const RUST_WHITESPACE = /\p{White_Space}/u;
+
 /** What `KeyChord::parse` makes of `raw` under `grammar`: its modifiers and
  * key, or null where it returns `Err`. */
 function rustKeyChord(grammar: RustKeyGrammar, raw: string): string | null {
-  if (raw === "" || /\s/.test(raw)) return null;
+  if (raw === "" || RUST_WHITESPACE.test(raw)) return null;
   const parts = raw.split("+");
   if (parts.some((part) => part === "")) return null;
   const held = new Set<string>();
   for (const token of parts.slice(0, -1)) {
-    const modifier = grammar.modifiers.get(token.toLowerCase());
+    const modifier = grammar.modifiers.get(rustAsciiLowercase(token));
     if (modifier === undefined || held.has(modifier)) return null;
     held.add(modifier);
   }
-  const lower = parts[parts.length - 1].toLowerCase();
+  const lower = rustAsciiLowercase(parts[parts.length - 1]);
+  // `chars.next()` once and no more: one scalar value, of whatever length.
   const key =
-    lower.length === 1 && grammar.keyChars.has(lower)
+    grammar.keyChars.has(lower)
       ? `Char(${lower})`
       : (grammar.functionKeys.get(lower) ?? grammar.named.get(lower));
   if (key === undefined) return null;
@@ -2503,21 +2575,41 @@ function keyChordDrift(tui: string): string[] {
   // Every key token either side knows, and the near misses around them.
   const keyTokens = new Set([
     ...PRINTABLE_ASCII,
-    ...grammar.keyChars,
+    ...grammar.keyChars.ascii(),
     ...SUPPORTED_NAMED_KEYS.keys(),
     ...grammar.named.keys(),
     ...grammar.functionKeys.keys(),
     ...Array.from({ length: 15 }, (_, i) => `f${i}`),
     ...Array.from({ length: 11 }, (_, i) => `digit${i}`),
     ...["digit", "digita", "TAB", "Enter", "F5", "bs", "ins", "pgdown", "menu", "ab", "é", "字"],
+    // Lower case by Unicode's rules and not by ASCII's: the Kelvin sign for
+    // `k`. Above U+FFFF: one character of two UTF-16 units.
+    ...["\u212a", "bac\u212aspace", "\u{10000}", "\u{1f600}"],
   ]);
   for (const token of keyTokens) compare(token);
   // A character spawn-core takes as a key is one the web sends as that key.
-  // Said of the character itself: `rustKeyChord` stands for `KeyChord::parse`,
-  // whose whitespace test is Rust's, not this file's `\s`.
-  for (const ch of grammar.keyChars) {
-    if (normalizeKeyChord(ch) !== ch) {
-      drift.push(`${JSON.stringify(ch)}: spawn-core's is_supported_key_char takes it, the web has no such key`);
+  // Said of the character itself, whatever `KeyChord::parse` makes of it: a
+  // key char that is whitespace is one it refuses, and still a key char.
+  const takenByCoreOnly = (char: string, where = "") =>
+    drift.push(`${JSON.stringify(char)}: spawn-core's is_supported_key_char takes it, the web has no such key${where}`);
+  for (const char of grammar.keyChars.ascii()) {
+    if (normalizeKeyChord(char) !== char) takenByCoreOnly(char);
+  }
+  // Above ASCII a range is walked one scalar at a time, allocating nothing
+  // ahead, and only as far as the web keeps up: its first char the web has no
+  // key for is the drift, and the walk ends there. The web's keys are all
+  // ASCII, so `'\u{80}'..='\u{10ffff}'` costs one step, not a million.
+  for (const [first, last] of grammar.keyChars.beyondAscii()) {
+    for (let scalar = first; scalar <= last; scalar += 1) {
+      if (isSurrogate(scalar)) continue;
+      const char = String.fromCodePoint(scalar);
+      if (normalizeKeyChord(char) === char) continue;
+      compare(char);
+      takenByCoreOnly(
+        char,
+        first === last ? "" : ` (${scalarName(scalar)}, the first such of ${scalarName(first)}..=${scalarName(last)})`,
+      );
+      break;
     }
   }
 
@@ -2563,10 +2655,8 @@ test("the web's key chords are exactly the ones spawn-core's KeyChord::parse acc
 
   // What was read is what the parser holds today, not an empty table.
   const grammar = readRustKeyGrammar(tui);
-  assert.deepEqual(
-    [...grammar.keyChars].sort(),
-    [...charRange("a", "z"), ...charRange("0", "9"), ..."`\\[],=-.';/"].sort(),
-  );
+  assert.deepEqual(grammar.keyChars.ascii(), [..."abcdefghijklmnopqrstuvwxyz0123456789`\\[],=-.';/"].sort());
+  assert.deepEqual(grammar.keyChars.beyondAscii(), [], "no key char above ASCII");
   assert.deepEqual([...grammar.functionKeys.keys()], Array.from({ length: 12 }, (_, i) => `f${i + 1}`));
   assert.equal(grammar.named.get("tab"), "Tab");
   assert.equal(grammar.named.get("pgdn"), "PageDown");
@@ -3065,6 +3155,187 @@ test("the key chord drift check fails for a key char spawn-core gains by an esca
 
   // Unedited, all of it reads clean: what is reported above is the edits' doing.
   assert.deepEqual(driftOf(tui), []);
+});
+
+test("a Rust char set counts Unicode scalar values, not UTF-16 units", () => {
+  // One char above U+FFFF is two UTF-16 units: `length` says 2 of it, and
+  // `charCodeAt(0)` its high surrogate, 0xD800.
+  assert.equal("\u{10000}".length, 2);
+  assert.equal(scalarIn("\u{10000}"), 0x10000);
+  assert.equal(scalarIn("\u{10ffff}"), 0x10ffff);
+  assert.equal(scalarIn("a"), 0x61);
+  for (const none of ["", "ab", "\u{10000}\u{10000}", "a\u{10000}", "\ud800", "\udfff", "\ud800a"]) {
+    assert.equal(scalarIn(none), null, JSON.stringify(none));
+  }
+
+  // From the last char of the BMP to the first above it: two chars.
+  const acrossBmp = new RustCharSet();
+  acrossBmp.add("\u{ffff}", "\u{10000}");
+  assert.deepEqual(
+    ["\u{fffe}", "\u{ffff}", "\u{10000}", "\u{10001}"].map((char) => acrossBmp.has(char)),
+    [false, true, true, false],
+  );
+  assert.equal(acrossBmp.has("\ud800"), false, "half of U+10000 is no char");
+  assert.equal(acrossBmp.has("\u{10000}\u{10000}"), false, "two chars are not one");
+  assert.deepEqual(acrossBmp.ascii(), []);
+  assert.deepEqual(acrossBmp.beyondAscii(), [[0xffff, 0x10000]]);
+
+  // A range across the surrogates holds the scalars on both sides of them.
+  const acrossSurrogates = new RustCharSet();
+  acrossSurrogates.add("\u{d7ff}", "\u{e000}");
+  assert.ok(acrossSurrogates.has("\u{d7ff}") && acrossSurrogates.has("\u{e000}"));
+  assert.equal(acrossSurrogates.has("\udbff"), false);
+
+  // A range that starts in ASCII and ends above it is told apart at U+007F.
+  const fromAscii = new RustCharSet();
+  fromAscii.add("~", "\u{a0}");
+  fromAscii.add("a");
+  assert.deepEqual(fromAscii.ascii(), ["a", "~", "\u007f"]);
+  assert.deepEqual(fromAscii.beyondAscii(), [[0x80, 0xa0]]);
+
+  // Every scalar there is: held as one range, and nothing is spelled out.
+  const all = new RustCharSet();
+  all.add("\u{0}", "\u{10ffff}");
+  assert.equal(all.ascii().length, 128);
+  assert.deepEqual(all.beyondAscii(), [[0x80, 0x10ffff]]);
+  assert.ok(all.has("\u{1f600}"));
+
+  const set = new RustCharSet();
+  assert.throws(() => set.add("b", "a"), /^Error: tui\.rs: char range runs backwards: U\+0062\.\.=U\+0061$/);
+  assert.throws(
+    () => set.add("\u{10000}", "\u{ffff}"),
+    /^Error: tui\.rs: char range runs backwards: U\+10000\.\.=U\+FFFF$/,
+  );
+  for (const [first, last] of [["ab", "c"], ["a", "bc"], ["", "a"], ["\ud800", "\udfff"], ["a", "\udc00"]]) {
+    assert.throws(() => set.add(first, last), /^Error: tui\.rs: not one char: /, JSON.stringify([first, last]));
+  }
+  assert.deepEqual(set.beyondAscii(), [], "a refused range adds nothing");
+  assert.deepEqual(set.ascii(), []);
+});
+
+test("the key chord drift check fails for a key char above U+FFFF, alone or in a range, and for a range of any size", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  const LAST_KEY_CHARS = "'\\'' | ';' | '/'\n";
+  /** tui.rs with one more item in `is_supported_key_char`'s `matches!`. */
+  const withKeyChars = (item: string) => edited(LAST_KEY_CHARS, `'\\'' | ';' | '/' | ${item}\n`);
+  const accepted = (char: string) => `${JSON.stringify(char)}: web rejects, spawn-core accepts`;
+  const coreOnly = (char: string, where = "") =>
+    `${JSON.stringify(char)}: spawn-core's is_supported_key_char takes it, the web has no such key${where}`;
+  /** The drift of tui.rs with `item` added holds every line of `lines`. */
+  const drifts = (item: string, ...lines: string[]) => {
+    const drift = driftOf(withKeyChars(item));
+    for (const line of lines) assert.ok(drift.includes(line), `${item}: ${line} is not in\n${drift.join("\n")}`);
+  };
+
+  // U+FFFF to U+10000: two chars. Counted in UTF-16 units the range ran from
+  // 0xFFFF down to 0xD800, was read as empty, and the check stayed green
+  // (review R7).
+  drifts(
+    "'\\u{ffff}'..='\\u{10000}'",
+    accepted("\u{ffff}"),
+    coreOnly("\u{ffff}", " (U+FFFF, the first such of U+FFFF..=U+10000)"),
+  );
+  // One char above the BMP is one char: a key token `KeyChord::parse` takes.
+  drifts("'\\u{10000}'", accepted("\u{10000}"), coreOnly("\u{10000}"));
+  drifts(
+    "'\\u{1f600}'..='\\u{1f601}'",
+    accepted("\u{1f600}"),
+    coreOnly("\u{1f600}", " (U+1F600, the first such of U+1F600..=U+1F601)"),
+  );
+  // The same chars written out instead of escaped.
+  drifts("'\u{1f600}'", accepted("\u{1f600}"), coreOnly("\u{1f600}"));
+  drifts(
+    "'\u{1f600}'..='\u{1f601}'",
+    coreOnly("\u{1f600}", " (U+1F600, the first such of U+1F600..=U+1F601)"),
+  );
+  // The last scalar there is, and a range that ends on it.
+  drifts("'\\u{10ffff}'", accepted("\u{10ffff}"), coreOnly("\u{10ffff}"));
+  drifts(
+    "'\\u{10fffe}'..='\\u{10ffff}'",
+    coreOnly("\u{10fffe}", " (U+10FFFE, the first such of U+10FFFE..=U+10FFFF)"),
+  );
+
+  // A range from inside ASCII to above it: its ASCII chars one by one, and
+  // the rest by its first char.
+  drifts(
+    "'\\x7e'..='\\u{a0}'",
+    accepted("~"),
+    accepted("\u007f"),
+    coreOnly("~"),
+    coreOnly("\u007f"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+00A0)"),
+  );
+  // A range across the surrogates is one rustc takes: both sides are chars.
+  drifts(
+    "'\\u{d7ff}'..='\\u{e000}'",
+    accepted("\u{d7ff}"),
+    coreOnly("\u{d7ff}", " (U+D7FF, the first such of U+D7FF..=U+E000)"),
+  );
+
+  // Every scalar above ASCII, and every scalar: over a million chars. The
+  // check says so at the first of them above ASCII and spells none of the
+  // others out: one line for the range, not one per char.
+  drifts(
+    "'\\u{80}'..='\\u{10ffff}'",
+    accepted("\u0080"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+10FFFF)"),
+  );
+  const aboveAscii = driftOf(withKeyChars("'\\u{80}'..='\\u{10ffff}'"));
+  assert.equal(
+    aboveAscii.filter((line) => line.includes("the web has no such key")).length,
+    1,
+    "one line for the range",
+  );
+  assert.ok(aboveAscii.length < 16, "and besides it only the tokens every run compares");
+  drifts(
+    "'\\0'..='\\u{10ffff}'",
+    accepted("!"),
+    coreOnly("\u0000"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+10FFFF)"),
+  );
+  const everyScalar = driftOf(withKeyChars("'\\0'..='\\u{10ffff}'"));
+  assert.equal(
+    everyScalar.filter((line) => line.includes("the web has no such key")).length,
+    128 - 47 + 1,
+    "the ASCII chars the web has no key for, one by one, and one line for all above",
+  );
+
+  // A range that runs backwards is an error to rustc, and to this reader:
+  // never an empty range that adds nothing.
+  refuses(
+    withKeyChars("'\\u{10000}'..='\\u{ffff}'"),
+    /^unreadable: tui\.rs: char range runs backwards: U\+10000\.\.=U\+FFFF$/,
+  );
+  refuses(withKeyChars("'b'..='a'"), /^unreadable: tui\.rs: char range runs backwards: U\+0062\.\.=U\+0061$/);
+  refuses(withKeyChars("'\u{1f601}'..='\u{1f600}'"), /^unreadable: tui\.rs: char range runs backwards: U\+1F601\.\.=U\+1F600$/);
+  // A surrogate is no char, as an end of a range or written out alone (which
+  // only a string in memory can hold: a file read as UTF-8 has none).
+  refuses(withKeyChars("'\\u{d800}'..='\\u{dfff}'"), /^unreadable: tui\.rs: unreadable char literal: '\\u\{d800\}'$/);
+  refuses(withKeyChars("'a'..='\\u{dfff}'"), /^unreadable: tui\.rs: unreadable char literal: '\\u\{dfff\}'$/);
+  refuses(withKeyChars("'\ud800'"), /^unreadable: tui\.rs: unreadable char literal: /);
+  // Two chars between the quotes are no char literal, above U+FFFF either.
+  refuses(withKeyChars("'\u{1f600}\u{1f601}'"), /^unreadable: /);
+  // A range has two ends.
+  refuses(withKeyChars("'a'..='b'..='c'"), /^unreadable: /);
+
+  // A range inside the keys both sides have is no drift, by any spelling.
+  assert.deepEqual(driftOf(withKeyChars("'a'..='c'")), []);
+  assert.deepEqual(driftOf(withKeyChars("'\\x61'..='\\u{63}'")), []);
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("key chord tokens are lower-cased as spawn-core does it: ASCII letters only", () => {
+  assert.equal(normalizeKeyChord("K"), "k");
+  assert.equal(normalizeKeyChord("CTRL+K"), "ctrl+k");
+  assert.equal(normalizeKeyChord("BackSpace"), "backspace");
+  // The Kelvin sign is `k` in Unicode's lower case, and no key to
+  // `to_ascii_lowercase`: spawn-core rejects the token, and so does the web.
+  assert.equal("\u212a".toLowerCase(), "k");
+  for (const raw of ["\u212a", "ctrl+\u212a", "bac\u212aspace", "bac\u212aslash", "shift+\u212a"]) {
+    assert.equal(normalizeKeyChord(raw), null, JSON.stringify(raw));
+  }
+  assert.equal(directKeyFromEvent({ key: "\u212a", ctrlKey: true }), null);
+  assert.deepEqual(directKeyFromEvent({ key: "\u212a" }), { kind: "unsupported", key: "\u212a" });
 });
 
 test("the key chord drift check reads a function to the brace Rust ends it at, past a brace in a comment or a raw string", () => {
@@ -3945,6 +4216,26 @@ test("isStaleSnapshotFetch orders snapshot answers by when their fetch started",
   }
 });
 
+test("an idempotency key serves the request it was sent as and no other, and none once the server took it", () => {
+  const request = { address: "t1", mode: "auto", text: "first prompt" } as const;
+  assert.equal(queueKeyServes(undefined, request), true, "a key never sent");
+  // Sent as this request, with no answer that says it was taken: the retry.
+  assert.equal(queueKeyServes({ kind: "sent", request: { ...request } }, request), true);
+  // Sent as any other request: the server would answer 409 for it.
+  for (const other of [
+    { ...request, text: "second prompt" },
+    { ...request, text: "" },
+    { ...request, mode: "steer" as const },
+    { ...request, address: "t2" },
+  ]) {
+    assert.equal(queueKeyServes({ kind: "sent", request: other }, request), false, JSON.stringify(other));
+    assert.equal(queueKeyServes({ kind: "sent", request }, other), false, JSON.stringify(other));
+  }
+  // Taken: spent, for the same request too. Sent again it would be a replay
+  // that delivers nothing, where the operator dispatches anew.
+  assert.equal(queueKeyServes({ kind: "taken" }, request), false);
+});
+
 test("a queue answer outdates the guard exactly when its request may have reached the terminal", () => {
   const item = parseAgentQueueItem({
     id: 7,
@@ -4377,17 +4668,21 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   );
   // So does every queue request that can deliver at once, and each binds its
   // guard the way an action does: when it leaves, not at the last render.
-  for (const [handler, request] of [
-    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)"],
-    ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)"],
-    ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)"],
+  // A dispatch the server took has spent its idempotency key, and that too is
+  // true in whichever selection the answer arrives: it is said first.
+  for (const [handler, request, first] of [
+    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(key);"],
+    ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)", ""],
+    ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)", ""],
   ]) {
     const body = view.slice(view.indexOf(`const ${handler} =`));
     const sent = body.indexOf(`await ${request};`);
     assert.ok(sent > 0, handler);
+    const answered = body.slice(sent + `await ${request};`.length).trimStart();
+    assert.ok(answered.startsWith(first), handler);
     assert.match(
-      body.slice(sent),
-      /^await [^;]+;\s*if \(!deliveryAnswerIsShown\(targetAddress, epoch, res\)\) return;/,
+      answered.slice(first.length),
+      /^\s*if \(!deliveryAnswerIsShown\(targetAddress, epoch, res\)\) return;/,
       handler,
     );
     assert.match(body.slice(0, sent), /const epoch = selectionEpochRef\.current;\s*const res = $/, handler);
@@ -4415,7 +4710,7 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     );
   }
   const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), view.indexOf("const selectedDiscoveryStatus ="));
-  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
+  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(key\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
   assert.equal(answered.length, 9, "dispatch, drain, edit, cancel, reorder, promote, requeue, inspect, events sync");
   assert.equal(handlers.split("await ").length - 1, 9, "and those are all the requests the handlers make");
   assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");

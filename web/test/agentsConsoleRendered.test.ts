@@ -606,12 +606,19 @@ function gate() {
 /** A terminal host with one guard per terminal. Every action a terminal takes
  * moves its guard; a guarded action carrying any other guard gets the
  * server's 409. A queue request that delivers (a dispatch, a drain, a
- * promote) is an action in both respects. The test can hold screen reloads
- * and action answers back. */
+ * promote) is an action in both respects. A dispatch is kept under its
+ * idempotency key, as spawn-cli's `dispatch_queue` keeps it: the same key
+ * with the same terminal, mode and text is a replay that delivers nothing,
+ * with any other it is a 409, and both are decided before the guard is
+ * looked at. The test can hold screen reloads and action answers back. */
 function terminalHost(addresses: readonly string[]) {
   const turns = new Map(addresses.map((address) => [address, 0]));
   const queues = new Map(addresses.map((address) => [address, [] as Array<ReturnType<typeof queueItemOf>>]));
   let queueIds = 0;
+  const keys = new Map<
+    string,
+    { address: string; mode: string; text: string; item: ReturnType<typeof queueItemOf> }
+  >();
   const snapshots = gate();
   const lists = gate();
   const answers = gate();
@@ -622,7 +629,7 @@ function terminalHost(addresses: readonly string[]) {
     deliveries: [] as Array<{
       address: string;
       request: QueueDelivery;
-      body: { expected_guard?: string; force?: boolean; text?: string };
+      body: { expected_guard?: string; force?: boolean; text?: string; key?: string; mode?: string };
       status: number;
     }>,
     /** Put one item into a terminal's persistent queue, waiting to be delivered. */
@@ -712,6 +719,17 @@ function terminalHost(addresses: readonly string[]) {
       if (endpoint === "queue") {
         const items = queues.get(address) ?? [];
         const waiting = items.filter((item) => item.status === "queued");
+        const edited = init.method === "PATCH" ? /^\/(\d+)$/.exec(rest) : null;
+        if (edited) {
+          const item = items.find((queued) => queued.id === Number(edited[1]));
+          if (item === undefined) return answer(404, { error: "no such queue item" });
+          item.text = (JSON.parse(String(init.body)) as { text: string }).text;
+          item.revision += 1;
+          host.timeline.push(`PATCH ${address} queue item ${item.id}`);
+          const saved = answer(200, { item: { ...item } });
+          if (host.holdingActions) await answers.wait(address, init.signal);
+          return saved;
+        }
         if (init.method !== "POST") {
           const listed = answer(200, { address, count: waiting.length, queued_count: waiting.length, items: waiting });
           if (host.holdingQueueLists) await lists.wait(address, init.signal);
@@ -722,6 +740,25 @@ function terminalHost(addresses: readonly string[]) {
           rest === "" ? "dispatch" : rest === "/drain" ? "drain" : promoted ? "promote" : null;
         if (request === null) return answer(404, { error: "no such queue request" });
         const body = JSON.parse(String(init.body ?? "{}")) as (typeof host.deliveries)[number]["body"];
+        const kept = request === "dispatch" && body.key !== undefined ? keys.get(body.key) : undefined;
+        if (kept !== undefined) {
+          const replay = kept.address === address && kept.mode === body.mode && kept.text === (body.text ?? "");
+          host.deliveries.push({ address, request, body, status: replay ? 200 : 409 });
+          host.timeline.push(`POST ${address} queue ${request} -> ${replay ? "200 replayed" : "409 key"}`);
+          if (!replay) {
+            return answer(409, {
+              error: `idempotency key ${JSON.stringify(body.key)} already used for item ${kept.item.id} on terminal ${kept.address} (mode ${kept.mode})`,
+            });
+          }
+          if (host.holdingActions) await answers.wait(address, init.signal);
+          return answer(200, {
+            item: kept.item,
+            replayed: true,
+            dispatched: kept.item.status === "delivered",
+            delivery: null,
+            interrupt: null,
+          });
+        }
         const status = body.expected_guard !== undefined && body.expected_guard !== guardOfTurn(turn) ? 409 : 200;
         host.deliveries.push({ address, request, body, status });
         host.timeline.push(`POST ${address} queue ${request} -> ${status}`);
@@ -730,7 +767,17 @@ function terminalHost(addresses: readonly string[]) {
             error: `guard_mismatch: expected ${body.expected_guard}, got ${guardOfTurn(turn)}`,
           });
         }
-        if (request === "dispatch") host.enqueue(address, body.text ?? "");
+        if (request === "dispatch") {
+          host.enqueue(address, body.text ?? "");
+          if (body.key !== undefined) {
+            keys.set(body.key, {
+              address,
+              mode: body.mode ?? "",
+              text: body.text ?? "",
+              item: items[items.length - 1],
+            });
+          }
+        }
         const item =
           request === "dispatch"
             ? items[items.length - 1]
@@ -1953,5 +2000,281 @@ test("sent custom chords clear their own input at once and never chords typed du
   await settle();
   assert.equal(chords.value, "up", "the reload leaves the new chords alone");
   assert.equal(host.actions.length, 1);
+  await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// Review R7: a spent idempotency key, and an answer that clears a newer draft
+// ---------------------------------------------------------------------------
+
+const QUEUE_EDIT = "编辑";
+const QUEUE_SAVE = "保存";
+/** The composer's idempotency key field. */
+const keyField = (view: MountedConsole) =>
+  view.container.find("idempotency key field", (element) => element.getAttribute("id") === "ar4c-idempotency-key");
+/** The keys the queue dispatches reached the host with, in arrival order. */
+const dispatchKeys = (host: TerminalHost) => host.deliveries.map((sent) => sent.body.key);
+
+test("a queue dispatch answered after its terminal was left and selected again has spent its key: the next draft leaves under a fresh one", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+
+  // Draft #1 is dispatched under K1 and delivered; its answer is late.
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  const [k1] = dispatchKeys(host);
+  assert.equal(typeof k1, "string");
+  assert.equal(keyField(view).value, k1, "the composer holds the key it sent");
+
+  // t1 -> t2 -> t1, then the answer: it is the earlier selection's, and says
+  // nothing here. The key it answers for is spent all the same.
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  host.releaseActions();
+  await settle();
+  assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's dispatch");
+  assert.deepEqual(said(view, "alert"), []);
+  assert.equal(view.field(QUEUE_DRAFT).value, "first prompt", "the draft on show is not the late answer's to clear");
+  assert.notEqual(keyField(view).value, k1, "the spent key is no longer held");
+
+  // Draft #2, a different one, is its own request: a key of its own, taken.
+  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(
+    host.deliveries.map((sent) => [sent.body.text, sent.status]),
+    [
+      ["first prompt", 200],
+      ["second prompt", 200],
+    ],
+  );
+  const [, k2] = dispatchKeys(host);
+  assert.notEqual(k2, k1, "draft #2 does not leave under draft #1's key");
+  assert.equal(host.conflicts(), 0, "no 409");
+  assert.deepEqual(said(view, "alert"), []);
+  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
+  assert.equal(view.field(QUEUE_DRAFT).value, "", "its own answer clears its own draft");
+  assert.ok(![k1, k2].includes(keyField(view).value), "and its key is spent in turn");
+  await view.unmount();
+});
+
+test("a different draft dispatched before the earlier dispatch is answered does not leave under its key either", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  const [k1] = dispatchKeys(host);
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+
+  // No answer for K1 yet: whether the server kept it is not known here. It
+  // was sent as draft #1, so draft #2 gets a key of its own as it leaves.
+  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 2);
+  const [, k2] = dispatchKeys(host);
+  assert.notEqual(k2, k1);
+  assert.deepEqual(host.deliveries[1].body.text, "second prompt");
+  assert.equal(host.deliveries[1].status, 200);
+  assert.equal(keyField(view).value, k2, "the composer shows the key that left");
+
+  // Both answers land, the late one first: one result, of this selection's
+  // dispatch, and neither key is held any more.
+  host.releaseActions();
+  await settle();
+  assert.equal(host.conflicts(), 0, "no 409");
+  assert.deepEqual(said(view, "alert"), []);
+  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
+  assert.equal(view.field(QUEUE_DRAFT).value, "");
+  assert.ok(![k1, k2].includes(keyField(view).value));
+  await view.unmount();
+});
+
+test("a dispatch sent again unchanged before its answer is the same request under the same key: a replay, one delivery", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  const [k1] = dispatchKeys(host);
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+
+  // The draft is as it was sent and nothing says it arrived: sending it again
+  // is the retry an idempotency key is for.
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1]);
+  assert.deepEqual(
+    host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
+    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200 replayed"],
+  );
+  assert.equal(host.guard("t1"), host.guardAfter(1), "delivered once");
+
+  host.releaseActions();
+  await settle();
+  assert.equal(host.conflicts(), 0);
+  assert.deepEqual(said(view, "alert"), []);
+  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递 · 幂等重放 (replayed)关闭"]);
+  assert.notEqual(keyField(view).value, k1, "answered, the key is spent");
+  await view.unmount();
+});
+
+test("the same words dispatched to another terminal are another request: a key of their own, no 409", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+
+  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.terminal("t2"));
+  assert.equal(view.field(QUEUE_DRAFT).value, "same prompt", "the draft goes along to the next terminal");
+  await view.click(view.button(QUEUE_DISPATCH));
+
+  const [k1, k2] = dispatchKeys(host);
+  assert.notEqual(k2, k1);
+  assert.deepEqual(
+    host.deliveries.map((sent) => [sent.address, sent.status]),
+    [
+      ["t1", 200],
+      ["t2", 200],
+    ],
+  );
+  host.releaseActions();
+  await settle();
+  assert.equal(host.conflicts(), 0);
+  assert.deepEqual(said(view, "alert"), []);
+  await view.unmount();
+});
+
+test("a text sent, its terminal left and selected again, and the same text typed again: the late answer leaves the new draft alone", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+
+  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  host.holdingActions = true;
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 1);
+  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "not cleared before the terminal's answer");
+
+  // t1 -> t2 -> t1, and the operator types the same words again: a new draft.
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  await view.type(view.field(TEXT_DRAFT), "same prompt");
+
+  host.releaseActions();
+  await settle();
+  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "the earlier send's answer does not clear it");
+  assert.deepEqual(said(view, "status"), []);
+  assert.equal(host.actions.length, 1, "and nothing more was sent");
+
+  // Sent from this selection, it is cleared by its own answer.
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 2);
+  assert.equal(host.actions[1].status, 200);
+  assert.equal(view.field(TEXT_DRAFT).value, "");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a draft left as it was is not cleared by an answer that lands in a later selection", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+
+  // Text and chords, each sent and answered late, after t1 -> t2 -> t1.
+  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  host.holdingActions = true;
+  await view.click(view.button(SEND_TEXT));
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  host.releaseActions();
+  await settle();
+  assert.equal(view.field(TEXT_DRAFT).value, "same prompt", "what an action consumed is released in its own selection only");
+  assert.deepEqual(said(view, "status"), []);
+
+  await view.type(view.field(CHORD_DRAFT), "down enter");
+  host.holdingActions = true;
+  await view.click(view.button(SEND_CHORDS));
+  assert.equal(host.actions.length, 2);
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  host.releaseActions();
+  await settle();
+  assert.equal(view.field(CHORD_DRAFT).value, "down enter");
+  assert.deepEqual(said(view, "status"), []);
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("the same words typed again while their send is in flight are a new draft: the answer clears nothing", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+
+  // A queue dispatch.
+  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  await view.type(view.field(QUEUE_DRAFT), "same prompt");
+  host.releaseActions();
+  await settle();
+  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递关闭"], "the dispatch is answered and reported");
+  assert.equal(view.field(QUEUE_DRAFT).value, "same prompt", "and the draft typed since stays");
+
+  // A sent text: the two composers share the draft.
+  await view.click(view.button(DIRECT_TUI_TAB));
+  host.holdingActions = true;
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 1);
+  await view.type(view.field(TEXT_DRAFT), "same prompt");
+  host.releaseActions();
+  await settle();
+  assert.equal(host.actions[0].status, 200);
+  assert.equal(view.field(TEXT_DRAFT).value, "same prompt");
+
+  // Custom chords.
+  await view.type(view.field(CHORD_DRAFT), "down");
+  host.holdingActions = true;
+  await view.click(view.button(SEND_CHORDS));
+  assert.equal(host.actions.length, 2);
+  await view.type(view.field(CHORD_DRAFT), "down");
+  host.releaseActions();
+  await settle();
+  assert.equal(host.actions[1].status, 200);
+  assert.equal(view.field(CHORD_DRAFT).value, "down");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a queue item's editor closes on the text it saved, and stays open on one typed while the save was out", async () => {
+  const host = terminalHost(["t1"]);
+  host.enqueue("t1", "queued prompt");
+  const view = await mountConsole(host, "t1");
+  const EDITOR = "编辑队列项 #1";
+  const editors = () => view.container.findAll((element) => element.getAttribute("aria-label") === EDITOR);
+
+  // Saved and answered with nothing typed since: the editor closes.
+  await view.click(view.button(QUEUE_EDIT));
+  await view.type(view.field(EDITOR), "edited prompt");
+  await view.click(view.button(QUEUE_SAVE));
+  assert.deepEqual(host.timeline.filter((entry) => entry.startsWith("PATCH")), ["PATCH t1 queue item 1"]);
+  assert.equal(editors().length, 0, "closed on the text it saved");
+  assert.ok(view.container.textContent.includes("edited prompt"));
+
+  // Saved, and more is typed before the answer: that is not the saved text.
+  await view.click(view.button(QUEUE_EDIT));
+  await view.type(view.field(EDITOR), "edited again");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_SAVE));
+  await view.type(view.field(EDITOR), "edited again, and more");
+  host.releaseActions();
+  await settle();
+  assert.equal(editors().length, 1, "the editor stays open");
+  assert.equal(view.field(EDITOR).value, "edited again, and more");
+  assert.deepEqual(said(view, "status"), ["已保存队列项 #1关闭"], "the save itself is reported");
   await view.unmount();
 });
