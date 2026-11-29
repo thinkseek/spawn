@@ -13,7 +13,6 @@ import {
 
 import {
   describeQueueMode,
-  generateQueueIdempotencyKey,
   isGuardedPolicyMode,
   isValidScreenGuard,
   MAX_QUEUE_KEY_BYTES,
@@ -55,7 +54,9 @@ export interface AgentComposerPanelProps {
   queueGuardOption: QueueGuardOption;
   onQueueGuardOptionChange: (opt: QueueGuardOption) => void;
   idempotencyKey: string;
+  /** The operator typed a key: it is theirs, and leaves as typed. */
   onIdempotencyKeyChange: (key: string) => void;
+  /** Replace the key held with a fresh one of the view's own. */
   onRegenerateIdempotencyKey: () => void;
   textDraft: string;
   onTextDraftChange: (text: string) => void;
@@ -243,7 +244,10 @@ export function AgentComposerPanel({
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={onRegenerateIdempotencyKey}
+              onClick={() => {
+                onRegenerateIdempotencyKey();
+                onDismissQueueMutationState();
+              }}
               className={cx(
                 "rounded-control border border-warning/40 bg-surface px-2.5 py-1 text-micro font-medium text-foreground hover:bg-surface-hover",
                 FOCUS_RING,
@@ -559,9 +563,7 @@ export function AgentComposerPanel({
                   />
                   <button
                     type="button"
-                    onClick={() =>
-                      onIdempotencyKeyChange(generateQueueIdempotencyKey())
-                    }
+                    onClick={onRegenerateIdempotencyKey}
                     title={tr(
                       locale,
                       "重新生成幂等 Key",

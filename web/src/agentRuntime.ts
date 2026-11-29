@@ -4149,6 +4149,46 @@ export function queueKeyServes(
   }
 }
 
+/** The idempotency key a composer holds for its next dispatch, and who put it
+ * there. Each entry is its own value: an answer retires the entry its dispatch
+ * left with, never one put there since, even one of the same key. */
+export interface HeldQueueKey {
+  /** `auto`: the view generated it, and the view replaces it when it no longer
+   * serves the request leaving. `manual`: the operator typed it, and it leaves
+   * as typed, whatever this view has sent it with before: sending a request
+   * again under its own key is the replay the operator asked for, and a key
+   * that does not fit the request is the server's 409 to say, not the view's
+   * to hide behind another key. */
+  origin: "auto" | "manual";
+  key: string;
+}
+
+/** A key of the view's own making, for a request not sent yet. */
+export function freshQueueKey(): HeldQueueKey {
+  return { origin: "auto", key: generateQueueIdempotencyKey() };
+}
+
+/** The key a dispatch of `request` leaves with, given the key held and what
+ * this view has sent under each key so far. The operator's key is the key
+ * typed, without the blanks around it (the `Idempotency-Key` header cannot
+ * carry them, and the server refuses a header that differs from the body). The
+ * view's own key leaves only if it serves the request; a fresh one replaces it
+ * otherwise. */
+export function queueKeyLeaving(
+  held: HeldQueueKey,
+  uses: ReadonlyMap<string, QueueKeyUse>,
+  request: QueueRequestIdentity,
+): HeldQueueKey {
+  switch (held.origin) {
+    case "manual": {
+      const key = held.key.trim();
+      return key === held.key ? held : { origin: "manual", key };
+    }
+    case "auto":
+      return queueKeyServes(uses.get(held.key), request) ? held : freshQueueKey();
+  }
+}
+
 /** Build fail-closed `POST /api/agents/<addr>/queue` payload honoring RBAC and mode rules. */
 export function buildQueueDispatchRequest(params: {
   mode: AgentQueueMode;

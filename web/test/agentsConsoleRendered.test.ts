@@ -2149,6 +2149,153 @@ test("the same words dispatched to another terminal are another request: a key o
   await view.unmount();
 });
 
+// ---------------------------------------------------------------------------
+// Review R8: a key the operator typed is the operator's, and leaves as typed
+// ---------------------------------------------------------------------------
+
+const QUEUE_NEW_KEY = "生成新 Key";
+
+test("a taken key the operator types back in leaves as typed: the same prompt again is a replay, one delivery", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+
+  // Draft #1 is dispatched under K1, a key of the view's own, and taken.
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  const [k1] = dispatchKeys(host);
+  assert.equal(typeof k1, "string");
+  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递关闭"]);
+  assert.notEqual(keyField(view).value, k1, "taken, the key is no longer held");
+
+  // The operator puts K1 back and sends the same prompt: a replay, asked for.
+  await view.type(keyField(view), k1 as string);
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1], "no other key in place of the one typed");
+  assert.deepEqual(
+    host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
+    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200 replayed"],
+  );
+  assert.equal(host.guard("t1"), host.guardAfter(1), "delivered once");
+  assert.equal(host.conflicts(), 0);
+  assert.deepEqual(said(view, "alert"), []);
+  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递 · 幂等重放 (replayed)关闭"]);
+  assert.notEqual(keyField(view).value, k1, "answered, the key is not left for the next click");
+
+  // And again, pasted with blanks around it: the key is what is between them.
+  await view.type(keyField(view), `  ${k1} `);
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1, k1]);
+  assert.equal(host.guard("t1"), host.guardAfter(1), "still delivered once");
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a key the operator typed is spent by its dispatch like any other: the next draft leaves under a fresh one", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  const k1 = "operator-key-1";
+
+  await view.type(keyField(view), k1);
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1], "the key typed is the key sent");
+  const k2 = keyField(view).value;
+  assert.notEqual(k2, k1, "taken, the typed key is not left for the next click");
+  assert.match(k2, /^webq-/, "a key of the view's own is held in its place");
+
+  // Draft #2, the key field untouched: its own request, under the fresh key.
+  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k2]);
+  assert.deepEqual(
+    host.deliveries.map((sent) => [sent.body.text, sent.status]),
+    [
+      ["first prompt", 200],
+      ["second prompt", 200],
+    ],
+  );
+  assert.equal(host.conflicts(), 0, "no 409");
+  assert.deepEqual(said(view, "alert"), []);
+  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
+  assert.ok(![k1, k2].includes(keyField(view).value), "and that key is spent in turn");
+  await view.unmount();
+});
+
+test("a typed key that does not fit the request is the server's 409 to say: no other key is sent in its place", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  const [k1] = dispatchKeys(host);
+
+  // K1 typed back for another prompt: the request leaves as the operator made
+  // it, and the refusal is shown with the key still held.
+  await view.type(keyField(view), k1 as string);
+  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(
+    host.deliveries.map((sent) => [sent.body.key, sent.body.text, sent.status]),
+    [
+      [k1, "first prompt", 200],
+      [k1, "second prompt", 409],
+    ],
+  );
+  assert.equal(host.guard("t1"), host.guardAfter(1), "nothing more delivered");
+  const [refusal, ...others] = said(view, "alert");
+  assert.match(refusal, /幂等键冲突/);
+  assert.ok(refusal.includes(`key=${k1}`));
+  assert.deepEqual(others, []);
+  assert.equal(keyField(view).value, k1, "the key typed stays until the operator replaces it");
+  assert.equal(view.field(QUEUE_DRAFT).value, "second prompt");
+
+  // A new key, asked for: a key of the view's own, and the draft is delivered.
+  await view.click(view.button(QUEUE_NEW_KEY));
+  assert.deepEqual(said(view, "alert"), []);
+  const k2 = keyField(view).value;
+  assert.notEqual(k2, k1);
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1, k2]);
+  assert.equal(host.deliveries[2].status, 200);
+  assert.equal(host.guard("t1"), host.guardAfter(2));
+  await view.unmount();
+});
+
+test("a key typed in again while its dispatch is out is not the late answer's to replace: sent again, it is a replay", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  const k1 = "operator-key-1";
+
+  await view.type(keyField(view), k1);
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+
+  // The operator replaces the key and then types K1 in again, before any
+  // answer: this K1 was entered after the dispatch that is out.
+  await view.type(keyField(view), "operator-key-other");
+  await view.type(keyField(view), k1);
+  host.releaseActions();
+  await settle();
+  assert.equal(keyField(view).value, k1, "the answer retires the key as dispatched, not the one typed since");
+  assert.equal(view.field(QUEUE_DRAFT).value, "first prompt");
+
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1]);
+  assert.deepEqual(
+    host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
+    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200 replayed"],
+  );
+  assert.equal(host.guard("t1"), host.guardAfter(1), "delivered once");
+  assert.equal(host.conflicts(), 0);
+  assert.notEqual(keyField(view).value, k1, "answered in this selection, it is retired");
+  await view.unmount();
+});
+
 test("a text sent, its terminal left and selected again, and the same text typed again: the late answer leaves the new draft alone", async () => {
   const host = terminalHost(["t1", "t2"]);
   const view = await mountConsole(host, "t1");
