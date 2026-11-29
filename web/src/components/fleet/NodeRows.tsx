@@ -2,8 +2,8 @@ import { readApi, usePoll } from "../../api";
 import type { NodeRow } from "../../nodes";
 import {
   buildShaBadge,
+  capacityText,
   coresText,
-  gibText,
   mergeNodeRows,
   nodeVersionText,
   normalizeNodes,
@@ -29,17 +29,37 @@ const POWER_TONE = {
 
 const fetchNodes = (signal: AbortSignal) => readApi("/api/nodes", signal, normalizeNodes);
 
+export interface NodeRowsProps {
+  fleetNodes?: readonly NodeRow[];
+  externalNodes?: { data: NodeRow[] | null; error: string | null };
+}
+
 /**
- * The nodes Spawn may use (multi-host P1, `/api/nodes`): one compact row
- * per node, with its power (AC or battery, its charge, charging or not)
- * and the low-battery soft drain when it holds (issue #91). It polls only
- * while shown (the Fleet details open), and reads again on a node event of
- * the live stream. Nothing
- * shows while no node is joined; a read that failed says so, beside the
- * last rows read.
+ * The nodes Spawn may use (multi-host P1 + spawn-node v1, `/api/nodes`): one compact row
+ * per node, with live memory, storage/tmpfs, power and schedulability. Reuses
+ * parent `externalNodes` when provided to avoid duplicate `/api/nodes` polling.
  */
-export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {}) {
+export function NodeRows({ fleetNodes, externalNodes }: NodeRowsProps = {}) {
+  if (externalNodes) {
+    return <NodeRowsBody fleetNodes={fleetNodes} data={externalNodes.data} error={externalNodes.error} />;
+  }
+  return <PolledNodeRows fleetNodes={fleetNodes} />;
+}
+
+function PolledNodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] }) {
   const { data, error } = usePoll("nodes", fetchNodes, 30_000, { live: ["nodes"] });
+  return <NodeRowsBody fleetNodes={fleetNodes} data={data} error={error} />;
+}
+
+function NodeRowsBody({
+  fleetNodes,
+  data,
+  error,
+}: {
+  fleetNodes?: readonly NodeRow[];
+  data: NodeRow[] | null;
+  error: string | null;
+}) {
   const rows = mergeNodeRows(data, fleetNodes);
   if (!error && rows.length === 0) return null;
   return (
@@ -56,6 +76,32 @@ export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {
         {rows.map((node) => {
           const sha = buildShaBadge(node);
           const version = nodeVersionText(node);
+          const memText =
+            node.mem_available_bytes !== null && node.mem_bytes !== null
+              ? `${capacityText(node.mem_available_bytes)}/${capacityText(node.mem_bytes)} mem`
+              : node.mem_available_bytes !== null
+                ? `${capacityText(node.mem_available_bytes)} free mem`
+                : `${capacityText(node.mem_bytes)} mem`;
+          const memTitle =
+            node.mem_available_bytes !== null && node.mem_bytes !== null
+              ? "available / total memory"
+              : "memory";
+          const storageText =
+            node.disk_free_bytes !== null
+              ? `${capacityText(node.disk_free_bytes)} free`
+              : node.disk_total_bytes !== null
+                ? `${capacityText(node.disk_total_bytes)} disk${node.tmpfs_free_bytes !== null ? ` · ${capacityText(node.tmpfs_free_bytes)} tmpfs` : ""}`
+                : node.tmpfs_free_bytes !== null
+                  ? `${capacityText(node.tmpfs_free_bytes)} tmpfs`
+                  : "— free";
+          const storageTitle =
+            node.disk_free_bytes !== null
+              ? "free disk of the node user's home"
+              : node.disk_total_bytes !== null
+                ? "total configured disk (free tmpfs when reported)"
+                : node.tmpfs_free_bytes !== null
+                  ? "free ephemeral tmpfs budget"
+                  : "free disk";
           return (
             <li
               key={node.name}
@@ -102,8 +148,8 @@ export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {
               )}
               <span>{node.arch ?? "—"}</span>
               <span title="cores (the cgroup's limit)">{coresText(node)} cores</span>
-              <span title="memory">{gibText(node.mem_bytes)} mem</span>
-              <span title="free disk of the node user's home">{gibText(node.disk_free_bytes)} free</span>
+              <span title={memTitle}>{memText}</span>
+              <span title={storageTitle}>{storageText}</span>
               <span className="truncate">{node.gpu ?? "no GPU"}</span>
               {node.power && (
                 <span

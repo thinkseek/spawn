@@ -50,10 +50,19 @@ import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import { FOCUS_RING, FOCUS_RING_INSET, cx, sinceText, useLocale } from "../ui";
 
 const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
 
 function formatGiB(bytes: number): string {
   const gib = bytes / GIB;
   return `${gib.toFixed(gib < 10 ? 1 : 0)} GiB`;
+}
+
+function formatCapacity(bytes: number): string {
+  if (bytes >= TIB) {
+    const tib = bytes / TIB;
+    return `${tib.toFixed(tib < 10 ? 1 : 0)} TiB`;
+  }
+  return formatGiB(bytes);
 }
 
 /** What a resume from the page came to. */
@@ -181,6 +190,7 @@ export function SystemStatusHero({
   missionProgress,
   freshnessLevel,
   freshnessLabel,
+  onShowNodes,
   onShowMissions,
   onShowAgents,
   trustMode = "balanced",
@@ -195,6 +205,7 @@ export function SystemStatusHero({
   missionProgress: MissionProgressSummary;
   freshnessLevel: "fresh" | "aging" | "frozen";
   freshnessLabel: string;
+  onShowNodes?: () => void;
   onShowMissions: () => void;
   onShowAgents: () => void;
   trustMode?: TrustMode;
@@ -238,10 +249,216 @@ export function SystemStatusHero({
     label: trustModeMeta(mode, locale).label,
   }));
   const trustMeta = trustModeMeta(trustMode, locale);
+
+  const { compute } = status;
+  const hasComputeNodes = status.nodesTotal > 0;
+  const primaryTight = status.diskLowCount > 0 || status.primaryMemoryLow;
+  const anyResourceLow = compute.diskLow || compute.memoryLow || primaryTight;
+
+  const computeLines = compute.breakdown.map((node) => {
+    const parts: string[] = [];
+    if (node.cores !== null) parts.push(`${node.cores}C`);
+    if (node.memAvailBytes !== null && node.memTotalBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `内存 ${formatCapacity(node.memAvailBytes)}/${formatCapacity(node.memTotalBytes)}`
+          : `Mem ${formatCapacity(node.memAvailBytes)}/${formatCapacity(node.memTotalBytes)}`,
+      );
+    } else if (node.memAvailBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `可用内存 ${formatCapacity(node.memAvailBytes)}`
+          : `Mem free ${formatCapacity(node.memAvailBytes)}`,
+      );
+    } else if (node.memTotalBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `内存 ${formatCapacity(node.memTotalBytes)}`
+          : `Mem ${formatCapacity(node.memTotalBytes)}`,
+      );
+    }
+    if (node.diskFreeBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `存储余 ${formatCapacity(node.diskFreeBytes)}`
+          : `Disk free ${formatCapacity(node.diskFreeBytes)}`,
+      );
+    } else if (node.diskTotalBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `磁盘 ${formatCapacity(node.diskTotalBytes)}`
+          : `Disk ${formatCapacity(node.diskTotalBytes)}`,
+      );
+    }
+    if (node.tmpfsFreeBytes !== null) {
+      parts.push(
+        locale === "zh"
+          ? `暂存余 ${formatCapacity(node.tmpfsFreeBytes)}`
+          : `tmpfs free ${formatCapacity(node.tmpfsFreeBytes)}`,
+      );
+    }
+    return `${node.name}: ${parts.join(" · ") || tr(locale, "在线", "live")}`;
+  });
+
+  const primaryParts: string[] = [];
+  if (status.memoryAvailBytes !== null) {
+    primaryParts.push(
+      locale === "zh"
+        ? `可用内存 ${formatCapacity(status.memoryAvailBytes)}`
+        : `Mem free ${formatCapacity(status.memoryAvailBytes)}`,
+    );
+  }
+  if (status.tightestDiskFreeBytes !== null) {
+    primaryParts.push(
+      locale === "zh"
+        ? `磁盘余 ${formatCapacity(status.tightestDiskFreeBytes)}`
+        : `Disk free ${formatCapacity(status.tightestDiskFreeBytes)}`,
+    );
+  }
+  const primaryLine =
+    primaryParts.length > 0 ? `${tr(locale, "主控", "Primary")}: ${primaryParts.join(" · ")}` : undefined;
+  const resourceTooltip = [...computeLines, primaryLine].filter(Boolean).join("\n") || undefined;
+
+  const chips: Array<{ key: string; text: string; warn?: boolean; title?: string }> = [];
+  let computeShown = false;
+  if (hasComputeNodes) {
+    if (compute.memAvailBytes !== null) {
+      const ratio =
+        compute.memTotalBytes !== null ? `/${formatCapacity(compute.memTotalBytes)}` : "";
+      chips.push({
+        key: "mem",
+        text: `${tr(locale, "算力内存 余", "Compute mem free")} ${formatCapacity(compute.memAvailBytes)}${ratio}`,
+        warn: compute.memoryLow,
+        title: resourceTooltip,
+      });
+      computeShown = true;
+    } else if (compute.memTotalBytes !== null) {
+      chips.push({
+        key: "mem",
+        text: `${tr(locale, "算力内存", "Compute mem")} ${formatCapacity(compute.memTotalBytes)}`,
+        title: resourceTooltip,
+      });
+      computeShown = true;
+    } else if (status.memoryAvailBytes !== null) {
+      const pct = status.memoryUsedPct !== null ? ` (${100 - status.memoryUsedPct}%)` : "";
+      chips.push({
+        key: "mem",
+        text: `${tr(locale, "主控内存 余", "Primary mem free")} ${formatCapacity(status.memoryAvailBytes)}${pct}`,
+        warn: status.primaryMemoryLow,
+        title: primaryLine,
+      });
+    }
+
+    if (compute.diskFreeBytes !== null) {
+      chips.push({
+        key: "disk",
+        text: `${tr(locale, "算力存储 余", "Compute disk free")} ${formatCapacity(compute.diskFreeBytes)}`,
+        warn: compute.diskLow,
+        title: resourceTooltip,
+      });
+      computeShown = true;
+    } else if (compute.diskTotalBytes !== null) {
+      const tmpfs =
+        compute.tmpfsFreeBytes !== null
+          ? tr(
+              locale,
+              ` · 暂存余 ${formatCapacity(compute.tmpfsFreeBytes)}`,
+              ` · ${formatCapacity(compute.tmpfsFreeBytes)} tmpfs`,
+            )
+          : "";
+      chips.push({
+        key: "disk",
+        text: `${tr(locale, "算力磁盘", "Compute disk")} ${formatCapacity(compute.diskTotalBytes)}${tmpfs}`,
+        title: resourceTooltip,
+      });
+      computeShown = true;
+    } else if (compute.tmpfsFreeBytes !== null) {
+      chips.push({
+        key: "disk",
+        text: `${tr(locale, "算力暂存 余", "Compute tmpfs free")} ${formatCapacity(compute.tmpfsFreeBytes)}`,
+        title: resourceTooltip,
+      });
+      computeShown = true;
+    } else if (status.tightestDiskFreeBytes !== null) {
+      chips.push({
+        key: "disk",
+        text: `${tr(locale, "主控磁盘 余", "Primary disk free")} ${formatCapacity(status.tightestDiskFreeBytes)}`,
+        warn: status.diskLowCount > 0,
+        title: primaryLine,
+      });
+    }
+
+    if (computeShown && primaryTight) {
+      chips.push({
+        key: "primary-warn",
+        text: tr(locale, "主控资源偏紧", "Primary tight"),
+        warn: true,
+        title: primaryLine,
+      });
+    }
+  } else {
+    if (status.memoryAvailBytes !== null) {
+      const pct = status.memoryUsedPct !== null ? ` (${100 - status.memoryUsedPct}%)` : "";
+      chips.push({
+        key: "mem",
+        text: `${tr(locale, "主控内存 余", "Primary mem free")} ${formatCapacity(status.memoryAvailBytes)}${pct}`,
+        warn: status.primaryMemoryLow,
+        title: primaryLine,
+      });
+    }
+    if (status.tightestDiskFreeBytes !== null) {
+      chips.push({
+        key: "disk",
+        text: `${tr(locale, "主控磁盘 余", "Primary disk free")} ${formatCapacity(status.tightestDiskFreeBytes)}`,
+        warn: status.diskLowCount > 0,
+        title: primaryLine,
+      });
+    }
+  }
+
   const showHardware =
-    trustMode === "verbose" ||
-    status.diskLowCount > 0 ||
-    (trustMode === "balanced" && (status.memoryAvailBytes !== null || status.tightestDiskFreeBytes !== null));
+    chips.length > 0 && (anyResourceLow || trustMode !== "quiet");
+
+  const nodeCardValue = hasComputeNodes
+    ? `${status.nodesOnline}/${status.nodesTotal}`
+    : tr(locale, "主控在线", "Primary");
+  const nodeCardTone =
+    hasComputeNodes && status.nodesOnline === 0
+      ? "text-destructive"
+      : hasComputeNodes && status.nodesOnline < status.nodesTotal
+        ? "text-warning"
+        : "text-foreground";
+  const nodeCardSub = hasComputeNodes
+    ? compute.coresTotal !== null
+      ? tr(
+          locale,
+          `${status.nodesOnline} 台在线 · ${compute.coresTotal} 核`,
+          `${status.nodesOnline} live · ${compute.coresTotal} cores`,
+        )
+      : tr(
+          locale,
+          `${status.nodesOnline} 台在线 · 共 ${status.nodesTotal} 台`,
+          `${status.nodesOnline} of ${status.nodesTotal} online`,
+        )
+    : tr(locale, "当前仅单节点控制面", "Single-host control plane");
+
+  const nodeCardInner = (
+    <>
+      <div className="flex items-center gap-1.5 text-micro text-faint-foreground">
+        <Server size={12} aria-hidden="true" />
+        <span>{hasComputeNodes ? tr(locale, "算力节点", "Compute Nodes") : tr(locale, "节点连接", "Nodes")}</span>
+        {onShowNodes && hasComputeNodes && (
+          <ArrowRight size={11} className="ml-auto text-faint-foreground" aria-hidden="true" />
+        )}
+      </div>
+      <div className={cx("tnum mt-1 text-title-sm font-semibold", nodeCardTone)}>
+        {nodeCardValue}
+      </div>
+      <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
+        {nodeCardSub}
+      </p>
+    </>
+  );
 
   const copyBrief = () => {
     if (!briefText) return;
@@ -304,24 +521,26 @@ export function SystemStatusHero({
       </div>
 
       <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-        <div className="rounded-control border border-surface-border/70 bg-inset px-3 py-2.5">
-          <div className="flex items-center gap-1.5 text-micro text-faint-foreground">
-            <Server size={12} aria-hidden="true" />
-            <span>{tr(locale, "节点连接", "Nodes")}</span>
+        {onShowNodes && hasComputeNodes ? (
+          <button
+            type="button"
+            onClick={onShowNodes}
+            title={resourceTooltip}
+            className={cx(
+              "rounded-control border border-surface-border/70 bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover",
+              FOCUS_RING_INSET,
+            )}
+          >
+            {nodeCardInner}
+          </button>
+        ) : (
+          <div
+            title={resourceTooltip}
+            className="rounded-control border border-surface-border/70 bg-inset px-3 py-2.5"
+          >
+            {nodeCardInner}
           </div>
-          <div className="tnum mt-1 text-title-sm font-semibold text-foreground">
-            {status.nodesTotal > 0 ? `${status.nodesOnline}/${status.nodesTotal}` : tr(locale, "主控在线", "Primary")}
-          </div>
-          <p className="mt-0.5 truncate text-micro text-muted-foreground">
-            {status.nodesTotal > 0
-              ? tr(
-                  locale,
-                  `${status.nodesOnline} 台在线 · 共 ${status.nodesTotal} 台`,
-                  `${status.nodesOnline} of ${status.nodesTotal} online`,
-                )
-              : tr(locale, "当前仅单节点控制面", "Single-host control plane")}
-          </p>
-        </div>
+        )}
 
         <div className="rounded-control border border-surface-border/70 bg-inset px-3 py-2.5">
           <div className="flex items-center gap-1.5 text-micro text-faint-foreground">
@@ -476,22 +695,18 @@ export function SystemStatusHero({
 
           {showHardware && (
             <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
-              {status.memoryAvailBytes !== null && (
-                <span className="tnum rounded-chip bg-inset px-2 py-0.5">
-                  {tr(locale, "可用内存", "Mem free")} {formatGiB(status.memoryAvailBytes)}
-                  {status.memoryUsedPct !== null ? ` (${100 - status.memoryUsedPct}%)` : ""}
-                </span>
-              )}
-              {status.tightestDiskFreeBytes !== null && (
+              {chips.map((chip) => (
                 <span
+                  key={chip.key}
+                  title={chip.title}
                   className={cx(
                     "tnum rounded-chip px-2 py-0.5",
-                    status.diskLowCount > 0 ? "bg-wait-tint text-warning" : "bg-inset",
+                    chip.warn ? "bg-wait-tint text-warning" : "bg-inset",
                   )}
                 >
-                  {tr(locale, "磁盘余量", "Disk")} {formatGiB(status.tightestDiskFreeBytes)}
+                  {chip.text}
                 </span>
-              )}
+              ))}
             </div>
           )}
 

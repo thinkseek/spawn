@@ -1,11 +1,12 @@
 import { Suspense, useCallback, useMemo, useState } from "react";
 import { ChevronRight, Inbox, ShieldAlert, X } from "lucide-react";
 
-import { fetchApprovals, usePoll, type Alert, type PollResult } from "../../api";
+import { fetchApprovals, readApi, usePoll, type Alert, type PollResult } from "../../api";
 import { freshAt } from "../../validated";
 import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
+import { mergeNodeRows, normalizeNodes } from "../../nodes";
 import type { NeedItem } from "../../home";
 import {
   actionableHomeNeeds,
@@ -57,6 +58,8 @@ const loadAgentDetail = () =>
 const loadFleetDetailsSection = () => import("./FleetDetailsSection");
 const loadTriageInboxDrawer = () =>
   import("../home/TriageInboxDrawer").then((mod) => ({ default: mod.TriageInboxDrawer }));
+
+const fetchNodes = (signal: AbortSignal) => readApi("/api/nodes", signal, normalizeNodes);
 
 const AgentDetail = retryableLazy(loadAgentDetail);
 const FleetDetailsSection = retryableLazy(loadFleetDetailsSection);
@@ -159,7 +162,14 @@ export function FleetView({
   const approvalsPoll = usePoll("approvals", fetchApprovals, 10_000, {
     live: ["approvals"],
   });
+  const nodesPoll = usePoll("nodes", fetchNodes, 30_000, {
+    live: ["nodes"],
+  });
   const data = fleet.data;
+  const effectiveNodes = useMemo(
+    () => mergeNodeRows(nodesPoll.data, data?.nodes),
+    [nodesPoll.data, data?.nodes],
+  );
   const selected =
     data?.agents.find((agent) => agent.session_id === selectedId) ?? null;
   const updated = data?.health.generated_at_ms ?? null;
@@ -201,15 +211,15 @@ export function FleetView({
   );
 
   const latestNodeBeatMs = useMemo(() => {
-    if (!data?.nodes.length) return null;
+    if (!effectiveNodes.length) return null;
     let max: number | null = null;
-    for (const node of data.nodes) {
+    for (const node of effectiveNodes) {
       if (node.sampled_ms !== null && (max === null || node.sampled_ms > max)) {
         max = node.sampled_ms;
       }
     }
     return max;
-  }, [data?.nodes]);
+  }, [effectiveNodes]);
   const rawSnapshotAt = data?.generated_at_ms ?? updated;
   const snapshotAt = rawSnapshotAt !== null ? freshAt(rawSnapshotAt, fleet.checkedAt) : null;
   const displayUpdated = updated !== null ? freshAt(updated, fleet.checkedAt) : null;
@@ -302,13 +312,13 @@ export function FleetView({
         health: data?.health ?? null,
         liveness,
         agents: agents ?? null,
-        nodes: data?.nodes ?? [],
+        nodes: effectiveNodes,
         missionProgress,
         actionCount: actionItems.filter((item) => item.tone === "act").length,
         criticalOutageCount: countOutageAlerts(actionItems),
         freshnessLevel: freshness.level,
       }),
-    [data?.health, data?.nodes, liveness, agents, missionProgress, actionItems, freshness.level],
+    [data?.health, effectiveNodes, liveness, agents, missionProgress, actionItems, freshness.level],
   );
   const briefText = useMemo(
     () =>
@@ -434,6 +444,7 @@ export function FleetView({
               masterControl={<MasterComposer />}
               agents={agentsNowModel}
               onOpenAgent={openAgent}
+              onShowNodes={() => setDetailsOpen(true)}
               onShowMissions={onShowMissions}
               onShowAgents={onShowAgents ?? (() => undefined)}
               onShowFeatures={onShowFeatures ?? (() => undefined)}
@@ -493,6 +504,7 @@ export function FleetView({
                     liveness={liveness}
                     groups={groups}
                     engine={engine}
+                    nodesPoll={nodesPoll}
                     selectedId={selectedId}
                     onSelect={onSelect}
                   />

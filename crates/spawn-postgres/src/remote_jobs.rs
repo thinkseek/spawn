@@ -623,6 +623,22 @@ pub struct NodeV1 {
     /// (printable ASCII, at most 64 bytes); none when not sent.
     #[serde(default)]
     pub node_version: Option<String>,
+    /// Live available host memory in MiB, from its last beat's
+    /// `mem_available_mb`; none before its first beat or when omitted.
+    #[serde(default)]
+    pub mem_available_mb: Option<u64>,
+    /// Live free disk space in MiB, from its last beat's `disk_free_mb`
+    /// when reported; none otherwise (never synthesized from spec totals).
+    #[serde(default)]
+    pub disk_free_mb: Option<u64>,
+    /// Free and total ephemeral tmpfs budget in MiB (`{free, total}`),
+    /// from its last beat's `tmpfs_budget_mb`; none when omitted.
+    #[serde(default)]
+    pub tmpfs_budget_mb: Option<Value>,
+    /// 1-minute host load average scaled by 1000 (`load1_milli`), from its
+    /// last beat; none when omitted.
+    #[serde(default)]
+    pub load1_milli: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -647,6 +663,14 @@ struct RawNodeV1 {
     build_sha: Option<String>,
     #[serde(default)]
     node_version: Option<String>,
+    #[serde(default)]
+    mem_available_mb: Option<u64>,
+    #[serde(default)]
+    disk_free_mb: Option<u64>,
+    #[serde(default)]
+    tmpfs_budget_mb: Option<Value>,
+    #[serde(default)]
+    load1_milli: Option<u64>,
 }
 
 impl TryFrom<RawNodeV1> for NodeV1 {
@@ -683,6 +707,10 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             power: raw.power,
             build_sha: raw.build_sha,
             node_version: raw.node_version,
+            mem_available_mb: raw.mem_available_mb,
+            disk_free_mb: raw.disk_free_mb,
+            tmpfs_budget_mb: raw.tmpfs_budget_mb,
+            load1_milli: raw.load1_milli,
         })
     }
 }
@@ -690,9 +718,10 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// The fields `nodes_v1`/`node_v1` read out of a node's last beat
 /// (`spawn_node_state.beat`), each null unless well formed: `power` an
 /// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
-/// printable ASCII characters. The gateway refuses a beat with a malformed
-/// one; the checks here keep a row written another way from reaching the
-/// readers.
+/// printable ASCII characters, non-negative integers for
+/// `mem_available_mb`/`disk_free_mb`/`load1_milli`, and an object for
+/// `tmpfs_budget_mb`. The gateway refuses a beat with a malformed one; the
+/// checks here keep a row written another way from reaching the readers.
 const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         'power',
         case when jsonb_typeof(n.beat -> 'power') = 'object' then n.beat -> 'power' end,
@@ -703,7 +732,22 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         'node_version',
         case when jsonb_typeof(n.beat -> 'node_version') = 'string'
                   and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$'
-             then n.beat -> 'node_version' end)";
+             then n.beat -> 'node_version' end,
+        'mem_available_mb',
+        case when jsonb_typeof(n.beat -> 'mem_available_mb') = 'number'
+                  and (n.beat ->> 'mem_available_mb') ~ '^[0-9]+$'
+             then n.beat -> 'mem_available_mb' end,
+        'disk_free_mb',
+        case when jsonb_typeof(n.beat -> 'disk_free_mb') = 'number'
+                  and (n.beat ->> 'disk_free_mb') ~ '^[0-9]+$'
+             then n.beat -> 'disk_free_mb' end,
+        'tmpfs_budget_mb',
+        case when jsonb_typeof(n.beat -> 'tmpfs_budget_mb') = 'object'
+             then n.beat -> 'tmpfs_budget_mb' end,
+        'load1_milli',
+        case when jsonb_typeof(n.beat -> 'load1_milli') = 'number'
+                  and (n.beat ->> 'load1_milli') ~ '^[0-9]+$'
+             then n.beat -> 'load1_milli' end)";
 
 /// `POST /node/v1/enroll`'s call: the token's digest, the node's new key,
 /// its boot id and its spec (hashed by the gateway).
@@ -1629,5 +1673,30 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<RemoteJob>(row).is_err(), "{label}");
         }
+    }
+
+    #[test]
+    fn node_v1_decodes_absent_and_present_beat_resource_fields() {
+        let base = base_node_json();
+        let minimal: NodeV1 = serde_json::from_value(base.clone()).expect("decode minimal NodeV1");
+        assert_eq!(minimal.mem_available_mb, None);
+        assert_eq!(minimal.disk_free_mb, None);
+        assert_eq!(minimal.tmpfs_budget_mb, None);
+        assert_eq!(minimal.load1_milli, None);
+
+        let mut rich_json = base;
+        rich_json["mem_available_mb"] = json!(1_500_000);
+        rich_json["disk_free_mb"] = json!(2_400_000);
+        rich_json["tmpfs_budget_mb"] = json!({"free": 200_000, "total": 262_144});
+        rich_json["load1_milli"] = json!(4_250);
+
+        let rich: NodeV1 = serde_json::from_value(rich_json).expect("decode rich NodeV1");
+        assert_eq!(rich.mem_available_mb, Some(1_500_000));
+        assert_eq!(rich.disk_free_mb, Some(2_400_000));
+        assert_eq!(
+            rich.tmpfs_budget_mb,
+            Some(json!({"free": 200_000, "total": 262_144}))
+        );
+        assert_eq!(rich.load1_milli, Some(4_250));
     }
 }
