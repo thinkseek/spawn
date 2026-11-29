@@ -8,6 +8,7 @@ use super::{
 };
 use super::{
     ExtraMount, HomeIsolation, HostInheritMode, Mask, Plan, gitconfig_has_no_inline_secrets,
+    parse_extra_mounts,
 };
 use spawn_core::port::ViewedLaunch;
 use std::path::{Path, PathBuf};
