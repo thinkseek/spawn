@@ -342,24 +342,24 @@ PostgreSQL and git borders.
 | --- | --- | --- | --- |
 | `pg_concurrency_idempotency_replay_storm_claim_contention_and_event_monotonicity` | `crates/spawn-postgres/tests/recovery.rs` | 16-thread `Idempotency-Key` replay storm (`submit` + `claim` contention + `append` + `finish`) | 384 submits deduplicate to 264 unique commands; single live claim per command; idempotent duplicate `EventLog::append`; 792 strictly monotonic global events |
 | `pg_worker_crash_lease_expiry_and_reconnect_takeover_zero_duplicate_side_effects` | `crates/spawn-postgres/tests/recovery.rs` | Abrupt worker connection/advisory-lock drop (`SIGKILL`) & lease TTL expiry takeover | Live worker fencing (`Rejected`); immediate takeover recovers 4 abandoned leases + 4 TTL-expired leases; `StoreError::LeaseLost` on active attempt-2 collision; zero duplicate `execution.terminal_started` events (`12/12` finished, `36` monotonic events) |
-| `concurrent_workspace_lifecycle_races_git_and_d6_with_border_fsck` | `crates/spawn-host/tests/d6_layer0_cutover.rs` | 8-thread `LocalWorkspaceStore` lifecycle contention across `git` and `d6` | Sibling sentinel isolation; zero orphan dirs or `.d6-layer0-stage*` leftovers; `.gc-fence` + `reconcile_refs_journal` clean (`entries_replayed == 0`); border `git fsck --full --strict` clean |
-| `d6_l1_tmpfs_budget_exhaustion_backpressure_fallback_and_recovery` | `crates/spawn-host/tests/d6_layer0_cutover.rs` | L1 `tmpfs` quota (`BudgetExceeded`), low free-space (`TmpfsFreeSpaceInsufficient`), and 80% `UsageThreshold` flush | Clean fallback to L0 disk workspace; pressure demotion reclaims `921600` bytes; automatic L1 re-admission after headroom recovery; border `git fsck --full --strict` clean |
+| `concurrent_workspace_lifecycle_races` (historical pre-Purge-1 `5fc1aeaa` cutover matrix; superseded by Pure-D6 coverage in `crates/spawn-host/tests/{local_workspace,d6_workspace,d6_border,d6_ledger_canonical}.rs`) | retired in Purge-1 (formerly `d6_layer0_cutover.rs`) | 8-thread `LocalWorkspaceStore` lifecycle contention | Sibling sentinel isolation; zero orphan dirs; `.gc-fence` + `reconcile_refs_journal` clean (`entries_replayed == 0`); border `git fsck --full --strict` clean |
+| `d6_l1_tmpfs_budget_exhaustion_backpressure_fallback_and_recovery` (historical pre-Purge-1 `5fc1aeaa` benchmark) | retired in Purge-1 (formerly `d6_layer0_cutover.rs`) | L1 `tmpfs` quota (`BudgetExceeded`), low free-space (`TmpfsFreeSpaceInsufficient`), and 80% `UsageThreshold` flush | Clean fallback to L0 disk workspace; pressure demotion reclaims `921600` bytes; automatic L1 re-admission after headroom recovery; border `git fsck --full --strict` clean |
 
 ### Reproduction Commands
 
 Set `SPAWN_TEST_DATABASE_URL` to a disposable local PostgreSQL 16 test database
-and run both integration targets:
+and run the live integration targets:
 
 ```bash
 export SPAWN_TEST_DATABASE_URL="postgres://<user>:<pass>@127.0.0.1:<port>/<db>"
 cargo test --locked --offline -p spawn-postgres --test recovery -- --nocapture
-cargo test --locked --offline -p spawn-host --test d6_layer0_cutover -- --nocapture
+cargo test --locked --offline -p spawn-host --test local_workspace --test d6_workspace --test d6_border -- --nocapture
 ```
 
 ### Measured N252 Baseline Latency Metrics
 
-Observed on Linux (PG 16 isolated schema) across `6/6` passing `recovery` tests
-and `8/8` passing `d6_layer0_cutover` tests:
+Historical pre-Purge-1 (`5fc1aeaa`) baseline observed on Linux (PG 16 isolated schema) across `6/6` passing `recovery` tests
+and `8/8` tests in the retired `d6_layer0_cutover` suite (preserved for historical comparison):
 
 | Suite / Backend | Workload Shape | Measured Latency / Recovery Metrics |
 | --- | --- | --- |

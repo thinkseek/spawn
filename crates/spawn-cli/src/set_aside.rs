@@ -123,24 +123,50 @@ pub(crate) fn set_aside_when(
         Err(error) => return Err(format!("mission source of {agent}: {error}")),
     };
     let mirror =
-        sources::ensure_mirror(root, source.as_deref()).map_err(|error| error.to_string())?;
-    if let Some(commit) = &cancelled.set_aside {
-        ready().map_err(|why| waits(cancelled.id, &why))?;
-        let path = mirror.to_string_lossy();
-        let kept = sources::git(&["--git-dir", &path, "rev-parse", &format!("{commit}^1")])
-            .map_err(|error| format!("the work under set-aside {commit}: {error}"))?;
-        return Ok(Done::SetAside {
-            commit: commit.clone(),
-            kept,
-        });
-    }
+        sources::mirror_path(root, source.as_deref()).map_err(|error| error.to_string())?;
     let workspaces = crate::config::WorkspaceSettings::from_env(root)?.one_shot(
         &mirror,
         root,
         Arc::clone(store),
     );
+    let routed = workspaces
+        .routed_store(agent)
+        .map_err(|error| error.to_string())?;
+    let d6 = routed.d6_workspace();
+    if let Some(commit) = &cancelled.set_aside {
+        ready().map_err(|why| waits(cancelled.id, &why))?;
+        let snap = if let Ok(digest) = spawn_cas::Digest::parse(commit) {
+            d6.ledger()
+                .get_snapshot(&digest)
+                .map_err(|error| error.to_string())?
+        } else {
+            d6.resolve_snapshot(commit).ok()
+        };
+        let kept = if let Some(parent_id) = snap.and_then(|s| s.parents.into_iter().next()) {
+            d6.ledger()
+                .get_snapshot(&parent_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    format!("the work under set-aside {commit}: missing parent {parent_id}")
+                })?
+                .git_oid
+                .to_hex()
+        } else if mirror.exists() {
+            let path = mirror.to_string_lossy();
+            sources::git(&["--git-dir", &path, "rev-parse", &format!("{commit}^1")])
+                .map_err(|error| format!("the work under set-aside {commit}: {error}"))?
+        } else {
+            return Err(format!(
+                "the work under set-aside {commit}: parent snapshot missing"
+            ));
+        };
+        return Ok(Done::SetAside {
+            commit: commit.clone(),
+            kept,
+        });
+    }
     let branch = BranchName::new(agent).map_err(|error| error.to_string())?;
-    let start = start_after_rewrite(store, &mirror, cancelled)?;
+    let start = start_after_rewrite(store, d6, cancelled)?;
     let message = format!(
         "spawn: set aside the work of cancelled task #{} (this tree is the checkpoint it \
          started from; the work stays in the parent)",
@@ -176,50 +202,31 @@ pub(crate) fn set_aside_when(
             }
         }
     };
-    // Pushed now, through the process's pusher for the source; a push that
-    // fails stays queued there and is retried.
-    if matches!(done, Done::SetAside { .. })
-        && let Some(source) = source.as_deref()
-        && let Some(crate::push::Pushed::Failed(why) | crate::push::Pushed::Rejected(why)) =
-            sources::publish(&mirror, source, agent)
-    {
-        eprintln!("set aside the work of task #{}: push: {why}", cancelled.id);
-    }
     Ok(done)
 }
 
 /// The start `cancelled`'s work is set aside to: its recorded start, unless
-/// that is from before a history rewrite ([`crate::rewrite_guard::why_old`],
+/// that is from before a history rewrite ([`crate::rewrite_guard::why_old_d6`],
 /// objective 177): then the refusal is recorded once (`set-aside`) and the
 /// work is set aside to the branch's base with main instead, so no old
 /// content is written into the branch.
 fn start_after_rewrite(
     store: &PostgresStore,
-    mirror: &Path,
+    d6: &spawn_host::d6_workspace::D6Workspace<spawn_host::workspace::DynRefLedger>,
     cancelled: &Cancelled,
 ) -> Result<Option<String>, String> {
     let Some(start) = cancelled.start.as_deref() else {
         return Ok(None);
     };
-    let path = mirror.to_string_lossy();
-    let Some(reason) = crate::rewrite_guard::why_old(store, &path, start)? else {
+    let Some(reason) = crate::rewrite_guard::why_old_d6(store, d6, start)? else {
         return Ok(Some(start.to_string()));
     };
     crate::rewrite_guard::refused(store, "set-aside", cancelled.id, start, &reason)?;
-    let base = sources::git(&[
-        "--git-dir",
-        &path,
-        "merge-base",
-        "refs/heads/main",
-        &format!("refs/heads/{}", cancelled.agent_id),
-    ])
-    .map_err(|error| format!("the base with main of {}: {error}", cancelled.agent_id))?;
     eprintln!(
-        "set aside the work of task #{}: {reason}; set aside to the branch's base with main \
-         {base}",
+        "set aside the work of task #{}: {reason}; setting aside to the branch's base with main",
         cancelled.id
     );
-    Ok(Some(base))
+    Ok(None)
 }
 
 /// The set-aside as the agent's checkpoint, once per task.

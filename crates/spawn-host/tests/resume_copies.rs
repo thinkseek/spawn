@@ -9,7 +9,7 @@
 //! not deadlock.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use spawn_core::bridge::{Bridge, BridgeConfig};
@@ -22,30 +22,86 @@ use spawn_core::id::{
 use spawn_core::memory::MemoryStore;
 use spawn_core::port::{BaseMerge, CommandQueue, EventLog, WorkspaceStore};
 use spawn_core::time::{ManualClock, Timestamp};
-use spawn_host::{GitWorkspace, MAIN_COPIES};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6Workspace, InMemoryRefLedger, MAIN_COPIES, PublishRequest,
+};
 
 /// A ready pane: input box empty, status line below it.
 const READY: &str = "❯ \n  deepseek-ai/DeepSeek-V4.1-Flash · 余量未知 · 249 tok/s";
 
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args([
-            "-c",
-            "user.name=spawn-test",
-            "-c",
-            "user.email=spawn@localhost",
-        ])
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+fn stage_tree(cas: &CasMerkleStore, files: &[(&str, &[u8])]) -> spawn_cas::Digest {
+    let entries: Vec<_> = files
+        .iter()
+        .map(|(name, bytes)| {
+            let (digest, size) = cas.put_bytes_blob(bytes).expect("blob");
+            spawn_cas::TreeEntry::file(name.as_bytes().to_vec(), &digest, size)
+        })
+        .collect();
+    let tree = spawn_cas::Tree::from_entries(entries).expect("tree");
+    cas.put_tree_cached(&tree).expect("put tree")
+}
+
+fn seed_main(
+    cas: &CasMerkleStore,
+    ledger: &InMemoryRefLedger,
+    project: &str,
+    files: &[(&str, &[u8])],
+) -> spawn_cas::Digest {
+    let tree = stage_tree(cas, files);
+    let body = spawn_host::format_commit_body(
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "base\n",
     );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+    cas.publish_snapshot(
+        ledger,
+        &PublishRequest {
+            project,
+            ref_name: "main",
+            kind: D6RefKind::Main,
+            expected_ref: None,
+            tree: &tree,
+            parents: &[],
+            commit_body: &body,
+            created_at_ms: 1_000_000,
+            reason: "seed main",
+            landing_task_id: None,
+        },
+    )
+    .expect("publish main")
+    .snapshot
+}
+
+fn advance_main_notes(
+    cas: &CasMerkleStore,
+    ledger: &InMemoryRefLedger,
+    main_v1: &spawn_cas::Digest,
+) {
+    let tree2 = stage_tree(
+        cas,
+        &[("README.md", b"base\n"), ("notes.txt", b"notes, revised\n")],
+    );
+    let body2 = spawn_host::format_commit_body(
+        "spawn-test <spawn@localhost> 1001 +0000",
+        "spawn-test <spawn@localhost> 1001 +0000",
+        "main moves\n",
+    );
+    cas.publish_snapshot(
+        ledger,
+        &PublishRequest {
+            project: "proj-resume",
+            ref_name: "main",
+            kind: D6RefKind::Main,
+            expected_ref: Some(main_v1),
+            tree: &tree2,
+            parents: std::slice::from_ref(main_v1),
+            commit_body: &body2,
+            created_at_ms: 1_001_000,
+            reason: "main moves",
+            landing_task_id: Some(1),
+        },
+    )
+    .expect("land main");
 }
 
 fn submit(store: &MemoryStore, key: &str, action: CommandAction) {
@@ -85,18 +141,21 @@ fn settle_start(bridge: &mut Bridge, clock: &ManualClock, step: &str) {
 fn mains_copies_are_back_after_a_resume_remounts_the_workspace() {
     let base = std::env::temp_dir().join(format!("spawn-resume-copies-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
-    let checkout = base.join("repo");
-    fs::create_dir_all(&checkout).expect("create the repository");
-    git(&checkout, &["init", "-q", "--initial-branch=main"]);
-    fs::write(checkout.join("README.md"), "base\n").expect("write");
-    fs::write(checkout.join("notes.txt"), "notes\n").expect("write");
-    git(&checkout, &["add", "-A"]);
-    git(&checkout, &["commit", "-qm", "base"]);
     let root = base.join("work");
     fs::create_dir_all(&root).expect("root");
-    let workspaces = Arc::new(GitWorkspace::new(
-        checkout.join(".git"),
+    let cas = Arc::new(CasMerkleStore::open(root.join(".d6/cas")).expect("cas"));
+    let ledger = Arc::new(InMemoryRefLedger::new());
+    let main_v1 = seed_main(
+        &cas,
+        &ledger,
+        "proj-resume",
+        &[("README.md", b"base\n"), ("notes.txt", b"notes\n")],
+    );
+    let workspaces = Arc::new(D6Workspace::new(
+        "proj-resume",
         &root,
+        Arc::clone(&cas),
+        Arc::clone(&ledger),
         spawn_host::DEFAULT_MAX_FILE_BYTES,
     ));
 
@@ -138,8 +197,7 @@ fn mains_copies_are_back_after_a_resume_remounts_the_workspace() {
     // The agent deletes notes.txt (checkpointed); main changes it.
     fs::remove_file(directory.join("notes.txt")).expect("delete");
     workspaces.commit(&workspace, "work").expect("checkpoint");
-    fs::write(checkout.join("notes.txt"), "notes, revised\n").expect("write on main");
-    git(&checkout, &["commit", "-qam", "main moves"]);
+    advance_main_notes(&cas, &ledger, &main_v1);
     // The integrator's conflict verdict merges main into the idle workspace.
     assert_eq!(
         workspaces.merge_base(&workspace).expect("merge"),

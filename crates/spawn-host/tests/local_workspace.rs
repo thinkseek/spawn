@@ -1,10 +1,10 @@
-//! [`LocalWorkspaceStore`] contract tests for the remaining workspace backends
-//! (`Git` and root claim compatibility with `D6`; pure `D6` PG lifecycle tests
-//! live in `tests/d6_workspace.rs` and `tests/d6_layer0_cutover.rs`).
+//! [`LocalWorkspaceStore`] contract tests for pure-D6 workspace storage and
+//! root claim fail-closed rejection of retired backends.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use spawn_core::contract;
 use spawn_core::id::BranchName;
@@ -12,46 +12,63 @@ use spawn_core::port::{
     Branch, Commit, MOUNT_CANCELLED, SetAside, UNMOUNT_IN_USE, WorkspaceError, WorkspaceStore,
 };
 use spawn_host::{
-    BACKEND_MARKER, LocalWorkspaceStore, SET_ASIDE_WAITS, Scratch, WorkspaceBackend, claim_root,
+    BACKEND_MARKER, CasMerkleStore, D6RefKind, D6StoreOptions, InMemoryRefLedger,
+    LocalWorkspaceStore, PublishRequest, SET_ASIDE_WAITS, Scratch, WorkspaceBackend, claim_root,
     root_backend,
 };
 
-fn git(arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
+fn build_seed_tree(cas: &CasMerkleStore) -> spawn_cas::Digest {
+    let (b_readme, s_readme) = cas.put_bytes_blob(b"base readme\n").unwrap();
+    let (b_lib, s_lib) = cas.put_bytes_blob(b"pub fn lib() {}\n").unwrap();
+    let (b_old, s_old) = cas.put_bytes_blob(b"// kept by main\n").unwrap();
+    let src_tree = cas
+        .put_tree_cached(
+            &spawn_cas::Tree::from_entries(vec![
+                spawn_cas::TreeEntry::file(b"lib.rs".to_vec(), &b_lib, s_lib),
+                spawn_cas::TreeEntry::file(b"old.rs".to_vec(), &b_old, s_old),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+    let (b_link, s_link) = cas.put_bytes_blob(b"README").unwrap();
+    cas.put_tree_cached(
+        &spawn_cas::Tree::from_entries(vec![
+            spawn_cas::TreeEntry::file(b"README".to_vec(), &b_readme, s_readme),
+            spawn_cas::TreeEntry::symlink(b"link".to_vec(), &b_link, s_link),
+            spawn_cas::TreeEntry::dir(b"src".to_vec(), &src_tree),
+        ])
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn seed_d6_store(root: &Path, project: &str) -> LocalWorkspaceStore {
+    let cas = Arc::new(CasMerkleStore::open(root.join(".d6/cas")).unwrap());
+    let ledger = Arc::new(InMemoryRefLedger::new());
+    let tree = build_seed_tree(&cas);
+    let body = spawn_host::format_commit_body(
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "seed\n",
     );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn git_in(repo: &Path, arguments: &[&str]) -> String {
-    let mut all = vec!["--git-dir", repo.to_str().expect("utf-8 path")];
-    all.extend_from_slice(arguments);
-    git(&all)
-}
-
-/// A bare repository whose `main` holds a few files.
-fn seed(base: &Path) -> PathBuf {
-    let checkout = base.join("seed");
-    let repo = base.join("spawn.git");
-    fs::create_dir_all(checkout.join("src")).unwrap();
-    git(&["init", "--quiet", "-b", "main", checkout.to_str().unwrap()]);
-    fs::write(checkout.join("README"), "base readme\n").unwrap();
-    fs::write(checkout.join("src/lib.rs"), "pub fn lib() {}\n").unwrap();
-    fs::write(checkout.join("src/old.rs"), "// kept by main\n").unwrap();
-    std::os::unix::fs::symlink("README", checkout.join("link")).unwrap();
-    let c = checkout.to_str().unwrap();
-    git(&["-C", c, "add", "-A"]);
-    git(&["-C", c, "commit", "--quiet", "-m", "seed"]);
-    git(&["init", "--quiet", "--bare", repo.to_str().unwrap()]);
-    git(&["-C", c, "push", "--quiet", repo.to_str().unwrap(), "main"]);
-    fs::remove_dir_all(&checkout).unwrap();
-    repo
+    cas.publish_snapshot(
+        ledger.as_ref(),
+        &PublishRequest {
+            project,
+            ref_name: "main",
+            kind: D6RefKind::Main,
+            expected_ref: None,
+            tree: &tree,
+            parents: &[],
+            commit_body: &body,
+            created_at_ms: 1_000_000,
+            reason: "seed main",
+            landing_task_id: None,
+        },
+    )
+    .unwrap();
+    let opts = D6StoreOptions::new(cas, ledger, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    LocalWorkspaceStore::d6(project, root, opts)
 }
 
 fn branch(name: &str) -> BranchName {
@@ -71,7 +88,7 @@ fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
             let entry = entry.unwrap();
             let path = entry.path();
             let name = entry.file_name();
-            if at == root && (name == ".git" || name == ".spawn") {
+            if at == root && (name == ".git" || name == ".spawn" || name == ".d6") {
                 continue;
             }
             let relative = path
@@ -95,60 +112,37 @@ fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-fn tree_of(repo: &Path, commit: &str) -> String {
-    git_in(repo, &["rev-parse", &format!("{commit}^{{tree}}")])
-}
-
 #[test]
-fn constructors_name_their_engine_and_auto_picks_git() {
+fn constructors_name_d6_engine_and_reject_retired_backends() {
     let scratch = Scratch::new("local-store-names");
-    let repo = seed(&scratch);
-    let git_store =
-        LocalWorkspaceStore::git(&repo, scratch.join("g"), spawn_host::DEFAULT_MAX_FILE_BYTES);
-    assert_eq!(git_store.backend_name(), "git");
-    assert_eq!(git_store.backend(), WorkspaceBackend::Git);
-
-    let root = scratch.join("auto");
-    assert_eq!(WorkspaceBackend::default(), WorkspaceBackend::Git);
-    assert_eq!(WorkspaceBackend::auto(&root), WorkspaceBackend::Git);
-    for backend in [WorkspaceBackend::D6, WorkspaceBackend::Git] {
-        assert_eq!(WorkspaceBackend::parse(backend.name()), Some(backend));
-    }
-    for retired in ["auto", "cow", "overlay", "d6-shadow"] {
+    let store = seed_d6_store(&scratch.join("d6"), "proj-names");
+    assert_eq!(store.backend_name(), "d6");
+    assert_eq!(store.backend(), WorkspaceBackend::D6);
+    assert_eq!(WorkspaceBackend::default(), WorkspaceBackend::D6);
+    assert_eq!(WorkspaceBackend::parse("d6"), Some(WorkspaceBackend::D6));
+    assert!(store.claim().is_ok());
+    for retired in [
+        "auto",
+        "git",
+        "cow",
+        "overlay",
+        "d6-shadow",
+        "d6_shadow",
+        "zfs",
+    ] {
         assert_eq!(WorkspaceBackend::parse(retired), None, "{retired}");
     }
-
-    let opened_git = LocalWorkspaceStore::open(
-        WorkspaceBackend::Git,
-        &repo,
-        scratch.join("g2"),
-        spawn_host::DEFAULT_MAX_FILE_BYTES,
-    )
-    .expect("open git");
-    assert_eq!(opened_git.backend(), WorkspaceBackend::Git);
-    assert!(
-        LocalWorkspaceStore::open(
-            WorkspaceBackend::D6,
-            &repo,
-            scratch.join("d6"),
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        )
-        .is_err()
-    );
 }
 
 #[test]
-fn git_engine_mounts_sets_aside_and_unmounts() {
-    let scratch = Scratch::new("local-store-git-lifecycle");
-    let repo = seed(&scratch);
-    let main = git_in(&repo, &["rev-parse", "refs/heads/main"]);
-    let main_tree = tree_of(&repo, &main);
-    let store = LocalWorkspaceStore::git(
-        &repo,
-        scratch.join("git-root"),
-        spawn_host::DEFAULT_MAX_FILE_BYTES,
-    );
-    let agent = "agent-git";
+fn d6_engine_mounts_sets_aside_and_unmounts() {
+    let scratch = Scratch::new("local-store-d6-lifecycle");
+    let store = seed_d6_store(&scratch.join("d6-root"), "proj-lifecycle");
+    let d6 = store.d6_workspace();
+    let main_snap = d6.main_snapshot().unwrap().unwrap();
+    let main_oid = main_snap.git_oid.to_hex();
+    let main_tree = main_snap.tree.clone();
+    let agent = "agent-d6";
     let b = branch(agent);
     assert!(matches!(
         store.ensure_branch(&b, None).unwrap(),
@@ -172,16 +166,13 @@ fn git_engine_mounts_sets_aside_and_unmounts() {
     assert!(matches!(first, Commit::Created(_)));
     fs::create_dir_all(view.join("deep/er")).unwrap();
     fs::write(view.join("deep/er/more.txt"), "more\n").unwrap();
-    let worked = git_in(&repo, &["rev-parse", &format!("refs/heads/{agent}")]);
+    let worked = store.branch_head(&b).unwrap().unwrap().to_string();
 
     let waits = store.set_aside_when(&b, None, "spawn: set aside #1", &|| {
         Err("a turn runs".to_string())
     });
     assert_eq!(code(waits), SET_ASIDE_WAITS);
-    assert_eq!(
-        git_in(&repo, &["rev-parse", &format!("refs/heads/{agent}")]),
-        worked
-    );
+    assert_eq!(store.branch_head(&b).unwrap().unwrap().to_string(), worked);
     assert!(view.join("deep/er/more.txt").is_file());
 
     let made = store
@@ -195,14 +186,21 @@ fn git_engine_mounts_sets_aside_and_unmounts() {
     else {
         panic!("{made:?}");
     };
-    let head = git_in(&repo, &["rev-parse", &format!("refs/heads/{agent}")]);
+    let head = store.branch_head(&b).unwrap().unwrap().to_string();
     assert_eq!(head, commit.to_string());
-    assert_eq!(tree_of(&repo, &head), main_tree);
-    assert_eq!(git_in(&repo, &["rev-parse", &format!("{kept}^")]), worked);
-    assert_eq!(
-        git_in(&repo, &["show", &format!("{kept}:deep/er/more.txt")]),
-        "more"
-    );
+    let head_snap = d6.resolve_snapshot(&head).unwrap();
+    assert_eq!(head_snap.tree, main_tree);
+    let kept_snap = d6.resolve_snapshot(kept.as_str()).unwrap();
+    let worked_snap = d6.resolve_snapshot(&worked).unwrap();
+    assert_eq!(kept_snap.parents, vec![worked_snap.id]);
+    let kept_flat = d6.store().flatten_tree(&kept_snap.tree).unwrap();
+    let more_digest = kept_flat
+        .get(b"deep/er/more.txt".as_slice())
+        .unwrap()
+        .digest()
+        .unwrap();
+    assert_eq!(d6.store().cas().read_blob(&more_digest).unwrap(), b"more\n");
+
     let mut changed = changed;
     changed.sort();
     assert_eq!(
@@ -219,7 +217,7 @@ fn git_engine_mounts_sets_aside_and_unmounts() {
     assert_eq!(again, made);
     assert_eq!(
         store
-            .set_aside_when(&b, None, "spawn: set aside #2", &|| Ok(()))
+            .set_aside_when(&b, Some(&main_oid), "spawn: set aside #2", &|| Ok(()))
             .unwrap(),
         SetAside::Unchanged
     );
@@ -228,10 +226,9 @@ fn git_engine_mounts_sets_aside_and_unmounts() {
     let Commit::Created(after) = store.commit(&workspace, "after").unwrap() else {
         panic!("no commit after the set-aside");
     };
-    assert_eq!(
-        git_in(&repo, &["rev-parse", &format!("{after}^")]),
-        commit.to_string()
-    );
+    let after_snap = d6.resolve_snapshot(after.as_str()).unwrap();
+    let commit_snap = d6.resolve_snapshot(commit.as_str()).unwrap();
+    assert_eq!(after_snap.parents, vec![commit_snap.id]);
 
     let refused = store.unmount_when(&workspace, &|| {
         Err(WorkspaceError::Refused {
@@ -243,19 +240,21 @@ fn git_engine_mounts_sets_aside_and_unmounts() {
     assert!(store.is_mounted(&workspace));
     store.unmount_when(&workspace, &|| Ok(())).unwrap();
     assert!(!store.is_mounted(&workspace));
+    let _ = d6.ledger();
 }
 
 #[test]
-fn git_engine_sets_aside_an_unmounted_branch() {
+fn d6_engine_sets_aside_an_unmounted_branch() {
     let scratch = Scratch::new("local-store-unmounted");
-    let repo = seed(&scratch);
-    let main = git_in(&repo, &["rev-parse", "refs/heads/main"]);
-    let store = LocalWorkspaceStore::git(
-        &repo,
-        scratch.join("git-root"),
-        spawn_host::DEFAULT_MAX_FILE_BYTES,
-    );
-    let b = branch("idle-git");
+    let store = seed_d6_store(&scratch.join("d6-root"), "proj-unmounted");
+    let main = store
+        .d6_workspace()
+        .main_snapshot()
+        .unwrap()
+        .unwrap()
+        .git_oid
+        .to_hex();
+    let b = branch("idle-d6");
     store.ensure_branch(&b, None).unwrap();
     let workspace = store.mount(&b).unwrap();
     let view = PathBuf::from(workspace.path());
@@ -281,40 +280,25 @@ fn git_engine_sets_aside_an_unmounted_branch() {
 }
 
 #[test]
-fn git_engine_passes_the_shared_workspace_contract() {
+fn d6_engine_passes_the_shared_workspace_contract() {
     let scratch = Scratch::new("local-store-contract");
-    let repo = seed(&scratch);
-    contract::workspace_store(
-        "local_git",
-        &LocalWorkspaceStore::git(
-            &repo,
-            scratch.join("git"),
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        ),
-    );
+    let store = seed_d6_store(&scratch.join("d6"), "proj-contract");
+    contract::workspace_store("local_d6", &store);
 }
 
 #[test]
-fn a_root_is_claimed_by_one_engine_and_refuses_another() {
+fn a_root_is_claimed_for_d6_and_fails_closed_on_retired_roots() {
     let scratch = Scratch::new("local-store-claim");
-    let repo = seed(&scratch);
     let root = scratch.join("root");
     assert_eq!(root_backend(&root).unwrap(), None);
-    let git_store = LocalWorkspaceStore::git(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
-    git_store.claim().unwrap();
+    let d6_store = seed_d6_store(&root, "proj-claim");
+    d6_store.claim().unwrap();
     assert_eq!(
         fs::read_to_string(root.join(BACKEND_MARKER)).unwrap(),
-        "git\n"
+        "d6\n"
     );
-    git_store.claim().unwrap();
-    let error = claim_root(&root, WorkspaceBackend::D6).expect_err("another backend");
-    assert!(error.contains("git backend"), "{error}");
-    assert!(error.contains("SPAWN_WORKSPACE_BACKEND=git"), "{error}");
-    assert!(
-        error.contains(BACKEND_MARKER),
-        "a marker there is named: {error}"
-    );
-    assert_eq!(root_backend(&root).unwrap(), Some(WorkspaceBackend::Git));
+    d6_store.claim().unwrap();
+    assert_eq!(root_backend(&root).unwrap(), Some(WorkspaceBackend::D6));
     let leftovers: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -325,30 +309,27 @@ fn a_root_is_claimed_by_one_engine_and_refuses_another() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
-    // Before the marker: a Git workspace in the root makes it Git's.
-    let legacy = scratch.join("legacy");
-    let git = LocalWorkspaceStore::git(&repo, &legacy, spawn_host::DEFAULT_MAX_FILE_BYTES);
-    let b = branch("old");
-    git.ensure_branch(&b, None).unwrap();
-    git.mount(&b).unwrap();
-    assert_eq!(root_backend(&legacy).unwrap(), Some(WorkspaceBackend::Git));
-    let error = claim_root(&legacy, WorkspaceBackend::D6).expect_err("Git's root");
-    assert!(error.contains("git backend"), "{error}");
-    assert!(
-        error.contains("by what the root holds") && !error.contains(BACKEND_MARKER),
-        "no marker is named where there is none: {error}"
-    );
-    assert!(
-        !legacy.join(BACKEND_MARKER).exists(),
-        "a refusal writes nothing"
-    );
-    claim_root(&legacy, WorkspaceBackend::Git).unwrap();
+    // Unmarked non-D6 workspace directory without `.d6/`: refused fail-closed, writes nothing.
+    let legacy = scratch.join("legacy-unmarked");
+    fs::create_dir_all(legacy.join("agent_1")).unwrap();
+    fs::write(legacy.join("agent_1/.git"), "gitdir: /nowhere\n").unwrap();
+    assert!(root_backend(&legacy).is_err());
+    assert!(claim_root(&legacy, WorkspaceBackend::D6).is_err());
+    assert!(!legacy.join(BACKEND_MARKER).exists());
 
-    fs::write(root.join(BACKEND_MARKER), "cow\n").unwrap();
-    assert!(
-        root_backend(&root).is_err(),
-        "a marker that names a retired backend"
-    );
-    fs::write(root.join(BACKEND_MARKER), "zfs\n").unwrap();
-    assert!(root_backend(&root).is_err(), "a marker that names nothing");
+    // Retired and unknown markers fail closed.
+    for marker in ["git\n", "cow\n", "overlay\n", "d6-shadow\n", "zfs\n"] {
+        fs::write(root.join(BACKEND_MARKER), marker).unwrap();
+        assert!(root_backend(&root).is_err(), "{marker:?}");
+        assert!(
+            claim_root(&root, WorkspaceBackend::D6).is_err(),
+            "{marker:?}"
+        );
+    }
+
+    // Retired backend directories also fail closed.
+    let retired_dir = scratch.join("retired-cow");
+    fs::create_dir_all(retired_dir.join(".cow")).unwrap();
+    assert!(root_backend(&retired_dir).is_err());
+    assert!(claim_root(&retired_dir, WorkspaceBackend::D6).is_err());
 }

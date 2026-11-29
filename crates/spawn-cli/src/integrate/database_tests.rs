@@ -3168,7 +3168,7 @@ fn a_recorded_checkpoint_whose_push_was_lost_is_pushed_again_and_fresh() {
     let task = ready_task(&db, db.reported_task(mission, "lost"));
     let root = base.join("host");
     let mirror = crate::sources::ensure_mirror(&root, Some(&source)).expect("mirror");
-    let host = spawn_host::GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let host = super::tests::d6_store_for_mirror(&root, &mirror, "lost-push");
     let branch = BranchName::new(task.agent_id.as_str()).expect("branch");
     host.ensure_branch(&branch, None).expect("branch");
     let workspace = host.mount(&branch).expect("mount");
@@ -3176,6 +3176,7 @@ fn a_recorded_checkpoint_whose_push_was_lost_is_pushed_again_and_fresh() {
     let Commit::Created(commit) = host.commit(&workspace, "work").expect("commit") else {
         panic!("a checkpoint");
     };
+    super::tests::sync_d6_branch_to_mirror(&host, &mirror, branch.as_str());
     db.store
         .append(NewEvent {
             agent_id: AgentId::new(task.agent_id.as_str()).expect("agent"),
@@ -9513,7 +9514,7 @@ fn the_controller_behind_alert_fires_once_and_clears_after_the_deploy() {
 /// unknown controller is never a wait) and accepted.
 #[test]
 fn a_controller_from_before_the_rewrite_holds_the_task_through_the_map() {
-    let marks = fresh_marks("spawn-controller-rewrite");
+    let marks = fresh_marks("spawn-db-controller-rewrite-marks");
     let release = Release(marks.clone());
     let (base, source, _, integrator) = world("controller-rewrite", &holding_gate(&marks));
     let db = Db::new("controller_rewrite");
@@ -10103,7 +10104,7 @@ fn a_checkpoint_from_before_the_rewrite_is_never_pushed_again() {
     let task = ready_task(&db, db.reported_task(mission, "dropped"));
     let root = base.join("host");
     let mirror = crate::sources::ensure_mirror(&root, Some(&source)).expect("mirror");
-    let host = spawn_host::GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let host = super::tests::d6_store_for_mirror(&root, &mirror, "dropped-push");
     let branch = BranchName::new(task.agent_id.as_str()).expect("branch");
     host.ensure_branch(&branch, None).expect("branch");
     let workspace = host.mount(&branch).expect("mount");
@@ -10111,6 +10112,7 @@ fn a_checkpoint_from_before_the_rewrite_is_never_pushed_again() {
     let Commit::Created(commit) = host.commit(&workspace, "work").expect("commit") else {
         panic!("a checkpoint");
     };
+    super::tests::sync_d6_branch_to_mirror(&host, &mirror, branch.as_str());
     host.unmount(&workspace).expect("unmount");
     db.store
         .append(NewEvent {

@@ -1,12 +1,12 @@
-//! End-to-end storage benchmark for Spawn's real host adapters (`git`, `d6`).
+//! End-to-end storage benchmark for Spawn's pure-Rust [`D6Workspace`] adapter.
 //!
-//! Creates an isolated scratch directory, drives [`GitWorkspace`] or pure-Rust
-//! [`D6Workspace`] alongside [`LocalTranscriptArchive`] through their public traits,
-//! verifies every invariant, and prints one JSON report.
+//! Creates an isolated scratch directory, drives pure-Rust [`D6Workspace`] alongside
+//! [`LocalTranscriptArchive`] through their public traits, verifies every invariant, and
+//! prints one JSON report.
 //!
-//! Optionally `SPAWN_BENCH_DATABASE_URL` names a dedicated benchmark PostgreSQL database
-//! (required for `--backend d6`); a unique schema is created and measured. The live
-//! `SPAWN_DATABASE_URL` is NEVER read.
+//! `SPAWN_BENCH_DATABASE_URL` is required and names a dedicated benchmark PostgreSQL
+//! database; a unique schema is created and measured. The live `SPAWN_DATABASE_URL` is
+//! NEVER read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -28,12 +28,11 @@ use spawn_cas::{
 };
 use spawn_core::id::{AgentId, BranchName, WorkspaceId};
 use spawn_core::port::{BaseMerge, Commit, TranscriptArchive, WorkspaceStore};
-use spawn_host::d6_cutover::reconcile_refs_journal;
 use spawn_host::d6_workspace::L1TmpfsPolicy;
 use spawn_host::merkle_merge::merge_snapshots;
 use spawn_host::{
-    CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, GitWorkspace, LedgerRef, LedgerSnapshot,
-    LocalTranscriptArchive, RefLedger, format_commit_body, git_command,
+    CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, LedgerRef, LedgerSnapshot,
+    LocalTranscriptArchive, RefLedger, format_commit_body, git_command, reconcile_refs_journal,
 };
 use spawn_postgres::{ConnectOptions, PostgresStore, RefKind};
 
@@ -43,7 +42,7 @@ Usage: cargo run --release -p spawn-host --example storage_benchmark -- [options
 \n\
   --root <new-directory>        Scratch root (default: a unique temporary path)\n\
   --source-revision <sha>       Spawn source revision recorded in the report\n\
-  --backend <git|d6>            Storage backend (default: git)\n\
+  --backend <d6>                Storage backend (default: d6)\n\
   --concurrency <n>             Concurrent branch workers (default: 1)\n\
   --pg-pool-size <n>            Shared PG connection pool size for d6 (0 = 1/worker)\n\
   --tmpfs-root <directory>      Enable bounded L1 tmpfs upperdir root for d6\n\
@@ -77,23 +76,24 @@ const TORN_JOURNAL_TAIL: &[u8] =
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
-    Git,
     D6,
 }
 
 impl Backend {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Git => "git",
             Self::D6 => "d6",
         }
     }
 
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
-            "git" => Ok(Self::Git),
             "d6" => Ok(Self::D6),
-            _ => Err(format!("invalid --backend {raw:?}; expected git or d6")),
+            "git" => Err(
+                "storage backend \"git\" was retired in Purge-1; only \"d6\" is supported"
+                    .to_string(),
+            ),
+            _ => Err(format!("invalid --backend {raw:?}; only d6 is supported")),
         }
     }
 }
@@ -128,7 +128,7 @@ impl Default for Config {
         Self {
             root: None,
             source_revision: None,
-            backend: Backend::Git,
+            backend: Backend::D6,
             concurrency: 1,
             pg_pool_size: 0,
             tmpfs_root: None,
@@ -198,11 +198,8 @@ fn validate_config(config: &Config) -> Result<(), String> {
     if config.oversized_file_bytes.is_some() && config.recreate_every > 0 {
         return Err("--oversized-file-bytes cannot be combined with --recreate-every".to_string());
     }
-    if config.recreate_every > 0 && config.backend != Backend::Git {
-        return Err("--recreate-every is only supported with --backend git".to_string());
-    }
-    if (config.land_branches || config.crash_restart_drill) && config.backend != Backend::D6 {
-        return Err("--land-branches and --crash-restart-drill require --backend d6".to_string());
+    if config.recreate_every > 0 {
+        return Err("--recreate-every is not supported on pure D6 storage".to_string());
     }
     if config.save_crash_manifest.is_some() && !config.crash_restart_drill {
         return Err("--save-crash-manifest requires --crash-restart-drill".to_string());
@@ -251,7 +248,7 @@ fn config() -> Result<Option<Config>, String> {
             "--backend" => {
                 let raw = arguments
                     .next()
-                    .ok_or_else(|| "--backend needs git or d6".to_string())?;
+                    .ok_or_else(|| "--backend needs d6".to_string())?;
                 config.backend = Backend::parse(&raw)?;
             }
             "--concurrency" => config.concurrency = number(&mut arguments, "--concurrency")?,
@@ -561,29 +558,6 @@ fn build_shifted_oversized_payload(base: &[u8], branch_idx: usize) -> Vec<u8> {
     shifted
 }
 
-fn seed_workspace(workspace: &Path, config: &Config) -> Result<u64, String> {
-    let mut bytes_written = 0_u64;
-    for index in 0..config.files {
-        let path = workspace.join(format!("tree/{:04}/{:06}.txt", index % 32, index));
-        fs::create_dir_all(path.parent().expect("a seeded file has a parent"))
-            .map_err(|error| format!("create {}: {error}", path.display()))?;
-        let seed = 0x5345_4544_u64.wrapping_mul((index as u64).wrapping_add(1));
-        let marker = format!("// seed index={index}\n");
-        let payload = fill_mixed_payload(seed, &marker, config.file_bytes);
-        bytes_written =
-            bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
-        fs::write(&path, &payload).map_err(|error| format!("write {}: {error}", path.display()))?;
-    }
-    if let Some(bytes) = config.oversized_file_bytes {
-        let payload = fill_mixed_payload(0x4F56_4552_5349_5A45, "BINv1\n", bytes);
-        bytes_written =
-            bytes_written.saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
-        fs::write(workspace.join("oversized.bin"), payload)
-            .map_err(|error| format!("write the oversized benchmark file: {error}"))?;
-    }
-    Ok(bytes_written)
-}
-
 fn edit_workspace(
     workspace: &Path,
     config: &Config,
@@ -648,177 +622,6 @@ fn binary_sha256() -> Result<String, String> {
         return Err("sha256sum returned an invalid binary hash".to_string());
     }
     Ok(hash.to_string())
-}
-
-fn git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = git_command("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git {args:?}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn initialize_repository_with_main(repo: &Path, stage_seed: &Path) -> Result<GitOid, String> {
-    let initialized = git_command("git")
-        .args(["init", "--bare", "--quiet"])
-        .arg(repo)
-        .output()
-        .map_err(|error| format!("run git init: {error}"))?;
-    if !initialized.status.success() {
-        return Err(format!(
-            "git init failed: {}",
-            String::from_utf8_lossy(&initialized.stderr).trim()
-        ));
-    }
-    fs::create_dir_all(stage_seed).map_err(|e| format!("mkdir stage: {e}"))?;
-    git_in(stage_seed, &["init", "-q", "--initial-branch=main"])?;
-    fs::write(stage_seed.join(".gitignore"), "*.tmp\n").map_err(|e| e.to_string())?;
-    fs::write(stage_seed.join("README.md"), "benchmark base\n").map_err(|e| e.to_string())?;
-    git_in(stage_seed, &["add", "-A"])?;
-    git_in(stage_seed, &["commit", "-qm", "benchmark: base main"])?;
-    let oid_hex = git_in(stage_seed, &["rev-parse", "main"])?;
-    let push = git_command("git")
-        .current_dir(stage_seed)
-        .args(["push", "-q"])
-        .arg(repo)
-        .arg("main:refs/heads/main")
-        .output()
-        .map_err(|e| format!("push base main: {e}"))?;
-    if !push.status.success() {
-        return Err(format!(
-            "push base main failed: {}",
-            String::from_utf8_lossy(&push.stderr).trim()
-        ));
-    }
-    git_command("git")
-        .arg(format!("--git-dir={}", repo.display()))
-        .args(["symbolic-ref", "HEAD", "refs/heads/main"])
-        .status()
-        .map_err(|e| e.to_string())?;
-    GitOid::parse_hex(&oid_hex).map_err(|e| e.to_string())
-}
-
-fn advance_git_main(
-    repo: &Path,
-    stage_seed: &Path,
-    step: usize,
-) -> Result<(GitOid, GitOid), String> {
-    let prev = GitOid::parse_hex(
-        &git_in(
-            repo,
-            &[
-                &format!("--git-dir={}", repo.display()),
-                "rev-parse",
-                "refs/heads/main",
-            ],
-        )
-        .or_else(|_| {
-            let out = git_command("git")
-                .arg(format!("--git-dir={}", repo.display()))
-                .args(["rev-parse", "refs/heads/main"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            Ok::<String, String>(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        })?,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let rel_dir = stage_seed.join("merge_bench");
-    fs::create_dir_all(&rel_dir).map_err(|e| e.to_string())?;
-    fs::write(
-        rel_dir.join(format!("step_{step}.txt")),
-        format!("merge step {step}\n"),
-    )
-    .map_err(|e| e.to_string())?;
-    git_in(stage_seed, &["add", "-A"])?;
-    git_in(stage_seed, &["commit", "-qm", &format!("main step {step}")])?;
-    let next_hex = git_in(stage_seed, &["rev-parse", "main"])?;
-    let push = git_command("git")
-        .current_dir(stage_seed)
-        .args(["push", "-q"])
-        .arg(repo)
-        .arg("main:refs/heads/main")
-        .output()
-        .map_err(|e| format!("push main step: {e}"))?;
-    if !push.status.success() {
-        return Err(format!(
-            "push main step failed: {}",
-            String::from_utf8_lossy(&push.stderr).trim()
-        ));
-    }
-    let next = GitOid::parse_hex(&next_hex).map_err(|e| e.to_string())?;
-    Ok((prev, next))
-}
-
-fn check_git_repository(repo: &Path) -> Result<(), String> {
-    let output = git_command("git")
-        .arg(format!("--git-dir={}", repo.display()))
-        .args(["fsck", "--full", "--no-dangling"])
-        .output()
-        .map_err(|error| format!("run git fsck: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "git fsck failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
-fn assert_git_oversized_excluded(
-    repo: &Path,
-    branch: &BranchName,
-    required: bool,
-) -> Result<(), String> {
-    if !required {
-        return Ok(());
-    }
-    let output = git_command("git")
-        .arg(format!("--git-dir={}", repo.display()))
-        .args([
-            "ls-tree",
-            "--name-only",
-            &format!("refs/heads/{branch}"),
-            "--",
-            "oversized.bin",
-        ])
-        .output()
-        .map_err(|error| format!("inspect the committed oversized path: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git ls-tree failed for oversized.bin: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    if output.stdout.iter().any(|byte| !byte.is_ascii_whitespace()) {
-        return Err("oversized.bin was included in a git checkpoint".to_string());
-    }
-    Ok(())
-}
-
-fn drop_git_branch(repo: &Path, branch: &BranchName) -> Result<(), String> {
-    let output = git_command("git")
-        .arg(format!("--git-dir={}", repo.display()))
-        .args(["update-ref", "-d", &format!("refs/heads/{branch}")])
-        .output()
-        .map_err(|error| format!("drop the benchmark branch: {error}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "dropping the benchmark branch failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
 }
 
 struct PgRefLedger {
@@ -1392,131 +1195,6 @@ trait BenchDriver: Send + Sync {
         _logical_written_bytes: u64,
     ) -> Result<Option<Value>, String> {
         Ok(None)
-    }
-}
-
-struct GitDriver {
-    repo: PathBuf,
-    stage_seed: PathBuf,
-    workspaces_root: PathBuf,
-    store: GitWorkspace,
-    logical_workspace_bytes: AtomicU64,
-    logical_written_bytes: AtomicU64,
-}
-
-impl BenchDriver for GitDriver {
-    fn seed_branch(
-        &self,
-        _idx: usize,
-        branch: &BranchName,
-        config: &Config,
-    ) -> Result<WorkspaceId, String> {
-        let _ = self
-            .store
-            .ensure_branch(branch, None)
-            .map_err(|e| e.to_string())?;
-        let ws = self.store.mount(branch).map_err(|e| e.to_string())?;
-        let written = seed_workspace(Path::new(ws.path()), config)?;
-        self.logical_workspace_bytes
-            .fetch_add(written, Ordering::Relaxed);
-        self.logical_written_bytes
-            .fetch_add(written, Ordering::Relaxed);
-        if !matches!(
-            self.store
-                .commit(&ws, "benchmark: seed")
-                .map_err(|e| e.to_string())?,
-            Commit::Created(_)
-        ) {
-            return Err("seeded workspace produced no commit".to_string());
-        }
-        assert_git_oversized_excluded(&self.repo, branch, config.oversized_file_bytes.is_some())?;
-        Ok(ws)
-    }
-
-    fn commit(&self, ws: &WorkspaceId, msg: &str) -> Result<Commit, String> {
-        self.store.commit(ws, msg).map_err(|e| e.to_string())
-    }
-
-    fn drop_for_recreate(&self, branch: &BranchName) -> Result<(), String> {
-        drop_git_branch(&self.repo, branch)
-    }
-
-    fn remount(
-        &self,
-        ws: &WorkspaceId,
-        branch: &BranchName,
-    ) -> Result<(WorkspaceId, Duration, Duration), String> {
-        let t0 = Instant::now();
-        self.store.unmount(ws).map_err(|e| e.to_string())?;
-        let u_dur = t0.elapsed();
-        let t1 = Instant::now();
-        let next = self.store.mount(branch).map_err(|e| e.to_string())?;
-        let m_dur = t1.elapsed();
-        Ok((next, u_dur, m_dur))
-    }
-
-    fn merge_base(&self, ws: &WorkspaceId) -> Result<BaseMerge, String> {
-        self.store.merge_base(ws).map_err(|e| e.to_string())
-    }
-
-    fn after_checkpoint(&self, branch: &BranchName, config: &Config) -> Result<(), String> {
-        assert_git_oversized_excluded(&self.repo, branch, config.oversized_file_bytes.is_some())
-    }
-
-    fn advance_main(&self, step: usize) -> Result<(), String> {
-        let _ = advance_git_main(&self.repo, &self.stage_seed, step)?;
-        Ok(())
-    }
-
-    fn verify_final(&self, _branches: &[BranchName], _config: &Config) -> Result<(), String> {
-        check_git_repository(&self.repo)
-    }
-
-    fn disk_breakdown(&self, scratch: &Scratch, active_paths: &[PathBuf]) -> Result<Value, String> {
-        let repo = directory_size(&self.repo)?;
-        let ws_root = directory_size(&self.workspaces_root)?;
-        let transcripts = directory_size(&scratch.root.join(".transcripts"))?;
-        let mut active_ws = DirStats::default();
-        for p in active_paths {
-            let s = directory_size(p)?;
-            active_ws.bytes = active_ws.bytes.saturating_add(s.bytes);
-            active_ws.files = active_ws.files.saturating_add(s.files);
-        }
-        let total = repo
-            .bytes
-            .saturating_add(ws_root.bytes)
-            .saturating_add(transcripts.bytes);
-        Ok(json!({
-            "repository": repo.to_json(),
-            "workspace": active_ws.to_json(),
-            "workspaces_root": ws_root.to_json(),
-            "cas": DirStats::default().to_json(),
-            "layer0": DirStats::default().to_json(),
-            "l1_tmpfs": DirStats::default().to_json(),
-            "transcripts": transcripts.to_json(),
-            "total_bytes": total,
-        }))
-    }
-
-    fn extra_totals(&self, config: &Config) -> Value {
-        json!({
-            "git_fsck": "passed",
-            "integrity": "passed",
-            "oversized_ingested": false,
-            "oversized_present_requested": config.oversized_file_bytes.is_some(),
-        })
-    }
-
-    fn record_edit_bytes(&self, bytes: u64) {
-        self.logical_written_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn logical_byte_totals(&self) -> (u64, u64) {
-        (
-            self.logical_workspace_bytes.load(Ordering::Relaxed),
-            self.logical_written_bytes.load(Ordering::Relaxed),
-        )
     }
 }
 
@@ -3558,27 +3236,6 @@ fn build_driver(
     schema: &str,
 ) -> Result<Arc<dyn BenchDriver>, String> {
     match config.backend {
-        Backend::Git => {
-            let repo = scratch.root.join("store.git");
-            let stage_seed = scratch.root.join(".seed-git");
-            let workspaces_root = scratch.root.join("workspaces");
-            fs::create_dir(&workspaces_root).map_err(|e| format!("create workspace root: {e}"))?;
-            let _ = initialize_repository_with_main(&repo, &stage_seed)?;
-            let cap = if config.oversized_file_bytes.is_some() {
-                u64::try_from(config.file_bytes).map_err(|_| "overflow".to_string())?
-            } else {
-                spawn_host::DEFAULT_MAX_FILE_BYTES
-            };
-            let store = GitWorkspace::new(&repo, &workspaces_root, cap);
-            Ok(Arc::new(GitDriver {
-                repo,
-                stage_seed,
-                workspaces_root,
-                store,
-                logical_workspace_bytes: AtomicU64::new(0),
-                logical_written_bytes: AtomicU64::new(0),
-            }))
-        }
         Backend::D6 => {
             let url = bench_url.ok_or_else(|| {
                 "SPAWN_BENCH_DATABASE_URL is required for --backend d6".to_string()
@@ -3777,12 +3434,10 @@ fn build_cfg_json(config: &Config, has_database: bool) -> Value {
         "remount_every": config.remount_every,
         "database": has_database,
     });
-    if config.backend != Backend::Git || config.concurrency != 1 || config.tmpfs_root.is_some() {
-        cfg_json["backend"] = json!(config.backend.as_str());
-        cfg_json["concurrency"] = json!(config.concurrency);
-        if config.tmpfs_root.is_some() {
-            cfg_json["tmpfs_budget_mb"] = json!(config.tmpfs_budget_mb);
-        }
+    cfg_json["backend"] = json!(config.backend.as_str());
+    cfg_json["concurrency"] = json!(config.concurrency);
+    if config.tmpfs_root.is_some() {
+        cfg_json["tmpfs_budget_mb"] = json!(config.tmpfs_budget_mb);
     }
     if config.pg_pool_size > 0 {
         cfg_json["pg_pool_size"] = json!(config.pg_pool_size);
@@ -3956,9 +3611,9 @@ mod tests {
         CommitActor, CommitIntent, CommitOrigin, CommitV2, NS_BLOB, Snapshot, Store, WorkBoundary,
         WorkChange, empty_tree_digest, sha256_of,
     };
-    use spawn_host::d6_cutover::reconcile_refs_journal;
     use spawn_host::{
-        CasMerkleStore, D6RefKind, InMemoryRefLedger, PublishRequest, RefLedger, format_commit_body,
+        CasMerkleStore, D6RefKind, InMemoryRefLedger, PublishRequest, RefLedger,
+        format_commit_body, reconcile_refs_journal,
     };
     use std::collections::BTreeSet;
     use std::fs;

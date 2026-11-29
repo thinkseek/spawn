@@ -1,6 +1,6 @@
 # Spawn 技术方案与接口契约
 
-结论：Spawn 用 12 个 Rust crate（见 [architecture.md](./architecture.md) §2）与同仓 Go `spawn-node` 控制面单元连接现成组件：`spawn-core` 不碰 IO，只定义类型、端口与编排逻辑；实现层分别是 PostgreSQL、HTTP/UDS 判定（`spawn-jev`）、Herdr（`spawn-hc` 内置 `herdr-core` 或可选外置 `herdr`）与 git / opt-in D6 CAS 工作区、`BwrapView`/`ContainerView` 沙箱视图（`spawn-host`）；`spawn-cli` 做装配，配套二进制 `spawn-hc` 将 `herdr-core` 的异步运行时进程外隔离（Spawn 自身源码同步阻塞，不写 `async`）。本文描述 crate 边界、ADT、端口契约、SQL 对象与验收口径。
+结论：Spawn 用 12 个 Rust crate（见 [architecture.md](./architecture.md) §2）与同仓 Go `spawn-node` 控制面单元连接现成组件：`spawn-core` 不碰 IO，只定义类型、端口与编排逻辑；实现层分别是 PostgreSQL、HTTP/UDS 判定（`spawn-jev`）、Herdr（`spawn-hc` 内置 `herdr-core`）与纯 Rust D6 CAS 工作区、`BwrapView`/`ContainerView` 沙箱视图（`spawn-host`）；`spawn-cli` 做装配，配套二进制 `spawn-hc` 将 `herdr-core` 的异步运行时进程外隔离（Spawn 自身源码同步阻塞，不写 `async`）。本文描述 crate 边界、ADT、端口契约、SQL 对象与验收口径。
 
 ## 1. 模块边界
 
@@ -9,7 +9,7 @@
 | `spawn-core` | ADT、端口、控制流 episode 回放、分级路由、能力图纯度校验、事件归一、Bridge、Observer、内存实现、一致性套件 | 文件、网络、进程 IO；依赖驱动 |
 | `spawn-postgres` | `EventLog` 与 `CommandQueue` 实现、`schema.sql` | 编排逻辑、投影规则 |
 | `spawn-jev` | 判定 HTTP 客户端（直连或 `SPAWN_OUT_SOCK` UDS） | 持有会话状态 |
-| `spawn-host` | 嵌入式 `herdr-core`（`spawn-hc`）/ `HerdrPool` / legacy `herdr`（已移除并拒绝 `tmux`）、`herdr_witness`、`BwrapView`/`ContainerView`（`inherit_host=auto`）、`d6` / `git` 工作区、extent 克隆与互斥拷贝（`reflink.rs`）与 transcript 归档适配 | 解释事件内容 |
+| `spawn-host` | 嵌入式 `herdr-core`（`spawn-hc`）/ `HerdrPool` / legacy `herdr`（已移除并拒绝 `tmux`）、`herdr_witness`、`BwrapView`/`ContainerView`（`inherit_host=auto`）、纯 Rust `d6`（`D6Workspace`）工作区、extent 克隆与互斥拷贝（`reflink.rs`）与 transcript 归档适配 | 解释事件内容 |
 | `spawn-cas` / `spawn-kdf` / `spawn-codegraph` / `spawn-node-proto` / `spawn-node-gateway` / `ghostty-vt` / `spawn-hc` | CAS/Merkle 存储、KDF、代码图、v1 线协议与签名网关、VT 仿真、进程外 `herdr-core` 守护进程（完整 12 crate 清单见 [architecture.md](./architecture.md) §2） | 越权跨越控制核或持有主库直连（`spawn-node-gateway` 仅限受限网关角色） |
 | `spawn-cli` | 子命令、本地 IPC / 控制面服务端与配置装配 | 越过 `spawn-core` 端口边界解释内部业务规则 |
 
@@ -289,7 +289,7 @@ Observer 每次 tick：
 
 `agent_commands` 上挂 `instead of insert` 触发器 `spawn_gateway_insert`，`security definer`，查 `spawn_grants`，无授权 raise `42501`。
 
-## 10. Herdr（spawn-hc）与 git 契约
+## 10. Herdr（spawn-hc）与 D6 工作区契约
 
 Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPAWN_TERMINAL_BACKEND=tmux` 与 `spawn.toml` `[terminal].backend = "tmux"`）：
 
@@ -300,19 +300,19 @@ Herdr（唯一终端后端，PR #150 已彻底移除 `tmux` 并显式拒绝 `SPA
 | 两阶段输入与生命周期 | `stage_text`（暂存未打字前失败可安全重试）+ `submit_staged`（真按 Enter）、`send_keys`、`capture_tail`、`terminate`（`terminate_waits() == true`，交由后台线程 wait 进程组退出）；共享进程与私钥文件辅助在 `terminal_support` |
 | 沙箱视图（`engine_view`） | `BwrapView`（默认）与容器运行时专用的 `ContainerView`（`SPAWN_ENGINE_VIEW=container`，裸宿主机 fail-closed、`bwrap` 缺失绝不静默降级）；默认 `SPAWN_SANDBOX_INHERIT_HOST=auto`（`[sandbox].inherit_host = "auto"`）安全只读继承宿主工具链 |
 
-git：一个裸仓库持有全部基线 commit，每个分支一份工作树。工作树由 `git archive` 导出，**不含 `.git`**，引擎读不到历史、其他分支和控制器的 ref。
+纯 Rust D6（`D6Workspace`）：工作区状态存储在宿主 `.d6/cas` Merkle CAS（+ `.gc-fence` / `refs.journal`）与 PostgreSQL `RefLedger` 中，每个挂载分支在工作目录下物化纯文件工作树（**不含 `.git`**，引擎读不到历史、其他分支与控制器 ref）。外部项目基线仍在 `.sources/<name>.git` 维护，通过 `GitBorderAdapter` 在集成/交付边境进行只读/推拉投影（见 [d6-cas-v1.md](./d6-cas-v1.md)）。
 
 `WorkspaceId` 是 `<branch>:<绝对目录>`；分支在冒号前，任何进程只凭标识符就能重建映射。
 
-| 方法 | 命令 |
+| 方法 | D6 实现机制 |
 | --- | --- |
-| `ensure_branch` | 无 `refs/heads/main` 时用 `mktree` + `commit-tree` 建根提交；分支已存在返回 `Existing`；否则把 `from`（`refs/heads/<agent>` 或完整 commit id，`rev-parse --verify <x>^{commit}`）或 `main` 解析成 commit，`update-ref refs/heads/<b> <commit> ""`（只建不改） |
-| `mount` | 分支头的提交说明带 `Spawn-Large` trailer（旧版本把大文件放在块存储里，本版本没有块存储）时拒绝（`FilesOutsideGit`）；否则 `git archive refs/heads/<b> \| tar -x -C <dir>`，先解到 `<root>/.mount/` 再改名换上 |
-| `commit` | `GIT_INDEX_FILE=<root>/.index/<b> git add -A`（超过 `SPAWN_MAX_FILE_MB` 的文件排除在外、不哈希，`main` 里已有的 blob 除外）→ `write-tree`；树与父树相同则 `Unchanged`，否则 `commit-tree` + `update-ref`。被排除的文件记在 `<root>/.oversized/<b>`，`notices` 只读出尚未告知的（不改记录），Bridge 记进日志并放在下一个 prompt 前，这次键入记下 `typed` 之后才用 `notices_told` 标为已告知；记录在磁盘上，Bridge 重启不丢（至多告知两次） |
-| `unmount` | 删工作树目录 |
-| `merge_base` | `main` 是分支头的祖先则 `Current`；否则 `git --attr-source=<main> merge-tree --write-tree --name-only -z <main> <head>`（合并规则取自 `main` 的 `.gitattributes`，只有 gate 能动它；裸仓库不加 `--attr-source` 不读树内属性）。退出码 1 为 `Conflicted`：消息种类（`-z` 输出里的稳定字符串）只有 `CONFLICT (contents)` 时，按下述同一安全流程把带冲突标记的合并树写进目录，分支不动，`main` 作为待定的第二父提交原子地写进 `<root>/.merge/<b>`（`main` 与冲突路径，NUL 分隔）；有别的冲突种类（modify/delete、改名、二进制）时什么都不改。待定合并存在时不合并更晚的 `main`：标记未解决返回 `Conflicted{marked: true}`，已解决返回 `Current`。`merge_base` 全程持有与 `commit` 相同的 `<index>.spawn-lock`；`mount`、`unmount` 只在分支已带着标记（合并写入后又有 checkpoint）时保留待定文件，否则删掉。`commit` 在待定合并列出的冲突文件里都没有完整的标记块（行首 `<<<<<<< `，其后一行恰为 `=======`，再其后行首 `>>>>>>> `；单独的 `=======` 不算）时以 `-p <head> -p <待定 main>` 提交（树未变也提交）并删掉待定文件，否则照常单父提交；干净时先动目录：临时索引 `read-tree <head 树>`、`update-index -q --refresh`、`read-tree -m -u <head 树> <合并树>`（目录里要改的文件与分支不符、或未跟踪文件挡路时拒绝，返回错误、什么都不改），再 `commit-tree -p <head> -p <main>` 和带旧值的 `update-ref`。顺序不能反：先动 ref 会让下一次 checkpoint 把旧文件提交回去，抹掉 `main` 的改动 |
+| `ensure_branch` | 确保项目 `main` 快照已建基（`ensure_base_seeded`）；分支 ref 已存在返回 `Existing`；否则解析 `from` 或 `main` 的快照并经 CAS 更新 `RefLedger` 与 `refs.journal` 建分支（只建不改，拒绝保留名 `main`） |
+| `mount` | 分支快照含已墓碑化的 `Spawn-Large` trailer 时 fail-closed 拒绝（`FilesOutsideGit`）；否则经 CAS Layer 0 暖层（`ensure_warm_layer` + `clone_or_copy`）或有界 L1 `tmpfs`（`SPAWN_D6_TMPFS_ROOT`，受预算放行与回落）物化纯文件目录 |
+| `commit` | 经工作区扫描过滤（排除超过 `SPAWN_MAX_FILE_MB` 的文件，除非 `main` 树已有；超限路径记在 `<root>/.oversized/<b>` 并经 `notices`/`notices_told` 告知 agent）构建增量 `spawn-tree-v1`；树未变返回 `Unchanged`，否则原子提交 `spawn-commit-v2` / 快照并 CAS 前移分支 ref。待定合并存在且冲突文件中的完整标记块已全部清除时提交双父合并快照并删除 `.merge/<b>` |
+| `unmount` | 回收目录（必要时经 `keep_stale_locked` 保留 stale 现场到 `wip/stale/<b>`）并释放 L1 `tmpfs` 配额 |
+| `merge_base` | 若 `main` 已是分支祖先则直接返回 `Current`；否则用纯 Rust 三路 Merkle 归并（`merkle_merge`，按 `main` 树 `.gitattributes` 取 `conflict-marker-size` 等规则）。仅有内容冲突时写入冲突标记并将 `main` 摘要与冲突路径原子写入 `<root>/.merge/<b>`；含不可标示冲突（如增删/类型冲突）时复制 `main` 版本到 `.spawn/main/` 并返回清单；干净时验证工作区无阻塞改动/未跟踪挡路文件后更新目录、提交双父合并快照并 CAS 前移分支 ref |
 
-积分器（integrator）在评判前拒绝带待定合并（`<root>/.merge/<agent>`）或改动文件里有完整标记块（`GitWorkspace::conflict_markers`）的分支：记 `conflict`，附「先解决冲突标记」的说明。推上来的分支与 `main` 冲突时，积分器先经 `MissionWorkspaces::merge_base` 把 `main` 合进该 agent 空闲的工作区（内容冲突写标记、`main` 待定），再记 `conflict`，说明里点名带标记的文件；标记表达不了的冲突把 `main` 的版本复制到工作区的 `.spawn/main/`，说明逐个文件该怎么做。调度器给活着的 worker 键入任务前也这样合并一次，任务文本写明合并结果。
+积分器（integrator）在评判前拒绝带待定合并（`<root>/.merge/<agent>`）或改动文件里有完整标记块（`D6Workspace::conflict_markers`）的分支：记 `conflict`，附「先解决冲突标记」的说明。推上来的分支与 `main` 冲突时，积分器先经 `MissionWorkspaces::merge_base` 把 `main` 合进该 agent 空闲的工作区（内容冲突写标记、`main` 待定），再记 `conflict`，说明里点名带标记的文件；标记表达不了的冲突把 `main` 的版本复制到工作区的 `.spawn/main/`，说明逐个文件该怎么做。调度器给活着的 worker 键入任务前也这样合并一次，任务文本写明合并结果。
 
 语义冲突：gate 拒绝了 C，而 C 是真正的合并（推上来的分支头不含 `main`）时，积分器在记任何裁决之前，用同一个 gate、同样的场景单独评判分支头：base 为 `git merge-base <head> <main>`（`head_base`），candidate 为分支头本身。分支头通过：记 `incompatible`，像 `conflict` 一样把任务送回（`revise`，修订数加一），不计入三次拒绝的停机；记录写明 `candidate`、`head`、`head_base`、`head_verdict`、`main_commits`（`head_base..base` 的 `main` 首父提交）和引用 gate 输出、列出这些提交的说明。分支头也不通过：`rejected`，照旧计数。分支头的评判没有裁决：`aborted`。判定只凭两次记录在案、针对具名提交的 gate 裁决（§14），从不读理由的文字。
 
@@ -320,7 +320,7 @@ git：一个裸仓库持有全部基线 commit，每个分支一份工作树。�
 
 任务源（`spawn-cli` 的 `MissionWorkspaces`）在 git 存储外再包一层：每个任务源一个主机本地镜像 `<root>/.sources/<name>.git`。新分支前强制刷新镜像的 `main`，`merge_base` 前最多每 30 秒刷新一次。每次 checkpoint 产生新提交、合并或建分支后，分支被标记待推：后台线程把 `refs/heads/<agent>` 推到源的 `refs/heads/spawn/<agent>`，每个分支最多每 5 秒一次（推的是当时的分支头，中间丢的推送无所谓），从不强推（被拒说明分支被改写：警告，不覆盖），只推给本机目录形式的源（远端可能公开，推了每个提交都会离开本机），失败按指数退避重试，存储被丢弃时（`spawn tick` 退出）同步推完。推上去的 `spawn/<agent>` 供集成器落地。分支只在本机：启动时除 `main` 外不从源取任何东西，不从别的主机接手分支（所有者的决定：Spawn 只在一台主机上跑）。
 
-不用 FUSE，也不用 overlay：`git archive` 与 `tar` 在 macOS 和 Linux 上行为一致，无需 `SYS_ADMIN`。
+不用 FUSE，也不用 overlay：D6 CAS 树与 extent/reflink 拷贝（`clone_or_copy`，可选有界 L1 `tmpfs`）在 macOS 和 Linux 上行为一致，无需 `SYS_ADMIN`。
 
 ## 11. 编译与磁盘策略
 
@@ -341,7 +341,7 @@ git：一个裸仓库持有全部基线 commit，每个分支一份工作树。�
 | crate | 覆盖 |
 | --- | --- |
 | `spawn-core` | ID 校验、事件往返、去重、双序号、租约过期、屏尾六态、Bridge 事件序、每 tick 新进程折叠下的 Start→Stop→Start→Lost、Observer 跨进程不重复写 |
-| `spawn-host` | `git`（默认）/ `d6`（按需启用）工作区、嵌入式 `herdr-core`（`spawn-hc`）生命周期与跨进程恢复、`herdr_witness`、`BwrapView` / `ContainerView`（`inherit_host=auto`）、transcript 归档与 `inotify` |
+| `spawn-host` | 纯 D6（`CasMerkleStore` + `D6Workspace` + 事务型 `RefLedger`）工作区及只读外部 Git 边界（`GitBorderAdapter`）、嵌入式 `herdr-core`（`spawn-hc`）生命周期与跨进程恢复、`herdr_witness`、`BwrapView` / `ContainerView`（`inherit_host=auto`）、transcript 归档与 `inotify` |
 | `spawn-jev` | 请求体结构与 criteria 顺序、真实响应往返、缺失字段回退、错误降级、chunked |
 | `spawn-postgres` | schema 首次执行、幂等、稠密序号、单会话串行、租约重取、视图与读方法（列集快照、投影等于日志折叠、状态、时间线分页、判定、执行时长、未闭合工具、新鲜度、祖先链、命令事件、任务）、`spawn_finish` 四态、授权拒绝、非 owner 直查视图被拒、有授权写入与读函数过滤、共享一致性套件 |
 
