@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   availableMissionIds,
+  episodeStatsByPreset,
   episodeSyncPoints,
   episodesUrl,
   fetchOptionalEpisodes,
@@ -278,4 +279,18 @@ test("episodeSyncPoints interleaves review and gate checkpoints by event_seq", (
   assert.equal(outcomeTone("aborted"), "danger");
   assert.equal(outcomeTone("in_flight"), "info");
   assert.equal(outcomeTone("cancelled"), "neutral");
+});
+
+test("episodeStatsByPreset folds episodes per final preset with landing rate over closed ones", () => {
+  const stats = episodeStatsByPreset([
+    makeEpisode({ task_id: 1, preset_id: "a", outcome: "landed", rework: 1 }),
+    makeEpisode({ task_id: 2, preset_id: "a", outcome: "accepted", rework: 0 }),
+    makeEpisode({ task_id: 3, preset_id: "a", outcome: "rejected", rework: 2 }),
+    makeEpisode({ task_id: 4, preset_id: "a", outcome: "in_flight", rework: 0 }),
+    makeEpisode({ task_id: 5, preset_id: "b", outcome: "cancelled", rework: 0 }),
+    makeEpisode({ task_id: 6, preset_id: null, outcome: "landed", rework: 0 }),
+  ]);
+  assert.deepEqual([...stats.keys()].sort(), ["a", "b"]);
+  assert.deepEqual(stats.get("a"), { total: 4, landed: 2, closed: 3, inFlight: 1, rework: 3 });
+  assert.deepEqual(stats.get("b"), { total: 1, landed: 0, closed: 1, inFlight: 0, rework: 0 });
 });

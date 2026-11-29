@@ -578,10 +578,17 @@ function DashboardShell({
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const openTimeline = (sessionId: string) => {
+  /** Open one session: the Sessions view with it selected, named in the hash. */
+  const selectSession = useCallback((sessionId: string) => {
     setSelectedId(sessionId);
-    setView("sessions");
-  };
+    setRoute({ view: "sessions", detail: sessionId });
+  }, []);
+  const openTimeline = selectSession;
+
+  // A `#/sessions/<id>` link (from Grading, or pasted) selects that session.
+  useEffect(() => {
+    if (route.view === "sessions" && route.detail !== null) setSelectedId(route.detail);
+  }, [route]);
 
   useEffect(() => {
     const data = overview.data;
@@ -711,7 +718,7 @@ function DashboardShell({
               selectedId={selectedId}
               pollNames={pollNames}
               railOpen={railOpen}
-              onSelectSession={setSelectedId}
+              onSelectSession={selectSession}
               onSetRailOpen={setRailOpen}
             />
           )}

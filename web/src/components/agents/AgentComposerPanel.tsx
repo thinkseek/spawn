@@ -1,41 +1,36 @@
 import {
   AlertTriangle,
   CheckCircle2,
-  Clock,
+  ChevronDown,
   CornerDownLeft,
+  Keyboard,
   ListOrdered,
   Lock,
   OctagonX,
-  RefreshCw,
   Send,
   ShieldAlert,
 } from "lucide-react";
+import { useState, type ReactNode } from "react";
 
 import {
-  describeQueueMode,
-  isGuardedPolicyMode,
   isValidScreenGuard,
-  MAX_QUEUE_KEY_BYTES,
   MAX_QUEUE_TEXT_BYTES,
-  validateQueueKey,
   type ActionCapabilities,
   type ActionSubmissionState,
   type AgentQueueMode,
-  type QueueGuardOption,
+  type ConflictRefreshPhase,
   type QueueMutationState,
-  type SendPolicyMode,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
 import type { Locale } from "../../i18n.ts";
-import { Card, FOCUS_RING, chip, cx, tr } from "../ui";
+import { Card, FOCUS_RING, cx, tr } from "../ui";
 import {
-  describePolicy,
   formatActionOutcome,
   QUEUE_MODES,
   QUICK_CHORDS,
-  SEND_POLICY_OPTIONS,
+  queueModeLabel,
   utf8ByteLength,
-  type ComposerTab,
+  type WorkbenchMode,
 } from "./agentConsoleHelpers";
 
 export interface AgentComposerPanelProps {
@@ -47,23 +42,20 @@ export interface AgentComposerPanelProps {
   onDismissActionState: () => void;
   visibleQueueMutationState: QueueMutationState;
   onDismissQueueMutationState: () => void;
-  composerTab: ComposerTab;
-  onComposerTabChange: (tab: ComposerTab) => void;
+  mode: WorkbenchMode;
+  onModeChange: (mode: WorkbenchMode) => void;
   queueMode: AgentQueueMode;
   onQueueModeChange: (mode: AgentQueueMode) => void;
-  queueGuardOption: QueueGuardOption;
-  onQueueGuardOptionChange: (opt: QueueGuardOption) => void;
-  idempotencyKey: string;
-  /** The operator typed a key: it is theirs, and leaves as typed. */
-  onIdempotencyKeyChange: (key: string) => void;
-  /** Replace the key held with a fresh one of the view's own. */
-  onRegenerateIdempotencyKey: () => void;
+  /** Deliver only while the screen is still the one on show. */
+  screenCheck: boolean;
+  onScreenCheckChange: (on: boolean) => void;
+  /** The idempotency key the next dispatch leaves with. Never typed: the
+   * view makes it; it rides along as a data attribute only. */
+  queueKey: string;
+  /** Replace the held key with a fresh one, after the server refused it. */
+  onRegenerateQueueKey: () => void;
   textDraft: string;
   onTextDraftChange: (text: string) => void;
-  policyMode: SendPolicyMode;
-  onPolicyModeChange: (mode: SendPolicyMode) => void;
-  waitAfterSendMs: string;
-  onWaitAfterSendMsChange: (ms: string) => void;
   chordInput: string;
   onChordInputChange: (val: string) => void;
   interruptConfirming: boolean;
@@ -74,871 +66,605 @@ export interface AgentComposerPanelProps {
   onSendText: () => void;
   onSendQuickChords: (keys: string[]) => void;
   onSendCustomChords: () => void;
-  onWaitSettled: () => void;
   onInterrupt: () => void;
+  /** The waiting queue, rendered at the foot of the workbench. */
+  queue: ReactNode;
 }
 
-export function AgentComposerPanel({
+const PRIMARY_BUTTON =
+  "inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-4 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11";
+const SEGMENT =
+  "inline-flex h-8 items-center gap-1.5 rounded-control px-3 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10";
+const TEXTAREA =
+  "min-h-11 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground disabled:opacity-55";
+
+/** One input workbench for the selected terminal: queue a message or send it
+ * straight to the terminal, interrupt it, and see what is waiting. */
+export function AgentComposerPanel(props: AgentComposerPanelProps) {
+  const { locale, isReadOnly, capabilities } = props;
+  if (isReadOnly) {
+    return (
+      <Card className="p-3.5">
+        <div className="flex items-start gap-2 text-caption text-muted-foreground">
+          <Lock size={14} className="mt-0.5 shrink-0 text-info" />
+          <span>
+            {capabilities.readOnlyReason ??
+              tr(
+                locale,
+                "只读会话：发送、中断与队列操作均不可用。",
+                "Read-only session: sending, interrupting and queue changes are unavailable.",
+              )}
+          </span>
+        </div>
+        {props.queue}
+      </Card>
+    );
+  }
+  const boundGuard =
+    capabilities.guarded.allowed && isValidScreenGuard(capabilities.guarded.guard)
+      ? capabilities.guarded.guard
+      : undefined;
+  return (
+    <section
+      aria-label={tr(locale, "发送指令", "Send to the agent")}
+      className="min-w-0 overflow-hidden rounded-card bg-surface shadow-card"
+      data-bound-guard={boundGuard}
+      data-queue-key={props.queueKey}
+    >
+      <WorkbenchHeader {...props} />
+      <Banners {...props} />
+      {props.mode === "queue" ? <QueueInput {...props} /> : <DirectInput {...props} />}
+      {props.queue}
+    </section>
+  );
+}
+
+function WorkbenchHeader({
   locale,
-  isReadOnly,
-  activeSnapshot,
   capabilities,
-  visibleActionState,
-  onDismissActionState,
-  visibleQueueMutationState,
-  onDismissQueueMutationState,
-  composerTab,
-  onComposerTabChange,
-  queueMode,
-  onQueueModeChange,
-  queueGuardOption,
-  onQueueGuardOptionChange,
-  idempotencyKey,
-  onIdempotencyKeyChange,
-  onRegenerateIdempotencyKey,
-  textDraft,
-  onTextDraftChange,
-  policyMode,
-  onPolicyModeChange,
-  waitAfterSendMs,
-  onWaitAfterSendMsChange,
-  chordInput,
-  onChordInputChange,
+  mode,
+  onModeChange,
   interruptConfirming,
   onCancelInterruptConfirm,
   actionSubmitting,
+  onInterrupt,
+}: AgentComposerPanelProps) {
+  const directUnavailable = capabilities.terminalExited;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border px-3.5 py-2">
+      <div
+        className="inline-flex items-center gap-0.5 rounded-control bg-inset p-0.5"
+        role="tablist"
+        aria-label={tr(locale, "发送方式", "How to send")}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "queue"}
+          onClick={() => onModeChange("queue")}
+          className={cx(
+            SEGMENT,
+            mode === "queue"
+              ? "bg-surface font-semibold text-foreground shadow-hairline"
+              : "text-muted-foreground hover:text-foreground",
+            FOCUS_RING,
+          )}
+        >
+          <ListOrdered size={12} />
+          {tr(locale, "排队发送", "Queue")}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "direct"}
+          disabled={directUnavailable}
+          onClick={() => onModeChange("direct")}
+          title={
+            directUnavailable
+              ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
+              : tr(locale, "把文本和按键直接发给终端", "Send text and keys straight to the terminal")
+          }
+          className={cx(
+            SEGMENT,
+            mode === "direct"
+              ? "bg-surface font-semibold text-foreground shadow-hairline"
+              : "text-muted-foreground hover:text-foreground",
+            FOCUS_RING,
+          )}
+        >
+          <Keyboard size={12} />
+          {tr(locale, "直接发送", "Direct")}
+        </button>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        {interruptConfirming && (
+          <span className="hidden text-micro text-destructive sm:inline">
+            {tr(locale, "再点一次确认中断", "Click again to interrupt")}
+          </span>
+        )}
+        <button
+          type="button"
+          disabled={actionSubmitting || !capabilities.canMutate || capabilities.terminalExited}
+          onClick={onInterrupt}
+          onBlur={onCancelInterruptConfirm}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") onCancelInterruptConfirm();
+          }}
+          aria-pressed={interruptConfirming}
+          className={cx(
+            "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control px-3 text-caption font-semibold shadow-hairline transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+            interruptConfirming
+              ? "bg-fail-tint text-destructive ring-1 ring-destructive/50"
+              : "bg-inset text-destructive hover:bg-fail-tint",
+            FOCUS_RING,
+          )}
+          title={tr(
+            locale,
+            "向终端发送 Ctrl+C；需再点一次确认",
+            "Send Ctrl+C to the terminal; click again to confirm",
+          )}
+        >
+          <OctagonX size={13} />
+          {interruptConfirming ? tr(locale, "确认中断", "Confirm") : tr(locale, "中断", "Interrupt")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Dismiss({ locale, onClick, label }: { locale: Locale; onClick: () => void; label?: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="shrink-0 rounded px-1.5 py-0.5 text-micro font-medium underline hover:opacity-80"
+    >
+      {label ?? tr(locale, "关闭", "Dismiss")}
+    </button>
+  );
+}
+
+const BANNER = "mx-3.5 mt-2.5 flex items-start gap-2 rounded-control px-3 py-2 text-caption";
+
+/** What the last action or queue request came to, and why something is not
+ * sent right now. Each in plain words; the raw server text stays in a title. */
+function Banners({
+  locale,
+  capabilities,
+  mode,
+  visibleActionState: action,
+  onDismissActionState,
+  visibleQueueMutationState: queue,
+  onDismissQueueMutationState,
+  onRegenerateQueueKey,
+  activeSnapshot,
+}: AgentComposerPanelProps) {
+  const refreshNote = (phase: ConflictRefreshPhase) =>
+    phase === "refreshing"
+      ? tr(locale, "正在刷新最新屏幕…", "Refreshing the screen…")
+      : phase === "refreshed"
+        ? tr(locale, "已自动刷新到最新屏幕，请确认后重新发送。", "The screen was refreshed; check it and send again.")
+        : tr(locale, "自动刷新失败，请点击「刷新」后重新发送。", "Refreshing failed; click Refresh, then send again.");
+  return (
+    <>
+      {/* On show exactly while the guard is stale: the first snapshot fetched
+          after the action takes it away, no dismissal needed. */}
+      {!capabilities.guarded.allowed && capabilities.guarded.reason === "stale_after_action" && (
+        <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <p>{capabilities.guarded.message}</p>
+        </div>
+      )}
+
+      {mode === "direct" && activeSnapshot?.fidelity.fidelity === "plain_text_only" && (
+        <div role="status" className={cx(BANNER, "bg-wait-tint text-warning")}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <p>
+            {tr(
+              locale,
+              "纯文本画面看不到选中项：需要画面校验的按键已停用，文本仍可发送。",
+              "A plain-text screen cannot show the selection: checked keys are off; text can still be sent.",
+            )}
+          </p>
+        </div>
+      )}
+
+      {action.kind === "conflict_guard_mismatch" && (
+        <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")} title={action.message}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold">
+              {tr(locale, "屏幕已变化，未发送（不会自动重试）", "The screen changed — nothing was sent (no auto-retry)")}
+            </div>
+            <p>{refreshNote(action.refreshPhase)}</p>
+          </div>
+          <Dismiss locale={locale} onClick={onDismissActionState} label={tr(locale, "知道了", "OK")} />
+        </div>
+      )}
+
+      {(action.kind === "blocked_unobservable_selection" || action.kind === "failed") && (
+        <div
+          role="alert"
+          className={cx(
+            BANNER,
+            action.kind === "failed" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+          )}
+        >
+          <p className="min-w-0 flex-1 break-words">{action.message}</p>
+        </div>
+      )}
+
+      {action.kind === "forbidden_readonly" && (
+        <div role="alert" className={cx(BANNER, "bg-fail-tint text-destructive")}>
+          <ShieldAlert size={14} className="mt-0.5 shrink-0" />
+          <p>{action.message}</p>
+        </div>
+      )}
+
+      {action.kind === "succeeded" && (
+        <div role="status" className={cx(BANNER, "items-center bg-ok-tint text-success")}>
+          <CheckCircle2 size={14} className="shrink-0" />
+          <span>{formatActionOutcome(action.outcome, locale)}</span>
+        </div>
+      )}
+
+      {queue.kind === "conflict_idempotency" && (
+        <div role="alert" className={cx(BANNER, "flex-wrap bg-wait-tint text-warning")} title={queue.message}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <p className="min-w-0 flex-1">
+            {tr(
+              locale,
+              "这条指令的投递编号已被另一条占用，未发送，也不会自动重试。",
+              "This message's delivery ID is already taken by another one: nothing was sent, and nothing is retried.",
+            )}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              onRegenerateQueueKey();
+              onDismissQueueMutationState();
+            }}
+            className={cx(
+              "shrink-0 rounded-control border border-warning/40 bg-surface px-2.5 py-1 text-micro font-medium text-foreground hover:bg-surface-hover",
+              FOCUS_RING,
+            )}
+          >
+            {tr(locale, "换个编号", "Use a new ID")}
+          </button>
+          <Dismiss locale={locale} onClick={onDismissQueueMutationState} />
+        </div>
+      )}
+
+      {queue.kind === "conflict_guard_mismatch" && (
+        <div role="alert" className={cx(BANNER, "bg-wait-tint text-warning")} title={queue.message}>
+          <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold">
+              {tr(locale, "屏幕已变化，未送达（不会自动重试）", "The screen changed — not delivered (no auto-retry)")}
+            </div>
+            <p>{refreshNote("refreshed")}</p>
+          </div>
+          <Dismiss locale={locale} onClick={onDismissQueueMutationState} label={tr(locale, "知道了", "OK")} />
+        </div>
+      )}
+
+      {(queue.kind === "conflict_state" ||
+        queue.kind === "forbidden_readonly" ||
+        queue.kind === "unauthorized" ||
+        queue.kind === "failed") && (
+        <div
+          role="alert"
+          className={cx(
+            BANNER,
+            "justify-between",
+            queue.kind === "conflict_state" ? "bg-wait-tint text-warning" : "bg-fail-tint text-destructive",
+          )}
+        >
+          <span className="min-w-0 break-words">{queue.message}</span>
+          <Dismiss locale={locale} onClick={onDismissQueueMutationState} />
+        </div>
+      )}
+
+      {queue.kind === "succeeded" && (
+        <div role="status" className={cx(BANNER, "items-center justify-between bg-ok-tint text-success")}>
+          <span className="flex min-w-0 items-center gap-2">
+            <CheckCircle2 size={14} className="shrink-0" />
+            <span className="truncate">{queue.message}</span>
+          </span>
+          <Dismiss locale={locale} onClick={onDismissQueueMutationState} />
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Why nothing guarded can be sent now, or null while it can. */
+function guardWithheldMessage(capabilities: ActionCapabilities): string | null {
+  return capabilities.guarded.allowed ? null : capabilities.guarded.message;
+}
+
+function ByteCount({ text }: { text: string }) {
+  const bytes = utf8ByteLength(text);
+  if (bytes < MAX_QUEUE_TEXT_BYTES * 0.8) return null;
+  return (
+    <span className={cx("tnum font-mono text-micro", bytes > MAX_QUEUE_TEXT_BYTES ? "text-destructive" : "text-faint-foreground")}>
+      {bytes}/{MAX_QUEUE_TEXT_BYTES} B
+    </span>
+  );
+}
+
+function QueueInput({
+  locale,
+  capabilities,
+  queueMode,
+  onQueueModeChange,
+  screenCheck,
+  onScreenCheckChange,
+  textDraft,
+  onTextDraftChange,
   queueSubmitting,
   onQueueDispatch,
+}: AgentComposerPanelProps) {
+  const exitedLocked = capabilities.terminalExited && queueMode !== "queue";
+  const withheld = guardWithheldMessage(capabilities);
+  const guardWithheld = screenCheck && withheld !== null;
+  return (
+    <div className="space-y-2 px-3.5 py-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <textarea
+          rows={2}
+          value={textDraft}
+          onChange={(e) => onTextDraftChange(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !queueSubmitting) {
+              e.preventDefault();
+              onQueueDispatch();
+            }
+          }}
+          disabled={exitedLocked}
+          placeholder={
+            queueMode === "interrupt"
+              ? tr(locale, "中断后要发送的指令（可留空）· Ctrl/⌘+Enter", "Message after the interrupt (optional) · Ctrl/⌘+Enter")
+              : tr(locale, "给代理的指令 · Ctrl/⌘+Enter 发送", "Message for the agent · Ctrl/⌘+Enter to send")
+          }
+          aria-label={tr(locale, "队列指令文本", "Queue message")}
+          className={cx(TEXTAREA, FOCUS_RING)}
+        />
+        <button
+          type="button"
+          disabled={
+            queueSubmitting ||
+            exitedLocked ||
+            (queueMode !== "interrupt" && textDraft.length === 0) ||
+            utf8ByteLength(textDraft) > MAX_QUEUE_TEXT_BYTES ||
+            guardWithheld
+          }
+          onClick={onQueueDispatch}
+          title={guardWithheld ? (withheld ?? undefined) : undefined}
+          className={cx(PRIMARY_BUTTON, FOCUS_RING)}
+        >
+          <Send size={13} />
+          {queueSubmitting ? tr(locale, "发送中…", "Sending…") : tr(locale, "发送", "Send")}
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div
+          className="inline-flex flex-wrap items-center gap-1"
+          role="radiogroup"
+          aria-label={tr(locale, "送达方式", "Delivery")}
+        >
+          {QUEUE_MODES.map((mode) => {
+            const meta = queueModeLabel(mode, locale);
+            const disabled = capabilities.terminalExited && mode !== "queue";
+            const active = queueMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                disabled={disabled}
+                onClick={() => onQueueModeChange(mode)}
+                title={
+                  disabled
+                    ? tr(locale, "终端已退出：只能排队", "The terminal exited: queue only")
+                    : meta.hint
+                }
+                className={cx(
+                  "inline-flex h-7 items-center rounded-full px-2.5 text-micro transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+                  active
+                    ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
+                    : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                {meta.label}
+              </button>
+            );
+          })}
+        </div>
+        {queueMode !== "queue" && (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={screenCheck}
+            disabled={!screenCheck && !capabilities.guarded.allowed}
+            onClick={() => onScreenCheckChange(!screenCheck)}
+            title={
+              withheld !== null
+                ? withheld
+                : tr(
+                    locale,
+                    "开启后，只有屏幕仍是当前这一版时才送达；变了就不送并提示",
+                    "When on, delivery happens only while the screen is still this one; otherwise nothing is sent",
+                  )
+            }
+            className={cx(
+              "inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-micro text-muted-foreground transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+              FOCUS_RING,
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cx(
+                "relative inline-block h-3.5 w-6 rounded-full transition-colors",
+                screenCheck ? "bg-primary" : "bg-surface-border",
+              )}
+            >
+              <span
+                className={cx(
+                  "absolute top-0.5 h-2.5 w-2.5 rounded-full bg-white shadow transition-[left]",
+                  screenCheck ? "left-3" : "left-0.5",
+                )}
+              />
+            </span>
+            {tr(locale, "仅画面未变时送达", "Only if screen unchanged")}
+          </button>
+        )}
+        <span className="ml-auto">
+          <ByteCount text={textDraft} />
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function DirectInput({
+  locale,
+  capabilities,
+  activeSnapshot,
+  textDraft,
+  onTextDraftChange,
+  chordInput,
+  onChordInputChange,
+  actionSubmitting,
   onSendText,
   onSendQuickChords,
   onSendCustomChords,
-  onWaitSettled,
-  onInterrupt,
 }: AgentComposerPanelProps) {
+  const [keysOpen, setKeysOpen] = useState(true);
+  // Text on a styled screen is sent only while the screen is unchanged; on a
+  // plain-text screen it is sent while the agent is not blocked.
+  const textNeedsGuard = activeSnapshot?.fidelity.fidelity === "styled_vt";
+  const keysReason = guardWithheldMessage(capabilities);
+  const keysReasonKind = capabilities.guarded.allowed ? null : capabilities.guarded.reason;
+  const textWithheld = textNeedsGuard && keysReason !== null;
   return (
-    <>
-      {/* Fail-Closed Banners: PlainTextOnly / Conflict / 403 / Result */}
-      {!isReadOnly &&
-        activeSnapshot &&
-        activeSnapshot.fidelity.fidelity === "plain_text_only" && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-card border border-warning/30 bg-wait-tint px-3.5 py-2.5 text-caption text-warning"
-          >
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <div className="space-y-0.5">
-              <div className="font-semibold">
-                PlainTextOnly 降级模式：已禁用依赖选区校验的 guarded 动作
-              </div>
-              <p>
-                {capabilities.guarded.allowed
-                  ? ""
-                  : capabilities.guarded.message}
-              </p>
-            </div>
-          </div>
-        )}
-
-      {/* On show exactly while the guard is stale: the first snapshot fetched
-          after the action takes it away, no dismissal needed. */}
-      {!isReadOnly &&
-        !capabilities.guarded.allowed &&
-        capabilities.guarded.reason === "stale_after_action" && (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 rounded-card border border-warning/30 bg-wait-tint px-3.5 py-2.5 text-caption text-warning"
-          >
-            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
-            <p>{capabilities.guarded.message}</p>
-          </div>
-        )}
-
-      {visibleActionState.kind === "conflict_guard_mismatch" && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-card border border-warning/40 bg-wait-tint px-3.5 py-3 text-caption text-warning"
+    <div className="space-y-2 px-3.5 py-3">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <textarea
+          rows={2}
+          value={textDraft}
+          onChange={(e) => onTextDraftChange(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !actionSubmitting) {
+              e.preventDefault();
+              onSendText();
+            }
+          }}
+          disabled={!capabilities.canMutate || capabilities.terminalExited}
+          placeholder={tr(locale, "输入后回车提交给终端 · Ctrl/⌘+Enter 发送", "Typed into the terminal and submitted · Ctrl/⌘+Enter")}
+          aria-label={tr(locale, "发送给终端的文本", "Text for the terminal")}
+          className={cx(TEXTAREA, FOCUS_RING)}
+        />
+        <button
+          type="button"
+          disabled={
+            actionSubmitting || textDraft.length === 0 || capabilities.terminalExited || !activeSnapshot || textWithheld
+          }
+          onClick={onSendText}
+          title={textWithheld ? (keysReason ?? undefined) : undefined}
+          className={cx(PRIMARY_BUTTON, FOCUS_RING)}
         >
-          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="font-semibold">
-              ScreenGuard 冲突（HTTP 409 guard_mismatch）— 已停止自动提交
-            </div>
-            <p className="break-words">{visibleActionState.message}</p>
-            <div className="flex flex-wrap gap-3 font-mono text-micro">
-              <span>期望旧 Guard: {visibleActionState.staleGuard ?? "—"}</span>
-              <span>
-                {visibleActionState.refreshPhase === "refreshing"
-                  ? "正在自动刷新最新快照…"
-                  : visibleActionState.refreshPhase === "refreshed"
-                    ? `已自动刷新最新 Guard: ${visibleActionState.freshGuard ?? "—"}（请确认屏幕后手动重发）`
-                    : "快照自动刷新失败，请点击右上角「刷新」后重发"}
-              </span>
-            </div>
-          </div>
+          <Send size={13} />
+          {tr(locale, "发送文本", "Send text")}
+        </button>
+      </div>
+
+      <div className="rounded-control border border-surface-border">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 px-2.5 py-1.5">
           <button
             type="button"
-            onClick={onDismissActionState}
-            className="shrink-0 rounded px-2 py-1 text-micro font-medium underline hover:opacity-80"
+            onClick={() => setKeysOpen((v) => !v)}
+            aria-expanded={keysOpen}
+            className={cx(
+              "inline-flex min-h-7 items-center gap-1.5 rounded-control text-micro font-medium text-foreground pointer-coarse:min-h-10",
+              FOCUS_RING,
+            )}
           >
-            已知悉
+            <ChevronDown
+              size={12}
+              aria-hidden="true"
+              className={cx("text-muted-foreground transition-transform", !keysOpen && "-rotate-90")}
+            />
+            {tr(locale, "快捷键", "Keys")}
           </button>
-        </div>
-      )}
-
-      {visibleActionState.kind === "blocked_unobservable_selection" && (
-        <div
-          role="alert"
-          className="rounded-card bg-wait-tint px-3.5 py-2.5 text-caption text-warning"
-        >
-          {visibleActionState.message}
-        </div>
-      )}
-
-      {visibleActionState.kind === "forbidden_readonly" && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-card bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
-        >
-          <ShieldAlert size={15} className="mt-0.5 shrink-0" />
-          <div>{visibleActionState.message}</div>
-        </div>
-      )}
-
-      {visibleActionState.kind === "failed" && (
-        <div
-          role="alert"
-          className="rounded-card bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
-        >
-          {visibleActionState.message}
-        </div>
-      )}
-
-      {visibleActionState.kind === "succeeded" && (
-        <div
-          role="status"
-          className="flex items-center gap-2 rounded-card bg-ok-tint px-3.5 py-2.5 text-caption text-success"
-        >
-          <CheckCircle2 size={15} className="shrink-0" />
-          <span>{formatActionOutcome(visibleActionState.outcome)}</span>
-        </div>
-      )}
-
-      {/* AR-4C Queue Mutation Banners (409 conflicts, 403, errors, success) */}
-      {visibleQueueMutationState.kind === "conflict_idempotency" && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-start gap-2.5 rounded-card border border-warning/40 bg-wait-tint px-3.5 py-3 text-caption text-warning"
-        >
-          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="font-semibold">
-              {tr(
-                locale,
-                "幂等键冲突（HTTP 409 idempotency_conflict）",
-                "Idempotency key conflict (HTTP 409)",
-              )}
-            </div>
-            <p className="break-words">{visibleQueueMutationState.message}</p>
-            <p className="font-mono text-micro">key={idempotencyKey}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                onRegenerateIdempotencyKey();
-                onDismissQueueMutationState();
-              }}
-              className={cx(
-                "rounded-control border border-warning/40 bg-surface px-2.5 py-1 text-micro font-medium text-foreground hover:bg-surface-hover",
-                FOCUS_RING,
-              )}
-            >
-              {tr(locale, "生成新 Key", "New key")}
-            </button>
-            <button
-              type="button"
-              onClick={onDismissQueueMutationState}
-              className="rounded px-2 py-1 text-micro font-medium underline hover:opacity-80"
-            >
-              {tr(locale, "关闭", "Dismiss")}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {visibleQueueMutationState.kind === "conflict_guard_mismatch" && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-start gap-2.5 rounded-card border border-warning/40 bg-wait-tint px-3.5 py-3 text-caption text-warning"
-        >
-          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="font-semibold">
-              {tr(
-                locale,
-                "队列投递 ScreenGuard / 保真度冲突（HTTP 409）— 已停止自动提交",
-                "Queue delivery ScreenGuard / fidelity conflict (HTTP 409) — stopped",
-              )}
-            </div>
-            <p className="break-words">{visibleQueueMutationState.message}</p>
-            <div className="flex flex-wrap gap-3 font-mono text-micro">
-              <span>
-                {tr(locale, "期望 Guard", "Expected")}:{" "}
-                {visibleQueueMutationState.expectedGuard ?? "—"}
-              </span>
-              <span>
-                {tr(locale, "服务端 Guard", "Server")}:{" "}
-                {visibleQueueMutationState.actualGuard ?? "—"}
-              </span>
-              <span>
-                {tr(locale, "最新快照 Guard", "Latest snapshot")}:{" "}
-                {activeSnapshot?.guard ?? "—"}
-              </span>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onDismissQueueMutationState}
-            className="shrink-0 rounded px-2 py-1 text-micro font-medium underline hover:opacity-80"
-          >
-            {tr(locale, "已知悉", "Dismiss")}
-          </button>
-        </div>
-      )}
-
-      {visibleQueueMutationState.kind === "conflict_state" && (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-2 rounded-card border border-warning/40 bg-wait-tint px-3.5 py-2.5 text-caption text-warning"
-        >
-          <span className="break-words">
-            {visibleQueueMutationState.message}
+          <span className={cx("min-w-0 flex-1 truncate text-micro", keysReason ? "text-warning" : "text-faint-foreground")}>
+            {keysReason === null
+              ? tr(locale, "按当前画面校验，画面变了就不发送", "Checked against this screen; not sent if it changed")
+              : keysReasonKind === "plain_text_only"
+                ? tr(locale, "纯文本画面：按键已停用", "Plain-text screen: keys are off")
+                : keysReasonKind === "stale_after_action"
+                  ? tr(locale, "等待屏幕刷新后再发送按键", "Waiting for the screen to refresh")
+                  : keysReason}
           </span>
-          <button
-            type="button"
-            onClick={onDismissQueueMutationState}
-            className="shrink-0 text-micro underline hover:opacity-80"
-          >
-            {tr(locale, "关闭", "Dismiss")}
-          </button>
         </div>
-      )}
-
-      {(visibleQueueMutationState.kind === "forbidden_readonly" ||
-        visibleQueueMutationState.kind === "unauthorized" ||
-        visibleQueueMutationState.kind === "failed") && (
-        <div
-          role="alert"
-          className="flex items-start justify-between gap-2 rounded-card bg-fail-tint px-3.5 py-2.5 text-caption text-destructive"
-        >
-          <span className="break-words">
-            {visibleQueueMutationState.message}
-          </span>
-          <button
-            type="button"
-            onClick={onDismissQueueMutationState}
-            className="shrink-0 text-micro underline hover:opacity-80"
-          >
-            {tr(locale, "关闭", "Dismiss")}
-          </button>
-        </div>
-      )}
-
-      {visibleQueueMutationState.kind === "succeeded" && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-2 rounded-card bg-ok-tint px-3.5 py-2.5 text-caption text-success"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <CheckCircle2 size={15} className="shrink-0" />
-            <span className="truncate">
-              {visibleQueueMutationState.message}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onDismissQueueMutationState}
-            className="shrink-0 text-micro underline hover:opacity-80"
-          >
-            {tr(locale, "关闭", "Dismiss")}
-          </button>
-        </div>
-      )}
-
-      {/* RBAC-Gated Control Panel */}
-      {isReadOnly ? (
-        <Card className="p-3.5">
-          <div className="flex items-center gap-2 text-caption text-muted-foreground">
-            <Lock size={14} className="shrink-0 text-info" />
-            <span>
-              {capabilities.readOnlyReason ??
-                tr(
-                  locale,
-                  "只读权限受限：变更操作控件（队列派发 / 编辑 / 重排 / 置顶 / 重入队 / 排空 / SendText / SendKeys / Interrupt / Ledger Sync）已隐藏并禁用。",
-                  "Read-only access: mutation controls (Queue dispatch/edit/reorder/promote/requeue/drain, Direct TUI actions, and Ledger Sync) are hidden and disabled.",
-                )}
-            </span>
-          </div>
-        </Card>
-      ) : (
-        <Card className="space-y-3 p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-2.5">
-            <div
-              className="flex flex-wrap items-center gap-1.5"
-              role="tablist"
-              aria-label={tr(locale, "指令投递方式", "Dispatch Composer Mode")}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={composerTab === "queue"}
-                onClick={() => onComposerTabChange("queue")}
-                className={cx(chip(composerTab === "queue"), FOCUS_RING)}
-              >
-                <ListOrdered size={12} />
-                {tr(locale, "持久队列派发 (AR-4C)", "Persistent Queue (AR-4C)")}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={composerTab === "direct"}
-                onClick={() => onComposerTabChange("direct")}
-                className={cx(chip(composerTab === "direct"), FOCUS_RING)}
-              >
-                <Send size={12} />
-                {tr(locale, "直连 TUI 控制", "Direct TUI")}
-              </button>
-            </div>
-            <span className="font-mono text-micro text-faint-foreground">
-              {composerTab === "queue"
-                ? "POST /api/agents/<addr>/queue"
-                : "POST /api/agents/<addr>/action"}
-            </span>
-          </div>
-
-          {composerTab === "queue" ? (
-            <div className="space-y-2.5">
-              {/* Delivery Mode Pills */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-caption font-medium text-foreground">
-                  {tr(locale, "投递模式 (mode)", "Delivery Mode")}
-                </span>
-                <span className="text-micro text-faint-foreground">
-                  {describeQueueMode(queueMode, locale).hint}
-                </span>
-              </div>
-
-              <div
-                className="flex flex-wrap gap-1.5"
-                role="radiogroup"
-                aria-label={tr(locale, "队列投递模式", "Queue Delivery Mode")}
-              >
-                {QUEUE_MODES.map((mode) => {
-                  const meta = describeQueueMode(mode, locale);
-                  const active = queueMode === mode;
-                  const exitedDisabled =
-                    capabilities.terminalExited && mode !== "queue";
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      disabled={exitedDisabled}
-                      onClick={() => onQueueModeChange(mode)}
-                      title={
-                        exitedDisabled
-                          ? tr(
-                              locale,
-                              "终端已退出，仅允许 queue 模式持久化追加",
-                              "Terminal exited: only persistent 'queue' mode is allowed",
-                            )
-                          : meta.hint
-                      }
-                      className={cx(
-                        "inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-caption transition-colors pointer-coarse:h-11",
-                        FOCUS_RING,
-                        exitedDisabled
-                          ? "cursor-not-allowed bg-inset text-faint-foreground opacity-55"
-                          : active
-                            ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
-                            : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                      )}
-                    >
-                      <span className="font-mono">{meta.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Delivery Guard & Idempotency Key */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="radiogroup"
-                  aria-label={tr(
-                    locale,
-                    "屏幕守卫选项",
-                    "Delivery Guard Option",
-                  )}
-                >
-                  {(
-                    [
-                      {
-                        opt: "none",
-                        label: tr(locale, "无 Guard", "No guard"),
-                      },
-                      {
-                        opt: "expected_guard",
-                        label: tr(locale, "绑定 ScreenGuard", "Expected Guard"),
-                      },
-                      {
-                        opt: "force",
-                        label: tr(
-                          locale,
-                          "强制 (force=true)",
-                          "Force (force=true)",
-                        ),
-                      },
-                    ] as const
-                  ).map(({ opt, label }) => {
-                    const disabled =
-                      queueMode === "queue" ||
-                      (opt === "expected_guard" &&
-                        !capabilities.guarded.allowed);
-                    const active = queueGuardOption === opt;
-                    return (
-                      <button
-                        key={opt}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={disabled}
-                        onClick={() => onQueueGuardOptionChange(opt)}
-                        title={
-                          queueMode === "queue"
-                            ? tr(
-                                locale,
-                                "queue 模式不校验 ScreenGuard 或 force",
-                                "queue mode does not accept expected_guard or force",
-                              )
-                            : opt === "expected_guard" &&
-                                !capabilities.guarded.allowed
-                              ? capabilities.guarded.message
-                              : undefined
-                        }
-                        className={cx(
-                          "inline-flex h-7 items-center rounded-control px-2 text-micro transition-colors pointer-coarse:h-10",
-                          FOCUS_RING,
-                          disabled
-                            ? "cursor-not-allowed bg-inset text-faint-foreground opacity-50"
-                            : active
-                              ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
-                              : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                        )}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <label
-                    htmlFor="ar4c-idempotency-key"
-                    className="text-micro text-faint-foreground"
-                  >
-                    key:
-                  </label>
-                  <input
-                    id="ar4c-idempotency-key"
-                    type="text"
-                    value={idempotencyKey}
-                    onChange={(e) => onIdempotencyKeyChange(e.target.value)}
-                    placeholder="idempotency key (optional/auto)"
-                    className={cx(
-                      "h-7 w-48 rounded-control border border-surface-border bg-surface px-2 font-mono text-micro text-foreground placeholder:text-faint-foreground pointer-coarse:h-10",
-                      FOCUS_RING,
-                    )}
-                  />
-                  <button
-                    type="button"
-                    onClick={onRegenerateIdempotencyKey}
-                    title={tr(
-                      locale,
-                      "重新生成幂等 Key",
-                      "Generate fresh idempotency key",
-                    )}
-                    className={cx(
-                      "inline-flex h-7 items-center gap-1 rounded-control bg-inset px-2 text-micro text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10",
-                      FOCUS_RING,
-                    )}
-                  >
-                    <RefreshCw size={11} />
-                    {tr(locale, "换 Key", "New")}
-                  </button>
-                  <span className="tnum font-mono text-micro text-faint-foreground">
-                    {utf8ByteLength(idempotencyKey)}/{MAX_QUEUE_KEY_BYTES}B
-                  </span>
-                </div>
-              </div>
-
-              {!validateQueueKey(idempotencyKey).ok && (
-                <p className="text-micro text-warning">
-                  {(() => {
-                    const check = validateQueueKey(idempotencyKey);
-                    return check.ok ? null : check.message;
-                  })()}
-                </p>
-              )}
-
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <textarea
-                    rows={2}
-                    value={textDraft}
-                    onChange={(e) => onTextDraftChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (
-                        (e.metaKey || e.ctrlKey) &&
-                        e.key === "Enter" &&
-                        !queueSubmitting
-                      ) {
-                        e.preventDefault();
-                        onQueueDispatch();
-                      }
-                    }}
-                    disabled={
-                      capabilities.terminalExited && queueMode !== "queue"
-                    }
-                    placeholder={
-                      queueMode === "interrupt"
-                        ? tr(
-                            locale,
-                            "可选：输入中断后紧接发送的指令文本（留空则仅发送中断，Ctrl/Cmd + Enter 提交）…",
-                            "Optional follow-up instruction after interrupt (leave empty for pure interrupt, Ctrl/Cmd + Enter)…",
-                          )
-                        : tr(
-                            locale,
-                            "输入要通过持久队列派发的指令文本（Ctrl/Cmd + Enter 提交，上限 8192B）…",
-                            "Instruction text to dispatch via persistent queue (Ctrl/Cmd + Enter, max 8192B)…",
-                          )
-                    }
-                    aria-label={tr(
-                      locale,
-                      "队列指令文本",
-                      "Queue Instruction Text",
-                    )}
-                    className={cx(
-                      "min-h-11 w-full resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
-                      FOCUS_RING,
-                    )}
-                  />
-                  <div className="flex items-center justify-between font-mono text-micro text-faint-foreground">
-                    <span>
-                      {queueMode === "interrupt"
-                        ? tr(
-                            locale,
-                            "interrupt 支持空文本",
-                            "interrupt allows empty text",
-                          )
-                        : tr(locale, "非空文本", "non-empty text required")}
-                    </span>
-                    <span
-                      className={cx(
-                        "tnum",
-                        utf8ByteLength(textDraft) > MAX_QUEUE_TEXT_BYTES &&
-                          "text-destructive",
-                      )}
-                    >
-                      {utf8ByteLength(textDraft)}/{MAX_QUEUE_TEXT_BYTES} B
-                    </span>
-                  </div>
-                </div>
-
+        {keysOpen && (
+          <div className="space-y-2 border-t border-surface-border px-2.5 py-2">
+            <div className="flex flex-wrap items-center gap-1">
+              {QUICK_CHORDS.map((chord) => (
                 <button
+                  key={chord}
                   type="button"
-                  disabled={
-                    queueSubmitting ||
-                    (capabilities.terminalExited && queueMode !== "queue") ||
-                    (queueMode !== "interrupt" && textDraft.length === 0) ||
-                    utf8ByteLength(textDraft) > MAX_QUEUE_TEXT_BYTES ||
-                    !validateQueueKey(idempotencyKey).ok ||
-                    (queueGuardOption === "expected_guard" &&
-                      !capabilities.guarded.allowed)
-                  }
-                  onClick={onQueueDispatch}
-                  title={
-                    queueGuardOption === "expected_guard" &&
-                    !capabilities.guarded.allowed
-                      ? capabilities.guarded.message
-                      : undefined
-                  }
+                  disabled={actionSubmitting || !capabilities.guarded.allowed}
+                  onClick={() => onSendQuickChords([chord])}
+                  title={keysReason ?? undefined}
                   className={cx(
-                    "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-control bg-primary px-3.5 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
+                    "inline-flex h-7 min-w-8 items-center justify-center rounded-control border border-surface-border bg-inset px-2 font-mono text-micro font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
                     FOCUS_RING,
                   )}
                 >
-                  <Send size={13} />
-                  {queueSubmitting
-                    ? tr(locale, "提交中…", "Sending…")
-                    : tr(locale, "派发入队", "Dispatch")}
+                  {chord}
                 </button>
-              </div>
+              ))}
             </div>
-          ) : (
-            <>
-              {/* SendText with SendPolicy selector */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-caption font-medium text-foreground">
-                    发送文本与策略（TuiAction::SendText）
-                  </span>
-                  <span className="text-micro text-faint-foreground">
-                    {describePolicy(policyMode)}
-                  </span>
-                </div>
-
-                <div
-                  className="flex flex-wrap gap-1.5"
-                  role="radiogroup"
-                  aria-label="发送策略"
-                >
-                  {SEND_POLICY_OPTIONS.map((opt) => {
-                    const needsStyled = isGuardedPolicyMode(opt.mode);
-                    const optionDisabled =
-                      needsStyled && !capabilities.guarded.allowed;
-                    const active = policyMode === opt.mode;
-                    return (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={optionDisabled}
-                        onClick={() => onPolicyModeChange(opt.mode)}
-                        title={
-                          optionDisabled && !capabilities.guarded.allowed
-                            ? capabilities.guarded.message
-                            : opt.hint
-                        }
-                        className={cx(
-                          "inline-flex h-8 items-center rounded-control px-2.5 text-caption transition-colors pointer-coarse:h-11",
-                          FOCUS_RING,
-                          optionDisabled
-                            ? "cursor-not-allowed bg-inset text-faint-foreground opacity-55"
-                            : active
-                              ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
-                              : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {isGuardedPolicyMode(policyMode) &&
-                  !capabilities.guarded.allowed &&
-                  capabilities.guarded.reason !== "stale_after_action" && (
-                    <p className="text-micro text-warning">
-                      当前所选 guarded 策略在 PlainTextOnly 或非存活终端下禁止发送，请切换非 guarded 策略（如「非阻塞时发送」）。
-                    </p>
-                  )}
-
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                  <textarea
-                    rows={2}
-                    value={textDraft}
-                    onChange={(e) => onTextDraftChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (
-                        (e.metaKey || e.ctrlKey) &&
-                        e.key === "Enter" &&
-                        !actionSubmitting
-                      ) {
-                        e.preventDefault();
-                        onSendText();
-                      }
-                    }}
-                    disabled={
-                      !capabilities.canMutate || capabilities.terminalExited
-                    }
-                    placeholder="输入要注入终端并回车提交的文本（Ctrl/Cmd + Enter 发送）…"
-                    aria-label="发送给终端的文本"
-                    className={cx(
-                      "min-h-11 min-w-0 flex-1 resize-y rounded-control border border-surface-border bg-surface px-3 py-2 text-label text-foreground placeholder:text-faint-foreground",
-                      FOCUS_RING,
-                    )}
-                  />
-                  <div className="flex shrink-0 items-center gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      max={120000}
-                      value={waitAfterSendMs}
-                      onChange={(e) => onWaitAfterSendMsChange(e.target.value)}
-                      placeholder="等待 ms (可选)"
-                      aria-label="发送后等待稳定超时毫秒数（可选）"
-                      className={cx(
-                        "h-10 w-32 rounded-control border border-surface-border bg-surface px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-11",
-                        FOCUS_RING,
-                      )}
-                    />
-                    <button
-                      type="button"
-                      disabled={
-                        actionSubmitting ||
-                        textDraft.length === 0 ||
-                        capabilities.terminalExited ||
-                        !activeSnapshot ||
-                        (isGuardedPolicyMode(policyMode) &&
-                          !capabilities.guarded.allowed)
-                      }
-                      onClick={onSendText}
-                      className={cx(
-                        "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-control bg-primary px-3.5 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
-                        FOCUS_RING,
-                      )}
-                    >
-                      <Send size={13} />
-                      发送文本
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Guarded SendKeys + Interrupt + WaitSettled */}
-              <div className="space-y-2 border-t border-surface-border pt-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-caption font-medium text-foreground">
-                    守卫按键与流程控制（SendKeys / Interrupt / WaitSettled）
-                  </span>
-                  {capabilities.guarded.allowed ? (
-                    <span className="font-mono text-micro text-success">
-                      {isValidScreenGuard(capabilities.guarded.guard)
-                        ? `expected_guard=${capabilities.guarded.guard}`
-                        : "guarded"}
-                    </span>
-                  ) : (
-                    <span className="text-micro text-warning">
-                      {capabilities.guarded.reason === "plain_text_only"
-                        ? "PlainTextOnly 已禁止 guarded SendKeys"
-                        : capabilities.guarded.reason === "stale_after_action"
-                          ? "Guard 属于上一个动作之前的屏幕，等待快照刷新"
-                          : capabilities.guarded.message}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {QUICK_CHORDS.map((chord) => (
-                    <button
-                      key={chord}
-                      type="button"
-                      disabled={
-                        actionSubmitting || !capabilities.guarded.allowed
-                      }
-                      onClick={() => onSendQuickChords([chord])}
-                      title={
-                        capabilities.guarded.allowed
-                          ? undefined
-                          : capabilities.guarded.message
-                      }
-                      className={cx(
-                        "inline-flex h-8 min-w-9 items-center justify-center rounded-control border border-surface-border bg-inset px-2 font-mono text-caption font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
-                        FOCUS_RING,
-                      )}
-                    >
-                      {chord}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={chordInput}
-                    onChange={(e) => onChordInputChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !actionSubmitting) {
-                        e.preventDefault();
-                        onSendCustomChords();
-                      }
-                    }}
-                    disabled={!capabilities.guarded.allowed || actionSubmitting}
-                    placeholder="按键序列（空格分隔，如 down enter 或 ctrl+c）"
-                    aria-label="自定义 guarded 按键序列"
-                    className={cx(
-                      "h-9 min-w-48 flex-1 rounded-control border border-surface-border bg-surface px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50 pointer-coarse:h-11",
-                      FOCUS_RING,
-                    )}
-                  />
-                  <button
-                    type="button"
-                    disabled={
-                      actionSubmitting ||
-                      !capabilities.guarded.allowed ||
-                      chordInput.trim().length === 0
-                    }
-                    onClick={onSendCustomChords}
-                    className={cx(
-                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
-                      FOCUS_RING,
-                    )}
-                  >
-                    <CornerDownLeft size={13} />
-                    发送按键
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={
-                      actionSubmitting ||
-                      !capabilities.canMutate ||
-                      capabilities.terminalExited
-                    }
-                    onClick={onWaitSettled}
-                    className={cx(
-                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
-                      FOCUS_RING,
-                    )}
-                    title="发送 WaitSettled (timeout=5000ms)"
-                  >
-                    <Clock size={13} />
-                    等待稳定
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={
-                      actionSubmitting ||
-                      !capabilities.canMutate ||
-                      capabilities.terminalExited
-                    }
-                    onClick={onInterrupt}
-                    onBlur={onCancelInterruptConfirm}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") onCancelInterruptConfirm();
-                    }}
-                    className={cx(
-                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-control px-3 text-caption font-semibold shadow-hairline transition-colors disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
-                      FOCUS_RING,
-                      interruptConfirming
-                        ? "bg-fail-tint text-destructive"
-                        : "bg-inset text-destructive hover:bg-fail-tint",
-                    )}
-                    title="发送 Interrupt (timeout=5000ms)；二次点击确认"
-                  >
-                    <OctagonX size={13} />
-                    {interruptConfirming ? "确认中断" : "中断"}
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </Card>
-      )}
-    </>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <input
+                type="text"
+                value={chordInput}
+                onChange={(e) => onChordInputChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !actionSubmitting) {
+                    e.preventDefault();
+                    onSendCustomChords();
+                  }
+                }}
+                disabled={!capabilities.guarded.allowed || actionSubmitting}
+                placeholder={tr(locale, "如 down enter 或 ctrl+c", "e.g. down enter or ctrl+c")}
+                aria-label={tr(locale, "自定义按键序列", "Custom key sequence")}
+                className={cx(
+                  "h-8 min-w-0 flex-1 rounded-control border border-surface-border bg-surface px-2.5 font-mono text-caption text-foreground placeholder:text-faint-foreground disabled:opacity-50 pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              />
+              <button
+                type="button"
+                disabled={actionSubmitting || !capabilities.guarded.allowed || chordInput.trim().length === 0}
+                onClick={onSendCustomChords}
+                className={cx(
+                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-10",
+                  FOCUS_RING,
+                )}
+              >
+                <CornerDownLeft size={13} />
+                {tr(locale, "发送按键", "Send keys")}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

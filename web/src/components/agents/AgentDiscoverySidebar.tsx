@@ -11,8 +11,7 @@ import type { SessionRole } from "../../token.ts";
 import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
 import { Badge } from "../ui/badge";
 import {
-  agentStatusBadge,
-  liveStateLabel,
+  terminalStatusPill,
   type OriginFilter,
 } from "./agentConsoleHelpers";
 
@@ -51,7 +50,7 @@ export function AgentDiscoverySidebar({
 }: AgentDiscoverySidebarProps) {
   return (
     <section
-      aria-label="Global Herdr terminals"
+      aria-label={tr(locale, "终端列表", "Terminals")}
       className={cx(
         "min-h-0 flex-col border-surface-border bg-app-shell md:w-72 md:shrink-0 md:border-r lg:w-80",
         showListOnMobile ? "flex flex-1 md:flex-none" : "hidden md:flex",
@@ -68,8 +67,8 @@ export function AgentDiscoverySidebar({
             type="search"
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
-            placeholder="筛选地址、名称、工作目录或引擎…"
-            aria-label="筛选发现的全局终端"
+            placeholder={tr(locale, "筛选地址、名称、目录或引擎…", "Filter by address, name, dir or engine…")}
+            aria-label={tr(locale, "筛选发现的全局终端", "Filter terminals")}
             className={cx(
               "h-9 w-full rounded-control border border-surface-border bg-surface pr-2.5 pl-8 text-label text-foreground placeholder:text-faint-foreground pointer-coarse:h-11",
               FOCUS_RING_INSET,
@@ -87,7 +86,7 @@ export function AgentDiscoverySidebar({
               FOCUS_RING,
             )}
           >
-            全部 ({visibleAgentsForRole(rawAgents, role).length})
+            {tr(locale, "全部", "All")} ({visibleAgentsForRole(rawAgents, role).length})
           </button>
           <button
             type="button"
@@ -98,7 +97,7 @@ export function AgentDiscoverySidebar({
               FOCUS_RING,
             )}
           >
-            Spawn 受管
+            {tr(locale, "Spawn 受管", "Spawn")}
           </button>
           {role.kind !== "viewer" && (
             <button
@@ -110,7 +109,7 @@ export function AgentDiscoverySidebar({
                 FOCUS_RING,
               )}
             >
-              外部终端
+              {tr(locale, "外部终端", "External")}
             </button>
           )}
         </div>
@@ -119,7 +118,7 @@ export function AgentDiscoverySidebar({
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
         {discovery.kind === "loading" && rawAgents.length === 0 ? (
           <div className="grid h-40 place-items-center text-caption text-faint-foreground">
-            正在发现全局 Herdr 终端…
+            {tr(locale, "正在发现终端…", "Discovering terminals…")}
           </div>
         ) : discovery.kind === "unauthorized" ? (
           <div className="rounded-control bg-fail-tint p-3 text-caption text-destructive">
@@ -139,13 +138,13 @@ export function AgentDiscoverySidebar({
             {visibleAgents.length === 0 ? (
               <EmptyState
                 icon={<SquareTerminal size={18} />}
-                title="未发现匹配的终端"
+                title={tr(locale, "未发现匹配的终端", "No matching terminals")}
                 hint={
                   isReadOnly
                     ? includeAll
-                      ? "当前无运行中或已退出的 Spawn 受管 Herdr 终端（ReadOnlyViewer 不会显示外部非受管终端）。"
-                      : "当前无运行中的 Spawn 受管 Herdr 终端；可切换「包含已退出 (?all=true)」查看历史 Spawn 终端（外部终端仍不曝光）。"
-                    : "确认 herdr-core 正在运行，或切换「仅运行中 / 包含已退出 (?all=true)」查看更多终端。"
+                      ? tr(locale, "没有 Spawn 受管终端（只读会话不显示外部终端）。", "No Spawn-managed terminals (read-only sessions never show external ones).")
+                      : tr(locale, "没有运行中的 Spawn 受管终端；可打开「含已退出」查看历史。", "No live Spawn-managed terminals; turn on “Include exited” to see past ones.")
+                    : tr(locale, "确认 herdr-core 正在运行，或打开「含已退出」。", "Check that herdr-core is running, or turn on “Include exited”.")
                 }
                 className="px-3 py-10"
               />
@@ -153,8 +152,7 @@ export function AgentDiscoverySidebar({
               <ul className="space-y-1">
                 {visibleAgents.map((terminal) => {
                   const selected = terminal.address === selectedAddress;
-                  const stBadge = agentStatusBadge(terminal.agent_status);
-                  const liveMeta = liveStateLabel(terminal.state);
+                  const status = terminalStatusPill(terminal, locale);
                   return (
                     <li key={terminal.address}>
                       <button
@@ -176,15 +174,16 @@ export function AgentDiscoverySidebar({
                           {terminal.origin.kind === "spawn_managed" ? (
                             <Badge tone="purple">Spawn</Badge>
                           ) : (
-                            <Badge tone="neutral">External</Badge>
+                            <Badge tone="neutral">{tr(locale, "外部", "External")}</Badge>
                           )}
                           <Badge
-                            tone={stBadge.tone}
+                            tone={status.tone}
                             dot
-                            live={terminal.agent_status === "working"}
-                            className="ml-auto"
+                            live={status.live}
+                            className="ml-auto shrink-0"
+                            title={status.detail ?? undefined}
                           >
-                            {stBadge.label}
+                            {status.label}
                           </Badge>
                         </div>
                         <div className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
@@ -197,7 +196,6 @@ export function AgentDiscoverySidebar({
                           </span>
                         </div>
                         <div className="flex min-w-0 items-center gap-1.5 text-micro text-faint-foreground">
-                          <Badge tone={liveMeta.tone}>{liveMeta.label}</Badge>
                           {terminal.agent && (
                             <span className="shrink-0 font-mono text-muted-foreground">
                               {terminal.agent}
@@ -227,7 +225,7 @@ export function AgentDiscoverySidebar({
                             ) : terminal.telemetry.discovery_status.status ===
                               "read_failed" ? (
                               <Badge tone="warning">
-                                {tr(locale, "会话读取失败", "read_failed")}
+                                {tr(locale, "会话读取失败", "Session unreadable")}
                               </Badge>
                             ) : null}
                             {terminal.telemetry.active_command && (

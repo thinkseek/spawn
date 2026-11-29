@@ -662,6 +662,9 @@ function terminalHost(addresses: readonly string[]) {
     /** While true, an action or a delivering queue request is taken at once
      * and its answer is held. */
     holdingActions: false,
+    /** While true, the next dispatch finds its key already kept for another
+     * request, as after a request from elsewhere. The key stays kept. */
+    keyTakenElsewhere: false,
     /** Terminals whose screen answers 404 for now. */
     gone: new Set<string>(),
     /** Terminals whose screen answers 503 for now: there, but not readable. */
@@ -740,6 +743,15 @@ function terminalHost(addresses: readonly string[]) {
           rest === "" ? "dispatch" : rest === "/drain" ? "drain" : promoted ? "promote" : null;
         if (request === null) return answer(404, { error: "no such queue request" });
         const body = JSON.parse(String(init.body ?? "{}")) as (typeof host.deliveries)[number]["body"];
+        if (host.keyTakenElsewhere && request === "dispatch" && body.key !== undefined) {
+          host.keyTakenElsewhere = false;
+          keys.set(body.key, {
+            address,
+            mode: "auto",
+            text: "a prompt sent from elsewhere",
+            item: queueItemOf(address, 999, "a prompt sent from elsewhere"),
+          });
+        }
         const kept = request === "dispatch" && body.key !== undefined ? keys.get(body.key) : undefined;
         if (kept !== undefined) {
           const replay = kept.address === address && kept.mode === body.mode && kept.text === (body.text ?? "");
@@ -974,18 +986,19 @@ async function mountConsole(host: TerminalHost, address: string): Promise<Mounte
 // ---------------------------------------------------------------------------
 
 const DIRECT_KEYBOARD_OFF = "直接键盘已关闭";
-const DIRECT_TUI_TAB = "直连 TUI 控制";
+const DIRECT_TUI_TAB = "直接发送";
 const SEND_TEXT = "发送文本";
 const TEXT_DRAFT = "发送给终端的文本";
 const SEND_CHORDS = "发送按键";
-const CHORD_DRAFT = "自定义 guarded 按键序列";
+const CHORD_DRAFT = "自定义按键序列";
 const REFRESH = "刷新";
 const INTERRUPT = "中断";
-const QUEUE_TAB = "持久队列派发 (AR-4C)";
+const QUEUE_TAB = "排队发送";
 const QUEUE_DRAFT = "队列指令文本";
-const QUEUE_DISPATCH = "派发入队";
-const QUEUE_EXPECTED_GUARD = "绑定 ScreenGuard";
-const QUEUE_DRAIN = "排空队头";
+const QUEUE_DISPATCH = "发送";
+/** The workbench's screen check: deliveries carry the screen's guard. */
+const QUEUE_EXPECTED_GUARD = "仅画面未变时送达";
+const QUEUE_DRAIN = "立即发送下一条";
 const QUEUE_PROMOTE = "插队直发";
 
 /** The banner, and the reason on every control it disables: why nothing
@@ -1006,6 +1019,14 @@ const interrupts = (host: TerminalHost) =>
  * notice. */
 const said = (view: MountedConsole, role: "alert" | "status") =>
   view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
+/** The guard the workbench's guarded controls are bound to right now, or
+ * null while it withholds one (the workbench names it as a data attribute;
+ * the operator sees a plain "checked against this screen" instead). */
+const boundGuard = (view: MountedConsole): string | null => {
+  const holders = view.container.findAll((element) => element.hasAttribute("data-bound-guard"));
+  assert.ok(holders.length <= 1, "one workbench");
+  return holders[0]?.getAttribute("data-bound-guard") ?? null;
+};
 /** True when `control` is disabled and says the guard is stale as its reason. */
 const disabledAsStale = (control: MiniElement) =>
   control.hasAttribute("disabled") && STALE_AFTER_ACTION.test(control.getAttribute("title") ?? "");
@@ -1137,7 +1158,7 @@ test("a composer chord waiting behind a reload stays unsent when the operator se
     host.timeline.slice(host.timeline.indexOf("back on t1")).includes("snapshot of t1 read"),
     "t1's screen was reloaded with t1 selected",
   );
-  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(1)}`), "and is on show");
+  assert.equal(boundGuard(view), host.guardAfter(1), "and is on show");
 
   // The composer is free, and a chord clicked in this selection goes out.
   assert.equal(view.button("down").hasAttribute("disabled"), false);
@@ -1182,7 +1203,7 @@ test("a guarded composer chord waiting behind a reload that fails is not sent on
   // old guard is gone from the composer, and every guarded control is
   // disabled with the reason. A key typed into the screen is refused, and
   // says so in its own notice.
-  assert.doesNotMatch(view.container.textContent, /expected_guard=/);
+  assert.equal(boundGuard(view), null);
   assert.ok(disabledAsStale(view.button("down")), "the chord cannot be clicked again");
   assert.equal(view.field(CHORD_DRAFT).hasAttribute("disabled"), true);
   await view.press("b");
@@ -1209,7 +1230,7 @@ test("a guarded composer chord waiting behind a reload that fails is not sent on
   assert.deepEqual(said(view, "alert"), [], "the refresh cleared the alert");
   assert.deepEqual(said(view, "status").filter((text) => /尚未刷新成功/.test(text)), [], "and the key's notice");
   assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
-  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(2)}`));
+  assert.equal(boundGuard(view), host.guardAfter(2));
   assert.equal(view.button("down").hasAttribute("title"), false);
   await view.click(view.button("down"));
   assert.deepEqual(chords(host, "down"), [
@@ -1510,7 +1531,7 @@ test("a poll that fails with no action answered since the screen was read withho
   assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
   assert.deepEqual(said(view, "alert"), [], "no stale-guard alert");
   assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
-  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(0)}`));
+  assert.equal(boundGuard(view), host.guardAfter(0));
   assert.equal(view.button("down").hasAttribute("disabled"), false);
 
   // A guarded chord goes out on it, and the server takes it.
@@ -1581,6 +1602,7 @@ test("a screen answered late, after its terminal was left and selected again, la
   assert.equal(host.heldSnapshots, 1, "this selection's screen is still out");
   assert.doesNotMatch(view.container.textContent, /guard 0x/, "no screen is on show");
   assert.ok(!view.container.textContent.includes(host.guardAfter(1)), "the late guard is nowhere on the page");
+  assert.notEqual(boundGuard(view), host.guardAfter(1), "nor bound to the workbench");
   // Ctrl+Enter in the draft is the dispatch, whatever its button says.
   fire(view.field(QUEUE_DRAFT), "keydown", { key: "Enter", ctrlKey: true });
   await settle();
@@ -1687,7 +1709,7 @@ test("a poll answered after a later reload has landed does not put its older scr
   await settle();
   assert.equal(host.heldSnapshots, 0);
   assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`), "guard 1 is still on show");
-  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(1)}`));
+  assert.equal(boundGuard(view), host.guardAfter(1));
   assert.deepEqual(said(view, "alert"), []);
 
   // The next chord goes out on guard 1, and the terminal takes it.
@@ -1733,7 +1755,7 @@ test("an action or a queue dispatch answered after its terminal was left and sel
       [host.guardAfter(1), 200],
     ],
   );
-  assert.deepEqual(said(view, "status"), ["已发送按键序列：turn=2 · status=idle"], "this selection's own chord is reported");
+  assert.deepEqual(said(view, "status"), ["已发送按键 · 第 2 轮 · 空闲"], "this selection's own chord is reported");
 
   // The same for a queue dispatch that is delivered at once (guard 2 -> 3).
   await view.click(view.button(QUEUE_TAB));
@@ -1909,7 +1931,7 @@ test("a guarded composer chord clicked during a Direct Keyboard key's reload car
   await view.press("ArrowUp");
   assert.equal(host.guard("t1"), host.guardAfter(1));
   assert.equal(host.heldSnapshots, 1);
-  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(0)}`));
+  assert.equal(boundGuard(view), host.guardAfter(0));
 
   // The composer's Down chord is clicked meanwhile and waits its turn.
   await view.click(view.button("down"));
@@ -2009,9 +2031,12 @@ test("sent custom chords clear their own input at once and never chords typed du
 
 const QUEUE_EDIT = "编辑";
 const QUEUE_SAVE = "保存";
-/** The composer's idempotency key field. */
-const keyField = (view: MountedConsole) =>
-  view.container.find("idempotency key field", (element) => element.getAttribute("id") === "ar4c-idempotency-key");
+/** The idempotency key the workbench holds for its next dispatch. The view
+ * makes every key itself and names it as a data attribute; no field shows it. */
+const heldKey = (view: MountedConsole): string =>
+  view.container
+    .find("the workbench's held key", (element) => element.hasAttribute("data-queue-key"))
+    .getAttribute("data-queue-key") ?? "";
 /** The keys the queue dispatches reached the host with, in arrival order. */
 const dispatchKeys = (host: TerminalHost) => host.deliveries.map((sent) => sent.body.key);
 
@@ -2025,7 +2050,7 @@ test("a queue dispatch answered after its terminal was left and selected again h
   await view.click(view.button(QUEUE_DISPATCH));
   const [k1] = dispatchKeys(host);
   assert.equal(typeof k1, "string");
-  assert.equal(keyField(view).value, k1, "the composer holds the key it sent");
+  assert.equal(heldKey(view), k1, "the composer holds the key it sent");
 
   // t1 -> t2 -> t1, then the answer: it is the earlier selection's, and says
   // nothing here. The key it answers for is spent all the same.
@@ -2036,7 +2061,7 @@ test("a queue dispatch answered after its terminal was left and selected again h
   assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's dispatch");
   assert.deepEqual(said(view, "alert"), []);
   assert.equal(view.field(QUEUE_DRAFT).value, "first prompt", "the draft on show is not the late answer's to clear");
-  assert.notEqual(keyField(view).value, k1, "the spent key is no longer held");
+  assert.notEqual(heldKey(view), k1, "the spent key is no longer held");
 
   // Draft #2, a different one, is its own request: a key of its own, taken.
   await view.type(view.field(QUEUE_DRAFT), "second prompt");
@@ -2052,9 +2077,9 @@ test("a queue dispatch answered after its terminal was left and selected again h
   assert.notEqual(k2, k1, "draft #2 does not leave under draft #1's key");
   assert.equal(host.conflicts(), 0, "no 409");
   assert.deepEqual(said(view, "alert"), []);
-  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
+  assert.deepEqual(said(view, "status"), ["#2 已送达关闭"]);
   assert.equal(view.field(QUEUE_DRAFT).value, "", "its own answer clears its own draft");
-  assert.ok(![k1, k2].includes(keyField(view).value), "and its key is spent in turn");
+  assert.ok(![k1, k2].includes(heldKey(view)), "and its key is spent in turn");
   await view.unmount();
 });
 
@@ -2078,7 +2103,7 @@ test("a different draft dispatched before the earlier dispatch is answered does 
   assert.notEqual(k2, k1);
   assert.deepEqual(host.deliveries[1].body.text, "second prompt");
   assert.equal(host.deliveries[1].status, 200);
-  assert.equal(keyField(view).value, k2, "the composer shows the key that left");
+  assert.equal(heldKey(view), k2, "the composer shows the key that left");
 
   // Both answers land, the late one first: one result, of this selection's
   // dispatch, and neither key is held any more.
@@ -2086,9 +2111,9 @@ test("a different draft dispatched before the earlier dispatch is answered does 
   await settle();
   assert.equal(host.conflicts(), 0, "no 409");
   assert.deepEqual(said(view, "alert"), []);
-  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
+  assert.deepEqual(said(view, "status"), ["#2 已送达关闭"]);
   assert.equal(view.field(QUEUE_DRAFT).value, "");
-  assert.ok(![k1, k2].includes(keyField(view).value));
+  assert.ok(![k1, k2].includes(heldKey(view)));
   await view.unmount();
 });
 
@@ -2117,8 +2142,8 @@ test("a dispatch sent again unchanged before its answer is the same request unde
   await settle();
   assert.equal(host.conflicts(), 0);
   assert.deepEqual(said(view, "alert"), []);
-  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递 · 幂等重放 (replayed)关闭"]);
-  assert.notEqual(keyField(view).value, k1, "answered, the key is spent");
+  assert.deepEqual(said(view, "status"), ["#1 已送达 · 重复提交已合并关闭"]);
+  assert.notEqual(heldKey(view), k1, "answered, the key is spent");
   await view.unmount();
 });
 
@@ -2150,149 +2175,79 @@ test("the same words dispatched to another terminal are another request: a key o
 });
 
 // ---------------------------------------------------------------------------
-// Review R8: a key the operator typed is the operator's, and leaves as typed
+// Review R8, Wave 3: the operator no longer types a key. Every key is the
+// view's own, and a key the server refuses is never swapped behind its back.
 // ---------------------------------------------------------------------------
 
-const QUEUE_NEW_KEY = "生成新 Key";
+const QUEUE_NEW_KEY = "换个编号";
 
-test("a taken key the operator types back in leaves as typed: the same prompt again is a replay, one delivery", async () => {
+test("the operator never types a key: no key field, and the same prompt asked for again is a new request under a fresh key", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
+  assert.deepEqual(
+    view.container.findAll((element) => element.nodeName === "INPUT" && /key/i.test(element.getAttribute("aria-label") ?? "")),
+    [],
+    "no idempotency key field",
+  );
 
-  // Draft #1 is dispatched under K1, a key of the view's own, and taken.
+  // Draft #1 leaves under a key of the view's own, and is taken.
   await view.type(view.field(QUEUE_DRAFT), "first prompt");
   await view.click(view.button(QUEUE_DISPATCH));
   const [k1] = dispatchKeys(host);
-  assert.equal(typeof k1, "string");
-  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递关闭"]);
-  assert.notEqual(keyField(view).value, k1, "taken, the key is no longer held");
+  assert.match(k1 ?? "", /^webq-/);
+  assert.deepEqual(said(view, "status"), ["#1 已送达关闭"]);
+  assert.notEqual(heldKey(view), k1, "taken, the key is no longer held");
 
-  // The operator puts K1 back and sends the same prompt: a replay, asked for.
-  await view.type(keyField(view), k1 as string);
+  // The same words sent again are the operator asking again: a request of
+  // its own, under a fresh key, delivered again.
   await view.type(view.field(QUEUE_DRAFT), "first prompt");
   await view.click(view.button(QUEUE_DISPATCH));
-  assert.deepEqual(dispatchKeys(host), [k1, k1], "no other key in place of the one typed");
+  const [, k2] = dispatchKeys(host);
+  assert.match(k2 ?? "", /^webq-/);
+  assert.notEqual(k2, k1, "a taken key is never sent again");
   assert.deepEqual(
     host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
-    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200 replayed"],
+    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200"],
   );
-  assert.equal(host.guard("t1"), host.guardAfter(1), "delivered once");
-  assert.equal(host.conflicts(), 0);
-  assert.deepEqual(said(view, "alert"), []);
-  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递 · 幂等重放 (replayed)关闭"]);
-  assert.notEqual(keyField(view).value, k1, "answered, the key is not left for the next click");
-
-  // And again, pasted with blanks around it: the key is what is between them.
-  await view.type(keyField(view), `  ${k1} `);
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
-  assert.deepEqual(dispatchKeys(host), [k1, k1, k1]);
-  assert.equal(host.guard("t1"), host.guardAfter(1), "still delivered once");
+  assert.equal(host.guard("t1"), host.guardAfter(2), "delivered twice, as asked");
   assert.equal(host.conflicts(), 0);
   await view.unmount();
 });
 
-test("a key the operator typed is spent by its dispatch like any other: the next draft leaves under a fresh one", async () => {
+test("a key the server refuses is the server's 409 to say: no other key is sent in its place, and a new one is the operator's call", async () => {
   const host = terminalHost(["t1"]);
   const view = await mountConsole(host, "t1");
-  const k1 = "operator-key-1";
 
-  await view.type(keyField(view), k1);
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
-  assert.deepEqual(dispatchKeys(host), [k1], "the key typed is the key sent");
-  const k2 = keyField(view).value;
-  assert.notEqual(k2, k1, "taken, the typed key is not left for the next click");
-  assert.match(k2, /^webq-/, "a key of the view's own is held in its place");
-
-  // Draft #2, the key field untouched: its own request, under the fresh key.
+  // The server already holds the key the draft leaves with, for another
+  // request: the dispatch is refused, and nothing else is sent.
+  host.keyTakenElsewhere = true;
   await view.type(view.field(QUEUE_DRAFT), "second prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
-  assert.deepEqual(dispatchKeys(host), [k1, k2]);
-  assert.deepEqual(
-    host.deliveries.map((sent) => [sent.body.text, sent.status]),
-    [
-      ["first prompt", 200],
-      ["second prompt", 200],
-    ],
-  );
-  assert.equal(host.conflicts(), 0, "no 409");
-  assert.deepEqual(said(view, "alert"), []);
-  assert.deepEqual(said(view, "status"), ["#2 (auto) 已立即投递关闭"]);
-  assert.ok(![k1, k2].includes(keyField(view).value), "and that key is spent in turn");
-  await view.unmount();
-});
-
-test("a typed key that does not fit the request is the server's 409 to say: no other key is sent in its place", async () => {
-  const host = terminalHost(["t1"]);
-  const view = await mountConsole(host, "t1");
-
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
   await view.click(view.button(QUEUE_DISPATCH));
   const [k1] = dispatchKeys(host);
-
-  // K1 typed back for another prompt: the request leaves as the operator made
-  // it, and the refusal is shown with the key still held.
-  await view.type(keyField(view), k1 as string);
-  await view.type(view.field(QUEUE_DRAFT), "second prompt");
-  await view.click(view.button(QUEUE_DISPATCH));
   assert.deepEqual(
     host.deliveries.map((sent) => [sent.body.key, sent.body.text, sent.status]),
-    [
-      [k1, "first prompt", 200],
-      [k1, "second prompt", 409],
-    ],
+    [[k1, "second prompt", 409]],
   );
-  assert.equal(host.guard("t1"), host.guardAfter(1), "nothing more delivered");
+  assert.equal(host.guard("t1"), host.guardAfter(0), "nothing delivered");
   const [refusal, ...others] = said(view, "alert");
-  assert.match(refusal, /幂等键冲突/);
-  assert.ok(refusal.includes(`key=${k1}`));
+  assert.match(refusal, /投递编号已被另一条占用，未发送，也不会自动重试/);
   assert.deepEqual(others, []);
-  assert.equal(keyField(view).value, k1, "the key typed stays until the operator replaces it");
-  assert.equal(view.field(QUEUE_DRAFT).value, "second prompt");
+  assert.equal(heldKey(view), k1, "the refused key stays until the operator replaces it");
+  assert.equal(view.field(QUEUE_DRAFT).value, "second prompt", "and the draft with it");
+
+  // Sent again without a new key: the same request, the same refusal.
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(dispatchKeys(host), [k1, k1], "no other key is put in its place");
 
   // A new key, asked for: a key of the view's own, and the draft is delivered.
   await view.click(view.button(QUEUE_NEW_KEY));
   assert.deepEqual(said(view, "alert"), []);
-  const k2 = keyField(view).value;
+  const k2 = heldKey(view);
   assert.notEqual(k2, k1);
   await view.click(view.button(QUEUE_DISPATCH));
   assert.deepEqual(dispatchKeys(host), [k1, k1, k2]);
   assert.equal(host.deliveries[2].status, 200);
-  assert.equal(host.guard("t1"), host.guardAfter(2));
-  await view.unmount();
-});
-
-test("a key typed in again while its dispatch is out is not the late answer's to replace: sent again, it is a replay", async () => {
-  const host = terminalHost(["t1", "t2"]);
-  const view = await mountConsole(host, "t1");
-  const k1 = "operator-key-1";
-
-  await view.type(keyField(view), k1);
-  await view.type(view.field(QUEUE_DRAFT), "first prompt");
-  host.holdingActions = true;
-  await view.click(view.button(QUEUE_DISPATCH));
-  await view.click(view.terminal("t2"));
-  await view.click(view.terminal("t1"));
-
-  // The operator replaces the key and then types K1 in again, before any
-  // answer: this K1 was entered after the dispatch that is out.
-  await view.type(keyField(view), "operator-key-other");
-  await view.type(keyField(view), k1);
-  host.releaseActions();
-  await settle();
-  assert.equal(keyField(view).value, k1, "the answer retires the key as dispatched, not the one typed since");
-  assert.equal(view.field(QUEUE_DRAFT).value, "first prompt");
-
-  await view.click(view.button(QUEUE_DISPATCH));
-  assert.deepEqual(dispatchKeys(host), [k1, k1]);
-  assert.deepEqual(
-    host.timeline.filter((entry) => entry.startsWith("POST t1 queue")),
-    ["POST t1 queue dispatch -> 200", "POST t1 queue dispatch -> 200 replayed"],
-  );
-  assert.equal(host.guard("t1"), host.guardAfter(1), "delivered once");
-  assert.equal(host.conflicts(), 0);
-  assert.notEqual(keyField(view).value, k1, "answered in this selection, it is retired");
+  assert.equal(host.guard("t1"), host.guardAfter(1));
   await view.unmount();
 });
 
@@ -2369,7 +2324,7 @@ test("the same words typed again while their send is in flight are a new draft: 
   await view.type(view.field(QUEUE_DRAFT), "same prompt");
   host.releaseActions();
   await settle();
-  assert.deepEqual(said(view, "status"), ["#1 (auto) 已立即投递关闭"], "the dispatch is answered and reported");
+  assert.deepEqual(said(view, "status"), ["#1 已送达关闭"], "the dispatch is answered and reported");
   assert.equal(view.field(QUEUE_DRAFT).value, "same prompt", "and the draft typed since stays");
 
   // A sent text: the two composers share the draft.

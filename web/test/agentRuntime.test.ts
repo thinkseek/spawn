@@ -4754,10 +4754,14 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
       loader,
     );
   }
-  const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), view.indexOf("const selectedDiscoveryStatus ="));
+  const handlersEnd = view.indexOf("const statusPill = useMemo(");
+  assert.ok(handlersEnd > 0, "the handlers end where the render values begin");
+  const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), handlersEnd);
   const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(leaving\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
-  assert.equal(answered.length, 9, "dispatch, drain, edit, cancel, reorder, promote, requeue, inspect, events sync");
-  assert.equal(handlers.split("await ").length - 1, 9, "and those are all the requests the handlers make");
+  // Wave 3 retired the raw item inspector and the manual ledger sync; the
+  // seven queue requests left are each checked here.
+  assert.equal(answered.length, 7, "dispatch, drain, edit, cancel, reorder, promote, requeue");
+  assert.equal(handlers.split("await ").length - 1, 7, "and those are all the requests the handlers make");
   assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");
 
   // Notices have their own state, shown as a polite live region.
