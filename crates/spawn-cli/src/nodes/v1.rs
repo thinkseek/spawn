@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use spawn_node_proto::PublicKey;
 use spawn_node_proto::enroll::EnrollToken;
-use spawn_postgres::{NodeAction, NodeStatus, NodeV1, PostgresStore};
+use spawn_postgres::{DEFAULT_NODE_LOST_MS, NodeAction, NodeStatus, NodeV1, PostgresStore};
 
 use super::{USAGE, name_word, now_ms, open_store, power};
 
@@ -31,9 +31,22 @@ pub(super) const TOKEN_TTL_MS: i64 = 600_000;
 /// The primary's public key when no flag names it (base64url).
 pub(super) const PRIMARY_PUBKEY_ENV: &str = "SPAWN_NODE_PRIMARY_PUBKEY";
 
-/// How long a v1 node may be silent before it is lost (the ledger's lease
-/// time, `spawn_node_sweep`).
-const LOST_AFTER_MS: i64 = 90_000;
+/// Read the active v1 lost threshold (`spawn_node_failover_policy.lost_ms`),
+/// falling back to [`DEFAULT_NODE_LOST_MS`] (`30_000 ms`) when absent.
+fn lost_after_ms(store: &PostgresStore) -> i64 {
+    match store.node_failover_policy() {
+        Ok(policy) => policy.lost_ms,
+        Err(error) => {
+            let msg = error.to_string();
+            if !(msg.contains("spawn_node_failover_policy") && msg.contains("does not exist")) {
+                eprintln!(
+                    "spawn node list: failover policy not read (using {DEFAULT_NODE_LOST_MS}ms): {error}"
+                );
+            }
+            DEFAULT_NODE_LOST_MS
+        }
+    }
+}
 
 /// 32 random bytes from the system's generator.
 fn random_secret() -> Result<[u8; 32], String> {
@@ -208,8 +221,8 @@ pub(super) fn drain(
 
 /// A v1 node's state in a word or two: `pending`, `revoked`, `lost`,
 /// `active`, with `drained` and `degraded` added.
-fn state_of(node: &NodeV1, now: i64) -> String {
-    let mut state = if node.status == NodeStatus::Active && is_lost(node, now) {
+fn state_of(node: &NodeV1, now: i64, lost_after_ms: i64) -> String {
+    let mut state = if node.status == NodeStatus::Active && is_lost(node, now, lost_after_ms) {
         "lost".to_string()
     } else {
         node.status.as_str().to_string()
@@ -223,25 +236,25 @@ fn state_of(node: &NodeV1, now: i64) -> String {
     state
 }
 
-fn is_lost(node: &NodeV1, now: i64) -> bool {
+fn is_lost(node: &NodeV1, now: i64, lost_after_ms: i64) -> bool {
     node.status == NodeStatus::Active
         && node
             .last_beat_ms
-            .is_none_or(|beat| now.saturating_sub(beat) > LOST_AFTER_MS)
+            .is_none_or(|beat| now.saturating_sub(beat) > lost_after_ms)
 }
 
 /// A v1 node as `spawn node list --json` gives it.
-pub(super) fn json_of(node: &NodeV1, now: i64) -> Value {
+pub(super) fn json_of(node: &NodeV1, now: i64, lost_after_ms: i64) -> Value {
     json!({
         "name": node.name,
         "proto": "node-v1",
         "node_id": node.node_id,
         "cell_id": node.cell_id,
         "status": node.status,
-        "state": state_of(node, now),
+        "state": state_of(node, now, lost_after_ms),
         "drained": node.drained,
         "degraded": node.degraded,
-        "lost": is_lost(node, now),
+        "lost": is_lost(node, now, lost_after_ms),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
         "spec_sha256": node.spec_sha256,
@@ -289,11 +302,22 @@ fn power_summary(power: &Value, low_battery_drain: bool) -> Option<String> {
 }
 
 /// The v1 nodes' table (nothing when there is none).
+#[cfg(test)]
 pub(super) fn lines(nodes: &[NodeV1], now: i64) -> Vec<String> {
-    lines_with_threshold(nodes, now, power::low_battery_from_env())
+    lines_with_policy(
+        nodes,
+        now,
+        power::low_battery_from_env(),
+        DEFAULT_NODE_LOST_MS,
+    )
 }
 
+#[cfg(test)]
 fn lines_with_threshold(nodes: &[NodeV1], now: i64, threshold: u8) -> Vec<String> {
+    lines_with_policy(nodes, now, threshold, DEFAULT_NODE_LOST_MS)
+}
+
+fn lines_with_policy(nodes: &[NodeV1], now: i64, threshold: u8, lost_after_ms: i64) -> Vec<String> {
     if nodes.is_empty() {
         return Vec::new();
     }
@@ -333,7 +357,7 @@ fn lines_with_threshold(nodes: &[NodeV1], now: i64, threshold: u8) -> Vec<String
             .collect();
         out.push(row([
             &node.name,
-            &state_of(node, now),
+            &state_of(node, now, lost_after_ms),
             &node.cell_id,
             &node.host_fault_strikes.to_string(),
             &id,
@@ -343,16 +367,26 @@ fn lines_with_threshold(nodes: &[NodeV1], now: i64, threshold: u8) -> Vec<String
     out
 }
 
-fn v1_json_with_soft_drain(v1: &[NodeV1], now: i64, threshold: u8) -> Vec<Value> {
-    let originals: Vec<String> = v1.iter().map(|node| state_of(node, now)).collect();
+fn v1_json_with_soft_drain(
+    v1: &[NodeV1],
+    now: i64,
+    threshold: u8,
+    lost_after_ms: i64,
+) -> Vec<Value> {
+    let originals: Vec<String> = v1
+        .iter()
+        .map(|node| state_of(node, now, lost_after_ms))
+        .collect();
     let mut array = Value::Array(
         v1.iter()
             .zip(&originals)
             .map(|(node, original_state)| {
-                let mut obj = json_of(node, now);
+                let mut obj = json_of(node, now, lost_after_ms);
                 let mapped = if node.drained {
                     "drained"
-                } else if node.status == NodeStatus::Active && !is_lost(node, now) && !node.degraded
+                } else if node.status == NodeStatus::Active
+                    && !is_lost(node, now, lost_after_ms)
+                    && !node.degraded
                 {
                     "live"
                 } else {
@@ -382,21 +416,38 @@ fn v1_json_with_soft_drain(v1: &[NodeV1], now: i64, threshold: u8) -> Vec<Value>
 /// `SPAWN_NODE_LOW_BATTERY_PCT`).
 #[cfg(test)]
 pub(super) fn merged_json(p1: Value, v1: &[NodeV1], now: i64) -> Value {
-    merged_json_with_threshold(p1, v1, now, power::low_battery_from_env())
+    merged_json_with_policy(
+        p1,
+        v1,
+        now,
+        power::low_battery_from_env(),
+        DEFAULT_NODE_LOST_MS,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn merged_json_with_threshold(
     p1: Value,
     v1: &[NodeV1],
     now: i64,
     threshold: u8,
 ) -> Value {
+    merged_json_with_policy(p1, v1, now, threshold, DEFAULT_NODE_LOST_MS)
+}
+
+pub(super) fn merged_json_with_policy(
+    p1: Value,
+    v1: &[NodeV1],
+    now: i64,
+    threshold: u8,
+    lost_after_ms: i64,
+) -> Value {
     let mut all = match p1 {
         Value::Array(nodes) => nodes,
         Value::Null => Vec::new(),
         other => vec![other],
     };
-    all.extend(v1_json_with_soft_drain(v1, now, threshold));
+    all.extend(v1_json_with_soft_drain(v1, now, threshold, lost_after_ms));
     Value::Array(all)
 }
 
@@ -416,12 +467,17 @@ pub(super) fn list_command(words: &[String]) -> Result<i32, String> {
         eprintln!("spawn node list: the spawn-node v1 nodes not read: {error}");
         Vec::new()
     });
+    let lost_ms = if v1.is_empty() {
+        DEFAULT_NODE_LOST_MS
+    } else {
+        lost_after_ms(&store)
+    };
     let now = now_ms();
     if json {
         let nodes = if v1.is_empty() {
             nodes
         } else {
-            merged_json_with_threshold(nodes, &v1, now, threshold)
+            merged_json_with_policy(nodes, &v1, now, threshold, lost_ms)
         };
         println!(
             "{}",
@@ -435,7 +491,7 @@ pub(super) fn list_command(words: &[String]) -> Result<i32, String> {
                 println!("{line}");
             }
         }
-        for line in lines(&v1, now) {
+        for line in lines_with_policy(&v1, now, threshold, lost_ms) {
             println!("{line}");
         }
     }
@@ -477,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_v1_nodes_build_sha_and_node_version_show_in_the_list_and_json() {
-        let now = 1_050_000;
+        let now = 1_020_000;
         let mut built = node("n1");
         built.build_sha = Some("e3f8ca5a66214f0a47f80878c2ceb97a76301dbb".into());
         built.node_version = Some("0.1.0".into());
@@ -490,13 +546,13 @@ mod tests {
 
         let table = lines(&v1, now);
         assert!(
-            table[3].ends_with("50 s ago  0.1.0@e3f8ca5a6621"),
+            table[3].ends_with("20 s ago  0.1.0@e3f8ca5a6621"),
             "{}",
             table[3]
         );
-        assert!(table[4].ends_with("50 s ago  0.1.0"), "{}", table[4]);
-        assert!(table[5].ends_with("50 s ago  @abc1234"), "{}", table[5]);
-        assert!(table[6].ends_with("50 s ago"), "{}", table[6]);
+        assert!(table[4].ends_with("20 s ago  0.1.0"), "{}", table[4]);
+        assert!(table[5].ends_with("20 s ago  @abc1234"), "{}", table[5]);
+        assert!(table[6].ends_with("20 s ago"), "{}", table[6]);
 
         let merged = merged_json(Value::Null, &v1, now);
         let merged = merged.as_array().unwrap();
@@ -570,7 +626,7 @@ mod tests {
 
     #[test]
     fn v1_nodes_list_beside_the_p1_ones_without_changing_them() {
-        let now = 1_050_000;
+        let now = 1_020_000;
         let mut drained = node("n2");
         drained.drained = true;
         drained.degraded = true;
@@ -582,15 +638,18 @@ mod tests {
         pending.node_id = None;
         pending.last_beat_ms = None;
         let v1 = vec![node("n1"), drained, silent, pending];
-        assert_eq!(state_of(&v1[0], now), "active");
-        assert_eq!(state_of(&v1[1], now), "active,drained,degraded");
-        assert_eq!(state_of(&v1[2], now), "lost");
-        assert_eq!(state_of(&v1[3], now), "pending");
+        assert_eq!(state_of(&v1[0], now, DEFAULT_NODE_LOST_MS), "active");
+        assert_eq!(
+            state_of(&v1[1], now, DEFAULT_NODE_LOST_MS),
+            "active,drained,degraded"
+        );
+        assert_eq!(state_of(&v1[2], now, DEFAULT_NODE_LOST_MS), "lost");
+        assert_eq!(state_of(&v1[3], now, DEFAULT_NODE_LOST_MS), "pending");
         let table = lines(&v1, now);
         assert_eq!(table[1], "spawn-node v1:");
         assert!(table[2].starts_with("NAME"));
         assert!(table[3].starts_with("n1 "), "{}", table[3]);
-        assert!(table[3].contains("50 s ago"), "{}", table[3]);
+        assert!(table[3].contains("20 s ago"), "{}", table[3]);
         assert!(table[3].contains("56475aa75463"));
         assert!(table[6].contains("never"));
         assert!(lines(&[], now).is_empty());
@@ -717,7 +776,7 @@ mod tests {
 
     #[test]
     fn v1_power_soft_drains_live_battery_nodes_and_renders_summary() {
-        let now = 1_050_000;
+        let now = 1_020_000;
         let mut low_batt = node("nbatt");
         low_batt.power = Some(json!({
             "on_ac": false,
@@ -793,5 +852,66 @@ mod tests {
             table[3]
         );
         assert!(table[4].contains("AC 10% charging 0h45m"), "{}", table[4]);
+    }
+
+    #[test]
+    fn v1_list_follows_failover_policy_lost_ms_default_and_tuned() {
+        let schema = spawn_postgres::testing::TestSchema::new("nodes_v1_policy_lost");
+        let owner = PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("owner connect");
+        let base_url = schema.url();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let reader_url =
+            spawn_postgres::role_url_with_passfile(&owner_in_schema, "spawn_reader", None)
+                .expect("reader url");
+        let reader = PostgresStore::connect_with_options(
+            &reader_url,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("reader connect");
+
+        assert_eq!(lost_after_ms(&reader), 30_000);
+        let sample = [node("n1")];
+        // Silent 20s -> active under 30s default; silent 35s -> lost.
+        let at_20s =
+            merged_json_with_policy(json!([]), &sample, 1_020_000, 0, lost_after_ms(&reader));
+        assert_eq!(at_20s[0]["state"], "active");
+        assert_eq!(at_20s[0]["lost"], false);
+        assert_eq!(at_20s[0]["schedulable"], true);
+        let at_35s =
+            merged_json_with_policy(json!([]), &sample, 1_035_000, 0, lost_after_ms(&reader));
+        assert_eq!(at_35s[0]["state"], "lost");
+        assert_eq!(at_35s[0]["lost"], true);
+        assert_eq!(at_35s[0]["schedulable"], false);
+        assert!(
+            lines_with_policy(&sample, 1_035_000, 0, lost_after_ms(&reader))[3].contains("lost")
+        );
+
+        // Owner tunes lost_ms down to 15s -> 20s silent now displays lost via reader.
+        owner
+            .set_node_failover_policy(15_000, 30_000, 30_000)
+            .unwrap();
+        let policy_15s = lost_after_ms(&reader);
+        assert_eq!(policy_15s, 15_000);
+        let tuned_15s = merged_json_with_policy(json!([]), &sample, 1_020_000, 0, policy_15s);
+        assert_eq!(tuned_15s[0]["state"], "lost");
+        assert_eq!(tuned_15s[0]["lost"], true);
+        assert_eq!(tuned_15s[0]["schedulable"], false);
+
+        // Owner tunes lost_ms up to 120s -> 50s silent stays active via reader.
+        owner
+            .set_node_failover_policy(120_000, 30_000, 30_000)
+            .unwrap();
+        let policy_120s = lost_after_ms(&reader);
+        assert_eq!(policy_120s, 120_000);
+        let tuned_120s = merged_json_with_policy(json!([]), &sample, 1_050_000, 0, policy_120s);
+        assert_eq!(tuned_120s[0]["state"], "active");
+        assert_eq!(tuned_120s[0]["lost"], false);
+        assert_eq!(tuned_120s[0]["schedulable"], true);
     }
 }

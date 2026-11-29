@@ -1,0 +1,247 @@
+//! Pure protocol types and validation for remote node local-fusion incremental
+//! `agent.observed` event ingest (`POST /node/v1/agent-events`, Wave-AR `AR-5A`).
+//!
+//! Remote nodes fuse PTY, native-session, and local witness state locally and
+//! push bounded, secret-redacted `agent.observed` batches using their local
+//! terminal identifier (`"t7"`). The control plane authoritatively prepends the
+//! enrolled `<node_name>/` prefix so a remote node can never spoof another host
+//! or primary terminal's ledger stream.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::event::EventKind;
+use crate::redact::redact_event;
+use crate::tui::TerminalAddress;
+
+use super::json as proto_json;
+use super::{Error, Limit, VERSION};
+
+/// Canonical node-protocol path for pushing locally fused `agent.observed` batches.
+pub const AGENT_EVENTS_PATH: &str = "/node/v1/agent-events";
+
+/// Maximum `agent.observed` entries per node ingest request (matches SQL cap).
+pub const MAX_NODE_AGENT_EVENTS_BATCH: usize = 200;
+
+/// Maximum UTF-8 byte length for `latest_key` and `source_event_id`.
+pub const MAX_EVENT_KEY_BYTES: usize = 256;
+
+/// One signed `agent.observed` entry pushed by a `spawn-node` host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeAgentEventEntry {
+    /// Deterministic producer event key (`1..=256` bytes, no control chars).
+    pub source_event_id: String,
+    /// Must deserialize to [`EventKind::AgentObserved`].
+    pub kind: EventKind,
+}
+
+/// Request body for `POST /node/v1/agent-events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeAgentEventsPush {
+    /// Protocol version (`1`).
+    pub v: u64,
+    /// Cell identifier the node belongs to.
+    pub cell_id: String,
+    /// Node-local terminal identifier (must not contain `'/'`).
+    pub terminal: String,
+    /// Optional coarse fidelity tag reported by the node's local fusion pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<String>,
+    /// Optional opaque latest cursor key after this batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_key: Option<String>,
+    /// Bounded batch of locally fused `agent.observed` entries (`<= 200`).
+    pub events: Vec<NodeAgentEventEntry>,
+}
+
+/// Signed control-plane answer for `POST /node/v1/agent-events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAgentEventsAnswer {
+    /// Protocol version (`1`).
+    pub v: u64,
+    /// Server timestamp in Unix milliseconds.
+    pub server_time_ms: u64,
+    /// Authoritative federated address resolved by the ledger (`<node_name>/<terminal>`).
+    pub terminal_address: String,
+    /// Number of entries validated in this request.
+    pub received: u64,
+    /// Number of entries newly inserted into `spawn_events`.
+    pub inserted: u64,
+    /// Number of entries deduplicated by `(session_id, source, source_event_id)`.
+    pub deduplicated: u64,
+    /// Highest `spawn_events.id` across the inserted/existing entries, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_event_id: Option<i64>,
+}
+
+fn valid_bounded_key(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_EVENT_KEY_BYTES && !text.chars().any(char::is_control)
+}
+
+/// Validates a single-segment node-local terminal identifier (`"t7"`, never `"n252/t7"`),
+/// matching PostgreSQL `spawn_node_gw_agent_events` strict ASCII grammar
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
+pub fn validate_node_local_terminal(raw: &str) -> Result<TerminalAddress, Error> {
+    let bytes = raw.as_bytes();
+    if raw.is_empty()
+        || raw.len() > 128
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(Error::Body("terminal"));
+    }
+    let addr = TerminalAddress::parse(raw).map_err(|_| Error::Body("terminal"))?;
+    if addr.is_federated() {
+        return Err(Error::Body("terminal"));
+    }
+    Ok(addr)
+}
+
+impl NodeAgentEventsPush {
+    /// Parses strict JSON within [`Limit::AgentEvents`] and validates all semantic invariants.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() > Limit::AgentEvents.bytes() {
+            return Err(Error::TooLarge {
+                limit: Limit::AgentEvents,
+                size: bytes.len(),
+            });
+        }
+        let push: Self = proto_json::parse(bytes)?;
+        push.validate()?;
+        Ok(push)
+    }
+
+    /// Validates protocol version, local terminal name, batch cap, keys, and event kinds.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.v != VERSION {
+            return Err(Error::Body("v"));
+        }
+        if self.cell_id.is_empty() {
+            return Err(Error::Body("cell_id"));
+        }
+        validate_node_local_terminal(&self.terminal)?;
+        if let Some(fidelity) = self.fidelity.as_deref()
+            && !matches!(
+                fidelity,
+                "screen_only" | "control_only" | "session_enriched"
+            )
+        {
+            return Err(Error::Body("fidelity"));
+        }
+        if let Some(latest) = self.latest_key.as_deref()
+            && !valid_bounded_key(latest)
+        {
+            return Err(Error::Body("latest_key"));
+        }
+        if self.events.len() > MAX_NODE_AGENT_EVENTS_BATCH {
+            return Err(Error::Body("events"));
+        }
+        for entry in &self.events {
+            if !valid_bounded_key(&entry.source_event_id) {
+                return Err(Error::Body("source_event_id"));
+            }
+            if !matches!(entry.kind, EventKind::AgentObserved { .. }) {
+                return Err(Error::Body("kind"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Serializes a secret-redacted JSON payload `{ "events": [...] }` for `spawn_node_gw_agent_events`.
+    #[must_use]
+    pub fn sanitized_ledger_payload(&self) -> Value {
+        let mut items = Vec::with_capacity(self.events.len());
+        for entry in &self.events {
+            let mut kind = entry.kind.clone();
+            redact_event(&mut kind);
+            items.push(json!({
+                "source_event_id": entry.source_event_id,
+                "kind": kind,
+            }));
+        }
+        json!({ "events": items })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redact::REDACTED;
+
+    fn sample_observed(summary: &str) -> EventKind {
+        EventKind::AgentObserved {
+            terminal_address: "t7".to_string(),
+            managed_session_id: Some("session_forged_9".to_string()),
+            engine: Some("claude".to_string()),
+            native_session_id: Some("nat-1".to_string()),
+            fidelity: "session_enriched".to_string(),
+            origins: vec!["herdr_pty".to_string(), "native_session".to_string()],
+            event_kind: "tool_started".to_string(),
+            summary: Some(summary.to_string()),
+            observed_at_ms: Some(1_700_000_000_000),
+            metadata: json!({ "tool_name": "Bash" }),
+        }
+    }
+
+    #[test]
+    fn node_agent_events_push_validates_bounds_local_terminal_and_redacts() {
+        let push = NodeAgentEventsPush {
+            v: VERSION,
+            cell_id: "c0".to_string(),
+            terminal: "t7".to_string(),
+            fidelity: Some("session_enriched".to_string()),
+            latest_key: Some("k-1".to_string()),
+            events: vec![NodeAgentEventEntry {
+                source_event_id: "node:t7:k-1".to_string(),
+                kind: sample_observed("export TOKEN=ghp_0123456789abcdefghij012345"),
+            }],
+        };
+        let bytes = proto_json::to_vec(&push);
+        let parsed = NodeAgentEventsPush::parse(&bytes).expect("parse valid push");
+        assert_eq!(parsed.terminal, "t7");
+        let ledger = parsed.sanitized_ledger_payload();
+        let serialized = ledger.to_string();
+        assert!(!serialized.contains("ghp_012345"));
+        assert!(serialized.contains(REDACTED));
+
+        let too_long_term = "a".repeat(129);
+        for bad_term in [
+            "n252/t7",
+            "../t7",
+            ".",
+            "..",
+            "-t1",
+            ".t1",
+            "_t1",
+            "",
+            "bad term",
+            "\u{00a0}t1",
+            "t1\u{2028}x",
+            "t1\u{202e}x",
+            too_long_term.as_str(),
+        ] {
+            let mut bad = push.clone();
+            bad.terminal = bad_term.to_string();
+            assert!(
+                NodeAgentEventsPush::parse(&proto_json::to_vec(&bad)).is_err(),
+                "{bad_term:?}"
+            );
+        }
+
+        let mut bad_kind = push.clone();
+        bad_kind.events[0].kind = EventKind::MessageReceived;
+        assert!(NodeAgentEventsPush::parse(&proto_json::to_vec(&bad_kind)).is_err());
+
+        let mut too_many = push;
+        too_many.events = vec![
+            NodeAgentEventEntry {
+                source_event_id: "k".to_string(),
+                kind: sample_observed("ok"),
+            };
+            MAX_NODE_AGENT_EVENTS_BATCH + 1
+        ];
+        assert!(NodeAgentEventsPush::parse(&proto_json::to_vec(&too_many)).is_err());
+    }
+}

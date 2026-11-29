@@ -1787,13 +1787,14 @@ use self::agent_queue::agent_error_tuple;
 const MAX_AGENT_WAIT_MS: u64 = 120_000;
 const MAX_AGENT_EVENTS_LIMIT: usize = 1_000;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentQueueItemPostAction {
     Reorder,
     Promote,
     Requeue,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AgentQueueRoute {
     Collection {
         address: TerminalAddress,
@@ -1812,6 +1813,7 @@ pub(super) enum AgentQueueRoute {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AgentRoute {
     List,
     Snapshot { address: TerminalAddress },
@@ -1824,7 +1826,7 @@ pub(super) enum AgentRoute {
 }
 
 fn decode_agent_address(raw: &str) -> Option<TerminalAddress> {
-    let decoded = percent_decoded(raw)?;
+    let decoded = percent_decode_strict(raw)?;
     TerminalAddress::parse(&decoded).ok()
 }
 
@@ -1834,7 +1836,7 @@ fn parse_queue_item_id(raw: &str) -> Option<i64> {
 
 fn parse_agent_queue_subroute(rest: &str) -> Option<AgentRoute> {
     let (raw_addr, tail) = rest.rsplit_once("/queue/")?;
-    if raw_addr.is_empty() || raw_addr.contains('/') || tail.is_empty() {
+    if raw_addr.is_empty() || tail.is_empty() {
         return None;
     }
     let build = |make: fn(TerminalAddress, i64) -> AgentQueueRoute, raw_id: &str| {
@@ -3964,23 +3966,23 @@ fn grading() -> Result<Value, String> {
     ))
 }
 
-/// Matches `nodes::v1::LOST_AFTER_MS` (`spawn_node_sweep` lease window).
-const NODE_V1_LOST_AFTER_MS: i64 = 90_000;
-
-fn v1_node_is_lost(node: &spawn_postgres::NodeV1, now: i64) -> bool {
+/// Evaluate whether a `spawn-node` v1 host has missed heartbeats past `lost_after_ms`
+/// (`spawn_node_failover_policy.lost_ms`, default [`spawn_postgres::DEFAULT_NODE_LOST_MS`]).
+fn v1_node_is_lost(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> bool {
     node.status == spawn_postgres::NodeStatus::Active
         && node
             .last_beat_ms
-            .is_none_or(|beat| now.saturating_sub(beat) > NODE_V1_LOST_AFTER_MS)
+            .is_none_or(|beat| now.saturating_sub(beat) > lost_after_ms)
 }
 
-fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64) -> String {
-    let mut state =
-        if node.status == spawn_postgres::NodeStatus::Active && v1_node_is_lost(node, now) {
-            "lost".to_string()
-        } else {
-            node.status.as_str().to_string()
-        };
+fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> String {
+    let mut state = if node.status == spawn_postgres::NodeStatus::Active
+        && v1_node_is_lost(node, now, lost_after_ms)
+    {
+        "lost".to_string()
+    } else {
+        node.status.as_str().to_string()
+    };
     if node.drained {
         state.push_str(",drained");
     }
@@ -3990,17 +3992,17 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64) -> String {
     state
 }
 
-fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64) -> Value {
+fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
     json!({
         "name": node.name,
         "proto": "node-v1",
         "node_id": node.node_id,
         "cell_id": node.cell_id,
         "status": node.status,
-        "state": v1_node_state(node, now),
+        "state": v1_node_state(node, now, lost_after_ms),
         "drained": node.drained,
         "degraded": node.degraded,
-        "lost": v1_node_is_lost(node, now),
+        "lost": v1_node_is_lost(node, now, lost_after_ms),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
         "spec_sha256": node.spec_sha256,
@@ -4016,6 +4018,7 @@ fn merge_nodes_with_v1(
     v1: &[spawn_postgres::NodeV1],
     now: i64,
     threshold: u8,
+    lost_after_ms: i64,
 ) -> Value {
     crate::nodes::power::with_soft_drain(&mut p1, threshold);
     let mut all = match p1 {
@@ -4024,16 +4027,19 @@ fn merge_nodes_with_v1(
         other => vec![other],
     };
     if !v1.is_empty() {
-        let originals: Vec<String> = v1.iter().map(|node| v1_node_state(node, now)).collect();
+        let originals: Vec<String> = v1
+            .iter()
+            .map(|node| v1_node_state(node, now, lost_after_ms))
+            .collect();
         let mut v1_array = Value::Array(
             v1.iter()
                 .zip(&originals)
                 .map(|(node, original_state)| {
-                    let mut obj = v1_node_json(node, now);
+                    let mut obj = v1_node_json(node, now, lost_after_ms);
                     let mapped = if node.drained {
                         "drained"
                     } else if node.status == spawn_postgres::NodeStatus::Active
-                        && !v1_node_is_lost(node, now)
+                        && !v1_node_is_lost(node, now, lost_after_ms)
                         && !node.degraded
                     {
                         "live"
@@ -4060,6 +4066,21 @@ fn merge_nodes_with_v1(
     public_nodes(Value::Array(all))
 }
 
+fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, String> {
+    match store.node_failover_policy() {
+        Ok(policy) => Ok(policy.lost_ms),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("spawn_node_failover_policy") && message.contains("does not exist")
+            {
+                Ok(spawn_postgres::DEFAULT_NODE_LOST_MS)
+            } else {
+                Err(message)
+            }
+        }
+    }
+}
+
 /// `/api/nodes`: every legacy P1 node joined and not removed (multi-host P1,
 /// crate nodes.rs) plus every enrolled `spawn-node` v1 node (`spawn_node_state`),
 /// `{nodes: [...]}`, read through the reader login like every other read. No
@@ -4082,11 +4103,17 @@ fn nodes() -> Result<Value, String> {
             }
         }
     };
+    let lost_ms = if v1.is_empty() {
+        spawn_postgres::DEFAULT_NODE_LOST_MS
+    } else {
+        node_v1_lost_after_ms(&store)?
+    };
     let merged = merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
+        lost_ms,
     );
     Ok(json!({ "nodes": merged }))
 }
@@ -6245,6 +6272,29 @@ fn label_cost_tasks(
         &labels::Context::from_board(&facts, &labels::Titles::new()),
     );
     Ok(())
+}
+
+/// Strictly decodes `%XX` escapes for URL path segments; rejects incomplete `%`,
+/// non-hex escapes, `%00` NUL bytes, and invalid UTF-8 (`None`).
+fn percent_decode_strict(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A query parameter's value with its `%XX` escapes decoded (a `+` stays a
@@ -11520,8 +11570,13 @@ mod tests {
         ndegraded.degraded = true;
         ndegraded.host_fault_strikes = 3;
 
-        let merged =
-            super::merge_nodes_with_v1(p1, &[n252, nlost, nbatt, ndrained, ndegraded], now, 20);
+        let merged = super::merge_nodes_with_v1(
+            p1,
+            &[n252, nlost, nbatt, ndrained, ndegraded],
+            now,
+            20,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+        );
         let rows = merged.as_array().expect("merged array");
         assert_eq!(rows.len(), 6);
 
@@ -11570,6 +11625,62 @@ mod tests {
         assert_eq!(r_degraded["state"], "active,degraded");
         assert_eq!(r_degraded["host_fault_strikes"], 3);
         assert_eq!(r_degraded["schedulable"], false);
+    }
+
+    #[test]
+    fn merge_nodes_with_v1_tracks_failover_policy_lost_ms_default_and_tuned() {
+        let schema = spawn_postgres::testing::TestSchema::new("serve_v1_policy_lost");
+        let owner = spawn_postgres::PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("owner connect");
+        let base_url = schema.url();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let reader_url =
+            spawn_postgres::role_url_with_passfile(&owner_in_schema, "spawn_reader", None)
+                .expect("reader url");
+        let reader = spawn_postgres::PostgresStore::connect_with_options(
+            &reader_url,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("reader connect");
+
+        let mut silent_20s = sample_v1_node("n252");
+        silent_20s.last_beat_ms = Some(1_000_000);
+        let batch = [silent_20s];
+
+        // Default 30s: 20s silent stays active, 35s silent becomes lost.
+        let default_ms = super::node_v1_lost_after_ms(&reader).expect("default policy via reader");
+        assert_eq!(default_ms, 30_000);
+        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms);
+        assert_eq!(at_20s[0]["state"], "active");
+        assert_eq!(at_20s[0]["lost"], false);
+        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms);
+        assert_eq!(at_35s[0]["state"], "lost");
+        assert_eq!(at_35s[0]["lost"], true);
+
+        // Tuned to 15s: 20s silent now displays lost via reader lookup.
+        owner
+            .set_node_failover_policy(15_000, 30_000, 30_000)
+            .unwrap();
+        let tuned_15s = super::node_v1_lost_after_ms(&reader).expect("15s policy via reader");
+        assert_eq!(tuned_15s, 15_000);
+        let at_20s_short = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s);
+        assert_eq!(at_20s_short[0]["state"], "lost");
+        assert_eq!(at_20s_short[0]["lost"], true);
+
+        // Tuned to 120s: 50s silent stays active via reader lookup.
+        owner
+            .set_node_failover_policy(120_000, 30_000, 30_000)
+            .unwrap();
+        let tuned_120s = super::node_v1_lost_after_ms(&reader).expect("120s policy via reader");
+        assert_eq!(tuned_120s, 120_000);
+        let at_50s_long = super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s);
+        assert_eq!(at_50s_long[0]["state"], "active");
+        assert_eq!(at_50s_long[0]["lost"], false);
     }
 
     #[test]
@@ -14054,8 +14165,7 @@ mod tests {
         admin_json_hdr: &str,
         human: &Arc<super::ipc::RoleConnPool>,
     ) {
-        use spawn_core::agent_queue::resolve_terminal_ledger_identity;
-        use spawn_core::tui::{TerminalAddress, TerminalOrigin};
+        use spawn_core::tui::TerminalAddress;
 
         let q_fail = raw_method(
             port,
@@ -14067,10 +14177,9 @@ mod tests {
         assert_eq!(q_fail.status, 202, "{q_fail:?}");
         let fail_id = q_fail.body["item"]["id"].as_i64().expect("fail id");
         let addr = TerminalAddress::parse("t2").expect("t2");
-        let id = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
         super::agent_queue::with_pool(human, |s| {
             let claimed = s
-                .agent_queue_claim_head(&addr, &id)
+                .agent_queue_claim_head(&addr)
                 .map_err(super::agent_queue::queue_error_tuple)?
                 .expect("claimed head");
             assert_eq!(claimed.id, fail_id);
@@ -14769,5 +14878,91 @@ mod tests {
                 .is_some()
         );
         assert_eq!(cache.total_bytes, 80);
+    }
+
+    #[test]
+    fn agent_routes_parse_local_and_federated_addresses_consistently() {
+        use super::{AgentQueueItemPostAction, AgentQueueRoute, AgentRoute, parse_agent_route};
+        use spawn_core::tui::{MAX_TERMINAL_ADDRESS_BYTES, TerminalAddress};
+
+        let local = TerminalAddress::parse("t7").expect("t7");
+        let remote = TerminalAddress::parse("n252/t7").expect("n252/t7");
+        for (raw, expected) in [("t7", &local), ("n252%2Ft7", &remote), ("n252/t7", &remote)] {
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/snapshot")),
+                Some(AgentRoute::Snapshot {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/events")),
+                Some(AgentRoute::Events {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/events/sync")),
+                Some(AgentRoute::EventsSync {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/action")),
+                Some(AgentRoute::Action {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Collection {
+                    address: expected.clone()
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/drain")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Drain {
+                    address: expected.clone()
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/5")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Item {
+                    address: expected.clone(),
+                    id: 5
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/5/requeue")),
+                Some(AgentRoute::Queue(AgentQueueRoute::ItemPost {
+                    address: expected.clone(),
+                    id: 5,
+                    action: AgentQueueItemPostAction::Requeue
+                }))
+            );
+        }
+
+        let too_long = "a".repeat(MAX_TERMINAL_ADDRESS_BYTES + 1);
+        for bad in [
+            "bad%ZZ",
+            "n252%00t7",
+            "bad%",
+            "a/b/c",
+            "../t1",
+            "n252/..",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{bad}/snapshot")),
+                Some(AgentRoute::InvalidAddress),
+                "snapshot {bad}"
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{bad}/queue/5/requeue")),
+                Some(AgentRoute::InvalidAddress),
+                "requeue {bad}"
+            );
+        }
+        assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/"), None);
+        assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/5/bogus"), None);
     }
 }

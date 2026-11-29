@@ -73,6 +73,8 @@ pub enum Verb {
     Heartbeat,
     /// `POST /node/v1/spec`.
     Spec,
+    /// `POST /node/v1/agent-events`.
+    AgentEvents,
     /// `GET /node/v1/artifacts/<algo:hex>`.
     Artifact(Digest),
     /// `GET /node/v1/registry-manifest`.
@@ -95,6 +97,7 @@ impl Verb {
             "enroll" => Self::Enroll,
             "heartbeat" => Self::Heartbeat,
             "spec" => Self::Spec,
+            "agent-events" => Self::AgentEvents,
             "registry-manifest" => Self::RegistryManifest,
             _ => {
                 if let Some(digest) = tail.strip_prefix("artifacts/") {
@@ -133,6 +136,7 @@ impl Verb {
             Self::Enroll => Limit::Enroll.bytes(),
             Self::Heartbeat => Limit::Beat.bytes(),
             Self::Spec => Limit::Spec.bytes(),
+            Self::AgentEvents => Limit::AgentEvents.bytes(),
             Self::Artifact(_) | Self::RegistryManifest => 0,
             Self::Result { .. } => Limit::ResultMeta.bytes() + 1 + Limit::ResultLog.bytes(),
         }
@@ -346,6 +350,7 @@ pub fn check_request<'a, 'h>(
                         Verb::Enroll => Limit::Enroll,
                         Verb::Heartbeat => Limit::Beat,
                         Verb::Spec => Limit::Spec,
+                        Verb::AgentEvents => Limit::AgentEvents,
                         _ => Limit::GetBody,
                     },
                     size: body.len(),
@@ -441,10 +446,39 @@ mod tests {
             Err(Error::Target)
         );
         assert_eq!(
+            Verb::route(Method::Post, "/node/v1/agent-events").unwrap(),
+            Verb::AgentEvents
+        );
+        assert_eq!(Verb::AgentEvents.body_cap(), Limit::AgentEvents.bytes());
+        assert_eq!(
+            Verb::route(Method::Get, "/node/v1/agent-events"),
+            Err(Error::Method)
+        );
+        assert_eq!(
             Verb::route(Method::Get, "/node/v1/unknown"),
             Err(Error::Target)
         );
         assert_eq!(Method::parse("get"), Err(Error::Method));
+
+        let signer =
+            NodeSigner::new(SigningKey::from_seed(&[9; 32]).unwrap(), &"a".repeat(32)).unwrap();
+        let over_cap = vec![b' '; Limit::AgentEvents.bytes() + 1];
+        let env = signer
+            .sign(Method::Post, "/node/v1/agent-events", 1, 1000, &over_cap)
+            .unwrap();
+        let hdrs = env.to_headers();
+        assert!(matches!(
+            check_request(
+                "POST",
+                "/node/v1/agent-events",
+                |k| hdrs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str()),
+                &over_cap,
+            ),
+            Err(Error::TooLarge {
+                limit: Limit::AgentEvents,
+                ..
+            })
+        ));
     }
 
     #[test]

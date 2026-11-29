@@ -453,8 +453,8 @@ fn an_idle_node_still_beats_every_five_seconds() {
             "beat {seq}: an idle node beats every 5 s, inside the 30 s queue wait"
         );
         assert_eq!(
-            idle["lease_ttl_s"], 90,
-            "beat {seq}: the lease TTL is unchanged"
+            idle["lease_ttl_s"], 30,
+            "beat {seq}: the compressed default lease TTL is active"
         );
     }
 }
@@ -974,6 +974,7 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "spawn_grant_matches(text,text)",
             "spawn_login_role(text)",
             "spawn_mission_caller()",
+            "spawn_node_gw_agent_events(text,text,text,jsonb)",
             "spawn_node_gw_beat(text,text,bigint,jsonb)",
             "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb)",
             "spawn_node_gw_result(text,text,bigint,jsonb)",
@@ -1569,4 +1570,324 @@ fn adt_decoders_enforce_node_status_and_remote_job_progress_invariants() {
         store.remote_job(bad_id),
         Err(StoreError::Backend(_))
     ));
+}
+
+#[test]
+fn node_gw_agent_events_persists_under_node_prefix_and_enforces_isolation() {
+    use spawn_core::event::{EventKind, GlobalPosition};
+    use spawn_core::port::EventLog;
+
+    let (owner, schema) = store("rj_node_agent_events");
+    let node = enroll(&owner, "n_obs", 22, &json!({}));
+    let gw_url = spawn_postgres::role_url_with_passfile(
+        &common::schema_url(&schema),
+        "spawn_node_gateway",
+        None,
+    )
+    .expect("gateway url");
+    let gw =
+        PostgresStore::connect_with_options(&gw_url, &spawn_postgres::ConnectOptions::default())
+            .expect("gateway connect");
+    let spoof_payload = json!({
+        "events": [{
+            "source_event_id": "node-obs-1",
+            "kind": {
+                "name": "agent.observed",
+                "detail": {
+                    "terminal_address": "other/t99",
+                    "managed_session_id": "session_forged",
+                    "engine": "claude",
+                    "fidelity": "session_enriched",
+                    "origins": ["native_session"],
+                    "event_kind": "tool_started",
+                    "summary": "ran check",
+                    "metadata": {}
+                }
+            }
+        }]
+    });
+    let first = gw
+        .node_gw_agent_events(&node, &boot(1), "t7", &spoof_payload, |a| a["ok"] == true)
+        .expect("gw ingest");
+    assert!(first.committed);
+    assert_eq!(first.answer["terminal_address"], "n_obs/t7");
+    assert_eq!(first.answer["inserted"], 1);
+    assert_eq!(first.answer["deduplicated"], 0);
+
+    let replay = gw
+        .node_gw_agent_events(&node, &boot(1), "t7", &spoof_payload, |a| a["ok"] == true)
+        .expect("gw replay");
+    assert_eq!(replay.answer["inserted"], 0);
+    assert_eq!(replay.answer["deduplicated"], 1);
+
+    for bad_terminal in [
+        "other/t7",
+        "-t1",
+        ".t1",
+        "_t1",
+        "\u{00a0}t1",
+        "t1\u{2028}x",
+        "t1\u{202e}x",
+    ] {
+        let bad_term = gw
+            .node_gw_agent_events(&node, &boot(1), bad_terminal, &spoof_payload, |a| {
+                a["ok"] == true
+            })
+            .expect("invalid terminal refused");
+        assert!(!bad_term.committed, "{bad_terminal:?}");
+        assert_eq!(bad_term.answer["error"], "bad_request", "{bad_terminal:?}");
+    }
+
+    let stale = gw
+        .node_gw_agent_events(&node, &boot(9), "t7", &spoof_payload, |a| a["ok"] == true)
+        .expect("stale boot refused");
+    assert_eq!(stale.answer["error"], "stale_boot");
+
+    let mut reader = common::as_login(&schema, "spawn_reader");
+    let denied = reader
+        .query_one(
+            "select spawn_node_gw_agent_events($1, $2, 't7', $3)",
+            &[&node, &boot(1), &spoof_payload],
+        )
+        .expect_err("reader cannot call gw agent_events");
+    assert_eq!(
+        denied.code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    );
+
+    let all = owner
+        .read_global(GlobalPosition::default(), 50)
+        .expect("read events");
+    let obs = all
+        .into_iter()
+        .find(|e| matches!(e.event.kind, EventKind::AgentObserved { .. }))
+        .expect("persisted observation");
+    match obs.event.kind {
+        EventKind::AgentObserved {
+            terminal_address,
+            managed_session_id,
+            ..
+        } => {
+            assert_eq!(terminal_address, "n_obs/t7");
+            assert_eq!(managed_session_id, None);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+}
+
+fn mttr_job(job_id: &str) -> RemoteJobSpec {
+    RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Gate,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({"inputs": {}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::new(),
+        base_commit: None,
+        max_attempts: Some(1),
+        queue_wait_ms: None,
+    }
+}
+
+fn beat_and_ensure_spec(store: &PostgresStore, node: &str, seq: i64) -> Value {
+    let ans = beat_once(store, node, &boot(1), seq, &beat(&[], &[], 0, 0));
+    if ans["need_spec"] == true {
+        store
+            .node_gw_spec(node, &boot(1), SPEC_SHA, &json!({"holds": {}}), |_| true)
+            .expect("node spec");
+    }
+    ans
+}
+
+fn assert_failover_policy_tuning_and_rbac(
+    owner: &PostgresStore,
+    schema: &common::Schema,
+    healthy: &str,
+) {
+    let tuned = owner
+        .set_node_failover_policy(15_000, 20_000, 10_000)
+        .expect("tune policy");
+    assert_eq!(
+        (tuned.lost_ms, tuned.lease_ttl_ms, tuned.grace_ms),
+        (15_000, 20_000, 10_000)
+    );
+    let h2 = beat_once(owner, healthy, &boot(1), 2, &beat(&[], &[], 0, 0));
+    assert_eq!(h2["lease_ttl_s"], 20);
+
+    for (l, t, g) in [
+        (9_999, 20_000, 10_000),
+        (15_000, 14_999, 10_000),
+        (15_000, 20_000, 4_999),
+        (300_001, 20_000, 10_000),
+    ] {
+        assert!(
+            owner.set_node_failover_policy(l, t, g).is_err(),
+            "{l}/{t}/{g}"
+        );
+    }
+    let gw_url = spawn_postgres::role_url_with_passfile(
+        &common::schema_url(schema),
+        "spawn_node_gateway",
+        None,
+    )
+    .expect("gw url");
+    let gw =
+        PostgresStore::connect_with_options(&gw_url, &spawn_postgres::ConnectOptions::default())
+            .expect("gw connect");
+    assert!(gw.set_node_failover_policy(15_000, 20_000, 10_000).is_err());
+    let mut reader = common::as_login(schema, "spawn_reader");
+    let denied = reader
+        .query_one(
+            "select spawn_node_set_failover_policy(15000, 20000, 10000)",
+            &[],
+        )
+        .expect_err("reader denied");
+    assert_eq!(
+        denied.code(),
+        Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    );
+}
+
+#[test]
+fn node_failover_policy_compresses_mttr_allows_owner_tuning_and_spares_healthy_nodes() {
+    let (owner, schema) = store("rj_failover_policy");
+    assert_eq!(
+        owner.node_failover_policy().expect("default policy"),
+        spawn_postgres::NodeFailoverPolicy {
+            lost_ms: 30_000,
+            lease_ttl_ms: 30_000,
+            grace_ms: 30_000,
+            updated_at_ms: 0,
+        }
+    );
+
+    let healthy = enroll(&owner, "n_healthy", 23, &json!({}));
+    let dead = enroll(&owner, "n_dead", 24, &json!({}));
+    assert_eq!(beat_and_ensure_spec(&owner, &healthy, 1)["lease_ttl_s"], 30);
+    assert_eq!(beat_and_ensure_spec(&owner, &dead, 1)["lease_ttl_s"], 30);
+
+    owner
+        .remote_job_enqueue(&mttr_job("job-mttr-0001"))
+        .expect("enqueue mttr job");
+    let granted = beat_once(&owner, &dead, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    assert_eq!(granted["lease_ttl_s"], 30);
+    assert_eq!(grants(&granted), vec![("job-mttr-0001".to_string(), 1)]);
+
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            "update spawn_node_state set last_beat_ms = spawn_now_ms() - 5000 where name = 'n_healthy'; \
+             update spawn_node_state set last_beat_ms = spawn_now_ms() - 35000 where name = 'n_dead'; \
+             update spawn_remote_jobs set lease_expires_ms = spawn_now_ms() - 1000 where job_id = 'job-mttr-0001';",
+        )
+        .expect("advance silent and lease expiry clocks");
+
+    let first = owner.node_sweep().expect("first sweep");
+    assert_eq!((first.lost, first.waiting, first.fenced), (1, 1, 0));
+
+    let healthy_lost: bool = client
+        .query_one(
+            "select lost_recorded from spawn_node_state where name = 'n_healthy'",
+            &[],
+        )
+        .expect("healthy row")
+        .get(0);
+    assert!(
+        !healthy_lost,
+        "healthy node inside 30s must not be marked lost"
+    );
+
+    let job_row = client
+        .query_one(
+            "select state, grace_until_ms - spawn_now_ms() from spawn_remote_jobs where job_id = 'job-mttr-0001'",
+            &[],
+        )
+        .expect("job row");
+    assert_eq!(job_row.get::<_, String>(0), "result_pending");
+    assert!(
+        job_row.get::<_, i64>(1) <= 35_000,
+        "grace should be ~30s, not 180s"
+    );
+
+    client
+        .batch_execute(
+            "update spawn_remote_jobs set grace_until_ms = spawn_now_ms() - 1000 where job_id = 'job-mttr-0001'",
+        )
+        .expect("expire grace");
+    let second = owner.node_sweep().expect("second sweep");
+    assert_eq!((second.lost, second.fenced), (0, 1));
+
+    assert_failover_policy_tuning_and_rbac(&owner, &schema, &healthy);
+}
+
+#[test]
+fn result_pending_grace_renews_while_live_up_to_bounded_cap() {
+    let (owner, schema) = store("rj_grace_renew");
+    let node = enroll(&owner, "n_grace", 25, &json!({}));
+    assert_eq!(beat_and_ensure_spec(&owner, &node, 1)["lease_ttl_s"], 30);
+
+    owner
+        .remote_job_enqueue(&mttr_job("job-grace-0001"))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let pending_beat = beat(&[], &[("job-grace-0001".to_string(), epoch)], 0, 0);
+    beat_once(&owner, &node, &boot(1), 3, &pending_beat);
+
+    let mut client = admin(&schema);
+    let g1: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+
+    // Move grace back inside lease_expires_ms + 180s cap: live beat extends it.
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms(), \
+                    grace_until_ms = {} \
+              where job_id = 'job-grace-0001'",
+            g1 - 20_000
+        ))
+        .unwrap();
+    beat_once(&owner, &node, &boot(1), 4, &pending_beat);
+    let g2: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(g2 > g1 - 20_000, "live beat must renew grace within cap");
+
+    // Push past the 180s cap: live beat must NOT renew past cap, so sweep fences it.
+    let expired_grace: i64 = client
+        .query_one(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms() - 200000, \
+                    grace_until_ms = spawn_now_ms() - 10000 \
+              where job_id = 'job-grace-0001' \
+              returning grace_until_ms",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    beat_once(&owner, &node, &boot(1), 5, &pending_beat);
+    let after_cap: i64 = client
+        .query_one(
+            "select grace_until_ms from spawn_remote_jobs where job_id = 'job-grace-0001'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(after_cap, expired_grace, "grace must not extend past cap");
+    assert_eq!(owner.node_sweep().expect("sweep").fenced, 1);
 }

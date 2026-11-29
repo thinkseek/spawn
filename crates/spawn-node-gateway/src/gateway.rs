@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use spawn_node_proto::agent_events::{NodeAgentEventsAnswer, NodeAgentEventsPush};
 use spawn_node_proto::codec::{parse_decimal, sha256, sha256_hex};
 use spawn_node_proto::enroll::{EnrollAnswer, EnrollRequest};
 use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_prefix};
@@ -357,6 +358,7 @@ impl Gateway {
             Verb::Enroll => self.enroll(store, &checked, now, rid),
             Verb::Heartbeat => self.beat(store, &checked, now, rid),
             Verb::Spec => self.spec(store, &checked, now, rid),
+            Verb::AgentEvents => self.agent_events(store, &checked, now, rid),
             Verb::Result { job_id } => {
                 let call = Call {
                     checked: &checked,
@@ -666,6 +668,60 @@ impl Gateway {
             v: VERSION,
             server_time_ms: now,
             changed: called.answer["changed"] == true,
+        };
+        Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+    }
+
+    /// `POST /node/v1/agent-events`: verify-then-commit ingest of locally fused
+    /// `agent.observed` events under `<node_name>/<terminal>`.
+    fn agent_events(
+        &self,
+        store: &mut Option<PostgresStore>,
+        checked: &Checked<'_>,
+        now: u64,
+        rid: &Rid,
+    ) -> Flow {
+        let push = NodeAgentEventsPush::parse(checked.signed_body)
+            .map_err(|error| Answer::Refuse(error.refusal()))?;
+        if !self.serves(&push.cell_id) {
+            return Err(BAD);
+        }
+        self.verify_cached(checked)?;
+        let payload = push.sanitized_ledger_payload();
+        let envelope = &checked.envelope;
+        let mut verified = None;
+        let called = self.ledger(store, |ledger| {
+            ledger.node_gw_agent_events(
+                &envelope.node_id,
+                &envelope.boot_id,
+                &push.terminal,
+                &payload,
+                |answer| {
+                    let Some(key) = ledger_key(answer).filter(|key| checked.verify(key).is_ok())
+                    else {
+                        return false;
+                    };
+                    verified = Some(key);
+                    answer["ok"] == true
+                },
+            )
+        })?;
+        self.refused(&called.answer, verified.is_some(), &envelope.node_id)?;
+        let (Some(key), true) = (verified, called.committed) else {
+            return Err(Refusal::Unavailable.into());
+        };
+        self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        let answer = NodeAgentEventsAnswer {
+            v: VERSION,
+            server_time_ms: now,
+            terminal_address: called.answer["terminal_address"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            received: called.answer["received"].as_u64().unwrap_or(0),
+            inserted: called.answer["inserted"].as_u64().unwrap_or(0),
+            deduplicated: called.answer["deduplicated"].as_u64().unwrap_or(0),
+            latest_event_id: called.answer["latest_event_id"].as_i64(),
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }

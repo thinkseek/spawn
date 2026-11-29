@@ -807,6 +807,46 @@ impl FaultStrike {
     }
 }
 
+/// Default silent-node threshold before recording `node.lost` (ms).
+pub const DEFAULT_NODE_LOST_MS: i64 = 30_000;
+/// Default remote-job lease duration (ms).
+pub const DEFAULT_NODE_LEASE_TTL_MS: i64 = 30_000;
+/// Default `result_pending` grace window after lease expiry (ms).
+pub const DEFAULT_NODE_GRACE_MS: i64 = 30_000;
+/// Minimum allowed `lost_ms` failover policy bound (ms).
+pub const MIN_NODE_LOST_MS: i64 = 10_000;
+/// Minimum allowed `lease_ttl_ms` failover policy bound (ms).
+pub const MIN_NODE_LEASE_TTL_MS: i64 = 15_000;
+/// Minimum allowed `grace_ms` failover policy bound (ms).
+pub const MIN_NODE_GRACE_MS: i64 = 5_000;
+/// Maximum allowed bound for any node failover policy timer (ms).
+pub const MAX_NODE_FAILOVER_MS: i64 = 300_000;
+
+/// Fleet-wide failover timers read by `spawn_node_gw_beat` and `spawn_node_sweep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeFailoverPolicy {
+    /// Heartbeat silence window before `spawn_node_sweep` emits `node.lost` (ms).
+    pub lost_ms: i64,
+    /// Remote-job lease duration issued and renewed by `spawn_node_gw_beat` (ms).
+    pub lease_ttl_ms: i64,
+    /// `result_pending` grace window before `spawn_node_sweep` fences an overdue lease (ms).
+    pub grace_ms: i64,
+    /// Epoch ms when row `id = 1` was last updated (`0` for the schema seed).
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+impl Default for NodeFailoverPolicy {
+    fn default() -> Self {
+        Self {
+            lost_ms: DEFAULT_NODE_LOST_MS,
+            lease_ttl_ms: DEFAULT_NODE_LEASE_TTL_MS,
+            grace_ms: DEFAULT_NODE_GRACE_MS,
+            updated_at_ms: 0,
+        }
+    }
+}
+
 /// Closed outcome of judging a completed remote job as a host fault (`spawn_remote_job_fault`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawFaultOutcome")]
@@ -1058,6 +1098,24 @@ impl PostgresStore {
         )
     }
 
+    /// `POST /node/v1/agent-events` (`spawn_node_gw_agent_events`): idempotent
+    /// incremental `agent.observed` ingest for a remote node's local terminal,
+    /// authoritatively prefixed with `<node_name>/<terminal>`.
+    pub fn node_gw_agent_events(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+        terminal: &str,
+        payload: &Value,
+        commit: impl FnOnce(&Value) -> bool,
+    ) -> Result<Committed<Value>, StoreError> {
+        self.gateway_call(
+            "select spawn_node_gw_agent_events($1, $2, $3, $4)",
+            &[&node_id, &boot_id, &terminal, payload],
+            commit,
+        )
+    }
+
     /// `spawn node enroll-token <name>` (owner only): store a one-time
     /// token's digest, good `ttl_ms` (1 s to 10 min). Returns when it
     /// expires. Refused for a P1-joined or a revoked name.
@@ -1090,6 +1148,55 @@ impl PostgresStore {
     /// The level-triggered sweep (owner only), from the integrator's pass.
     pub fn node_sweep(&self) -> Result<SweepOutcome, StoreError> {
         decode(self.query_json("select spawn_node_sweep()", &[])?)
+    }
+
+    /// Read the active node failover policy row (`id = 1`), falling back to
+    /// compressed defaults (`30s / 30s / 30s`) if the singleton row is absent.
+    pub fn node_failover_policy(&self) -> Result<NodeFailoverPolicy, StoreError> {
+        decode(self.query_json(
+            "select coalesce( \
+                 (select jsonb_build_object( \
+                      'lost_ms', lost_ms, \
+                      'lease_ttl_ms', lease_ttl_ms, \
+                      'grace_ms', grace_ms, \
+                      'updated_at_ms', updated_at_ms) \
+                    from spawn_node_failover_policy where id = 1), \
+                 jsonb_build_object( \
+                     'lost_ms', 30000, \
+                     'lease_ttl_ms', 30000, \
+                     'grace_ms', 30000, \
+                     'updated_at_ms', 0))",
+            &[],
+        )?)
+    }
+
+    /// Tune the fleet-wide node failover policy (owner only). Validates local
+    /// bounds before invoking `spawn_node_set_failover_policy`.
+    pub fn set_node_failover_policy(
+        &self,
+        lost_ms: i64,
+        lease_ttl_ms: i64,
+        grace_ms: i64,
+    ) -> Result<NodeFailoverPolicy, StoreError> {
+        if !(MIN_NODE_LOST_MS..=MAX_NODE_FAILOVER_MS).contains(&lost_ms) {
+            return Err(StoreError::Backend(format!(
+                "lost_ms ({lost_ms}) must be within {MIN_NODE_LOST_MS}..={MAX_NODE_FAILOVER_MS}"
+            )));
+        }
+        if !(MIN_NODE_LEASE_TTL_MS..=MAX_NODE_FAILOVER_MS).contains(&lease_ttl_ms) {
+            return Err(StoreError::Backend(format!(
+                "lease_ttl_ms ({lease_ttl_ms}) must be within {MIN_NODE_LEASE_TTL_MS}..={MAX_NODE_FAILOVER_MS}"
+            )));
+        }
+        if !(MIN_NODE_GRACE_MS..=MAX_NODE_FAILOVER_MS).contains(&grace_ms) {
+            return Err(StoreError::Backend(format!(
+                "grace_ms ({grace_ms}) must be within {MIN_NODE_GRACE_MS}..={MAX_NODE_FAILOVER_MS}"
+            )));
+        }
+        decode(self.query_json(
+            "select spawn_node_set_failover_policy($1, $2, $3)",
+            &[&lost_ms, &lease_ttl_ms, &grace_ms],
+        )?)
     }
 
     /// Queue a remote job (owner only). Returns its id.
