@@ -597,7 +597,9 @@ pub(crate) fn with_free(mut sizes: Value, free: Option<u64>) -> Value {
 }
 
 /// `health.storage` now: the free space of the workspace root
-/// (`SPAWN_WORKSPACE_ROOT`) read now, the sizes kept or read.
+/// (`SPAWN_WORKSPACE_ROOT`) and this host's storage tiers (`ram`, `disks`,
+/// `placement`: [`crate::disk::Tiers`], as `spawn storage disks --json`
+/// prints them) read now, the sizes kept or read.
 pub(crate) fn report(store: &PostgresStore, now_ms: i64) -> Result<Value, String> {
     let root = crate::env_value("SPAWN_WORKSPACE_ROOT").map(PathBuf::from);
     let sizes = kept_or_read(&KEPT, now_ms, |read_at_ms| {
@@ -632,7 +634,12 @@ pub(crate) fn report(store: &PostgresStore, now_ms: i64) -> Result<Value, String
     let free = root
         .as_deref()
         .and_then(|root| crate::disk::free_bytes(root).ok());
-    Ok(with_free(sizes, free))
+    let mut storage = with_free(sizes, free);
+    let mut tiers = crate::disk::Tiers::read(root.as_deref()).json();
+    for key in ["ram", "disks", "placement"] {
+        storage[key] = tiers[key].take();
+    }
+    Ok(storage)
 }
 
 #[cfg(test)]
