@@ -36,3 +36,4 @@ pub use gateway::{
     Clock, Connector, Gateway, ResultAnswer, Rid, Settings, SpecAnswer, spawn, spawn_with,
     system_clock,
 };
+pub use spawn_node_proto::agent_events::NodeAgentEventsAnswer;

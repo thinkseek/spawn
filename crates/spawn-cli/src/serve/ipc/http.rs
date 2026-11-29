@@ -244,6 +244,14 @@ pub(super) fn validate_idempotency_key(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn max_body_bytes_for_path(path: &str) -> usize {
+    if path == "/ipc/v1/node/agent-events" {
+        spawn_core::node_proto::Limit::AgentEvents.bytes()
+    } else {
+        MAX_IPC_BODY_BYTES
+    }
+}
+
 pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
     let first = match read_crlf_line(reader, MAX_REQUEST_LINE_BYTES) {
         Ok(Some(line)) => line,
@@ -288,12 +296,14 @@ pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
     if !matches!(method, "GET" | "HEAD") && content_length.is_none() {
         return length_required("Content-Length is mandatory on non-GET IPC requests", true);
     }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let body_len = content_length.unwrap_or(0);
-    if body_len > MAX_IPC_BODY_BYTES {
+    let max_body = max_body_bytes_for_path(path);
+    if body_len > max_body {
         return ReadOutcome::Error {
             status: 413,
             code: "payload_too_large",
-            message: format!("request body {body_len} exceeds 4 MiB cap ({MAX_IPC_BODY_BYTES})"),
+            message: format!("request body {body_len} exceeds limit ({max_body})"),
             close: true,
         };
     }
@@ -329,7 +339,6 @@ pub(super) fn read_request(reader: &mut BufReader<UnixStream>) -> ReadOutcome {
         Some(key)
     };
 
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let close = raw_headers.get("connection").is_some_and(|v| {
         v.split(',')
             .any(|tok| tok.trim().eq_ignore_ascii_case("close"))

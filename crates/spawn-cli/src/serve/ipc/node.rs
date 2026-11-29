@@ -14,7 +14,13 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_cas::{Digest, Store, is_valid_name};
+use spawn_core::event::EventKind;
+use spawn_core::node_proto::Limit;
+use spawn_core::node_proto::agent_events::{
+    MAX_EVENT_KEY_BYTES, MAX_NODE_AGENT_EVENTS_BATCH, validate_node_local_terminal,
+};
 use spawn_core::node_proto::codec::{is_lower_hex, unhex};
+use spawn_core::redact::redact_event;
 use spawn_postgres::NodeEnroll;
 
 use super::http::{IpcRequest, IpcResponse};
@@ -63,6 +69,22 @@ struct NodeResultReq {
     job_id: String,
     lease_epoch: i64,
     result: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeAgentEventItemReq {
+    source_event_id: String,
+    kind: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeAgentEventsReq {
+    node_id: String,
+    boot_id: String,
+    terminal: String,
+    events: Vec<NodeAgentEventItemReq>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -127,6 +149,7 @@ pub(super) fn handle_node_route(pattern: &str, req: &IpcRequest, state: &IpcStat
         "/ipc/v1/node/beat" => handle_node_beat(&req.body, state),
         "/ipc/v1/node/spec" => handle_node_spec(&req.body, state),
         "/ipc/v1/node/result" => handle_node_result(&req.body, state),
+        "/ipc/v1/node/agent-events" => handle_node_agent_events(&req.body, state),
         "/ipc/v1/node/cas" => {
             let _slot = match state.pools.node_pool().acquire() {
                 Ok(slot) => slot,
@@ -319,6 +342,99 @@ fn handle_node_result(body: &[u8], state: &IpcState) -> IpcResponse {
                 "lease_fenced": !committed.answer,
             }),
         ),
+        Err((status, msg)) => {
+            let code = if status == 503 { "busy" } else { "internal" };
+            err_json(status, code, msg)
+        }
+    }
+}
+
+fn sanitize_node_agent_events(items: &[NodeAgentEventItemReq]) -> Result<Value, IpcResponse> {
+    if items.len() > MAX_NODE_AGENT_EVENTS_BATCH {
+        return Err(err_json(
+            400,
+            "bad_request",
+            format!("events batch exceeds {MAX_NODE_AGENT_EVENTS_BATCH} entries"),
+        ));
+    }
+    let mut sanitized = Vec::with_capacity(items.len());
+    for entry in items {
+        let key = entry.source_event_id.as_str();
+        if key.is_empty() || key.len() > MAX_EVENT_KEY_BYTES || key.chars().any(char::is_control) {
+            return Err(err_json(400, "bad_request", "invalid source_event_id"));
+        }
+        let mut kind: EventKind = serde_json::from_value(entry.kind.clone()).map_err(|e| {
+            err_json(
+                400,
+                "bad_request",
+                format!("invalid EventKind payload: {e}"),
+            )
+        })?;
+        if !matches!(kind, EventKind::AgentObserved { .. }) {
+            return Err(err_json(
+                400,
+                "bad_request",
+                "only agent.observed EventKind payloads are permitted",
+            ));
+        }
+        redact_event(&mut kind);
+        sanitized.push(json!({
+            "source_event_id": entry.source_event_id,
+            "kind": kind,
+        }));
+    }
+    Ok(json!({ "events": sanitized }))
+}
+
+fn check_node_agent_events_size(body_len: usize) -> Option<IpcResponse> {
+    let limit = Limit::AgentEvents.bytes();
+    (body_len > limit).then(|| {
+        err_json(
+            413,
+            "payload_too_large",
+            format!("node/agent-events body exceeds {limit} bytes"),
+        )
+    })
+}
+
+fn handle_node_agent_events(body: &[u8], state: &IpcState) -> IpcResponse {
+    if let Some(resp) = check_node_agent_events_size(body.len()) {
+        return resp;
+    }
+    let parsed: NodeAgentEventsReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return err_json(
+                400,
+                "bad_request",
+                format!("bad node/agent-events body: {e}"),
+            );
+        }
+    };
+    if !is_lower_hex(&parsed.node_id, 64)
+        || !is_lower_hex(&parsed.boot_id, 32)
+        || validate_node_local_terminal(&parsed.terminal).is_err()
+    {
+        return err_json(
+            400,
+            "bad_request",
+            "invalid node_id, boot_id, or local terminal",
+        );
+    }
+    let payload = match sanitize_node_agent_events(&parsed.events) {
+        Ok(val) => val,
+        Err(resp) => return resp,
+    };
+    match with_write(state.pools.node_pool(), |gw_conn| {
+        gw_conn.node_gw_agent_events(
+            &parsed.node_id,
+            &parsed.boot_id,
+            &parsed.terminal,
+            &payload,
+            |ans| ans["ok"] == true,
+        )
+    }) {
+        Ok(committed) => IpcResponse::json(200, &committed.answer),
         Err((status, msg)) => {
             let code = if status == 503 { "busy" } else { "internal" };
             err_json(status, code, msg)

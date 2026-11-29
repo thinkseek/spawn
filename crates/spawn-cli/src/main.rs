@@ -992,11 +992,12 @@ mod tests {
         for line in [
             "spawn agent ls [--all] [--socket <path>] [--json]",
             "spawn agent snapshot <addr> [--socket <path>] [--json]",
-            "spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--socket <path>] [--json]",
-            "spawn agent send <addr> <text> [--if-guard <hash> | --force] [--socket <path>] [--json]",
+            "spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--persist] [--socket <path>] [--json]",
+            "spawn agent send <addr> [<text>] [--if-guard <hash> | --force] [--mode auto|steer|queue|interrupt] [--key <idempotency-key>] [--socket <path>] [--json]",
             "spawn agent keys <addr> <chord...> [--if-guard <hash>] [--socket <path>] [--json]",
             "spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]",
             "spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]",
+            "spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
         ] {
             assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
         }

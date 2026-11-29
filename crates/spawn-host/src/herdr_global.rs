@@ -643,6 +643,7 @@ impl HerdrGlobalClient {
             ));
         }
         let resolved_addr = info["address"].as_str().unwrap_or(address);
+        let is_local = split_machine(resolved_addr).is_none();
         let cols = u16::try_from(info["cols"].as_u64().unwrap_or(0)).unwrap_or(0);
         let rows = u16::try_from(info["rows"].as_u64().unwrap_or(0)).unwrap_or(0);
         let live_state = parse_live_state(&info)?;
@@ -650,6 +651,8 @@ impl HerdrGlobalClient {
             TerminalLiveState::Live { pid } => (true, *pid),
             TerminalLiveState::Exited { .. } => (false, None),
         };
+        // Never use a federated remote terminal's PID to inspect local `/proc` or sessions.
+        let local_pid = is_local.then_some(pid).flatten();
         let osc_status = OscStatus::from_json(&info["status"]);
         let has_osc = osc_status.is_some();
 
@@ -665,7 +668,8 @@ impl HerdrGlobalClient {
                 },
                 |plain_lines| {
                     let plain_text = plain_lines.join("\n");
-                    let reading = resolve_reading_in(procs, pid, &plain_text, osc_status.as_ref());
+                    let reading =
+                        resolve_reading_in(procs, local_pid, &plain_text, osc_status.as_ref());
                     SnapshotObservation {
                         agent: reading.agent,
                         agent_status: reading.status,
@@ -674,7 +678,7 @@ impl HerdrGlobalClient {
                     }
                 },
             );
-            return Ok((snap, origin, pid, is_live, has_osc));
+            return Ok((snap, origin, local_pid, is_live, has_osc));
         }
 
         let read = self.call_rpc(
@@ -683,7 +687,7 @@ impl HerdrGlobalClient {
             CAPTURE_LIMIT,
         )?;
         let raw_text = read["text"].as_str().unwrap_or_default();
-        let reading = resolve_reading_in(procs, pid, raw_text, osc_status.as_ref());
+        let reading = resolve_reading_in(procs, local_pid, raw_text, osc_status.as_ref());
         let snap = TuiSnapshot::from_plain_text(RawPlainSnapshot {
             address: resolved_addr,
             cols,
@@ -699,7 +703,7 @@ impl HerdrGlobalClient {
             rule: reading.rule.as_deref(),
             blocker_visible: reading.blocker_visible,
         });
-        Ok((snap, origin, pid, is_live, has_osc))
+        Ok((snap, origin, local_pid, is_live, has_osc))
     }
 
     /// Executes a single [`TuiAction`] against a live terminal.
@@ -2892,5 +2896,81 @@ time.sleep(30)
             .expect("unknown cursor resync");
         assert!(reset.cursor_reset);
         assert!(reset.events.len() > report.events.len());
+    }
+
+    #[test]
+    fn federated_snapshot_and_events_never_inspect_local_pid() {
+        let dir = temp_dir("shg-remote-pid");
+        let sock = dir.0.join("remote-pid.sock");
+        let self_pid = std::process::id();
+        let listener = UnixListener::bind(&sock).expect("bind mock");
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                if std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .is_err()
+                    || line.is_empty()
+                {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).expect("valid rpc");
+                let method = req["method"].as_str().unwrap_or_default();
+                if method == "__stop" {
+                    let _ = (&stream).write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+                    break;
+                }
+                let result = match method {
+                    "hello" => json!({ "generation": 1, "framed": false }),
+                    "terminal.get" => json!({
+                        "address": req["params"]["terminal"],
+                        "labels": {},
+                        "state": "live",
+                        "pid": self_pid,
+                        "cols": 120,
+                        "rows": 40,
+                        "title": "remote"
+                    }),
+                    "terminal.read" => json!({
+                        "text": "remote idle screen\n",
+                        "complete": true,
+                        "how": "screen"
+                    }),
+                    other => panic!("unexpected rpc {other}"),
+                };
+                let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+                (&stream)
+                    .write_all(format!("{resp}\n").as_bytes())
+                    .expect("write rpc");
+            }
+        });
+
+        let client = HerdrGlobalClient::at_socket(&sock);
+        let procs = ProcSnapshot::capture();
+        let (local_snap, _, local_pid, _, _) = client
+            .capture_snapshot_meta_in(&procs, "t2", DiscoveryScope::All, "snapshot")
+            .expect("local snapshot");
+        assert_eq!(local_snap.address(), "t2");
+        assert_eq!(local_pid, Some(self_pid));
+
+        let (remote_snap, _, remote_local_pid, _, _) = client
+            .capture_snapshot_meta_in(&procs, "n252/t7", DiscoveryScope::All, "snapshot")
+            .expect("remote snapshot");
+        assert_eq!(remote_snap.address(), "n252/t7");
+        assert_eq!(
+            remote_local_pid, None,
+            "federated terminal must never resolve remote PID against local /proc"
+        );
+        let report = client
+            .events_scoped_since("n252/t7", DiscoveryScope::All, 20, None)
+            .expect("remote events");
+        assert_eq!(report.process_tree, None);
+        assert_eq!(
+            report.summary.discovery_status,
+            SessionDiscoveryStatus::RemoteTerminalUnscanned
+        );
+
+        let _ = client.call_rpc("__stop", &json!({}), CALL_LIMIT);
+        let _ = srv.join();
     }
 }

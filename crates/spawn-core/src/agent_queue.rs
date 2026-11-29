@@ -19,7 +19,7 @@ use crate::agent_events::{
     EventFidelity, EventOrigin, FusedAgentEvent, FusedEventKind, FusedEventsReport,
 };
 use crate::event::EventKind;
-use crate::id::{AgentId, SessionId};
+use crate::id::SessionId;
 use crate::redact::{redact, redact_event};
 use crate::tui::{ScreenGuard, TerminalAddress, TerminalOrigin, TuiActionOutcome};
 
@@ -329,12 +329,9 @@ pub struct AgentQueueDrainOutcome {
 /// Deterministic ledger identity binding for a global Herdr terminal address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLedgerIdentity {
-    /// Existing Spawn session id when `origin` is `SpawnManaged` with a valid `SessionId`.
+    /// Existing Spawn session id when `origin` is `SpawnManaged` with a valid `SessionId`
+    /// and a non-federated local terminal address.
     pub preferred_session: Option<SessionId>,
-    /// Deterministic collision-resistant fallback `AgentId` (`agent_term_<slug>_<hash16>`).
-    pub fallback_agent: AgentId,
-    /// Deterministic collision-resistant fallback `SessionId` (`session_term_<slug>_<hash16>`).
-    pub fallback_session: SessionId,
 }
 
 /// One validated, secret-redacted observation ready for idempotent `spawn_events` ingest.
@@ -427,7 +424,8 @@ pub fn queue_body_sha256(text: &str) -> String {
     sha256_prefix(text, 64)
 }
 
-/// Validates that `action` belongs to the closed audit action allowlist for `delivered`.
+/// Validates that `action` belongs to the closed audit action allowlist for `delivered`
+/// without echoing the rejected caller input in the error message.
 pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(), String> {
     let allowed = if delivered {
         COMPLETE_DELIVERED_ACTIONS.as_slice()
@@ -438,7 +436,7 @@ pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(
         return Ok(());
     }
     Err(format!(
-        "invalid completion audit action {action:?} for delivered={delivered} (expected one of {})",
+        "invalid completion audit action for delivered={delivered} (expected one of {})",
         allowed.join(", ")
     ))
 }
@@ -454,43 +452,25 @@ pub fn redacted_queue_summary(text: &str) -> Option<String> {
     Some(truncate_chars(trimmed, MAX_QUEUE_AUDIT_SUMMARY_CHARS))
 }
 
-/// Derives deterministic ledger `AgentId` / `SessionId` bindings for `address` and `origin`.
+/// Resolves optional managed-session affinity for `address` and `origin`.
+/// Federated remote terminals (`<machine>/<terminal>`) never inherit a local
+/// `SpawnManaged` `preferred_session`.
 #[must_use]
 pub fn resolve_terminal_ledger_identity(
     address: &TerminalAddress,
     origin: &TerminalOrigin,
 ) -> AgentLedgerIdentity {
-    let hash16 = sha256_prefix(address.as_str(), 16);
-    let mut slug: String = address
-        .as_str()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
+    let preferred_session = if address.is_federated() {
+        None
+    } else {
+        match origin {
+            TerminalOrigin::SpawnManaged { owner_session, .. } => {
+                SessionId::new(owner_session.clone()).ok()
             }
-        })
-        .take(16)
-        .collect();
-    if slug.is_empty() {
-        slug.push_str("term");
-    }
-    let fallback_agent =
-        AgentId::new(format!("agent_term_{slug}_{hash16}")).expect("bounded valid agent id");
-    let fallback_session =
-        SessionId::new(format!("session_term_{slug}_{hash16}")).expect("bounded valid session id");
-    let preferred_session = match origin {
-        TerminalOrigin::SpawnManaged { owner_session, .. } => {
-            SessionId::new(owner_session.clone()).ok()
+            TerminalOrigin::External => None,
         }
-        TerminalOrigin::External => None,
     };
-    AgentLedgerIdentity {
-        preferred_session,
-        fallback_agent,
-        fallback_session,
-    }
+    AgentLedgerIdentity { preferred_session }
 }
 
 /// Builds a deterministic, control-char-free `source_event_id` within `MAX_QUEUE_KEY_BYTES`.
@@ -532,11 +512,15 @@ fn build_one_ledger_event(
 ) -> AgentLedgerEventInput {
     let (event_kind, raw_summary, metadata) = fused_kind_parts(&ev.kind);
     let summary = raw_summary.and_then(|s| bound_redacted_summary(&s));
-    let mut kind = EventKind::AgentObserved {
-        terminal_address: ev
-            .terminal_address
+    let terminal_address = if address.is_federated() {
+        address.as_str().to_string()
+    } else {
+        ev.terminal_address
             .clone()
-            .unwrap_or_else(|| address.as_str().to_string()),
+            .unwrap_or_else(|| address.as_str().to_string())
+    };
+    let mut kind = EventKind::AgentObserved {
+        terminal_address,
         managed_session_id: None,
         engine: report.engine.clone(),
         native_session_id: ev.session_id.clone().or_else(|| {
@@ -787,25 +771,47 @@ mod tests {
 
     #[test]
     fn ledger_identity_avoids_collisions_and_honors_spawn_managed() {
-        let a = TerminalAddress::parse("a/b").unwrap();
-        let b = TerminalAddress::parse("a_b").unwrap();
-        let id_a = resolve_terminal_ledger_identity(&a, &TerminalOrigin::External);
-        let id_b = resolve_terminal_ledger_identity(&b, &TerminalOrigin::External);
-        assert_ne!(id_a.fallback_agent, id_b.fallback_agent);
-        assert_ne!(id_a.fallback_session, id_b.fallback_session);
-        assert!(id_a.preferred_session.is_none());
+        let local = TerminalAddress::parse("t7").unwrap();
+        let remote = TerminalAddress::federated("n252", "t7").unwrap();
+        assert!(
+            resolve_terminal_ledger_identity(&local, &TerminalOrigin::External)
+                .preferred_session
+                .is_none()
+        );
+        assert!(
+            resolve_terminal_ledger_identity(&remote, &TerminalOrigin::External)
+                .preferred_session
+                .is_none()
+        );
 
         let managed = TerminalOrigin::SpawnManaged {
             owner_session: "session_worker_1".to_string(),
             terminal_name: "spawn-1".to_string(),
             workspace: None,
         };
-        let id_m = resolve_terminal_ledger_identity(&a, &managed);
+        let id_local = resolve_terminal_ledger_identity(&local, &managed);
         assert_eq!(
-            id_m.preferred_session
+            id_local
+                .preferred_session
                 .as_ref()
                 .map(crate::id::SessionId::as_str),
             Some("session_worker_1")
+        );
+        assert!(
+            resolve_terminal_ledger_identity(&remote, &managed)
+                .preferred_session
+                .is_none()
+        );
+
+        let invalid_managed = TerminalOrigin::SpawnManaged {
+            owner_session: "bad session!".to_string(),
+            terminal_name: "spawn-1".to_string(),
+            workspace: None,
+        };
+        assert!(
+            resolve_terminal_ledger_identity(&local, &invalid_managed)
+                .preferred_session
+                .is_none()
         );
     }
 
@@ -855,11 +861,27 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].source_event_id, "ar4c:obs:native:1");
         match &batch[0].kind {
-            EventKind::AgentObserved { summary, .. } => {
+            EventKind::AgentObserved {
+                terminal_address,
+                summary,
+                ..
+            } => {
+                assert_eq!(terminal_address, "n2/t1");
                 let s = summary.as_deref().unwrap();
                 assert!(!s.contains("sk-ant-secret"));
                 assert!(s.contains(REDACTED));
             }
+            other => panic!("unexpected event kind: {other:?}"),
+        }
+
+        // Federated target address always overrides an unqualified inner event terminal_address.
+        let mut unqualified = report;
+        unqualified.events[0].terminal_address = Some("t1".to_string());
+        let fed_batch = build_ledger_batch(&unqualified, &addr, 50);
+        match &fed_batch[0].kind {
+            EventKind::AgentObserved {
+                terminal_address, ..
+            } => assert_eq!(terminal_address, "n2/t1"),
             other => panic!("unexpected event kind: {other:?}"),
         }
     }
@@ -882,7 +904,9 @@ mod tests {
             assert!(validate_complete_audit_action(false, ok).is_ok());
             assert!(validate_complete_audit_action(true, ok).is_err());
         }
-        assert!(validate_complete_audit_action(false, "anything ghp_secret").is_err());
+        let secret_err = validate_complete_audit_action(false, "anything ghp_secret")
+            .expect_err("secret action rejected");
+        assert!(!secret_err.contains("ghp_secret"));
         assert!(validate_complete_audit_action(true, "queued").is_err());
     }
 }

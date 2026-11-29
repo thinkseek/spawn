@@ -636,6 +636,7 @@
         "crates/spawn-core/src/mask.rs",
         "crates/spawn-core/src/memory.rs",
         "crates/spawn-core/src/message.rs",
+        "crates/spawn-core/src/node_proto/agent_events.rs",
         "crates/spawn-core/src/node_proto/codec.rs",
         "crates/spawn-core/src/node_proto/grant.rs",
         "crates/spawn-core/src/node_proto/json.rs",

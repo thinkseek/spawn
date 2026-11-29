@@ -158,15 +158,12 @@ fn parse_item_value(value: &Value) -> Result<AgentQueueItem, AgentQueueError> {
         .map_err(|err| AgentQueueError::Store(corrupt(format!("decode AgentQueueItem: {err}"))))
 }
 
-fn identity_fields(identity: &AgentLedgerIdentity) -> Value {
-    json!({
-        "preferred_session": identity
-            .preferred_session
-            .as_ref()
-            .map(spawn_core::id::SessionId::as_str),
-        "fallback_agent": identity.fallback_agent.as_str(),
-        "fallback_session": identity.fallback_session.as_str(),
-    })
+fn preferred_session_payload(identity: &AgentLedgerIdentity) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(session) = identity.preferred_session.as_ref() {
+        map.insert("preferred_session".to_string(), json!(session.as_str()));
+    }
+    Value::Object(map)
 }
 
 impl PostgresStore {
@@ -293,7 +290,7 @@ impl PostgresStore {
         if !(allow_empty && params.text.is_empty()) {
             validate_queue_text(params.text, allow_empty).map_err(AgentQueueError::InvalidInput)?;
         }
-        let mut payload = identity_fields(params.identity);
+        let mut payload = preferred_session_payload(params.identity);
         let obj = payload.as_object_mut().expect("object payload");
         obj.insert("key".to_string(), json!(params.key));
         obj.insert("mode".to_string(), json!(params.mode.as_str()));
@@ -376,10 +373,8 @@ impl PostgresStore {
     pub fn agent_queue_claim_head(
         &self,
         terminal: &TerminalAddress,
-        identity: &AgentLedgerIdentity,
     ) -> Result<Option<AgentQueueItem>, AgentQueueError> {
-        let payload = identity_fields(identity);
-        let res = self.call_human_agent_queue("claim_head", terminal, &payload)?;
+        let res = self.call_human_agent_queue("claim_head", terminal, &json!({}))?;
         if res["item"].is_null() {
             Ok(None)
         } else {
@@ -388,6 +383,10 @@ impl PostgresStore {
     }
 
     /// Returns a `delivering` or `failed` item back to `queued` preserving position.
+    ///
+    /// Delivery is **at-least-once**: requeueing an item that was already transmitted to Herdr
+    /// before its `complete` write failed (or requeueing an in-lease `delivering` item manually)
+    /// allows the item to be claimed and delivered again.
     pub fn agent_queue_requeue(
         &self,
         terminal: &TerminalAddress,
@@ -477,7 +476,7 @@ impl PostgresStore {
                 "kind": kind_json,
             }));
         }
-        let mut payload = identity_fields(identity);
+        let mut payload = preferred_session_payload(identity);
         payload
             .as_object_mut()
             .expect("object payload")
