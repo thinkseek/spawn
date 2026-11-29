@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::super::Monitor;
 use super::settings;
 use serde_json::Value;

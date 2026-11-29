@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::super::databases::{ratio_of, size_text};
 use super::super::settings::Url;
 use super::super::{Event, Monitor, Settings};
