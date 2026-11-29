@@ -509,7 +509,9 @@ export function isValidScreenGuard(raw: string): boolean {
   return SCREEN_GUARD_RE.test(raw);
 }
 
-const SUPPORTED_NAMED_KEYS = new Map<string, string>([
+/** Named key tokens and the chord each is sent as: the named arms of
+ * `KeyCode::from_token` (crates/spawn-core/src/tui.rs). */
+export const SUPPORTED_NAMED_KEYS: ReadonlyMap<string, string> = new Map([
   ["esc", "esc"],
   ["escape", "esc"],
   ["enter", "enter"],
@@ -4407,16 +4409,32 @@ export interface SerializedActionPorts {
   refresh(address: string): Promise<boolean>;
 }
 
-/** A composer action: sent, then its screen reloaded, as one link of the chain.
- * Whatever waits behind it (a Direct Keyboard batch above all) starts only
- * after that reload, so it binds to the guard this action left behind. */
+/** A composer action: bound, sent, then its screen reloaded, as one link of
+ * the chain. Resolves true when the terminal took it.
+ *
+ * `bind` runs when the link's turn comes, in the same synchronous run that
+ * starts the request, and only once every action queued earlier has settled
+ * with its reload: a guarded action carries the guard of the screen those
+ * actions left, not the one on show at the click. `bind` returns null for an
+ * action that is no longer wanted or cannot be built; nothing is sent then.
+ *
+ * `taken` runs the moment the terminal has taken the action, before the
+ * reload: what the action consumed (a draft) is released then, not after a
+ * reload of unknown length.
+ *
+ * Whatever waits behind this link (a Direct Keyboard batch above all) starts
+ * only after the reload, so it binds to the guard this action left behind. */
 export function dispatchSerializedAction(
   ports: SerializedActionPorts,
   address: string,
-  action: TuiAction,
+  bind: () => TuiAction | null,
+  taken: () => void = () => undefined,
 ): Promise<boolean> {
   return ports.serialized(async () => {
+    const action = bind();
+    if (action === null) return false;
     const sent = await ports.post(address, action);
+    if (sent) taken();
     await ports.refresh(address).catch(() => false);
     return sent;
   });

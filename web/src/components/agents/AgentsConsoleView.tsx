@@ -8,6 +8,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,6 +53,7 @@ import {
   snapshotFromState,
   visibleAgentsForRole,
   type ActionSubmissionState,
+  type ActionCapabilities,
   type AgentDiscoveryState,
   type AgentEventsLoadState,
   type AgentHttpError,
@@ -121,6 +123,11 @@ import {
   type InspectedQueueItemState,
 } from "./AgentQueueInspectorCard";
 import { AgentScreenPanel } from "./AgentScreenPanel";
+
+/** What a composer action builder answers: the action, or why there is none. */
+type BuiltAction =
+  | { ok: true; action: TuiAction }
+  | { ok: false; message: string };
 
 interface AgentsConsoleViewProps {
   role: SessionRole;
@@ -232,8 +239,12 @@ export function AgentsConsoleView({
   selectedRef.current = selectedAddress;
   const directKeyboardRef = useRef(directKeyboard);
   directKeyboardRef.current = directKeyboard;
+  // True while this view is committed. A layout effect, not a passive one: its
+  // cleanup runs in the commit that removes the view, so no action that was
+  // waiting on the chain can find the view "still mounted" in the gap before
+  // the passive cleanups.
   const mountedRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -767,7 +778,11 @@ export function AgentsConsoleView({
     [role, serverReadOnlyRefused, snapshotState, selectedAddress],
   );
 
-  const actionSubmitting = actionState.kind === "submitting";
+  // A composer action that waits its turn on the chain behind an earlier
+  // action's reload. Until that turn comes the composer takes no second one:
+  // two clicks on Send never become two submissions of one draft.
+  const [composerWaiting, setComposerWaiting] = useState(false);
+  const actionSubmitting = actionState.kind === "submitting" || composerWaiting;
 
   // What the callbacks below read when they run, not when they were created.
   const liveContext = { role, serverReadOnlyRefused, locale };
@@ -874,12 +889,49 @@ export function AgentsConsoleView({
     [serialized, postAction, refreshAfterAction],
   );
 
+  /** Send a composer action for the terminal on show; true when the terminal
+   * took it. `build` gets the capabilities of the newest snapshot when the
+   * action's turn on the chain comes: a click made while an earlier action's
+   * reload is still out is bound to the screen that reload brings. An action
+   * whose terminal is no longer on show by then is not sent. `taken` runs
+   * once the terminal has taken the action, before its reload. */
   const dispatchAction = useCallback(
-    (targetAddress: string, action: TuiAction): Promise<boolean> =>
-      // A request with no answer was already shown by `postAction`.
-      dispatchSerializedAction(actionPorts, targetAddress, action).catch(
-        () => false,
-      ),
+    (
+      targetAddress: string,
+      build: (capabilities: ActionCapabilities) => BuiltAction,
+      taken?: () => void,
+    ): Promise<boolean> => {
+      setComposerWaiting(true);
+      return dispatchSerializedAction(
+        actionPorts,
+        targetAddress,
+        () => {
+          // Its turn has come: from here `postAction` says what is in flight.
+          setComposerWaiting(false);
+          if (!mountedRef.current || selectedRef.current !== targetAddress) {
+            return null;
+          }
+          const built = build(
+            capabilitiesOfLatestSnapshot(
+              liveContextRef.current.role,
+              liveContextRef.current.serverReadOnlyRefused,
+              latestSnapshotRef.current,
+              targetAddress,
+            ),
+          );
+          if (built.ok) return built.action;
+          setActionState({
+            kind: "failed",
+            address: targetAddress,
+            message: built.message,
+          });
+          return null;
+        },
+        taken,
+      )
+        // A request with no answer was already shown by `postAction`.
+        .catch(() => false);
+    },
     [actionPorts],
   );
 
@@ -888,12 +940,25 @@ export function AgentsConsoleView({
   const directKeysRef = useRef(EMPTY_DIRECT_KEY_QUEUE);
   const directKeysDrainingRef = useRef(false);
 
-  useEffect(
+  // The agent changed, Direct Keyboard went off, or the view is going away:
+  // what was typed ahead is void in that very commit (a layout cleanup).
+  useLayoutEffect(
     () => () => {
       directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
     },
     [selectedAddress, directKeyboard],
   );
+
+  // The terminal screen Direct Keyboard captures in. React calls this with
+  // null in the commit that takes the screen out of the document, whatever
+  // the reason; the keys typed into it go with it, then and there.
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const attachViewport = useCallback((node: HTMLDivElement | null) => {
+    viewportRef.current = node;
+    if (node === null) {
+      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
+    }
+  }, []);
 
   /** Turn Direct Keyboard on or off. Off empties the queue here and now, not
    * only in the effect above, so a batch waiting its turn on the chain finds
@@ -933,7 +998,9 @@ export function AgentsConsoleView({
         ...actionPorts,
         queue: directKeysRef,
         captureTarget: () =>
-          mountedRef.current && directKeyboardRef.current
+          mountedRef.current &&
+          directKeyboardRef.current &&
+          viewportRef.current?.isConnected
             ? selectedRef.current
             : null,
         capabilities: (address) =>
@@ -1034,45 +1101,30 @@ export function AgentsConsoleView({
       }
       waitTimeoutMs = parsed;
     }
-    const built = buildSendTextAction({
-      text: textDraft,
-      mode: policyMode,
-      waitTimeoutMs,
-      capabilities,
-    });
-    if (!built.ok) {
-      setActionState({
-        kind: "failed",
-        address: selectedAddress,
-        message: built.message,
-      });
-      return;
-    }
-    const ok = await dispatchAction(selectedAddress, built.action);
-    if (ok) setTextDraft("");
+    const text = textDraft;
+    const mode = policyMode;
+    await dispatchAction(
+      selectedAddress,
+      (fresh) =>
+        buildSendTextAction({ text, mode, waitTimeoutMs, capabilities: fresh }),
+      // Only the draft that was sent: one typed since stays.
+      () => setTextDraft((curr) => (curr === text ? "" : curr)),
+    );
   };
 
-  const handleSendQuickChords = async (keys: string[]): Promise<boolean> => {
-    if (!selectedAddress || actionSubmitting) return false;
-    const built = buildSendKeysAction({
-      keys,
-      useGuard: true,
-      capabilities,
-    });
-    if (!built.ok) {
-      setActionState({
-        kind: "failed",
-        address: selectedAddress,
-        message: built.message,
-      });
-      return false;
-    }
-    return dispatchAction(selectedAddress, built.action);
-  };
-
-  const handleSendCustomChords = async () => {
+  const sendGuardedChords = (keys: string[], taken?: () => void) => {
     if (!selectedAddress || actionSubmitting) return;
-    const parsed = parseKeyChordList(chordInput);
+    void dispatchAction(
+      selectedAddress,
+      (fresh) => buildSendKeysAction({ keys, useGuard: true, capabilities: fresh }),
+      taken,
+    );
+  };
+
+  const handleSendCustomChords = () => {
+    if (!selectedAddress || actionSubmitting) return;
+    const typed = chordInput;
+    const parsed = parseKeyChordList(typed);
     if (!parsed.ok) {
       setActionState({
         kind: "failed",
@@ -1081,8 +1133,9 @@ export function AgentsConsoleView({
       });
       return;
     }
-    const ok = await handleSendQuickChords(parsed.keys);
-    if (ok) setChordInput("");
+    sendGuardedChords(parsed.keys, () =>
+      setChordInput((curr) => (curr === typed ? "" : curr)),
+    );
   };
 
   const handleInterrupt = async () => {
@@ -1099,10 +1152,10 @@ export function AgentsConsoleView({
       return;
     }
     setInterruptConfirming(false);
-    await dispatchAction(selectedAddress, {
-      action: "interrupt",
-      timeout_ms: 5_000,
-    });
+    await dispatchAction(selectedAddress, () => ({
+      ok: true,
+      action: { action: "interrupt", timeout_ms: 5_000 },
+    }));
   };
 
   const handleWaitSettled = async () => {
@@ -1114,10 +1167,10 @@ export function AgentsConsoleView({
     ) {
       return;
     }
-    await dispatchAction(selectedAddress, {
-      action: "wait_settled",
-      timeout_ms: 5_000,
-    });
+    await dispatchAction(selectedAddress, () => ({
+      ok: true,
+      action: { action: "wait_settled", timeout_ms: 5_000 },
+    }));
   };
 
   const refreshAfterQueueMutation = useCallback(
@@ -1863,6 +1916,7 @@ export function AgentsConsoleView({
                 onToggleDirectKeyboard={() =>
                   switchDirectKeyboard(!directKeyboard)
                 }
+                viewportRef={attachViewport}
                 onViewportFocusChange={setViewportFocused}
                 onViewportKeyDown={handleViewportKeyDown}
                 locale={locale}
@@ -1908,8 +1962,8 @@ export function AgentsConsoleView({
                 queueSubmitting={queueSubmitting}
                 onQueueDispatch={() => void handleQueueDispatch()}
                 onSendText={() => void handleSendText()}
-                onSendQuickChords={(keys) => void handleSendQuickChords(keys)}
-                onSendCustomChords={() => void handleSendCustomChords()}
+                onSendQuickChords={(keys) => sendGuardedChords(keys)}
+                onSendCustomChords={handleSendCustomChords}
                 onWaitSettled={() => void handleWaitSettled()}
                 onInterrupt={() => void handleInterrupt()}
               />

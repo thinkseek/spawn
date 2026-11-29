@@ -6,7 +6,13 @@ import {
   SquareTerminal,
   Wrench,
 } from "lucide-react";
-import { useEffect, useId, useRef, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  type KeyboardEvent,
+} from "react";
 
 import {
   agentSnapshotUrl,
@@ -71,6 +77,9 @@ export interface AgentScreenPanelProps {
   directKeyNotice: string | null;
   viewportFocused: boolean;
   onToggleDirectKeyboard: () => void;
+  /** Told the terminal screen element when it enters the document, and null
+   * in the commit that takes it out. Must keep its identity across renders. */
+  viewportRef: (node: HTMLDivElement | null) => void;
   onViewportFocusChange: (focused: boolean) => void;
   onViewportKeyDown: (ev: KeyboardEvent<HTMLDivElement>) => void;
   locale: Locale;
@@ -96,18 +105,26 @@ export function AgentScreenPanel({
   directKeyNotice,
   viewportFocused,
   onToggleDirectKeyboard,
+  viewportRef,
   onViewportFocusChange,
   onViewportKeyDown,
   locale,
 }: AgentScreenPanelProps) {
   const directKeyboardHintId = useId();
   const directToggleRef = useRef<HTMLButtonElement>(null);
-  const viewportRef = useRef<HTMLDivElement>(null);
+  const viewportNodeRef = useRef<HTMLDivElement | null>(null);
+  const attachViewport = useCallback(
+    (node: HTMLDivElement | null) => {
+      viewportNodeRef.current = node;
+      viewportRef(node);
+    },
+    [viewportRef],
+  );
 
   // Escape turns Direct Keyboard off from inside the viewport, which then stops
   // being a tab stop; hand focus to the toggle so it stays on a real control.
   useEffect(() => {
-    if (!directKeyboard && document.activeElement === viewportRef.current) {
+    if (!directKeyboard && document.activeElement === viewportNodeRef.current) {
       directToggleRef.current?.focus();
     }
   }, [directKeyboard]);
@@ -444,7 +461,7 @@ export function AgentScreenPanel({
         </header>
 
         <div
-          ref={viewportRef}
+          ref={attachViewport}
           role="group"
           aria-label={tr(locale, "终端屏幕", "Terminal screen")}
           aria-describedby={
