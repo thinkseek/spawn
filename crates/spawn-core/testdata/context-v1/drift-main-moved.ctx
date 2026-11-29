@@ -1,0 +1,2 @@
+spawn-context-v1
+{"task":612,"contract":"sha256:97318c57b8b1bfbe2af1ff4e2e1b3c9527e0a9ad43a7a3572add275517ae1025","cause":{"type":"main_moved","from":"b732e95cb7cdcb4fff955b76ff2ab5a49c1e278b","to":"c349615810dde4464690be50d79842fe4fe842bf","event":918377},"action":{"type":"rebase","paths":["docs/feature-map/registry.json"]}}

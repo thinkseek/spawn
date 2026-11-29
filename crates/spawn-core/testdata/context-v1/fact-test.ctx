@@ -1,0 +1,2 @@
+spawn-context-v1
+{"claim":"Prompt tests pass.","evidence":{"type":"test","name":"deliver::tests::prompts","commit":"9e2d4d28121a6dd8a2fa56adce3d8ddaa71de16e","passed":true}}

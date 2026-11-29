@@ -1,0 +1,2 @@
+spawn-context-v1
+{"about":{"type":"task","id":612},"text":"Keep the 400-char quote until PR 3 lands; drop it with the unfinished.rs heuristics.","supersedes":{"type":"decision","digest":"sha256:1894a4148920d803c6daf0d9f8bdf70f0352017f3d1a21984f9fe57e6ece622f"}}

@@ -1,0 +1,2 @@
+spawn-context-v1
+{"task":612,"contract":"sha256:97318c57b8b1bfbe2af1ff4e2e1b3c9527e0a9ad43a7a3572add275517ae1025","cause":{"type":"main_moved","from":"c349615810dde4464690be50d79842fe4fe842bf","to":"b9c2b12be90f0326f82ebd00f31eefb626ad1bc8","event":918400},"action":{"type":"refresh_facts","stale":["sha256:58a855399af47c250fa418994313f71cd4c4b193d60658788564ecef5e71f965"]}}

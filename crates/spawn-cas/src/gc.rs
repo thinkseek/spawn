@@ -17,6 +17,14 @@ pub const NS_BASE_CACHE: &str = "base-cache";
 pub const NS_BACKUP: &str = "backup";
 /// Data snapshots.
 pub const NS_DATA: &str = "data";
+/// Coordination records (`spawn-context-v1`: task contracts, handoffs,
+/// decisions, context bundles, drift records). The control log keeps every
+/// record inline and is the truth; this copy is how workers and nodes fetch
+/// one by digest without the database. An open task pins its records
+/// (`pins/context/task-<id>`); any other may be evicted and written again
+/// from the log. LRU like `artifacts`, never persistent: the D6 GC fences
+/// and reachability sweeps see only `tree` and `blob`.
+pub const NS_CONTEXT: &str = "context";
 /// Persistent Merkle tree & snapshot metadata objects (D6, never LRU-evicted).
 pub const NS_TREE: &str = "tree";
 /// Persistent file & chunk blobs referenced by trees (D6, never LRU-evicted).
@@ -29,12 +37,14 @@ pub(crate) fn is_persistent_namespace(name: &str) -> bool {
 /// Byte quotas by namespace; a namespace without one is never evicted.
 pub type Quotas = BTreeMap<String, u64>;
 
-/// `artifacts` 20 GiB and `base-cache` 50 GiB; `backup` and `data` have no
-/// default quota.
+/// `artifacts` 20 GiB, `base-cache` 50 GiB and `context` 1 GiB (records are
+/// at most 64 KiB, most a few KiB, and every one can be rebuilt from the
+/// log); `backup` and `data` have no default quota.
 pub fn default_quotas() -> Quotas {
     Quotas::from([
         (NS_ARTIFACTS.to_string(), 20 << 30),
         (NS_BASE_CACHE.to_string(), 50 << 30),
+        (NS_CONTEXT.to_string(), 1 << 30),
     ])
 }
 
@@ -354,6 +364,40 @@ mod tests {
         }
         store.gc(&quotas).expect("gc");
         assert!(store.has(&digest), "a pinned object was evicted");
+    }
+
+    /// `context` is an LRU namespace with a bounded default quota, outside
+    /// the persistent D6 namespaces: a pass over its quota evicts the records
+    /// no open task pins and keeps the pinned ones, and the persistent sweeps
+    /// (which read only `tree` and `blob`) never see either.
+    #[test]
+    fn context_records_are_evicted_by_quota_outside_the_persistent_fences() {
+        assert_eq!(default_quotas()[NS_CONTEXT], 1 << 30);
+        assert!(!is_persistent_namespace(NS_CONTEXT));
+        let scratch = Scratch::new("context-ns");
+        let store = Store::open(scratch.0.join("cas")).expect("open");
+        let open_record: &[u8] = b"spawn-context-v1\n{\"task\":612}";
+        let closed_record: &[u8] = b"spawn-context-v1\n{\"task\":611}";
+        let open = store.put_bytes(NS_CONTEXT, open_record).expect("put");
+        let closed = store.put_bytes(NS_CONTEXT, closed_record).expect("put");
+        store
+            .pin("context", "task-612", std::slice::from_ref(&open))
+            .expect("pin");
+        assert!(store.persistent_digests().expect("persistent").is_empty());
+
+        let report = store
+            .gc(&Quotas::from([(NS_CONTEXT.to_string(), 0)]))
+            .expect("gc");
+        assert_eq!(report.evicted, std::slice::from_ref(&closed));
+        assert_eq!(report.kept_pinned, 1);
+        assert!(store.has(&open) && !store.has(&closed));
+        assert_eq!(
+            report.namespace_use[NS_CONTEXT],
+            u64::try_from(open_record.len()).expect("size")
+        );
+        assert!(store.access_path(NS_CONTEXT, &open).is_file());
+        assert!(!store.access_path(NS_CONTEXT, &closed).exists());
+        assert!(store.persistent_digests().expect("persistent").is_empty());
     }
 
     #[test]

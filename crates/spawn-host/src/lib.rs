@@ -71,7 +71,7 @@ pub use herdr_global::{HerdrDiscoveryEnv, HerdrGlobalClient};
 pub use merkle_merge::{
     ConflictKind, ConflictLabels, MergeBaseError, MergeDriver, MergeOptions, MergeShadowOutcome,
     MergeSnapshotSpec, ShadowOracleSummary, build_merge_snapshot, classify_shadow_merge,
-    merge_snapshots, merge_text_3way, merge_trees, validate_single_merge_base,
+    merge_snapshots, merge_text_3way, merge_trees, predict_conflicts, validate_single_merge_base,
 };
 pub use process::{current_uid, undumpable};
 pub use reflink::{CloneKind, clone_or_copy, reflink_file, reflink_supported};

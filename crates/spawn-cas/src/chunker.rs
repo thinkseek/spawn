@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::digest::Hasher;
 use crate::store::remove_missing_ok;
-use crate::{CasError, Digest, Store, sha256_of};
+use crate::{CasError, Digest, OnDamage, Store, sha256_of};
 
 /// Chunking algorithm identifier for FastCDC v1 (`spawn-chunks-v1`).
 pub const CHUNKER_FASTCDC_V1: u8 = 1;
@@ -394,10 +394,21 @@ impl Store {
     /// Verify and stream a blob (`<= 4 MiB` whole object, `> 4 MiB` chunked blob,
     /// or legacy pre-D6 oversized whole object) to `writer`, returning bytes written.
     pub fn stream_blob(&self, digest: &Digest, writer: &mut impl Write) -> Result<u64, CasError> {
+        self.stream_blob_with(digest, writer, OnDamage::Remove)
+    }
+
+    /// [`stream_blob`](Self::stream_blob), with a damaged object or chunk
+    /// removed or kept as `on_damage` says.
+    fn stream_blob_with(
+        &self,
+        digest: &Digest,
+        writer: &mut impl Write,
+        on_damage: OnDamage,
+    ) -> Result<u64, CasError> {
         if self.has(digest) {
             let meta = fs::symlink_metadata(self.object_path(digest))?;
             if meta.len() <= u64::try_from(CHUNK_MAX).unwrap_or(u64::MAX) {
-                let bytes = self.read(digest)?;
+                let bytes = self.read_with(digest, on_damage)?;
                 writer.write_all(&bytes)?;
                 return u64::try_from(bytes.len()).map_err(|_| bad_format("size overflow"));
             }
@@ -412,7 +423,7 @@ impl Store {
         let mut whole_hasher = Hasher::from_sha256();
         let mut written: u64 = 0;
         for chunk in &index.chunks {
-            let bytes = self.read(&chunk.id)?;
+            let bytes = self.read_with(&chunk.id, on_damage)?;
             if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
                 return Err(CasError::CorruptIndex {
                     want: digest.clone(),
@@ -443,8 +454,18 @@ impl Store {
 
     /// Verify and read an entire blob (chunked or unchunked) into memory.
     pub fn read_blob(&self, digest: &Digest) -> Result<Vec<u8>, CasError> {
+        self.read_blob_with(digest, OnDamage::Remove)
+    }
+
+    /// [`read_blob`](Self::read_blob), with a damaged object or chunk removed
+    /// or kept as `on_damage` says.
+    pub fn read_blob_with(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+    ) -> Result<Vec<u8>, CasError> {
         let mut out = Vec::new();
-        self.stream_blob(digest, &mut out)?;
+        self.stream_blob_with(digest, &mut out, on_damage)?;
         Ok(out)
     }
 }

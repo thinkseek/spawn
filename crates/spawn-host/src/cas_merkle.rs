@@ -21,14 +21,16 @@ use std::time::Duration;
 
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, GIT_POINTER_THRESHOLD,
-    GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, PersistentGcReport, Snapshot,
-    Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,
-    project_snapshot_oid, project_tree_oid, sha256_of, sha256_reader,
+    GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, OnDamage, PersistentGcReport,
+    Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest,
+    is_valid_entry_name, project_snapshot_oid, project_tree_oid, sha256_of, sha256_reader,
 };
 
 use crate::canonical_root;
 use crate::tree_path::TreePath;
 use crate::workspace_rules::{ENGINE_RUNTIME_FILES, LARGE_FILE_TRAILER};
+
+mod changed;
 
 /// Root-level build directories excluded from D6 workspace checkpoints
 /// unless tracked in both `base_tree` and `main_tree`.
@@ -833,6 +835,16 @@ impl CasMerkleStore {
 
     /// Read and decode a canonical `spawn-tree-v1` object through the immutable in-memory cache.
     pub fn read_tree_cached(&self, digest: &Digest) -> Result<Tree, D6StoreError> {
+        self.read_tree_cached_with(digest, OnDamage::Remove)
+    }
+
+    /// [`read_tree_cached`](Self::read_tree_cached), with a damaged tree
+    /// object removed or kept as `on_damage` says.
+    pub fn read_tree_cached_with(
+        &self,
+        digest: &Digest,
+        on_damage: OnDamage,
+    ) -> Result<Tree, D6StoreError> {
         if let Some(cached) = self
             .tree_cache
             .lock()
@@ -845,7 +857,7 @@ impl CasMerkleStore {
         let tree = if *digest == empty_tree_digest() && !self.cas.has(digest) {
             Tree::default()
         } else {
-            self.cas.read_tree(digest)?
+            self.cas.read_tree_with(digest, on_damage)?
         };
         let mut guard = self
             .tree_cache

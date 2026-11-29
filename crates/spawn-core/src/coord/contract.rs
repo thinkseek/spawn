@@ -1,0 +1,110 @@
+//! The task contract (`task.contracted`): what a task starts from, what it
+//! is for, which paths it may change, what every candidate must keep and how
+//! it is accepted. It replaces a prose brief's implicit scope with a typed
+//! one; a change is a new revision, never an edit in place.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use super::digest::Sha256;
+use super::lease::FileLockLease;
+use super::text::{NonEmpty, Text};
+use super::wire::Canonical;
+use crate::id::CommitId;
+
+/// A task's contract. Written by the owner or the supervisor when the task
+/// is assigned, by the dispatcher when the task inherits or extends one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskContract {
+    /// The task it binds.
+    pub task: i64,
+    /// Its revision; each extension or rewrite is the next one.
+    pub revision: u32,
+    /// The task's mission.
+    pub mission: i64,
+    /// The source (repository) the task works on. Leases are checked per
+    /// source: two missions on one source can collide.
+    pub source: Text<200>,
+    /// What the task starts from.
+    pub base: BaseRef,
+    /// What the task is for.
+    pub goal: Text<4096>,
+    /// What it must not do.
+    pub non_goals: Vec<Text<200>>,
+    /// The paths it may change.
+    pub leases: BTreeSet<FileLockLease>,
+    /// What every candidate must keep.
+    pub invariants: BTreeSet<Invariant>,
+    /// How it is accepted, in order.
+    pub acceptance: NonEmpty<Vec<Acceptance>>,
+    /// The shared context it was given.
+    pub context: ContextRef,
+}
+
+impl Canonical for TaskContract {}
+
+/// The commit a task starts from, pinned when the task is assigned rather
+/// than discovered at gate time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseRef {
+    /// The commit.
+    pub commit: CommitId,
+    /// The D6 snapshot that holds it.
+    pub snapshot: Sha256,
+}
+
+/// The shared context a contract was written against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRef {
+    /// The [`ContextBundle`](super::ContextBundle)'s digest.
+    pub bundle: Sha256,
+    /// The last control-log event the bundle folds.
+    pub through_event: i64,
+}
+
+/// What every candidate of the task must keep, checked on paths before any
+/// gate runs where it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Invariant {
+    /// No path of a protected list changes.
+    ProtectedPathsUntouched {
+        /// The digest of the protected list.
+        list: Sha256,
+    },
+    /// Every added file is entered in the feature registry.
+    RegistryCoversFiles,
+    /// No base test is dropped or renamed.
+    BaseTestsKept,
+    /// No build-time code (`build.rs`, `.cargo/`).
+    NoBuildTimeCode,
+    /// No path changes outside the task's leases.
+    LeasesRespected,
+}
+
+/// One way the task is accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Acceptance {
+    /// A gate scenario passes.
+    Scenario {
+        /// The scenario.
+        name: Text<200>,
+    },
+    /// A gate check passes.
+    Check {
+        /// The check.
+        name: Text<200>,
+    },
+    /// A named test passes.
+    Test {
+        /// The test.
+        name: Text<200>,
+    },
+    /// A reviewer accepts it.
+    Review,
+}

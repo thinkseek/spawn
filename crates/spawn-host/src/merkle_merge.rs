@@ -13,12 +13,16 @@ use std::fmt::{self, Write as _};
 
 use spawn_cas::{
     CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest, GIT_POINTER_THRESHOLD,
-    GitOid, Snapshot, Tree, TreeEntry, TreeEntryKind, empty_tree_digest,
+    GitOid, OnDamage, Snapshot, Tree, TreeEntry, TreeEntryKind, empty_tree_digest, sha256_of,
 };
 
 use crate::cas_merkle::{CasMerkleStore, D6StoreError, format_commit_body};
 use crate::tree_path::TreePath;
 use crate::workspace_rules::{CONFLICT_MARKER_SIZE, LARGE_FILE_TRAILER};
+
+mod predict;
+
+pub use predict::predict_conflicts;
 
 /// Errors produced when validating snapshot ancestry for a 3-way D6 merge.
 #[derive(Debug)]
@@ -1431,21 +1435,70 @@ pub fn merge_trees(
     branch_tree: &Digest,
     options: &MergeOptions,
 ) -> Result<MergeReport, D6StoreError> {
-    if main_tree == branch_tree {
-        return fast_path_report(store, main_tree);
+    if let Some(root) = trivial_merge(base_tree, main_tree, branch_tree) {
+        return fast_path_report(store, root);
     }
-    if base_tree == main_tree {
-        return fast_path_report(store, branch_tree);
-    }
-    if base_tree == branch_tree {
-        return fast_path_report(store, main_tree);
-    }
+    let merged = merge_three_way(
+        store,
+        base_tree,
+        main_tree,
+        branch_tree,
+        options,
+        MergeOutput::Store,
+    )?;
+    let tree_git_oid = store.project_tree_oid(&merged.tree)?;
+    Ok(MergeReport {
+        tree: merged.tree,
+        tree_git_oid,
+        conflicts: merged.conflicts,
+        subtrees_reused: merged.subtrees_reused,
+        exact_renames_applied: merged.exact_renames_applied,
+    })
+}
 
+/// The merged root when the merge is trivial: both sides made the same
+/// change, or one side changed nothing. Such a merge has no conflict; both
+/// [`merge_trees`] and [`predict_conflicts`] settle it first.
+fn trivial_merge<'a>(
+    base_tree: &Digest,
+    main_tree: &'a Digest,
+    branch_tree: &'a Digest,
+) -> Option<&'a Digest> {
+    if main_tree == branch_tree || base_tree == branch_tree {
+        Some(main_tree)
+    } else if base_tree == main_tree {
+        Some(branch_tree)
+    } else {
+        None
+    }
+}
+
+/// A three-way merge past the root's fast paths, before its tree is
+/// projected to a Git OID: what [`merge_trees`] reports and
+/// [`predict_conflicts`] predicts, computed by one engine.
+struct ThreeWay {
+    tree: Digest,
+    conflicts: Vec<MergeConflict>,
+    subtrees_reused: usize,
+    exact_renames_applied: usize,
+}
+
+/// Pass 1 (the recursive tree merge) and pass 2 (exact renames) over three
+/// trees no fast path settles, making every tree and blob into `output`.
+fn merge_three_way(
+    store: &CasMerkleStore,
+    base_tree: &Digest,
+    main_tree: &Digest,
+    branch_tree: &Digest,
+    options: &MergeOptions,
+    output: MergeOutput,
+) -> Result<ThreeWay, D6StoreError> {
     let mut attrs = GitAttributes::default();
     attrs.set_override_lines(&options.extra_attributes)?;
 
     let mut ctx = TreeMergeCtx {
         store,
+        output,
         attrs: &mut attrs,
         options,
         conflicts: Vec::new(),
@@ -1455,9 +1508,10 @@ pub fn merge_trees(
 
     let merged_opt =
         ctx.merge_dir_nodes(b"", Some(base_tree), Some(main_tree), Some(branch_tree))?;
+    let mut output = ctx.output;
     let mut tree = match merged_opt {
         Some(d) => d,
-        None => store.cas().put_empty_tree()?,
+        None => output.empty_tree(store)?,
     };
     let mut subtrees_reused = ctx.subtrees_reused;
     let mut conflicts = ctx.conflicts;
@@ -1466,6 +1520,7 @@ pub fn merge_trees(
     if !ctx.rename_triggers.is_empty() {
         let rename_res = resolve_exact_renames(
             store,
+            &mut output,
             base_tree,
             main_tree,
             branch_tree,
@@ -1483,11 +1538,8 @@ pub fn merge_trees(
     }
 
     conflicts.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    let tree_git_oid = store.project_tree_oid(&tree)?;
-
-    Ok(MergeReport {
+    Ok(ThreeWay {
         tree,
-        tree_git_oid,
         conflicts,
         subtrees_reused,
         exact_renames_applied,
@@ -1583,6 +1635,7 @@ enum RenameTrigger {
 
 struct TreeMergeCtx<'a> {
     store: &'a CasMerkleStore,
+    output: MergeOutput,
     attrs: &'a mut GitAttributes,
     options: &'a MergeOptions,
     conflicts: Vec<MergeConflict>,
@@ -1590,10 +1643,111 @@ struct TreeMergeCtx<'a> {
     rename_triggers: Vec<RenameTrigger>,
 }
 
+/// Where a three-way merge puts the trees and blobs it makes, and so what
+/// its reads may change. A tree's digest is the same either way, so both
+/// outputs merge identically.
+enum MergeOutput {
+    /// The store's persistent namespaces: [`merge_trees`]. A damaged object
+    /// it reads is removed, as every ordinary read removes one.
+    Store,
+    /// Nowhere: each made tree is hashed and kept here by digest for the rest
+    /// of the call (pass 2 reads the pass-1 tree back), each blob only
+    /// hashed, and a damaged object it reads is refused but left in place.
+    /// [`predict_conflicts`] writes nothing and removes nothing.
+    Memory(HashMap<Digest, Tree>),
+}
+
+impl MergeOutput {
+    /// What the merge's reads do with a damaged object.
+    fn on_damage(&self) -> OnDamage {
+        match self {
+            Self::Store => OnDamage::Remove,
+            Self::Memory(_) => OnDamage::Keep,
+        }
+    }
+
+    /// The stored tree `digest`, verified.
+    fn read_tree(&self, store: &CasMerkleStore, digest: &Digest) -> Result<Tree, D6StoreError> {
+        store.read_tree_cached_with(digest, self.on_damage())
+    }
+
+    /// The stored blob `digest`, verified.
+    fn read_blob(&self, store: &CasMerkleStore, digest: &Digest) -> Result<Vec<u8>, D6StoreError> {
+        Ok(store.cas().read_blob_with(digest, self.on_damage())?)
+    }
+
+    /// Makes `tree` and returns its digest.
+    fn put_tree(&mut self, store: &CasMerkleStore, tree: Tree) -> Result<Digest, D6StoreError> {
+        match self {
+            Self::Store => store.put_tree_cached(&tree),
+            Self::Memory(made) => {
+                let digest = sha256_of(&tree.encode()?);
+                made.insert(digest.clone(), tree);
+                Ok(digest)
+            }
+        }
+    }
+
+    /// Makes a blob of `bytes` and returns its digest and size.
+    fn put_blob(
+        &self,
+        store: &CasMerkleStore,
+        bytes: &[u8],
+    ) -> Result<(Digest, u64), D6StoreError> {
+        match self {
+            Self::Store => store.put_bytes_blob(bytes),
+            Self::Memory(_) => Ok((
+                sha256_of(bytes),
+                u64::try_from(bytes.len()).expect("a slice length fits in u64"),
+            )),
+        }
+    }
+
+    /// The empty tree.
+    fn empty_tree(&self, store: &CasMerkleStore) -> Result<Digest, D6StoreError> {
+        match self {
+            Self::Store => Ok(store.cas().put_empty_tree()?),
+            Self::Memory(_) => Ok(empty_tree_digest()),
+        }
+    }
+
+    /// The leaves by path of a tree this merge made or the store holds,
+    /// listed as [`CasMerkleStore::flatten_tree`] lists them.
+    fn flatten(
+        &self,
+        store: &CasMerkleStore,
+        root: &Digest,
+    ) -> Result<BTreeMap<Vec<u8>, TreeEntry>, D6StoreError> {
+        let Self::Memory(made) = self else {
+            return store.flatten_tree(root);
+        };
+        let mut leaves = BTreeMap::new();
+        let mut pending: Vec<(Vec<u8>, Digest)> = vec![(Vec::new(), root.clone())];
+        while let Some((prefix, digest)) = pending.pop() {
+            let tree = match made.get(&digest) {
+                Some(tree) => tree.clone(),
+                None => self.read_tree(store, &digest)?,
+            };
+            for entry in tree.entries {
+                let path = join_rel_path(&prefix, &entry.name);
+                if entry.kind == TreeEntryKind::Dir {
+                    let subtree = entry.digest().ok_or_else(|| {
+                        D6StoreError::InvalidInput("dir without digest".to_string())
+                    })?;
+                    pending.push((path, subtree));
+                } else {
+                    leaves.insert(path, entry);
+                }
+            }
+        }
+        Ok(leaves)
+    }
+}
+
 impl TreeMergeCtx<'_> {
     fn read_opt_tree(&self, digest: Option<&Digest>) -> Result<Tree, D6StoreError> {
         match digest {
-            Some(d) => self.store.read_tree_cached(d),
+            Some(d) => self.output.read_tree(self.store, d),
             None => Ok(Tree::default()),
         }
     }
@@ -1635,7 +1789,7 @@ impl TreeMergeCtx<'_> {
                 TreeEntryKind::File | TreeEntryKind::Executable
             ) && let Some(attr_digest) = attr_entry.digest()
             {
-                let blob = self.store.cas().read_blob(&attr_digest)?;
+                let blob = self.output.read_blob(self.store, &attr_digest)?;
                 self.attrs.push_dir_bytes(rel_dir, &blob)?;
                 true
             } else {
@@ -1743,7 +1897,7 @@ impl TreeMergeCtx<'_> {
             return Ok(None);
         }
         let tree = Tree::from_entries(merged_entries)?;
-        let digest = self.store.put_tree_cached(&tree)?;
+        let digest = self.output.put_tree(self.store, tree)?;
         Ok(Some(digest))
     }
 
@@ -1909,17 +2063,15 @@ impl TreeMergeCtx<'_> {
         }
 
         let b_bytes = match b_opt.and_then(TreeEntry::digest) {
-            Some(d) => self.store.cas().read_blob(&d)?,
+            Some(d) => self.output.read_blob(self.store, &d)?,
             None => Vec::new(),
         };
         let m_bytes = self
-            .store
-            .cas()
-            .read_blob(&m.digest().expect("file digest"))?;
+            .output
+            .read_blob(self.store, &m.digest().expect("file digest"))?;
         let r_bytes = self
-            .store
-            .cas()
-            .read_blob(&r.digest().expect("file digest"))?;
+            .output
+            .read_blob(self.store, &r.digest().expect("file digest"))?;
 
         if is_binary_buffer(&b_bytes) || is_binary_buffer(&m_bytes) || is_binary_buffer(&r_bytes) {
             self.conflicts.push(MergeConflict {
@@ -1939,7 +2091,7 @@ impl TreeMergeCtx<'_> {
             &self.options.labels,
         );
 
-        let (blob_digest, blob_size) = self.store.put_bytes_blob(&merged.bytes)?;
+        let (blob_digest, blob_size) = self.output.put_blob(self.store, &merged.bytes)?;
         if merged.conflicted {
             self.conflicts.push(MergeConflict {
                 path: TreePath::from_bytes(rel_path),
@@ -2027,6 +2179,7 @@ struct RenameResolution {
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_exact_renames(
     store: &CasMerkleStore,
+    output: &mut MergeOutput,
     base_tree: &Digest,
     main_tree: &Digest,
     branch_tree: &Digest,
@@ -2041,6 +2194,7 @@ fn resolve_exact_renames(
 
     collect_side_diffs(
         store,
+        output,
         b"",
         Some(base_tree),
         Some(main_tree),
@@ -2063,11 +2217,11 @@ fn resolve_exact_renames(
 
     let mut attrs = GitAttributes::default();
     attrs.set_override_lines(&options.extra_attributes)?;
-    load_all_attrs_in_tree(store, b"", main_tree, &mut attrs)?;
+    load_all_attrs_in_tree(store, output, b"", main_tree, &mut attrs)?;
 
-    let mut flat_result = store.flatten_tree(pass1_tree)?;
-    let main_flat = store.flatten_tree(main_tree)?;
-    let branch_flat = store.flatten_tree(branch_tree)?;
+    let mut flat_result = output.flatten(store, pass1_tree)?;
+    let main_flat = output.flatten(store, main_tree)?;
+    let branch_flat = output.flatten(store, branch_tree)?;
 
     let mut applied = 0_usize;
     let mut tree_dirty = false;
@@ -2229,7 +2383,7 @@ fn resolve_exact_renames(
         });
     }
 
-    let rebuilt = build_tree_from_flat(store, &flat_result)?;
+    let rebuilt = build_tree_from_flat(store, output, &flat_result)?;
     Ok(RenameResolution {
         tree: rebuilt,
         applied,
@@ -2299,11 +2453,12 @@ fn has_dir_conflict_at(flat: &BTreeMap<Vec<u8>, TreeEntry>, path: &[u8]) -> bool
 
 fn load_all_attrs_in_tree(
     store: &CasMerkleStore,
+    output: &MergeOutput,
     rel_dir: &[u8],
     digest: &Digest,
     attrs: &mut GitAttributes,
 ) -> Result<(), D6StoreError> {
-    let tree = store.read_tree_cached(digest)?;
+    let tree = output.read_tree(store, digest)?;
     if let Ok(idx) = tree
         .entries
         .binary_search_by(|e| e.name.as_slice().cmp(b".gitattributes"))
@@ -2312,7 +2467,7 @@ fn load_all_attrs_in_tree(
         if matches!(e.kind, TreeEntryKind::File | TreeEntryKind::Executable)
             && let Some(d) = e.digest()
         {
-            let bytes = store.cas().read_blob(&d)?;
+            let bytes = output.read_blob(store, &d)?;
             attrs.push_dir_bytes(rel_dir, &bytes)?;
         }
     }
@@ -2321,7 +2476,7 @@ fn load_all_attrs_in_tree(
             && let Some(sub) = e.digest()
         {
             let sub_rel = join_rel_path(rel_dir, &e.name);
-            load_all_attrs_in_tree(store, &sub_rel, &sub, attrs)?;
+            load_all_attrs_in_tree(store, output, &sub_rel, &sub, attrs)?;
         }
     }
     Ok(())
@@ -2330,6 +2485,7 @@ fn load_all_attrs_in_tree(
 #[expect(clippy::too_many_arguments)]
 fn collect_side_diffs(
     store: &CasMerkleStore,
+    output: &MergeOutput,
     rel_dir: &[u8],
     b_opt: Option<&Digest>,
     m_opt: Option<&Digest>,
@@ -2344,7 +2500,7 @@ fn collect_side_diffs(
     }
     let read_opt = |opt: Option<&Digest>| -> Result<Tree, D6StoreError> {
         match opt {
-            Some(d) => store.read_tree_cached(d),
+            Some(d) => output.read_tree(store, d),
             None => Ok(Tree::default()),
         }
     };
@@ -2382,6 +2538,7 @@ fn collect_side_diffs(
             record_leaf_diff(b_ent, r_ent, &child_rel, branch_diff);
             collect_side_diffs(
                 store,
+                output,
                 &child_rel,
                 b_ent
                     .filter(|e| e.kind == TreeEntryKind::Dir)
@@ -2460,16 +2617,22 @@ fn detect_unique_exact_renames(diff: &SideDiff) -> BTreeMap<Vec<u8>, Vec<u8>> {
 
 fn build_tree_from_flat(
     store: &CasMerkleStore,
+    output: &mut MergeOutput,
     flat: &BTreeMap<Vec<u8>, TreeEntry>,
 ) -> Result<Digest, D6StoreError> {
     if flat.is_empty() {
-        return Ok(store.cas().put_empty_tree()?);
+        return output.empty_tree(store);
     }
-    build_subtree_recursive(store, flat.iter().map(|(k, v)| (k.as_slice(), v)).collect())
+    build_subtree_recursive(
+        store,
+        output,
+        flat.iter().map(|(k, v)| (k.as_slice(), v)).collect(),
+    )
 }
 
 fn build_subtree_recursive(
     store: &CasMerkleStore,
+    output: &mut MergeOutput,
     items: Vec<(&[u8], &TreeEntry)>,
 ) -> Result<Digest, D6StoreError> {
     let mut groups: BTreeMap<&[u8], Vec<(&[u8], &TreeEntry)>> = BTreeMap::new();
@@ -2489,11 +2652,11 @@ fn build_subtree_recursive(
         }
     }
     for (dir_name, sub_items) in groups {
-        let sub_digest = build_subtree_recursive(store, sub_items)?;
+        let sub_digest = build_subtree_recursive(store, output, sub_items)?;
         leaves.push(TreeEntry::dir(dir_name, &sub_digest));
     }
     let tree = Tree::from_entries(leaves)?;
-    store.put_tree_cached(&tree)
+    output.put_tree(store, tree)
 }
 
 fn min_entry_name(a: Option<&TreeEntry>, b: Option<&TreeEntry>, c: Option<&TreeEntry>) -> Vec<u8> {
