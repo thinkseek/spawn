@@ -264,14 +264,25 @@ HTTPS (the stricter handling) and never plain HTTP.
   it, in every comma-separated element and every `;`-separated parameter,
   whatever the parameter's name: `name=value`, the name a token, the value a
   token or a quoted-string, neither empty, blanks only around a whole
-  parameter. And every `proto` in it, at any hop, must be exactly `http` (in
+  parameter. No element may name a parameter twice, in any case (RFC 7239
+  §4). The standardized parameters must hold what RFC 7239 §§5–6 allows:
+  `for` and `by` a node (an IPv4 address, an IPv6 address in brackets,
+  `unknown`, or an obfuscated `_identifier`, with an optional `:port` of at
+  most five digits up to 65535 or an obfuscated `:_port`), and `host` a
+  host (an IPv6 address in brackets or a registered name, with an optional
+  `:port`). And every `proto` in it, at any hop, must be exactly `http` (in
   any case). Anything else makes the request HTTPS: a parameter with no `=`
   (`badparam`, `for;proto=http`), an empty name or value (`for=;proto=http`,
   `=x`, `for=""`), an empty line, element or `;` segment (`proto=http;`,
   `a=b;;c=d`, `proto=http,`), text after a closing quote (`for="a"b`), a
   quoted-string left open or a backslash at the very end, a character a
-  token cannot hold in a bare value (a blank, `:`, `[`, `/`, `@`), or a
-  `proto` of any other scheme. So a client's `Forwarded: for="x` in front of
+  token cannot hold in a bare value (a blank, `:`, `[`, `/`, `@`), a
+  parameter named twice in one element (`proto=http;Proto=http`), a `for`
+  or `by` that is no node (`for="a b"`, `for=example.com`,
+  `for="1.2.3.4:65536"`, `for=_`), a `host` that is no host
+  (`host="exa mple.com"`, `host="example.com:"`), or a `proto` of any other
+  scheme. Parameters RFC 7239 does not standardize are checked for form
+  alone. So a client's `Forwarded: for="x` in front of
   the proxy's `, proto=https` does not hide it, and a line that is not what
   RFC 7239 writes is never one to take plain HTTP from. A well-formed line
   that names no `proto` says nothing about the scheme.
