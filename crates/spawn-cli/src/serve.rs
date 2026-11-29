@@ -1401,8 +1401,16 @@ pub(super) enum AccessDenied {
 
 /// Resolve the closed authorization principal for one HTTP/SSE request.
 /// Explicitly presented credentials (Bearer/`?token=` or `spawn_device_token` cookie)
-/// never silently fall back to `LocalOwner`.
-fn access(request: &Request, query: &str, shared: &Shared) -> Result<AuthPrincipal, AccessDenied> {
+/// never silently fall back to `LocalOwner`. A device credential is verified
+/// from where `lookup` says. A cookie the store has refused is cleared
+/// ([`AccessDenied::UnauthorizedInvalidCookie`]); one the store could not be
+/// asked about is refused and kept, since nothing is known against it.
+fn access(
+    request: &Request,
+    query: &str,
+    shared: &Shared,
+    lookup: device_auth::DeviceLookup,
+) -> Result<AuthPrincipal, AccessDenied> {
     let host = header(request, "Host");
     let origin = header(request, "Origin");
     let named = tokenless_request(host, origin, &shared.hosts);
@@ -1426,16 +1434,19 @@ fn access(request: &Request, query: &str, shared: &Shared) -> Result<AuthPrincip
         {
             return Ok(principal);
         }
-        if auth_token::is_device_token_format(raw)
-            && let Some(principal) = device_auth::verify_device_credential(raw, shared, false)
+        if let device_auth::DeviceVerdict::Active(principal) =
+            device_auth::verify_device_credential(raw, shared, false, lookup)
         {
             return Ok(principal);
         }
         return Err(AccessDenied::Unauthorized);
     }
     if let Some(raw_cookie) = cookie_token {
-        return device_auth::verify_device_credential(raw_cookie, shared, true)
-            .ok_or(AccessDenied::UnauthorizedInvalidCookie);
+        return match device_auth::verify_device_credential(raw_cookie, shared, true, lookup) {
+            device_auth::DeviceVerdict::Active(principal) => Ok(principal),
+            device_auth::DeviceVerdict::Rejected => Err(AccessDenied::UnauthorizedInvalidCookie),
+            device_auth::DeviceVerdict::Unavailable => Err(AccessDenied::Unauthorized),
+        };
     }
     ((named && owners_own_request(peer, shared))
         || open_network_request(peer, host, origin, shared.port, &shared.open))
@@ -1667,6 +1678,26 @@ fn busy_answer(err: ipc::PoolError) -> answers::Answer {
     }
 }
 
+/// `GET /api/stream`, its principal resolved against the store itself. Every
+/// other request is over once it is answered, so the few seconds a device's
+/// verification is cached bound what a revoked device still gets. A stream
+/// goes on receiving events for as long as its window lasts, so it is
+/// admitted only on the store's own answer: a device revoked by another
+/// process (the CLI, a second server), which this process's cache has not
+/// heard of, is refused as its stream opens or reconnects, and dropped from
+/// the cache.
+fn admit_stream(request: Request, query: &str, shared: &Shared) -> Result<(), String> {
+    match access(
+        &request,
+        query,
+        shared,
+        device_auth::DeviceLookup::Authoritative,
+    ) {
+        Ok(principal) => stream::stream(request, query, &principal, shared),
+        Err(reason) => refuse(request, reason),
+    }
+}
+
 fn handle_api_request(
     request: Request,
     path: &str,
@@ -1677,7 +1708,7 @@ fn handle_api_request(
     if path == "/api/auth/logout" {
         return device_auth::handle_logout(request, query, shared).map(|()| None);
     }
-    let access = match access(&request, query, shared) {
+    let access = match access(&request, query, shared, device_auth::DeviceLookup::Cached) {
         Ok(principal) => principal,
         Err(reason) => return refuse(request, reason).map(|()| None),
     };
@@ -1731,7 +1762,7 @@ fn handle_api_request(
             return moved(request, id, "reassign", &access, shared).map(|()| None);
         }
         "/api/master/message" => return master_message(request, &access, shared).map(|()| None),
-        "/api/stream" => return stream::stream(request, query, &access, shared).map(|()| None),
+        "/api/stream" => return admit_stream(request, query, shared).map(|()| None),
         "/api/approvals/<session_id>/act" => {
             return approvals::act(request, id, &access, shared).map(|()| None);
         }
@@ -1779,7 +1810,10 @@ fn handle(request: Request, shared: &Shared) -> Result<(), String> {
         request
     } else {
         if !matches!(request.method(), Method::Get | Method::Head)
-            && matches!(access(&request, query, shared), Ok(ref p) if !p.can_mutate())
+            && matches!(
+                access(&request, query, shared, device_auth::DeviceLookup::Cached),
+                Ok(ref p) if !p.can_mutate()
+            )
         {
             return refuse_readonly_mutation(request);
         }
@@ -15296,37 +15330,64 @@ mod tests {
         );
     }
 
+    /// A server over `devices` as its device store (`None`: it has no store
+    /// to ask), no database behind it, and the admin token `master-secret`.
+    struct DeviceAuthServer {
+        server: Arc<tiny_http::Server>,
+        port: u16,
+        serving: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DeviceAuthServer {
+        fn start(devices: Option<Arc<super::device_auth::TestDeviceStore>>) -> Self {
+            let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
+            let port = server.server_addr().to_ip().expect("ip").port();
+            let shared = Arc::new(Shared {
+                web: std::env::temp_dir(),
+                token: Some("master-secret".to_string()),
+                port: Some(port),
+                hosts: server_hosts("127.0.0.1:0", port),
+                open: Vec::new(),
+                pools: Ok(None),
+                agent_socket: None,
+                local_open: false,
+                herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+                device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+                test_devices: devices,
+            });
+            let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
+            let srv_loop = Arc::clone(&server);
+            let serving = std::thread::spawn(move || {
+                let _ = super::serve_requests_with_queue(
+                    &srv_loop,
+                    &shared,
+                    MAX_IN_FLIGHT,
+                    super::MAX_REQUEST_QUEUE,
+                    &streams,
+                );
+            });
+            Self {
+                server,
+                port,
+                serving: Some(serving),
+            }
+        }
+    }
+
+    impl Drop for DeviceAuthServer {
+        fn drop(&mut self) {
+            self.server.unblock();
+            if let Some(serving) = self.serving.take() {
+                let _ = serving.join();
+            }
+        }
+    }
+
     #[test]
     fn persistent_device_cookie_authorizes_master_message_enforces_csrf_and_revokes_cleanly() {
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
-        let port = server.server_addr().to_ip().expect("ip").port();
-        let test_devices = Arc::new(super::device_auth::TestDeviceStore::new());
-        let shared = Arc::new(Shared {
-            web: std::env::temp_dir(),
-            token: Some("master-secret".to_string()),
-            port: Some(port),
-            hosts: server_hosts("127.0.0.1:0", port),
-            open: Vec::new(),
-            pools: Ok(None),
-            agent_socket: None,
-            local_open: false,
-            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
-            device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
-            test_devices: Some(Arc::clone(&test_devices)),
-        });
-        let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
-        let srv_loop = Arc::clone(&server);
-        let srv_shared = Arc::clone(&shared);
-        let srv_streams = Arc::clone(&streams);
-        let handle = std::thread::spawn(move || {
-            super::serve_requests_with_queue(
-                &srv_loop,
-                &srv_shared,
-                MAX_IN_FLIGHT,
-                super::MAX_REQUEST_QUEUE,
-                &srv_streams,
-            )
-        });
+        let serving =
+            DeviceAuthServer::start(Some(Arc::new(super::device_auth::TestDeviceStore::new())));
+        let port = serving.port;
 
         let (op_id, op_tok) = bind_operator_device_and_check_cookie(port);
 
@@ -15370,8 +15431,115 @@ mod tests {
             head.contains("Max-Age=0"),
             "logout must clear cookie: {head}"
         );
+    }
 
-        server.unblock();
-        let _ = handle.join();
+    /// `GET /api/stream` as the device of `credential` (a request header
+    /// line), with a cursor no stream takes: an admitted stream answers 400
+    /// for the cursor and ends, a refused one answers 401 before reading it.
+    /// So admission is seen without a database to stream from.
+    fn open_stream_as(port: u16, credential: &str, cursor: &str) -> (u16, String) {
+        let (status, head, _) = send_raw_http(
+            port,
+            &format!(
+                "GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n{credential}\r\n{cursor}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        (status, head)
+    }
+
+    /// B3: a stream is admitted on the store's own answer. A device revoked
+    /// where this process does not see it (the CLI, a second server) is still
+    /// in this process's cache, and an ordinary request is answered from
+    /// there for the few seconds the entry lives. A stream is not: opening
+    /// or reconnecting one is refused at once, and that refusal drops the
+    /// cache entry, so the next ordinary request is refused too.
+    #[test]
+    fn a_stream_is_admitted_on_the_stores_answer_not_the_cache() {
+        const BAD_CURSOR: &str = "Last-Event-ID: not-a-cursor";
+        let session = |port: u16, credential: &str| -> u16 {
+            send_raw_http(
+                port,
+                &format!(
+                    "GET /api/auth/session HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n{credential}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .0
+        };
+        for by_cookie in [true, false] {
+            let devices = Arc::new(super::device_auth::TestDeviceStore::new());
+            let serving = DeviceAuthServer::start(Some(Arc::clone(&devices)));
+            let port = serving.port;
+            let (device_id, token) = bind_operator_device_and_check_cookie(port);
+            let credential = if by_cookie {
+                format!("Cookie: spawn_device_token={token}")
+            } else {
+                format!("Authorization: Bearer {token}")
+            };
+
+            // An active device is admitted, and is in the cache from here on.
+            let cached_from = std::time::Instant::now();
+            assert_eq!(session(port, &credential), 200);
+            let (admitted, _) = open_stream_as(port, &credential, BAD_CURSOR);
+            assert_eq!(admitted, 400, "an active device's stream is admitted");
+
+            // Revoked behind this process's back: nothing clears its cache.
+            devices.revoke(&device_id).expect("revoke in the store");
+            let from_cache = session(port, &credential);
+            if cached_from.elapsed() < super::device_auth::VERIFY_CACHE_TTL {
+                assert_eq!(
+                    from_cache, 200,
+                    "an ordinary request is still answered from the cache"
+                );
+            }
+
+            // The stream is refused at once, opening or reconnecting.
+            for cursor in [BAD_CURSOR, "Last-Event-ID: 5"] {
+                let (refused, head) = open_stream_as(port, &credential, cursor);
+                assert_eq!(refused, 401, "a revoked device's stream ({cursor}): {head}");
+                assert_eq!(
+                    head.contains("Max-Age=0"),
+                    by_cookie,
+                    "the refused cookie is cleared: {head}"
+                );
+            }
+            // And the refusal dropped the stale entry.
+            assert_eq!(
+                session(port, &credential),
+                401,
+                "nothing is answered from the cache after the stream's refusal"
+            );
+        }
+    }
+
+    /// A device cookie the store could not be asked about is refused and
+    /// kept: only a cookie the store has refused is cleared. A store that is
+    /// down for a moment must not sign every browser out for good.
+    #[test]
+    fn a_device_cookie_is_kept_when_the_store_gives_no_answer() {
+        let serving = DeviceAuthServer::start(None);
+        let (_, token, _) = super::auth_token::mint_device_token().expect("a device token");
+        for path in ["/api/auth/session", "/api/stream"] {
+            let (status, head, _) = send_raw_http(
+                serving.port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nCookie: spawn_device_token={}\r\nConnection: close\r\n\r\n",
+                    &*token
+                ),
+            );
+            assert_eq!(status, 401, "{path}: {head}");
+            assert!(
+                !head.to_ascii_lowercase().contains("set-cookie"),
+                "{path}: the cookie is kept: {head}"
+            );
+            // A cookie that is no device token is refused by its shape alone.
+            let (status, head, _) = send_raw_http(
+                serving.port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nCookie: spawn_device_token=sd1.stale.bad\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert_eq!(status, 401, "{path}: {head}");
+            assert!(head.contains("Max-Age=0"), "{path}: cleared: {head}");
+        }
     }
 }

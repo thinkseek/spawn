@@ -1,7 +1,8 @@
 //! PostgreSQL contract tests for persistent device tokens (`spawn_device_tokens`),
 //! verifying privilege separation (no restricted login selects raw hashes, on
 //! the first apply of the schema or on a later one), verification, the
-//! last-seen throttle, listing, renaming, and idempotent revocation.
+//! last-seen throttle (one verification after another, and several at once),
+//! listing, renaming, and idempotent revocation.
 
 use postgres::error::SqlState;
 use spawn_postgres::{
@@ -231,4 +232,89 @@ fn verifying_moves_last_seen_at_most_once_a_minute() {
         .expect("active");
     assert!(verified.last_seen_at_ms >= stale + 60_000);
     assert_eq!(stored(&schema), verified.last_seen_at_ms);
+}
+
+/// Two verifications of one stale device at the same moment write once. The
+/// first holds its write open; the second has read the stale row and waits
+/// for that row; when the first commits, the second finds the row fresh and
+/// writes nothing. Without the minute in the UPDATE itself it would write
+/// again.
+#[test]
+fn verifications_racing_for_a_stale_device_write_last_seen_once() {
+    let (_owner, schema) = store("device_tokens_last_seen_race");
+    let human = login_store(&schema, "spawn_human");
+    let hash_hex = "d".repeat(64);
+    let created = human
+        .human_create_device_token(&CreateDeviceTokenParams {
+            id: "dev_00000000000000d1",
+            label: "Race",
+            role: DeviceTokenRole::Operator,
+            token_hash: &hash_hex,
+            user_agent: None,
+        })
+        .expect("create device token");
+    let mut owner = admin(&schema);
+    owner
+        .execute(
+            "update spawn_device_tokens set last_seen_at_ms = last_seen_at_ms - 120000
+              where id = $1",
+            &[&created.id],
+        )
+        .expect("age the row past a minute");
+    let verify = "select (spawn_verify_device_token($1) ->> 'last_seen_at_ms')::bigint";
+
+    let mut first = owner
+        .transaction()
+        .expect("the first verification's transaction");
+    let first_seen: i64 = first
+        .query_one(verify, &[&hash_hex])
+        .expect("the first verification")
+        .get(0);
+
+    let mut second = as_login(&schema, "spawn_reader");
+    let second_pid: i32 = second
+        .query_one("select pg_backend_pid()", &[])
+        .expect("the second connection's backend")
+        .get(0);
+    let second_hash = hash_hex.clone();
+    let racing = std::thread::spawn(move || -> i64 {
+        second
+            .query_one(verify, &[&second_hash])
+            .expect("the second verification")
+            .get(0)
+    });
+    let mut watcher = admin(&schema);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: bool = watcher
+            .query_one(
+                "select exists (select from pg_locks where pid = $1 and not granted)",
+                &[&second_pid],
+            )
+            .expect("the second verification's locks")
+            .get(0);
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second verification never waited for the first one's row"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    first.commit().expect("the first verification commits");
+    let second_seen = racing.join().expect("the second verification's thread");
+
+    let stored: i64 = watcher
+        .query_one(
+            "select last_seen_at_ms from spawn_device_tokens where id = $1",
+            &[&created.id],
+        )
+        .expect("the row")
+        .get(0);
+    assert_eq!(stored, first_seen, "the first verification's write stands");
+    assert!(
+        second_seen <= first_seen,
+        "the second verification wrote nothing and reports no later time"
+    );
 }

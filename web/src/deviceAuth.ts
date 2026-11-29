@@ -63,9 +63,19 @@ export type CookieBindResult =
   | { kind: "bound"; device: DeviceTokenRecord }
   /** The server set it, the browser did not send it back (cookies blocked,
    * a `Secure` cookie on a plain-http page): the caller's own credential is
-   * all this browser has. */
-  | { kind: "cookie_not_kept"; device: DeviceTokenRecord }
+   * all this browser has. `left_active` is null when nothing was left
+   * behind: the device was the caller's own, or it was minted for this
+   * browser and revoked again. */
+  | { kind: "cookie_not_kept"; device: DeviceTokenRecord; left_active: RevokeFailure | null }
   | { kind: "refused"; status: number; message: string; code?: string };
+
+/** Why the device minted for a cookie the browser dropped is still active:
+ * the server's answer to revoking it. No one holds that device's secret, and
+ * it stays in the device list until it is revoked there. */
+export interface RevokeFailure {
+  status: number;
+  message: string;
+}
 
 export interface LogoutDeviceRequest {
   revoke_current?: boolean;
@@ -376,6 +386,17 @@ export function bindDeviceWithFetch(
   );
 }
 
+/** The warning for a device left active by a cookie bind that did not hold,
+ * or null when there is none to give. It names the device and the server's
+ * answer, and no credential: the device's secret was only ever in the
+ * cookie. */
+export function cookieBindWarning(result: CookieBindResult): string | null {
+  if (result.kind !== "cookie_not_kept" || result.left_active === null) return null;
+  const { device, left_active: failure } = result;
+  const answer = failure.status > 0 ? `HTTP ${failure.status}: ${failure.message}` : failure.message;
+  return `device ${device.id} (${device.label}) was made for a cookie this browser did not keep and could not be revoked (${answer}); it is still active, revoke it in the device list`;
+}
+
 /** Whether the browser sends the device cookie of `deviceId` back: the
  * session read with no `Authorization` header answers as that device, by
  * its cookie. */
@@ -398,7 +419,9 @@ async function deviceCookieIsSent(
  * ([`deviceCookieIsSent`]). When it is not sent, a device minted for this
  * browser is held by no one (its secret was in that cookie alone) and is
  * revoked at once as the caller; a device the caller already was
- * (`reused`) is the caller's own credential and stays. */
+ * (`reused`) is the caller's own credential and stays. A revoke that fails
+ * is reported (`left_active`), never dropped: the caller's saved token
+ * stays either way. */
 export async function bindDeviceCookieWithFetch(
   fetcher: DeviceAuthFetch,
   body: DeviceCookieRequest,
@@ -414,8 +437,13 @@ export async function bindDeviceCookieWithFetch(
   if (cookieSet && (await deviceCookieIsSent(fetcher, device.id, signal))) {
     return { kind: "bound", device };
   }
-  if (!reused) await revokeDeviceWithFetch(fetcher, device.id, headers, signal);
-  return { kind: "cookie_not_kept", device };
+  if (reused) return { kind: "cookie_not_kept", device, left_active: null };
+  const revoked = await revokeDeviceWithFetch(fetcher, device.id, headers, signal);
+  return {
+    kind: "cookie_not_kept",
+    device,
+    left_active: revoked.ok ? null : { status: revoked.status, message: revoked.message },
+  };
 }
 
 export function logoutDeviceWithFetch(

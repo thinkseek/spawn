@@ -16,9 +16,11 @@ use spawn_core::id::{AgentId, SessionId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{ConnectOptions, PostgresStore};
 
-use super::super::auth_token::{AuthPrincipal, current_epoch_ms};
+use super::super::auth_token::{
+    AuthPrincipal, DEVICE_STREAM_WINDOW, StreamDeadline, current_epoch_ms,
+};
 use super::{
-    Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up, cursor, listen, resync,
+    Clocks, Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up, cursor, listen, resync,
     serve_stream, sse_word, stream_window,
 };
 
@@ -243,7 +245,7 @@ fn a_whole_stream_over_http_replays_keeps_alive_and_goes_on_live() {
             serve_stream(
                 request,
                 &format!("after_event_id={first}"),
-                &AuthPrincipal::LocalOwner,
+                StreamDeadline::Unbounded,
                 &hub,
                 &*open,
                 Duration::from_millis(200),
@@ -415,7 +417,7 @@ fn after_an_idle_hub_a_new_stream_gets_its_first_live_event_every_round() {
                 serve_stream(
                     request,
                     "",
-                    &AuthPrincipal::LocalOwner,
+                    StreamDeadline::Unbounded,
                     &hub,
                     &*open,
                     Duration::from_millis(200),
@@ -518,7 +520,7 @@ fn a_stream_with_after_replays_the_events_after_it() {
             serve_stream(
                 request,
                 &query,
-                &AuthPrincipal::LocalOwner,
+                StreamDeadline::Unbounded,
                 &hub,
                 &*open,
                 Duration::from_millis(200),
@@ -597,7 +599,7 @@ fn churn_server(
                 let outcome = serve_stream(
                     request,
                     &query,
-                    &AuthPrincipal::LocalOwner,
+                    StreamDeadline::Unbounded,
                     &hub,
                     &*open,
                     super::KEEPALIVE,
@@ -740,7 +742,7 @@ fn a_quiet_stream_probes_between_keepalives() {
             serve_stream(
                 request,
                 "",
-                &AuthPrincipal::LocalOwner,
+                StreamDeadline::Unbounded,
                 &hub,
                 &*open,
                 keepalive,
@@ -781,27 +783,105 @@ fn a_quiet_stream_probes_between_keepalives() {
 
 #[test]
 fn stream_window_enforces_exact_deadline_bounds() {
-    assert_eq!(stream_window(None, Some(1_000)), StreamWindow::Unbounded);
-    assert_eq!(stream_window(None, None), StreamWindow::Unbounded);
+    let at = |wall_ms: Option<i64>| Clocks {
+        monotonic: Instant::now(),
+        wall_ms,
+    };
+    let viewer = |expires_at_ms: i64| StreamDeadline::WallClock { expires_at_ms };
     assert_eq!(
-        stream_window(Some(2_000), Some(1_500)),
+        stream_window(StreamDeadline::Unbounded, at(Some(1_000))),
+        StreamWindow::Unbounded
+    );
+    assert_eq!(
+        stream_window(StreamDeadline::Unbounded, at(None)),
+        StreamWindow::Unbounded
+    );
+    assert_eq!(
+        stream_window(viewer(2_000), at(Some(1_500))),
         StreamWindow::Remaining(Duration::from_millis(500))
     );
     assert_eq!(
-        stream_window(Some(2_000), Some(2_000)),
+        stream_window(viewer(2_000), at(Some(2_000))),
         StreamWindow::Expired
     );
     assert_eq!(
-        stream_window(Some(2_000), Some(2_500)),
+        stream_window(viewer(2_000), at(Some(2_500))),
         StreamWindow::Expired
     );
-    assert_eq!(stream_window(Some(2_000), None), StreamWindow::Expired);
+    assert_eq!(
+        stream_window(viewer(2_000), at(None)),
+        StreamWindow::Expired
+    );
 }
 
-fn run_viewer_stream_once(
+/// B3: a device's window is read on the monotonic clock alone. Whatever the
+/// time of day says (set back a year, set forward a year, unreadable), the
+/// stream has exactly what is left of its five minutes, and nothing once
+/// they have passed.
+#[test]
+fn a_device_stream_window_ignores_the_time_of_day() {
+    const YEAR_MS: i64 = 365 * 24 * 3_600 * 1_000;
+    let opened = Instant::now();
+    let opened_wall_ms = current_epoch_ms().expect("clock");
+    let walls = [
+        Some(opened_wall_ms),
+        Some(opened_wall_ms - YEAR_MS),
+        Some(opened_wall_ms + YEAR_MS),
+        Some(i64::MIN),
+        Some(i64::MAX),
+        None,
+    ];
+    for device in [
+        AuthPrincipal::DeviceOperator {
+            device_id: "dev_0123456789abcdef".to_string(),
+            label: "iPad".to_string(),
+            via_cookie: true,
+        },
+        AuthPrincipal::DeviceViewer {
+            device_id: "dev_fedcba9876543210".to_string(),
+            label: "Display".to_string(),
+            via_cookie: false,
+        },
+    ] {
+        let deadline = device.stream_deadline(opened);
+        for wall_ms in walls {
+            let after = |elapsed: Duration| {
+                stream_window(
+                    deadline,
+                    Clocks {
+                        monotonic: opened + elapsed,
+                        wall_ms,
+                    },
+                )
+            };
+            assert_eq!(
+                after(Duration::ZERO),
+                StreamWindow::Remaining(DEVICE_STREAM_WINDOW),
+                "as it opens, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW.saturating_sub(Duration::from_secs(1))),
+                StreamWindow::Remaining(Duration::from_secs(1)),
+                "a second before the end, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW),
+                StreamWindow::Expired,
+                "at the end, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW + Duration::from_hours(1)),
+                StreamWindow::Expired,
+                "an hour past the end, the time of day {wall_ms:?}"
+            );
+        }
+    }
+}
+
+fn run_bounded_stream_once(
     hub: &Arc<Hub>,
     open: &Opener,
-    expires_at_ms: i64,
+    deadline: StreamDeadline,
     connection_close: bool,
 ) -> (
     std::net::TcpStream,
@@ -813,14 +893,7 @@ fn run_viewer_stream_once(
         let (hub, open) = (Arc::clone(hub), Arc::clone(open));
         std::thread::spawn(move || {
             let request = server.recv().expect("a request");
-            serve_stream(
-                request,
-                "",
-                &AuthPrincipal::ReadOnlyViewer { expires_at_ms },
-                &hub,
-                &*open,
-                super::KEEPALIVE,
-            )
+            serve_stream(request, "", deadline, &hub, &*open, super::KEEPALIVE)
         })
     };
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -842,6 +915,15 @@ fn run_viewer_stream_once(
 
 #[test]
 fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
+    let run_viewer_stream_once =
+        |hub: &Arc<Hub>, open: &Opener, expires_at_ms: i64, connection_close: bool| {
+            run_bounded_stream_once(
+                hub,
+                open,
+                StreamDeadline::WallClock { expires_at_ms },
+                connection_close,
+            )
+        };
     let (_schema, store, open) = reader_schema("stream_viewer_expiry");
     let first = append(&store, 1);
     let hub = Arc::new(Hub::new(64));
@@ -892,5 +974,50 @@ fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
     }));
     assert!(!close_rest.contains("after_expiry"), "{close_rest}");
     assert!(!ka_rest.contains("after_expiry"), "{ka_rest}");
+    assert_eq!(hub.subscribers(), 0);
+}
+
+/// B3, on a live stream: one bounded on the monotonic clock is refused when
+/// its window is already over, and otherwise closes cleanly when the window
+/// ends, an idle one too, and sends nothing afterwards.
+#[test]
+fn a_monotonic_stream_closes_at_its_deadline_even_when_idle() {
+    let (_schema, store, open) = reader_schema("stream_monotonic_deadline");
+    let first = append(&store, 1);
+    let hub = Arc::new(Hub::new(64));
+
+    let over = StreamDeadline::Monotonic {
+        closes_at: Instant::now(),
+    };
+    let (mut rejected, rejected_serving) = run_bounded_stream_once(&hub, &open, over, true);
+    let mut rejected_raw = String::new();
+    rejected.read_to_string(&mut rejected_raw).expect("eof");
+    assert!(rejected_raw.starts_with("HTTP/1.1 401 "), "{rejected_raw}");
+    rejected_serving.join().expect("joined").expect("no error");
+    assert_eq!(hub.subscribers(), 0);
+
+    let window = Duration::from_millis(1_200);
+    let opened = Instant::now();
+    let closing = StreamDeadline::Monotonic {
+        closes_at: opened + window,
+    };
+    let (mut client, serving) = run_bounded_stream_once(&hub, &open, closing, true);
+    let mut seen = String::new();
+    read_to(&mut client, &mut seen, "event: ready\n");
+    let mut rest = String::new();
+    client.read_to_string(&mut rest).expect("clean TCP EOF");
+    assert!(rest.ends_with("0\r\n\r\n"), "{rest:?}");
+    assert!(
+        opened.elapsed() >= window,
+        "closed {:?} after it opened, before its window of {window:?} ended",
+        opened.elapsed()
+    );
+    serving.join().expect("joined").expect("no error");
+    hub.publish(&Arc::new(Frame {
+        id: Some(first + 1),
+        event: "tool.started".to_string(),
+        data: "{\"after_deadline\":true}".to_string(),
+    }));
+    assert!(!rest.contains("after_deadline"), "{rest}");
     assert_eq!(hub.subscribers(), 0);
 }
