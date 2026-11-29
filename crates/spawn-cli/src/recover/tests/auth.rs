@@ -1,0 +1,316 @@
+#![cfg(test)]
+
+use super::super::config::Config;
+use super::super::credentials::Credentials;
+use super::super::plan::{
+    AuthRetry, PlannedCommand, RevivalEnv, RevivalPlan, auth_retry_action, plan_auth_retry,
+};
+use super::super::records::{Interrupted, RecordedSchedule, RecoverySchedule, Sent, SentOutcome};
+use super::super::schedule::{auth_retry_due, resume_due};
+use super::super::{Cause, RESUME_ATTEMPTS};
+use serde_json::Value;
+use spawn_core::command::CommandAction;
+use spawn_core::event::ENGINE;
+
+/// An expired login's periodic retry types only into a live execution;
+/// native-session and failed-resume bounds apply only once it has ended.
+#[test]
+fn a_live_model_auth_retry_is_an_input() {
+    for native_bound in [false, true] {
+        for failed_resumes in [0, RESUME_ATTEMPTS] {
+            assert_eq!(
+                auth_retry_action(true, native_bound, failed_resumes),
+                AuthRetry::Input
+            );
+        }
+    }
+}
+
+/// A stopped execution with a native session is resumed, rather than
+/// sent input that its supervisor must reject, until the resumes are spent.
+#[test]
+fn a_stopped_resumable_model_auth_retry_is_a_resume() {
+    for failed_resumes in 0..RESUME_ATTEMPTS {
+        assert_eq!(
+            auth_retry_action(false, true, failed_resumes),
+            AuthRetry::Resume,
+            "{failed_resumes} failed resumes"
+        );
+    }
+}
+
+/// With no native session to resume, or after the usual resume bound, an
+/// expired login's stopped execution follows the handoff path instead.
+#[test]
+fn a_stopped_non_resumable_model_auth_retry_hands_off() {
+    for failed_resumes in 0..=RESUME_ATTEMPTS {
+        assert_eq!(
+            auth_retry_action(false, false, failed_resumes),
+            AuthRetry::Handoff,
+            "no native session, {failed_resumes} failed resumes"
+        );
+    }
+    assert_eq!(
+        auth_retry_action(false, true, RESUME_ATTEMPTS),
+        AuthRetry::Handoff
+    );
+}
+
+fn assert_start_action(
+    planned: PlannedCommand,
+    expected_key: &str,
+    expected_prompt: &str,
+    expected_charter: Option<&str>,
+) {
+    assert_eq!(planned.key, expected_key);
+    match planned.action {
+        CommandAction::Start {
+            engine,
+            prompt,
+            parent_session_id,
+            from,
+            model,
+            charter,
+            model_label: None,
+        } => {
+            assert_eq!(engine, ENGINE);
+            assert_eq!(prompt, expected_prompt);
+            assert_eq!(parent_session_id, None);
+            assert_eq!(from, None);
+            assert_eq!(model, None);
+            assert_eq!(charter.as_deref(), expected_charter);
+        }
+        other => panic!("expected CommandAction::Start for {expected_key}, got {other:?}"),
+    }
+}
+
+fn auth_wait_interrupted() -> Interrupted {
+    Interrupted {
+        event_id: 1,
+        at_ms: 1_000,
+        cause: Cause::ModelAuth,
+        schedule: RecordedSchedule::Explicit(RecoverySchedule::Wait { due_ms: 1_801_000 }),
+        attempt: 1,
+        fact_event_id: 0,
+        evidence: Value::Null,
+    }
+}
+
+/// A failed `Start` from `AuthRetry::Handoff` with no native session must
+/// wait its resume backoff and then retry under `-r1` as `CommandAction::Start`
+/// (preserving the handoff prompt and charter), never `CommandAction::Resume`.
+#[test]
+fn a_failed_model_auth_handoff_without_native_session_retries_as_start() {
+    let config = Config::default();
+    let last = auth_wait_interrupted();
+    let commands = vec![Sent {
+        key: "recover-exec_7-1".to_string(),
+        created_at_ms: 1_801_000,
+        outcome: SentOutcome::Failed {
+            finished_at_ms: 1_802_000,
+        },
+    }];
+    let expected_due = resume_due(config.resume_backoff, 1, Some(1_802_000), 1_810_000);
+
+    let early_env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &commands,
+        config: &config,
+        now_ms: expected_due - 1,
+        live: false,
+    };
+    assert!(matches!(
+        plan_auth_retry(&early_env, &last, false, 0, || {
+            ("handoff prompt".to_string(), Some("charter-1".to_string()))
+        }),
+        RevivalPlan::HoldUntil(due) if due == expected_due
+    ));
+
+    let due_env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &commands,
+        config: &config,
+        now_ms: expected_due,
+        live: false,
+    };
+    match plan_auth_retry(&due_env, &last, false, 0, || {
+        ("handoff prompt".to_string(), Some("charter-1".to_string()))
+    }) {
+        RevivalPlan::Submit(planned) => assert_start_action(
+            *planned,
+            "recover-exec_7-1-r1",
+            "handoff prompt",
+            Some("charter-1"),
+        ),
+        other => panic!("failed handoff start should emit -r1 once due, got {other:?}"),
+    }
+}
+
+/// A failed `Start` from `AuthRetry::Handoff` after resumes were already spent
+/// must also retry as `CommandAction::Start`, never returning to the unrecoverable
+/// native session with `CommandAction::Resume`.
+#[test]
+fn a_failed_model_auth_handoff_after_spent_resumes_retries_as_start() {
+    let config = Config::default();
+    let last = auth_wait_interrupted();
+    let commands = vec![Sent {
+        key: "recover-exec_7-1".to_string(),
+        created_at_ms: 1_801_000,
+        outcome: SentOutcome::Failed {
+            finished_at_ms: 1_802_000,
+        },
+    }];
+    let expected_due = resume_due(config.resume_backoff, 1, Some(1_802_000), 1_802_000);
+    let env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &commands,
+        config: &config,
+        now_ms: expected_due,
+        live: false,
+    };
+    match plan_auth_retry(&env, &last, true, RESUME_ATTEMPTS, || {
+        (
+            "spent-resumes handoff".to_string(),
+            Some("charter-2".to_string()),
+        )
+    }) {
+        RevivalPlan::Submit(planned) => assert_start_action(
+            *planned,
+            "recover-exec_7-1-r1",
+            "spent-resumes handoff",
+            Some("charter-2"),
+        ),
+        other => panic!("spent-resumes failed handoff start should emit -r1, got {other:?}"),
+    }
+}
+
+/// While `-r1` is still in flight or already succeeded, no `-r2` is emitted;
+/// once `-r1` also fails, `-r2` backs off from `-r1` and emits `Start`.
+#[test]
+fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_r2_as_start() {
+    let config = Config::default();
+    let last = auth_wait_interrupted();
+    let base_failed = Sent {
+        key: "recover-exec_7-1".to_string(),
+        created_at_ms: 1_801_000,
+        outcome: SentOutcome::Failed {
+            finished_at_ms: 1_802_000,
+        },
+    };
+    for outcome in [
+        SentOutcome::Pending,
+        SentOutcome::Cancelled {
+            finished_at_ms: 1_825_000,
+        },
+        SentOutcome::Succeeded {
+            finished_at_ms: 1_825_000,
+        },
+    ] {
+        let commands = vec![
+            base_failed.clone(),
+            Sent {
+                key: "recover-exec_7-1-r1".to_string(),
+                created_at_ms: 1_822_000,
+                outcome,
+            },
+        ];
+        let env = RevivalEnv {
+            execution_id: "exec_7",
+            commands: &commands,
+            config: &config,
+            now_ms: 2_000_000,
+            live: false,
+        };
+        assert!(
+            matches!(
+                plan_auth_retry(&env, &last, false, 0, || { ("unused".to_string(), None) }),
+                RevivalPlan::Idle
+            ),
+            "retry outcome {outcome:?} must not emit -r2"
+        );
+    }
+
+    let failed_r1 = vec![
+        base_failed,
+        Sent {
+            key: "recover-exec_7-1-r1".to_string(),
+            created_at_ms: 1_822_000,
+            outcome: SentOutcome::Failed {
+                finished_at_ms: 1_825_000,
+            },
+        },
+    ];
+    let due_r2 = resume_due(config.resume_backoff, 2, Some(1_825_000), 1_825_000);
+    let early_env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &failed_r1,
+        config: &config,
+        now_ms: due_r2 - 1,
+        live: false,
+    };
+    assert!(matches!(
+        plan_auth_retry(&early_env, &last, false, 0, || {
+            ("second retry".to_string(), Some("charter-3".to_string()))
+        }),
+        RevivalPlan::HoldUntil(due) if due == due_r2
+    ));
+
+    let due_env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &failed_r1,
+        config: &config,
+        now_ms: due_r2,
+        live: false,
+    };
+    match plan_auth_retry(&due_env, &last, false, 0, || {
+        ("second retry".to_string(), Some("charter-3".to_string()))
+    }) {
+        RevivalPlan::Submit(planned) => assert_start_action(
+            *planned,
+            "recover-exec_7-1-r2",
+            "second retry",
+            Some("charter-3"),
+        ),
+        other => panic!("failed -r1 should schedule -r2, got {other:?}"),
+    }
+}
+
+/// An expired login is retried only on its slow schedule — never while
+/// the credentials file is unchanged — and a changed file is the clear.
+#[test]
+fn a_login_waits_for_the_credentials_to_change_or_the_slow_retry() {
+    let config = Config::default();
+    // The first retry waits the slow interval from the interruption, and
+    // each later one the same interval from the last attempt.
+    assert_eq!(
+        auth_retry_due(&config, 1_000, None),
+        1_000 + config.auth_retry
+    );
+    assert_eq!(
+        auth_retry_due(&config, 1_000, Some(9_000)),
+        9_000 + config.auth_retry
+    );
+    assert!(auth_retry_due(&config, 1_000, Some(9_000)) > 9_000);
+    // The credentials file as the loop read it: unchanged is no
+    // observation, a renewed one is.
+    let path = std::env::temp_dir().join(format!(
+        "spawn-recover-credentials-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos())
+    ));
+    let text = path.to_string_lossy().into_owned();
+    std::fs::write(&path, b"{}").expect("write the credentials");
+    let before = Credentials::read(&text).expect("read them");
+    assert_eq!(
+        Credentials::read(&text).as_ref(),
+        Some(&before),
+        "an unchanged credentials file is no observation"
+    );
+    std::fs::write(&path, b"{\"claudeAiOauth\":{\"accessToken\":\"new\"}}").expect("renew them");
+    let renewed = Credentials::read(&text).expect("read the new one");
+    assert_ne!(before, renewed, "a renewed file clears the wait");
+    assert_eq!(renewed.path, text);
+    let _ = std::fs::remove_file(&path);
+}
