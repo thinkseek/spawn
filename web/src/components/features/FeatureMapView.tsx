@@ -1,5 +1,7 @@
 import {
   ArrowUpRight,
+  ChevronDown,
+  DatabaseZap,
   ExternalLink,
   FileSearch,
   GitBranch,
@@ -8,7 +10,7 @@ import {
   OctagonAlert,
   UserRoundX,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 
 import { usePoll } from "../../api";
 import { clockTime, relativeTime } from "../../format";
@@ -17,22 +19,33 @@ import type {
   Feature,
   FeatureDeploy,
   FeatureLanding,
+  FeatureLocale,
   FeatureMission,
   FeatureSource,
+  FeatureState,
   FeatureTask,
 } from "../../features";
 import {
+  STATES,
+  STATE_INFO,
   backlogExplanation,
+  backlogModeNote,
   blockerText,
   deployNote,
+  featureSummary,
+  featureTitle,
   gapText,
   groupByState,
   isExternal,
   landingLabel,
+  missionAlertCount,
+  missionText,
   newestVerification,
   objectiveName,
   ownerText,
   sourceLabel,
+  stateBlurb,
+  stateLabel,
   verificationNote,
 } from "../../features";
 import type { FeatureTruthResponse } from "../../featureCoverage";
@@ -50,6 +63,7 @@ import {
   buildFeatureMindMapTree,
   buildFileIndex,
   buildRelationIndex,
+  mindMapEscapeAction,
   validateFeatureGraph,
 } from "../../featuresGraph";
 import { Card, FOCUS_RING, LiveStatus, PageHeader, chip, cx, tr, useLocale } from "../ui";
@@ -80,6 +94,7 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [truthData, setTruthData] = useState<FeatureTruthResponse | null>(null);
+  const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
 
   const data = poll.data;
   const mission =
@@ -131,6 +146,35 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
   }, []);
 
   const selectedNode = selectedNodeId && tree ? (tree.nodes[selectedNodeId] ?? null) : null;
+  const fullscreen = mindMapFullscreen && viewMode === "mindmap";
+  const inspectorOpen = selectedNode !== null;
+
+  // Fullscreen belongs to the mind map only: any other view leaves it.
+  useEffect(() => {
+    if (viewMode !== "mindmap") setMindMapFullscreen(false);
+  }, [viewMode]);
+
+  // `Esc` closes the floating inspector, then leaves fullscreen, unless another
+  // layer (an open modal, an input that consumed it) already handled the key.
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const action = mindMapEscapeAction({
+        fullscreen,
+        inspectorOpen,
+        handledElsewhere:
+          event.defaultPrevented ||
+          document.querySelector('[aria-modal="true"]') !== null,
+      });
+      if (action === "none") return;
+      event.preventDefault();
+      if (action === "close_inspector") setSelectedNodeId(null);
+      else setMindMapFullscreen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [fullscreen, inspectorOpen]);
   const focusFeatureId = selectedNode?.feature?.id ?? null;
   const activeSpine = useMemo(
     () => (mission ? buildActiveSpineModel(mission, relationIndex, focusFeatureId) : null),
@@ -278,14 +322,28 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
           <UnmappedNotice mission={mission} />
         </div>
       ) : viewMode === "mindmap" ? (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 py-3 sm:px-5">
-          <MissionHeaderStack
-            mission={mission}
-            graphIssues={graphIssues}
-            relationsTotal={relationIndex.total}
-            sharedFilesCount={Object.keys(fileIndex.sharedFiles).length}
-          />
-          <div className="flex min-h-0 flex-1 flex-col gap-3 lg:flex-row">
+        <div
+          data-mindmap-shell="true"
+          className={
+            fullscreen
+              ? "fixed inset-0 z-50 flex flex-col bg-page-canvas"
+              : "flex min-h-0 flex-1 flex-col gap-3 overflow-x-hidden overflow-y-auto px-4 py-3 sm:px-5"
+          }
+        >
+          {!fullscreen && (
+            <MindMapSummaryBar
+              mission={mission}
+              graphIssues={graphIssues}
+              relationsTotal={relationIndex.total}
+              sharedFilesCount={Object.keys(fileIndex.sharedFiles).length}
+            />
+          )}
+          <div
+            className={cx(
+              "flex min-w-0 flex-1 flex-col",
+              fullscreen ? "min-h-0" : "gap-3 lg:flex-row",
+            )}
+          >
             <FeatureMindMap
               mission={mission}
               tree={tree}
@@ -296,8 +354,32 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
               selectedNodeId={selectedNodeId}
               onSelectNode={setSelectedNodeId}
               focusTrigger={focusTrigger}
+              fullscreen={fullscreen}
+              onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
+              canvasOverlay={
+                fullscreen && selectedNode ? (
+                  <div
+                    data-mindmap-overlay-drawer="true"
+                    className="absolute inset-y-0 right-0 z-30 flex w-[400px] max-w-[92vw] flex-col overflow-hidden border-l border-surface-border bg-surface shadow-raised"
+                  >
+                    <FeatureInspector
+                      mission={mission}
+                      node={selectedNode}
+                      tree={tree}
+                      fileIndex={fileIndex}
+                      relationIndex={relationIndex}
+                      truth={truthData}
+                      wideAt="lg"
+                      overlay
+                      onSelectNode={handleJumpToNode}
+                      onOpenSession={onOpenSession}
+                      onClose={() => setSelectedNodeId(null)}
+                    />
+                  </div>
+                ) : null
+              }
             />
-            {selectedNode && (
+            {!fullscreen && selectedNode && (
               <InspectorDrawer
                 mission={mission}
                 node={selectedNode}
@@ -311,7 +393,7 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
               />
             )}
           </div>
-          <UnmappedNotice mission={mission} />
+          {!fullscreen && <UnmappedNotice mission={mission} />}
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -326,24 +408,26 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
               {groupByState(mission.features).map((column) => (
                 <section
                   key={column.state}
-                  aria-label={column.info.label}
+                  aria-label={stateLabel(column.state, locale)}
                   className="flex min-w-0 flex-col gap-2"
                 >
                   <header className="rounded-card bg-surface px-3 py-2 shadow-card">
                     <div className="flex items-center gap-2">
                       <span className={cx("size-2 rounded-full", column.info.dot)} />
                       <h2 className="text-label font-semibold text-foreground">
-                        {column.info.label}
+                        {stateLabel(column.state, locale)}
                       </h2>
                       <span className="tnum ml-auto text-caption text-muted-foreground">
                         {column.features.length}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-micro text-faint-foreground">{column.info.blurb}</p>
+                    <p className="mt-0.5 text-micro text-faint-foreground">
+                      {stateBlurb(column.state, locale)}
+                    </p>
                   </header>
                   {column.features.length === 0 ? (
                     <p className="rounded-card border border-dashed border-surface-border px-3 py-4 text-caption text-faint-foreground">
-                      Nothing in this state.
+                      {tr(locale, "此状态下暂无能力。", "Nothing in this state.")}
                     </p>
                   ) : (
                     column.features.map((feature) => (
@@ -361,10 +445,11 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
             </div>
             <UnmappedNotice mission={mission} />
             <p className="pb-2 text-micro text-faint-foreground">
-              Planned is not implemented (a task, a merge or a review is not a landing).
-              Implemented is not verified. Verified is not live: live is a successful deploy
-              recorded after the newest landing, and a mission no deploy ships is never called
-              live here.
+              {tr(
+                locale,
+                "规划中不等于已实现（新建任务、合并或评审都不算落地）；已实现不等于已验证；已验证不等于已上线：只有最近一次落地之后有成功部署记录才算已上线，没有部署流水线覆盖的任务永远不会被标为已上线。",
+                "Planned is not implemented (a task, a merge or a review is not a landing). Implemented is not verified. Verified is not live: live is a successful deploy recorded after the newest landing, and a mission no deploy ships is never called live here.",
+              )}
             </p>
           </div>
         </div>
@@ -386,12 +471,7 @@ function MissionHeaderStack({
 }) {
   return (
     <>
-      {mission.blocker && <MissionBlocker mission={mission} />}
-      {mission.backlog_error && <BacklogError mission={mission} />}
-      {mission.mapping.error && <MappingError mission={mission} />}
-      {graphIssues.length > 0 && (
-        <GraphIssuesBanner count={graphIssues.length} firstMessage={graphIssues[0].message} />
-      )}
+      <MissionAlerts mission={mission} graphIssues={graphIssues} />
       <MissionHead
         mission={mission}
         relationsTotal={relationsTotal}
@@ -399,6 +479,165 @@ function MissionHeaderStack({
       />
       <RuntimeTelemetryStrip />
     </>
+  );
+}
+
+/** The real problems of a mission, and nothing else: a control-plane snapshot
+ * with no `backlog_error` raises no banner. */
+function MissionAlerts({
+  mission,
+  graphIssues,
+}: {
+  mission: FeatureMission;
+  graphIssues: GraphValidationIssue[];
+}) {
+  return (
+    <>
+      {mission.blocker && <MissionBlocker mission={mission} />}
+      {mission.backlog_error && <BacklogError mission={mission} />}
+      {mission.mapping.error && <MappingError mission={mission} />}
+      {graphIssues.length > 0 && (
+        <GraphIssuesBanner count={graphIssues.length} firstMessage={graphIssues[0].message} />
+      )}
+    </>
+  );
+}
+
+/** The mind map's one-line mission header: the mission, its four state
+ * counts, a quiet alert pill only when something is really wrong, and the
+ * full head + runtime telemetry folded behind `详情 / 监控`. Keeps the canvas
+ * the tallest thing on the page. */
+function MindMapSummaryBar({
+  mission,
+  graphIssues,
+  relationsTotal,
+  sharedFilesCount,
+}: {
+  mission: FeatureMission;
+  graphIssues: GraphValidationIssue[];
+  relationsTotal: number;
+  sharedFilesCount: number;
+}) {
+  const { locale } = useLocale();
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  const alerts = missionAlertCount(mission, graphIssues.length);
+  const name = missionText(mission, locale);
+  return (
+    <div className="flex shrink-0 flex-col gap-2" data-mindmap-summary="true">
+      <Card className="shrink-0 px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+          <p
+            className="min-w-0 flex-1 basis-[220px] truncate text-label font-medium text-foreground"
+            title={name === mission.text ? name : `${name}\n${mission.text}`}
+          >
+            {name}
+          </p>
+          <StateCountPills mission={mission} locale={locale} />
+          {mission.backlog_mode === "control_plane_registry" && (
+            <ControlPlaneChip mission={mission} locale={locale} />
+          )}
+          {alerts > 0 && (
+            <button
+              type="button"
+              onClick={() => setOpen(true)}
+              className={cx(
+                "inline-flex shrink-0 items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-medium",
+                mission.blocker ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+                FOCUS_RING,
+              )}
+            >
+              <OctagonAlert size={12} />
+              {tr(locale, `${alerts} 条告警`, `${alerts} alert${alerts === 1 ? "" : "s"}`)}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setOpen((on) => !on)}
+            aria-expanded={open}
+            aria-controls={panelId}
+            data-mindmap-details-toggle="true"
+            className={cx(
+              "inline-flex shrink-0 items-center gap-1 rounded-control bg-surface px-2 py-0.5 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
+              FOCUS_RING,
+            )}
+          >
+            {tr(locale, "详情 / 监控", "Details / telemetry")}
+            <ChevronDown
+              size={13}
+              className={cx("transition-transform", open && "rotate-180")}
+            />
+          </button>
+        </div>
+      </Card>
+      {open && (
+        <div id={panelId} className="flex shrink-0 flex-col gap-3">
+          <MissionHeaderStack
+            mission={mission}
+            graphIssues={graphIssues}
+            relationsTotal={relationsTotal}
+            sharedFilesCount={sharedFilesCount}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StateCountPills({
+  mission,
+  locale,
+}: {
+  mission: FeatureMission;
+  locale: FeatureLocale;
+}) {
+  const counts: Record<FeatureState, number> = {
+    planned: mission.counts.planned,
+    implemented: mission.counts.implemented,
+    verified: mission.counts.verified,
+    live: mission.counts.live,
+  };
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-1">
+      {STATES.map((state) => (
+        <span
+          key={state}
+          title={stateBlurb(state, locale)}
+          className="tnum inline-flex items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-caption text-foreground"
+        >
+          <span className={cx("size-1.5 rounded-full", STATE_INFO[state].dot)} />
+          {stateLabel(state, locale)} {counts[state]}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** A read-only snapshot from the control plane's registry is a fact, not an
+ * error: say so quietly. */
+function ControlPlaneChip({
+  mission,
+  locale,
+}: {
+  mission: FeatureMission;
+  locale: FeatureLocale;
+}) {
+  return (
+    <span
+      data-control-plane-snapshot="true"
+      title={[
+        backlogModeNote("control_plane_registry", locale),
+        mission.backlog_configured_path
+          ? `${tr(locale, "配置路径：", "Configured path: ")}${mission.backlog_configured_path}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join("\n")}
+      className="inline-flex shrink-0 items-center gap-1 rounded-chip bg-info-tint px-1.5 py-px text-caption text-info"
+    >
+      <DatabaseZap size={11} />
+      {tr(locale, "控制面只读快照", "Control-plane snapshot")}
+    </span>
   );
 }
 
@@ -451,12 +690,17 @@ function InspectorDrawer({
 }
 
 function UnmappedNotice({ mission }: { mission: FeatureMission }) {
+  const { locale } = useLocale();
   if (mission.unmapped.length === 0) return null;
+  const count = mission.unmapped.length;
   return (
     <p className="shrink-0 rounded-card border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground">
       <span className="font-medium text-foreground">
-        {mission.unmapped.length} objective
-        {mission.unmapped.length === 1 ? "" : "s"} not in the mapping:
+        {tr(
+          locale,
+          `${count} 个目标尚未映射到任何能力：`,
+          `${count} objective${count === 1 ? "" : "s"} not in the mapping:`,
+        )}
       </span>{" "}
       {mission.unmapped.map((objective) => objectiveName(mission.id, objective.id)).join(", ")}
     </p>
@@ -464,11 +708,16 @@ function UnmappedNotice({ mission }: { mission: FeatureMission }) {
 }
 
 function GraphIssuesBanner({ count, firstMessage }: { count: number; firstMessage: string }) {
+  const { locale } = useLocale();
   return (
     <div className="flex shrink-0 items-start gap-3 rounded-card border border-warning/30 bg-wait-tint px-4 py-2">
       <OctagonAlert size={16} className="mt-0.5 shrink-0 text-warning" />
       <div className="min-w-0 text-caption text-foreground">
-        {count} feature graph link warning{count === 1 ? "" : "s"}:{" "}
+        {tr(
+          locale,
+          `能力图存在 ${count} 条关联告警：`,
+          `${count} feature graph link warning${count === 1 ? "" : "s"}: `,
+        )}
         <span className="font-mono">{firstMessage}</span>
       </div>
     </div>
@@ -487,11 +736,13 @@ function MissionBlocker({ mission }: { mission: FeatureMission }) {
 }
 
 function BacklogError({ mission }: { mission: FeatureMission }) {
+  const { locale } = useLocale();
   return (
     <div className="flex shrink-0 items-start gap-3 rounded-card border border-warning/30 bg-wait-tint px-4 py-2.5">
       <OctagonAlert size={16} className="mt-0.5 shrink-0 text-warning" />
-      <div className="min-w-0 text-label text-foreground">
-        {backlogExplanation(mission)}:{" "}
+      <div className="min-w-0 break-words text-label text-foreground">
+        {backlogExplanation(mission, locale)}
+        {tr(locale, "：", ": ")}
         <span className="font-mono text-caption">{mission.backlog_error}</span>
       </div>
     </div>
@@ -499,12 +750,17 @@ function BacklogError({ mission }: { mission: FeatureMission }) {
 }
 
 function MappingError({ mission }: { mission: FeatureMission }) {
+  const { locale } = useLocale();
   return (
     <div className="flex shrink-0 items-start gap-3 rounded-card border border-warning/30 bg-wait-tint px-4 py-2.5">
       <OctagonAlert size={16} className="mt-0.5 shrink-0 text-warning" />
-      <div className="min-w-0 text-label text-foreground">
-        The mapping {mission.mapping.path} could not be read, so each backlog objective is shown
-        instead: <span className="font-mono text-caption">{mission.mapping.error}</span>
+      <div className="min-w-0 break-words text-label text-foreground">
+        {tr(
+          locale,
+          `映射文件 ${mission.mapping.path ?? ""} 无法读取，因此改为逐条展示 backlog 目标：`,
+          `The mapping ${mission.mapping.path ?? ""} could not be read, so each backlog objective is shown instead: `,
+        )}
+        <span className="font-mono text-caption">{mission.mapping.error}</span>
       </div>
     </div>
   );
@@ -519,48 +775,69 @@ function MissionHead({
   relationsTotal: number;
   sharedFilesCount: number;
 }) {
+  const { locale } = useLocale();
   const counts = mission.counts;
+  const name = missionText(mission, locale);
   return (
     <Card className="shrink-0 px-4 py-2.5">
       <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
         <div className="min-w-0 flex-1">
-          <p className="text-label text-foreground">{mission.text}</p>
+          <p
+            className="text-label text-foreground"
+            title={name === mission.text ? undefined : mission.text}
+          >
+            {name}
+          </p>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted-foreground">
-            <span>{mission.state}</span>
+            <span>{tr(locale, `状态 ${mission.state}`, mission.state)}</span>
+            {mission.backlog_mode === "control_plane_registry" && (
+              <ControlPlaneChip mission={mission} locale={locale} />
+            )}
             {mission.gate && (
               <span className="truncate font-mono text-micro" title={mission.gate}>
-                gate {mission.gate.split("/").slice(-2).join("/")}
+                {tr(locale, "门禁", "gate")} {mission.gate.split("/").slice(-2).join("/")}
               </span>
             )}
-            <span>accepts by {mission.accept}</span>
-            {mission.resident?.name && <span>resident {mission.resident.name}</span>}
+            <span>{tr(locale, `验收方式 ${mission.accept}`, `accepts by ${mission.accept}`)}</span>
+            {mission.resident?.name && (
+              <span>{tr(locale, `常驻 ${mission.resident.name}`, `resident ${mission.resident.name}`)}</span>
+            )}
             <span>
               {mission.shipped_by_deploy
-                ? "Spawn's deploy ships this source"
-                : "no deploy ships this source"}
+                ? tr(locale, "Spawn 部署会发布此源码", "Spawn's deploy ships this source")
+                : tr(locale, "没有部署流水线发布此源码", "no deploy ships this source")}
             </span>
             {mission.mapping.kind === "file" && (
               <span className="truncate font-mono text-micro" title={mission.mapping.path ?? ""}>
-                mapping {mission.mapping.path}
+                {tr(locale, "映射", "mapping")} {mission.mapping.path}
               </span>
             )}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Count label="capabilities" value={counts.features} />
-          <Count label="planned" value={counts.planned} />
-          <Count label="implemented" value={counts.implemented} tone="info" />
-          <Count label="verified" value={counts.verified} tone="success" />
-          <Count label="live" value={counts.live} tone="success" />
-          {relationsTotal > 0 && <Count label="links" value={relationsTotal} tone="info" />}
-          {sharedFilesCount > 0 && <Count label="shared files" value={sharedFilesCount} tone="info" />}
-          <Count label="unowned" value={counts.unowned} tone="warning" />
-          <Count label="blocked" value={counts.blocked} tone="danger" />
+          <Count label={tr(locale, "项能力", "capabilities")} value={counts.features} />
+          <Count label={stateLabel("planned", locale)} value={counts.planned} />
+          <Count label={stateLabel("implemented", locale)} value={counts.implemented} tone="info" />
+          <Count label={stateLabel("verified", locale)} value={counts.verified} tone="success" />
+          <Count label={stateLabel("live", locale)} value={counts.live} tone="success" />
+          {relationsTotal > 0 && (
+            <Count label={tr(locale, "条关联", "links")} value={relationsTotal} tone="info" />
+          )}
+          {sharedFilesCount > 0 && (
+            <Count
+              label={tr(locale, "个共享文件", "shared files")}
+              value={sharedFilesCount}
+              tone="info"
+            />
+          )}
+          <Count label={tr(locale, "待认领", "unowned")} value={counts.unowned} tone="warning" />
+          <Count label={tr(locale, "已阻塞", "blocked")} value={counts.blocked} tone="danger" />
         </div>
       </div>
       {mission.source && (
         <p className="mt-1.5 text-micro text-faint-foreground">
-          Provenance: {sourceLabel(mission.source)}
+          {tr(locale, "来源：", "Provenance: ")}
+          {sourceLabel(mission.source)}
           {mission.source.title ? ` — ${mission.source.title}` : ""}
         </p>
       )}
@@ -607,29 +884,41 @@ function FeatureCard({
   onOpenSession: (sessionId: string) => void;
   onInspectInMap: () => void;
 }) {
+  const { locale } = useLocale();
   const newest = newestTask(feature);
+  const title = featureTitle(feature, locale);
+  const summary = featureSummary(feature, locale);
   return (
     <Card className="flex min-w-0 flex-col gap-2 px-3 py-2.5">
       <div className="flex min-w-0 items-start gap-2">
-        <h3 className="min-w-0 flex-1 text-label font-semibold text-foreground">
-          {feature.title}
+        <h3
+          className="min-w-0 flex-1 text-label font-semibold text-foreground"
+          title={title === feature.title ? undefined : feature.title}
+        >
+          {title}
         </h3>
         {feature.complete && (
           <span className="shrink-0 rounded-chip bg-ok-tint px-1.5 py-px text-micro font-medium text-success">
-            complete
+            {tr(locale, "已完成", "complete")}
           </span>
         )}
         {feature.unowned && (
           <span
-            title="No task in flight and not live: nobody is working on it"
+            title={tr(
+              locale,
+              "没有在途任务且未上线：目前无人负责",
+              "No task in flight and not live: nobody is working on it",
+            )}
             className="inline-flex shrink-0 items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
           >
-            <UserRoundX size={10} /> unowned
+            <UserRoundX size={10} /> {tr(locale, "待认领", "unowned")}
           </span>
         )}
       </div>
       <div className="flex items-center justify-between gap-2">
-        <p className="truncate font-mono text-micro text-faint-foreground">{feature.id}</p>
+        <p className="truncate font-mono text-micro text-faint-foreground" title={feature.id}>
+          {feature.id}
+        </p>
         <button
           type="button"
           onClick={onInspectInMap}
@@ -638,12 +927,10 @@ function FeatureCard({
             FOCUS_RING,
           )}
         >
-          <Network size={10} /> map
+          <Network size={10} /> {tr(locale, "导图查看", "map")}
         </button>
       </div>
-      {feature.summary && (
-        <p className="text-caption text-muted-foreground">{feature.summary}</p>
-      )}
+      {summary && <p className="text-caption text-muted-foreground">{summary}</p>}
 
       {feature.objective_rows.length > 0 && (
         <ul className="space-y-0.5">
@@ -680,11 +967,11 @@ function FeatureCard({
       />
 
       <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-micro">
-        <dt className="text-faint-foreground">landed</dt>
-        <dd className="min-w-0 truncate text-foreground">{landingText(feature)}</dd>
-        <dt className="text-faint-foreground">verified</dt>
+        <dt className="text-faint-foreground">{tr(locale, "落地", "landed")}</dt>
+        <dd className="min-w-0 truncate text-foreground">{landingText(feature, locale)}</dd>
+        <dt className="text-faint-foreground">{tr(locale, "验证", "verified")}</dt>
         <dd className="min-w-0 truncate text-foreground">
-          {verificationNote(feature)}
+          {verificationNote(feature, locale)}
           {newestVerification(feature)?.at_ms ? (
             <span className="text-faint-foreground">
               {" "}
@@ -692,16 +979,16 @@ function FeatureCard({
             </span>
           ) : null}
         </dd>
-        <dt className="text-faint-foreground">deployed</dt>
+        <dt className="text-faint-foreground">{tr(locale, "部署", "deployed")}</dt>
         <dd
           className="min-w-0 truncate text-foreground"
           title={deployTitle(feature.evidence.deploy)}
         >
-          {deployNote(feature)}
+          {deployNote(feature, locale)}
         </dd>
         {newest && (
           <>
-            <dt className="text-faint-foreground">review</dt>
+            <dt className="text-faint-foreground">{tr(locale, "评审", "review")}</dt>
             <dd className="min-w-0 truncate text-foreground">{reviewText(newest)}</dd>
           </>
         )}
@@ -715,7 +1002,7 @@ function FeatureCard({
               title={gap.detail ?? undefined}
               className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning"
             >
-              {gapText(gap, mission.id)}
+              {gapText(gap, mission.id, locale)}
             </span>
           ))}
         </div>
@@ -734,9 +1021,14 @@ function OwnerLine({
   const owner = feature.owner;
   const last = feature.last_owner;
   const session = owner?.session_id ?? last?.session_id ?? null;
-  const theText = ownerText(owner) ?? (last ? `last: ${ownerText(last) ?? ""}` : null);
+  const { locale } = useLocale();
+  const theText =
+    ownerText(owner) ??
+    (last ? `${tr(locale, "最近负责人：", "last: ")}${ownerText(last) ?? ""}` : null);
   if (theText === null) {
-    return <p className="text-micro text-faint-foreground">no task yet</p>;
+    return (
+      <p className="text-micro text-faint-foreground">{tr(locale, "暂无任务", "no task yet")}</p>
+    );
   }
   return (
     <p className="flex min-w-0 items-center gap-1 text-micro text-muted-foreground">
@@ -750,7 +1042,7 @@ function OwnerLine({
             FOCUS_RING,
           )}
         >
-          session <ArrowUpRight size={10} />
+          {tr(locale, "会话", "session")} <ArrowUpRight size={10} />
         </button>
       )}
     </p>
@@ -799,10 +1091,10 @@ function newestTask(feature: Feature): FeatureTask | null {
   return newest;
 }
 
-function landingText(feature: Feature): string {
+function landingText(feature: Feature, locale: FeatureLocale): string {
   const landing = newestLanding(feature);
-  if (landing === null) return "not landed";
-  return landingLabel(landing, landing.at_ms ? relativeTime(landing.at_ms) : "");
+  if (landing === null) return locale === "zh" ? "尚未落地" : "not landed";
+  return landingLabel(landing, landing.at_ms ? relativeTime(landing.at_ms) : "", locale);
 }
 
 function newestLanding(feature: Feature): FeatureLanding | null {

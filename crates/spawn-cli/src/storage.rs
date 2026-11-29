@@ -19,10 +19,19 @@ use std::path::{Path, PathBuf};
 
 mod d6_ops;
 
-pub(crate) use d6_ops::{USAGE, command, ensure_store_gc_fence_bound};
+pub(crate) use d6_ops::{USAGE, ensure_store_gc_fence_bound};
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
+
+/// `spawn storage`: `disks` reads this host's disks, RAM and where the heavy
+/// paths sit ([`crate::disk::command`]); every other verb is pure-D6's.
+pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
+    match rest.split_first() {
+        Some((verb, tail)) if verb == "disks" => crate::disk::command(tail),
+        _ => d6_ops::command(rest),
+    }
+}
 
 /// How old the loop's latest sample is when it takes another.
 pub(crate) const SAMPLE_EVERY_MS: i64 = 3_600_000;

@@ -1,4 +1,15 @@
-import { Check, Clock, Cpu, Layers, Lock, OctagonAlert, RefreshCw, Terminal } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Cpu,
+  Layers,
+  Lock,
+  OctagonAlert,
+  RefreshCw,
+  Terminal,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { apiHeaders, usePoll } from "../../api";
@@ -22,7 +33,7 @@ import type {
 import { gradeTone, groupByTopDownTier, presetStateTone } from "../../grading.ts";
 import { Fact, SectionLabel } from "../fleet/bits";
 import { Badge } from "../ui/badge";
-import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx } from "../ui";
+import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
 
 const POLL_MS = 10_000;
 
@@ -342,10 +353,12 @@ function useOptionalEpisodesState() {
 }
 
 function EpisodesTimelineSection() {
+  const { locale } = useLocale();
   const { data, error } = useOptionalEpisodesState();
   const [missionFilter, setMissionFilter] = useState<string>("all");
   const [outcomeFilter, setOutcomeFilter] = useState<EpisodeOutcome | "all">("all");
   const [reworkOnly, setReworkOnly] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
 
   const episodes = data?.episodes ?? [];
   const missionIds = availableMissionIds(episodes);
@@ -362,28 +375,28 @@ function EpisodesTimelineSection() {
     <Card>
       <CardHeader
         icon={<Clock size={14} />}
-        title={<span>Control-stream Episode Replay &amp; Sync Points</span>}
+        title={<span>{tr(locale, "任务执行回放", "Episode Replay")}</span>}
         meta={
           data ? (
             <span className="tnum inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
               <span>
-                {filtered.length}/{data.summary.total} episode
-                {data.summary.total === 1 ? "" : "s"}
+                {filtered.length}/{data.summary.total}{" "}
+                {tr(locale, "条回放", data.summary.total === 1 ? "episode" : "episodes")}
               </span>
-              <span aria-hidden="true">·</span>
-              <span>{data.summary.review_sync_points} review</span>
-              <span aria-hidden="true">·</span>
-              <span>{data.summary.gate_verdicts} gate</span>
             </span>
           ) : (
-            <span>Read-only replay</span>
+            <span>{tr(locale, "只读回放", "Read-only replay")}</span>
           )
         }
       />
 
       {error && !data && (
         <p className="border-b border-surface-border px-4 py-2.5 text-caption text-faint-foreground">
-          Episode replay feed unavailable ({error}); grading catalog remains unaffected.
+          {tr(
+            locale,
+            `任务回放暂不可用（${error}），不影响评级目录展示。`,
+            `Episode replay feed unavailable (${error}); grading catalog remains unaffected.`,
+          )}
         </p>
       )}
 
@@ -391,31 +404,33 @@ function EpisodesTimelineSection() {
         <div className="space-y-3 p-4">
           <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-3">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
-              <Badge tone={data.parity_ok ? "success" : "danger"}>
-                {data.parity_ok ? "SQL parity OK" : `parity drift (${data.drift_count})`}
+              <Badge tone="success">
+                {tr(locale, `已落地 ${data.summary.landed}`, `landed ${data.summary.landed}`)}
               </Badge>
-              {data.warnings > 0 && (
-                <Badge tone="warning" icon={<OctagonAlert size={11} />}>
-                  {data.warnings} compat skip{data.warnings === 1 ? "" : "s"}
-                </Badge>
-              )}
-              <Badge tone="success">landed {data.summary.landed}</Badge>
-              <Badge tone="success">accepted {data.summary.accepted}</Badge>
-              <Badge tone="info">in flight {data.summary.in_flight}</Badge>
-              <Badge tone="warning">rework {data.summary.total_rework}</Badge>
-              <Badge tone="neutral">reroutes {data.summary.total_reroutes}</Badge>
+              <Badge tone="success">
+                {tr(locale, `已通过 ${data.summary.accepted}`, `accepted ${data.summary.accepted}`)}
+              </Badge>
+              <Badge tone="info">
+                {tr(locale, `执行中 ${data.summary.in_flight}`, `in flight ${data.summary.in_flight}`)}
+              </Badge>
+              <Badge tone={data.summary.total_rework > 0 ? "warning" : "neutral"}>
+                {tr(locale, `返工 ${data.summary.total_rework}`, `rework ${data.summary.total_rework}`)}
+              </Badge>
+              <Badge tone="neutral">
+                {tr(locale, `重路由 ${data.summary.total_reroutes}`, `reroutes ${data.summary.total_reroutes}`)}
+              </Badge>
             </div>
 
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-caption">
               <label className="flex items-center gap-1.5 text-muted-foreground">
-                <span>Mission</span>
+                <span>{tr(locale, "任务", "Mission")}</span>
                 <select
                   aria-label="Filter episodes by mission"
                   value={missionFilter}
                   onChange={(e) => setMissionFilter(e.target.value)}
                   className="rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground"
                 >
-                  <option value="all">All</option>
+                  <option value="all">{tr(locale, "全部", "All")}</option>
                   {missionIds.map((mid) => (
                     <option key={mid} value={String(mid)}>
                       #{mid}
@@ -425,14 +440,14 @@ function EpisodesTimelineSection() {
               </label>
 
               <label className="flex items-center gap-1.5 text-muted-foreground">
-                <span>Outcome</span>
+                <span>{tr(locale, "结果", "Outcome")}</span>
                 <select
                   aria-label="Filter episodes by outcome"
                   value={outcomeFilter}
                   onChange={(e) => setOutcomeFilter(e.target.value as EpisodeOutcome | "all")}
                   className="rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground"
                 >
-                  <option value="all">All</option>
+                  <option value="all">{tr(locale, "全部", "All")}</option>
                   {EPISODE_OUTCOMES.map((out) => (
                     <option key={out} value={out}>
                       {out}
@@ -447,14 +462,89 @@ function EpisodesTimelineSection() {
                   checked={reworkOnly}
                   onChange={(e) => setReworkOnly(e.target.checked)}
                 />
-                <span>rework &gt; 0</span>
+                <span>{tr(locale, "仅看返工 (>0)", "rework > 0")}</span>
               </label>
             </div>
           </div>
 
+          <div className="min-w-0">
+            <button
+              type="button"
+              aria-expanded={diagOpen}
+              onClick={() => setDiagOpen((open) => !open)}
+              className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-left text-micro text-faint-foreground transition-colors hover:text-muted-foreground"
+            >
+              {diagOpen ? (
+                <ChevronDown size={12} className="shrink-0" />
+              ) : (
+                <ChevronRight size={12} className="shrink-0" />
+              )}
+              <span className="font-medium text-muted-foreground">
+                {tr(locale, "回放一致性诊断", "Replay diagnostics")}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="tnum">
+                {data.parity_ok
+                  ? tr(locale, "SQL 一致", "SQL parity OK")
+                  : tr(locale, `${data.drift_count} 项历史差异`, `parity drift (${data.drift_count})`)}
+              </span>
+              {data.warnings > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tnum">
+                    {tr(
+                      locale,
+                      `${data.warnings} 条兼容跳过`,
+                      `${data.warnings} compat skip${data.warnings === 1 ? "" : "s"}`,
+                    )}
+                  </span>
+                </>
+              )}
+              <span aria-hidden="true">·</span>
+              <span className="tnum">
+                review {data.summary.review_sync_points} · gate {data.summary.gate_verdicts}
+              </span>
+            </button>
+
+            {diagOpen && (
+              <div className="mt-2 space-y-1 rounded-control bg-inset px-3 py-2 text-micro text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-foreground">
+                    {data.parity_ok
+                      ? tr(locale, "事件回放与 SQL 状态一致", "Event replay matches SQL projection")
+                      : tr(
+                          locale,
+                          `事件流回放与 SQL 任务表存在 ${data.drift_count} 项历史记录差异`,
+                          `${data.drift_count} historical row difference(s) between event replay and SQL mission_tasks`,
+                        )}
+                  </span>
+                </div>
+                <p className="break-words text-faint-foreground">
+                  {tr(
+                    locale,
+                    "这是控制面事件回放器与 SQL 表之间的内部一致性自检指标，用于研发排查历史任务投影差异，不会影响当前任务的实际执行与交付。",
+                    "Internal self-check comparing control-stream replay against SQL projections for historical schema parity; does not affect active task execution.",
+                  )}
+                </p>
+                {data.warnings > 0 && (
+                  <p className="inline-flex items-center gap-1.5 text-warning">
+                    <OctagonAlert size={11} className="shrink-0" />
+                    <span>
+                      {tr(
+                        locale,
+                        `跳过了 ${data.warnings} 条旧版格式的兼容性事件。`,
+                        `Skipped ${data.warnings} legacy-format compatibility event${data.warnings === 1 ? "" : "s"} during replay.`,
+                      )}
+                    </span>
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
           {filtered.length === 0 ? (
             <p className="py-2 text-caption text-faint-foreground">
-              No replayed episodes match the selected filter.
+              {tr(locale, "当前筛选条件下没有匹配的任务回放。", "No replayed episodes match the selected filter.")}
             </p>
           ) : (
             <ul className="divide-y divide-surface-border">
@@ -489,7 +579,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
         <Badge tone="neutral">{episode.state}</Badge>
         <Badge tone={gradeTone(episode.difficulty)}>{episode.difficulty}</Badge>
         {episode.preset_id && (
-          <span className="font-mono text-micro text-muted-foreground">
+          <span className="min-w-0 break-all font-mono text-micro text-muted-foreground">
             {rerouted ? `${episode.first_preset_id} -> ${episode.preset_id}` : episode.preset_id}
           </span>
         )}
@@ -501,7 +591,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
       </div>
 
       {episode.brief && (
-        <p className="line-clamp-2 text-caption text-muted-foreground">{episode.brief}</p>
+        <p className="line-clamp-2 break-words text-caption text-muted-foreground">{episode.brief}</p>
       )}
 
       {syncPoints.length > 0 && (
@@ -515,7 +605,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
               return (
                 <li
                   key={`review-${sp.event_seq}`}
-                  className="flex flex-wrap items-center gap-2 text-micro text-muted-foreground"
+                  className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground"
                 >
                   <Badge
                     tone={sp.accepted ? "success" : "warning"}
@@ -526,7 +616,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
                   <span className="font-mono text-faint-foreground">
                     rev {sp.revision} · seq {sp.event_seq}
                   </span>
-                  {sp.note && <span className="text-foreground/85">{sp.note}</span>}
+                  {sp.note && <span className="min-w-0 break-words text-foreground/85">{sp.note}</span>}
                 </li>
               );
             }
@@ -540,14 +630,14 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
             return (
               <li
                 key={`gate-${gv.event_seq}`}
-                className="flex flex-wrap items-center gap-2 text-micro text-muted-foreground"
+                className="flex min-w-0 flex-wrap items-center gap-2 text-micro text-muted-foreground"
               >
                 <Badge tone={gateTone}>gate {gv.verdict}</Badge>
                 <span className="font-mono text-faint-foreground">
                   rev {gv.revision} · seq {gv.event_seq}
                   {gv.class ? ` · ${gv.class}` : ""}
                 </span>
-                {gv.note && <span className="text-foreground/85">{gv.note}</span>}
+                {gv.note && <span className="min-w-0 break-words text-foreground/85">{gv.note}</span>}
               </li>
             );
           })}

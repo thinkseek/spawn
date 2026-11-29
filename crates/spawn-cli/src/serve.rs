@@ -5722,8 +5722,60 @@ fn task_in_flight(task: &Value, gated: bool) -> bool {
 /// `objectives.features` path as configured (the feature map's
 /// identity-only mapping, [`feature_map`]): null when the mission names
 /// none.
+fn resolve_mission_backlog(
+    mission: &Value,
+    path: &str,
+) -> (
+    Vec<Task>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+) {
+    resolve_mission_backlog_with(
+        mission,
+        path,
+        crate::config::canonical_spawn_mission_repo().as_deref(),
+        crate::config::spawn_backlog_fallback(),
+    )
+}
+
+fn resolve_mission_backlog_with(
+    mission: &Value,
+    path: &str,
+    canonical_spawn_repo: Option<&Path>,
+    fallback_dir: Option<PathBuf>,
+) -> (
+    Vec<Task>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+) {
+    match load_backlog(Path::new(path)) {
+        Ok(objectives) => (objectives, Some(path.to_string()), None, false, None),
+        Err(error) => {
+            let missing_on_disk = std::fs::symlink_metadata(path).is_err();
+            if missing_on_disk
+                && feature_map::is_spawn_repo_mission_with(mission, canonical_spawn_repo)
+                && let Some(dir) = fallback_dir
+                && let Ok(objectives) = load_backlog(&dir)
+            {
+                return (
+                    objectives,
+                    Some(dir.display().to_string()),
+                    None,
+                    true,
+                    Some(path.to_string()),
+                );
+            }
+            (Vec::new(), Some(path.to_string()), Some(error), false, None)
+        }
+    }
+}
+
 pub(crate) fn with_objectives(mut mission: Value) -> Value {
-    let backlog = mission
+    let configured_backlog = mission
         .pointer("/objectives/backlog")
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -5731,13 +5783,17 @@ pub(crate) fn with_objectives(mut mission: Value) -> Value {
         .pointer("/objectives/features")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let (objectives, error) = match &backlog {
-        Some(path) => match load_backlog(Path::new(path)) {
-            Ok(objectives) => (objectives, None),
-            Err(error) => (Vec::new(), Some(error)),
-        },
-        None => (Vec::new(), Some("the mission names no backlog".to_string())),
-    };
+    let (objectives, backlog, error, backlog_fallback, backlog_configured_path) =
+        match &configured_backlog {
+            Some(path) => resolve_mission_backlog(&mission, path),
+            None => (
+                Vec::new(),
+                None,
+                Some("the mission names no backlog".to_string()),
+                false,
+                None,
+            ),
+        };
     let tasks = mission
         .get("tasks")
         .and_then(Value::as_array)
@@ -5780,6 +5836,13 @@ pub(crate) fn with_objectives(mut mission: Value) -> Value {
     if let Some(fields) = mission.as_object_mut() {
         fields.insert("backlog".to_string(), json!(backlog));
         fields.insert("backlog_error".to_string(), json!(error));
+        if backlog_fallback {
+            fields.insert("backlog_fallback".to_string(), json!(true));
+            fields.insert(
+                "backlog_configured_path".to_string(),
+                json!(backlog_configured_path),
+            );
+        }
         fields.insert("features_file".to_string(), json!(features_file));
         fields.insert("next_objective".to_string(), json!(next));
         fields.insert("objectives".to_string(), Value::Array(rows));
@@ -8868,6 +8931,35 @@ mod tests {
             "{error}"
         );
         assert_eq!(board["objectives"], json!([]));
+    }
+
+    #[test]
+    fn migrated_spawn_mission_resolves_local_backlog_fallback() {
+        let dir = backlog_dir("board-migrated-fallback", &[1], &[]);
+        let missing = "/home/old-host/.local/share/spawn-rsi/controllers/spawn/rsi/backlog";
+        let mission = json!({
+            "id": 4,
+            "sources": ["https://github.com/thinkseek/spawn.git"],
+        });
+        let (objectives, backlog, error, used_fallback, configured) =
+            super::resolve_mission_backlog_with(&mission, missing, None, Some(dir.clone()));
+        assert_eq!(objectives.len(), 1);
+        assert_eq!(backlog.as_deref(), Some(dir.to_str().unwrap()));
+        assert_eq!(error, None);
+        assert!(used_fallback);
+        assert_eq!(configured.as_deref(), Some(missing));
+
+        let external = json!({
+            "id": 9,
+            "sources": ["https://github.com/other/project.git"],
+        });
+        let (ext_obj, ext_backlog, ext_err, ext_fb, _) =
+            super::resolve_mission_backlog_with(&external, missing, None, Some(dir.clone()));
+        assert!(ext_obj.is_empty());
+        assert_eq!(ext_backlog.as_deref(), Some(missing));
+        assert!(ext_err.is_some());
+        assert!(!ext_fb);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

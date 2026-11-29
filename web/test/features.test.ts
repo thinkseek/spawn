@@ -3,15 +3,25 @@ import { test } from "node:test";
 
 import {
   backlogExplanation,
+  backlogModeLabel,
+  backlogModeNote,
   blockerText,
   deployNote,
+  featureKindLabel,
+  featureSummary,
+  featureTitle,
   gapText,
   groupByState,
   landingLabel,
+  missionAlertCount,
+  missionText,
   normalizeFeatureMap,
   objectiveName,
   ownerText,
+  relationLabel,
   sourceLabel,
+  stateBlurb,
+  stateLabel,
   verificationNote,
 } from "../src/features.ts";
 import type { FeatureBlocker, FeatureLanding } from "../src/features.ts";
@@ -544,4 +554,143 @@ test("hierarchy, kind, tags, files, relations, and mission graph normalize clean
   assert.equal(api.kind, "capability");
   assert.deepEqual(api.tags, []);
   assert.deepEqual(api.relations, []);
+});
+
+test("zh translation cache fields, backlog_mode, i18n stats, and localized helpers normalize cleanly", () => {
+  const map = normalizeFeatureMap({
+    generated_at_ms: 3000,
+    i18n: {
+      zh_cached: 49,
+      zh_total: 50,
+      zh_pending: 1,
+      translator_configured: true,
+    },
+    missions: [
+      {
+        id: 4,
+        text: "Spawn RSI",
+        text_zh: "Spawn 自主演进",
+        backlog: "/home/ckl/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
+        backlog_mode: "control_plane_registry",
+        backlog_configured_path: "/home/ckl/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
+        backlog_error: null,
+        features: [
+          feature({
+            id: "cap-zh",
+            title: "Feature Map",
+            title_zh: "能力地图",
+            summary: "Shows capabilities.",
+            summary_zh: "展示全部能力状态。",
+          }),
+          feature({
+            id: "cap-en-only",
+            title: "Raw English Feature",
+          }),
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(map.i18n, {
+    zh_cached: 49,
+    zh_total: 50,
+    zh_pending: 1,
+    translator_configured: true,
+  });
+  const mission = map.missions[0];
+  assert.equal(mission.backlog_mode, "control_plane_registry");
+  assert.equal(mission.backlog_error, null);
+  assert.equal(missionText(mission, "zh"), "Spawn 自主演进");
+  assert.equal(missionText(mission, "en"), "Spawn RSI");
+
+  const [zhFeat, enOnly] = mission.features;
+  assert.equal(featureTitle(zhFeat, "zh"), "能力地图");
+  assert.equal(featureTitle(zhFeat, "en"), "Feature Map");
+  assert.equal(featureSummary(zhFeat, "zh"), "展示全部能力状态。");
+  assert.equal(featureSummary(zhFeat, "en"), "Shows capabilities.");
+  assert.equal(featureTitle(enOnly, "zh"), "Raw English Feature");
+  assert.equal(stateLabel("live", "zh"), "已上线");
+  assert.equal(stateLabel("live", "en"), "Live");
+  assert.match(stateBlurb("planned", "zh"), /尚未落地/);
+  assert.equal(relationLabel("depends_on", "zh"), "依赖");
+  assert.equal(relationLabel("depends_on", "zh", true), "被依赖");
+});
+
+test("a control-plane registry snapshot raises no alert and reads as a quiet read-only fact", () => {
+  const map = normalizeFeatureMap({
+    missions: [
+      {
+        id: 4,
+        text: "Spawn RSI",
+        backlog_mode: "control_plane_registry",
+        backlog_configured_path: "/srv/spawn/backlog",
+        backlog_error: null,
+        mapping: { kind: "file", path: "docs/feature-map/registry.json", error: null },
+        features: [feature({ id: "cap-a" })],
+      },
+      {
+        id: 5,
+        text: "Broken",
+        backlog_mode: "error",
+        backlog_error: "ENOENT",
+        mapping: { kind: "file", path: "x.json", error: "bad json" },
+        blocker: { kind: "main_red" },
+        features: [],
+      },
+    ],
+  });
+  const [snapshot, broken] = map.missions;
+  assert.equal(missionAlertCount(snapshot, 0), 0);
+  assert.equal(missionAlertCount(snapshot, 2), 1, "graph link warnings count once");
+  assert.equal(missionAlertCount(broken, 0), 3);
+
+  assert.equal(backlogModeLabel("control_plane_registry", "zh"), "控制面只读快照");
+  assert.equal(backlogModeLabel("control_plane_registry", "en"), "Control-plane snapshot");
+  assert.match(backlogModeNote("control_plane_registry", "zh") ?? "", /只读快照/);
+  assert.doesNotMatch(backlogModeNote("control_plane_registry", "zh") ?? "", /错误|失败/);
+  assert.equal(backlogModeLabel(null, "zh"), null);
+  assert.equal(backlogModeLabel("error", "zh"), "backlog 读取失败");
+  for (const mode of ["local", "local_fallback", "control_plane_registry", "error"] as const) {
+    assert.ok(backlogModeLabel(mode, "en"));
+    assert.ok(backlogModeNote(mode, "zh"));
+  }
+});
+
+test("evidence lines, gaps and kinds read in Chinese while English stays the default", () => {
+  const live = normalizeFeatureMap({
+    missions: [
+      {
+        id: 4,
+        features: [
+          feature({
+            id: "a",
+            state: "live",
+            implemented: true,
+            live: true,
+            evidence: {
+              tasks: [],
+              landings: [{ kind: "landed", task: 12, commit: "abcdef1234567" }],
+              verifications: [],
+              deploy: { ok: true, head: "a47f33d2abcdef" },
+            },
+          }),
+        ],
+      },
+    ],
+  }).missions[0].features[0];
+  assert.equal(verificationNote(live, "zh"), "从未验证");
+  assert.equal(verificationNote(live), "never verified");
+  assert.equal(deployNote(live, "zh"), "已部署 a47f33d2abcd");
+  assert.equal(deployNote(live), "deployed a47f33d2abcd");
+  const landing = live.evidence.landings[0];
+  assert.equal(landingLabel(landing, "1h ago", "zh"), "已落地 任务 #12 · abcdef1234 · 1h ago");
+  assert.equal(landingLabel(landing, ""), "landed task #12 · abcdef1234");
+  assert.equal(
+    gapText({ kind: "not_landed", objectives: [3], detail: null }, 4, "zh"),
+    "尚未落地：4/003",
+  );
+  assert.equal(gapText({ kind: "not_landed", objectives: [3], detail: null }, 4), "not landed: 4/003");
+  assert.equal(featureKindLabel("domain", "zh"), "领域");
+  assert.equal(featureKindLabel("research-initiative", "zh"), "研究计划");
+  assert.equal(featureKindLabel("domain", "en"), "domain");
 });

@@ -1,0 +1,187 @@
+//! One tick: the work pass, the shard coverage check, the poll and the
+//! catch-up.
+
+use std::time::Duration;
+
+use super::report::TickReport;
+use super::state::{Bridge, Handled};
+use crate::command::{Claimed, Outcome};
+use crate::port::{ShardCoveragePolicy, StoreError};
+
+impl Bridge {
+    /// Handle queued commands and advance running executions: the whole
+    /// tick, in the order [`Self::work`] then [`Self::poll`] run it.
+    pub fn tick(&mut self) -> Result<TickReport, StoreError> {
+        let (mut report, _) = self.work()?;
+        self.act(&mut report)?;
+        self.catch_up()?;
+        Ok(report)
+    }
+
+    fn work_pass(&mut self, report: &mut TickReport) -> Result<(), StoreError> {
+        // Waiting commands keep their lease until the claims of this tick
+        // are done, so commands on other sessions (and behind waiting inputs)
+        // are claimed now. Each is then released for its own retry delay.
+        let mut waited: Vec<(Claimed, i64, Duration)> = Vec::new();
+        while report.commands < self.config.max_commands_per_tick {
+            let Some(claimed) = self.queue.claim_for_shard(
+                &self.config.worker,
+                self.config.lease_ttl,
+                self.config.shard,
+            )?
+            else {
+                break;
+            };
+            let command_id = claimed.command_id;
+            match self.handle(&claimed, report)? {
+                Handled::Finished(outcome) => {
+                    if matches!(outcome, Outcome::Succeeded)
+                        && claimed.principal == "spawn-liveness"
+                        && matches!(
+                            claimed.action.get("type").and_then(|v| v.as_str()),
+                            Some("input" | "resume")
+                        )
+                    {
+                        self.liveness_recoveries
+                            .insert(claimed.session_id.clone(), self.clock.now().0);
+                    }
+                    self.held.remove(&claimed.command_id);
+                    self.prepared.remove(&claimed.command_id);
+                    self.prompting.remove(&claimed.command_id);
+                    if let Some(pending) = self.mounting.get_mut(&claimed.command_id) {
+                        pending.cancel();
+                    }
+                    self.reap_cancelled_mounts();
+                    self.queue.finish(&claimed, &outcome)?;
+                }
+                Handled::Waiting { retry } => {
+                    self.held.insert(claimed.command_id, claimed.clone());
+                    waited.push((claimed, self.clock.now().0, retry));
+                }
+            }
+            report.commands += 1;
+            report.command_ids.push(command_id);
+            self.catch_up()?;
+        }
+        let released_at = self.clock.now().0;
+        for (claimed, handled_at, retry) in &waited {
+            // One its execution's end failed meanwhile is not released.
+            if self.held.contains_key(&claimed.command_id) {
+                let elapsed = u64::try_from(released_at.saturating_sub(*handled_at)).unwrap_or(0);
+                let remaining = retry.saturating_sub(Duration::from_millis(elapsed));
+                self.queue.release(claimed, remaining)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_shard_coverage(&self) -> Result<(), StoreError> {
+        if self.config.shard_coverage_policy != ShardCoveragePolicy::RequireComplete {
+            return Ok(());
+        }
+        let (index, total) = self.config.shard.index_and_total();
+        if total <= 1 {
+            return Ok(());
+        }
+        let coverage = self.queue.shard_coverage()?.ok_or_else(|| {
+            StoreError::Rejected(format!(
+                "sharded Bridge worker {} ({index}/{total}) cannot run without shard coverage registration (run recover first)",
+                self.config.worker
+            ))
+        })?;
+        if coverage.total != total {
+            return Err(StoreError::Rejected(format!(
+                "Bridge shard total {total} conflicts with active shard topology {}",
+                coverage.total
+            )));
+        }
+        if !coverage.is_complete() {
+            let missing: Vec<String> = coverage.missing.iter().map(ToString::to_string).collect();
+            return Err(StoreError::Rejected(format!(
+                "sharded Bridge topology {total} has missing shard worker(s): [{}] (set SPAWN_BRIDGE_ALLOW_INCOMPLETE_SHARDS=true to override)",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// The Bridge's own reading of the log and of the command queue: catch
+    /// up with the events written since the last one, and claim the commands
+    /// waiting in the queue, one per session at a time, until none is
+    /// claimable or [`BridgeConfig::max_commands_per_tick`](super::config::BridgeConfig::max_commands_per_tick) is reached.
+    ///
+    /// This is the part of a tick that reads the database, and it reads it
+    /// for records: its input is the log's latest events and the queue's
+    /// rows, so it is run when the log's watermark has moved and not on a
+    /// clock (docs/design.md §14). `true` says the claim stopped at that
+    /// limit, so a command may still be waiting for a claim now: the caller
+    /// runs this again on its next pass. The wait a lease dates
+    /// (`lease_until_ms`) is the caller's to time.
+    pub fn work(&mut self) -> Result<(TickReport, bool), StoreError> {
+        self.validate_config()?;
+        self.verify_shard_coverage()?;
+        self.catch_up()?;
+        self.reap_cancelled_mounts();
+        let mut report = TickReport::default();
+        self.work_pass(&mut report)?;
+        report.notes.append(&mut self.stray_notes);
+        let left = report.commands >= self.config.max_commands_per_tick;
+        Ok((report, left))
+    }
+
+    /// What the Bridge reads on its own clock, never from the log: each
+    /// running execution's transcript (what the engine wrote) and its screen
+    /// (what the terminal shows), the checkpoints they ask for, the exit
+    /// statuses they leave, and the executions whose engines are gone. What
+    /// it reads it turns into records; the next [`Self::work`] folds them.
+    ///
+    /// This holds no read of the log: it runs on every pass, whatever the
+    /// watermark says, because an engine's turn ending and its screen
+    /// settling at the prompt are facts no append announces
+    /// (objective 025 gives that schedule its own bounds).
+    pub fn poll(&mut self) -> Result<TickReport, StoreError> {
+        self.validate_config()?;
+        let mut report = TickReport::default();
+        self.reap_cancelled_mounts();
+        // What changed in the engines' files since the last pass: a
+        // transcript or an exit status is read when it is here, not on every
+        // pass ([`Self::follow_output`]).
+        self.touched = self
+            .config
+            .watch
+            .as_ref()
+            .map(|watch| watch.drain().into_iter().collect())
+            .unwrap_or_default();
+        // One call for the fleet's liveness, its end detection included: a
+        // terminal killed from outside ends its execution as lost on the
+        // next pass, as before, without a tmux call per agent. Scope `runners`
+        // strictly to this `poll()` pass so a terminal started in a subsequent
+        // `work()` pass is never checked against a stale snapshot.
+        self.runners = self.fleet_runners();
+        let acted = self.act(&mut report);
+        self.runners = None;
+        acted?;
+        report.notes.append(&mut self.stray_notes);
+        Ok(report)
+    }
+
+    pub(super) fn catch_up(&mut self) -> Result<(), StoreError> {
+        const BATCH: usize = 200;
+        loop {
+            let batch = self.log.read_global(self.cursor, BATCH)?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for record in &batch {
+                self.fold_archive_event(&record.event);
+                self.fold(record);
+            }
+            if let Some(last) = batch.last() {
+                self.cursor = last.position;
+            }
+            if batch.len() < BATCH {
+                return Ok(());
+            }
+        }
+    }
+}

@@ -579,7 +579,7 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
     }
 
     let core_found = collect_prod_std_net_files(&root, "spawn-core");
-    let core_allowed: BTreeSet<String> = ["crates/spawn-core/src/bridge.rs"]
+    let core_allowed: BTreeSet<String> = ["crates/spawn-core/src/bridge/config.rs"]
         .into_iter()
         .map(str::to_string)
         .collect();
@@ -589,7 +589,15 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
     );
 
     let exact_allowlist: [(&str, &[&str]); 4] = [
-        ("spawn-cli", &["crates/spawn-cli/src/serve.rs"]),
+        (
+            "spawn-cli",
+            &[
+                "crates/spawn-cli/src/serve.rs",
+                // PR #299 added direct TcpListener transport and Forwarded IP checks under serve/.
+                "crates/spawn-cli/src/serve/device_auth.rs",
+                "crates/spawn-cli/src/serve/transport.rs",
+            ],
+        ),
         ("spawn-jev", &["crates/spawn-jev/src/lib.rs"]),
         (
             "spawn-node-gateway",
