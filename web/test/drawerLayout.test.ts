@@ -47,3 +47,15 @@ test("AgentDetail splits title row and wrapping badge bar without shrink-0 on he
   assert.ok(headerBlock.includes("flex-wrap"), "AgentDetail header badges wrap cleanly onto secondary row");
   assert.ok(headerBlock.includes("useLocale") || detail.includes("tr(locale,"), "AgentDetail localizes header strings via tr()");
 });
+
+test("CardHeader expands height with flex-wrap instead of rigid h-10 so long titles and meta never overflow one line", () => {
+  const ui = readFileSync(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
+  const card = ui.slice(ui.indexOf("export function Card("), ui.indexOf("export function CardHeader("));
+  assert.ok(card.includes("min-w-0"), "Card keeps min-w-0 inside flex containers");
+
+  const headerSlice = ui.slice(ui.indexOf("export function CardHeader("), ui.indexOf("export function Eyebrow("));
+  assert.ok(headerSlice.includes("min-h-10"), "CardHeader uses min-h-10 instead of fixed h-10");
+  assert.ok(!/"[^"]*\bflex h-10\b/.test(headerSlice), "CardHeader must not hardcode single-line flex h-10");
+  assert.ok(headerSlice.includes("flex-wrap"), "CardHeader wraps title and meta onto secondary rows");
+  assert.ok(!headerSlice.includes("ml-auto flex min-w-0 shrink-0"), "CardHeader meta must not set shrink-0 against wrapping title");
+});
