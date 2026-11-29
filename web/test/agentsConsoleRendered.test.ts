@@ -587,6 +587,8 @@ function terminalHost(addresses: readonly string[]) {
     holdingActions: false,
     /** Terminals whose screen answers 404 for now. */
     gone: new Set<string>(),
+    /** Terminals whose screen answers 503 for now: there, but not readable. */
+    unreadable: new Set<string>(),
     guard: (address: string) => guardOfTurn(turns.get(address) ?? 0),
     guardAfter: guardOfTurn,
     conflicts: () => host.actions.filter((sent) => sent.status === 409).length,
@@ -615,6 +617,10 @@ function terminalHost(addresses: readonly string[]) {
           host.timeline.push(`reload of ${address} released`);
         }
         if (host.gone.has(address)) return answer(404, { error: "terminal not found" });
+        if (host.unreadable.has(address)) {
+          host.timeline.push(`snapshot of ${address} -> 503`);
+          return answer(503, { error: "terminal host unavailable" });
+        }
         return answer(200, snapshotOf(address, turns.get(address) ?? 0), () =>
           host.timeline.push(`snapshot of ${address} read`),
         );
@@ -639,7 +645,11 @@ function terminalHost(addresses: readonly string[]) {
           return answer(200, { outcome_kind: "text_sent", status: "working", turn: turn + 1 });
         }
         if (action.action === "interrupt") {
-          return answer(200, { outcome_kind: "interrupted", outcome: "idle", key_sent: "ctrl+c" });
+          return answer(200, {
+            outcome_kind: "interrupted",
+            outcome: { outcome: "stopped" },
+            key_sent: "ctrl+c",
+          });
         }
         return answer(200, { outcome_kind: "keys_sent", status: "idle", turn: turn + 1 });
       }
@@ -805,8 +815,20 @@ const SEND_CHORDS = "发送按键";
 const CHORD_DRAFT = "自定义 guarded 按键序列";
 const REFRESH = "刷新";
 
+const STALE_AFTER_ACTION = /上一个动作之后的屏幕快照尚未刷新成功.*带 Guard 的动作未发送/;
+
 const interrupts = (host: TerminalHost) =>
   host.actions.filter((sent) => sent.action.action === "interrupt");
+/** What the console says in its regions of one ARIA role, in document order:
+ * `alert` is a failed composer action, `status` a result or a Direct Keyboard
+ * notice. */
+const said = (view: MountedConsole, role: "alert" | "status") =>
+  view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
+/** The `send_keys` POSTs that carried exactly `keys`. */
+const chords = (host: TerminalHost, ...keys: string[]) =>
+  host.actions.filter(
+    (sent) => sent.action.action === "send_keys" && sent.action.keys.join(" ") === keys.join(" "),
+  );
 
 test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount has committed", async () => {
   const host = terminalHost(["t1"]);
@@ -900,6 +922,108 @@ test("a composer chord waiting behind a reload is not sent once the operator has
   await settle();
   assert.match(view.container.textContent, /guard 0x0000000000000000/, "t2's screen is on show");
   assert.equal(host.actions.length, 1);
+  await view.unmount();
+});
+
+test("a composer chord waiting behind a reload stays unsent when the operator selects another terminal and comes back", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+
+  // t1 -> t2 -> t1, each a selection of its own, while t1's reload is out.
+  // The chord was clicked in a selection that has ended.
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  assert.equal(host.actions.length, 1);
+
+  // The reload lands with t1 selected again, and the chord's turn comes.
+  host.timeline.push("back on t1");
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(chords(host, "down"), [], "the chord from the ended selection is not sent");
+  assert.equal(host.actions.length, 1);
+  assert.ok(
+    host.timeline.slice(host.timeline.indexOf("back on t1")).includes("snapshot of t1 read"),
+    "t1's screen was reloaded with t1 selected",
+  );
+  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(1)}`), "and is on show");
+
+  // The composer is free, and a chord clicked in this selection goes out.
+  assert.equal(view.button("down").hasAttribute("disabled"), false);
+  await view.click(view.button("down"));
+  assert.deepEqual(chords(host, "down"), [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      status: 200,
+    },
+  ]);
+  await view.unmount();
+});
+
+test("a guarded composer chord waiting behind a reload that fails is not sent on the guard from before the action", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // A key moves the guard; the composer's chord waits behind its reload.
+  host.holdingSnapshots = true;
+  await view.press("a");
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+  assert.equal(view.button("down").hasAttribute("disabled"), true, "and the composer with it");
+
+  // The reload fails: the console still holds the guard from before the key.
+  host.unreadable.add("t1");
+  host.releaseSnapshots();
+  await settle();
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"), "the reload was answered 503");
+  assert.deepEqual(chords(host, "down"), [], "the chord is not sent on the old guard");
+  assert.equal(host.conflicts(), 0, "so there is no 409");
+  assert.equal(host.actions.length, 1);
+  assert.equal(view.button("down").hasAttribute("disabled"), false, "the composer is free again");
+  assert.equal(said(view, "alert").length, 1, "and says why nothing was sent");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+
+  // Clicked again while the screen is still unreadable: refused again. A key
+  // typed into the screen is refused as well, and says so in its own notice.
+  await view.click(view.button("down"));
+  await view.press("b");
+  assert.equal(host.actions.length, 1, "nothing guarded leaves on the old guard");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  assert.equal(said(view, "status").filter((text) => STALE_AFTER_ACTION.test(text)).length, 1, "the key's notice");
+
+  // What reads no screen is not held back: Ctrl+C interrupts, and is taken.
+  await view.press("c", { ctrlKey: true });
+  assert.deepEqual(interrupts(host), [
+    { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 }, status: 200 },
+  ]);
+  assert.deepEqual(said(view, "alert"), [], "the interrupt's result replaced the failure");
+  assert.equal(host.guard("t1"), host.guardAfter(2));
+
+  // Its reload failed too. The screen is readable again and a refresh lands:
+  // a guarded chord goes out on the guard both actions left.
+  assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 2);
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  await view.click(view.button("down"));
+  assert.deepEqual(chords(host, "down"), [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(2) },
+      status: 200,
+    },
+  ]);
+  assert.equal(host.conflicts(), 0);
+  assert.deepEqual(said(view, "alert"), []);
   await view.unmount();
 });
 

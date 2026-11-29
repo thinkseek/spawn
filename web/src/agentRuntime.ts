@@ -2994,7 +2994,8 @@ export type GuardedDisableReason =
   | "viewer_readonly"
   | "no_snapshot"
   | "terminal_exited"
-  | "plain_text_only";
+  | "plain_text_only"
+  | "stale_after_action";
 
 export type GuardedCapability =
   | { allowed: true; guard: string }
@@ -3012,6 +3013,8 @@ const VIEWER_READONLY_MSG =
   "当前为 ReadOnlyViewer 只读会话：仅支持观察 Spawn 受管终端，所有变更操作已禁用。";
 const PLAIN_TEXT_GUARDED_MSG =
   "PlainTextOnly 快照缺少 SGR 反显与光标保真度，依赖当前选择/画面的 guarded 动作（only_if / SendKeys）已在 UI 与服务端同时禁止。";
+const STALE_AFTER_ACTION_MSG =
+  "上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：带 Guard 的动作未发送。请等待下一次快照刷新，或点击「刷新」后重试。";
 
 /** Compute exact action permissions for the currently selected snapshot & role. */
 export function evaluateActionCapabilities(
@@ -4460,22 +4463,46 @@ export function isStaleSnapshotFetch(
   return held !== null && held.address === address && held.seq > seq;
 }
 
+/** True when `held` may show the screen from before an action: `answeredSeq`
+ * numbers the newest fetch that had started when the newest action aimed at
+ * the terminal got its answer (0: no action yet), and `held` came from that
+ * fetch or an earlier one. Only a fetch that started after the answer shows
+ * the screen the action left; a reload that failed leaves `held` as it was. */
+export function snapshotPredatesAction(held: LatestSnapshot, answeredSeq: number): boolean {
+  return held.seq <= answeredSeq;
+}
+
 /** Capabilities of the newest snapshot held for `address`: what an action sent
- * right now would be bound to. */
+ * right now would be bound to.
+ *
+ * A snapshot that predates the newest answered action (`answeredSeq`, see
+ * `snapshotPredatesAction`) still says what the terminal is, so an action
+ * that reads no screen (an interrupt, an unguarded send) goes out as before.
+ * Its guard is the one from before the action: nothing guarded is bound to
+ * it, and the guarded builders fail closed with the reason. */
 export function capabilitiesOfLatestSnapshot(
   role: SessionRole,
   serverReadOnlyRefused: boolean,
   latest: LatestSnapshot | null,
   address: string,
+  answeredSeq: number,
 ): ActionCapabilities {
-  return evaluateActionCapabilities(
+  const held = latest !== null && latest.address === address ? latest : null;
+  const capabilities = evaluateActionCapabilities(
     role,
     serverReadOnlyRefused,
-    latest !== null && latest.address === address
-      ? { kind: "ready", address, snapshot: latest.snapshot, capturedAtMs: 0 }
+    held !== null
+      ? { kind: "ready", address, snapshot: held.snapshot, capturedAtMs: 0 }
       : { kind: "idle" },
     address,
   );
+  if (held === null || !capabilities.guarded.allowed || !snapshotPredatesAction(held, answeredSeq)) {
+    return capabilities;
+  }
+  return {
+    ...capabilities,
+    guarded: { allowed: false, reason: "stale_after_action", message: STALE_AFTER_ACTION_MSG },
+  };
 }
 
 // ---------------------------------------------------------------------------
