@@ -124,6 +124,7 @@ fn cargo_home(dir: &Path) -> PathBuf {
 /// home under `dir`, a lease awaited `wait`, looked at every 20 ms.
 fn settings(dir: &Path, believe_reject: bool, wait: Duration) -> PrimarySettings {
     PrimarySettings {
+        fallback: remote::Fallback::FallbackLocal,
         believe_reject,
         artifacts: dir.join("artifacts"),
         results: dir.join("results"),

@@ -5922,6 +5922,22 @@ impl Judge {
                 );
                 None
             }
+            // SPAWN_GATE_REMOTE=node-required: this host compiles nothing,
+            // so a gate no node judged ends without a verdict (fail closed).
+            remote::PrimaryOutcome::Refused { why } => {
+                println!(
+                    "integrate: task {}: not judged (remote_required): {why}",
+                    task.id
+                );
+                Some(RemoteJudged {
+                    judged: Err(GateFailure::Aborted {
+                        reason: format!("{}: {why}", remote::REMOTE_REQUIRED),
+                        log: String::new(),
+                    }),
+                    given: inputs::known(Some(main), Some(candidate)),
+                    env: Value::Null,
+                })
+            }
             remote::PrimaryOutcome::Stopped => Some(RemoteJudged {
                 judged: Err(GateFailure::Aborted {
                     reason: gate::STOPPED.to_string(),
