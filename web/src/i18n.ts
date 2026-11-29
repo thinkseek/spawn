@@ -104,10 +104,6 @@ const NAV_LABELS: Record<string, { zh: string; en: string }> = {
   sessions: { zh: "会话", en: "Sessions" },
   grading: { zh: "评级", en: "Grading" },
   scorecard: { zh: "评分卡", en: "Scorecard" },
-  coverage: { zh: "文件覆盖", en: "File Coverage" },
-  rsi: { zh: "RSI 任务", en: "RSI Mission" },
-  alerts: { zh: "告警日志", en: "Alerts Log" },
-  storage: { zh: "存储树", en: "Storage Tree" },
   show: { zh: "拓扑大屏", en: "Topology" },
 };
 

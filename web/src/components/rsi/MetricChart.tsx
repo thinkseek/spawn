@@ -1,4 +1,3 @@
-import { ChartLine } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import type { Direction, MetricPoint } from "../../rsi";
@@ -19,7 +18,7 @@ const PAD_RIGHT = 14;
 const PAD_TOP = 14;
 const PAD_BOTTOM = 24;
 
-export function useWidth<T extends HTMLElement>() {
+function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null);
   const [width, setWidth] = useState(0);
   useLayoutEffect(() => {
@@ -66,38 +65,8 @@ export function MetricChart({
   const [hover, setHover] = useState<number | null>(null);
   const series = ratchet(points);
 
-  if (series.points.length === 0 || series.start === null) {
-    return (
-      <div ref={ref} className="relative" style={{ height }}>
-        <svg className="absolute inset-0 size-full" aria-hidden="true">
-          {[0.2, 0.4, 0.6, 0.8].map((at) => (
-            <line
-              key={at}
-              x1="0"
-              x2="100%"
-              y1={`${at * 100}%`}
-              y2={`${at * 100}%`}
-              className="stroke-surface-border"
-              strokeDasharray="2 4"
-            />
-          ))}
-        </svg>
-        <div className="relative flex h-full flex-col items-center justify-center gap-1.5 px-6 text-center">
-          <span className="grid size-8 place-items-center rounded-md border border-surface-border bg-surface-raised text-faint-foreground">
-            <ChartLine size={15} />
-          </span>
-          <p className="text-label font-medium text-muted-foreground">
-            No landed measurements yet
-          </p>
-          <p className="max-w-xs text-caption text-faint-foreground">
-            The first landing records the starting baseline
-            {target !== null ? ` and plots it against the ${formatMetric(target, unit)} target` : ""}
-            .
-          </p>
-        </div>
-      </div>
-    );
-  }
+  // A chart is drawn for landed values only; the caller shows none without.
+  if (series.points.length === 0 || series.start === null) return null;
 
   const { steps, start } = series;
   const usable = series.points;
@@ -247,12 +216,8 @@ export function MetricChart({
                 cx={x(index + 1)}
                 cy={y(value)}
                 r={hover === index ? radius + 1.5 : radius}
-                strokeWidth={point.accepted ? 2 : 1.75}
-                className={
-                  point.accepted
-                    ? "fill-success stroke-page-canvas"
-                    : "fill-surface stroke-destructive"
-                }
+                strokeWidth={2}
+                className="fill-success stroke-page-canvas"
               />
             );
           })}
@@ -306,13 +271,7 @@ export function MetricChart({
             <span className="tnum font-medium text-foreground">
               Task #{hovered.task}
             </span>
-            <span
-              className={
-                hovered.accepted ? "text-success" : "text-destructive"
-              }
-            >
-              {hovered.accepted ? "landed" : "rejected"}
-            </span>
+            <span className="text-success">landed</span>
           </div>
           <Row label="Candidate" value={formatMetric(hovered.candidate, unit)} />
           <Row label="Baseline" value={formatMetric(hovered.baseline, unit)} />
@@ -332,27 +291,6 @@ function Row({ label, value }: { label: string; value: string }) {
     <div className="flex items-baseline justify-between gap-3">
       <span className="text-muted-foreground">{label}</span>
       <span className="tnum text-foreground">{value}</span>
-    </div>
-  );
-}
-
-export function ChartLegend({ hasTarget }: { hasTarget: boolean }) {
-  return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-caption text-muted-foreground">
-      <span className="inline-flex items-center gap-1.5">
-        <span className="inline-block h-0.5 w-3.5 rounded bg-chart-line" />
-        baseline
-      </span>
-      <span className="inline-flex items-center gap-1.5">
-        <span className="inline-block size-2 rounded-full bg-success" />
-        landed
-      </span>
-      {hasTarget && (
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block w-3.5 border-t border-dashed border-success" />
-          target
-        </span>
-      )}
     </div>
   );
 }

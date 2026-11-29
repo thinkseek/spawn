@@ -70,12 +70,6 @@ export function alertStale(
   return agent.judgement && agent.judgement.stuck === null ? agent : null;
 }
 
-/** The open alerts the owner may act on: those that apply and are not
- * stale. The band and the Alerts badge count these. */
-export function actionableAlerts(alerts: readonly Alert[] | null, agents: readonly FleetAgent[] | null): Alert[] {
-  return liveAlerts(alerts, agents).filter((alert) => alertStale(alert, agents) === null);
-}
-
 /** "5 h", "52 min": an age in the words a line can hold. */
 export function ageText(ms: number, locale: Locale = "en"): string {
   const minutes = Math.max(0, Math.round(ms / 60_000));
