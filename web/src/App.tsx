@@ -2,14 +2,17 @@ import { Orbit, ShieldAlert, WifiOff } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  bindCurrentDevice,
   fetchActiveAlerts,
   fetchAlerts,
   fetchAttention,
+  fetchAuthSession,
   fetchOverview,
   fetchSessionTail,
   getInitialTokenProblem,
   getServeToken,
   live,
+  logoutCurrentDevice,
   peekActiveAlerts,
   peekAlerts,
   peekApi,
@@ -17,8 +20,10 @@ import {
   peekOverview,
   probeAuth,
   setServeToken,
+  subscribeAuthEpoch,
   subscribeAuthSync,
   usePoll,
+  type AuthSessionInfo,
 } from "./api";
 import { PAGE_EVENTS } from "./sessionWindow";
 import type { PollResult, SessionTail } from "./api";
@@ -26,10 +31,10 @@ import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
 import { TokenGate } from "./components/TokenGate";
+import { isDeviceTokenFormat, sessionRoleFromAuthSession } from "./deviceAuth";
 import {
   authStateFromProbe,
   authStateOnUnauthorized,
-  classifyTokenRole,
   isAbortError,
   type AuthGateState,
   type SessionRole,
@@ -110,6 +115,16 @@ const ShowView = retryableLazy(() =>
 );
 const StorageTreeView = retryableLazy(() =>
   loadStorageTreeView().then((module) => ({ default: module.StorageTreeView })),
+);
+const DeviceAuthModal = retryableLazy(() =>
+  import("./components/DeviceAuthModal").then((module) => ({
+    default: module.DeviceAuthModal,
+  })),
+);
+const MasterDrawer = retryableLazy(() =>
+  import("./components/MasterDrawer").then((module) => ({
+    default: module.MasterDrawer,
+  })),
 );
 
 const peekMissions = () => peekApi("/api/missions", normalizeMissions);
@@ -230,16 +245,23 @@ export default function App() {
   }, []);
 
   const handleSignOut = useCallback(() => {
-    setServeToken(null);
-    setAuth({
-      kind: "needs_token",
-      reason: "missing_token",
-      problem: null,
-      hasStoredToken: false,
-    });
+    live.stop();
+    void logoutCurrentDevice({ revoke_current: false })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!mounted.current) return;
+        setServeToken(null);
+        setAuth({
+          kind: "needs_token",
+          reason: "missing_token",
+          problem: null,
+          hasStoredToken: false,
+        });
+      });
   }, []);
 
   const handleClearStoredAndRetry = useCallback(async (): Promise<boolean> => {
+    await logoutCurrentDevice({ revoke_current: false }).catch(() => undefined);
     setServeToken(null);
     const result = await probeAuth();
     if (!mounted.current) return result.kind === "needs_token";
@@ -519,17 +541,63 @@ function DashboardShell({
   const openAlerts = applying.length;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
-  const [tokenRole, setTokenRole] = useState<SessionRole>(() =>
-    classifyTokenRole(getServeToken()),
-  );
+  const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
+  const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
+  const [masterOpen, setMasterOpen] = useState(false);
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  const autoBindAttemptedForTokenRef = useRef<string | null>(null);
+
   useEffect(() => {
-    setTokenRole(classifyTokenRole(getServeToken()));
-  }, [hasStoredToken]);
-  useEffect(() => {
-    return subscribeAuthSync(() => {
-      setTokenRole(classifyTokenRole(getServeToken()));
-    });
+    const bump = () => setSessionRefreshSeq((n) => n + 1);
+    const unsubEpoch = subscribeAuthEpoch(bump);
+    const unsubSync = subscribeAuthSync(bump);
+    return () => {
+      unsubEpoch();
+      unsubSync();
+    };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const loadSession = async () => {
+      const res = await fetchAuthSession(controller.signal).catch(() => null);
+      if (cancelled || controller.signal.aborted || !res || !res.ok) return;
+      setAuthSession(res.data);
+
+      const currentBearer = getServeToken();
+      if (
+        res.data.authenticated &&
+        !res.data.cookie_bound &&
+        currentBearer &&
+        isDeviceTokenFormat(currentBearer) &&
+        autoBindAttemptedForTokenRef.current !== currentBearer
+      ) {
+        autoBindAttemptedForTokenRef.current = currentBearer;
+        const bindRes = await bindCurrentDevice(
+          { set_cookie: true, mint_new: false },
+          controller.signal,
+        ).catch(() => null);
+        if (cancelled || controller.signal.aborted || !bindRes) return;
+        if (bindRes.ok && bindRes.data.cookie_bound) {
+          setServeToken(null, { keepLive: true });
+          setSessionRefreshSeq((n) => n + 1);
+        }
+      }
+    };
+
+    void loadSession();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [hasStoredToken, sessionRefreshSeq]);
+
+  const tokenRole = useMemo<SessionRole>(
+    () => sessionRoleFromAuthSession(authSession, getServeToken()),
+    [authSession, hasStoredToken, sessionRefreshSeq],
+  );
+  const canSignOut = hasStoredToken || Boolean(authSession?.cookie_bound);
   const selectAgentAddress = useCallback(
     (agent: string | null) =>
       setRoute((curr) =>
@@ -698,7 +766,10 @@ function DashboardShell({
         onShowStorage={showStorage}
         onShowShow={showShow}
         onShowSessions={showSessions}
-        onSignOut={hasStoredToken ? onSignOut : undefined}
+        onOpenMaster={() => setMasterOpen(true)}
+        onOpenDevices={() => setDevicesOpen(true)}
+        deviceLabel={authSession?.device?.label ?? null}
+        onSignOut={canSignOut ? onSignOut : undefined}
       />
       <Sidebar
         sessions={overview.data?.sessions ?? EMPTY_SESSIONS}
@@ -724,7 +795,10 @@ function DashboardShell({
         onShowShow={showShow}
         onShowSessions={showSessions}
         onSelect={selectSessionFromSidebar}
-        onSignOut={hasStoredToken ? onSignOut : undefined}
+        onOpenMaster={() => setMasterOpen(true)}
+        onOpenDevices={() => setDevicesOpen(true)}
+        deviceLabel={authSession?.device?.label ?? null}
+        onSignOut={canSignOut ? onSignOut : undefined}
       />
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -803,6 +877,27 @@ function DashboardShell({
         </RouteErrorBoundary>
       )}
       </div>
+
+      {masterOpen && (
+        <RouteErrorBoundary resetKey="master-drawer">
+          <Suspense fallback={null}>
+            <MasterDrawer onClose={() => setMasterOpen(false)} />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
+      {devicesOpen && (
+        <RouteErrorBoundary resetKey="device-auth-modal">
+          <Suspense fallback={null}>
+            <DeviceAuthModal
+              session={authSession}
+              hasStoredToken={hasStoredToken}
+              onClose={() => setDevicesOpen(false)}
+              onSessionChanged={() => setSessionRefreshSeq((n) => n + 1)}
+              onSignedOut={onSignOut}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
     </div>
   );
 }

@@ -741,7 +741,7 @@ fn pump_live_frames(
 pub(super) fn stream(
     request: Request,
     query: &str,
-    principal: AuthPrincipal,
+    principal: &AuthPrincipal,
     shared: &super::Shared,
 ) -> Result<(), String> {
     let pools = super::stream_pools(shared);
@@ -787,7 +787,7 @@ pub(super) fn stream(
 pub(super) fn serve_stream<S: StoreHandle>(
     request: Request,
     query: &str,
-    principal: AuthPrincipal,
+    principal: &AuthPrincipal,
     hub: &Hub,
     open: &dyn Fn() -> Result<S, String>,
     keepalive: Duration,

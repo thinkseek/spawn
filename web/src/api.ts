@@ -7,12 +7,29 @@ import {
   classifyStorageTokenEvent,
   probeAuthWithFetch,
   serveCredential,
+  validateSubmittedToken,
   verifyTokenWithFetch,
   type AuthProbeResult,
   type AuthSyncEvent,
   type TokenChoice,
   type TokenVerifyResult,
 } from "./token.ts";
+import {
+  bindDeviceWithFetch,
+  fetchAuthSessionWithFetch,
+  listDevicesWithFetch,
+  logoutDeviceWithFetch,
+  renameDeviceWithFetch,
+  revokeDeviceWithFetch,
+  type AuthSessionInfo,
+  type BindDeviceRequest,
+  type BindDeviceResponse,
+  type DeviceAuthResult,
+  type DeviceRole,
+  type DeviceTokenRecord,
+  type LogoutDeviceRequest,
+  type LogoutDeviceResponse,
+} from "./deviceAuth.ts";
 import {
   clearSnapshots,
   loadSnapshots,
@@ -460,6 +477,14 @@ function advanceAuthEpoch(): void {
   for (const listener of authEpochListeners) listener(authEpoch);
 }
 
+/** Advance the auth epoch and flush ETag caches (e.g. after cookie bind or logout). */
+export function bumpAuthEpoch(): void {
+  advanceAuthEpoch();
+}
+
+const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
+  fetch(url, { credentials: "same-origin", ...init });
+
 /** Subscribe to 401 unauthorized events raised at HTTP boundaries and cross-tab storage updates. */
 export function subscribeAuthSync(listener: AuthSyncListener): () => void {
   authSyncListeners.add(listener);
@@ -484,7 +509,7 @@ export function getInitialTokenProblem(): string | null {
 }
 
 /** Update or clear the active serve token, persist/clear localStorage, and flush cached ETags. */
-export function setServeToken(next: string | null): void {
+export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
   const normalized = next === null ? null : serveCredential(next);
   serveToken = normalized;
   initialTokenProblem = null;
@@ -495,10 +520,21 @@ export function setServeToken(next: string | null): void {
     // Storage disabled: kept in this page only.
   }
   advanceAuthEpoch();
-  if (normalized === null) live.stop();
+  if (normalized === null && !options?.keepLive) live.stop();
 }
 
-export type { AuthProbeResult, TokenVerifyResult };
+export type {
+  AuthProbeResult,
+  AuthSessionInfo,
+  BindDeviceRequest,
+  BindDeviceResponse,
+  DeviceAuthResult,
+  DeviceRole,
+  DeviceTokenRecord,
+  LogoutDeviceRequest,
+  LogoutDeviceResponse,
+  TokenVerifyResult,
+};
 
 /** Probe whether the current session (stored token or loopback no-token host) is accepted. */
 export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> {
@@ -510,7 +546,7 @@ export async function probeAuth(signal?: AbortSignal): Promise<AuthProbeResult> 
   const cachedTag = reads.etagOf("/api/overview");
   if (cachedTag) headers["If-None-Match"] = cachedTag;
   const result = await probeAuthWithFetch(
-    (url, init) => fetch(url, init),
+    sameOriginFetch,
     headers,
     signal,
     (payload, etag) => {
@@ -537,7 +573,7 @@ export async function verifyAndApplyToken(
 ): Promise<TokenVerifyResult> {
   return verifyTokenWithFetch(
     raw,
-    (url, init) => fetch(url, init),
+    sameOriginFetch,
     (token) => setServeToken(token),
     signal,
     (payload, etag) => {
@@ -627,7 +663,7 @@ function browserSessionStorage(): SnapshotStorageLike | null {
 
 /** The page's last answer at each URL, with its tag (validated.ts), backed by
  * safe same-session storage for allowlisted dashboard boards. */
-const reads = new Validated(undefined, {
+const reads = new Validated(sameOriginFetch, {
   onPersist: (url, etag, raw) => {
     saveSnapshot(browserSessionStorage(), tokenScope(serveToken), url, etag, raw);
   },
@@ -777,6 +813,7 @@ async function postJson(
   try {
     response = await fetch(url, {
       method: "POST",
+      credentials: "same-origin",
       signal,
       cache: "no-store",
       headers: { ...apiHeaders(), "Content-Type": "application/json", ...extra },
@@ -855,7 +892,7 @@ export async function fetchDigest(signal: AbortSignal): Promise<Digest> {
 /** The page's one live stream (stream.ts), shared among its tabs: started
  * by App, read by every poll that names its topics. */
 export const live = new LiveStream({
-  fetch: (url, init) => fetch(url, init),
+  fetch: sameOriginFetch,
   headers: apiHeaders,
   channel: () => (typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL_NAME) : null),
   locks:
@@ -1107,4 +1144,96 @@ export function usePoll<T>(
   }, [key, intervalMs, checked, liveTopics]);
 
   return { data, error, checkedAt };
+}
+
+/** `GET /api/auth/session`: inspect active principal, role, and bound device metadata. */
+export async function fetchAuthSession(
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<AuthSessionInfo>> {
+  const res = await fetchAuthSessionWithFetch(sameOriginFetch, apiHeaders(), signal);
+  if (!res.ok) reportUnauthorizedStatus(res.status);
+  return res;
+}
+
+/** `POST /api/auth/device/bind` using an interactive submitted token before entering the shell. */
+export async function bindDeviceWithToken(
+  rawToken: string,
+  body: BindDeviceRequest,
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<BindDeviceResponse>> {
+  const checked = validateSubmittedToken(rawToken);
+  if (!checked.ok) {
+    return {
+      ok: false,
+      status: 400,
+      message: checked.message,
+      code: "invalid_token_format",
+    };
+  }
+  const res = await bindDeviceWithFetch(
+    sameOriginFetch,
+    body,
+    {
+      Accept: "application/json",
+      Authorization: `Bearer ${checked.token}`,
+    },
+    signal,
+  );
+  if (res.ok && res.data.cookie_bound) advanceAuthEpoch();
+  return res;
+}
+
+/** `POST /api/auth/device/bind` using the current session credentials (e.g. mint pairing link or bind cookie). */
+export async function bindCurrentDevice(
+  body: BindDeviceRequest = {},
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<BindDeviceResponse>> {
+  const res = await bindDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  if (!res.ok) {
+    reportUnauthorizedStatus(res.status);
+    return res;
+  }
+  if (res.data.cookie_bound) advanceAuthEpoch();
+  return res;
+}
+
+/** `POST /api/auth/logout`: clear device cookie (and optionally revoke the current device). */
+export async function logoutCurrentDevice(
+  body: LogoutDeviceRequest = {},
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<LogoutDeviceResponse>> {
+  const res = await logoutDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  if (res.ok) advanceAuthEpoch();
+  return res;
+}
+
+/** `GET /api/auth/devices`: list registered persistent devices (`includeRevoked` adds `?all=true`). */
+export async function fetchBoundDevices(
+  includeRevoked = false,
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<DeviceTokenRecord[]>> {
+  const res = await listDevicesWithFetch(sameOriginFetch, includeRevoked, apiHeaders(), signal);
+  if (!res.ok) reportUnauthorizedStatus(res.status);
+  return res;
+}
+
+/** `PATCH /api/auth/devices/<id>`: rename an active bound device. */
+export async function renameBoundDevice(
+  deviceId: string,
+  label: string,
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const res = await renameDeviceWithFetch(sameOriginFetch, deviceId, label, apiHeaders(), signal);
+  if (!res.ok) reportUnauthorizedStatus(res.status);
+  return res;
+}
+
+/** `POST /api/auth/devices/<id>/revoke`: immediately revoke a single device credential. */
+export async function revokeBoundDevice(
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<DeviceAuthResult<DeviceTokenRecord>> {
+  const res = await revokeDeviceWithFetch(sameOriginFetch, deviceId, apiHeaders(), signal);
+  if (!res.ok) reportUnauthorizedStatus(res.status);
+  return res;
 }

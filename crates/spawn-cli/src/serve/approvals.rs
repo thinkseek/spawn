@@ -1189,7 +1189,7 @@ pub(super) enum Send {
 pub(super) fn act(
     mut request: Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     if *request.method() != Method::Post {
@@ -1424,7 +1424,7 @@ fn submit_sending(
 pub(super) fn acted(
     request: &mut Request,
     id: &str,
-    access: AuthPrincipal,
+    access: &AuthPrincipal,
     shared: &Shared,
     prompt: &dyn Fn(&SessionId) -> Result<Option<Prompt>, String>,
 ) -> Result<(u16, Value), (u16, String)> {
