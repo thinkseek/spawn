@@ -6,7 +6,7 @@ import { ROLE_LABEL, jobsText, judgeKind, onOwnJob, percent, sessionState } from
 import { currentToolText } from "../../home";
 import type { AgentLivenessView } from "../../ordering";
 import { StateBadge, StateDot } from "../StateDot";
-import { cx } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 
 /** Who decided a state. Jev (the model) is violet; the rules are neutral. */
 export function JudgeBadge({
@@ -16,25 +16,26 @@ export function JudgeBadge({
   judge: string | null | undefined;
   compact?: boolean;
 }) {
+  const { locale } = useLocale();
   const kind = judgeKind(judge);
   const style = {
     jev: {
       className: "bg-judge-tint text-jev ring-jev/30",
       icon: <Sparkles size={11} />,
       label: "Jev",
-      title: "Decided by Jev, the model judge",
+      title: tr(locale, "由模型判断（Jev）给出", "Decided by Jev, the model judge"),
     },
     rules: {
       className: "bg-muted text-muted-foreground ring-surface-border",
       icon: <ListChecks size={11} />,
-      label: "Rules",
-      title: "Settled by the deterministic rules",
+      label: tr(locale, "规则", "Rules"),
+      title: tr(locale, "由确定性规则判定", "Settled by the deterministic rules"),
     },
     other: {
       className: "bg-transparent text-faint-foreground ring-surface-border",
       icon: null,
       label: judge || "—",
-      title: judge ? `Judge: ${judge}` : "No judgement yet",
+      title: judge ? `${tr(locale, "判断方", "Judge")}: ${judge}` : tr(locale, "尚无判断", "No judgement yet"),
     },
   }[kind];
   return (
@@ -57,7 +58,14 @@ const ROLE_STYLE: Record<Role, string> = {
   rsi: "bg-chart-line/[0.06] text-muted-foreground ring-surface-border",
 };
 
+const ROLE_ZH: Record<Role, string> = {
+  supervisor: "主控",
+  worker: "工作者",
+  rsi: "RSI",
+};
+
 export function RoleBadge({ role }: { role: Role }) {
+  const { locale } = useLocale();
   return (
     <span
       className={cx(
@@ -65,7 +73,7 @@ export function RoleBadge({ role }: { role: Role }) {
         ROLE_STYLE[role],
       )}
     >
-      {ROLE_LABEL[role]}
+      {locale === "zh" ? ROLE_ZH[role] : ROLE_LABEL[role]}
     </span>
   );
 }
@@ -113,8 +121,10 @@ const LIVENESS_TONE: Record<AgentLivenessView["tone"], { badge: string; dot: str
   },
 };
 
-/** Compact liveness status pill distinguishing real progress (`实时推进`)
- * from quiet work (`静默运行`) and silent stalls (`疑似停滞`). */
+/** The agent's one status pill: real progress (`实时推进` / Active), quiet
+ * work, a silent stall, idle, blocked or offline, in the page's locale
+ * (`agentLiveness(agent, now, locale)`); the judged state and the process
+ * are on its tooltip, never a second badge beside it. */
 export function AgentLivenessPill({
   liveness,
   title,

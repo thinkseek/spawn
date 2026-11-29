@@ -110,13 +110,14 @@ export function FleetView({
     fleet.checkedAt,
     fleet.error,
     latestNodeBeatMs,
+    locale,
   );
   const freshnessLabel = data
     ? freshness.level === "fresh"
       ? displayUpdated
-        ? tr(locale, `更新于 ${relativeTime(displayUpdated)}`, `Updated ${relativeTime(displayUpdated)}`)
+        ? tr(locale, `更新于 ${relativeTime(displayUpdated, locale)}`, `Updated ${relativeTime(displayUpdated, locale)}`)
         : tr(locale, "实时", "Live")
-      : `${freshness.label} · ${displayUpdated ? relativeTime(displayUpdated) : "live"}`
+      : `${freshness.label} · ${displayUpdated ? relativeTime(displayUpdated, locale) : tr(locale, "实时", "live")}`
     : tr(locale, "连接中", "Connecting");
 
   const openAgent = useCallback(
@@ -184,8 +185,8 @@ export function FleetView({
                 role="status"
                 className="rounded-lg border border-destructive/30 bg-fail-tint px-3 py-2 text-caption text-destructive"
               >
-                {freshness.label}：
-                {tr(locale, "控制面快照未及时更新", "Control-plane snapshot has stalled")}
+                {freshness.label}
+                {tr(locale, "：控制面快照未及时更新", ": the control-plane snapshot has stalled")}
                 {freshness.driftMs !== null && freshness.driftMs > 0
                   ? tr(
                       locale,

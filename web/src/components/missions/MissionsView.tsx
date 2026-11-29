@@ -45,6 +45,8 @@ export function MissionsView({ missions }: { missions: PollResult<Missions> }) {
     now,
     missions.checkedAt,
     missions.error,
+    null,
+    locale,
   );
   const residents = data?.residents ?? [];
 
@@ -265,8 +267,8 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
       <p className="text-muted-foreground">
         {tr(
           locale,
-          "所有者锁定了此任务的代码源：门禁照常运行，已接受的任务等待合入。",
-          "The owner holds this mission's source: gates still run, accepted tasks wait to land.",
+          "代码源已锁定：门禁照常运行，通过的任务等待合入。",
+          "Source held: gates still run; accepted tasks wait to land.",
         )}
       </p>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
@@ -275,14 +277,14 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
         </Fact>
         {hold.reason && <Fact label={tr(locale, "原因", "Reason")}>{hold.reason}</Fact>}
         <Fact label={tr(locale, "锁定于", "Taken")}>
-          <span title={absoluteTitle(hold.held_at_ms)}>
-            {relativeTime(hold.held_at_ms)}
+          <span title={absoluteTitle(hold.held_at_ms, locale)}>
+            {relativeTime(hold.held_at_ms, locale)}
             {hold.by ? ` · ${hold.by}` : ""}
           </span>
         </Fact>
         {left !== null && (
           <Fact label={tr(locale, "到期", "Expires")}>
-            <span className="tnum" title={absoluteTitle(hold.expires_ms)}>
+            <span className="tnum" title={absoluteTitle(hold.expires_ms, locale)}>
               {left > 0
                 ? tr(locale, `${formatDuration(left)} 后`, `in ${formatDuration(left)}`)
                 : tr(locale, "已过期，集成器下一轮解除", "past its bound: ends at the integrator's next pass")}
@@ -342,7 +344,7 @@ function InfoPanel({ mission }: { mission: Mission }) {
         )}
         {budget && <Fact label={tr(locale, "预算", "Budget")}>{budget}</Fact>}
         {mission.objectives?.backlog && (
-          <Fact label="Backlog">
+          <Fact label={tr(locale, "待办", "Backlog")}>
             <span className="break-all font-mono">{mission.objectives.backlog}</span>
           </Fact>
         )}

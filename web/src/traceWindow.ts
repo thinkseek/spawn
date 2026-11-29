@@ -8,6 +8,7 @@ import type { TimeFold } from "./timeFold.ts";
 import type { Follow } from "./timeWindow.ts";
 import { spanEnd } from "./trace.ts";
 import type { Span, Trace } from "./trace.ts";
+import type { Locale } from "./i18n.ts";
 
 /** A gap with no span and no event of at least this long folds (§4.4). */
 export const TRACE_MIN_GAP_MS = 10 * 60_000;
@@ -105,8 +106,10 @@ export function runWindow(run: Span, fold: TimeFold, end: number): Follow {
 }
 
 /** "2 running · 125 done": the spans still open first, the rest after. */
-export function spanCounts(trace: Trace): string {
+export function spanCounts(trace: Trace, locale: Locale = "en"): string {
   const running = trace.spans.filter((span) => span.end === null).length;
   const done = trace.spans.length - running;
-  return running > 0 ? `${running} running · ${done} done` : `${done} done`;
+  const doneText = locale === "zh" ? `${done} 已完成` : `${done} done`;
+  if (running === 0) return doneText;
+  return `${locale === "zh" ? `${running} 运行中` : `${running} running`} · ${doneText}`;
 }

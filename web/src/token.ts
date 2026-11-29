@@ -1,9 +1,16 @@
+import { getLocale, tr } from "./i18n.ts";
+
 /** The serve token as a credential: what `spawn serve` accepts as
  * `SPAWN_SERVE_TOKEN` (visible ASCII, 1 to 512 characters), so it always
  * fits an `Authorization` header. Anything else is no token: a `?token=`
  * with a newline, a NUL or a non-Latin-1 character would make every
  * `fetch` throw before a request is sent. */
 export const TOKEN_PATTERN = /^[!-~]{1,512}$/;
+
+/** A message in the page's locale (the gate and error pages show these). */
+function say(zh: string, en: string): string {
+  return tr(getLocale(), zh, en);
+}
 
 /** `text` when it is a usable token, else null. */
 export function serveCredential(text: string | null | undefined): string | null {
@@ -134,13 +141,13 @@ export type AuthFetch = (url: string, init: RequestInit) => Promise<AuthFetchRes
 export function validateSubmittedToken(raw: string): TokenSubmitValidation {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
-    return { ok: false, message: "请输入 Token" };
+    return { ok: false, message: say("请输入令牌", "Enter a token") };
   }
   const credential = serveCredential(trimmed);
   if (credential === null) {
     return {
       ok: false,
-      message: "Token 格式无效（需为 1–512 位可见 ASCII 字符，不含空格或换行）",
+      message: say("令牌格式不正确（1–512 个可见 ASCII 字符，不含空格或换行）", "Invalid token (1–512 visible ASCII characters, no spaces or line breaks)"),
     };
   }
   return { ok: true, token: credential };
@@ -188,7 +195,7 @@ export async function probeAuthWithFetch(
       await response.arrayBuffer().catch(() => undefined);
       return {
         kind: "unreachable",
-        message: `服务端返回异常状态（HTTP ${response.status}），请稍后重试。`,
+        message: say(`服务端返回异常状态（HTTP ${response.status}），请稍后重试。`, `The server answered HTTP ${response.status}; try again shortly.`),
       };
     }
     try {
@@ -196,7 +203,7 @@ export async function probeAuthWithFetch(
       if (!isPlainJsonObject(payload)) {
         return {
           kind: "unreachable",
-          message: "服务端返回了非 JSON 概览响应，请检查网络或代理后重试。",
+          message: say("服务端返回了非 JSON 响应，请检查网络或代理后重试。", "The server did not answer with JSON; check the network or proxy and retry."),
         };
       }
       onPayload?.(payload, response.headers?.get("ETag") ?? null);
@@ -204,14 +211,14 @@ export async function probeAuthWithFetch(
     } catch {
       return {
         kind: "unreachable",
-        message: "服务端返回了非 JSON 响应（可能是代理页或网关错误），请检查后重试。",
+        message: say("服务端返回了非 JSON 响应（可能是代理或网关错误），请检查后重试。", "The server did not answer with JSON (likely a proxy or gateway page); check and retry."),
       };
     }
   } catch (cause) {
     if (isAbortError(cause)) throw cause;
     return {
       kind: "unreachable",
-      message: cause instanceof Error ? cause.message : "无法连接到服务端",
+      message: cause instanceof Error ? cause.message : say("无法连接到服务端", "Cannot reach the server"),
     };
   }
 }
@@ -241,7 +248,7 @@ export async function verifyTokenWithFetch(
       await response.arrayBuffer().catch(() => undefined);
       return {
         ok: false,
-        message: "Token 无效或已过期，请核对 SPAWN_SERVE_TOKEN 后重试。",
+        message: say("令牌无效或已过期，请核对后重试。", "Token rejected or expired; check it and retry."),
       };
     }
     if (response.status === 403) {
@@ -260,7 +267,7 @@ export async function verifyTokenWithFetch(
       await response.arrayBuffer().catch(() => undefined);
       return {
         ok: false,
-        message: `服务端返回异常状态（HTTP ${response.status}），请稍后重试。`,
+        message: say(`服务端返回异常状态（HTTP ${response.status}），请稍后重试。`, `The server answered HTTP ${response.status}; try again shortly.`),
       };
     }
     try {
@@ -268,7 +275,7 @@ export async function verifyTokenWithFetch(
       if (!isPlainJsonObject(payload)) {
         return {
           ok: false,
-          message: "服务端返回了非 JSON 响应，请确认地址后重试。",
+          message: say("服务端返回了非 JSON 响应，请确认地址后重试。", "The server did not answer with JSON; check the address and retry."),
         };
       }
       onVerified(checked.token);
@@ -277,14 +284,14 @@ export async function verifyTokenWithFetch(
     } catch {
       return {
         ok: false,
-        message: "服务端返回了非 JSON 响应（可能是代理页或网关错误），请确认后重试。",
+        message: say("服务端返回了非 JSON 响应（可能是代理或网关错误），请确认后重试。", "The server did not answer with JSON (likely a proxy or gateway page); check and retry."),
       };
     }
   } catch (cause) {
     if (isAbortError(cause)) throw cause;
     return {
       ok: false,
-      message: cause instanceof Error ? `无法连接服务端：${cause.message}` : "无法连接服务端",
+      message: cause instanceof Error ? say(`无法连接服务端：${cause.message}`, `Cannot reach the server: ${cause.message}`) : say("无法连接服务端", "Cannot reach the server"),
     };
   }
 }

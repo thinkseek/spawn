@@ -26,7 +26,17 @@ import {
   withOutcomes,
   withSent,
 } from "../../input";
-import { cx } from "../ui";
+import { cx, tr, useLocale, type Locale } from "../ui";
+
+/** What a queued input waits for, in the operator's words: the agent is
+ * mid-turn, and the message goes in when the turn ends. */
+export function busyAgentHint(locale: Locale): string {
+  return tr(
+    locale,
+    "Agent 正在处理本轮对话：发送的消息将在本轮结束后自动提交",
+    "Agent is busy; queued input will be delivered when the turn finishes",
+  );
+}
 
 /** Tallest the box grows, in pixels, before it scrolls. */
 const MAX_HEIGHT = 200;
@@ -61,6 +71,7 @@ export function InputBox({
   commands?: readonly CommandState[] | null;
   className?: string;
 }) {
+  const { locale } = useLocale();
   const writable = useWritable(sessionId);
   const [refusedBy, setRefusedBy] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -119,10 +130,10 @@ export function InputBox({
 
   const placeholder =
     state.state === "checking"
-      ? "Checking whether this page may type…"
+      ? tr(locale, "正在检查输入权限…", "Checking whether this page may type…")
       : ready
-        ? `Type to ${to}… Enter sends, Shift+Enter starts a new line`
-        : "Read-only here";
+        ? tr(locale, `发消息给 ${to}… Enter 发送，Shift+Enter 换行`, `Message ${to}… Enter sends, Shift+Enter for a new line`)
+        : tr(locale, "此处只读", "Read-only here");
 
   return (
     <div className={cx("min-w-0", className)}>
@@ -133,7 +144,7 @@ export function InputBox({
           rows={1}
           value={text}
           disabled={!ready || sending}
-          aria-label={`Type to ${to}`}
+          aria-label={tr(locale, `发消息给 ${to}`, `Message ${to}`)}
           placeholder={placeholder}
           onChange={(event) => {
             setText(event.target.value);
@@ -159,7 +170,7 @@ export function InputBox({
           type="button"
           onClick={() => void send()}
           disabled={!ready || sending || text.trim() === ""}
-          title={ready ? `Send to ${to} (Enter)` : undefined}
+          title={ready ? tr(locale, `发送给 ${to} (Enter)`, `Send to ${to} (Enter)`) : undefined}
           className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-3 text-caption font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50"
         >
           {sending ? (
@@ -167,7 +178,7 @@ export function InputBox({
           ) : (
             <SendHorizontal size={13} />
           )}
-          Send
+          {tr(locale, "发送", "Send")}
         </button>
       </div>
       {state.state === "no" && (
@@ -179,11 +190,11 @@ export function InputBox({
       {problem && <p className="mt-1 text-caption text-destructive">{problem}</p>}
       {ready && stopped && (
         <p className="mt-1 text-caption text-faint-foreground">
-          {to} runs no execution now: an input to it fails at once.
+          {tr(locale, `${to} 当前未运行，消息会立即失败`, `${to} is not running; a message to it fails at once`)}
         </p>
       )}
       {sent.length > 0 && (
-        <ul className="mt-1.5 space-y-1" aria-label={`Sent to ${to}`}>
+        <ul className="mt-1.5 space-y-1" aria-label={tr(locale, `已发送给 ${to}`, `Sent to ${to}`)}>
           {sent.map((entry) => (
             <SentRow key={entry.key} entry={entry} state={progress(entry, commands)} />
           ))}
@@ -248,24 +259,27 @@ function useCommandsWhile(
 }
 
 function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
+  const { locale } = useLocale();
   const [icon, label, tone]: [ReactNode, string, string] = (() => {
     switch (state.stage) {
       case "sending":
-        return [<LoaderCircle size={12} className="animate-spin" />, "Sending", "text-muted-foreground"];
+        return [<LoaderCircle size={12} className="animate-spin" />, tr(locale, "发送中", "Sending"), "text-muted-foreground"];
       case "queued":
-        return [<Clock size={12} />, "Sent", "text-muted-foreground"];
+        return [<Clock size={12} />, tr(locale, "已发送", "Sent"), "text-muted-foreground"];
       case "waiting":
-        return [<Hourglass size={12} />, "Waiting for its turn", "text-warning"];
+        return [<Hourglass size={12} />, tr(locale, "排队中", "Queued"), "text-warning"];
       case "typed":
         return [
           <CircleCheck size={12} />,
-          state.at_ms ? `Typed ${clockTime(state.at_ms)}` : "Typed",
+          state.at_ms
+            ? tr(locale, `已送达 ${clockTime(state.at_ms)}`, `Delivered ${clockTime(state.at_ms)}`)
+            : tr(locale, "已送达", "Delivered"),
           "text-success",
         ];
       case "failed":
-        return [<CircleAlert size={12} />, "Not typed", "text-destructive"];
+        return [<CircleAlert size={12} />, tr(locale, "未送达", "Not delivered"), "text-destructive"];
       case "refused":
-        return [<CircleAlert size={12} />, "Not sent", "text-destructive"];
+        return [<CircleAlert size={12} />, tr(locale, "未发送", "Not sent"), "text-destructive"];
     }
   })();
   const error = state.stage === "failed" || state.stage === "refused" ? state.error : null;
@@ -277,9 +291,9 @@ function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
           className={cx("inline-flex shrink-0 items-center gap-1 self-center font-medium", tone)}
           title={
             state.stage === "waiting"
-              ? "The agent is in a turn: the Bridge types it when the turn ends"
+              ? busyAgentHint(locale)
               : state.stage === "queued"
-                ? "Taken; not handled yet"
+                ? tr(locale, "已接收，尚未处理", "Received; not handled yet")
                 : undefined
           }
         >
@@ -300,7 +314,7 @@ function SentRow({ entry, state }: { entry: Sent; state: Progress }) {
           {error}
           {state.stage === "refused" &&
             error.startsWith("Cannot reach") &&
-            " Send it again: unchanged, it keeps its key and types once."}
+            tr(locale, " 可原样重发，不会重复提交。", " Send it again unchanged; it goes in once.")}
         </p>
       )}
     </li>

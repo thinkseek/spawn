@@ -41,6 +41,8 @@ export function Timeline({
   reassignedTo = null,
   reassignedFrom = null,
   onOpenSession,
+  sidePanelOpen = false,
+  onSpanOpen,
 }: {
   sessionId: string;
   tail: EventWindow;
@@ -54,6 +56,10 @@ export function Timeline({
   reassignedFrom?: TaskLink | null;
   /** Open another session's timeline (a reassign's other end). */
   onOpenSession?: (sessionId: string) => void;
+  /** The page's details rail is open (the trace closes its span detail). */
+  sidePanelOpen?: boolean;
+  /** The trace opened a span detail (the page folds its rail). */
+  onSpanOpen?: () => void;
 }) {
   const { locale } = useLocale();
   const [mode, choose] = useStoredChoice<Mode>("spawn.timeline.mode", MODES, "stream");
@@ -118,8 +124,8 @@ export function Timeline({
             }
             hint={
               earlier
-                ? tr(locale, "最近一段仅包含观察器自身的内部事件。", "The latest stretch holds only the observer's own events.")
-                : tr(locale, "当 Agent 产生操作事件后会实时展示在此。", "Events appear here as the agent's hooks report them.")
+                ? tr(locale, "最近一段没有可显示的事件", "Nothing to show in the latest stretch")
+                : tr(locale, "Agent 有动作后会实时出现", "Events appear as the agent works")
             }
           />
           {earlier && (
@@ -182,7 +188,15 @@ export function Timeline({
   ) : mode === "trace" ? (
     <RouteErrorBoundary resetKey={`trace:${sessionId}`} compact>
       <Suspense fallback={<div className="min-h-0 flex-1" />}>
-        <TraceView events={events} executions={executions} commands={commands} to={to} header={toggle} />
+        <TraceView
+          events={events}
+          executions={executions}
+          commands={commands}
+          to={to}
+          header={toggle}
+          sidePanelOpen={sidePanelOpen}
+          onSpanOpen={onSpanOpen}
+        />
       </Suspense>
     </RouteErrorBoundary>
   ) : (
@@ -202,9 +216,10 @@ function ReassignLinks({
   from: TaskLink | null;
   onOpen?: (sessionId: string) => void;
 }) {
+  const { locale } = useLocale();
   const links = [
-    to ? { link: to, words: `Reassigned to task #${to.task}` } : null,
-    from ? { link: from, words: `Took over task #${from.task}` } : null,
+    to ? { link: to, words: tr(locale, `已改派至任务 #${to.task}`, `Reassigned to task #${to.task}`) } : null,
+    from ? { link: from, words: tr(locale, `接手任务 #${from.task}`, `Took over task #${from.task}`) } : null,
   ].filter((entry): entry is { link: TaskLink; words: string } => entry !== null);
   if (links.length === 0) return null;
   return (
@@ -215,7 +230,7 @@ function ReassignLinks({
           type="button"
           disabled={!onOpen}
           onClick={() => onOpen?.(link.session_id)}
-          title={`Open ${link.session_id}`}
+          title={tr(locale, `打开 ${link.session_id}`, `Open ${link.session_id}`)}
           className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground disabled:opacity-60"
         >
           {words} · {link.session_id}
@@ -234,6 +249,7 @@ const COLUMNS =
   "md:grid-cols-[3rem_4.5rem_4.5rem_minmax(9rem,13rem)_minmax(0,1fr)]";
 
 function EventList({ events, header }: { events: TimelineEvent[]; header: ReactNode }) {
+  const { locale } = useLocale();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const [following, setFollowing] = useState(true);
@@ -248,7 +264,7 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex h-11 shrink-0 items-center px-4 sm:px-5">{header}</div>
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 px-4 py-1 sm:px-5">{header}</div>
       <div
         ref={scrollRef}
         onScroll={() => {
@@ -268,11 +284,11 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
             COLUMNS,
           )}
         >
-          <span className="text-right">Seq</span>
-          <span>Time</span>
-          <span>Source</span>
-          <span>Event</span>
-          <span>Detail</span>
+          <span className="text-right">{tr(locale, "序号", "Seq")}</span>
+          <span>{tr(locale, "时间", "Time")}</span>
+          <span>{tr(locale, "来源", "Source")}</span>
+          <span>{tr(locale, "事件", "Event")}</span>
+          <span>{tr(locale, "详情", "Detail")}</span>
         </div>
         <ol className="pb-2">
           {events.map((event, index) => {
@@ -366,7 +382,7 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
           className="absolute bottom-4 left-1/2 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] hover:bg-surface-selected"
         >
           <ArrowDown size={12} />
-          Jump to latest
+          {tr(locale, "跳到最新", "Jump to latest")}
         </button>
       )}
     </div>

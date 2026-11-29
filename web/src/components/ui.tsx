@@ -2,7 +2,7 @@ import { WifiOff, X } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
-import { absoluteTitle, relativeTime } from "../format";
+import { absoluteTitle, relativeTime, sinceText } from "../format";
 import {
   getLocale,
   setLocale,
@@ -374,25 +374,23 @@ export const FOCUS_RING_INSET =
 export function Ago({
   ms,
   className,
-  format = relativeTime,
+  format,
 }: {
   ms: number | null | undefined;
   className?: string;
   format?: (ms: number | null | undefined) => string;
 }) {
+  const { locale } = useLocale();
   const valid = ms != null && Number.isFinite(ms) && ms > 0;
   return (
     <time
       dateTime={valid ? new Date(ms).toISOString() : undefined}
-      title={absoluteTitle(ms)}
+      title={absoluteTitle(ms, locale)}
       className={cx("tnum whitespace-nowrap", className)}
     >
-      {format(ms)}
+      {format ? format(ms) : relativeTime(ms, locale)}
     </time>
   );
 }
 
-/** "12m" from "12m ago": a duration up to now. */
-export function sinceText(ms: number | null | undefined): string {
-  return relativeTime(ms).replace(" ago", "");
-}
+export { sinceText };

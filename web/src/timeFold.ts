@@ -154,10 +154,11 @@ function liveInstant(fold: TimeFold): boolean {
 }
 
 /** How long a break stands for, as a short label: "5h 12m idle". */
-export function breakLabel(item: Break): string {
+export function breakLabel(item: Break, locale: "zh" | "en" = "en"): string {
   const minutes = Math.round((item.to - item.from) / 60_000);
-  if (minutes < 60) return `${minutes}m idle`;
+  const idle = (span: string) => (locale === "zh" ? `空闲 ${span}` : `${span} idle`);
+  if (minutes < 60) return idle(`${minutes}m`);
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return minutes % 60 === 0 ? `${hours}h idle` : `${hours}h ${minutes % 60}m idle`;
-  return `${Math.round(hours / 24)}d idle`;
+  if (hours < 48) return idle(minutes % 60 === 0 ? `${hours}h` : `${hours}h ${minutes % 60}m`);
+  return idle(`${Math.round(hours / 24)}d`);
 }

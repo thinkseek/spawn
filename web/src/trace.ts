@@ -717,7 +717,8 @@ export function commandProper(summary: string): string {
 
 /** A span's row text: `Bash · cargo test -p spawn-cli` for a tool call
  * with a summary, its label otherwise. */
-export function rowText(span: Span, trace?: Trace): string {
+export function rowText(span: Span, trace?: Trace, locale: "zh" | "en" = "en"): string {
+  const zh = locale === "zh";
   switch (span.kind) {
     case "tool":
       return span.summary ? `${span.label} · ${shortSummary(span.label, span.summary)}` : span.label;
@@ -725,12 +726,17 @@ export function rowText(span: Span, trace?: Trace): string {
       return span.summary ? `${span.label} · ${span.summary}` : span.label;
     case "turn": {
       // `turn 3 · 14 tools`: the tools are its children.
-      if (!trace) return span.label;
+      const turn = /^turn(?: (\d+))?$/.exec(span.label);
+      const label = zh && turn ? (turn[1] ? `第 ${turn[1]} 轮` : "轮次") : span.label;
+      if (!trace) return label;
       const tools = span.childIds.filter((id) => trace.byId.get(id)?.kind === "tool").length;
-      return tools > 0 ? `${span.label} · ${tools} tool${tools === 1 ? "" : "s"}` : span.label;
+      if (tools === 0) return label;
+      return zh ? `${label} · ${tools} 个工具` : `${label} · ${tools} tool${tools === 1 ? "" : "s"}`;
     }
-    case "execution":
-      return span.state === "open" ? `${span.label} · running` : span.label;
+    case "execution": {
+      const label = zh ? span.label.replace(/^execution\b/, "执行") : span.label;
+      return span.state === "open" ? `${label} · ${zh ? "运行中" : "running"}` : label;
+    }
   }
 }
 

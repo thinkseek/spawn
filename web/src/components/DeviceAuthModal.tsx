@@ -41,11 +41,14 @@ export interface DeviceAuthModalProps {
 }
 
 /**
- * Responsive slide-over modal for inspecting current authentication principal,
- * upgrading Bearer login into a 10-year HttpOnly device cookie, minting one-tap
- * pairing links for Android/iPad/phones, renaming devices, and revoking stolen
- * or obsolete devices individually.
+ * Devices & access: how this browser is signed in, remembering it so it
+ * needs no token next time, one-time pairing links for a phone or tablet,
+ * and renaming or revoking each remembered device.
  */
+
+function roleWord(role: DeviceRole, locale: "zh" | "en"): string {
+  return role === "operator" ? tr(locale, "可操控", "Can operate") : tr(locale, "仅查看", "View only");
+}
 export function DeviceAuthModal({
   session,
   hasStoredToken,
@@ -98,11 +101,7 @@ export function DeviceAuthModal({
     if (!res.ok) {
       setListError(
         res.status === 503
-          ? tr(
-              locale,
-              "服务端未启用 Postgres 持久化设备库（SPAWN_DATABASE_URL 未配置或不可用）。",
-              "Postgres device store is unavailable on the server.",
-            )
+          ? tr(locale, "服务端未启用设备存储，暂时无法管理设备。", "Device storage is not enabled on the server.")
           : res.message,
       );
       return;
@@ -123,11 +122,7 @@ export function DeviceAuthModal({
       }, 2_000);
     } catch {
       setActionError(
-        tr(
-          locale,
-          "无法访问系统剪贴板，请手动长按复制。",
-          "Clipboard unavailable; please select and copy manually.",
-        ),
+        tr(locale, "无法访问剪贴板，请手动选择并复制。", "Clipboard unavailable; select and copy it manually."),
       );
     }
   };
@@ -152,13 +147,13 @@ export function DeviceAuthModal({
           bind.left_active === null
             ? tr(
                 locale,
-                "浏览器未保留 Cookie（可能已禁用 Cookie），本浏览器继续使用已保存的 Token 登录。",
-                "This browser did not keep the cookie (cookies may be blocked); it stays signed in with its saved token.",
+                "浏览器没有保存登录状态（可能禁用了 Cookie），将继续使用当前令牌登录。",
+                "This browser didn't keep the sign-in (cookies may be blocked); it stays signed in with its current token.",
               )
             : tr(
                 locale,
-                `浏览器未保留 Cookie，本浏览器继续使用已保存的 Token 登录。为它新建的设备「${bind.device.label}」未能撤销（${bind.left_active.message}），仍处于有效状态，请在下方列表中撤销。`,
-                `This browser did not keep the cookie; it stays signed in with its saved token. The device "${bind.device.label}" made for it could not be revoked (${bind.left_active.message}) and is still active: revoke it in the list below.`,
+                `浏览器没有保存登录状态，将继续使用当前令牌登录。为它新建的设备「${bind.device.label}」未能自动移除（${bind.left_active.message}），请在下方列表中吊销。`,
+                `This browser didn't keep the sign-in; it stays signed in with its current token. The device "${bind.device.label}" made for it could not be removed (${bind.left_active.message}); revoke it in the list below.`,
               ),
         );
         void loadDevices();
@@ -167,11 +162,7 @@ export function DeviceAuthModal({
         setServeToken(null, { keepLive: true });
         setBindLabel("");
         setBindFeedback(
-          tr(
-            locale,
-            "当前浏览器已绑定 10 年期 HttpOnly Cookie，本地明文 Token 已清理。",
-            "Browser bound to a 10-year HttpOnly cookie; raw localStorage token cleared.",
-          ),
+          tr(locale, "已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),
         );
         onSessionChanged();
         void loadDevices();
@@ -184,7 +175,7 @@ export function DeviceAuthModal({
     setMintError(null);
     setActionError(null);
     const res = await mintPairingDevice({
-      label: pairLabel.trim() || tr(locale, "便携设备", "Mobile device"),
+      label: pairLabel.trim() || tr(locale, "移动设备", "Mobile device"),
       role: pairRole,
     });
     setMintingPair(false);
@@ -254,13 +245,14 @@ export function DeviceAuthModal({
     }
   }, [minted]);
 
+  // How this browser signs in, in words: remembered, local, or a token.
   const transportLabel = session?.cookie_bound
-    ? tr(locale, "HttpOnly Cookie · 10年免登", "HttpOnly Cookie · Persistent")
+    ? tr(locale, "已记住此设备", "Remembered device")
     : session?.principal === "local_owner"
-      ? tr(locale, "本机回环免密连接", "Localhost Owner")
+      ? tr(locale, "本机访问", "Local access")
       : session?.principal === "readonly_viewer"
-        ? tr(locale, "临时只读令牌", "Temporary Viewer Token")
-        : tr(locale, "Bearer 访问令牌", "Bearer Token");
+        ? tr(locale, "临时查看", "Temporary view")
+        : tr(locale, "访问令牌", "Access token");
 
   return (
     <Drawer
@@ -273,7 +265,7 @@ export function DeviceAuthModal({
           </span>
           <div className="min-w-0">
             <h2 className="truncate text-body font-semibold text-foreground">
-              {tr(locale, "设备与会话授权管理", "Device & Session Authorization")}
+              {tr(locale, "设备与访问", "Devices & access")}
             </h2>
           </div>
         </div>
@@ -296,13 +288,11 @@ export function DeviceAuthModal({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
               <div className="text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-                {tr(locale, "当前会话凭据", "Current Session")}
+                {tr(locale, "当前浏览器", "This browser")}
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
                 <Badge tone={canMutate ? "success" : "info"} size="md">
-                  {canMutate
-                    ? tr(locale, "操作权限 (Operator)", "Operator · Full Control")
-                    : tr(locale, "只读权限 (Viewer)", "Viewer · Read-Only")}
+                  {canMutate ? tr(locale, "可操控", "Can operate") : tr(locale, "仅查看", "View only")}
                 </Badge>
                 <Badge tone="neutral" size="md">
                   {transportLabel}
@@ -323,7 +313,7 @@ export function DeviceAuthModal({
                     )}
                   >
                     <ShieldOff size={13} />
-                    {tr(locale, "退出并吊销本机", "Sign out & revoke")}
+                    {tr(locale, "退出并吊销本设备", "Sign out & revoke")}
                   </button>
                 )}
                 <button
@@ -353,11 +343,7 @@ export function DeviceAuthModal({
           {session && session.can_mutate && !session.cookie_bound && session.principal !== "local_owner" && (
             <div className="mt-3 rounded-control bg-inset p-3 shadow-hairline">
               <p className="text-caption text-muted-foreground">
-                {tr(
-                  locale,
-                  "当前通过 Bearer Token 访问。可立即为本浏览器签发独立设备凭据并转为 10 年 HttpOnly Cookie，清除本地明文 Token。",
-                  "Signed in via Bearer token. Bind this browser to a dedicated 10-year HttpOnly cookie and clear localStorage secrets.",
-                )}
+                {tr(locale, "绑定当前设备，以后免密访问。", "Remember this device so it signs in without a token.")}
               </p>
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <input
@@ -366,7 +352,8 @@ export function DeviceAuthModal({
                   maxLength={80}
                   onChange={(e) => setBindLabel(e.target.value)}
                   placeholder={defaultLabel}
-                  className="h-9 min-w-[180px] flex-1 rounded-control bg-surface px-2.5 text-label text-foreground shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground focus:ring-ring focus:outline-none"
+                  aria-label={tr(locale, "设备名称", "Device name")}
+                  className="h-9 min-w-0 flex-1 basis-40 rounded-control bg-surface px-2.5 text-label text-foreground shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground focus:ring-ring focus:outline-none"
                 />
                 <button
                   type="button"
@@ -380,7 +367,7 @@ export function DeviceAuthModal({
                   <ShieldCheck size={14} />
                   {bindingBrowser
                     ? tr(locale, "绑定中…", "Binding…")
-                    : tr(locale, "绑定当前设备（10年免登）", "Bind this browser")}
+                    : tr(locale, "绑定当前设备", "Remember this device")}
                 </button>
               </div>
             </div>
@@ -393,14 +380,14 @@ export function DeviceAuthModal({
             <div className="flex items-center gap-2">
               <Link2 size={15} className="text-foreground" />
               <h3 className="text-body font-semibold text-foreground">
-                {tr(locale, "为手机 / Android / 平板生成免登配对链接", "Pair Another Device (Phone / iPad / Android)")}
+                {tr(locale, "配对其他设备", "Pair another device")}
               </h3>
             </div>
             <p className="mt-1 text-caption text-muted-foreground">
               {tr(
                 locale,
-                "每次签发都会生成独立的 sd1. 设备凭据（不影响当前桌面浏览器登录）。在目标设备打开链接后将自动转为 10 年 HttpOnly Cookie。",
-                "Issues a standalone revocable sd1. credential without overwriting this browser's session. Opening the link on a target browser binds an HttpOnly cookie automatically.",
+                "生成一次性配对链接，在手机或平板上打开即可登录，不影响当前浏览器。",
+                "Create a one-time link; open it on a phone or tablet to sign in. This browser stays signed in.",
               )}
             </p>
 
@@ -410,21 +397,18 @@ export function DeviceAuthModal({
                 value={pairLabel}
                 maxLength={80}
                 onChange={(e) => setPairLabel(e.target.value)}
-                placeholder={tr(locale, "设备备注，如 Android 手机 / iPad", "Label, e.g. Android Phone / iPad")}
+                placeholder={tr(locale, "设备名称，如 iPad", "Device name, e.g. iPad")}
+                aria-label={tr(locale, "设备名称", "Device name")}
                 className="h-9 min-w-0 rounded-control bg-inset px-3 text-label text-foreground shadow-inset-field ring-1 ring-inset ring-line placeholder:text-faint-foreground focus:bg-surface focus:ring-ring focus:outline-none"
               />
               <select
                 value={pairRole}
                 onChange={(e) => setPairRole(e.target.value === "viewer" ? "viewer" : "operator")}
-                aria-label={tr(locale, "设备权限", "Device role")}
+                aria-label={tr(locale, "权限", "Access")}
                 className="h-9 rounded-control bg-inset px-2.5 text-caption font-medium text-foreground shadow-hairline ring-1 ring-inset ring-line focus:ring-ring focus:outline-none"
               >
-                <option value="operator">
-                  {tr(locale, "操作者 (可发主控/终端)", "Operator (Full access)")}
-                </option>
-                <option value="viewer">
-                  {tr(locale, "只读观察 (仅查看)", "Viewer (Read-only)")}
-                </option>
+                <option value="operator">{roleWord("operator", locale)}</option>
+                <option value="viewer">{roleWord("viewer", locale)}</option>
               </select>
               <button
                 type="button"
@@ -438,7 +422,7 @@ export function DeviceAuthModal({
                 <Plus size={14} />
                 {mintingPair
                   ? tr(locale, "生成中…", "Generating…")
-                  : tr(locale, "生成配对链接", "Generate Link")}
+                  : tr(locale, "生成配对链接", "Create link")}
               </button>
             </div>
 
@@ -454,12 +438,12 @@ export function DeviceAuthModal({
                   <span className="text-caption font-semibold text-foreground">
                     {tr(
                       locale,
-                      `已为「${minted.device.label}」生成一次性配对凭据（请立即复制保存，关闭后不再显示）`,
-                      `One-time credentials for "${minted.device.label}" (copy now; hidden once closed)`,
+                      `「${minted.device.label}」的配对链接（仅显示一次，请立即复制）`,
+                      `Pairing link for "${minted.device.label}" (shown once; copy it now)`,
                     )}
                   </span>
                   <Badge tone={minted.device.role === "operator" ? "success" : "info"}>
-                    {minted.device.role}
+                    {roleWord(minted.device.role, locale)}
                   </Badge>
                 </div>
 
@@ -479,7 +463,7 @@ export function DeviceAuthModal({
                       {copiedField === "url" ? <Check size={12} /> : <Copy size={12} />}
                       {copiedField === "url"
                         ? tr(locale, "已复制链接", "Copied")
-                        : tr(locale, "复制直达链接", "Copy Link")}
+                        : tr(locale, "复制链接", "Copy link")}
                     </button>
                   </div>
                 )}
@@ -498,8 +482,8 @@ export function DeviceAuthModal({
                   >
                     {copiedField === "token" ? <Check size={12} /> : <Copy size={12} />}
                     {copiedField === "token"
-                      ? tr(locale, "已复制 Token", "Copied")
-                      : tr(locale, "复制 Token", "Copy Token")}
+                      ? tr(locale, "已复制", "Copied")
+                      : tr(locale, "复制令牌", "Copy token")}
                   </button>
                 </div>
               </div>
@@ -514,7 +498,7 @@ export function DeviceAuthModal({
               <div className="flex items-center gap-2">
                 <Laptop size={15} className="text-foreground" />
                 <h3 className="text-body font-semibold text-foreground">
-                  {tr(locale, "已授权设备列表", "Authorized Devices")}
+                  {tr(locale, "已记住的设备", "Remembered devices")}
                 </h3>
                 <Badge tone="neutral" count={devices.length} />
               </div>
@@ -554,8 +538,8 @@ export function DeviceAuthModal({
                   ? tr(locale, "正在加载设备列表…", "Loading devices…")
                   : tr(
                       locale,
-                      "暂无已绑定设备。勾选「记住此设备」登录或点击上方生成配对链接即可添加。",
-                      "No bound devices yet. Sign in with 'Remember this device' or generate a pairing link above.",
+                      "还没有记住的设备。登录时勾选「记住此设备」，或在上方生成配对链接。",
+                      "No remembered devices yet. Tick “Remember this device” when signing in, or create a pairing link above.",
                     )}
               </p>
             ) : (
@@ -586,7 +570,8 @@ export function DeviceAuthModal({
                                   if (e.key === "Enter") void handleSaveRename(device.id);
                                   if (e.key === "Escape") setEditingId(null);
                                 }}
-                                className="h-8 min-w-[160px] flex-1 rounded-control bg-surface px-2 text-label text-foreground ring-1 ring-ring focus:outline-none"
+                                aria-label={tr(locale, "设备名称", "Device name")}
+                                className="h-8 min-w-0 flex-1 basis-40 rounded-control bg-surface px-2 text-label text-foreground ring-1 ring-ring focus:outline-none"
                               />
                               <button
                                 type="button"
@@ -612,7 +597,7 @@ export function DeviceAuthModal({
                                 {device.label}
                               </span>
                               <Badge tone={device.role === "operator" ? "success" : "info"}>
-                                {device.role}
+                                {roleWord(device.role, locale)}
                               </Badge>
                               {device.is_current && (
                                 <Badge tone="purple">
