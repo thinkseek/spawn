@@ -883,6 +883,46 @@ fn default_spawn_toml_path_with(env_lookup: &dyn Fn(&str) -> Option<String>) -> 
     })
 }
 
+/// Persistent rolling 7-day hardware telemetry ring cache file for `#/hardware`
+/// (`GET /api/hardware`).
+///
+/// Precedence: `SPAWN_HARDWARE_TELEMETRY_CACHE` ->
+/// `$SPAWN_DATA_ROOT/hardware-telemetry-history.json` ->
+/// `$XDG_DATA_HOME/spawn/hardware-telemetry-history.json` ->
+/// `$XDG_CACHE_HOME/spawn/hardware-telemetry-history.json` ->
+/// `$HOME/.local/share/spawn/hardware-telemetry-history.json` ->
+/// `.spawn/hardware-telemetry-history.json`.
+pub(crate) fn hardware_telemetry_cache_path() -> PathBuf {
+    hardware_telemetry_cache_path_with(&|name| env_value(name))
+}
+
+fn hardware_telemetry_cache_path_with(env_lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(explicit) = non_empty_env(env_lookup, "SPAWN_HARDWARE_TELEMETRY_CACHE") {
+        return PathBuf::from(explicit);
+    }
+    if let Some(data_root) = non_empty_env(env_lookup, "SPAWN_DATA_ROOT") {
+        return PathBuf::from(data_root).join("hardware-telemetry-history.json");
+    }
+    if let Some(xdg_data) = non_empty_env(env_lookup, "XDG_DATA_HOME") {
+        return PathBuf::from(xdg_data)
+            .join("spawn")
+            .join("hardware-telemetry-history.json");
+    }
+    if let Some(xdg_cache) = non_empty_env(env_lookup, "XDG_CACHE_HOME") {
+        return PathBuf::from(xdg_cache)
+            .join("spawn")
+            .join("hardware-telemetry-history.json");
+    }
+    if let Some(home) = non_empty_env(env_lookup, "HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("spawn")
+            .join("hardware-telemetry-history.json");
+    }
+    PathBuf::from(".spawn").join("hardware-telemetry-history.json")
+}
+
 /// Resolve the TOML file path used when writing `[auth.profiles.<name>]`.
 ///
 /// Precedence: explicit `--config <path>` -> `SPAWN_AUTH_CONFIG` ->
@@ -1896,5 +1936,58 @@ mod workspace_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardware_telemetry_cache_path_follows_precedence() {
+        use super::hardware_telemetry_cache_path_with;
+        use std::collections::HashMap;
+
+        let make_env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[
+                ("SPAWN_HARDWARE_TELEMETRY_CACHE", "/srv/custom/hw.json"),
+                ("SPAWN_DATA_ROOT", "/srv/data"),
+                ("HOME", "/home/u"),
+            ])),
+            PathBuf::from("/srv/custom/hw.json")
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[
+                ("SPAWN_DATA_ROOT", "/srv/data"),
+                ("XDG_DATA_HOME", "/home/u/.xdg-data"),
+                ("HOME", "/home/u"),
+            ])),
+            PathBuf::from("/srv/data/hardware-telemetry-history.json")
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[
+                ("XDG_DATA_HOME", "/home/u/.xdg-data"),
+                ("HOME", "/home/u"),
+            ])),
+            PathBuf::from("/home/u/.xdg-data/spawn/hardware-telemetry-history.json")
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[
+                ("XDG_CACHE_HOME", "/home/u/.cache"),
+                ("HOME", "/home/u"),
+            ])),
+            PathBuf::from("/home/u/.cache/spawn/hardware-telemetry-history.json")
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[("HOME", "/home/u")])),
+            PathBuf::from("/home/u/.local/share/spawn/hardware-telemetry-history.json")
+        );
+        assert_eq!(
+            hardware_telemetry_cache_path_with(&make_env(&[])),
+            PathBuf::from(".spawn/hardware-telemetry-history.json")
+        );
     }
 }

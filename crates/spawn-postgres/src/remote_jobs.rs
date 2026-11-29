@@ -628,6 +628,21 @@ pub struct NodeV1 {
     /// (printable ASCII, at most 64 bytes); none when not sent.
     #[serde(default)]
     pub node_version: Option<String>,
+    /// 1-minute host load average scaled by 1000 (`beat.load1_milli`), if reported.
+    #[serde(default)]
+    pub load1_milli: Option<u64>,
+    /// Available host memory in MiB (`beat.mem_available_mb`), if reported.
+    #[serde(default)]
+    pub mem_available_mb: Option<u64>,
+    /// Free ephemeral tmpfs budget in MiB (`beat.tmpfs_budget_mb.free`), if reported.
+    #[serde(default)]
+    pub tmpfs_free_mb: Option<u64>,
+    /// Total ephemeral tmpfs budget in MiB (`beat.tmpfs_budget_mb.total`), if reported.
+    #[serde(default)]
+    pub tmpfs_total_mb: Option<u64>,
+    /// Available capacity pools map (`beat.capacities`), if reported.
+    #[serde(default)]
+    pub capacities: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -652,6 +667,16 @@ struct RawNodeV1 {
     build_sha: Option<String>,
     #[serde(default)]
     node_version: Option<String>,
+    #[serde(default)]
+    load1_milli: Option<u64>,
+    #[serde(default)]
+    mem_available_mb: Option<u64>,
+    #[serde(default)]
+    tmpfs_free_mb: Option<u64>,
+    #[serde(default)]
+    tmpfs_total_mb: Option<u64>,
+    #[serde(default)]
+    capacities: Option<Value>,
 }
 
 impl TryFrom<RawNodeV1> for NodeV1 {
@@ -688,6 +713,11 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             power: raw.power,
             build_sha: raw.build_sha,
             node_version: raw.node_version,
+            load1_milli: raw.load1_milli,
+            mem_available_mb: raw.mem_available_mb,
+            tmpfs_free_mb: raw.tmpfs_free_mb,
+            tmpfs_total_mb: raw.tmpfs_total_mb,
+            capacities: raw.capacities,
         })
     }
 }
@@ -695,7 +725,9 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// The fields `nodes_v1`/`node_v1` read out of a node's last beat
 /// (`spawn_node_state.beat`), each null unless well formed: `power` an
 /// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
-/// printable ASCII characters. The gateway refuses a beat with a malformed
+/// printable ASCII characters, non-negative integer telemetry fields
+/// (`load1_milli`, `mem_available_mb`, `tmpfs_free_mb`, `tmpfs_total_mb`),
+/// and `capacities` object. The gateway refuses a beat with a malformed
 /// one; the checks here keep a row written another way from reaching the
 /// readers.
 const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
@@ -708,7 +740,26 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         'node_version',
         case when jsonb_typeof(n.beat -> 'node_version') = 'string'
                   and n.beat ->> 'node_version' ~ '^[\x20-\x7e]{1,64}$'
-             then n.beat -> 'node_version' end)";
+             then n.beat -> 'node_version' end,
+        'load1_milli',
+        case when jsonb_typeof(n.beat -> 'load1_milli') = 'number'
+                  and (n.beat ->> 'load1_milli') ~ '^[0-9]{1,18}$'
+             then n.beat -> 'load1_milli' end,
+        'mem_available_mb',
+        case when jsonb_typeof(n.beat -> 'mem_available_mb') = 'number'
+                  and (n.beat ->> 'mem_available_mb') ~ '^[0-9]{1,18}$'
+             then n.beat -> 'mem_available_mb' end,
+        'tmpfs_free_mb',
+        case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,free}') = 'number'
+                  and (n.beat #>> '{tmpfs_budget_mb,free}') ~ '^[0-9]{1,18}$'
+             then n.beat #> '{tmpfs_budget_mb,free}' end,
+        'tmpfs_total_mb',
+        case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,total}') = 'number'
+                  and (n.beat #>> '{tmpfs_budget_mb,total}') ~ '^[0-9]{1,18}$'
+             then n.beat #> '{tmpfs_budget_mb,total}' end,
+        'capacities',
+        case when jsonb_typeof(n.beat -> 'capacities') = 'object'
+             then n.beat -> 'capacities' end)";
 
 /// `POST /node/v1/enroll`'s call: the token's digest, the node's new key,
 /// its boot id and its spec (hashed by the gateway).
@@ -1338,6 +1389,11 @@ mod tests {
             "power": null,
             "build_sha": null,
             "node_version": null,
+            "load1_milli": null,
+            "mem_available_mb": null,
+            "tmpfs_free_mb": null,
+            "tmpfs_total_mb": null,
+            "capacities": null,
             "seq_hi": 1
         })
     }
@@ -1392,6 +1448,24 @@ mod tests {
 
         let active: NodeV1 = serde_json::from_value(base_node_json()).unwrap();
         assert_eq!(active.status, NodeStatus::Active);
+        assert_eq!(active.load1_milli, None);
+        assert_eq!(active.mem_available_mb, None);
+
+        let mut with_telemetry = base_node_json();
+        with_telemetry["load1_milli"] = json!(2450);
+        with_telemetry["mem_available_mb"] = json!(18_432);
+        with_telemetry["tmpfs_free_mb"] = json!(4096);
+        with_telemetry["tmpfs_total_mb"] = json!(8192);
+        with_telemetry["capacities"] = json!({"gate_sandbox": {"free": 3, "total": 4}});
+        let parsed: NodeV1 = serde_json::from_value(with_telemetry).unwrap();
+        assert_eq!(parsed.load1_milli, Some(2450));
+        assert_eq!(parsed.mem_available_mb, Some(18_432));
+        assert_eq!(parsed.tmpfs_free_mb, Some(4096));
+        assert_eq!(parsed.tmpfs_total_mb, Some(8192));
+        assert_eq!(
+            parsed.capacities,
+            Some(json!({"gate_sandbox": {"free": 3, "total": 4}}))
+        );
 
         let mut pending_json = base_node_json();
         pending_json["status"] = json!("pending");
