@@ -2,12 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  diskSpace,
   formatBucketLabel,
   formatCompactTokens,
   formatMemBytes,
   formatPct,
   hardwareUrl,
+  isolatedIndices,
+  nearestBucket,
   normalizeHardware,
+  telemetryCoverage,
+  usedOfTotalText,
+  type HardwareSeriesPoint,
 } from "../src/hardware.ts";
 
 const GIB = 1024 ** 3;
@@ -137,4 +143,78 @@ test("hardware formatters format tokens, percentages, memory, and bucket labels 
   assert.match(label24, /^\d{2}:\d{2}$/);
   const label7d = formatBucketLabel(1_794_224_000_000, "7d");
   assert.match(label7d, /^\d{1,2}\/\d{1,2} \d{2}:\d{2}$/);
+});
+
+const STEP = 60_000;
+function point(i: number, over: Partial<HardwareSeriesPoint> = {}): HardwareSeriesPoint {
+  return {
+    at_ms: 1_000_000 + i * STEP,
+    cpu_pct: null,
+    load1: null,
+    mem_used_pct: null,
+    mem_used_bytes: null,
+    mem_total_bytes: null,
+    tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_tokens: 0,
+    usd: 0,
+    samples: 0,
+    ...over,
+  };
+}
+
+test("telemetryCoverage says empty, warming (1–2 sampled buckets) and ready, and which measures exist", () => {
+  const empty = telemetryCoverage(Array.from({ length: 48 }, (_, i) => point(i, { tokens: i === 3 ? 900 : 0 })));
+  assert.equal(empty.phase, "empty");
+  assert.equal(empty.hasCpu, false);
+  assert.equal(empty.hasTokens, true);
+  assert.equal(empty.maxTokens, 900);
+
+  const warming = telemetryCoverage([
+    ...Array.from({ length: 47 }, (_, i) => point(i)),
+    point(47, { cpu_pct: 12.5, mem_used_pct: 31.6, samples: 3 }),
+  ]);
+  assert.deepEqual(
+    { phase: warming.phase, sampled: warming.sampledBuckets, samples: warming.totalSamples, tokens: warming.hasTokens },
+    { phase: "warming", sampled: 1, samples: 3, tokens: false },
+  );
+
+  const ready = telemetryCoverage(Array.from({ length: 5 }, (_, i) => point(i, { mem_used_pct: 30 + i, samples: 1 })));
+  assert.equal(ready.phase, "ready");
+  assert.equal(ready.hasMem, true);
+  assert.equal(ready.hasCpu, false);
+  assert.equal(telemetryCoverage([]).phase, "empty");
+});
+
+test("isolatedIndices marks lone readings a line cannot draw; nearestBucket finds the hovered bucket", () => {
+  const series = [
+    point(0, { cpu_pct: 10 }),
+    point(1),
+    point(2, { cpu_pct: 20 }),
+    point(3, { cpu_pct: 25 }),
+    point(4),
+    point(5, { cpu_pct: 40 }),
+  ];
+  assert.deepEqual(isolatedIndices(series, (pt) => pt.cpu_pct), [0, 5]);
+  assert.deepEqual(isolatedIndices([point(0, { cpu_pct: 1 })], (pt) => pt.cpu_pct), [0]);
+  assert.deepEqual(isolatedIndices(series, (pt) => pt.mem_used_pct), []);
+
+  assert.equal(nearestBucket([], 5), -1);
+  assert.equal(nearestBucket(series, 0), 0);
+  assert.equal(nearestBucket(series, series[2]!.at_ms + STEP * 0.4), 2);
+  assert.equal(nearestBucket(series, series[2]!.at_ms + STEP * 0.6), 3);
+  assert.equal(nearestBucket(series, Number.MAX_SAFE_INTEGER), 5);
+  assert.equal(nearestBucket(series, Number.NaN), -1);
+});
+
+test("diskSpace prefers free space, falls back to capacity, and usedOfTotalText stays compact", () => {
+  assert.deepEqual(diskSpace(120 * GIB, 3400 * GIB), { kind: "free", free_bytes: 120 * GIB, total_bytes: 3400 * GIB });
+  assert.deepEqual(diskSpace(74 * GIB, null), { kind: "free", free_bytes: 74 * GIB, total_bytes: null });
+  assert.deepEqual(diskSpace(null, 3400 * GIB), { kind: "total", total_bytes: 3400 * GIB });
+  assert.equal(diskSpace(null, null), null);
+
+  assert.equal(usedOfTotalText(604 * GIB, 1946 * GIB), "604G / 1.9T");
+  assert.equal(usedOfTotalText(null, 31 * GIB), "31G");
+  assert.equal(usedOfTotalText(null, null), "—");
 });

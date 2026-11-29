@@ -6,7 +6,6 @@ import {
   buildShaBadge,
   coresText,
   cpuLimit,
-  gibText,
   mergeNodeRows,
   nodeVersionText,
   normalizeNodeList,
@@ -130,15 +129,12 @@ test("an answer that is no list of nodes is a failed read, not an empty one", ()
   }
 });
 
-test("cores, limits and sizes read as the row says them", () => {
+test("cores and limits read as the row says them", () => {
   assert.equal(cpuLimit("max 100000"), null);
   assert.equal(cpuLimit("250000 100000"), 2.5);
   assert.equal(cpuLimit(""), null);
   assert.equal(coresText({ cores: 10, cpu_limit: 6 }), "10 (6 allowed)");
   assert.equal(coresText({ cores: 16, cpu_limit: null }), "16");
-  assert.equal(gibText(7.5 * GIB), "7.5G");
-  assert.equal(gibText(200 * GIB), "200G");
-  assert.equal(gibText(null), "—");
 });
 
 /** Issue #85: nodes reached over tcp or udp, directly or through hops, as
@@ -360,6 +356,21 @@ test("NodeRows and FleetDetailsSection wire build_sha monospace badge tooltip an
   }
   assert.ok(fleetView.includes("<FleetDetailsSection"), "FleetView renders lazy FleetDetailsSection");
   assert.ok(fleetDetails.includes("<NodeRows fleetNodes={data.nodes} />"), "FleetDetailsSection passes /api/fleet nodes to NodeRows");
+});
+
+test("NodeRows renders v1 telemetry (cpu, used/total mem, disk capacity, tmpfs) and links to #/hardware", () => {
+  const nodeRows = readFileSync(new URL("../src/components/fleet/NodeRows.tsx", import.meta.url), "utf8");
+  for (const needle of [
+    'href="#/hardware"',
+    "diskSpace(node.disk_free_bytes, node.disk_total_bytes)",
+    "usedOfTotalText(node.mem_used_bytes, node.mem_bytes)",
+    "node.arch ?? node.os",
+    "node.cpu_pct !== null",
+    "node.tmpfs_total_mb !== null",
+  ]) {
+    assert.ok(nodeRows.includes(needle), `NodeRows.tsx includes ${needle}`);
+  }
+  assert.ok(!nodeRows.includes("gibText(node.disk_free_bytes)} free"), "no unconditional '— free' disk cell");
 });
 
 test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, drained, and telemetry", () => {

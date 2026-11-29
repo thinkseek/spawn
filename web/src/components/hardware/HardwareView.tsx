@@ -1,10 +1,327 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
+import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
 
 import { readApi, usePoll } from "../../api";
-import { hardwareUrl, normalizeHardware, type HardwareResponse, type HardwareWindow } from "../../hardware";
-import { LiveStatus, PageHeader, tr, useLocale } from "../ui";
+import {
+  HARDWARE_WINDOWS,
+  diskSpace,
+  formatCompactTokens,
+  formatMemBytes,
+  formatPct,
+  hardwareUrl,
+  normalizeHardware,
+  usedOfTotalText,
+  type DiskSpace,
+  type HardwareNode,
+  type HardwareResponse,
+  type HardwareWindow,
+} from "../../hardware";
+import { absoluteTitle } from "../../format";
+import { nodeVersionText, powerText, shortBuildSha } from "../../nodes";
+import { SegmentedControl } from "../aui/kit";
+import { Card, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale, type Locale } from "../ui";
 import { TelemetryChart } from "./TelemetryChart";
 
+const POLL_MS = 15_000;
+
+/** Seconds/minutes/hours/days since `ms`, in the page's language. */
+function agoText(ms: number | null, locale: Locale): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return tr(locale, "从未上报", "never seen");
+  const s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const [n, zh, en] =
+    s < 60 ? [s, "秒前", "s ago"] : s < 3600 ? [Math.floor(s / 60), "分钟前", "m ago"] : s < 86_400 ? [Math.floor(s / 3600), "小时前", "h ago"] : [Math.floor(s / 86_400), "天前", "d ago"];
+  return tr(locale, `${n} ${zh}`, `${n}${en}`);
+}
+
+function stepWords(stepMs: number, locale: Locale): string {
+  const minutes = Math.round(stepMs / 60_000);
+  if (minutes < 60) return tr(locale, `每 ${minutes} 分钟`, `${minutes}-min buckets`);
+  const hours = Math.round(minutes / 6) / 10;
+  return tr(locale, `每 ${hours} 小时`, `${hours}-h buckets`);
+}
+
+/** Server states as a tone: live is good, lost/revoked failed, the rest need a look. */
+function stateTone(state: string): { text: string; dot: string } {
+  if (state === "live" || state === "active") return { text: "text-success", dot: "bg-ok-mark" };
+  if (state === "lost" || state === "revoked") return { text: "text-destructive", dot: "bg-fail-mark" };
+  if (state === "drained" || state === "degraded") return { text: "text-warning", dot: "bg-wait-mark" };
+  return { text: "text-muted-foreground", dot: "bg-idle-mark" };
+}
+
+/** A thin 0–100 % meter in a series colour; an optional tick marks the peak. */
+function Meter({ pct, tone, peak = null }: { pct: number | null; tone: "cpu" | "mem"; peak?: number | null }) {
+  const width = pct === null ? 0 : Math.max(0, Math.min(100, pct));
+  return (
+    <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-inset shadow-hairline" aria-hidden="true">
+      <div
+        className={cx("h-full rounded-full transition-[width] duration-500", tone === "cpu" ? "bg-hw-cpu" : "bg-hw-mem")}
+        style={{ width: `${width}%` }}
+      />
+      {peak !== null && (
+        <div
+          className="absolute inset-y-0 w-0.5 rounded-full bg-foreground/45"
+          style={{ left: `calc(${Math.max(0, Math.min(100, peak))}% - 1px)` }}
+        />
+      )}
+    </div>
+  );
+}
+
+function Kpi({
+  icon,
+  label,
+  value,
+  unit,
+  children,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: string;
+  unit?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Card className="flex min-w-0 flex-col gap-2 px-4 py-3">
+      <div className="flex min-w-0 items-center gap-1.5 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
+        <span className="shrink-0">{icon}</span>
+        <span className="truncate">{label}</span>
+      </div>
+      <div className="flex min-w-0 items-baseline gap-1.5">
+        <span className="tnum truncate text-[1.5rem] font-semibold leading-tight text-foreground">{value}</span>
+        {unit && <span className="tnum shrink-0 text-caption text-muted-foreground">{unit}</span>}
+      </div>
+      <div className="flex min-w-0 flex-col gap-1.5 text-caption text-muted-foreground">{children}</div>
+    </Card>
+  );
+}
+
+function Pair({ label, value }: { label: string; value: string }) {
+  return (
+    <span className="inline-flex min-w-0 items-baseline gap-1">
+      <span className="shrink-0 text-faint-foreground">{label}</span>
+      <span className="tnum truncate text-foreground">{value}</span>
+    </span>
+  );
+}
+
+function Summary({ data, locale }: { data: HardwareResponse; locale: Locale }) {
+  const s = data.summary;
+  const scoped = data.selected_node !== null;
+  return (
+    <div className="grid grid-cols-1 gap-3 min-[480px]:grid-cols-2 xl:grid-cols-4 [&>*]:min-w-0">
+      <Kpi icon={<Cpu size={12} />} label={tr(locale, "CPU 使用率", "CPU Usage")} value={formatPct(s.current_cpu_pct)}>
+        <Meter pct={s.current_cpu_pct} peak={s.peak_cpu_pct} tone="cpu" />
+        <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
+          <Pair label={tr(locale, "均值", "avg")} value={formatPct(s.avg_cpu_pct)} />
+          <Pair label={tr(locale, "峰值", "peak")} value={formatPct(s.peak_cpu_pct)} />
+        </div>
+      </Kpi>
+      <Kpi
+        icon={<MemoryStick size={12} />}
+        label={tr(locale, "内存占用", "Memory")}
+        value={formatPct(s.current_mem_used_pct)}
+      >
+        <Meter pct={s.current_mem_used_pct} peak={s.peak_mem_used_pct} tone="mem" />
+        <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
+          <span className="tnum text-foreground">
+            {usedOfTotalText(s.total_mem_bytes > 0 ? s.used_mem_bytes : null, s.total_mem_bytes > 0 ? s.total_mem_bytes : null)}
+          </span>
+          <Pair label={tr(locale, "峰值", "peak")} value={formatPct(s.peak_mem_used_pct)} />
+        </div>
+      </Kpi>
+      <Kpi
+        icon={<Coins size={12} />}
+        label={scoped ? tr(locale, "窗口 Token（全集群）", "Window Tokens (Fleet)") : tr(locale, "窗口 Token", "Window Tokens")}
+        value={formatCompactTokens(s.total_tokens)}
+        unit={`$${s.total_usd.toFixed(2)}`}
+      >
+        <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
+          <Pair label={tr(locale, "输入", "in")} value={formatCompactTokens(s.input_tokens)} />
+          <Pair label={tr(locale, "输出", "out")} value={formatCompactTokens(s.output_tokens)} />
+          <Pair label={tr(locale, "缓存", "cache")} value={formatCompactTokens(s.cache_tokens)} />
+        </div>
+      </Kpi>
+      <Kpi
+        icon={<Server size={12} />}
+        label={tr(locale, "在线节点 / 算力池", "Fleet Capacity")}
+        value={`${s.live_nodes} / ${s.total_nodes}`}
+        unit={tr(locale, "在线", "live")}
+      >
+        <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
+          <Pair label={tr(locale, "核", "cores")} value={s.total_cores > 0 ? String(s.total_cores) : "—"} />
+          <Pair label={tr(locale, "内存", "mem")} value={s.total_mem_bytes > 0 ? formatMemBytes(s.total_mem_bytes) : "—"} />
+        </div>
+        <span className="truncate text-micro text-faint-foreground">
+          {scoped
+            ? tr(locale, `核与内存：仅 ${data.selected_node}`, `Cores & memory: ${data.selected_node} only`)
+            : tr(locale, "核与内存：全部节点合计", "Cores & memory: all nodes")}
+        </span>
+      </Kpi>
+    </div>
+  );
+}
+
+function SpecRow({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
+  return (
+    <>
+      <dt className="truncate text-faint-foreground">{label}</dt>
+      <dd className="tnum min-w-0 truncate text-foreground" title={title}>
+        {children}
+      </dd>
+    </>
+  );
+}
+
+const DASH = <span className="text-faint-foreground">—</span>;
+
+/** Free of total ("120G free / 3.4T"), the total alone ("total 3.4T"), or a dash. */
+function spaceText(space: DiskSpace, locale: Locale): ReactNode {
+  if (space === null) return DASH;
+  if (space.kind === "total") return tr(locale, `总计 ${formatMemBytes(space.total_bytes)}`, `total ${formatMemBytes(space.total_bytes)}`);
+  const of = space.total_bytes !== null ? ` / ${formatMemBytes(space.total_bytes)}` : "";
+  return tr(locale, `${formatMemBytes(space.free_bytes)} 可用${of}`, `${formatMemBytes(space.free_bytes)} free${of}`);
+}
+
+function NodeCard({
+  node,
+  selected,
+  locale,
+  onPick,
+}: {
+  node: HardwareNode;
+  selected: boolean;
+  locale: Locale;
+  onPick: () => void;
+}) {
+  const tone = stateTone(node.state);
+  const disk = diskSpace(node.disk_free_bytes, node.disk_total_bytes);
+  const MIB = 1024 ** 2;
+  const tmpfs = diskSpace(
+    node.tmpfs_free_mb === null ? null : node.tmpfs_free_mb * MIB,
+    node.tmpfs_total_mb === null ? null : node.tmpfs_total_mb * MIB,
+  );
+  const version = nodeVersionText(node);
+  const sha = shortBuildSha(node.build_sha);
+  const power = powerText(node);
+  const archOs = [node.arch, node.os].filter(Boolean).join(" · ");
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={onPick}
+      title={
+        selected
+          ? tr(locale, "再次点击回到全部节点", "Click again for all nodes")
+          : tr(locale, `只看 ${node.name} 的 CPU / 内存曲线`, `Filter the chart to ${node.name}`)
+      }
+      className={cx(
+        "group flex min-w-0 flex-col gap-3 rounded-card bg-surface p-4 text-left text-caption shadow-card transition-[box-shadow,background-color] hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        selected && "ring-2 ring-accent",
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="truncate text-label font-semibold text-foreground" title={node.name}>
+            {node.name}
+          </span>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">
+              {node.kind}
+            </span>
+            <span className={cx("inline-flex items-center gap-1 font-medium", tone.text)}>
+              <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone.dot)} />
+              {node.state}
+            </span>
+          </div>
+        </div>
+        <div className="flex shrink-0 flex-col items-end">
+          <span className="tnum text-title-sm font-semibold text-foreground">{formatPct(node.cpu_pct)}</span>
+          <span className="text-micro text-faint-foreground">CPU</span>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <div className="flex min-w-0 items-baseline justify-between gap-2">
+          <span className="text-faint-foreground">CPU</span>
+          <span className="tnum truncate text-muted-foreground">
+            {node.load1 !== null ? `load1 ${node.load1.toFixed(2)}` : "—"}
+            {node.cores !== null && ` / ${node.cores} ${tr(locale, "核", "cores")}`}
+          </span>
+        </div>
+        <Meter pct={node.cpu_pct} tone="cpu" />
+        <div className="mt-1 flex min-w-0 items-baseline justify-between gap-2">
+          <span className="text-faint-foreground">{tr(locale, "内存", "Memory")}</span>
+          <span className="tnum truncate text-muted-foreground">
+            {usedOfTotalText(node.mem_used_bytes, node.mem_total_bytes)}
+            {node.mem_used_pct !== null && ` · ${formatPct(node.mem_used_pct)}`}
+          </span>
+        </div>
+        <Meter pct={node.mem_used_pct} tone="mem" />
+      </div>
+
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-t border-surface-border pt-3">
+        <SpecRow label={tr(locale, "架构", "Arch / OS")}>{archOs || DASH}</SpecRow>
+        <SpecRow label={tr(locale, "核心", "Cores")}>{node.cores !== null ? node.cores : DASH}</SpecRow>
+        <SpecRow label={tr(locale, "磁盘", "Disk")}>{spaceText(disk, locale)}</SpecRow>
+        <SpecRow label="tmpfs">{spaceText(tmpfs, locale)}</SpecRow>
+        <SpecRow label="GPU" title={node.gpu ?? undefined}>
+          {node.gpu ?? DASH}
+        </SpecRow>
+        <SpecRow label={tr(locale, "电源", "Power")}>{power ?? DASH}</SpecRow>
+        <SpecRow label={tr(locale, "版本", "Build")} title={node.build_sha ?? undefined}>
+          {version || sha ? (
+            <span className="inline-flex min-w-0 items-baseline gap-1.5">
+              {version && <span className="font-mono text-micro">{version}</span>}
+              {sha && (
+                <span className="rounded-chip bg-inset px-1 font-mono text-micro text-muted-foreground shadow-hairline">
+                  {sha}
+                </span>
+              )}
+            </span>
+          ) : (
+            DASH
+          )}
+        </SpecRow>
+      </dl>
+
+      <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">
+        <span className="truncate" title={absoluteTitle(node.last_seen_ms)}>
+          {tr(locale, "上报", "seen")} {agoText(node.last_seen_ms, locale)}
+        </span>
+        <span className="tnum shrink-0">
+          {tr(locale, `${node.samples_count} 个采样`, `${node.samples_count} sample${node.samples_count === 1 ? "" : "s"}`)}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+function ScopePill({ on, onClick, children }: { on: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={onClick}
+      className={cx(
+        "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+        on ? "bg-surface text-foreground shadow-btn" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+      )}
+    >
+      <span className="truncate">{children}</span>
+    </button>
+  );
+}
+
+/**
+ * `#/hardware`: every node's specs and live load, and one chart of CPU %,
+ * memory % and tokens over 1h | 6h | 24h | 7d. The server does the work
+ * (`GET /api/hardware`, crates/spawn-cli/src/serve/hardware.rs): buckets,
+ * core-weighted CPU, the summary. The page only draws it. A node card or
+ * pill filters the CPU/memory lines to that node; tokens stay fleet-wide
+ * (`tokens_scope`), and the chart says so. Switching window or node keeps
+ * the last answer on screen, dimmed, until the new one arrives.
+ */
 export function HardwareView() {
   const { locale } = useLocale();
   const [windowSpan, setWindowSpan] = useState<HardwareWindow>("24h");
@@ -12,31 +329,114 @@ export function HardwareView() {
   const poll = usePoll<HardwareResponse>(
     `hardware:${windowSpan}:${selectedNode ?? "all"}`,
     (signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware),
-    15_000,
+    POLL_MS,
     { live: ["nodes"] },
   );
+  const [shown, setShown] = useState<HardwareResponse | null>(null);
+  useEffect(() => {
+    if (poll.data) setShown(poll.data);
+  }, [poll.data]);
+  const data = poll.data ?? shown;
+  const switching = poll.data === null && shown !== null;
+  const pick = (name: string | null) => setSelectedNode((prev) => (name === null || prev === name ? null : name));
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-      <PageHeader title={<h1 className="truncate text-body font-semibold text-foreground">{tr(locale, "硬件监控", "Hardware")}</h1>}>
+      <PageHeader
+        title={<h1 className="truncate text-body font-semibold text-foreground">{tr(locale, "硬件监控", "Hardware")}</h1>}
+      >
+        {data && data.nodes.length > 0 && (
+          <div
+            role="group"
+            aria-label={tr(locale, "节点范围", "Node scope")}
+            className="flex min-w-0 max-w-full flex-wrap items-center gap-0.5 rounded-[18px] bg-inset p-0.5 shadow-hairline"
+          >
+            <ScopePill on={selectedNode === null} onClick={() => pick(null)}>
+              {tr(locale, "全部节点", "All nodes")}
+            </ScopePill>
+            {data.nodes.map((node) => (
+              <ScopePill key={node.name} on={selectedNode === node.name} onClick={() => pick(node.name)}>
+                {node.name}
+              </ScopePill>
+            ))}
+          </div>
+        )}
+        <SegmentedControl
+          size="sm"
+          aria-label={tr(locale, "时间窗", "Time window")}
+          value={windowSpan}
+          onChange={(value) => setWindowSpan(value)}
+          options={HARDWARE_WINDOWS.map((w) => ({ value: w, label: w }))}
+        />
         <LiveStatus
           error={poll.error}
-          label={poll.data ? `${poll.data.nodes.length} nodes` : "Connecting"}
+          label={
+            data
+              ? tr(locale, `${data.summary.live_nodes}/${data.summary.total_nodes} 在线`, `${data.summary.live_nodes}/${data.summary.total_nodes} live`)
+              : tr(locale, "连接中", "Connecting")
+          }
         />
       </PageHeader>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {poll.data && (
-          <TelemetryChart
-            series={poll.data.series}
-            window={windowSpan}
-            locale={locale}
-            tokensScope={poll.data.tokens_scope}
+      <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
+        {data ? (
+          <div
+            aria-busy={switching}
+            className={cx("flex min-w-0 flex-col gap-4 transition-opacity duration-200", switching && "opacity-60")}
+          >
+            <Summary data={data} locale={locale} />
+            <Card>
+              {/* Own header row: the title never shrinks; the scope line wraps
+                  under it on a narrow screen instead of squeezing it. */}
+              <header className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-0.5 border-b border-surface-border px-4 py-2">
+                <h2 className="flex shrink-0 items-center gap-2 text-label font-medium text-foreground">
+                  <Activity size={14} className="text-faint-foreground" />
+                  {tr(locale, "CPU · 内存 · Token 趋势", "CPU · Memory · Tokens")}
+                </h2>
+                <span className="tnum ml-auto min-w-0 text-caption text-muted-foreground">
+                  {data.selected_node ?? tr(locale, "全部节点", "All nodes")} · {tr(locale, `近 ${data.window}`, `last ${data.window}`)} ·{" "}
+                  {stepWords(data.step_ms, locale)}
+                </span>
+              </header>
+              <div className="px-3 pb-3 pt-3 sm:px-4">
+                <TelemetryChart
+                  series={data.series}
+                  window={data.window}
+                  stepMs={data.step_ms}
+                  locale={locale}
+                  tokensScope={data.tokens_scope}
+                  selectedNode={data.selected_node}
+                />
+              </div>
+            </Card>
+            <section aria-label={tr(locale, "节点硬件", "Node hardware")} className="flex min-w-0 flex-col gap-2">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
+                {tr(locale, "节点硬件规格与实时负载", "Node specs & live load")}
+                <span className="normal-case tracking-normal">
+                  {tr(locale, "· 点击卡片筛选曲线", "· click a card to filter the chart")}
+                </span>
+              </div>
+              {data.nodes.length === 0 ? (
+                <EmptyState title={tr(locale, "尚无节点上报", "No node has reported yet")} />
+              ) : (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 [&>*]:min-w-0">
+                  {data.nodes.map((node) => (
+                    <NodeCard
+                      key={node.name}
+                      node={node}
+                      locale={locale}
+                      selected={selectedNode === node.name}
+                      onPick={() => pick(node.name)}
+                    />
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        ) : (
+          <EmptyState
+            title={poll.error ? tr(locale, "无法读取硬件遥测", "Could not read hardware telemetry") : tr(locale, "正在加载…", "Loading…")}
           />
         )}
-        <div className="hidden">
-          <button type="button" onClick={() => setWindowSpan("1h")}>1h</button>
-          <button type="button" onClick={() => setSelectedNode(null)}>all</button>
-        </div>
       </div>
     </main>
   );
