@@ -15,15 +15,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,8 +42,6 @@ const SEED_JSON: &str = include_str!("../../../../../docs/feature-map/translatio
 const MAX_BATCH_ITEMS: usize = 20;
 const RETRY_COOLDOWN_MS: i64 = 60_000;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct TranslationEntry {
@@ -552,12 +551,7 @@ pub(super) struct HttpTranslateBackend {
 impl TranslateBackend for HttpTranslateBackend {
     fn translate_batch(&self, items: &[PendingItem]) -> Result<Vec<TranslatedItem>, String> {
         let body = build_llm_request_body(&self.config, items)?;
-        let raw_response = match parse_loopback_http_url(&self.config.url) {
-            Some((host_header, addr, path_and_query)) => {
-                post_loopback_http(&host_header, addr, &path_and_query, &self.config, &body)?
-            }
-            None => post_via_curl(&self.config, &body)?,
-        };
+        let raw_response = post_via_curl(&self.config, &body)?;
         parse_llm_response(self.config.protocol, &raw_response)
     }
 }
@@ -690,147 +684,6 @@ fn extract_json_object(raw: &str) -> Option<&str> {
     (end > start).then_some(&raw[start..=end])
 }
 
-fn parse_loopback_http_url(url: &str) -> Option<(String, SocketAddr, String)> {
-    let rest = url.strip_prefix("http://")?;
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let (h, p_part) = after_bracket.split_once(']')?;
-        let port = p_part
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(80);
-        (h, port)
-    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        let port = p_str.parse::<u16>().ok()?;
-        (h, port)
-    } else {
-        (host_port, 80)
-    };
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-        return None;
-    }
-    let addr = (host, port).to_socket_addrs().ok()?.next()?;
-    Some((host_port.to_string(), addr, path_and_query.to_string()))
-}
-
-fn post_loopback_http(
-    host_header: &str,
-    addr: SocketAddr,
-    path_and_query: &str,
-    config: &FeatureTranslateLlmConfig,
-    body: &str,
-) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|e| format!("connect {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
-
-    let mut req = format!(
-        "POST {path_and_query} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Content-Type: application/json\r\n\
-         Accept: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n",
-        body.len()
-    );
-    if let Some(secret) = config.api_key.as_ref() {
-        match config.protocol {
-            FeatureTranslateProtocol::OpenAiChat => {
-                let _ = write!(req, "Authorization: Bearer {}\r\n", secret.expose_secret());
-            }
-            FeatureTranslateProtocol::AnthropicMessages => {
-                let _ = write!(req, "x-api-key: {}\r\n", secret.expose_secret());
-            }
-        }
-    }
-    if config.protocol == FeatureTranslateProtocol::AnthropicMessages {
-        req.push_str("anthropic-version: 2023-06-01\r\n");
-    }
-    req.push_str("\r\n");
-
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(body.as_bytes()))
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("write loopback HTTP request: {e}"))?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-
-    let mut raw = Vec::new();
-    let mut limited = stream.take(MAX_RESPONSE_BYTES as u64 + 1);
-    limited
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read loopback HTTP response: {e}"))?;
-    if raw.len() > MAX_RESPONSE_BYTES {
-        return Err(format!("HTTP response exceeded {MAX_RESPONSE_BYTES} bytes"));
-    }
-    parse_raw_http_response(&raw)
-}
-
-fn parse_raw_http_response(raw: &[u8]) -> Result<String, String> {
-    let header_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_string())?;
-    let headers = String::from_utf8_lossy(&raw[..header_end]);
-    let body_bytes = &raw[header_end + 4..];
-
-    let mut lines = headers.lines();
-    let status_line = lines.next().unwrap_or_default();
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: {status_line}"))?;
-
-    let is_chunked = lines.any(|line| {
-        if let Some((name, val)) = line.split_once(':') {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-        } else {
-            false
-        }
-    });
-
-    let decoded = if is_chunked {
-        decode_chunked_body(body_bytes)?
-    } else {
-        body_bytes.to_vec()
-    };
-    let text = String::from_utf8(decoded).map_err(|e| format!("non-UTF8 HTTP body: {e}"))?;
-    if !(200..300).contains(&status_code) {
-        return Err(format!("HTTP {status_code}"));
-    }
-    Ok(text)
-}
-
-fn decode_chunked_body(mut rest: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else {
-            return Err("truncated chunked HTTP size".to_string());
-        };
-        let size_line = std::str::from_utf8(&rest[..pos]).map_err(|_| "invalid chunk header")?;
-        let hex_part = size_line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| format!("invalid chunk size {hex_part:?}"))?;
-        rest = &rest[pos + 2..];
-        if size == 0 {
-            break;
-        }
-        if rest.len() < size + 2 {
-            return Err("truncated chunked HTTP body".to_string());
-        }
-        out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
-    Ok(out)
-}
-
 fn post_via_curl(config: &FeatureTranslateLlmConfig, body: &str) -> Result<String, String> {
     struct TempConfigGuard(PathBuf);
     impl Drop for TempConfigGuard {
@@ -845,7 +698,7 @@ fn post_via_curl(config: &FeatureTranslateLlmConfig, body: &str) -> Result<Strin
         now_nanos()
     ));
     let mut cfg_contents = String::from(
-        "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\n",
+        "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"Expect:\"\n",
     );
     if let Some(secret) = config.api_key.as_ref() {
         let escaped = secret
@@ -885,7 +738,9 @@ fn post_via_curl(config: &FeatureTranslateLlmConfig, body: &str) -> Result<Strin
             "--show-error",
             "--max-time",
             "25",
-            "--fail-with-body",
+            "--fail",
+            "--noproxy",
+            "127.0.0.1,localhost,::1",
             "-X",
             "POST",
             "--config",
@@ -909,6 +764,9 @@ fn post_via_curl(config: &FeatureTranslateLlmConfig, body: &str) -> Result<Strin
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("curl exited {}: {}", output.status, stderr.trim()));
+    }
+    if output.stdout.len() > MAX_RESPONSE_BYTES {
+        return Err(format!("HTTP response exceeded {MAX_RESPONSE_BYTES} bytes"));
     }
     String::from_utf8(output.stdout).map_err(|e| format!("non-UTF8 curl response: {e}"))
 }
