@@ -789,6 +789,75 @@ outside Spawn's cleanup), the mirrors under `<root>/.sources`, which hold
 branches, and the transcript archive under `<root>/.transcripts`, which
 holds the agents' history; none of them is pruned automatically.
 
+### Systemic Auto-GC (`spawn gc` & `spawn-gc.timer`) {#systemic-auto-gc}
+
+Complementary to `spawn-maintenance.timer` and CAS `spawn storage gc`, the
+3-layer systemic auto-GC reconciles transient runtime and release state safely
+without touching immutable ledgers or active upgrades (`Part of #263`):
+
+1. **PostgreSQL sweep (`public.spawn_gc_sweep(p_policy)` · owner-only)**:
+   - Runs strictly under the schema owner role (`42501` for `spawn_reader`,
+     `spawn_supervisor`, `spawn_human`, `spawn_node_gateway`) and acquires locks
+     in the database lock order (`L0 -> L2 -> L3`). Defaults to `apply = false`
+     (read-only dry-run). Because `spawn-loop` runs under `KillMode=process`,
+     SQL GC never synthesizes `execution.ended`; `Bridge::end()` exclusively
+     owns ending executions.
+   - **Step A**: deletes stale `spawn_bridge_shards` rows whose session
+     advisory lock (`1399957338`) is no longer granted in `pg_locks`, and
+     reports live `active_bridges`.
+   - **Step C**: transitions expired `spawn_agent_queue` `delivering` leases
+     (`coalesce(claimed_at_ms, updated_at_ms) + lease_ms <= now`) via the
+     shared helper `spawn_agent_queue_expire_leases` under deterministic
+     per-session L3 advisory locks, setting `status = 'failed'`,
+     `error = 'delivery_lease_expired'`, and appending the standard redacted
+     `agent.queue_updated` (`action = 'lease_expired'`) ledger event.
+   - **Step D**: bounded (`max_row_deletes`, default `10000`, range
+     `1..=100000`) pruning of terminal rows only: `spawn_agent_queue`
+     (`delivered`/`cancelled`/`failed`, default retention `14` days, `1h..=365d`)
+     and `spawn_remote_jobs` (`completed`/`fallback_local`/`dead_letter`/`cancelled`,
+     default retention `30` days, `1h..=365d`). Append-only/audit tables
+     (`spawn_events`, `spawn_session_state`, `spawn_agent_sessions`, `mission_*`,
+     `spawn_cost_*`, `prov_*`) are never deleted.
+   - **Step E & audit**: invokes `spawn_node_sweep()` prior to per-session L3
+     locks and records a single `host.gc` control event when `apply = true`.
+
+2. **Host disk & release GC (`crates/spawn-cli/src/gc.rs` · `spawn gc`)**:
+   - Dry-run by default; pass `--apply` (and `--json`, `--db-only`, or
+     `--disk-only`) to apply.
+   - Holds non-blocking `flock` on `<rsi-dir>/self-upgrade.lock` (default
+     `$SPAWN_RSI_DIR` or `~/.local/share/spawn-rsi`) **only** during the
+     sub-millisecond release metadata scan and atomic `rename` of doomed
+     directories to sibling `.gc-trash-<pid>-<seq>-*` entries, then releases
+     the lock before recursive `remove_dir_all`, DB GC, or artifact GC. Any
+     concurrent `self-upgrade.sh` colliding during that narrow window fails
+     closed with `flock -n` (`exit 1`) and can be retried; if a prior GC crash
+     leaves `.gc-trash-*` over 1 hour old, subsequent runs sweep it outside
+     the lock.
+   - Mandatory retained set: `readlink current`, `readlink previous`,
+     `upgrade-state.json` (`current_version`, `previous_version`,
+     `target_version`), newest `--keep-releases` (default `3`, hard floor `2`)
+     releases and matching `web-extracted/<tag>`, plus `pre-upgrade-*` backups
+     within `14` days. Prunes legacy `web.prev` / `web.pre-symlink` only when both
+     `web` and `previous` are valid directory symlinks and legacy entries are
+     older than `7` days.
+   - Orphan `node-artifacts/` & `node-results/` pruning (`--artifact-retention-days`,
+     default `7`, min `1`) fails closed when database state is unavailable
+     (`--disk-only` or DB error), preserves `registry-manifest.json`, active
+     job directories (`queued`/`leased`/`result_pending`), and their referenced
+     content digests, and pairs integrator cache/blob reuse mtime refreshes
+     with a pre-delete `symlink_metadata` freshness re-stat and canonical
+     parent verification (zero shell invocation, zero symlink traversal).
+
+3. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
+   - `Bridge::end()` ends an execution immediately when `Runner::Gone` and
+     `!workspaces.is_mounted(&active.workspace)` (e.g. a leftover foreign-host
+     workspace path), avoiding a 20-tick `execution.end_stalled` wait.
+   - `spawn-gc.timer` runs `spawn gc --apply --json` every 15 minutes
+     (`OnCalendar=*:0/15`, `RandomizedDelaySec=60s`, `Persistent=true`,
+     `After=network-online.target spawn-loop.service`, `Nice=19`,
+     `IOSchedulingClass=idle`, `MemoryMax=128M`) isolated from `spawn-serve`'s
+     restricted roles.
+
 ### What uses the disk
 
 Transcripts are never deleted (the owner's ruling), so the transcript

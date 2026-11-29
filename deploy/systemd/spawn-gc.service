@@ -1,0 +1,18 @@
+[Unit]
+Description=Spawn: systemic auto-GC (stale shards, expired queue leases, bounded DB tables, immutable releases & node artifacts)
+After=network-online.target spawn-loop.service
+
+[Service]
+Type=oneshot
+# Runs as owner role via spawn.env, completely isolated from spawn-serve's
+# restricted spawn_reader / spawn_human logins.
+WorkingDirectory=%h/.local/share/spawn-rsi
+EnvironmentFile=%h/.local/share/spawn-rsi/spawn.env
+Environment=SPAWN_RSI_DIR=%h/.local/share/spawn-rsi
+Environment=PATH=%h/.local/share/spawn-rsi/bin:/usr/local/bin:/usr/bin:/bin
+Environment=no_proxy=127.0.0.1,localhost NO_PROXY=127.0.0.1,localhost
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn gc --apply --json
+TimeoutStartSec=5min
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=128M

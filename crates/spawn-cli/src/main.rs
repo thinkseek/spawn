@@ -76,6 +76,7 @@ mod disk;
 mod dispatch;
 mod feature_inventory;
 mod gate;
+mod gc;
 mod grading;
 mod integrate;
 mod judge_watch;
@@ -170,7 +171,8 @@ const MORE_USAGE: &str = concat!(
      spawn auth list [--config <path>] [--json]\n       \
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
      spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]\n       \
-     spawn auth check [--config <path>] [--json]\n",
+     spawn auth check [--config <path>] [--json]\n       \
+     spawn gc [--apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n",
     agent_cmd::agent_usage_body!("       "),
 );
 
@@ -429,6 +431,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[auth::USAGE],
         run: auth::command,
+    },
+    Command {
+        name: "gc",
+        aliases: &[],
+        usage: &[gc::USAGE],
+        run: gc::command,
     },
     Command {
         name: "version",
@@ -984,7 +992,19 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 37, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 38, "the commands: {words:?}");
+    }
+
+    #[test]
+    fn the_usage_names_the_gc_command_after_the_contracts_line() {
+        assert!(
+            MORE_USAGE.contains("spawn gc [--apply] [--json] [--db-only | --disk-only]"),
+            "{MORE_USAGE}"
+        );
+        assert!(
+            !USAGE.contains("gc"),
+            "the contract's line stays as it was: {USAGE}"
+        );
     }
 
     #[test]
