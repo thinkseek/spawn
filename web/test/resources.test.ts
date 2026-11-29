@@ -66,7 +66,6 @@ test("gate room: one row per gated mission, the waiting gates longest first", ()
 
 // What uses the disk (objective 065): the Storage card's words.
 
-import { readFileSync } from "node:fs";
 
 import { localDateTime } from "../src/format.ts";
 import {
@@ -204,24 +203,6 @@ test("the health's storage is read as the server reports it, null from an older 
   assert.equal(normalizeStorage(undefined), null);
   const rootless = normalizeStorage({ ...STORAGE, archive: null, workspaces: null, free_bytes: null });
   assert.deepEqual([rootless?.archive, rootless?.workspaces, rootless?.free_bytes], [null, null, null]);
-});
-
-test("the host section's Resources are followed by a Storage card drawn from storageView", () => {
-  const strip = readFileSync(new URL("../src/components/fleet/HealthStrip.tsx", import.meta.url), "utf8");
-  assert.match(
-    strip,
-    /<Cell label="Storage"[^>]*>\s*<StorageCard storage=\{health\.storage\} backups=\{health\.backups\} diagnostics=\{diagnostics\} \/>/,
-  );
-  assert.match(strip, /backupView\(backups, now\)/, "the card's backup rows are drawn from backupView");
-  assert.match(strip, /const \{ rows, lasts, lasts_note, measured_from, lasts_from \} = storageView\(storage\)/);
-  // Objective 098: each line's own date beside it while it is set (not twice
-  // when the note already says it, as the archive's 083 note does).
-  assert.match(strip, /row\.measured_from !== null && row\.note !== `measured from \$\{row\.measured_from\}`/);
-  assert.match(strip, /measured from \{row\.measured_from\}/);
-  // Objective 097: the note that the session backups are not counted, under the line.
-  assert.match(strip, /\{lasts_note !== null && <p[^>]*>\{lasts_note\}<\/p>\}/);
-  assert.match(strip, /How long the disk lasts: \$\{lasts_from !== null \? `measured from \$\{lasts_from\}` : measured_from === null \? "not measured yet" : `measured from \$\{measured_from\}`\}/);
-  assert.ok(strip.indexOf('label="Resources"') < strip.indexOf('label="Storage"'));
 });
 
 // Objective 074: the test databases the server is given, with their
@@ -573,21 +554,6 @@ test("workspace_breakdown caps at 32 workspaces, handles truncated/zero-byte/mal
   assert.equal(normalizeSharedBuildCache(null), null);
 });
 
-test("HealthStrip renders WorkspaceBreakdownSection and SharedBuildCacheRow from resources helpers", () => {
-  const strip = readFileSync(new URL("../src/components/fleet/HealthStrip.tsx", import.meta.url), "utf8");
-  for (const needle of [
-    "workspaceBreakdownView(storage)",
-    "sharedBuildCacheView(storage)",
-    "WorkspaceBreakdownSection",
-    "SharedBuildCacheRow",
-    "Shared build cache",
-    "rebuildable",
-  ]) {
-    assert.ok(strip.includes(needle), `HealthStrip.tsx includes ${needle}`);
-  }
-  assert.equal(strip.includes("/api/"), false);
-});
-
 test("workspace_backend normalizes string or object payloads and omits absent/invalid values cleanly", () => {
   assert.equal(normalizeWorkspaceBackend("d6"), "d6");
   assert.equal(normalizeWorkspaceBackend(" d6 "), "d6");
@@ -631,14 +597,3 @@ test("workspaceBackendView formats d6 and custom backends and accepts health-sha
   assert.equal(workspaceBackendView({ workspace_backend: "" }), null);
 });
 
-test("HealthStrip wires workspaceBackendView and compact WorkspaceBackendBadge", () => {
-  const strip = readFileSync(new URL("../src/components/fleet/HealthStrip.tsx", import.meta.url), "utf8");
-  for (const needle of [
-    "workspaceBackendView(health.workspace_backend)",
-    "WorkspaceBackendBadge",
-    "trailing={workspaceBackendBadge}",
-  ]) {
-    assert.ok(strip.includes(needle), `HealthStrip.tsx includes ${needle}`);
-  }
-  assert.equal(strip.includes("/api/"), false);
-});

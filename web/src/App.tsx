@@ -5,6 +5,7 @@ import {
   bindCurrentDeviceCookie,
   fetchActiveAlerts,
   fetchAlerts,
+  fetchApprovals,
   fetchAttention,
   fetchAuthSession,
   fetchOverview,
@@ -27,6 +28,7 @@ import {
 } from "./api";
 import { PAGE_EVENTS } from "./sessionWindow";
 import type { PollResult, SessionTail } from "./api";
+import { actionCount, mergeActions } from "./approvals";
 import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
@@ -657,12 +659,15 @@ function DashboardShell({
     [attention.data, missions.data, alerts.data, fleetPoll.data, missing, minute, locale, pollNames],
   );
   const homeNeeds = useMemo(() => actionableHomeNeeds(needItems), [needItems]);
+  // The approvals queue, read once here: Home's Action Required card shows it
+  // folded with the needs, and the badge counts the same folded list.
+  const approvals = usePoll("approvals", fetchApprovals, 10_000, { live: ["approvals"] });
   const humanCount = useMemo(
     () => ({
-      count: homeNeeds.filter((item) => item.tone === "act").length,
+      count: actionCount(mergeActions(homeNeeds, approvals.data?.items ?? [])),
       error: attention.data ? null : attention.error,
     }),
-    [homeNeeds, attention.data, attention.error],
+    [homeNeeds, approvals.data, attention.data, attention.error],
   );
   const setView = useCallback((next: View) => setRoute({ view: next, agent: null }), []);
   const showHome = useCallback(() => setView("fleet"), [setView]);
@@ -819,11 +824,9 @@ function DashboardShell({
           attention={attention}
           context={context}
           missions={missions.data}
-          alerts={alerts.data}
-          needs={needItems}
           actionableNeeds={homeNeeds}
+          approvals={approvals}
           onShowMissions={showMissions}
-          onShowFeatures={showFeatures}
           onShowAgents={showAgents}
           selectedId={route.agent}
           onSelect={selectFleetAgent}

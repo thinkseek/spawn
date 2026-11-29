@@ -454,8 +454,8 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
               onClick={onOpenMaster}
               onMouseEnter={() => void import("./MasterDrawer")}
               onFocus={() => void import("./MasterDrawer")}
-              title={tr(locale, "发消息给主控 (Master Control)", "Message Master Control")}
-              aria-label={tr(locale, "发消息给主控", "Message Master Control")}
+              title={tr(locale, "发消息给主控", "Message Master")}
+              aria-label={tr(locale, "发消息给主控", "Message Master")}
               className={cx(
                 "inline-flex items-center justify-center gap-2 rounded-control bg-primary font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-10",
                 compact ? "size-9" : "h-9 w-full px-3 text-label",
@@ -1168,8 +1168,8 @@ export const MobileNav = memo(function MobileNav(
               type="button"
               onClick={onOpenMaster}
               onMouseEnter={() => void import("./MasterDrawer")}
-              title={tr(locale, "发消息给主控", "Message Master Control")}
-              aria-label={tr(locale, "发消息给主控", "Message Master Control")}
+              title={tr(locale, "发消息给主控", "Message Master")}
+              aria-label={tr(locale, "发消息给主控", "Message Master")}
               className={cx(
                 "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-primary px-2 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-9 pointer-coarse:px-2.5",
                 FOCUS_RING_INSET,
@@ -1217,44 +1217,26 @@ export const MobileNav = memo(function MobileNav(
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-              {(onOpenMaster || onOpenDevices) && (
-                <div className="space-y-1.5 px-2.5 pt-2.5 pb-1">
-                  {onOpenMaster && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDrawerOpen(false);
-                        onOpenMaster();
-                      }}
-                      className={cx(
-                        "flex h-10 w-full items-center gap-2 rounded-control bg-primary px-3 text-label font-semibold text-primary-foreground shadow-btn hover:opacity-90",
-                        FOCUS_RING_INSET,
-                      )}
-                    >
-                      <MessageSquareText size={15} aria-hidden="true" />
-                      <span>{tr(locale, "发消息给主控", "Message Master")}</span>
-                    </button>
-                  )}
-                  {onOpenDevices && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDrawerOpen(false);
-                        onOpenDevices();
-                      }}
-                      className={cx(
-                        "flex h-9 w-full items-center gap-2 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
-                        FOCUS_RING_INSET,
-                      )}
-                    >
-                      <KeyRound size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="min-w-0 flex-1 truncate text-left">
-                        {deviceLabel
-                          ? tr(locale, `设备管理 · ${deviceLabel}`, `Devices · ${deviceLabel}`)
-                          : tr(locale, "设备与免登管理", "Devices & Auth")}
-                      </span>
-                    </button>
-                  )}
+              {onOpenDevices && (
+                <div className="px-2.5 pt-2.5 pb-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      onOpenDevices();
+                    }}
+                    className={cx(
+                      "flex h-9 w-full items-center gap-2 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
+                      FOCUS_RING_INSET,
+                    )}
+                  >
+                    <KeyRound size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate text-left">
+                      {deviceLabel
+                        ? tr(locale, `设备管理 · ${deviceLabel}`, `Devices · ${deviceLabel}`)
+                        : tr(locale, "设备与免登管理", "Devices & Auth")}
+                    </span>
+                  </button>
                 </div>
               )}
               <SideTabList

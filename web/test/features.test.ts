@@ -13,7 +13,6 @@ import {
   gapText,
   groupByState,
   landingLabel,
-  missionAlertCount,
   missionText,
   normalizeFeatureMap,
   objectiveName,
@@ -640,9 +639,8 @@ test("a control-plane registry snapshot raises no alert and reads as a quiet rea
     ],
   });
   const [snapshot, broken] = map.missions;
-  assert.equal(missionAlertCount(snapshot, 0), 0);
-  assert.equal(missionAlertCount(snapshot, 2), 1, "graph link warnings count once");
-  assert.equal(missionAlertCount(broken, 0), 3);
+  assert.equal(snapshot.backlog_error, null, "a snapshot is no error");
+  assert.equal(broken.backlog_error, "ENOENT");
 
   assert.equal(backlogModeLabel("control_plane_registry", "zh"), "控制面只读快照");
   assert.equal(backlogModeLabel("control_plane_registry", "en"), "Control-plane snapshot");

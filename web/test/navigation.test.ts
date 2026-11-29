@@ -278,3 +278,45 @@ test("missionProgressSummary and buildSystemStatusModel compute accurate complet
   });
   assert.equal(degraded.tone, "degraded");
 });
+
+test("Overview is one page of answers: no details drawer, one Action Required card, no inline Master, tiles open their pages", () => {
+  const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+  const fleetView = read("components/fleet/FleetView.tsx");
+  const homeView = read("components/home/HomeView.tsx");
+  const home = read("components/home/Home.tsx");
+  const action = read("components/home/ActionRequired.tsx");
+  const drawer = read("components/MasterDrawer.tsx");
+  const composer = read("components/fleet/MasterComposer.tsx");
+  const sidebar = read("components/Sidebar.tsx");
+
+  for (const gone of ["FleetDetailsSection", "MasterComposer", "actionItems.length", "ApprovalsQueue"]) {
+    assert.ok(!fleetView.includes(gone), `FleetView drops ${gone}`);
+  }
+  assert.ok(!homeView.includes("MasterComposer") && !homeView.includes("NeedsYou"));
+  assert.equal((homeView.match(/<ActionRequired/g) ?? []).length, 1, "one merged Action Required card");
+  assert.match(action, /mergeActions\(needs, queue\)/);
+  // The sidebar badge counts the very list the card shows.
+  const app = read("App.tsx");
+  assert.match(app, /count: actionCount\(mergeActions\(homeNeeds, approvals\.data\?\.items \?\? \[\]\)\)/);
+  assert.match(action, /const act = actionCount\(merged\)/);
+  for (const gone of ["KeyCap", "showJudgeHint", "`presses ", "No prompt on its pane", "the queue is read again"]) {
+    assert.ok(!action.includes(gone), `ActionRequired drops ${gone}`);
+  }
+  // A web Resume replaces its CLI twin.
+  assert.match(action, /\{item\.resume \? \([\s\S]*<ResumeButton[\s\S]*\) : \([\s\S]*<CopyCommand/);
+  // Hero tiles open the page that answers them.
+  assert.match(home, /<a href="#\/hardware" className=\{cx\(TILE/);
+  assert.ok(!home.includes("of ${status.nodesTotal} online"), "no subtitle repeating the node count");
+  assert.ok(!home.includes('"Feature Map"'), "Mission card has no Feature Map button");
+  // One Master entry: the drawer, without its manual, and no mobile-drawer twin.
+  for (const gone of ["IndexedDB", "• 消息通过", "Modes: auto", "(Master Control)"]) {
+    assert.ok(!drawer.includes(gone), `MasterDrawer drops ${gone}`);
+  }
+  for (const gone of ["可直达主控", "幂等去重已接收", "#${verdict.command_id}"]) {
+    assert.ok(!composer.includes(gone), `MasterComposer drops ${gone}`);
+  }
+  assert.match(composer, /modeText\(option, locale\)\.label/);
+  assert.match(composer, /"已送达", "Delivered"/);
+  assert.match(composer, /"离线待发送", "Offline, will send"/);
+  assert.equal((sidebar.match(/"发消息给主控", "Message Master"\)\}<\/span>/g) ?? []).length, 1, "only the desktop rail's labelled Master button");
+});

@@ -1,36 +1,26 @@
 import type { ReactNode } from "react";
 
-import type {
-  AgentsNow,
-  MissionProgressSummary,
-  NeedItem,
-  SystemStatusModel,
-} from "../../home";
-import {
-  AgentsNowCard,
-  MissionCompletionCard,
-  NeedsYou,
-  SystemStatusHero,
-} from "./Home";
+import type { PollResult } from "../../api";
+import type { Approvals } from "../../approvals";
+import type { AgentsNow, MissionProgressSummary, NeedItem, SystemStatusModel } from "../../home";
+import { ActionRequired } from "./ActionRequired";
+import { AgentsNowCard, MissionCompletionCard, SystemStatusHero } from "./Home";
 
 /**
- * Focused Home workspace: System Status + Mission Completion first, with
- * actionable items & approvals surfaced cleanly only when present.
+ * Home, top to bottom: system status, the one "Action Required" card (only
+ * while something waits), the supervisor's fresh lines (only while there
+ * are any), mission progress, and who is working now.
  */
 export interface HomeData {
-  now: number;
   systemStatus: SystemStatusModel;
   missionProgress: MissionProgressSummary;
-  freshnessLevel: "fresh" | "aging" | "frozen";
-  freshnessLabel: string;
   actionableNeeds: NeedItem[];
-  approvals?: ReactNode;
-  masterControl?: ReactNode;
+  approvals: PollResult<Approvals>;
+  notes?: ReactNode;
   agents: AgentsNow;
   onOpenAgent: (session: string) => void;
   onShowMissions: () => void;
   onShowAgents: () => void;
-  onShowFeatures: () => void;
 }
 
 export function HomeView(props: HomeData) {
@@ -39,26 +29,13 @@ export function HomeView(props: HomeData) {
       <SystemStatusHero
         status={props.systemStatus}
         missionProgress={props.missionProgress}
-        freshnessLevel={props.freshnessLevel}
-        freshnessLabel={props.freshnessLabel}
         onShowMissions={props.onShowMissions}
         onShowAgents={props.onShowAgents}
       />
-      {props.actionableNeeds.length > 0 && (
-        <NeedsYou
-          items={props.actionableNeeds}
-          onOpenAgent={props.onOpenAgent}
-          showJudgeHint={false}
-        />
-      )}
-      {props.approvals}
-      <MissionCompletionCard
-        model={props.missionProgress}
-        onShowMissions={props.onShowMissions}
-        onShowFeatures={props.onShowFeatures}
-      />
+      <ActionRequired needs={props.actionableNeeds} approvals={props.approvals} onOpenAgent={props.onOpenAgent} />
+      {props.notes}
+      <MissionCompletionCard model={props.missionProgress} onShowMissions={props.onShowMissions} />
       <AgentsNowCard model={props.agents} onOpenAgent={props.onOpenAgent} />
-      {props.masterControl}
     </>
   );
 }

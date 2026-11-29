@@ -1038,7 +1038,7 @@ test("Active Spine dependency chips name the via capability in words, keeping th
   );
   assert.equal(zh.text, "前置依赖 · Observer HTTP 服务");
   assert.equal(zh.relation, "前置依赖");
-  assert.match(zh.title, /cap-serve-http-api/);
+  assert.doesNotMatch(zh.title, /cap-serve-http-api/, "the hover names the capability, not its slug");
   assert.match(zh.title, /Observer HTTP API/);
   assert.doesNotMatch(zh.text, /cap-/);
 
@@ -1070,7 +1070,7 @@ test("Active Spine work signals read as localized words", () => {
       { kind: "blocked", blockerKind: "sent_back", reason: "tests red", taskId: 3, agentId: null, sessionId: null },
       "zh",
     ),
-    /^已阻塞（sent_back）：tests red$/,
+    /^已阻塞（已打回）：tests red$/,
   );
   assert.match(
     spineWorkSignalText(
@@ -1114,7 +1114,7 @@ test("Esc on the fullscreen mind map closes the inspector first, then leaves ful
   );
 });
 
-test("mind map fullscreen shell, compact summary bar, folded details and canvas height are wired in source", () => {
+test("feature map: fullscreen shell, one-line mission head, decluttered spine, mind map toolbar and inspector are wired in source", () => {
   const read = (name: string) =>
     readFileSync(new URL(`../src/components/features/${name}`, import.meta.url), "utf8");
   const mapView = read("FeatureMapView.tsx");
@@ -1133,20 +1133,22 @@ test("mind map fullscreen shell, compact summary bar, folded details and canvas 
   assert.match(mapView, /window\.addEventListener\("keydown"/);
   assert.match(mapView, /mindMapEscapeAction\(/);
 
-  // Mind map mode swaps the tall header stack for a one-line summary bar whose
-  // details stay folded until asked for.
-  assert.match(mapView, /data-mindmap-summary="true"/);
-  assert.match(mapView, /useState\(false\);\s*const panelId = useId\(\)/);
-  assert.match(mapView, /aria-expanded=\{open\}/);
-  assert.match(mapView, /"详情 \/ 监控"/);
-  assert.match(mapView, /\{open && \(\s*<div id=\{panelId\}[\s\S]*<MissionHeaderStack/);
-  assert.match(mapView, /missionAlertCount\(mission, graphIssues\.length\)/);
-  assert.match(mapView, /"控制面只读快照"/);
+  // The view-mode group holds the three views only; the coverage link and the
+  // mission picker sit outside it, the picker as a <select>.
+  const group = mapView.slice(mapView.indexOf('role="group"'), mapView.indexOf("</div>", mapView.indexOf('role="group"')));
+  assert.doesNotMatch(group, /onOpenCoverage/);
+  assert.match(mapView, /<select[\s\S]*`#\$\{entry\.id\} — \$\{missionText\(entry, locale\)\}`/);
+  // One-line mission head: live/total, and only non-zero warnings.
+  assert.match(mapView, /data-mission-head="true"/);
+  assert.match(mapView, /counts\.blocked > 0 &&/);
+  assert.match(mapView, /counts\.unowned > 0 &&/);
+  for (const gone of ["RuntimeTelemetryStrip", "Planned is not implemented", "accepts by", "Provenance: ", "shared files", "Wild-file scan"]) {
+    assert.ok(!mapView.includes(gone), `FeatureMapView no longer shows ${gone}`);
+  }
   const mindmapBranch = mapView.slice(
     mapView.indexOf('viewMode === "mindmap" ? ('),
     mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">'),
   );
-  assert.doesNotMatch(mindmapBranch, /<MissionHeaderStack/);
   assert.match(mindmapBranch, /overflow-x-hidden overflow-y-auto/);
 
   // The canvas keeps a real height outside fullscreen and refits on resize.
@@ -1155,22 +1157,45 @@ test("mind map fullscreen shell, compact summary bar, folded details and canvas 
   assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
   assert.match(mindMap, /Minimize2/);
   assert.match(mindMap, /"退出全屏"/);
-  assert.match(mindMap, /"拖拽平移 · 滚轮缩放 · 点击节点查看详情"/);
+  // Toolbar: no Reset beside Fit, one expand toggle, links folded into a menu.
+  assert.doesNotMatch(mindMap, /handleReset/);
+  assert.match(mindMap, /handleToggleExpandAll/);
+  assert.match(mindMap, /`连线筛选 \(\$\{activeLinkKinds\}\)`/);
+  assert.match(mindMap, /data-mindmap-links-menu="true"/);
+  assert.match(mindMap, /"按主题", "Topic"/);
+  assert.doesNotMatch(mindMap, /拖拽平移 · 滚轮缩放/);
+  assert.doesNotMatch(mindMap, /\{feature\.id\}/);
+  assert.doesNotMatch(mindMap, /sharedFileCount/);
   assert.match(mindMap, /relationLabel\(kind, locale\)/);
-  assert.match(mindMap, /stateLabel\(state, locale\)/);
   assert.doesNotMatch(mindMap, /placeholder="Filter nodes/);
 
-  // Active Spine: reading guide, localized columns, and readable link chips.
-  assert.match(spine, /data-spine-reading-guide="true"/);
-  for (const words of ["上游前置依赖", "核心主心骨", "解锁的下游能力", "返回全局主心骨", "直接依赖", "导图查看"]) {
+  // Dependencies view: a focus bar only when focused, localized columns,
+  // no role pill, no slug, no map button, and readable link chips.
+  assert.match(spine, /\{focused && \(\s*<Card[^>]*>\s*<div data-spine-focus-bar="true"/);
+  for (const words of ["前置依赖", "当前推进", "解锁后继", "重置聚焦"]) {
     assert.ok(spine.includes(words), `ActiveSpineView names ${words}`);
   }
+  for (const gone of ["data-spine-reading-guide", "roleLabel", "导图查看", "核心主心骨", "{feature.id}"]) {
+    assert.ok(!spine.includes(gone), `ActiveSpineView drops ${gone}`);
+  }
+  assert.match(spine, /item\.depth >= 2/);
   assert.match(spine, /spineLinkText\(link, featuresById, locale\)/);
   assert.doesNotMatch(spine, /·\s*\{link\.viaFeatureId\}/);
   assert.doesNotMatch(spine, /role="button"/);
 
-  // The inspector localizes its sections and fills the overlay when floating.
+  // The inspector leads with what decides the next step, merges the state
+  // evidence into one delivery block, and folds the dependency truth.
   assert.match(inspector, /overlay\s*\?\s*"min-h-0"/);
-  assert.match(inspector, /"状态证据"/);
+  assert.match(inspector, /`交付状态 · /);
+  assert.doesNotMatch(inspector, /"状态证据"/);
+  assert.ok(
+    inspector.indexOf("feature.blocked && (") < inspector.indexOf('"负责人"') &&
+      inspector.indexOf('"负责人"') < inspector.indexOf("交付状态") &&
+      inspector.indexOf("交付状态") < inspector.indexOf("待补缺口") &&
+      inspector.indexOf("待补缺口") < inspector.indexOf("关联文件"),
+    "blocker, owner, delivery, gaps, then files",
+  );
+  assert.match(inspector, /defaultOpen=\{feature\.files\.length <= 5\}/);
+  assert.match(inspector, /truthSummary\.status !== "clean"/);
   assert.match(inspector, /relationLabel\(rel\.kind, locale, true\)/);
 });
