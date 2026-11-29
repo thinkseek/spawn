@@ -40,6 +40,7 @@ import {
   generateQueueIdempotencyKey,
   isQueueStatusOpen,
   isValidScreenGuard,
+  keyEventToHerdrAction,
   MAX_QUEUE_KEY_BYTES,
   MAX_QUEUE_TEXT_BYTES,
   normalizeKeyChord,
@@ -1777,5 +1778,136 @@ test("AR-4C state reducers, lease countdown, reorder math, and zh/en labels stay
   for (const status of ["queued", "delivering", "delivered", "cancelled", "failed"] as const) {
     assert.ok(describeQueueStatus(status, "zh").label.length > 0);
     assert.ok(describeQueueStatus(status, "en").label.length > 0);
+  }
+});
+
+test("keyEventToHerdrAction maps Direct Keyboard events to guarded/plain Herdr actions", () => {
+  const styled = styledSnapshotFixture("t1", "0xaaaa111122223333");
+  const styledCaps = evaluateActionCapabilities(
+    { kind: "operator" },
+    false,
+    {
+      kind: "ready",
+      address: "t1",
+      snapshot: styled,
+      capturedAtMs: 1_000,
+    },
+    "t1",
+  );
+
+  // Ignored composer / system / modifier-only events
+  for (const ignoredEv of [
+    { key: "a", isComposing: true },
+    { key: "k", metaKey: true },
+    { key: "x", altKey: true },
+    { key: "Shift" },
+    { key: "Control" },
+  ]) {
+    const res = keyEventToHerdrAction(ignoredEv, styledCaps);
+    assert.deepEqual(res, { ok: false, ignored: true });
+  }
+
+  // Ctrl+C -> interrupt; Ctrl+D / Ctrl+Z / Ctrl+L -> guarded send_keys
+  const ctrlC = keyEventToHerdrAction({ key: "c", ctrlKey: true }, styledCaps);
+  assert.equal(ctrlC.ok, true);
+  if (ctrlC.ok) assert.equal(ctrlC.action.action, "interrupt");
+
+  for (const letter of ["d", "z", "l"]) {
+    const chordRes = keyEventToHerdrAction({ key: letter, ctrlKey: true }, styledCaps);
+    assert.equal(chordRes.ok, true);
+    if (chordRes.ok && chordRes.action.action === "send_keys") {
+      assert.deepEqual(chordRes.action.keys, [`ctrl+${letter}`]);
+      assert.equal(chordRes.action.expected_guard, "0xaaaa111122223333");
+    } else {
+      assert.fail(`expected guarded send_keys for ctrl+${letter}`);
+    }
+  }
+
+  // Named navigation & editing keys -> guarded send_keys
+  for (const [domKey, expectedKey] of [
+    ["Enter", "enter"],
+    ["Tab", "tab"],
+    ["Escape", "esc"],
+    ["Backspace", "backspace"],
+    ["ArrowUp", "up"],
+    ["ArrowDown", "down"],
+  ] as const) {
+    const namedRes = keyEventToHerdrAction({ key: domKey }, styledCaps);
+    assert.equal(namedRes.ok, true, domKey);
+    if (namedRes.ok && namedRes.action.action === "send_keys") {
+      assert.deepEqual(namedRes.action.keys, [expectedKey]);
+      assert.equal(namedRes.action.expected_guard, "0xaaaa111122223333");
+    } else {
+      assert.fail(`expected guarded send_keys for ${domKey}`);
+    }
+  }
+
+  // Space & printable char on StyledVT use guarded actions
+  const spaceStyled = keyEventToHerdrAction({ key: " " }, styledCaps);
+  assert.equal(spaceStyled.ok, true);
+  if (spaceStyled.ok && spaceStyled.action.action === "send_keys") {
+    assert.deepEqual(spaceStyled.action.keys, ["space"]);
+    assert.equal(spaceStyled.action.expected_guard, "0xaaaa111122223333");
+  } else {
+    assert.fail("expected guarded space send_keys");
+  }
+
+  const charA = keyEventToHerdrAction({ key: "a" }, styledCaps);
+  assert.equal(charA.ok, true);
+  if (charA.ok && charA.action.action === "send_text") {
+    assert.equal(charA.action.text, "a");
+    assert.equal(charA.action.policy.kind, "only_if");
+  } else {
+    assert.fail("expected guarded send_text for printable char");
+  }
+
+  // PlainTextOnly fallback: Enter/Space/printable fall back to when_unblocked send_text, while arrows fail closed
+  const plain = plainTextSnapshotFixture("n252/t7");
+  const plainCaps = evaluateActionCapabilities(
+    { kind: "operator" },
+    false,
+    {
+      kind: "ready",
+      address: "n252/t7",
+      snapshot: plain,
+      capturedAtMs: 1_000,
+    },
+    "n252/t7",
+  );
+  const plainEnter = keyEventToHerdrAction({ key: "Enter" }, plainCaps);
+  assert.deepEqual(plainEnter, {
+    ok: true,
+    action: { action: "send_text", text: "\n", policy: { kind: "when_unblocked" } },
+  });
+  const plainSpace = keyEventToHerdrAction({ key: " " }, plainCaps);
+  assert.deepEqual(plainSpace, {
+    ok: true,
+    action: { action: "send_text", text: " ", policy: { kind: "when_unblocked" } },
+  });
+  const plainChar = keyEventToHerdrAction({ key: "x" }, plainCaps);
+  assert.deepEqual(plainChar, {
+    ok: true,
+    action: { action: "send_text", text: "x", policy: { kind: "when_unblocked" } },
+  });
+  const plainArrow = keyEventToHerdrAction({ key: "ArrowUp" }, plainCaps);
+  assert.equal(plainArrow.ok, false);
+
+  // ReadOnlyViewer fails closed
+  const roCaps = evaluateActionCapabilities(
+    { kind: "viewer", expiresAtMs: 9_999_999_999_999 },
+    false,
+    {
+      kind: "ready",
+      address: "t1",
+      snapshot: styled,
+      capturedAtMs: 1_000,
+    },
+    "t1",
+  );
+  const blocked = keyEventToHerdrAction({ key: "Enter" }, roCaps);
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) {
+    assert.equal(blocked.ignored, undefined);
+    assert.ok(typeof blocked.message === "string" && blocked.message.length > 0);
   }
 });
