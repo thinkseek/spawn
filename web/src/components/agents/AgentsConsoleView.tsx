@@ -43,6 +43,7 @@ import {
   parseKeyChordList,
   parseStyledLine,
   queueAnswerTouchedTerminal,
+  queueKeyServes,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -71,7 +72,9 @@ import {
   type EventsSyncState,
   type LatestSnapshot,
   type QueueGuardOption,
+  type QueueKeyUse,
   type QueueMutationState,
+  type QueueRequestIdentity,
   type ReorderDirection,
   type SendPolicyMode,
   type SerializedActionPorts,
@@ -131,6 +134,39 @@ import { AgentScreenPanel } from "./AgentScreenPanel";
 
 /** What a composer action builder answers: the action, or why there is none. */
 type BuiltAction = { ok: true; action: TuiAction } | BuildRefusal;
+
+/** A text the operator types and an action then consumes: the composer's
+ * text, its chords, the new text of a queue item. `version` counts every
+ * change made to it. The answer of the action that consumed a draft empties
+ * it only while it is the draft the action was started with (`release`). The
+ * text cannot tell that: the same words typed again are a new draft. */
+interface Draft {
+  text: string;
+  set(text: string): void;
+  /** Names the draft as it is now, for `release`. */
+  version(): number;
+  /** Empty the draft if nothing has changed it since `version`; true if so. */
+  release(version: number): boolean;
+}
+
+function useDraft(): Draft {
+  const [text, setText] = useState("");
+  const versionRef = useRef(0);
+  const set = useCallback((next: string) => {
+    versionRef.current += 1;
+    setText(next);
+  }, []);
+  const version = useCallback(() => versionRef.current, []);
+  const release = useCallback(
+    (submitted: number) => {
+      if (versionRef.current !== submitted) return false;
+      set("");
+      return true;
+    },
+    [set],
+  );
+  return { text, set, version, release };
+}
 
 interface AgentsConsoleViewProps {
   role: SessionRole;
@@ -223,17 +259,22 @@ export function AgentsConsoleView({
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
     generateQueueIdempotencyKey(),
   );
-  const [textDraft, setTextDraft] = useState("");
+  // Every idempotency key this view has sent a queue dispatch with, and what
+  // became of it. A ref, read when a dispatch leaves: the key it carries is
+  // judged against what has been sent by then, not against a render.
+  const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
+  const textDraft = useDraft();
   const [policyMode, setPolicyMode] =
     useState<SendPolicyMode>("only_if_guard");
   const [waitAfterSendMs, setWaitAfterSendMs] = useState<string>("");
-  const [chordInput, setChordInput] = useState("");
+  const chordDraft = useDraft();
   const [interruptConfirming, setInterruptConfirming] = useState(false);
 
   // Queue inspector interactive state
   const [drainConfirmForce, setDrainConfirmForce] = useState(false);
   const [editingItemId, setEditingItemId] = useState<number | null>(null);
-  const [editingDraftText, setEditingDraftText] = useState("");
+  const editDraft = useDraft();
+  const setEditDraft = editDraft.set;
   const [requeueConfirmItemId, setRequeueConfirmItemId] = useState<
     number | null
   >(null);
@@ -353,7 +394,7 @@ export function AgentsConsoleView({
     setInterruptConfirming(false);
     setRequeueConfirmItemId(null);
     setEditingItemId(null);
-    setEditingDraftText("");
+    setEditDraft("");
     setDrainConfirmForce(false);
     setInspectedItem(null);
     if (selectedAddress === null) {
@@ -381,7 +422,7 @@ export function AgentsConsoleView({
         }),
       );
     }
-  }, [selectedAddress]);
+  }, [selectedAddress, setEditDraft]);
 
   useEffect(() => {
     if (selectedAddress === null) return;
@@ -1026,7 +1067,9 @@ export function AgentsConsoleView({
    * the guard, and the stale guard goes on show. An action is void once the
    * selection it was clicked in has ended, even if its terminal is selected
    * again by the time its turn comes. `taken` runs once the terminal has
-   * taken the action, before its reload. */
+   * taken the action, before its reload, and only in the selection the action
+   * was clicked in: like its result, what the action consumed is released
+   * there or not at all. */
   const dispatchAction = useCallback(
     (
       targetAddress: string,
@@ -1061,7 +1104,12 @@ export function AgentsConsoleView({
           }
           return null;
         },
-        taken,
+        taken &&
+          (() => {
+            if (mountedRef.current && selectionEpochRef.current === clickedInEpoch) {
+              taken();
+            }
+          }),
       )
         // A request with no answer was already shown by `postAction`.
         .catch(() => false);
@@ -1234,14 +1282,16 @@ export function AgentsConsoleView({
       }
       waitTimeoutMs = parsed;
     }
-    const text = textDraft;
+    const text = textDraft.text;
+    const draftVersion = textDraft.version();
     const mode = policyMode;
     await dispatchAction(
       selectedAddress,
       (fresh) =>
         buildSendTextAction({ text, mode, waitTimeoutMs, capabilities: fresh }),
-      // Only the draft that was sent: one typed since stays.
-      () => setTextDraft((curr) => (curr === text ? "" : curr)),
+      // Only the draft that was sent: one typed since stays, the same words
+      // included.
+      () => textDraft.release(draftVersion),
     );
   };
 
@@ -1256,8 +1306,8 @@ export function AgentsConsoleView({
 
   const handleSendCustomChords = () => {
     if (!selectedAddress || actionSubmitting) return;
-    const typed = chordInput;
-    const parsed = parseKeyChordList(typed);
+    const draftVersion = chordDraft.version();
+    const parsed = parseKeyChordList(chordDraft.text);
     if (!parsed.ok) {
       setActionState({
         kind: "failed",
@@ -1266,9 +1316,7 @@ export function AgentsConsoleView({
       });
       return;
     }
-    sendGuardedChords(parsed.keys, () =>
-      setChordInput((curr) => (curr === typed ? "" : curr)),
-    );
+    sendGuardedChords(parsed.keys, () => chordDraft.release(draftVersion));
   };
 
   const handleInterrupt = async () => {
@@ -1411,22 +1459,49 @@ export function AgentsConsoleView({
     );
   };
 
+  /** The server took the dispatch sent under `key`: the key is spent, in
+   * whatever selection its answer lands. A composer that still holds it gets a
+   * fresh one; a key put there since stays. */
+  const retireQueueKey = (key: string) => {
+    queueKeyUsesRef.current.set(key, { kind: "taken" });
+    const fresh = generateQueueIdempotencyKey();
+    setIdempotencyKey((curr) => (curr === key ? fresh : curr));
+  };
+
   const handleQueueDispatch = async () => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
-    const built = buildQueueDispatchRequest({
+    const targetAddress = selectedAddress;
+    const identity: QueueRequestIdentity = {
+      address: targetAddress,
       mode: queueMode,
-      text: textDraft,
-      key: idempotencyKey,
+      text: textDraft.text,
+    };
+    // The key held leaves with this request only if it serves it: a key sent
+    // as another request, or one the server took, is replaced here, where the
+    // request leaves. A key sent as this very request stays: that is a retry,
+    // and the server replays it.
+    const key = queueKeyServes(
+      queueKeyUsesRef.current.get(idempotencyKey),
+      identity,
+    )
+      ? idempotencyKey
+      : generateQueueIdempotencyKey();
+    if (key !== idempotencyKey) setIdempotencyKey(key);
+    const built = buildQueueDispatchRequest({
+      mode: identity.mode,
+      text: identity.text,
+      key,
       guardOption: queueGuardOption,
       // Bound when the request leaves, like every guarded action: never the
       // guard a render from before an answered action still holds.
-      capabilities: capabilitiesNow(selectedAddress),
+      capabilities: capabilitiesNow(targetAddress),
     });
     if (!built.ok) {
-      refuseQueueRequest(selectedAddress, "dispatch", built);
+      refuseQueueRequest(targetAddress, "dispatch", built);
       return;
     }
-    const targetAddress = selectedAddress;
+    queueKeyUsesRef.current.set(key, { kind: "sent", request: identity });
+    const draftVersion = textDraft.version();
     setQueueMutationState((curr) =>
       reduceQueueMutation(curr, {
         type: "started",
@@ -1436,6 +1511,7 @@ export function AgentsConsoleView({
     );
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
+    if (res.ok) retireQueueKey(key);
     if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       const { item, dispatched, replayed } = res.data;
@@ -1468,8 +1544,8 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
-      setTextDraft("");
-      setIdempotencyKey(generateQueueIdempotencyKey());
+      // Only the draft that was dispatched: one typed since stays.
+      textDraft.release(draftVersion);
       refreshAfterQueueMutation(targetAddress, true);
     } else {
       handleQueueMutationFailure(targetAddress, "dispatch", res.error);
@@ -1552,6 +1628,7 @@ export function AgentsConsoleView({
   const handleQueueEditSave = async (id: number) => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const targetAddress = selectedAddress;
+    const draftVersion = editDraft.version();
     setQueueMutationState((curr) =>
       reduceQueueMutation(curr, {
         type: "started",
@@ -1563,12 +1640,12 @@ export function AgentsConsoleView({
     const res = await patchGlobalAgentQueueItem(
       targetAddress,
       id,
-      editingDraftText,
+      editDraft.text,
     );
     if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
-      setEditingItemId(null);
-      setEditingDraftText("");
+      // The editor closes on the text it saved; one typed since stays open.
+      if (editDraft.release(draftVersion)) setEditingItemId(null);
       setQueueState((curr) =>
         reduceAgentQueue(curr, {
           type: "item_upserted",
@@ -1613,7 +1690,7 @@ export function AgentsConsoleView({
     if (res.ok) {
       if (editingItemId === id) {
         setEditingItemId(null);
-        setEditingDraftText("");
+        editDraft.set("");
       }
       if (requeueConfirmItemId === id) {
         setRequeueConfirmItemId(null);
@@ -2139,14 +2216,14 @@ export function AgentsConsoleView({
                   setIdempotencyKey(generateQueueIdempotencyKey());
                   setQueueMutationState({ kind: "idle" });
                 }}
-                textDraft={textDraft}
-                onTextDraftChange={setTextDraft}
+                textDraft={textDraft.text}
+                onTextDraftChange={textDraft.set}
                 policyMode={policyMode}
                 onPolicyModeChange={setPolicyMode}
                 waitAfterSendMs={waitAfterSendMs}
                 onWaitAfterSendMsChange={setWaitAfterSendMs}
-                chordInput={chordInput}
-                onChordInputChange={setChordInput}
+                chordInput={chordDraft.text}
+                onChordInputChange={chordDraft.set}
                 interruptConfirming={interruptConfirming}
                 onCancelInterruptConfirm={() => setInterruptConfirming(false)}
                 actionSubmitting={actionSubmitting}
@@ -2174,15 +2251,15 @@ export function AgentsConsoleView({
                 queueData={queueData}
                 queueNowMs={queueNowMs}
                 editingItemId={editingItemId}
-                editingDraftText={editingDraftText}
+                editingDraftText={editDraft.text}
                 onStartEdit={(item) => {
                   setEditingItemId(item.id);
-                  setEditingDraftText(item.text);
+                  editDraft.set(item.text);
                 }}
-                onEditingDraftTextChange={setEditingDraftText}
+                onEditingDraftTextChange={editDraft.set}
                 onCancelEdit={() => {
                   setEditingItemId(null);
-                  setEditingDraftText("");
+                  editDraft.set("");
                 }}
                 onSaveEdit={(id) => void handleQueueEditSave(id)}
                 requeueConfirmItemId={requeueConfirmItemId}

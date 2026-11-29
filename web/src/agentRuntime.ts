@@ -558,8 +558,15 @@ function isSupportedSingleKeyChar(ch: string): boolean {
   );
 }
 
+/** `token` with `A`..`Z` in lower case and every other character as it is:
+ * spawn-core's `to_ascii_lowercase`. `toLowerCase` is not that: it turns the
+ * Kelvin sign (U+212A) into `k`, a key spawn-core does not read it as. */
+function asciiLowerCase(token: string): string {
+  return token.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
 function normalizePrimaryKey(token: string): string | null {
-  const lower = token.toLowerCase();
+  const lower = asciiLowerCase(token);
   if (isSupportedSingleKeyChar(lower)) return lower;
   const fMatch = /^f([1-9]|1[0-2])$/.exec(lower);
   if (fMatch) return `f${fMatch[1]}`;
@@ -581,7 +588,7 @@ export function normalizeKeyChord(raw: string): string | null {
   let alt = false;
   let shift = false;
   for (const mod of modTokens) {
-    const lower = mod.toLowerCase();
+    const lower = asciiLowerCase(mod);
     if (lower === "ctrl" || lower === "control") {
       if (ctrl) return null;
       ctrl = true;
@@ -4102,6 +4109,46 @@ export function queueAnswerTouchedTerminal(
   return "drained" in outcome ? outcome.drained : outcome.dispatched || outcome.interrupt !== null;
 }
 
+/** What makes a queue dispatch the request it is, as the server keeps it under
+ * the request's idempotency key: the terminal, the mode and the text. The same
+ * key with any other of the three is the server's 409. The guard is no part of
+ * it: it says when the request may be delivered, and the same request sent
+ * again under another guard is still a replay. */
+export interface QueueRequestIdentity {
+  address: string;
+  mode: AgentQueueMode;
+  text: string;
+}
+
+/** What a view knows of an idempotency key it has sent a dispatch with. */
+export type QueueKeyUse =
+  /** It left with `request`, and no answer says the server took it: the
+   * request may have been lost, refused, or kept. Sending `request` again
+   * under this key is the retry the key exists for. */
+  | { kind: "sent"; request: QueueRequestIdentity }
+  /** The server took the request: the key is spent. */
+  | { kind: "taken" };
+
+/** True when a dispatch of `request` may leave with a key of this history
+ * (`undefined`: a key this view never sent). A key sent as one request serves
+ * no other one, and a key the server took serves none. */
+export function queueKeyServes(
+  use: QueueKeyUse | undefined,
+  request: QueueRequestIdentity,
+): boolean {
+  if (use === undefined) return true;
+  switch (use.kind) {
+    case "sent":
+      return (
+        use.request.address === request.address &&
+        use.request.mode === request.mode &&
+        use.request.text === request.text
+      );
+    case "taken":
+      return false;
+  }
+}
+
 /** Build fail-closed `POST /api/agents/<addr>/queue` payload honoring RBAC and mode rules. */
 export function buildQueueDispatchRequest(params: {
   mode: AgentQueueMode;
@@ -4635,7 +4682,7 @@ export function directKeyFromEvent(
   }
   if (ev.ctrlKey) {
     if (ev.shiftKey) return null;
-    const lower = ev.key.toLowerCase();
+    const lower = asciiLowerCase(ev.key);
     if (lower === "v") return null;
     if (lower === "c") return hasSelection ? null : { kind: "interrupt" };
     const chord = normalizeKeyChord(`ctrl+${lower}`);
