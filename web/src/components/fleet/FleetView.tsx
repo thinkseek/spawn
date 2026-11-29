@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Inbox, ShieldAlert, X } from "lucide-react";
 
-import type { Alert, PollResult } from "../../api";
+import { fetchApprovals, usePoll, type Alert, type PollResult } from "../../api";
 import { freshAt } from "../../validated";
 import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
@@ -13,6 +13,8 @@ import {
   agentsNow,
   buildSystemStatusModel,
   countOutageAlerts,
+  digestSince,
+  digestWindow,
   missionProgressSummary,
   nameTask,
 } from "../../home";
@@ -27,8 +29,23 @@ import {
   uptimeMs,
   usualEngine,
 } from "../../ordering";
+import {
+  DEFAULT_SNOOZE_MS,
+  TRIAGE_SNOOZE_KEY,
+  TRUST_MODES,
+  TRUST_MODE_KEY,
+  boundaryMeta,
+  buildStatusBrief,
+  buildTriageModel,
+  classifyApprovalBoundary,
+  evaluateAgentCadence,
+  type BoundaryKind,
+  type TrustMode,
+} from "../../triage";
 import { useNow } from "../rsi/Phase";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
+import { Badge } from "../aui/kit";
+import { useStoredChoice } from "../ViewToggle";
 import { FOCUS_RING_INSET, LiveStatus, PageHeader, cx, useLocale } from "../ui";
 import { useAway } from "../home/Home";
 import { HomeView } from "../home/HomeView";
@@ -38,9 +55,12 @@ import { MasterComposer } from "./MasterComposer";
 const loadAgentDetail = () =>
   import("./AgentDetail").then((mod) => ({ default: mod.AgentDetail }));
 const loadFleetDetailsSection = () => import("./FleetDetailsSection");
+const loadTriageInboxDrawer = () =>
+  import("../home/TriageInboxDrawer").then((mod) => ({ default: mod.TriageInboxDrawer }));
 
 const AgentDetail = retryableLazy(loadAgentDetail);
 const FleetDetailsSection = retryableLazy(loadFleetDetailsSection);
+const TriageInboxDrawer = retryableLazy(loadTriageInboxDrawer);
 
 export function prefetchAgentDetail(): void {
   void loadAgentDetail().catch(() => {});
@@ -48,6 +68,34 @@ export function prefetchAgentDetail(): void {
 
 export function prefetchFleetDetails(): void {
   void loadFleetDetailsSection().catch(() => {});
+}
+
+export function prefetchTriageInbox(): void {
+  void loadTriageInboxDrawer().catch(() => {});
+}
+
+function readSnoozedMap(nowMs: number): Record<string, number> {
+  try {
+    const raw = window.localStorage.getItem(TRIAGE_SNOOZE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return {};
+    const active: Record<string, number> = {};
+    for (const [key, until] of Object.entries(parsed)) {
+      if (typeof until === "number" && until > nowMs) active[key] = until;
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+function writeSnoozedMap(next: Record<string, number>): void {
+  try {
+    window.localStorage.setItem(TRIAGE_SNOOZE_KEY, JSON.stringify(next));
+  } catch {
+    // Private mode: snoozes live for the current session only.
+  }
 }
 
 interface FleetViewProps {
@@ -96,7 +144,21 @@ export function FleetView({
 }: FleetViewProps) {
   const { locale } = useLocale();
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [trustMode, setTrustMode] = useStoredChoice<TrustMode>(
+    TRUST_MODE_KEY,
+    TRUST_MODES,
+    "balanced",
+  );
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [activeBoundary, setActiveBoundary] = useState<BoundaryKind | "all">("all");
+  const [snoozedUntilByKey, setSnoozedUntilByKey] = useState<Record<string, number>>(() =>
+    readSnoozedMap(Date.now()),
+  );
+  const [dismissedInterruptSig, setDismissedInterruptSig] = useState<string | null>(null);
   const now = useNow(15_000);
+  const approvalsPoll = usePoll("approvals", fetchApprovals, 10_000, {
+    live: ["approvals"],
+  });
   const data = fleet.data;
   const selected =
     data?.agents.find((agent) => agent.session_id === selectedId) ?? null;
@@ -175,6 +237,28 @@ export function FleetView({
     },
     [onSelect],
   );
+  const openInbox = useCallback(
+    (boundary?: BoundaryKind) => {
+      prefetchTriageInbox();
+      onSelect(null);
+      setActiveBoundary(boundary ?? "all");
+      setInboxOpen(true);
+    },
+    [onSelect],
+  );
+  const snoozeEntry = useCallback((entryId: string) => {
+    const until = Date.now() + DEFAULT_SNOOZE_MS;
+    setSnoozedUntilByKey((prev) => {
+      const next = { ...prev, [entryId]: until };
+      writeSnoozedMap(next);
+      return next;
+    });
+  }, []);
+  const clearSnoozed = useCallback(() => {
+    setSnoozedUntilByKey({});
+    writeSnoozedMap({});
+  }, []);
+
   const agentsNowModel = useMemo(
     () => agentsNow(agents ?? null, context),
     [agents, context],
@@ -188,6 +272,30 @@ export function FleetView({
     () => missionProgressSummary(missions, now),
     [missions, now],
   );
+  const digest = useMemo(() => {
+    const span = digestWindow(now, away?.from ?? null);
+    return digestSince(missions, alerts, now, span.since, agents ?? null, span.away);
+  }, [away?.from, missions, alerts, now, agents]);
+  const triage = useMemo(
+    () =>
+      buildTriageModel({
+        needs: actionItems,
+        allNeeds: needs,
+        approvals: approvalsPoll.data?.items ?? [],
+        freshnessLevel: freshness.level,
+        snoozedUntilByKey,
+        nowMs: now,
+        locale,
+      }),
+    [actionItems, needs, approvalsPoll.data?.items, freshness.level, snoozedUntilByKey, now, locale],
+  );
+  const agentCadenceById = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof evaluateAgentCadence>>();
+    for (const agent of agents ?? []) {
+      map.set(agent.session_id, evaluateAgentCadence(agent, now, locale));
+    }
+    return map;
+  }, [agents, now, locale]);
   const systemStatus = useMemo(
     () =>
       buildSystemStatusModel({
@@ -202,6 +310,60 @@ export function FleetView({
       }),
     [data?.health, data?.nodes, liveness, agents, missionProgress, actionItems, freshness.level],
   );
+  const briefText = useMemo(
+    () =>
+      buildStatusBrief({
+        status: systemStatus,
+        progress: missionProgress,
+        triage,
+        digest,
+        locale,
+      }),
+    [systemStatus, missionProgress, triage, digest, locale],
+  );
+
+  const interruptSig = triage.interruptItems.map((item) => item.id).join("|");
+  const topInterrupt = triage.interruptItems[0] ?? null;
+  const showInterruptStrip = Boolean(topInterrupt && interruptSig !== dismissedInterruptSig);
+
+  const interruptBanner = showInterruptStrip && topInterrupt ? (
+    <div
+      role="status"
+      className="flex min-w-0 items-center gap-2 rounded-control border border-destructive/25 bg-fail-tint px-3 py-2 text-caption text-destructive"
+    >
+      <ShieldAlert size={14} className="shrink-0" aria-hidden="true" />
+      <Badge tone="danger">{boundaryMeta(topInterrupt.boundary, locale).label}</Badge>
+      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+        {topInterrupt.title}
+      </span>
+      {triage.interruptCount > 1 && (
+        <span className="tnum shrink-0 text-micro font-medium text-destructive">
+          {tr(locale, `共 ${triage.interruptCount} 项拦截`, `${triage.interruptCount} blockers`)}
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={() => openInbox(topInterrupt.boundary)}
+        className={cx(
+          "shrink-0 rounded-chip bg-surface px-2.5 py-0.5 text-micro font-semibold text-foreground shadow-hairline hover:bg-surface-hover",
+          FOCUS_RING_INSET,
+        )}
+      >
+        {tr(locale, "立即裁决", "Review")}
+      </button>
+      <button
+        type="button"
+        onClick={() => setDismissedInterruptSig(interruptSig)}
+        aria-label={tr(locale, "暂收顶部硬阻断提醒", "Dismiss interrupt strip")}
+        className={cx(
+          "shrink-0 rounded-chip p-1 text-muted-foreground hover:bg-surface/60 hover:text-foreground",
+          FOCUS_RING_INSET,
+        )}
+      >
+        <X size={13} aria-hidden="true" />
+      </button>
+    </div>
+  ) : undefined;
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -212,11 +374,25 @@ export function FleetView({
           </h1>
         }
       >
-        {actionItems.length > 0 && (
-          <span className="tnum hidden rounded-chip bg-wait-tint px-2 py-0.5 text-caption font-medium text-warning sm:inline">
-            {tr(locale, `${actionItems.length} 项待处理`, `${actionItems.length} to act on`)}
-          </span>
-        )}
+        <button
+          type="button"
+          onClick={() => openInbox()}
+          onMouseEnter={prefetchTriageInbox}
+          onFocus={prefetchTriageInbox}
+          className={cx(
+            "inline-flex items-center gap-1.5 rounded-chip px-2.5 py-1 text-caption font-medium transition-colors",
+            triage.interruptCount > 0
+              ? "bg-fail-tint text-destructive hover:opacity-90"
+              : triage.totalCount > 0
+                ? "bg-wait-tint text-warning hover:opacity-90"
+                : "border border-surface-border/80 bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            FOCUS_RING_INSET,
+          )}
+        >
+          <Inbox size={13} aria-hidden="true" />
+          <span>{tr(locale, "通知箱", "Inbox")}</span>
+          <span className="tnum font-semibold">{triage.totalCount}</span>
+        </button>
         <LiveStatus
           error={fleet.error}
           freshness={freshness.level}
@@ -235,30 +411,6 @@ export function FleetView({
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1200px] flex-col gap-3 p-3 sm:p-4">
-            {freshness.level === "frozen" && (
-              <div
-                role="status"
-                className="rounded-lg border border-destructive/30 bg-fail-tint px-3 py-2 text-caption text-destructive"
-              >
-                {freshness.label}：
-                {tr(locale, "控制面快照未及时更新", "Control-plane snapshot has stalled")}
-                {freshness.driftMs !== null && freshness.driftMs > 0
-                  ? tr(
-                      locale,
-                      `（节点心跳仍领先 ${Math.floor(freshness.driftMs / 60_000)}m）`,
-                      ` (node heartbeats lead by ${Math.floor(freshness.driftMs / 60_000)}m)`,
-                    )
-                  : freshness.ageMs !== null
-                    ? tr(
-                        locale,
-                        `（已滞后 ${Math.floor(freshness.ageMs / 60_000)}m）`,
-                        ` (${Math.floor(freshness.ageMs / 60_000)}m behind)`,
-                      )
-                    : ""}
-                {tr(locale, "，请先核实节点健康后再派单。", ". Verify node health before dispatching.")}
-              </div>
-            )}
-
             <HomeView
               now={now}
               systemStatus={systemStatus}
@@ -266,7 +418,19 @@ export function FleetView({
               freshnessLevel={freshness.level}
               freshnessLabel={freshnessLabel}
               actionableNeeds={actionItems}
-              approvals={<ApprovalsQueue onOpenAgent={openAgent} />}
+              interruptBanner={interruptBanner}
+              trustMode={trustMode}
+              onTrustModeChange={setTrustMode}
+              digest={digest}
+              awayAtMs={away?.at ?? null}
+              briefText={briefText}
+              triageSummary={{
+                totalCount: triage.totalCount,
+                interruptCount: triage.interruptCount,
+                absorbedCount: triage.absorbedCount + triage.coalescedCount,
+              }}
+              onOpenInbox={openInbox}
+              agentCadenceById={agentCadenceById}
               masterControl={<MasterComposer />}
               agents={agentsNowModel}
               onOpenAgent={openAgent}
@@ -359,6 +523,55 @@ export function FleetView({
               held={nameTask(selected, context)}
               onClose={() => onSelect(null)}
               onOpenTimeline={onOpenTimeline}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
+
+      {inboxOpen && (
+        <RouteErrorBoundary resetKey="triage-inbox" compact>
+          <Suspense
+            fallback={
+              <div
+                role="status"
+                aria-live="polite"
+                className="fixed bottom-4 right-4 z-50 rounded-card border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground shadow-card"
+              >
+                {tr(locale, "正在加载分诊通知箱…", "Loading triage inbox…")}
+              </div>
+            }
+          >
+            <TriageInboxDrawer
+              triage={triage}
+              activeBoundary={activeBoundary}
+              onSelectBoundary={setActiveBoundary}
+              approvalsPanel={
+                <ApprovalsQueue
+                  variant="embedded"
+                  externalApprovals={approvalsPoll}
+                  onOpenAgent={(sessionId) => {
+                    setInboxOpen(false);
+                    openAgent(sessionId);
+                  }}
+                  filterItem={(item) => {
+                    const id = `approval:${item.id}`;
+                    const cls = classifyApprovalBoundary(item);
+                    if (cls.boundary !== "risk" && (snoozedUntilByKey[id] ?? 0) > now) {
+                      return false;
+                    }
+                    return activeBoundary === "all" || cls.boundary === activeBoundary;
+                  }}
+                  itemBadge={(item) => {
+                    const cls = classifyApprovalBoundary(item);
+                    const meta = boundaryMeta(cls.boundary, locale);
+                    return <Badge tone={meta.tone}>{meta.label}</Badge>;
+                  }}
+                />
+              }
+              onOpenAgent={openAgent}
+              onSnooze={snoozeEntry}
+              onClearSnoozed={clearSnoozed}
+              onClose={() => setInboxOpen(false)}
             />
           </Suspense>
         </RouteErrorBoundary>
