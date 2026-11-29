@@ -1,0 +1,188 @@
+//! Checking a mapping file ([`parse_mapping`]): a plain `{"features": [...]}`
+//! map or a `schema_version: 1` feature registry.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value};
+
+use super::fields::{
+    files_of, optional_text, relations_of, required_text, tags_of, validate_feature_id,
+};
+use super::graph::validate_graph;
+use super::model::{Native, Spec};
+use super::provenance::provenance_of;
+use super::sources::sources_of;
+
+/// Allowed values for a feature's `kind` field.
+const FEATURE_KINDS: &[&str] = &[
+    "domain",
+    "capability",
+    "initiative",
+    "slice",
+    "research-initiative",
+    "subsystem",
+];
+
+/// The fields a capability of a plain `{"features": [...]}` mapping takes.
+const MAPPING_FEATURE_FIELDS: &[&str] = &[
+    "id",
+    "title",
+    "summary",
+    "sources",
+    "parent",
+    "kind",
+    "tags",
+    "files",
+    "relations",
+];
+
+/// The fields a node of a `schema_version: 1` feature registry takes.
+const REGISTRY_FEATURE_FIELDS: &[&str] = &[
+    "id",
+    "title",
+    "summary",
+    "kind",
+    "parent",
+    "tags",
+    "files",
+    "relations",
+    "provenance",
+    "status_note",
+];
+
+/// Check a feature map file for `mission_id`, a mission's own: the
+/// capabilities' ids and titles, and each capability's provenance sources.
+/// Unknown fields are refused (a typo must not silently drop a source), as
+/// are two capabilities with one id and one objective claimed by two
+/// capabilities (its records would count twice).
+///
+/// A root with `"schema_version": 1` is the project's curated
+/// `FeatureRegistry` (`docs/feature-map/registry.json`): its nodes carry
+/// `provenance` instead of `sources` (see `provenance_of`), and one
+/// objective may sit on a parent and its children, since the hierarchy
+/// shows the same work at two depths rather than claiming it twice.
+pub(super) fn parse_mapping(value: &Value, mission_id: i64) -> Result<Vec<Spec>, String> {
+    let root = value
+        .as_object()
+        .ok_or("a feature map is a JSON object with a `features` array")?;
+    let registry = registry_format(root)?;
+    let features = root
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or("a feature map has a `features` array")?;
+    if features.len() > 10_000 {
+        return Err(format!(
+            "a feature map has at most 10000 features, not {}",
+            features.len()
+        ));
+    }
+    let mut specs = Vec::with_capacity(features.len());
+    let mut ids = BTreeSet::new();
+    let mut claims: BTreeMap<u32, String> = BTreeMap::new();
+    for (index, feature) in features.iter().enumerate() {
+        let at = format!("features[{index}]");
+        let object = feature
+            .as_object()
+            .ok_or_else(|| format!("{at} is an object, not {feature}"))?;
+        let allowed: &[&str] = if registry {
+            REGISTRY_FEATURE_FIELDS
+        } else {
+            MAPPING_FEATURE_FIELDS
+        };
+        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(format!("{at} has an unknown field `{key}`"));
+        }
+        let id = required_text(object, "id", &at)?;
+        validate_feature_id(&id, &format!("{at}.id"))?;
+        if !ids.insert(id.clone()) {
+            return Err(format!("two features have the id `{id}`"));
+        }
+        let title = required_text(object, "title", &at)?;
+        if title.chars().count() > 200 {
+            return Err(format!("{at}.title is at most 200 characters"));
+        }
+        let summary =
+            optional_text(object, "summary", &at)?.filter(|summary| !summary.trim().is_empty());
+        let parent = optional_text(object, "parent", &at)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(parent_id) = &parent {
+            validate_feature_id(parent_id, &format!("{at}.parent"))?;
+        }
+        let kind = match optional_text(object, "kind", &at)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) if FEATURE_KINDS.contains(&value.as_str()) => value,
+            Some(other) => {
+                return Err(format!(
+                    "{at}.kind must be one of {}, not `{other}`",
+                    FEATURE_KINDS.join(", ")
+                ));
+            }
+            None => "capability".to_string(),
+        };
+        let tags = tags_of(object, &at)?;
+        let files = files_of(object, &at)?;
+        let relations = relations_of(object, &at)?;
+        if registry {
+            optional_text(object, "status_note", &at)?;
+        }
+        let sources = if registry {
+            provenance_of(object, &at, mission_id)?
+        } else {
+            sources_of(object, &at, mission_id, &id, &mut claims)?
+        };
+        let objectives: Vec<u32> = sources
+            .iter()
+            .filter_map(|source| match &source.native {
+                Some(Native::Objective { objective, .. }) => Some(*objective),
+                _ => None,
+            })
+            .collect();
+        specs.push(Spec {
+            id,
+            title,
+            summary,
+            parent,
+            kind,
+            tags,
+            files,
+            relations,
+            objectives,
+            sources,
+        });
+    }
+    validate_graph(&specs, &ids)?;
+    Ok(specs)
+}
+
+/// Whether `root` is a `schema_version: 1` feature registry (else a plain
+/// `{"features": [...]}` map), with only the top-level keys its format takes.
+fn registry_format(root: &Map<String, Value>) -> Result<bool, String> {
+    let registry = match root.get("schema_version") {
+        None => false,
+        Some(version) if version.as_u64() == Some(1) => true,
+        Some(other) => {
+            return Err(format!(
+                "a feature registry's `schema_version` is 1, not {other}"
+            ));
+        }
+    };
+    if registry {
+        if let Some(key) = root.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "schema_version" | "initiative_id" | "boundary" | "features"
+            )
+        }) {
+            return Err(format!(
+                "a feature registry has only `schema_version`, `initiative_id`, \
+                 `boundary` and `features`, not `{key}`"
+            ));
+        }
+    } else if let Some(key) = root.keys().find(|key| key.as_str() != "features") {
+        return Err(format!("a feature map has only `features`, not `{key}`"));
+    }
+    Ok(registry)
+}
