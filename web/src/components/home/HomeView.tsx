@@ -2,10 +2,12 @@ import type { ReactNode } from "react";
 
 import type {
   AgentsNow,
+  Digest,
   MissionProgressSummary,
   NeedItem,
   SystemStatusModel,
 } from "../../home";
+import type { AgentCadenceInfo, BoundaryKind, TrustMode } from "../../triage";
 import {
   AgentsNowCard,
   MissionCompletionCard,
@@ -14,8 +16,12 @@ import {
 } from "./Home";
 
 /**
- * Focused Home workspace: System Status + Mission Completion first, with
- * actionable items & approvals surfaced cleanly only when present.
+ * Calm Pull-first Home canvas:
+ *   1. Stable SystemStatusHero (Trust Dial + inline Catch-up + Copy Brief + Push Inbox entry)
+ *   2. Optional slim 1-line InterruptStrip when hard Push blockers require immediate judgment
+ *   3. MissionCompletionCard (primary Pull centerpiece)
+ *   4. AgentsNowCard (live execution + silent stall cadence)
+ *   5. MasterComposer (human intent command input)
  */
 export interface HomeData {
   now: number;
@@ -24,6 +30,19 @@ export interface HomeData {
   freshnessLevel: "fresh" | "aging" | "frozen";
   freshnessLabel: string;
   actionableNeeds: NeedItem[];
+  interruptBanner?: ReactNode;
+  trustMode?: TrustMode;
+  onTrustModeChange?: (mode: TrustMode) => void;
+  digest?: Digest | null;
+  awayAtMs?: number | null;
+  briefText?: string | null;
+  triageSummary?: {
+    totalCount: number;
+    interruptCount: number;
+    absorbedCount: number;
+  };
+  onOpenInbox?: (boundary?: BoundaryKind) => void;
+  agentCadenceById?: ReadonlyMap<string, AgentCadenceInfo>;
   approvals?: ReactNode;
   masterControl?: ReactNode;
   agents: AgentsNow;
@@ -34,6 +53,7 @@ export interface HomeData {
 }
 
 export function HomeView(props: HomeData) {
+  const managedPush = Boolean(props.onOpenInbox);
   return (
     <>
       <SystemStatusHero
@@ -43,21 +63,35 @@ export function HomeView(props: HomeData) {
         freshnessLabel={props.freshnessLabel}
         onShowMissions={props.onShowMissions}
         onShowAgents={props.onShowAgents}
+        trustMode={props.trustMode}
+        onTrustModeChange={props.onTrustModeChange}
+        digest={props.digest}
+        awayAtMs={props.awayAtMs}
+        briefText={props.briefText}
+        triageSummary={props.triageSummary}
+        onOpenInbox={props.onOpenInbox}
       />
-      {props.actionableNeeds.length > 0 && (
+      {props.interruptBanner}
+      {!managedPush && props.actionableNeeds.length > 0 && (
         <NeedsYou
           items={props.actionableNeeds}
           onOpenAgent={props.onOpenAgent}
           showJudgeHint={false}
         />
       )}
-      {props.approvals}
+      {!managedPush && props.approvals}
       <MissionCompletionCard
         model={props.missionProgress}
+        trustMode={props.trustMode}
         onShowMissions={props.onShowMissions}
         onShowFeatures={props.onShowFeatures}
       />
-      <AgentsNowCard model={props.agents} onOpenAgent={props.onOpenAgent} />
+      <AgentsNowCard
+        model={props.agents}
+        trustMode={props.trustMode}
+        cadenceById={props.agentCadenceById}
+        onOpenAgent={props.onOpenAgent}
+      />
       {props.masterControl}
     </>
   );

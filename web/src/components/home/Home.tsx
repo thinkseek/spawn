@@ -4,12 +4,16 @@ import {
   Activity,
   ArrowRight,
   Bot,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   CircleAlert,
   CircleCheck,
   Copy,
   Flag,
   History,
+  Inbox,
   Info,
   MessageSquareText,
   Play,
@@ -33,8 +37,15 @@ import type {
 } from "../../home";
 import { awayFrom, needsSummary } from "../../home";
 import { tr } from "../../i18n";
+import {
+  TRUST_MODES,
+  trustModeMeta,
+  type AgentCadenceInfo,
+  type BoundaryKind,
+  type TrustMode,
+} from "../../triage";
 import { HomeCard } from "../aui/HomeCard";
-import { Badge, Button, Card, EmptyState } from "../aui/kit";
+import { Badge, Button, Card, EmptyState, SegmentedControl } from "../aui/kit";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import { FOCUS_RING, FOCUS_RING_INSET, cx, sinceText, useLocale } from "../ui";
 
@@ -172,6 +183,13 @@ export function SystemStatusHero({
   freshnessLabel,
   onShowMissions,
   onShowAgents,
+  trustMode = "balanced",
+  onTrustModeChange,
+  digest = null,
+  awayAtMs = null,
+  briefText = null,
+  triageSummary,
+  onOpenInbox,
 }: {
   status: SystemStatusModel;
   missionProgress: MissionProgressSummary;
@@ -179,8 +197,22 @@ export function SystemStatusHero({
   freshnessLabel: string;
   onShowMissions: () => void;
   onShowAgents: () => void;
+  trustMode?: TrustMode;
+  onTrustModeChange?: (mode: TrustMode) => void;
+  digest?: Digest | null;
+  awayAtMs?: number | null;
+  briefText?: string | null;
+  triageSummary?: {
+    totalCount: number;
+    interruptCount: number;
+    absorbedCount: number;
+  };
+  onOpenInbox?: (boundary?: BoundaryKind) => void;
 }) {
   const { locale } = useLocale();
+  const [catchupOpen, setCatchupOpen] = useState(false);
+  const [copiedBrief, setCopiedBrief] = useState(false);
+
   const toneMeta =
     status.tone === "degraded"
       ? {
@@ -201,6 +233,26 @@ export function SystemStatusHero({
           };
 
   const progressPct = missionProgress.overallPct;
+  const trustOptions = TRUST_MODES.map((mode) => ({
+    value: mode,
+    label: trustModeMeta(mode, locale).label,
+  }));
+  const trustMeta = trustModeMeta(trustMode, locale);
+  const showHardware =
+    trustMode === "verbose" ||
+    status.diskLowCount > 0 ||
+    (trustMode === "balanced" && (status.memoryAvailBytes !== null || status.tightestDiskFreeBytes !== null));
+
+  const copyBrief = () => {
+    if (!briefText) return;
+    try {
+      void navigator.clipboard?.writeText(briefText).catch(() => {});
+    } catch {
+      // Clipboard unavailable outside secure origin / focus.
+    }
+    setCopiedBrief(true);
+    window.setTimeout(() => setCopiedBrief(false), 1800);
+  };
 
   return (
     <section
@@ -225,21 +277,16 @@ export function SystemStatusHero({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-2 text-micro text-muted-foreground">
-          {status.memoryAvailBytes !== null && (
-            <span className="tnum rounded-chip bg-inset px-2 py-0.5">
-              {tr(locale, "可用内存", "Mem free")} {formatGiB(status.memoryAvailBytes)}
-              {status.memoryUsedPct !== null ? ` (${100 - status.memoryUsedPct}%)` : ""}
-            </span>
-          )}
-          {status.tightestDiskFreeBytes !== null && (
-            <span
-              className={cx(
-                "tnum rounded-chip px-2 py-0.5",
-                status.diskLowCount > 0 ? "bg-wait-tint text-warning" : "bg-inset",
-              )}
-            >
-              {tr(locale, "磁盘余量", "Disk")} {formatGiB(status.tightestDiskFreeBytes)}
-            </span>
+          {onTrustModeChange && (
+            <div title={trustMeta.hint}>
+              <SegmentedControl
+                size="sm"
+                aria-label={tr(locale, "托管策略密度", "Trust dial mode")}
+                options={trustOptions}
+                value={trustMode}
+                onChange={onTrustModeChange}
+              />
+            </div>
           )}
           <span
             className={cx(
@@ -367,6 +414,155 @@ export function SystemStatusHero({
           </div>
         </button>
       </div>
+
+      {(digest || briefText || onOpenInbox || showHardware) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-surface-border pt-2.5 text-micro">
+          {digest && (
+            <button
+              type="button"
+              onClick={() => setCatchupOpen((open) => !open)}
+              aria-expanded={catchupOpen}
+              className={cx(
+                "inline-flex items-center gap-1.5 rounded-chip border border-surface-border/80 bg-inset px-2.5 py-1 font-medium text-foreground hover:bg-surface-hover",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <History size={12} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span>
+                {digest.away
+                  ? tr(
+                      locale,
+                      `离开恢复 · ${awaySpan((awayAtMs ?? Date.now()) - digest.since_ms)}`,
+                      `Since away · ${awaySpan((awayAtMs ?? Date.now()) - digest.since_ms)}`,
+                    )
+                  : tr(locale, "今日动态", "Today's catch-up")}
+              </span>
+              <span className="tnum text-muted-foreground">
+                {tr(
+                  locale,
+                  `${digest.landed} 交付 · ${digest.sentBack} 打回`,
+                  `${digest.landed} landed · ${digest.sentBack} back`,
+                )}
+              </span>
+              {catchupOpen ? (
+                <ChevronDown size={12} className="text-faint-foreground" aria-hidden="true" />
+              ) : (
+                <ChevronRight size={12} className="text-faint-foreground" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
+          {briefText && (
+            <button
+              type="button"
+              onClick={copyBrief}
+              className={cx(
+                "inline-flex items-center gap-1.5 rounded-chip border border-surface-border/80 bg-inset px-2.5 py-1 font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                FOCUS_RING_INSET,
+              )}
+            >
+              {copiedBrief ? (
+                <Check size={12} className="shrink-0 text-success" aria-hidden="true" />
+              ) : (
+                <Copy size={12} className="shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {copiedBrief
+                  ? tr(locale, "已复制简报", "Brief copied")
+                  : tr(locale, "复制同步简报", "Copy brief")}
+              </span>
+            </button>
+          )}
+
+          {showHardware && (
+            <div className="flex flex-wrap items-center gap-1.5 text-muted-foreground">
+              {status.memoryAvailBytes !== null && (
+                <span className="tnum rounded-chip bg-inset px-2 py-0.5">
+                  {tr(locale, "可用内存", "Mem free")} {formatGiB(status.memoryAvailBytes)}
+                  {status.memoryUsedPct !== null ? ` (${100 - status.memoryUsedPct}%)` : ""}
+                </span>
+              )}
+              {status.tightestDiskFreeBytes !== null && (
+                <span
+                  className={cx(
+                    "tnum rounded-chip px-2 py-0.5",
+                    status.diskLowCount > 0 ? "bg-wait-tint text-warning" : "bg-inset",
+                  )}
+                >
+                  {tr(locale, "磁盘余量", "Disk")} {formatGiB(status.tightestDiskFreeBytes)}
+                </span>
+              )}
+            </div>
+          )}
+
+          {onOpenInbox && triageSummary && (
+            <button
+              type="button"
+              onClick={() => onOpenInbox()}
+              className={cx(
+                "ml-auto inline-flex items-center gap-1.5 rounded-chip px-2.5 py-1 font-medium transition-colors",
+                triageSummary.interruptCount > 0
+                  ? "bg-fail-tint text-destructive hover:opacity-90"
+                  : triageSummary.totalCount > 0
+                    ? "bg-wait-tint text-warning hover:opacity-90"
+                    : "border border-surface-border/80 bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <Inbox size={12} className="shrink-0" aria-hidden="true" />
+              <span className="tnum">
+                {triageSummary.totalCount > 0
+                  ? tr(
+                      locale,
+                      `通知箱 ${triageSummary.totalCount} · 已滤除 ${triageSummary.absorbedCount}`,
+                      `Inbox ${triageSummary.totalCount} · ${triageSummary.absorbedCount} filtered`,
+                    )
+                  : tr(
+                      locale,
+                      `通知箱 0 · 已过滤 ${triageSummary.absorbedCount}`,
+                      `Inbox 0 · ${triageSummary.absorbedCount} absorbed`,
+                    )}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {catchupOpen && digest && (
+        <div className="mt-2.5 max-h-56 overflow-y-auto rounded-control border border-surface-border bg-inset px-3 py-2">
+          {digest.bands.length === 0 ? (
+            <p className="text-caption text-muted-foreground">
+              {tr(locale, "该时间窗内无新增变更。", "Nothing recorded in this window.")}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {digest.bands.map((band) => (
+                <div key={band.label}>
+                  <div className="flex items-center justify-between text-micro font-medium uppercase tracking-[0.06em] text-faint-foreground">
+                    <span>{band.label}</span>
+                    <span className="tnum">{band.entries.length}</span>
+                  </div>
+                  <ul className="mt-1 divide-y divide-surface-border/60">
+                    {band.entries.slice(0, 8).map((entry, index) => (
+                      <li key={`${entry.at_ms}-${index}`} className="flex min-w-0 items-baseline gap-2.5 py-1 text-caption">
+                        <span className="tnum w-12 shrink-0 text-faint-foreground">
+                          {new Date(entry.at_ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                        </span>
+                        <span className={cx("w-16 shrink-0 font-medium", DIGEST_TONE[entry.kind])}>
+                          {entry.kind}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate text-foreground" title={entry.text}>
+                          {entry.text}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }
@@ -387,10 +583,12 @@ const PROGRESS_BADGE: Record<
  */
 export function MissionCompletionCard({
   model,
+  trustMode = "balanced",
   onShowMissions,
   onShowFeatures,
 }: {
   model: MissionProgressSummary;
+  trustMode?: TrustMode;
   onShowMissions: () => void;
   onShowFeatures?: () => void;
 }) {
@@ -401,6 +599,7 @@ export function MissionCompletionCard({
   const quietIdle = model.rows.filter(
     (row) => row.status !== "active" && row.status !== "halted" && row.totalTasks === 0,
   );
+  const taskLimit = trustMode === "verbose" ? 6 : trustMode === "quiet" ? 2 : 4;
 
   return (
     <HomeCard
@@ -442,7 +641,7 @@ export function MissionCompletionCard({
           {visibleRows.map((row) => {
             const pct = row.completionPct ?? 0;
             const meta = PROGRESS_BADGE[row.status];
-            const shownTasks = row.inFlight.slice(0, 4);
+            const shownTasks = row.inFlight.slice(0, taskLimit);
             const hiddenCount = Math.max(0, row.inFlight.length - shownTasks.length);
             return (
               <li key={row.id ?? row.name} className="py-3 first:pt-0 last:pb-0">
@@ -620,8 +819,35 @@ export function NeedsYou({
   );
 }
 
-export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpenAgent: (session: string) => void }) {
+export function AgentsNowCard({
+  model,
+  trustMode = "balanced",
+  cadenceById,
+  onOpenAgent,
+}: {
+  model: AgentsNow;
+  trustMode?: TrustMode;
+  cadenceById?: ReadonlyMap<string, AgentCadenceInfo>;
+  onOpenAgent: (session: string) => void;
+}) {
   const { locale } = useLocale();
+  const [showAllWorking, setShowAllWorking] = useState(false);
+  const [showIdle, setShowIdle] = useState(false);
+
+  const orderedWorking =
+    cadenceById && cadenceById.size > 0
+      ? [...model.working].sort((a, b) => {
+          const sa = cadenceById.get(a.session_id)?.status === "quiet_long" ? 0 : 1;
+          const sb = cadenceById.get(b.session_id)?.status === "quiet_long" ? 0 : 1;
+          return sa - sb;
+        })
+      : model.working;
+
+  const limit = trustMode === "quiet" && !showAllWorking ? 4 : orderedWorking.length;
+  const shownWorking = orderedWorking.slice(0, limit);
+  const hiddenWorking = Math.max(0, orderedWorking.length - shownWorking.length);
+  const idleCollapsed = trustMode === "quiet" && !showIdle && model.idle.length > 0;
+
   return (
     <HomeCard
       icon={<Bot size={14} />}
@@ -633,52 +859,99 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpen
           {tr(locale, "当前没有正在执行任务的 Agent。", "No agent is working.")}
         </p>
       ) : (
-        <ul className="divide-y divide-surface-border">
-          {model.working.map((agent) => (
-            <li key={agent.session_id}>
-              <button
-                type="button"
-                onClick={() => onOpenAgent(agent.session_id)}
-                className={cx(
-                  "-mx-2 grid w-[calc(100%+1rem)] grid-cols-1 items-baseline gap-x-3 rounded-control px-2 py-2 text-left hover:bg-surface-hover sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,16rem)]",
-                  FOCUS_RING_INSET,
-                )}
-              >
-                <span className="inline-flex min-w-0 items-center gap-2">
-                  <PixelGridLoader tone="success" size="xs" />
-                  <span className="truncate text-label font-medium text-foreground">{agent.name}</span>
-                </span>
-                <span className="truncate text-caption text-muted-foreground" title={agent.task ?? undefined}>
-                  {agent.task ?? tr(locale, "无绑定任务", "no task")}
-                </span>
-                <span className="tnum flex min-w-0 items-center gap-1.5 text-caption text-foreground sm:justify-end">
-                  <ToolChip label={agent.doing} tone="active" />
-                  {agent.since_ms !== null && (
-                    <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms)}</span>
-                  )}
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul className="divide-y divide-surface-border">
+            {shownWorking.map((agent) => {
+              const cadence = cadenceById?.get(agent.session_id);
+              const showCadence =
+                cadence?.label &&
+                (cadence.status === "quiet_long" || (trustMode === "verbose" && cadence.status === "flowing"));
+              return (
+                <li key={agent.session_id}>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAgent(agent.session_id)}
+                    className={cx(
+                      "-mx-2 grid w-[calc(100%+1rem)] grid-cols-1 items-baseline gap-x-3 rounded-control px-2 py-2 text-left hover:bg-surface-hover sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,18rem)]",
+                      FOCUS_RING_INSET,
+                    )}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <PixelGridLoader tone="success" size="xs" />
+                      <span className="truncate text-label font-medium text-foreground">{agent.name}</span>
+                    </span>
+                    <span className="truncate text-caption text-muted-foreground" title={agent.task ?? undefined}>
+                      {agent.task ?? tr(locale, "无绑定任务", "no task")}
+                    </span>
+                    <span className="tnum flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-foreground sm:justify-end">
+                      {cadence && showCadence && (
+                        <span
+                          className={cx(
+                            "shrink-0 rounded-chip px-1.5 py-px text-micro font-medium",
+                            cadence.status === "quiet_long"
+                              ? "bg-wait-tint text-warning"
+                              : "bg-ok-tint text-success",
+                          )}
+                        >
+                          {cadence.label}
+                        </span>
+                      )}
+                      <ToolChip label={agent.doing} tone="active" />
+                      {agent.since_ms !== null && (
+                        <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms)}</span>
+                      )}
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          {hiddenWorking > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAllWorking(true)}
+              className={cx(
+                "mt-1 rounded-chip px-2 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                FOCUS_RING_INSET,
+              )}
+            >
+              {tr(locale, `展开其余 ${hiddenWorking} 个运行中 Agent`, `Show ${hiddenWorking} more working agents`)}
+            </button>
+          )}
+        </>
       )}
       {model.idle.length > 0 && (
-        <p className="border-t border-surface-border pt-2 text-caption text-faint-foreground">
-          {tr(locale, "空闲：", "Idle: ")}
-          {model.idle.map((agent, index) => (
-            <span key={agent.session_id}>
-              {index > 0 && ", "}
-              <button
-                type="button"
-                onClick={() => onOpenAgent(agent.session_id)}
-                className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
-              >
-                {agent.name}
-              </button>
-              {agent.since_ms !== null && ` ${sinceText(agent.since_ms)}`}
-            </span>
-          ))}
-        </p>
+        idleCollapsed ? (
+          <div className="border-t border-surface-border pt-2">
+            <button
+              type="button"
+              onClick={() => setShowIdle(true)}
+              className={cx(
+                "rounded-chip text-caption text-faint-foreground hover:text-foreground",
+                FOCUS_RING,
+              )}
+            >
+              {tr(locale, `显示 ${model.idle.length} 个空闲 Agent`, `Show ${model.idle.length} idle`)}
+            </button>
+          </div>
+        ) : (
+          <p className="border-t border-surface-border pt-2 text-caption text-faint-foreground">
+            {tr(locale, "空闲：", "Idle: ")}
+            {model.idle.map((agent, index) => (
+              <span key={agent.session_id}>
+                {index > 0 && ", "}
+                <button
+                  type="button"
+                  onClick={() => onOpenAgent(agent.session_id)}
+                  className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+                >
+                  {agent.name}
+                </button>
+                {agent.since_ms !== null && ` ${sinceText(agent.since_ms)}`}
+              </span>
+            ))}
+          </p>
+        )
       )}
     </HomeCard>
   );

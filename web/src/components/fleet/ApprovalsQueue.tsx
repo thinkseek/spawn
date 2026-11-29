@@ -1,13 +1,13 @@
 import { CircleAlert, CircleCheck, ShieldQuestion } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { fetchApprovals, postApprovalAct, postResume, usePoll } from "../../api";
-import type { Approval, ApprovalOption } from "../../approvals";
+import type { Approval, ApprovalOption, Approvals } from "../../approvals";
 import { actBody, actVerdict, kindText, probeWritable, resumeVerdict } from "../../approvals";
 import { relativeTime } from "../../format";
 import { newKey } from "../../input";
 import { KeyCap, PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
-import { cx } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 
 type Probe = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
 
@@ -80,22 +80,57 @@ type Outcome = { state: "sending" } | { state: "done"; text: string } | { state:
  * it, it shows again, marked sent but still showing. */
 const HIDE_MS = 12_000;
 
+export interface ApprovalsQueueProps {
+  onOpenAgent?: (sessionId: string) => void;
+  variant?: "card" | "embedded";
+  externalApprovals?: { data: Approvals | null; error: string | null };
+  filterItem?: (item: Approval) => boolean;
+  itemBadge?: (item: Approval) => ReactNode;
+}
+
 /**
- * The approvals queue (issue #91 P1b, `GET /api/approvals`): every prompt a
- * person must answer on a live pane, with one button per answer (a
- * numbered choice's digits, Allow / Always allow / Deny, yes / no, Enter),
- * sessions whose judge says they wait for a person (answered by typing on
- * the agent's page), and halted missions with their Resume. A click sends
- * `POST /api/approvals/<session_id>/act` with the item's `approval_id` and
- * an idempotency key (body and `Idempotency-Key` header), sent once more
- * with the same key when the server was not reached; a 409 means the
- * prompt changed and the queue is read again. An answered item is hidden
- * for at most 12 s; listed after that, it shows again as "Sent, still
- * showing". It reads again on every live event, polling slowly besides;
- * nothing shows while nothing waits.
+ * The approvals queue (`GET /api/approvals`): interactive prompts on live panes
+ * and halted missions with one-click actions + idempotency keys.
+ * Supports either self-polled standalone card mode or external zero-duplicate-poll
+ * embedded mode inside the Triage Inbox Drawer.
  */
-export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: string) => void }) {
-  const { data, error } = usePoll("approvals", fetchApprovals, 10_000, { live: ["approvals"] });
+export function ApprovalsQueue({
+  externalApprovals,
+  ...rest
+}: ApprovalsQueueProps) {
+  if (externalApprovals) {
+    return (
+      <ApprovalsQueueBody
+        {...rest}
+        data={externalApprovals.data}
+        error={externalApprovals.error}
+      />
+    );
+  }
+  return <PolledApprovalsQueue {...rest} />;
+}
+
+function PolledApprovalsQueue(
+  props: Omit<ApprovalsQueueProps, "externalApprovals">,
+) {
+  const { data, error } = usePoll("approvals", fetchApprovals, 10_000, {
+    live: ["approvals"],
+  });
+  return <ApprovalsQueueBody {...props} data={data} error={error} />;
+}
+
+function ApprovalsQueueBody({
+  onOpenAgent,
+  variant = "card",
+  filterItem,
+  itemBadge,
+  data,
+  error,
+}: Omit<ApprovalsQueueProps, "externalApprovals"> & {
+  data: Approvals | null;
+  error: string | null;
+}) {
+  const { locale } = useLocale();
   // Each answered item and when its answer was taken.
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
   const [clock, setClock] = useState(() => Date.now());
@@ -106,10 +141,11 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
   const items = useMemo(
     () =>
       (data?.items ?? []).filter((item) => {
+        if (filterItem && !filterItem(item)) return false;
         const at = answered.get(item.id);
         return at === undefined || clock - at >= HIDE_MS;
       }),
-    [data, answered, clock],
+    [data, answered, clock, filterItem],
   );
   // Show a hidden item again when its time is up.
   useEffect(() => {
@@ -142,7 +178,12 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
         return postResume(item.resume.mission, { halt: item.resume.halt, key });
       }
       const body = actBody(item, choice, key);
-      if (!body || item.session_id === null) return { status: 400, body: { error: "This answer cannot be sent from here." } };
+      if (!body || item.session_id === null) {
+        return {
+          status: 400,
+          body: { error: tr(locale, "无法从控制台发送此响应。", "This answer cannot be sent from here.") },
+        };
+      }
       return postApprovalAct(item.session_id, body);
     };
     let reply = await send();
@@ -153,7 +194,7 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
     const verdict = item.resume ? resumeVerdict(reply.status, reply.body) : actVerdict(reply.status, reply.body);
     if (verdict.ok) {
       keys.current.delete(slot);
-      setOutcome(item.id, { state: "done", text: `${choice.label}: sent` });
+      setOutcome(item.id, { state: "done", text: `${choice.label}: ${tr(locale, "已发送", "sent")}` });
       const at = Date.now();
       setAnswered((map) => new Map(map).set(item.id, at));
       setClock(at);
@@ -162,20 +203,31 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
       if (!verdict.retry) keys.current.delete(slot);
       setOutcome(item.id, {
         state: "failed",
-        error: verdict.stale ? `${verdict.error} (the queue is read again on the next event)` : verdict.error,
+        error: verdict.stale
+          ? tr(
+              locale,
+              `${verdict.error}（界面将在下次事件到达时自动刷新）`,
+              `${verdict.error} (the queue is read again on the next event)`,
+            )
+          : verdict.error,
       });
     }
   };
 
   return (
-    <section aria-label="Approvals" className="rounded-card bg-surface px-4 py-3 shadow-card">
+    <section
+      aria-label={tr(locale, "交互审批", "Approvals")}
+      className={variant === "embedded" ? "space-y-2" : "rounded-card bg-surface px-4 py-3 shadow-card"}
+    >
       <div className="mb-2 flex flex-wrap items-baseline gap-x-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
         <ShieldQuestion size={12} aria-hidden="true" className="self-center" />
-        To answer
+        <span>{tr(locale, "实时交互待批", "Interactive prompts")}</span>
         <span className="tnum normal-case tracking-normal">{items.length}</span>
         {error && (
           <span role="status" className="normal-case tracking-normal text-destructive">
-            {data ? `not updated: ${error}` : `could not be read: ${error}`}
+            {data
+              ? tr(locale, `未更新：${error}`, `not updated: ${error}`)
+              : tr(locale, `读取失败：${error}`, `could not be read: ${error}`)}
           </span>
         )}
       </div>
@@ -186,7 +238,14 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
           const answeredAt = answered.get(item.id);
           const lingering = answeredAt !== undefined && clock - answeredAt >= HIDE_MS;
           const outcome: Outcome | undefined = lingering
-            ? { state: "done", text: "Sent, still showing: the pane may not have changed yet, or the answer did not take" }
+            ? {
+                state: "done",
+                text: tr(
+                  locale,
+                  "已发送但界面仍保留该提示：终端状态可能尚未变化，或按键未生效",
+                  "Sent, still showing: the pane may not have changed yet, or the answer did not take",
+                ),
+              }
             : outcomes.get(item.id);
           const busy = outcome?.state === "sending";
           return (
@@ -194,7 +253,8 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
               key={item.id}
               className="min-w-0 rounded-control bg-inset px-3.5 py-2.5 shadow-hairline transition-shadow hover:shadow-raised"
             >
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-caption">
+                {itemBadge?.(item)}
                 <span className="rounded-chip bg-surface px-1.5 py-0.5 text-micro font-medium uppercase tracking-[0.04em] text-muted-foreground shadow-hairline">
                   {kindText(item.kind)}
                 </span>
@@ -247,12 +307,18 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
               ) : (
                 item.session_id && (
                   <p className="mt-1.5 text-caption text-faint-foreground">
-                    No prompt on its pane: open the agent and type to it.
+                    {tr(
+                      locale,
+                      "当前屏幕无可点击选项，可打开该 Agent 页面直接输入回复。",
+                      "No prompt on its pane: open the agent and type to it.",
+                    )}
                   </p>
                 )
               )}
               {probe.state === "no" && probe.reason && (
-                <p className="mt-1.5 text-caption text-muted-foreground">Read-only here: {probe.reason}</p>
+                <p className="mt-1.5 text-caption text-muted-foreground">
+                  {tr(locale, `当前只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
+                </p>
               )}
               {outcome && (
                 <p
@@ -270,7 +336,7 @@ export function ApprovalsQueue({ onOpenAgent }: { onOpenAgent?: (sessionId: stri
                     <CircleAlert size={12} />
                   )}
                   {outcome.state === "sending" ? (
-                    <ShimmerLabel>Sending…</ShimmerLabel>
+                    <ShimmerLabel>{tr(locale, "正在发送…", "Sending…")}</ShimmerLabel>
                   ) : outcome.state === "done" ? (
                     outcome.text
                   ) : (

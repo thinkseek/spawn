@@ -3649,17 +3649,20 @@
         "web/src/components/home/Home.tsx",
         "web/src/components/home/HomeRuntimeDetails.tsx",
         "web/src/components/home/HomeView.tsx",
+        "web/src/components/home/TriageInboxDrawer.tsx",
         "web/src/coreLines.ts",
         "web/src/home.ts",
         "web/src/keptAnswer.ts",
         "web/src/recordedState.ts",
         "web/src/resources.ts",
         "web/src/settling.ts",
+        "web/src/triage.ts",
         "web/test/coreLines.test.ts",
         "web/test/home.test.ts",
         "web/test/keptAnswer.test.ts",
         "web/test/recordedState.test.ts",
-        "web/test/resources.test.ts"
+        "web/test/resources.test.ts",
+        "web/test/triage.test.ts"
       ],
       "relations": [
         {
