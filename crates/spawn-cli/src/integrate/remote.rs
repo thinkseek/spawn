@@ -4269,7 +4269,7 @@ pub(super) mod tests {
                     cargo_home: dir.0.join("cargo"),
                     queue_wait: Duration::from_millis(200),
                     every: Duration::from_millis(20),
-                    limit: Duration::from_secs(60),
+                    limit: Duration::from_mins(1),
                 },
                 dir.0.join("work"),
             )
