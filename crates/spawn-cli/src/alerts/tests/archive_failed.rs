@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::super::{Event, Monitor};
 use super::{commit, decided, fires, monitor};
 use serde_json::{Value, json};
