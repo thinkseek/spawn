@@ -130,9 +130,14 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// The ratchet (ADR-008 Purge-2B): no source of `spawn` brings back what
 /// the retired P1 SSH track was built of: an `ssh` the primary runs at a
 /// node, its hardening options and forwarded environment, the probe
-/// scripts and their worker, the `--ssh`/`--via` join, or its
-/// `SPAWN_NODE_LOST_SECS` bound. The markers are spelled in pieces so this
-/// file does not match itself.
+/// scripts and their worker, the `--ssh`/`--via` join, its
+/// `SPAWN_NODE_LOST_SECS` bound, the worker's `node.lost`/`node.back`/
+/// `node.heartbeat` records or the `alert_plan` that raised and cleared
+/// `node_lost` from them. The record and alert markers are matched with
+/// every whitespace removed, so a reformatted `json!` still trips them;
+/// reading those records (`records("node.lost")`, the store's history)
+/// and the v1 nodes' liveness, which `spawn-postgres` records, stay. The
+/// markers are spelled in pieces so this file does not match itself.
 #[test]
 fn the_retired_ssh_node_probe_track_stays_deleted() {
     let markers = [
@@ -153,6 +158,17 @@ fn the_retired_ssh_node_probe_track_stays_deleted() {
         ["\"SPAWN_NODE_", "LOST_SECS\""].concat(),
         ["node_", "lost_secs"].concat(),
     ];
+    let squeezed_markers = [
+        ["alert_", "plan("].concat(),
+        ["\"kind\":\"node_", "lost\""].concat(),
+        ["\"node_", "lost:{"].concat(),
+        ["\"type\":\"node.", "lost\""].concat(),
+        ["\"type\":\"node.", "back\""].concat(),
+        ["\"type\":\"node.", "heartbeat\""].concat(),
+        ["json!(\"node.", "lost\")"].concat(),
+        ["json!(\"node.", "back\")"].concat(),
+        ["json!(\"node.", "heartbeat\")"].concat(),
+    ];
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_files(&src, &mut files);
@@ -163,6 +179,12 @@ fn the_retired_ssh_node_probe_track_stays_deleted() {
         let text = std::fs::read_to_string(file).expect("a source file");
         for marker in &markers {
             if text.contains(marker.as_str()) {
+                found.push(format!("{}: {marker}", file.display()));
+            }
+        }
+        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        for marker in &squeezed_markers {
+            if squeezed.contains(marker.as_str()) {
                 found.push(format!("{}: {marker}", file.display()));
             }
         }
