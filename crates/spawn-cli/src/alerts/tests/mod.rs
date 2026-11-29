@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 use super::cli::{line, window_ms};
 use super::host::{Crossing, crossing};
