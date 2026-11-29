@@ -1584,8 +1584,10 @@ showed an alert. `spawn loop` now raises its own, from records and readings
   `SPAWN_ALERT_UNDELIVERED_SECS`, default 300, while its agent holds no
   delivered or reported task), `mission_halted` (cleared at its
   `mission.resumed`), `node_lost` (`node <name>`, key
-  `node_lost:<name>:<its node.lost event>`, raised and cleared by the
-  nodes' heartbeat worker, §1.2, not by this step), `postgres_crash` (a `terminated by signal`, `No space
+  `node_lost:<name>:<its node.lost event>`, multi-host P1: raised and
+  cleared only by the P1 SSH heartbeat worker, retired in ADR-008
+  Purge-2B, §1.2; nothing raises one now, and this step never did; a
+  spawn-node v1 node's liveness is its `spawn_node_state`), `postgres_crash` (a `terminated by signal`, `No space
   left` or `could not resize` line in a database's log, cleared by the
   first `database system is ready to accept connections` line after it or by
   `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `memory_low`
