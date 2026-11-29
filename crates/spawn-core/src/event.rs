@@ -767,6 +767,57 @@ pub enum EventKind {
         /// The record, `{"type": "preset.…", ...}`.
         record: serde_json::Value,
     },
+    /// Global agent runtime event fused from PTY, native-session, and control sources
+    /// and persisted into the append-only event ledger (`Wave-AR AR-4C`).
+    #[serde(rename = "agent.observed")]
+    AgentObserved {
+        /// Target Herdr terminal address (`t1` or `machine/t1`).
+        terminal_address: String,
+        /// Detected agent engine (`claude`, `codex`, `agy`, ...), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        /// Native session identifier associated with the event, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_session_id: Option<String>,
+        /// Provenance fidelity (`screen_only`, `control_only`, `session_enriched`).
+        fidelity: String,
+        /// Contributing event origins (`herdr_pty`, `native_session`, `spawn_control`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        origins: Vec<String>,
+        /// Normalized fused event kind wire tag (`tool_started`, `assistant_message`, ...).
+        event_kind: String,
+        /// Bounded, secret-redacted human-readable event summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Producer UTC timestamp in milliseconds when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_at_ms: Option<i64>,
+        /// Bounded, secret-redacted structured metadata payload (no raw terminal dumps).
+        #[serde(default)]
+        metadata: serde_json::Value,
+    },
+    /// Lifecycle transition of a persistent global agent queue item (`Wave-AR AR-4C`).
+    #[serde(rename = "agent.queue_updated")]
+    AgentQueueUpdated {
+        /// Target Herdr terminal address (`t1` or `machine/t1`).
+        terminal_address: String,
+        /// Row identifier in `spawn_agent_queue`.
+        queue_id: i64,
+        /// Transition verb (`queued`, `delivering`, `requeued`, `edited`, `reordered`, `promoted`, `delivered`, `cancelled`, `failed`, `steered`, `interrupted`).
+        action: String,
+        /// Delivery mode (`auto`, `steer`, `queue`, `interrupt`).
+        mode: String,
+        /// Resulting queue item status (`queued`, `delivering`, `delivered`, `cancelled`, `failed`).
+        status: String,
+        /// Acting principal (`human`, `owner`, ...).
+        principal: String,
+        /// Bounded, secret-redacted preview of the queued message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Redacted delivery failure detail when `status` is `failed`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Every active dotted wire name emitted by [`EventKind::name`].
@@ -803,6 +854,8 @@ pub const ACTIVE_EVENT_NAMES: &[&str] = &[
     "control.recorded",
     "node.recorded",
     "grading.recorded",
+    "agent.observed",
+    "agent.queue_updated",
 ];
 
 impl EventKind {
@@ -842,6 +895,8 @@ impl EventKind {
             Self::ControlRecorded { .. } => "control.recorded",
             Self::NodeRecorded { .. } => "node.recorded",
             Self::GradingRecorded { .. } => "grading.recorded",
+            Self::AgentObserved { .. } => "agent.observed",
+            Self::AgentQueueUpdated { .. } => "agent.queue_updated",
         }
     }
 
@@ -1197,6 +1252,27 @@ mod tests {
             },
             EventKind::GradingRecorded {
                 record: json!({"type": "preset.created"}),
+            },
+            EventKind::AgentObserved {
+                terminal_address: "t1".to_string(),
+                engine: Some("claude".to_string()),
+                native_session_id: Some("native-1".to_string()),
+                fidelity: "session_enriched".to_string(),
+                origins: vec!["native_session".to_string()],
+                event_kind: "turn_started".to_string(),
+                summary: Some("turn started".to_string()),
+                observed_at_ms: Some(1000),
+                metadata: json!({"turn_id": "t1"}),
+            },
+            EventKind::AgentQueueUpdated {
+                terminal_address: "t1".to_string(),
+                queue_id: 1,
+                action: "queued".to_string(),
+                mode: "queue".to_string(),
+                status: "queued".to_string(),
+                principal: "human".to_string(),
+                summary: Some("hello".to_string()),
+                error: None,
             },
         ]
     }

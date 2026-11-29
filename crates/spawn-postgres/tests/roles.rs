@@ -663,7 +663,9 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 5] = [
+const HUMAN_FUNCTIONS: [&str; 7] = [
+    "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
+    "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",
     "spawn_human_master_message(text,text,text) EXECUTE",
@@ -967,7 +969,9 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
     assert_eq!(left, 0, "the database and its logins are dropped");
 }
 
-const HUMAN_ALLOWED_SIGNATURES: [&str; 5] = [
+const HUMAN_ALLOWED_SIGNATURES: [&str; 7] = [
+    "spawn_human_agent_events_ingest(text, jsonb)",
+    "spawn_human_agent_queue(text, text, jsonb)",
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
@@ -975,8 +979,10 @@ const HUMAN_ALLOWED_SIGNATURES: [&str; 5] = [
     "spawn_human_resume(bigint, bigint, text)",
 ];
 
-const ALL_HUMAN_SIGNATURES: [&str; 6] = [
+const ALL_HUMAN_SIGNATURES: [&str; 8] = [
     "spawn_human_replay(bigint, text, text, jsonb)",
+    "spawn_human_agent_events_ingest(text, jsonb)",
+    "spawn_human_agent_queue(text, text, jsonb)",
     "spawn_human_input(text, text, text)",
     "spawn_human_key(text, text, text)",
     "spawn_human_master_message(text, text, text)",
@@ -1002,7 +1008,12 @@ const OWNER_ONLY_CALLS: [&str; 6] = [
     "select spawn_alert_record('{\"type\":\"alert.fired\"}'::jsonb)",
 ];
 
-const READER_WRITE_LOCKED_TABLES: [&str; 3] = ["spawn_events", "mission_tasks", "grading_presets"];
+const READER_WRITE_LOCKED_TABLES: [&str; 4] = [
+    "spawn_events",
+    "mission_tasks",
+    "grading_presets",
+    "spawn_agent_queue",
+];
 
 fn assert_catalog_function_matrix(
     owner: &mut Client,
@@ -1077,6 +1088,14 @@ fn assert_human_live_entrypoints(human: &mut Client) {
             "select spawn_human_resume(999999, 999999, 'contract-resume-1')",
             postgres::error::SqlState::NO_DATA_FOUND,
         ),
+        (
+            "select spawn_human_agent_queue('bad_op', 't1', '{}'::jsonb)",
+            postgres::error::SqlState::INVALID_PARAMETER_VALUE,
+        ),
+        (
+            "select spawn_human_agent_events_ingest('', '{}'::jsonb)",
+            postgres::error::SqlState::INVALID_PARAMETER_VALUE,
+        ),
     ] {
         let err = human
             .query_one(sql, &[])
@@ -1124,6 +1143,10 @@ fn assert_reader_table_writes_denied(owner: &mut Client, reader: &mut Client, re
          values ('p', 'e', 'm', 'default', 0, 'active', 0, 0, 0, 1)",
         "update grading_presets set state = state where false",
         "delete from grading_presets where false",
+        "insert into spawn_agent_queue (terminal_address, agent_id, session_id, principal, idempotency_key, mode, body, position, created_at_ms, updated_at_ms) \
+         values ('t1', 'agent_a', 'session_a', 'human', 'k1', 'queue', 'hi', 1024, 0, 0)",
+        "update spawn_agent_queue set body = body where false",
+        "delete from spawn_agent_queue where false",
     ];
     assert_live_calls_insufficient_privilege(reader, &dml_probes, "spawn_reader DML");
 }
@@ -1167,6 +1190,8 @@ fn human_and_reader_least_privilege_contract_matrix() {
         "select spawn_human_master_message('k', 'hi', 'auto')",
         "select spawn_human_task('s', 'restart', 'r', 'k')",
         "select spawn_human_resume(1, 1, 'k')",
+        "select spawn_human_agent_queue('enqueue', 't1', '{}'::jsonb)",
+        "select spawn_human_agent_events_ingest('t1', '{}'::jsonb)",
     ];
     assert_live_calls_insufficient_privilege(&mut reader, &reader_human_calls, "spawn_reader");
     assert_live_calls_insufficient_privilege(&mut reader, &OWNER_ONLY_CALLS, "spawn_reader");
