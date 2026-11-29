@@ -15,6 +15,7 @@ import {
   type AgentEventsLoadState,
   type AgentEventsViewData,
   type AgentHealth,
+  type DirectKeyboardSupport,
   type DiscoveredTerminal,
   type SessionDiscoveryStatus,
   type SnapshotLoadState,
@@ -63,6 +64,11 @@ export interface AgentScreenPanelProps {
   selectedLeafCommand: string | null;
   isReadOnly: boolean;
   directKeyboard: boolean;
+  /** What the screen on show can take from Direct Keyboard. */
+  directKeyboardSupport: DirectKeyboardSupport;
+  /** What Direct Keyboard has to say right now, or null. Independent of the
+   * composer's action result, which never replaces it. */
+  directKeyNotice: string | null;
   viewportFocused: boolean;
   onToggleDirectKeyboard: () => void;
   onViewportFocusChange: (focused: boolean) => void;
@@ -86,6 +92,8 @@ export function AgentScreenPanel({
   selectedLeafCommand,
   isReadOnly,
   directKeyboard,
+  directKeyboardSupport,
+  directKeyNotice,
   viewportFocused,
   onToggleDirectKeyboard,
   onViewportFocusChange,
@@ -374,8 +382,8 @@ export function AgentScreenPanel({
               )}
               title={tr(
                 locale,
-                "开启此开关并聚焦下方终端屏幕，可把字符、Enter/Tab/方向键及 Ctrl+C 实时透传给 Herdr 终端；按 Esc 或 Shift+Tab 离开",
-                "Turn this on and focus the terminal screen below to forward characters, Enter/Tab/Arrows and Ctrl+C to the Herdr terminal; Escape or Shift+Tab leaves",
+                "开启此开关并聚焦下方终端屏幕，可把按键（字母、数字、Enter/Tab/方向键、Ctrl 组合键）逐键透传给 Herdr 终端，绝不提交文本；带 Shift 的符号与非 ASCII 字符请用文本输入框。按 Esc 或 Shift+Tab 离开",
+                "Turn this on and focus the terminal screen below to forward keys (letters, digits, Enter/Tab/arrows, Ctrl chords) to the Herdr terminal one key at a time; it never submits text. Use the text composer for shifted symbols and non-ASCII characters. Escape or Shift+Tab leaves",
               )}
             >
               <Keyboard size={11} />
@@ -396,6 +404,35 @@ export function AgentScreenPanel({
                 "直接键盘已开启。按 Esc 或 Shift+Tab 离开。",
                 "Direct Keyboard active. Press Escape or Shift+Tab to leave.",
               )}
+              {directKeyboardSupport === "interrupt_only" && (
+                <span className="text-warning">
+                  {" "}
+                  {tr(
+                    locale,
+                    "PlainTextOnly 快照无法显示当前选择：按键（含 Enter）一律不发送，仅 Ctrl+C（中断）可用。",
+                    "PlainTextOnly snapshot cannot show the selection: no key is sent, Enter included; only Ctrl+C (interrupt) works.",
+                  )}
+                </span>
+              )}
+              {directKeyboardSupport === "none" && (
+                <span className="text-warning">
+                  {" "}
+                  {tr(
+                    locale,
+                    "此终端当前不能接收按键。",
+                    "This terminal cannot take keys right now.",
+                  )}
+                </span>
+              )}
+            </span>
+          )}
+          {directKeyNotice !== null && (
+            <span
+              role="status"
+              aria-live="polite"
+              className="basis-full font-mono text-micro text-warning"
+            >
+              {directKeyNotice}
             </span>
           )}
           {scopedSnapshotState.kind === "ready" && (

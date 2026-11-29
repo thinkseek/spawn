@@ -14,6 +14,8 @@ import type { BadgeTone } from "../ui/badge";
 
 export const DISCOVERY_POLL_MS = 3_000;
 export const SNAPSHOT_POLL_MS = 2_000;
+/** How long a Direct Keyboard notice stays before it fades by itself. */
+export const DIRECT_KEY_NOTICE_MS = 8_000;
 export const EVENTS_POLL_MS = 2_000;
 export const QUEUE_POLL_MS = 2_500;
 

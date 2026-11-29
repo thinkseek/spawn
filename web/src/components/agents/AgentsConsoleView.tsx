@@ -18,21 +18,26 @@ import {
   buildQueueDispatchRequest,
   buildSendKeysAction,
   buildSendTextAction,
+  capabilitiesOfLatestSnapshot,
   computeReorderTargetBeforeId,
+  createActionChain,
   DEFAULT_AGENT_EVENTS_LIMIT,
   DEFAULT_QUEUE_LIST_LIMIT,
   defaultSendPolicyMode,
   describeAgentHealth,
+  describeDirectKeyNotice,
   describeSessionDiscovery,
-  DIRECT_KEY_QUEUE_MAX,
+  directKeyboardSupport,
   directKeyFromEvent,
   directKeyToAction,
+  dispatchSerializedAction,
   drainDirectKeyQueue,
   EMPTY_DIRECT_KEY_QUEUE,
   enqueueDirectKey,
   evaluateActionCapabilities,
   eventsDataFromState,
   generateQueueIdempotencyKey,
+  isStaleSnapshotFetch,
   parseKeyChordList,
   parseStyledLine,
   queueListFromState,
@@ -54,12 +59,15 @@ import {
   type AgentQueueLoadState,
   type AgentQueueMode,
   type AgentQueuePromoteRequest,
+  type DirectKeyNotice,
   type DiscoveredTerminal,
   type EventsSyncState,
+  type LatestSnapshot,
   type QueueGuardOption,
   type QueueMutationState,
   type ReorderDirection,
   type SendPolicyMode,
+  type SerializedActionPorts,
   type SnapshotLoadState,
   type TuiAction,
   type TuiSnapshot,
@@ -97,6 +105,7 @@ import {
 import { Badge } from "../ui/badge";
 import { AgentComposerPanel } from "./AgentComposerPanel";
 import {
+  DIRECT_KEY_NOTICE_MS,
   DISCOVERY_POLL_MS,
   EVENTS_POLL_MS,
   QUEUE_POLL_MS,
@@ -177,6 +186,13 @@ export function AgentsConsoleView({
   // Opt-in: the viewport never takes keys until the operator turns this on.
   const [directKeyboard, setDirectKeyboard] = useState(false);
   const [viewportFocused, setViewportFocused] = useState(false);
+  // What Direct Keyboard has to say (unsupported key, full queue, a key that
+  // did not land). Its own state: `actionState` belongs to the action in
+  // flight, whose result would otherwise overwrite the notice.
+  const [directKeyNotice, setDirectKeyNotice] = useState<{
+    address: string;
+    notice: DirectKeyNotice;
+  } | null>(null);
 
   // Action & AR-4C queue composer inputs
   const [composerTab, setComposerTab] = useState<ComposerTab>("queue");
@@ -214,6 +230,20 @@ export function AgentsConsoleView({
   });
   const selectedRef = useRef<string | null>(selectedAddress);
   selectedRef.current = selectedAddress;
+  const directKeyboardRef = useRef(directKeyboard);
+  directKeyboardRef.current = directKeyboard;
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  // The newest snapshot fetched for the selected terminal, written the moment
+  // its answer lands (state only follows at the next render): the guard an
+  // action sent right now is bound to.
+  const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
+  const snapshotFetchSeqRef = useRef(0);
 
   useEffect(() => {
     if (role.kind === "viewer") {
@@ -395,9 +425,14 @@ export function AgentsConsoleView({
 
   const refreshSnapshotOnce = useCallback(
     async (address: string, bypassEtag: boolean, signal: AbortSignal) => {
+      const seq = ++snapshotFetchSeqRef.current;
       const res = await fetchGlobalAgentSnapshot(address, signal, bypassEtag);
       if (signal.aborted || selectedRef.current !== address) return res;
+      if (isStaleSnapshotFetch(latestSnapshotRef.current, address, seq)) {
+        return res;
+      }
       if (res.ok) {
+        latestSnapshotRef.current = { address, snapshot: res.data, seq };
         setSnapshotState((curr) =>
           reduceSnapshot(curr, {
             type: "fetch_succeeded",
@@ -734,97 +769,124 @@ export function AgentsConsoleView({
 
   const actionSubmitting = actionState.kind === "submitting";
 
-  // Every TuiAction for this view goes through one chain, so a Direct Keyboard
-  // key never overtakes a composer action that is still in flight.
-  const actionTailRef = useRef<Promise<unknown>>(Promise.resolve());
+  // What the callbacks below read when they run, not when they were created.
+  const liveContext = { role, serverReadOnlyRefused, locale };
+  const liveContextRef = useRef(liveContext);
+  liveContextRef.current = liveContext;
 
+  // Every TuiAction of this view is one link of this chain: the request, then
+  // the reload of the screen it was aimed at. A Direct Keyboard batch binds
+  // its guard only when its turn comes, so it never overtakes a composer
+  // action and always sees the screen that action left behind.
+  const [serialized] = useState(createActionChain);
+
+  /** Send one action; true when the terminal took it. Rejects when the request
+   * got no answer, after leaving `submitting` so the composer stays usable. */
   const postAction = useCallback(
-    (targetAddress: string, action: TuiAction): Promise<boolean> => {
-      const run = actionTailRef.current.then(async () => {
-        setActionState({ kind: "submitting", address: targetAddress, action });
-        const res = await postGlobalAgentAction(targetAddress, action);
-        if (selectedRef.current !== targetAddress) return res.ok;
-
-        if (res.ok) {
-          setActionState({
-            kind: "succeeded",
-            address: targetAddress,
-            action,
-            outcome: res.data,
-            completedAtMs: Date.now(),
-          });
-          return true;
-        }
-
-        if (res.error.kind === "forbidden_readonly") {
-          setServerReadOnlyRefused(true);
-        }
-
+    async (targetAddress: string, action: TuiAction): Promise<boolean> => {
+      const settleUnshown = (next: ActionSubmissionState) =>
         setActionState((curr) =>
-          reduceAction(curr, {
-            type: "submit_failed",
-            address: targetAddress,
-            action,
-            error: res.error,
-          }),
+          curr.kind === "submitting" && curr.address === targetAddress
+            ? next
+            : curr,
         );
+      setActionState({ kind: "submitting", address: targetAddress, action });
+      let res: Awaited<ReturnType<typeof postGlobalAgentAction>>;
+      try {
+        res = await postGlobalAgentAction(targetAddress, action);
+      } catch (cause) {
+        settleUnshown({
+          kind: "failed",
+          address: targetAddress,
+          message: `${tr(
+            liveContextRef.current.locale,
+            "请求未完成",
+            "The request did not complete",
+          )}: ${cause instanceof Error && cause.message ? cause.message : String(cause)}`,
+        });
+        throw cause;
+      }
+      if (selectedRef.current !== targetAddress) {
+        settleUnshown({ kind: "idle" });
+        return res.ok;
+      }
 
-        if (res.error.kind === "guard_mismatch") {
-          const refreshCtrl = new AbortController();
-          void refreshSnapshotOnce(targetAddress, true, refreshCtrl.signal).catch(
-            () => {
-              setActionState((curr) =>
-                reduceAction(curr, {
-                  type: "conflict_snapshot_refresh_failed",
-                  address: targetAddress,
-                }),
-              );
-            },
-          );
-        }
-        return false;
-      });
-      actionTailRef.current = run.catch(() => undefined);
-      return run;
+      if (res.ok) {
+        setActionState({
+          kind: "succeeded",
+          address: targetAddress,
+          action,
+          outcome: res.data,
+          completedAtMs: Date.now(),
+        });
+        return true;
+      }
+
+      if (res.error.kind === "forbidden_readonly") {
+        setServerReadOnlyRefused(true);
+      }
+
+      setActionState((curr) =>
+        reduceAction(curr, {
+          type: "submit_failed",
+          address: targetAddress,
+          action,
+          error: res.error,
+        }),
+      );
+      return false;
     },
-    [refreshSnapshotOnce],
+    [],
   );
 
-  /** Reload the screen an action just changed; the fresh snapshot, or null. */
+  /** Reload the screen an answered action was aimed at; true when a snapshot
+   * arrived. A refused action reloads too: a guard mismatch means the screen
+   * moved, and the next action must bind to where it moved to. */
   const refreshAfterAction = useCallback(
-    async (targetAddress: string): Promise<TuiSnapshot | null> => {
+    async (targetAddress: string): Promise<boolean> => {
+      if (selectedRef.current !== targetAddress) return false;
       const refreshCtrl = new AbortController();
       void refreshEventsOnce(targetAddress, false, refreshCtrl.signal).catch(
         () => undefined,
       );
-      const res = await refreshSnapshotOnce(
-        targetAddress,
-        true,
-        refreshCtrl.signal,
-      ).catch(() => null);
-      return res?.ok ? res.data : null;
+      try {
+        const res = await refreshSnapshotOnce(
+          targetAddress,
+          true,
+          refreshCtrl.signal,
+        );
+        return res.ok;
+      } catch {
+        setActionState((curr) =>
+          reduceAction(curr, {
+            type: "conflict_snapshot_refresh_failed",
+            address: targetAddress,
+          }),
+        );
+        return false;
+      }
     },
     [refreshSnapshotOnce, refreshEventsOnce],
   );
 
+  const actionPorts: SerializedActionPorts = useMemo(
+    () => ({ serialized, post: postAction, refresh: refreshAfterAction }),
+    [serialized, postAction, refreshAfterAction],
+  );
+
   const dispatchAction = useCallback(
-    async (targetAddress: string, action: TuiAction): Promise<boolean> => {
-      const ok = await postAction(targetAddress, action);
-      if (ok && selectedRef.current === targetAddress) {
-        void refreshAfterAction(targetAddress);
-      }
-      return ok;
-    },
-    [postAction, refreshAfterAction],
+    (targetAddress: string, action: TuiAction): Promise<boolean> =>
+      // A request with no answer was already shown by `postAction`.
+      dispatchSerializedAction(actionPorts, targetAddress, action).catch(
+        () => false,
+      ),
+    [actionPorts],
   );
 
   // Direct Keyboard type-ahead. Keys pressed while a request is in flight wait
   // here instead of being dropped; one drain loop sends them oldest first.
   const directKeysRef = useRef(EMPTY_DIRECT_KEY_QUEUE);
   const directKeysDrainingRef = useRef(false);
-  const directKeyContext = { capabilities, role, serverReadOnlyRefused, locale };
-  const directKeyContextRef = useRef(directKeyContext);
-  directKeyContextRef.current = directKeyContext;
 
   useEffect(
     () => () => {
@@ -833,43 +895,67 @@ export function AgentsConsoleView({
     [selectedAddress, directKeyboard],
   );
 
+  /** Turn Direct Keyboard on or off. Off empties the queue here and now, not
+   * only in the effect above, so a batch waiting its turn on the chain finds
+   * nothing to send the moment the operator leaves. */
+  const switchDirectKeyboard = (on: boolean) => {
+    directKeyboardRef.current = on;
+    if (!on) {
+      directKeysRef.current = resetDirectKeyQueue(directKeysRef.current);
+      setDirectKeyNotice(null);
+    }
+    setDirectKeyboard(on);
+  };
+
+  // A notice fades by itself; no action result ever clears or replaces it.
+  useEffect(() => {
+    if (!directKeyNotice) return;
+    const timer = window.setTimeout(
+      () =>
+        setDirectKeyNotice((curr) => (curr === directKeyNotice ? null : curr)),
+      DIRECT_KEY_NOTICE_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [directKeyNotice]);
+
+  const visibleDirectKeyNotice =
+    directKeyboard &&
+    directKeyNotice !== null &&
+    directKeyNotice.address === selectedAddress
+      ? describeDirectKeyNotice(directKeyNotice.notice, locale)
+      : null;
+
   const drainDirectKeys = useCallback(async () => {
     if (directKeysDrainingRef.current) return;
     directKeysDrainingRef.current = true;
     try {
       await drainDirectKeyQueue({
+        ...actionPorts,
         queue: directKeysRef,
-        selectedAddress: () => selectedRef.current,
-        renderedCapabilities: () => directKeyContextRef.current.capabilities,
-        capabilitiesOf: (address, snapshot) =>
-          evaluateActionCapabilities(
-            directKeyContextRef.current.role,
-            directKeyContextRef.current.serverReadOnlyRefused,
-            { kind: "ready", address, snapshot, capturedAtMs: Date.now() },
+        captureTarget: () =>
+          mountedRef.current && directKeyboardRef.current
+            ? selectedRef.current
+            : null,
+        capabilities: (address) =>
+          capabilitiesOfLatestSnapshot(
+            liveContextRef.current.role,
+            liveContextRef.current.serverReadOnlyRefused,
+            latestSnapshotRef.current,
             address,
           ),
-        post: postAction,
-        refresh: refreshAfterAction,
         stopped: (address, stop, dropped) => {
-          if (stop.kind === "refused") {
-            setActionState({ kind: "failed", address, message: stop.message });
-          } else if (stop.kind === "refresh_failed" && dropped > 0) {
-            setActionState({
-              kind: "failed",
-              address,
-              message: tr(
-                directKeyContextRef.current.locale,
-                `屏幕快照刷新失败，已丢弃 ${dropped} 个排队按键`,
-                `Screen refresh failed; ${dropped} queued key(s) were dropped`,
-              ),
-            });
-          }
+          // A reload that failed behind the last key of a burst lost nothing.
+          if (stop.kind === "refresh_failed" && dropped === 0) return;
+          setDirectKeyNotice({
+            address,
+            notice: { kind: "stopped", stop, dropped },
+          });
         },
       });
     } finally {
       directKeysDrainingRef.current = false;
     }
-  }, [postAction, refreshAfterAction]);
+  }, [actionPorts]);
 
   const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!directKeyboard || !selectedAddress) return;
@@ -887,18 +973,33 @@ export function AgentsConsoleView({
     if (!decision) return;
     ev.preventDefault();
     if (decision.kind === "exit") {
-      setDirectKeyboard(false);
+      switchDirectKeyboard(false);
       return;
     }
-    if (!capabilities.canMutate) {
-      const refused = directKeyToAction(decision, capabilities);
-      if (!refused.ok) {
-        setActionState({
-          kind: "failed",
-          address: selectedAddress,
-          message: refused.message,
-        });
-      }
+    if (decision.kind === "unsupported") {
+      setDirectKeyNotice({
+        address: selectedAddress,
+        notice: { kind: "unsupported_key", key: decision.key },
+      });
+      return;
+    }
+    // Refused on the screen the operator is looking at: say so at once instead
+    // of queueing the key behind whatever is in flight.
+    const sendable = directKeyToAction(
+      decision.kind === "interrupt"
+        ? decision
+        : { kind: "send_keys", keys: [decision.key] },
+      capabilities,
+    );
+    if (!sendable.ok) {
+      setDirectKeyNotice({
+        address: selectedAddress,
+        notice: {
+          kind: "stopped",
+          stop: { kind: "refused", message: sendable.message },
+          dropped: 0,
+        },
+      });
       return;
     }
     const queued = enqueueDirectKey(
@@ -908,14 +1009,9 @@ export function AgentsConsoleView({
     );
     directKeysRef.current = queued.queue;
     if (!queued.accepted) {
-      setActionState({
-        kind: "failed",
+      setDirectKeyNotice({
         address: selectedAddress,
-        message: tr(
-          locale,
-          `按键队列已满（${DIRECT_KEY_QUEUE_MAX} 项），此按键未发送`,
-          `Key queue is full (${DIRECT_KEY_QUEUE_MAX} entries); this key was not sent`,
-        ),
+        notice: { kind: "queue_full" },
       });
       return;
     }
@@ -1761,8 +1857,12 @@ export function AgentsConsoleView({
                 selectedLeafCommand={selectedLeafCommand}
                 isReadOnly={isReadOnly}
                 directKeyboard={directKeyboard}
+                directKeyboardSupport={directKeyboardSupport(capabilities)}
+                directKeyNotice={visibleDirectKeyNotice}
                 viewportFocused={viewportFocused}
-                onToggleDirectKeyboard={() => setDirectKeyboard((v) => !v)}
+                onToggleDirectKeyboard={() =>
+                  switchDirectKeyboard(!directKeyboard)
+                }
                 onViewportFocusChange={setViewportFocused}
                 onViewportKeyDown={handleViewportKeyDown}
                 locale={locale}

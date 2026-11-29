@@ -4378,7 +4378,90 @@ export function buildSendKeysAction(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Direct Keyboard: keydown -> guard-free input -> bounded FIFO -> TuiAction
+// Serialized actions: every TuiAction of one console view waits in one line
+// ---------------------------------------------------------------------------
+
+/** Runs tasks one at a time, in the order they were handed over. A task starts
+ * only when the one before it has settled, whether it resolved or rejected. */
+export type ActionChain = <T>(task: () => Promise<T>) => Promise<T>;
+
+export function createActionChain(): ActionChain {
+  let tail: Promise<unknown> = Promise.resolve();
+  return (task) => {
+    const run = tail.then(task);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+}
+
+export interface SerializedActionPorts {
+  serialized: ActionChain;
+  /** Send one action; true when the terminal took it. Rejects when the request
+   * got no answer at all (an abort, a thrown network error). */
+  post(address: string, action: TuiAction): Promise<boolean>;
+  /** Reload the screen an answered action left behind; true when a snapshot
+   * arrived. What it stores is what the next action binds its guard to. */
+  refresh(address: string): Promise<boolean>;
+}
+
+/** A composer action: sent, then its screen reloaded, as one link of the chain.
+ * Whatever waits behind it (a Direct Keyboard batch above all) starts only
+ * after that reload, so it binds to the guard this action left behind. */
+export function dispatchSerializedAction(
+  ports: SerializedActionPorts,
+  address: string,
+  action: TuiAction,
+): Promise<boolean> {
+  return ports.serialized(async () => {
+    const sent = await ports.post(address, action);
+    await ports.refresh(address).catch(() => false);
+    return sent;
+  });
+}
+
+/** The newest snapshot a view holds for one terminal. `seq` numbers the
+ * fetches in the order they started. */
+export interface LatestSnapshot {
+  address: string;
+  snapshot: TuiSnapshot;
+  seq: number;
+}
+
+/** True when the answer of fetch number `seq` must not replace `held`: a fetch
+ * that started later has already landed, so this answer shows an older screen.
+ * Without this, a slow poll that began before an action could put the guard
+ * from before that action back after the action's own reload. */
+export function isStaleSnapshotFetch(
+  held: LatestSnapshot | null,
+  address: string,
+  seq: number,
+): boolean {
+  return held !== null && held.address === address && held.seq > seq;
+}
+
+/** Capabilities of the newest snapshot held for `address`: what an action sent
+ * right now would be bound to. */
+export function capabilitiesOfLatestSnapshot(
+  role: SessionRole,
+  serverReadOnlyRefused: boolean,
+  latest: LatestSnapshot | null,
+  address: string,
+): ActionCapabilities {
+  return evaluateActionCapabilities(
+    role,
+    serverReadOnlyRefused,
+    latest !== null && latest.address === address
+      ? { kind: "ready", address, snapshot: latest.snapshot, capturedAtMs: 0 }
+      : { kind: "idle" },
+    address,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Direct Keyboard: keydown -> key chord -> bounded FIFO -> guarded send_keys
 // ---------------------------------------------------------------------------
 
 export interface KeyboardEventLike {
@@ -4390,29 +4473,42 @@ export interface KeyboardEventLike {
   isComposing?: boolean;
 }
 
-/** One captured keystroke, not yet bound to a screen guard. Every action moves
- * the guard, so a queued input is turned into a `TuiAction` only when it is
- * sent, against the snapshot taken after the action before it. */
+/** One captured keystroke, not yet bound to a screen guard.
+ *
+ * There is no text input here on purpose. `TuiAction::SendText` pastes its text
+ * and then presses Enter (`crates/spawn-core/src/tui.rs`), so one typed
+ * character sent that way would submit the line. Direct Keyboard presses keys
+ * (`send_keys`) or interrupts, and nothing else. */
 export type DirectKeyInput =
-  | { kind: "send_text"; text: string }
   | { kind: "send_key"; key: string }
   | { kind: "interrupt" };
 
-const DIRECT_NAMED_KEY_MAP: Record<string, string> = {
-  Enter: "enter",
-  Tab: "tab",
-  Backspace: "backspace",
-  Delete: "delete",
-  Insert: "insert",
-  Home: "home",
-  End: "end",
-  PageUp: "pageup",
-  PageDown: "pagedown",
-  ArrowUp: "up",
-  ArrowDown: "down",
-  ArrowLeft: "left",
-  ArrowRight: "right",
-};
+/** What one keydown inside the Direct Keyboard viewport means. */
+export type DirectKeyDecision =
+  | DirectKeyInput
+  /** Escape: leave Direct Keyboard instead of reaching the agent. */
+  | { kind: "exit" }
+  /** A printable key the VT key encoder has no chord for (shifted punctuation,
+   * non-ASCII): captured so the browser does nothing with it, and never sent. */
+  | { kind: "unsupported"; key: string };
+
+const DIRECT_NAMED_KEYS = new Map<string, string>([
+  ["Enter", "enter"],
+  ["Tab", "tab"],
+  ["Backspace", "backspace"],
+  ["Delete", "delete"],
+  ["Insert", "insert"],
+  ["Home", "home"],
+  ["End", "end"],
+  ["PageUp", "pageup"],
+  ["PageDown", "pagedown"],
+  ["ArrowUp", "up"],
+  ["ArrowDown", "down"],
+  ["ArrowLeft", "left"],
+  ["ArrowRight", "right"],
+  [" ", "space"],
+  ...Array.from({ length: 12 }, (_, i): [string, string] => [`F${i + 1}`, `f${i + 1}`]),
+]);
 
 const MODIFIER_ONLY_KEYS = new Set([
   "Shift",
@@ -4424,6 +4520,8 @@ const MODIFIER_ONLY_KEYS = new Set([
   "ScrollLock",
 ]);
 
+const UPPERCASE_ASCII_RE = /^[A-Z]$/;
+
 /** Decide what one keydown inside the Direct Keyboard viewport means.
  *
  * `null` leaves the event to the browser, untouched: IME composition, Alt and
@@ -4431,11 +4529,16 @@ const MODIFIER_ONLY_KEYS = new Set([
  * paste), Ctrl+V, Ctrl+C over a text selection, and Shift with any named key.
  * A shifted named key is never forwarded as its unshifted self; Shift+Tab in
  * particular stays the browser's so focus can always move back out.
- * `exit` is Escape: it leaves Direct Keyboard instead of reaching the agent. */
+ *
+ * Every forwarded key is a chord `KeyChord::parse` accepts. A printable key is
+ * judged by the character it produced, which already carries Shift and
+ * CapsLock: `a`..`z`, `0`..`9` and `` ` \ [ ] , = - . ' ; / `` are sent as
+ * themselves, `A`..`Z` as `shift+<letter>` (encoded as the capital, with no
+ * Enter). Any other single character is `unsupported`. */
 export function directKeyFromEvent(
   ev: KeyboardEventLike,
   hasSelection = false,
-): DirectKeyInput | { kind: "exit" } | null {
+): DirectKeyDecision | null {
   if (ev.isComposing || ev.metaKey || ev.altKey || MODIFIER_ONLY_KEYS.has(ev.key)) {
     return null;
   }
@@ -4448,18 +4551,42 @@ export function directKeyFromEvent(
     return chord ? { kind: "send_key", key: chord } : null;
   }
   if (ev.key === "Escape") return ev.shiftKey ? null : { kind: "exit" };
-  const named = DIRECT_NAMED_KEY_MAP[ev.key];
+  const named = DIRECT_NAMED_KEYS.get(ev.key);
   if (named) return ev.shiftKey ? null : { kind: "send_key", key: named };
   // One code point, not one UTF-16 unit: "🚀" is a single key of length 2.
-  if (Array.from(ev.key).length === 1) return { kind: "send_text", text: ev.key };
-  return null;
+  // Longer names ("Dead", "Unidentified", "AudioVolumeUp") are not characters.
+  if (Array.from(ev.key).length !== 1) return null;
+  if (UPPERCASE_ASCII_RE.test(ev.key)) {
+    return { kind: "send_key", key: `shift+${ev.key.toLowerCase()}` };
+  }
+  if (isSupportedSingleKeyChar(ev.key)) return { kind: "send_key", key: ev.key };
+  return { kind: "unsupported", key: ev.key };
 }
 
-/** Bind one Direct Keyboard input to the current screen: guarded when the
- * snapshot is StyledVt, `when_unblocked` text on PlainTextOnly, where keys
- * other than Enter fail closed. */
+/** What one request carries: a run of keys typed in a row, or one interrupt. */
+export type DirectKeyBatch =
+  | { kind: "send_keys"; keys: readonly string[] }
+  | { kind: "interrupt" };
+
+/** What Direct Keyboard can deliver to the screen `capabilities` describes.
+ *
+ * `keys`: StyledVt, every forwarded key goes out as a guarded `send_keys`.
+ * `interrupt_only`: PlainTextOnly. Keys depend on a selection the snapshot
+ * cannot show, so every key fails closed, Enter included; only Ctrl+C
+ * (`interrupt`, which reads no screen) is delivered.
+ * `none`: read-only session, exited terminal, or no snapshot yet. */
+export type DirectKeyboardSupport = "keys" | "interrupt_only" | "none";
+
+export function directKeyboardSupport(capabilities: ActionCapabilities): DirectKeyboardSupport {
+  if (!capabilities.canMutate) return "none";
+  return capabilities.guarded.allowed ? "keys" : "interrupt_only";
+}
+
+/** Bind one Direct Keyboard batch to the current screen. Keys always carry the
+ * screen guard; where there is no guard to carry they fail closed instead of
+ * going out unguarded or as text. An interrupt needs no guard. */
 export function directKeyToAction(
-  input: DirectKeyInput,
+  batch: DirectKeyBatch,
   capabilities: ActionCapabilities,
 ): { ok: true; action: TuiAction } | { ok: false; message: string } {
   if (!capabilities.canMutate) {
@@ -4470,38 +4597,18 @@ export function directKeyToAction(
         (capabilities.terminalExited ? "终端已退出，不能发送按键" : "终端尚未就绪"),
     };
   }
-  switch (input.kind) {
-    case "interrupt":
-      return { ok: true, action: { action: "interrupt", timeout_ms: 5_000 } };
-    case "send_key":
-      if (input.key === "enter" && !capabilities.selectionObservable) {
-        return {
-          ok: true,
-          action: { action: "send_text", text: "\n", policy: { kind: "when_unblocked" } },
-        };
-      }
-      return buildSendKeysAction({
-        keys: [input.key],
-        useGuard: capabilities.guarded.allowed,
-        capabilities,
-      });
-    case "send_text":
-      return buildSendTextAction({
-        text: input.text,
-        mode: capabilities.guarded.allowed ? "only_if_guard" : "when_unblocked",
-        capabilities,
-      });
+  if (batch.kind === "interrupt") {
+    return { ok: true, action: { action: "interrupt", timeout_ms: 5_000 } };
   }
+  return buildSendKeysAction({ keys: [...batch.keys], useGuard: true, capabilities });
 }
 
-/** Most inputs that may wait behind the request in flight. */
+/** Most keystrokes that may wait behind the request in flight. A batch is at
+ * most this many chords, about 1.2 KiB of JSON: the server sets no limit on
+ * the number of chords, and its 16 KiB body limit is far above that. */
 export const DIRECT_KEY_QUEUE_MAX = 64;
 
-/** Mirrors `MAX_INPUT_TEXT` in `crates/spawn-cli/src/serve.rs`: one coalesced
- * `send_text` never grows past what the server accepts. */
-export const DIRECT_KEY_TEXT_MAX_BYTES = 8 * 1024;
-
-/** Typed-ahead inputs for one terminal, oldest first. */
+/** Typed-ahead keystrokes for one terminal, oldest first. */
 export interface DirectKeyQueue {
   /** The terminal `pending` was typed for; no other terminal ever receives it. */
   readonly address: string | null;
@@ -4523,107 +4630,170 @@ export function resetDirectKeyQueue(queue: DirectKeyQueue): DirectKeyQueue {
   return { address: null, generation: queue.generation + 1, pending: [] };
 }
 
-/** Append one input typed for `address`. Text joins a `send_text` at the tail,
- * so a typed word is one request; a key or an interrupt always starts a new
- * entry, which keeps the order between text and keys exact. A full queue
- * refuses the newest input and keeps what it already holds. */
+/** Append one keystroke typed for `address`. A full queue refuses the newest
+ * keystroke and keeps what it already holds. */
 export function enqueueDirectKey(
   queue: DirectKeyQueue,
   address: string,
   input: DirectKeyInput,
 ): { queue: DirectKeyQueue; accepted: boolean } {
   const base = queue.address === address ? queue : { ...resetDirectKeyQueue(queue), address };
-  const tail = base.pending[base.pending.length - 1];
-  if (input.kind === "send_text" && tail?.kind === "send_text") {
-    const text = tail.text + input.text;
-    if (UTF8_ENCODER.encode(text).length <= DIRECT_KEY_TEXT_MAX_BYTES) {
-      return {
-        queue: { ...base, pending: [...base.pending.slice(0, -1), { kind: "send_text", text }] },
-        accepted: true,
-      };
-    }
-  }
   if (base.pending.length >= DIRECT_KEY_QUEUE_MAX) return { queue: base, accepted: false };
   return { queue: { ...base, pending: [...base.pending, input] }, accepted: true };
 }
 
-/** Take the oldest input, if the queue still belongs to the selected terminal;
- * a queue typed for another terminal is reset instead of delivered. */
-export function takeDirectKey(
+/** Take the oldest batch, if the queue still belongs to `target`, the terminal
+ * Direct Keyboard is capturing for now; a queue typed for another terminal is
+ * reset instead of delivered. Keys typed in a row leave as one `send_keys`
+ * batch; an interrupt leaves alone, so the order between the two is exact. */
+export function takeDirectKeyBatch(
   queue: DirectKeyQueue,
-  selectedAddress: string | null,
-): { queue: DirectKeyQueue; next: { address: string; input: DirectKeyInput } | null } {
+  target: string | null,
+): { queue: DirectKeyQueue; next: { address: string; batch: DirectKeyBatch } | null } {
   if (queue.pending.length === 0) return { queue, next: null };
-  if (queue.address === null || queue.address !== selectedAddress) {
+  if (queue.address === null || queue.address !== target) {
     return { queue: resetDirectKeyQueue(queue), next: null };
   }
-  const [input, ...rest] = queue.pending;
-  return { queue: { ...queue, pending: rest }, next: { address: queue.address, input } };
+  const keys: string[] = [];
+  for (const input of queue.pending) {
+    if (input.kind !== "send_key") break;
+    keys.push(input.key);
+  }
+  const batch: DirectKeyBatch = keys.length > 0 ? { kind: "send_keys", keys } : { kind: "interrupt" };
+  const taken = Math.max(keys.length, 1);
+  return {
+    queue: { ...queue, pending: queue.pending.slice(taken) },
+    next: { address: queue.address, batch },
+  };
 }
 
 /** Why a drain gave up on what was still queued. */
 export type DirectKeyDrainStop =
-  /** The input cannot be sent to this screen (for example an arrow key on PlainTextOnly). */
+  /** The batch cannot be sent to this screen (for example a key on PlainTextOnly). */
   | { kind: "refused"; message: string }
   /** The server refused or failed the action; `post` has already shown why. */
   | { kind: "send_failed" }
-  /** No snapshot after the action, so no guard to bind the next input to. */
+  /** The request got no answer: it was aborted or the network call threw. */
+  | { kind: "send_rejected"; message: string }
+  /** No snapshot after the action, so no guard to bind the next batch to. */
   | { kind: "refresh_failed" };
 
-export interface DirectKeyDrainPorts {
+export interface DirectKeyDrainPorts extends SerializedActionPorts {
   /** The live queue. Keydown handlers and resets replace `current` while the drain awaits. */
   queue: { current: DirectKeyQueue };
-  selectedAddress(): string | null;
-  /** Capabilities of the snapshot on screen: what the operator saw when a burst began. */
-  renderedCapabilities(): ActionCapabilities;
-  /** Capabilities of a snapshot fetched after an action. */
-  capabilitiesOf(address: string, snapshot: TuiSnapshot): ActionCapabilities;
-  /** Send one action; true when the terminal took it. */
-  post(address: string, action: TuiAction): Promise<boolean>;
-  /** Fetch the screen the action left behind, or null. */
-  refresh(address: string): Promise<TuiSnapshot | null>;
-  /** The drain stopped early and dropped `dropped` inputs that were still waiting. */
+  /** The terminal Direct Keyboard is capturing for right now, or null when it
+   * is off, the view is unmounted, or nothing is selected. */
+  captureTarget(): string | null;
+  /** Capabilities of the newest snapshot of `address`, read at the moment a
+   * batch is bound: whatever the last `refresh` (of any action) stored. */
+  capabilities(address: string): ActionCapabilities;
+  /** The drain stopped early and dropped `dropped` keystrokes that were still waiting. */
   stopped(address: string, stop: DirectKeyDrainStop, dropped: number): void;
 }
 
-/** Send the queue oldest first, one request at a time, until it is empty.
+/** One link of the chain: send the oldest batch. False when nothing waited.
  *
- * The first input binds to the rendered snapshot; each later one binds to the
- * snapshot fetched after the action before it, because that action moved the
- * guard. Any failure drops the rest: keys typed after a key that did not land
- * were typed for a screen that never came. A reset during a request (agent
- * switch, toggle-off, unmount) is seen as a generation change; whatever the
- * queue holds afterwards is a new burst. Run at most one drain per queue. */
-export async function drainDirectKeyQueue(ports: DirectKeyDrainPorts): Promise<void> {
-  let fresh: ActionCapabilities | null = null;
-  for (;;) {
-    const taken = takeDirectKey(ports.queue.current, ports.selectedAddress());
-    ports.queue.current = taken.queue;
-    if (!taken.next) return;
-    const { address, input } = taken.next;
-    const { generation } = taken.queue;
-    const superseded = () => ports.queue.current.generation !== generation;
-    const stop = (why: DirectKeyDrainStop) => {
-      const dropped = ports.queue.current.pending.length;
-      ports.queue.current = resetDirectKeyQueue(ports.queue.current);
-      ports.stopped(address, why, dropped);
-    };
+ * Taking the batch, checking that it is still wanted, binding the guard and
+ * starting the request happen in one synchronous run, and only once every
+ * action queued earlier has settled with its reload. A reset or an agent
+ * switch while this link waited its turn therefore sends nothing. */
+async function sendNextDirectKeyBatch(ports: DirectKeyDrainPorts): Promise<boolean> {
+  const taken = takeDirectKeyBatch(ports.queue.current, ports.captureTarget());
+  ports.queue.current = taken.queue;
+  if (!taken.next) return false;
+  const { address, batch } = taken.next;
+  const { generation } = taken.queue;
+  const current = () =>
+    ports.queue.current.generation === generation && ports.captureTarget() === address;
+  const stop = (why: DirectKeyDrainStop) => {
+    const dropped = ports.queue.current.pending.length;
+    ports.queue.current = resetDirectKeyQueue(ports.queue.current);
+    ports.stopped(address, why, dropped);
+  };
 
-    const built = directKeyToAction(input, fresh ?? ports.renderedCapabilities());
-    if (!built.ok) return stop({ kind: "refused", message: built.message });
-    const sent = await ports.post(address, built.action);
-    if (superseded()) {
-      fresh = null;
-      continue;
+  const built = directKeyToAction(batch, ports.capabilities(address));
+  if (!built.ok) {
+    stop({ kind: "refused", message: built.message });
+    return true;
+  }
+  let sent: boolean;
+  try {
+    sent = await ports.post(address, built.action);
+  } catch (cause) {
+    if (current()) {
+      stop({
+        kind: "send_rejected",
+        message: cause instanceof Error && cause.message ? cause.message : String(cause),
+      });
     }
-    if (!sent) return stop({ kind: "send_failed" });
-    const snapshot = await ports.refresh(address);
-    if (superseded()) {
-      fresh = null;
-      continue;
+    return true;
+  }
+  if (!sent && current()) stop({ kind: "send_failed" });
+  const refreshed = await ports.refresh(address).catch(() => false);
+  if (sent && !refreshed && current()) stop({ kind: "refresh_failed" });
+  return true;
+}
+
+/** Send the queue oldest first, one batch per link of the shared chain, until
+ * it is empty. Never rejects.
+ *
+ * Each batch binds to the newest snapshot at the moment it is sent: the one
+ * the action before it (a key batch or a composer action) reloaded. Any
+ * failure drops the rest: keys typed after a key that did not land were typed
+ * for a screen that never came. A reset during a request (agent switch,
+ * toggle-off, unmount) is seen as a generation change and is not a failure;
+ * whatever the queue holds afterwards is a new burst. Run at most one drain
+ * per queue. */
+export async function drainDirectKeyQueue(ports: DirectKeyDrainPorts): Promise<void> {
+  while (await ports.serialized(() => sendNextDirectKeyBatch(ports))) {
+    // The next batch waits its turn behind whatever was queued meanwhile.
+  }
+}
+
+/** Something Direct Keyboard has to tell the operator. It has its own state in
+ * the view, so the result of an action in flight never overwrites it. */
+export type DirectKeyNotice =
+  /** A key with no VT chord was pressed; nothing was sent. */
+  | { kind: "unsupported_key"; key: string }
+  /** The queue was full; the newest keystroke was not queued. */
+  | { kind: "queue_full" }
+  /** A batch did not go through; `dropped` keystrokes behind it were discarded. */
+  | { kind: "stopped"; stop: DirectKeyDrainStop; dropped: number };
+
+export function describeDirectKeyNotice(notice: DirectKeyNotice, locale: Locale): string {
+  switch (notice.kind) {
+    case "unsupported_key":
+      return tr(
+        locale,
+        `直接键盘无法发送按键「${notice.key}」，未发送任何内容；带 Shift 的符号与非 ASCII 字符请用文本输入框发送`,
+        `Direct Keyboard cannot send the key "${notice.key}"; nothing was sent. Use the text composer for shifted symbols and non-ASCII characters`,
+      );
+    case "queue_full":
+      return tr(
+        locale,
+        `按键队列已满（${DIRECT_KEY_QUEUE_MAX} 项），此按键未发送`,
+        `Key queue is full (${DIRECT_KEY_QUEUE_MAX} entries); this key was not sent`,
+      );
+    case "stopped": {
+      const dropped =
+        notice.dropped > 0
+          ? tr(
+              locale,
+              `，已丢弃 ${notice.dropped} 个排队按键`,
+              `; ${notice.dropped} queued key(s) were dropped`,
+            )
+          : "";
+      switch (notice.stop.kind) {
+        case "refused":
+          return `${notice.stop.message}${dropped}`;
+        case "send_failed":
+          return `${tr(locale, "按键未送达终端", "The key did not reach the terminal")}${dropped}`;
+        case "send_rejected":
+          return `${tr(locale, "按键请求未完成", "The key request did not complete")}: ${notice.stop.message}${dropped}`;
+        case "refresh_failed":
+          return `${tr(locale, "屏幕快照刷新失败", "Screen refresh failed")}${dropped}`;
+      }
     }
-    if (!snapshot) return stop({ kind: "refresh_failed" });
-    fresh = ports.capabilitiesOf(address, snapshot);
   }
 }
 
