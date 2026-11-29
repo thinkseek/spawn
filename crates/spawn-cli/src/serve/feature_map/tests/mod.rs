@@ -32,6 +32,7 @@ mod records;
 mod registry;
 mod rollup;
 mod states;
+mod translate;
 mod truth;
 mod verifications;
 

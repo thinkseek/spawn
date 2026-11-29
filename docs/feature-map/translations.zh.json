@@ -1,0 +1,305 @@
+{
+  "schema_version": 1,
+  "entries": {
+    "82c6cb808da42569": {
+      "id": "domain-core-runtime",
+      "title_zh": "核心域模型、Bridge 与事件引擎",
+      "summary_zh": "纯领域类型、事件归一化、Bridge 编排、CLI 入口与同步运行时主循环。",
+      "source": "seed"
+    },
+    "c377bfbbfd8cd8dd": {
+      "id": "domain-storage-postgres",
+      "title_zh": "PostgreSQL 事件存储、角色密钥派生与存储生命周期",
+      "summary_zh": "只追加 PostgreSQL 事件日志、命令队列、角色 KDF 派生、磁盘与 Extent 统计、提交映射及临时区租约管理。",
+      "source": "seed"
+    },
+    "f9dd4e32b70d235a": {
+      "id": "domain-host-execution",
+      "title_zh": "宿主机执行、Git 工作区、终端与会话归档",
+      "summary_zh": "宿主机 Git 工作区分支/合并/暂存、内嵌 herdr-core 终端生命周期与持久化会话日志归档。",
+      "source": "seed"
+    },
+    "b9ec356cad494c1a": {
+      "id": "domain-observer-jev",
+      "title_zh": "语义观测器、屏幕解析与 Jev 裁判中继",
+      "summary_zh": "终端尾屏状态解析、分层语义观测规则，以及 Jev 与小模型 HTTP 裁判中继。",
+      "source": "seed"
+    },
+    "a89a98b06de30225": {
+      "id": "domain-missions-fleet",
+      "title_zh": "任务编排、机群调度、验收验证与 RSI 门禁",
+      "summary_zh": "任务与常驻 Agent 生命周期、监管与卡顿升级、验证记录及自主 RSI 集成门禁。",
+      "source": "seed"
+    },
+    "6e5295317fd6d472": {
+      "id": "domain-observability-ops",
+      "title_zh": "评分卡、成本核算、告警安全、备份与运维部署",
+      "summary_zh": "机群评分卡、Token 成本核算、告警与确认、密钥脱敏、备份恢复演练、systemd 服务及主机部署。",
+      "source": "seed"
+    },
+    "90ade761ee63a3e0": {
+      "id": "domain-dashboard-web",
+      "title_zh": "Observer HTTP 服务与 Web 控制台",
+      "summary_zh": "带认证与 ETag 的 Observer HTTP 服务（spawn serve）、能力地图、设计系统及各控制台视图。",
+      "source": "seed"
+    },
+    "c532fde1dc177134": {
+      "id": "domain-workspace-foundation",
+      "title_zh": "工作区工具链与项目总览文档",
+      "summary_zh": "顶层 Rust 工作区构建清单、固定工具链与格式化配置及项目全局说明文档。",
+      "source": "seed"
+    },
+    "8c3d9aa74799deb8": {
+      "id": "cap-workspace-toolchain",
+      "title_zh": "Cargo 工作区清单与工具链版本锁定",
+      "summary_zh": "工作区 Cargo.toml、依赖锁文件、Rust 工具链锁定、rustfmt 配置与 .gitignore。",
+      "source": "seed"
+    },
+    "4df0fc3894cf4f62": {
+      "id": "cap-project-documentation",
+      "title_zh": "项目总览与跨模块架构文档",
+      "summary_zh": "仓库级双语 README 及跨模块系统架构与设计规范文档。",
+      "source": "seed"
+    },
+    "d0ba90bfea8ea217": {
+      "id": "cap-bridge-events",
+      "title_zh": "Bridge、事件归一化与同步运行时",
+      "summary_zh": "纯领域事件、控制命令、幂等键、事件入库、Bridge 状态机、内存一致性测试及运行时公共记录类型。",
+      "source": "seed"
+    },
+    "e656b4b9160c4d4a": {
+      "id": "cap-cli-entrypoint",
+      "title_zh": "Spawn CLI 命令入口与配置分发",
+      "summary_zh": "顶层 spawn CLI 参数解析、用法契约、进程防转储加固、模块组装根与全局环境配置读取。",
+      "source": "seed"
+    },
+    "134a3758e43aa064": {
+      "id": "cap-postgres-event-log",
+      "title_zh": "PostgreSQL Schema、事件日志与角色 KDF",
+      "summary_zh": "PostgreSQL 16 表结构与 SQL 函数、受限 RBAC 角色、passfile 认证、PBKDF2 角色密钥派生及数据库集成测试。",
+      "source": "seed"
+    },
+    "08e36e296e20d490": {
+      "id": "cap-storage-lifecycle",
+      "title_zh": "存储计量、提交映射与临时区治理",
+      "summary_zh": "磁盘预算限制、btrfs Extent 巡检、提交溯源映射、Schema 清理回收、核心水位存储指标与租约式临时目录清理。",
+      "source": "seed"
+    },
+    "f12fcfd50b809294": {
+      "id": "cap-git-workspaces",
+      "title_zh": "Git 工作区、分支检查点、合并与暂存",
+      "summary_zh": "标准工作区根路径解析、描述符安全文件访问、任务工作区物化、Git 检查点、主干合并与后台推送。",
+      "source": "seed"
+    },
+    "f082b8910e20d581": {
+      "id": "cap-herdr-runner",
+      "title_zh": "内嵌 herdr-core 终端适配与进程生命周期",
+      "summary_zh": "单一内嵌 spawn-hc（herdr-core）终端后端、spawn run 封装、脱离循环的进程树清理、僵尸进程检测及沙箱文件系统视图。",
+      "source": "seed"
+    },
+    "955de1f3d3ffabc9": {
+      "id": "cap-transcript-archive",
+      "title_zh": "持久化会话记录归档与断点恢复",
+      "summary_zh": "宿主机只追加会话日志归档、进度追踪、归档脱敏及恢复运行时的安全回放。",
+      "source": "seed"
+    },
+    "958ba484e4f8fdc0": {
+      "id": "cap-resource-envelopes",
+      "title_zh": "执行与门禁的 systemd 资源隔离配额",
+      "summary_zh": "按次执行与门禁运行放入独立的 systemd 用户级 Slice 资源配额内，内存超限可恢复并区分宿主故障与准入排队。",
+      "source": "seed"
+    },
+    "ad2bedab535156cb": {
+      "id": "cap-cow-cas-workspaces",
+      "title_zh": "D6 内容寻址 Merkle 存储与工作区引擎",
+      "summary_zh": "spawn-cas 统一内容寻址与 FastCDC 分块、Git OID 兼容的 Merkle 树/快照存储，驱动纯 Rust D6 工作区与 CoW 合并。",
+      "source": "seed"
+    },
+    "01805fc334e92b72": {
+      "id": "cap-workspace-storage",
+      "title_zh": "统一本地工作区存储与后端选择契约",
+      "summary_zh": "默认使用纯 Rust D6 工作区后端的 LocalWorkspaceStore 契约，并在检测到已退役后端标记时安全拒止。",
+      "source": "seed"
+    },
+    "5b8bf114b6ccec29": {
+      "id": "cap-semantic-observer",
+      "title_zh": "语义观测器与终端尾屏解析器",
+      "summary_zh": "严格尾屏状态解析器、分层确定性状态分类、语义观测循环及裁判上下文组装。",
+      "source": "seed"
+    },
+    "4a6b923e5a3d3b95": {
+      "id": "cap-jev-judge-relay",
+      "title_zh": "Jev 裁判客户端、模型中继与 Agent 在线状态",
+      "summary_zh": "零外部依赖 HTTP/1.1 Jev 裁判客户端（spawn-jev）、凭据隔离的模型与裁判中继、健康巡检及在线工具。",
+      "source": "seed"
+    },
+    "f26d0ccc7db1ca87": {
+      "id": "cap-mission-dispatch",
+      "title_zh": "任务派发、监管升级与成果验证",
+      "summary_zh": "任务与常驻 Agent 的 CLI/PG 视图、章程与摘要派发、消息重试、卡顿检测、工作窃取与 spawn verify 验证。",
+      "source": "seed"
+    },
+    "47494eb3cf149f8d": {
+      "id": "cap-rsi-integration-gate",
+      "title_zh": "RSI 集成器、黑盒门禁与耗时压测工具",
+      "summary_zh": "自主 spawn integrate 集成循环、本地与远程门禁执行、CAS 主干落地、场景校验门禁与时间桩工具。",
+      "source": "seed"
+    },
+    "0e1608d4dc7a7c19": {
+      "id": "cap-agent-grading",
+      "title_zh": "Agent 分级考核、路由分配与 28 天校准",
+      "summary_zh": "T1/T2/T3 三级能力分级与入职评测、只能向上回退的安全路由机制、返工升级及 28 天效果校准视图。",
+      "source": "seed"
+    },
+    "225e8787e70c632b": {
+      "id": "cap-node-registry",
+      "title_zh": "计算节点注册中心、心跳与优雅排空",
+      "summary_zh": "分布式节点注册/吊销/低电量软排空、spawn-node-proto 签名协议、异步网关及远程门禁与远程 Agent 调度执行。",
+      "source": "seed"
+    },
+    "e81b1f50a80c88bb": {
+      "id": "cap-scorecard-and-cost",
+      "title_zh": "机群评分卡、核心水位线与成本核算",
+      "summary_zh": "八维机群健康评分卡、模型定价与会话归档 Token 成本统计及核心水位趋势采样。",
+      "source": "seed"
+    },
+    "35620ae1cd8a3aeb": {
+      "id": "cap-alerts-and-acks",
+      "title_zh": "机群告警、护栏检查与人工确认",
+      "summary_zh": "告警推导、归档与通知折叠、凭据健康巡检告警、人工裁决反馈（准确/误报/过时/重复）及指令确认。",
+      "source": "seed"
+    },
+    "8218cd0dc5a86e0f": {
+      "id": "cap-secrets-and-masking",
+      "title_zh": "密钥生命周期管理、输出脱敏与遮罩",
+      "summary_zh": "密钥生成与轮换、凭据健康检查、HMAC 指纹校验、控制流与会话记录敏感信息脱敏。",
+      "source": "seed"
+    },
+    "17cd4900d7012d5c": {
+      "id": "cap-backup-and-drills",
+      "title_zh": "异地备份包、块存储归档与恢复演练",
+      "summary_zh": "异地数据库转储与打包校验、会话分块归档、systemd 定时备份及自动化恢复演练。",
+      "source": "seed"
+    },
+    "6a8657aa7db94027": {
+      "id": "cap-deploy-and-systemd",
+      "title_zh": "宿主机发布部署、systemd 单元与日常维护",
+      "summary_zh": "中控编译发布与落地自动滚动升级、隔离构建沙箱、systemd 服务与定时器清单及每小时维护脚本。",
+      "source": "seed"
+    },
+    "05bfee8ea1a8b198": {
+      "id": "cap-serve-http-api",
+      "title_zh": "Observer HTTP API 服务与鉴权守卫",
+      "summary_zh": "只读观测接口、弱 ETag/304 协商缓存、面板共享缓存、宿主机内存磁盘指标、令牌与 CIDR 守卫及 spawn-ipc-v1 服务。",
+      "source": "seed"
+    },
+    "1178dc7264845773": {
+      "id": "cap-web-dashboard",
+      "title_zh": "实时控制台、主控交互、审批流与 PWA 外壳",
+      "summary_zh": "基于 SSE 事件流的实时看板、Master 对话下发、离线发件箱、无 ACP 一键审批队列、上下文摘要与无缓存 PWA 外壳。",
+      "source": "seed"
+    },
+    "2dae42c82f75aa96": {
+      "id": "cap-feature-map-status",
+      "title_zh": "能力地图后端状态推导与展示接口（#/features）",
+      "summary_zh": "依据真实事件记录推导每项能力的规划、已实现、已验证与已上线四态，并附带证据链、缺口、阻塞与发布锚点。",
+      "source": "seed"
+    },
+    "5e76436f3ce1a6c0": {
+      "id": "cap-web-shell-design-system",
+      "title_zh": "Web 外壳框架、路由、设计系统与对比度校验",
+      "summary_zh": "React/Vite/Tailwind 应用外壳、侧边栏与移动端导航、设计 Token、公共 UI 组件、ETag 客户端与视觉对比度校验。",
+      "source": "seed"
+    },
+    "e6a657f0610f1823": {
+      "id": "cap-web-home-core-lines",
+      "title_zh": "首页待处理分流与核心健康水位卡片",
+      "summary_zh": "以人机协同为核心的首页「需要你」分流视图、核心水位与护栏卡片及收口模型前端测试。",
+      "source": "seed"
+    },
+    "0dfb95f955f55143": {
+      "id": "cap-web-fleet-board",
+      "title_zh": "实时机群看板、Agent 详情与人工控制台",
+      "summary_zh": "实时机群总览、单 Agent 详情页、常驻节点、关注队列、健康条带、快捷键与人工干预历史。",
+      "source": "seed"
+    },
+    "6be4de3bbd1237ab": {
+      "id": "cap-web-alerts-view",
+      "title_zh": "告警中心视图与通知折叠界面",
+      "summary_zh": "告警看板页面、未关闭告警横幅组件及通知智能折叠前端逻辑。",
+      "source": "seed"
+    },
+    "de41e939429368dc": {
+      "id": "cap-web-scorecard-cost",
+      "title_zh": "评分卡与 Token 成本分析看板",
+      "summary_zh": "机群评分卡、决策分布拆解、Token 成本与单次落地投入分析面板及前端契约测试。",
+      "source": "seed"
+    },
+    "c9145145246db7a8": {
+      "id": "cap-web-show-view",
+      "title_zh": "大屏投屏模式（Show 视图）",
+      "summary_zh": "适合全天候大屏展示的氛围监控画布、自动布局引擎与实时数据流钩子。",
+      "source": "seed"
+    },
+    "eab8fed5fe7cfd0e": {
+      "id": "cap-web-missions-view",
+      "title_zh": "任务总览看板、时间线与任务抽屉",
+      "summary_zh": "任务列表与推进看板、任务时间线、Markdown 任务详情面板、挂起提示与 Worker 活动追踪。",
+      "source": "seed"
+    },
+    "134947f71bab9853": {
+      "id": "cap-web-rsi-view",
+      "title_zh": "RSI 自主演进进度、指标曲线与门禁裁决",
+      "summary_zh": "RSI 任务看板、目标指标趋势图、门禁日志、裁决徽章、阶段横幅与实时终端画面。",
+      "source": "seed"
+    },
+    "49c80e4537a6b7a2": {
+      "id": "cap-web-session-trace-views",
+      "title_zh": "会话事件时间线、终端窗格与执行链路分析",
+      "summary_zh": "会话全量事件流、终端尾屏展示、执行事实面板、时间轴缩放筛选与 Trace Span 调用详情检查器。",
+      "source": "seed"
+    },
+    "878ee6f2f62283d2": {
+      "id": "t559u-feature-map-initiative",
+      "title_zh": "全项目能力地图总计划（t559u）",
+      "summary_zh": "统筹交互式思维导图（Slice A）、文件覆盖率与野文件扫描（Slice B / t565u）及内容寻址存储键（Slice C）。",
+      "source": "seed"
+    },
+    "2eafbefbec2d237a": {
+      "id": "t559u-slice-a-mindmap",
+      "title_zh": "Slice A：交互式能力思维导图与依赖图谱",
+      "summary_zh": "基于能力注册表拓扑与实时状态推导的交互式思维导图、关系边高亮与主心骨依赖视图。",
+      "source": "seed"
+    },
+    "7412a9bbc17a96a2": {
+      "id": "t559u-slice-b-coverage",
+      "title_zh": "Slice B：纯 Rust 文件覆盖核心与治理界面",
+      "summary_zh": "可复用纯 Rust 文件覆盖率与一致性核心（spawn-core）、CLI/HTTP 适配器、完整仓库审计及 #/coverage 界面。",
+      "source": "seed"
+    },
+    "4a18862bba08bd88": {
+      "id": "t565u-wild-file-scan",
+      "title_zh": "一键未归属野文件扫描与多对多关联（t565u）",
+      "summary_zh": "一键扫描仓库内未关联到任何能力的野文件并智能推荐归属，严格隔离失效引用与排除规则，支持无损多对多绑定。",
+      "source": "seed"
+    },
+    "d178d26685ad35d4": {
+      "id": "cap-feature-dependency-truth",
+      "title_zh": "能力地图代码依赖真实性校验（Issue #100）",
+      "summary_zh": "对比能力声明的 depends_on 与实际代码导入图，检测漏声明、幽灵依赖、反向依赖、静态环路及入口豁免。",
+      "source": "seed"
+    },
+    "ee7b923c60dd134a": {
+      "id": "t559u-slice-c-storage-keys",
+      "title_zh": "Slice C：内容寻址存储键与快照清单（fm-cas/v1）",
+      "summary_zh": "基于内容哈希的确定性存储键与可验证快照清单规范（fm-cas/v1）。",
+      "source": "seed"
+    },
+    "491b2ca4c02c6801": {
+      "id": "t567u-multi-machine-distributed",
+      "title_zh": "多机分布式计算与存储架构预研（t567u/t568u）",
+      "summary_zh": "分阶段多机协同故障模型、成熟共识方案选型与 PoC 技术论证文档，仅作方案研究（非生产实现）。",
+      "source": "seed"
+    }
+  }
+}
