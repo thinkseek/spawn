@@ -1,0 +1,258 @@
+//! The whole answer of `GET /api/features` ([`feature_map`]): one store's
+//! records read once, and one row per mission.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value, json};
+
+use crate::serve::{BAD_REQUEST, now_ms, objective_missions, open_store, parameter};
+
+use super::ControlPlaneFallback;
+use super::evidence::blocker_of;
+use super::model::Facts;
+use super::owner_landings::{GatedFileLanding, MAX_OWNER_PUSHES_READ, owner_file_landings_of};
+use super::rollup::{graph_summary, roll_up_domains};
+use super::row::derive;
+use super::shipped::{shipped_by_deploy, with_deployed};
+use super::specs::specs_for_with_fallback;
+use super::values::{counts, first_line, state_rank, text};
+
+/// `GET /api/features`: the feature map of every open objective mission, or
+/// of `?mission=<id>`, at most `?limit=<n>` missions (default 10, most 50).
+pub(crate) fn feature_map(query: &str) -> Result<Value, String> {
+    let mission = parameter(query, "mission")
+        .map(|text| {
+            text.parse::<i64>()
+                .map_err(|_| format!("{BAD_REQUEST}bad mission {text}"))
+        })
+        .transpose()?;
+    let limit = parameter(query, "limit")
+        .map(|text| {
+            text.parse::<usize>()
+                .map_err(|_| format!("{BAD_REQUEST}bad limit {text}"))
+        })
+        .transpose()?
+        .unwrap_or(10)
+        .clamp(1, 50);
+    let store = open_store()?;
+    read_map(&store, mission, limit)
+}
+
+/// The answer from one store: the live anchor comes from the whole deploy
+/// log (`live_deploy_fact`), not from the display window `deploy_facts(50)`
+/// returns, so a burst of failures never hides the deploy that shipped the
+/// source. The reads are separate so a test can drive this wiring with a
+/// store the way `feature_map` does.
+pub(super) fn read_map(
+    store: &spawn_postgres::PostgresStore,
+    mission: Option<i64>,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut missions = objective_missions(store)?;
+    if let Some(wanted) = mission {
+        missions.retain(|mission| mission["id"].as_i64() == Some(wanted));
+    }
+    missions.truncate(limit);
+    let undeployed = store
+        .scorecard_undeployed_missions()
+        .map_err(|error| error.to_string())?;
+    with_deployed(&mut missions, &undeployed);
+    let verifications = store
+        .verification_facts()
+        .map_err(|error| error.to_string())?;
+    let deployments = store.deploy_facts(50).map_err(|error| error.to_string())?;
+    let live_anchor = store
+        .live_deploy_fact()
+        .map_err(|error| error.to_string())?;
+    let blockers = store
+        .mission_blockers()
+        .map_err(|error| error.to_string())?;
+    let owner_file_landings = owner_file_landings_of(&missions, |source| {
+        store
+            .source_pushes(source, None, MAX_OWNER_PUSHES_READ)
+            .ok()
+    });
+    let fallback_registry = crate::config::feature_registry_override();
+    let canonical_spawn_repo = crate::config::canonical_spawn_mission_repo();
+    let control_plane_fallback =
+        fallback_registry
+            .as_deref()
+            .map(|registry| ControlPlaneFallback {
+                registry,
+                canonical_spawn_repo: canonical_spawn_repo.as_deref(),
+            });
+    Ok(build_with_owner_landings_and_fallback(
+        &missions,
+        &verifications,
+        &deployments,
+        &live_anchor,
+        &blockers,
+        &owner_file_landings,
+        control_plane_fallback,
+        now_ms(),
+    ))
+}
+
+/// No mission's owner landings: the answer of a read without them.
+#[cfg(test)]
+pub(super) static NO_OWNER_FILE_LANDINGS: BTreeMap<i64, BTreeMap<String, GatedFileLanding>> =
+    BTreeMap::new();
+
+/// The whole answer, from already-read records: pure apart from the
+/// mapping files `mission_row` reads.
+#[cfg(test)]
+pub(super) fn build(
+    missions: &[Value],
+    verification: &Value,
+    deployments: &Value,
+    live_anchor: &Value,
+    blockers: &Value,
+    now: i64,
+) -> Value {
+    build_with_owner_landings(
+        missions,
+        verification,
+        deployments,
+        live_anchor,
+        blockers,
+        &NO_OWNER_FILE_LANDINGS,
+        now,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn build_with_owner_landings(
+    missions: &[Value],
+    verification: &Value,
+    deployments: &Value,
+    live_anchor: &Value,
+    blockers: &Value,
+    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
+    now: i64,
+) -> Value {
+    build_with_owner_landings_and_fallback(
+        missions,
+        verification,
+        deployments,
+        live_anchor,
+        blockers,
+        owner_file_landings,
+        None,
+        now,
+    )
+}
+
+/// `build`, with each mission's gated owner landings per repo file and an
+/// optional control-plane `SPAWN_FEATURE_REGISTRY` read-only fallback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_with_owner_landings_and_fallback(
+    missions: &[Value],
+    verification: &Value,
+    deployments: &Value,
+    live_anchor: &Value,
+    blockers: &Value,
+    owner_file_landings: &BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
+    fallback: Option<ControlPlaneFallback<'_>>,
+    now: i64,
+) -> Value {
+    let facts = Facts {
+        landings: verification["landings"]
+            .as_array()
+            .map_or(&[], Vec::as_slice),
+        verifications: verification["verifications"]
+            .as_array()
+            .map_or(&[], Vec::as_slice),
+        deployments: deployments.as_array().map_or(&[], Vec::as_slice),
+        anchor: live_anchor.as_object().map(|_| live_anchor),
+        blockers: blockers.as_array().map_or(&[], Vec::as_slice),
+        owner_file_landings,
+    };
+    let rows: Vec<Value> = missions
+        .iter()
+        .map(|mission| mission_row(mission, &facts, fallback))
+        .collect();
+    json!({
+        "generated_at_ms": now,
+        // The newest deploy of any outcome (the display window), and the
+        // newest successful one over the whole log (the live anchor), so the
+        // page can say what it stands on.
+        "deploy": facts.deployments.first().cloned().unwrap_or(Value::Null),
+        "live_anchor": live_anchor.clone(),
+        "missions": rows,
+    })
+}
+
+/// One mission's capabilities, counts, blocker and mapping.
+fn mission_row(
+    mission: &Value,
+    facts: &Facts,
+    fallback: Option<ControlPlaneFallback<'_>>,
+) -> Value {
+    let id = mission["id"].as_i64().unwrap_or_default();
+    let (specs, mapping) = specs_for_with_fallback(mission, fallback);
+    let mut features: Vec<Value> = specs
+        .iter()
+        .map(|spec| derive(spec, mission, facts))
+        .collect();
+    roll_up_domains(&specs, &mut features);
+    // Planned first, then implemented, verified, live: the page's columns.
+    features.sort_by(|left, right| {
+        state_rank(&left["state"])
+            .cmp(&state_rank(&right["state"]))
+            .then_with(|| {
+                text(&left["title"])
+                    .to_lowercase()
+                    .cmp(&text(&right["title"]).to_lowercase())
+            })
+            .then_with(|| text(&left["id"]).cmp(text(&right["id"])))
+    });
+    let covered: BTreeSet<u32> = specs
+        .iter()
+        .flat_map(|spec| spec.objectives.iter().copied())
+        .collect();
+    let unmapped: Vec<Value> = mission["objectives"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|objective| {
+            let number = u32::try_from(objective["id"].as_u64()?).ok()?;
+            (!covered.contains(&number)).then(|| {
+                json!({"objective": number, "title": objective["title"], "status": objective["status"]})
+            })
+        })
+        .collect();
+    let blocker = facts
+        .blockers
+        .iter()
+        .find(|blocker| blocker["id"].as_i64() == Some(id))
+        .and_then(blocker_of);
+    json!({
+        "id": id,
+        "text": mission["text"],
+        "state": mission["state"],
+        "halted": mission["halted"],
+        "baseline": mission["baseline"],
+        "sources": mission["sources"],
+        "gate": mission["gate"],
+        "accept": mission["accept"],
+        "resident": mission["resident"],
+        "gate_rejections": mission["gate_rejections"],
+        "gate_aborts": mission["gate_aborts"],
+        "backlog": mission["backlog"],
+        // A backlog that cannot be read leaves the fallback empty: say so
+        // rather than render four empty columns as "no capabilities".
+        "backlog_error": mission["backlog_error"],
+        // The mission is a person's request (origin `human`): the owner's
+        // provenance for every capability inside it.
+        "source": {"kind": "mission", "ref": format!("mission:{id}"),
+                   "url": Value::Null, "title": first_line(text(&mission["text"])),
+                   "native": true, "linked": true},
+        "mapping": mapping,
+        "blocker": blocker,
+        "shipped_by_deploy": shipped_by_deploy(mission),
+        "counts": counts(&features),
+        "graph": graph_summary(&specs),
+        "features": features,
+        "unmapped": unmapped,
+    })
+}
