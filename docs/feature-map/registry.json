@@ -2834,6 +2834,7 @@
         "deploy/backup/r2-lock-rules.json",
         "deploy/backup/test-pg-backup-key.sh",
         "deploy/backup/test-pg-restore-drill.sh",
+        "deploy/test-coldstart-restore.sh",
         "deploy/backup/test-restore-drill.sh",
         "deploy/session-backup.sh",
         "deploy/session-blocks.py",
