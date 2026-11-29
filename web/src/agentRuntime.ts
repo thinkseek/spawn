@@ -204,6 +204,118 @@ export interface FusedEventsReport {
   events: FusedAgentEvent[];
 }
 
+// ---------------------------------------------------------------------------
+// AR-4C Persistent Agent Queue & Observation Ledger Wire Types
+// (mirroring crates/spawn-core/src/agent_queue.rs)
+// ---------------------------------------------------------------------------
+
+export const MAX_QUEUE_TEXT_BYTES = 8192;
+export const MAX_QUEUE_KEY_BYTES = 240;
+export const DEFAULT_QUEUE_LIST_LIMIT = 50;
+export const MAX_QUEUE_LIST_LIMIT = 200;
+export const MAX_LEDGER_BATCH_EVENTS = 200;
+export const DEFAULT_QUEUE_LEASE_MS = 60_000;
+
+export type AgentQueueMode = "auto" | "steer" | "queue" | "interrupt";
+
+export type AgentQueueStatus =
+  | "queued"
+  | "delivering"
+  | "delivered"
+  | "cancelled"
+  | "failed";
+
+export interface AgentQueueItem {
+  id: number;
+  terminal_address: string;
+  agent_id: string;
+  session_id: string;
+  managed_session_id: string | null;
+  idempotency_key: string;
+  mode: AgentQueueMode;
+  text: string;
+  position: number;
+  status: AgentQueueStatus;
+  principal: string;
+  revision: number;
+  error: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  claimed_at_ms: number | null;
+  lease_ms: number;
+  delivered_at_ms: number | null;
+}
+
+export interface AgentQueueList {
+  address: string;
+  count: number;
+  queued_count: number;
+  items: AgentQueueItem[];
+}
+
+export interface AgentQueueDispatchRequest {
+  mode: AgentQueueMode;
+  text?: string;
+  key?: string;
+  expected_guard?: string;
+  force?: boolean;
+}
+
+export interface AgentQueueEditRequest {
+  text: string;
+}
+
+export interface AgentQueueReorderRequest {
+  before_id: number | null;
+}
+
+export interface AgentQueueReorderResult {
+  item: AgentQueueItem;
+  items: AgentQueueItem[];
+}
+
+export interface AgentQueuePromoteRequest {
+  expected_guard?: string;
+  force?: boolean;
+}
+
+export interface AgentQueueDrainRequest {
+  expected_guard?: string;
+  force?: boolean;
+}
+
+export interface AgentEventsSyncRequest {
+  limit?: number;
+  after_key?: string;
+}
+
+export interface AgentQueueDispatchOutcome {
+  item: AgentQueueItem;
+  replayed: boolean;
+  dispatched: boolean;
+  delivery: TuiActionOutcome | null;
+  interrupt: TuiActionOutcome | null;
+}
+
+export interface AgentQueueDrainOutcome {
+  drained: boolean;
+  reason: string | null;
+  item: AgentQueueItem | null;
+  delivery: TuiActionOutcome | null;
+}
+
+export interface AgentLedgerSyncSummary {
+  address: string;
+  agent_id: string;
+  session_id: string;
+  fidelity: EventFidelity;
+  received: number;
+  inserted: number;
+  deduplicated: number;
+  latest_key: string | null;
+  latest_event_id: number | null;
+}
+
 export type TerminalOrigin =
   | {
       kind: "spawn_managed";
@@ -572,6 +684,136 @@ export function agentActionUrl(address: string): string {
     throw new Error(`invalid terminal address: ${address}`);
   }
   return `/api/agents/${encodeURIComponent(address)}/action`;
+}
+
+export function validateQueueItemId(id: number): boolean {
+  return Number.isSafeInteger(id) && id > 0;
+}
+
+const QUEUE_TEXT_FORBIDDEN_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+
+/** Mirrors `spawn_core::agent_queue::validate_queue_text`. */
+export function validateQueueText(
+  text: string,
+  allowEmpty: boolean,
+): { ok: true } | { ok: false; message: string } {
+  if (!allowEmpty && text.trim().length === 0) {
+    return { ok: false, message: "消息内容不能为空或纯空白" };
+  }
+  const byteLen = UTF8_ENCODER.encode(text).length;
+  if (byteLen > MAX_QUEUE_TEXT_BYTES) {
+    return {
+      ok: false,
+      message: `消息体不得超过 ${MAX_QUEUE_TEXT_BYTES} 字节（当前 ${byteLen} 字节）`,
+    };
+  }
+  if (QUEUE_TEXT_FORBIDDEN_CONTROL_RE.test(text)) {
+    return {
+      ok: false,
+      message: "消息中不能包含除 Tab/换行之外的控制字符",
+    };
+  }
+  return { ok: true };
+}
+
+/** Mirrors `spawn_core::agent_queue::validate_queue_key`. */
+export function validateQueueKey(
+  key: string,
+): { ok: true } | { ok: false; message: string } {
+  if (key.length === 0) {
+    return { ok: false, message: "幂等键不能为空" };
+  }
+  const byteLen = UTF8_ENCODER.encode(key).length;
+  if (byteLen > MAX_QUEUE_KEY_BYTES) {
+    return {
+      ok: false,
+      message: `幂等键不得超过 ${MAX_QUEUE_KEY_BYTES} 字节（当前 ${byteLen} 字节）`,
+    };
+  }
+  if (AFTER_KEY_CONTROL_RE.test(key)) {
+    return { ok: false, message: "幂等键不能包含控制字符" };
+  }
+  return { ok: true };
+}
+
+/** Generate a bounded idempotency key safe for `POST /api/agents/<addr>/queue`. */
+export function generateQueueIdempotencyKey(prefix = "webq"): string {
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "webq";
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return `${safePrefix}-${globalThis.crypto.randomUUID()}`;
+  }
+  const ts = Date.now().toString(36);
+  const rand = Math.floor(Math.random() * 0xffffffff)
+    .toString(16)
+    .padStart(8, "0");
+  return `${safePrefix}-${ts}-${rand}`;
+}
+
+export function agentQueueListUrl(
+  address: string,
+  options: { all?: boolean; limit?: number } = {},
+): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address: ${address}`);
+  }
+  const params = new URLSearchParams();
+  if (options.all) {
+    params.set("all", "true");
+  }
+  if (options.limit !== undefined) {
+    if (
+      !Number.isInteger(options.limit) ||
+      options.limit < 1 ||
+      options.limit > MAX_QUEUE_LIST_LIMIT
+    ) {
+      throw new Error(
+        `limit must be an integer between 1 and ${MAX_QUEUE_LIST_LIMIT}`,
+      );
+    }
+    params.set("limit", String(options.limit));
+  }
+  const base = `/api/agents/${encodeURIComponent(address)}/queue`;
+  const query = params.toString();
+  return query.length > 0 ? `${base}?${query}` : base;
+}
+
+export function agentQueueItemUrl(address: string, id: number): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address: ${address}`);
+  }
+  if (!validateQueueItemId(id)) {
+    throw new Error(`invalid queue item id: ${id}`);
+  }
+  return `/api/agents/${encodeURIComponent(address)}/queue/${id}`;
+}
+
+export function agentQueueReorderUrl(address: string, id: number): string {
+  return `${agentQueueItemUrl(address, id)}/reorder`;
+}
+
+export function agentQueuePromoteUrl(address: string, id: number): string {
+  return `${agentQueueItemUrl(address, id)}/promote`;
+}
+
+export function agentQueueRequeueUrl(address: string, id: number): string {
+  return `${agentQueueItemUrl(address, id)}/requeue`;
+}
+
+export function agentQueueDrainUrl(address: string): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address: ${address}`);
+  }
+  return `/api/agents/${encodeURIComponent(address)}/queue/drain`;
+}
+
+export function agentEventsSyncUrl(address: string): string {
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid terminal address: ${address}`);
+  }
+  return `/api/agents/${encodeURIComponent(address)}/events/sync`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1327,6 +1569,166 @@ export function parseFusedEventsReport(raw: unknown): FusedEventsReport {
   };
 }
 
+function parseAgentQueueMode(value: unknown, label: string): AgentQueueMode {
+  if (
+    value === "auto" ||
+    value === "steer" ||
+    value === "queue" ||
+    value === "interrupt"
+  ) {
+    return value;
+  }
+  throw new Error(`unexpected AgentQueueMode at ${label}: ${String(value)}`);
+}
+
+function parseAgentQueueStatus(value: unknown, label: string): AgentQueueStatus {
+  if (
+    value === "queued" ||
+    value === "delivering" ||
+    value === "delivered" ||
+    value === "cancelled" ||
+    value === "failed"
+  ) {
+    return value;
+  }
+  throw new Error(`unexpected AgentQueueStatus at ${label}: ${String(value)}`);
+}
+
+/** Parse `AgentQueueItem` returned by `/api/agents/<addr>/queue*`. */
+export function parseAgentQueueItem(
+  raw: unknown,
+  label = "AgentQueueItem",
+): AgentQueueItem {
+  const obj = requireObject(raw, label);
+  const terminalAddress = requireString(obj, "terminal_address", label);
+  if (!validateTerminalAddress(terminalAddress)) {
+    throw new Error(`invalid ${label}.terminal_address: ${terminalAddress}`);
+  }
+  const leaseRaw = obj.lease_ms;
+  let leaseMs = DEFAULT_QUEUE_LEASE_MS;
+  if (leaseRaw !== undefined && leaseRaw !== null) {
+    if (typeof leaseRaw !== "number" || !Number.isFinite(leaseRaw)) {
+      throw new Error(`expected finite number ${label}.lease_ms`);
+    }
+    leaseMs = leaseRaw;
+  }
+  return {
+    id: requireNumber(obj, "id", label),
+    terminal_address: terminalAddress,
+    agent_id: requireString(obj, "agent_id", label),
+    session_id: requireString(obj, "session_id", label),
+    managed_session_id: requireOptionalString(obj, "managed_session_id", label),
+    idempotency_key: requireString(obj, "idempotency_key", label),
+    mode: parseAgentQueueMode(obj.mode, `${label}.mode`),
+    text: requireString(obj, "text", label),
+    position: requireNumber(obj, "position", label),
+    status: parseAgentQueueStatus(obj.status, `${label}.status`),
+    principal: requireString(obj, "principal", label),
+    revision: requireNumber(obj, "revision", label),
+    error: requireOptionalString(obj, "error", label),
+    created_at_ms: requireNumber(obj, "created_at_ms", label),
+    updated_at_ms: requireNumber(obj, "updated_at_ms", label),
+    claimed_at_ms: requireOptionalNumber(obj, "claimed_at_ms", label),
+    lease_ms: leaseMs,
+    delivered_at_ms: requireOptionalNumber(obj, "delivered_at_ms", label),
+  };
+}
+
+/** Parse `AgentQueueList` returned by `GET /api/agents/<addr>/queue`. */
+export function parseAgentQueueList(raw: unknown): AgentQueueList {
+  const obj = requireObject(raw, "AgentQueueList");
+  const address = requireString(obj, "address", "AgentQueueList");
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid AgentQueueList.address: ${address}`);
+  }
+  if (!Array.isArray(obj.items)) {
+    throw new Error("expected array AgentQueueList.items");
+  }
+  return {
+    address,
+    count: requireNumber(obj, "count", "AgentQueueList"),
+    queued_count: requireNumber(obj, "queued_count", "AgentQueueList"),
+    items: obj.items.map((entry, idx) =>
+      parseAgentQueueItem(entry, `AgentQueueList.items[${idx}]`),
+    ),
+  };
+}
+
+/** Parse `{ item }` returned by `PATCH`/`DELETE`/`POST .../requeue` on `/api/agents/<addr>/queue/<id>`. */
+export function parseAgentQueueItemEnvelope(raw: unknown): AgentQueueItem {
+  const obj = requireObject(raw, "AgentQueueItemEnvelope");
+  return parseAgentQueueItem(obj.item, "AgentQueueItemEnvelope.item");
+}
+
+/** Parse `{ item, items }` returned by `POST /api/agents/<addr>/queue/<id>/reorder`. */
+export function parseAgentQueueReorderResult(raw: unknown): AgentQueueReorderResult {
+  const obj = requireObject(raw, "AgentQueueReorderResult");
+  if (!Array.isArray(obj.items)) {
+    throw new Error("expected array AgentQueueReorderResult.items");
+  }
+  return {
+    item: parseAgentQueueItem(obj.item, "AgentQueueReorderResult.item"),
+    items: obj.items.map((entry, idx) =>
+      parseAgentQueueItem(entry, `AgentQueueReorderResult.items[${idx}]`),
+    ),
+  };
+}
+
+/** Parse `AgentQueueDispatchOutcome` returned by `POST .../queue` or `POST .../promote`. */
+export function parseAgentQueueDispatchOutcome(raw: unknown): AgentQueueDispatchOutcome {
+  const obj = requireObject(raw, "AgentQueueDispatchOutcome");
+  return {
+    item: parseAgentQueueItem(obj.item, "AgentQueueDispatchOutcome.item"),
+    replayed: requireBoolean(obj, "replayed", "AgentQueueDispatchOutcome"),
+    dispatched: requireBoolean(obj, "dispatched", "AgentQueueDispatchOutcome"),
+    delivery:
+      obj.delivery === undefined || obj.delivery === null
+        ? null
+        : parseTuiActionOutcome(obj.delivery),
+    interrupt:
+      obj.interrupt === undefined || obj.interrupt === null
+        ? null
+        : parseTuiActionOutcome(obj.interrupt),
+  };
+}
+
+/** Parse `AgentQueueDrainOutcome` returned by `POST /api/agents/<addr>/queue/drain`. */
+export function parseAgentQueueDrainOutcome(raw: unknown): AgentQueueDrainOutcome {
+  const obj = requireObject(raw, "AgentQueueDrainOutcome");
+  return {
+    drained: requireBoolean(obj, "drained", "AgentQueueDrainOutcome"),
+    reason: requireOptionalString(obj, "reason", "AgentQueueDrainOutcome"),
+    item:
+      obj.item === undefined || obj.item === null
+        ? null
+        : parseAgentQueueItem(obj.item, "AgentQueueDrainOutcome.item"),
+    delivery:
+      obj.delivery === undefined || obj.delivery === null
+        ? null
+        : parseTuiActionOutcome(obj.delivery),
+  };
+}
+
+/** Parse `AgentLedgerSyncSummary` returned by `POST /api/agents/<addr>/events/sync`. */
+export function parseAgentLedgerSyncSummary(raw: unknown): AgentLedgerSyncSummary {
+  const obj = requireObject(raw, "AgentLedgerSyncSummary");
+  const address = requireString(obj, "address", "AgentLedgerSyncSummary");
+  if (!validateTerminalAddress(address)) {
+    throw new Error(`invalid AgentLedgerSyncSummary.address: ${address}`);
+  }
+  return {
+    address,
+    agent_id: requireString(obj, "agent_id", "AgentLedgerSyncSummary"),
+    session_id: requireString(obj, "session_id", "AgentLedgerSyncSummary"),
+    fidelity: parseEventFidelity(obj.fidelity, "AgentLedgerSyncSummary.fidelity"),
+    received: requireNumber(obj, "received", "AgentLedgerSyncSummary"),
+    inserted: requireNumber(obj, "inserted", "AgentLedgerSyncSummary"),
+    deduplicated: requireNumber(obj, "deduplicated", "AgentLedgerSyncSummary"),
+    latest_key: requireOptionalString(obj, "latest_key", "AgentLedgerSyncSummary"),
+    latest_event_id: requireOptionalNumber(obj, "latest_event_id", "AgentLedgerSyncSummary"),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Closed HTTP Error Classification & Fetch-Injectable Client
 // ---------------------------------------------------------------------------
@@ -1344,6 +1746,7 @@ export type AgentHttpError =
       actualGuard: string | null;
     }
   | { kind: "unobservable_selection"; message: string }
+  | { kind: "idempotency_conflict"; message: string }
   | { kind: "state_conflict"; message: string }
   | { kind: "bad_request"; message: string }
   | { kind: "unavailable"; message: string }
@@ -1410,7 +1813,7 @@ export function classifyAgentHttpError(
     return { kind: "not_found", message: detail || "目标终端不存在或已退出（HTTP 404）" };
   }
   if (status === 409) {
-    if (/guard_mismatch/i.test(detail)) {
+    if (/guard[_ ]mismatch/i.test(detail)) {
       const m = GUARD_MISMATCH_RE.exec(detail);
       return {
         kind: "guard_mismatch",
@@ -1419,8 +1822,11 @@ export function classifyAgentHttpError(
         actualGuard: m ? m[2] : null,
       };
     }
-    if (/unobservable_selection/i.test(detail)) {
+    if (/unobservable_selection|requires styled vt fidelity/i.test(detail)) {
       return { kind: "unobservable_selection", message: detail };
+    }
+    if (/idempotency key/i.test(detail)) {
+      return { kind: "idempotency_conflict", message: detail };
     }
     return { kind: "state_conflict", message: detail || "终端状态冲突（HTTP 409）" };
   }
@@ -1626,35 +2032,41 @@ export async function fetchAgentEventsWithFetch(
   });
 }
 
-export async function postAgentActionWithFetch(
+async function mutateAgentJson<T>(
   fetcher: AgentFetch,
-  headers: Record<string, string>,
-  address: string,
-  action: TuiAction,
+  baseHeaders: Record<string, string>,
+  url: string,
+  method: "POST" | "PATCH" | "DELETE",
+  parse: (raw: unknown) => T,
   options: {
+    body?: unknown;
+    idempotencyKey?: string;
     signal?: AbortSignal;
     onUnauthorized?: () => void;
+    invalidJsonMessage?: string;
+    parseErrorMessage?: string;
   } = {},
-): Promise<AgentResult<TuiActionOutcome>> {
-  if (!validateTerminalAddress(address)) {
-    return {
-      ok: false,
-      error: { kind: "bad_request", message: `非法终端地址：${address}` },
-    };
+): Promise<AgentResult<T>> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...baseHeaders,
+  };
+  const init: RequestInit = {
+    method,
+    signal: options.signal,
+    cache: "no-store",
+    headers,
+  };
+  if (options.idempotencyKey !== undefined) {
+    headers["Idempotency-Key"] = options.idempotencyKey;
+  }
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
   }
   let response: AgentResponseLike;
   try {
-    response = await fetcher(agentActionUrl(address), {
-      method: "POST",
-      signal: options.signal,
-      cache: "no-store",
-      headers: {
-        Accept: "application/json",
-        ...headers,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(action),
-    });
+    response = await fetcher(url, init);
   } catch (cause) {
     if (isAbortError(cause)) throw cause;
     return {
@@ -1686,21 +2098,507 @@ export async function postAgentActionWithFetch(
       ok: false,
       error: {
         kind: "unavailable",
-        message: "服务端返回了无法解析的操作结果",
+        message: options.invalidJsonMessage ?? "服务端返回了无法解析的 JSON 响应",
       },
     };
   }
   try {
-    return { ok: true, data: parseTuiActionOutcome(raw) };
+    return { ok: true, data: parse(raw) };
   } catch (err) {
     return {
       ok: false,
       error: {
         kind: "unavailable",
-        message: err instanceof Error ? err.message : "操作结果校验失败",
+        message:
+          err instanceof Error
+            ? err.message
+            : (options.parseErrorMessage ?? "操作结果校验失败"),
       },
     };
   }
+}
+
+export async function postAgentActionWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  action: TuiAction,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<TuiActionOutcome>> {
+  if (!validateTerminalAddress(address)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: `非法终端地址：${address}` },
+    };
+  }
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    agentActionUrl(address),
+    "POST",
+    parseTuiActionOutcome,
+    {
+      body: action,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+      invalidJsonMessage: "服务端返回了无法解析的操作结果",
+    },
+  );
+}
+
+export async function fetchAgentQueueListWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  options: {
+    all?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+    etagCache?: Map<string, AgentEtagEntry<AgentQueueList>>;
+    bypassEtag?: boolean;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueList>> {
+  if (!validateTerminalAddress(address)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: `非法终端地址：${address}` },
+    };
+  }
+  let url: string;
+  try {
+    url = agentQueueListUrl(address, {
+      all: options.all,
+      limit: options.limit,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法队列查询参数",
+      },
+    };
+  }
+  return getAgentJson(fetcher, headers, url, parseAgentQueueList, {
+    signal: options.signal,
+    etagCache: options.etagCache,
+    bypassEtag: options.bypassEtag,
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export async function fetchAgentQueueItemWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  options: {
+    signal?: AbortSignal;
+    etagCache?: Map<string, AgentEtagEntry<AgentQueueItem>>;
+    bypassEtag?: boolean;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueItem>> {
+  let url: string;
+  try {
+    url = agentQueueItemUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法队列项参数",
+      },
+    };
+  }
+  return getAgentJson(
+    fetcher,
+    headers,
+    url,
+    (raw) => parseAgentQueueItem(raw),
+    {
+      signal: options.signal,
+      etagCache: options.etagCache,
+      bypassEtag: options.bypassEtag,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentQueueDispatchWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  request: AgentQueueDispatchRequest,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueDispatchOutcome>> {
+  if (!validateTerminalAddress(address)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: `非法终端地址：${address}` },
+    };
+  }
+  if (request.expected_guard !== undefined && request.force) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: "expected_guard 与 force=true 不能同时使用" },
+    };
+  }
+  if (
+    request.mode === "queue" &&
+    (request.expected_guard !== undefined || request.force)
+  ) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: "queue 模式不接受 expected_guard 或 force" },
+    };
+  }
+  const key = request.key ?? generateQueueIdempotencyKey("webq");
+  const keyCheck = validateQueueKey(key);
+  if (!keyCheck.ok) {
+    return { ok: false, error: { kind: "bad_request", message: keyCheck.message } };
+  }
+  const allowEmpty = request.mode === "interrupt";
+  const rawText = request.text ?? "";
+  if (!(allowEmpty && rawText.length === 0)) {
+    const textCheck = validateQueueText(rawText, allowEmpty);
+    if (!textCheck.ok) {
+      return { ok: false, error: { kind: "bad_request", message: textCheck.message } };
+    }
+  }
+  const payload: AgentQueueDispatchRequest = {
+    mode: request.mode,
+    key,
+  };
+  if (request.text !== undefined) {
+    payload.text = request.text;
+  }
+  if (request.expected_guard !== undefined) {
+    payload.expected_guard = request.expected_guard;
+  }
+  if (request.force) {
+    payload.force = true;
+  }
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    agentQueueListUrl(address),
+    "POST",
+    parseAgentQueueDispatchOutcome,
+    {
+      body: payload,
+      idempotencyKey: key,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function patchAgentQueueItemWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  text: string,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueItem>> {
+  let url: string;
+  try {
+    url = agentQueueItemUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法队列项参数",
+      },
+    };
+  }
+  const textCheck = validateQueueText(text, false);
+  if (!textCheck.ok) {
+    return { ok: false, error: { kind: "bad_request", message: textCheck.message } };
+  }
+  const payload: AgentQueueEditRequest = { text };
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    url,
+    "PATCH",
+    parseAgentQueueItemEnvelope,
+    {
+      body: payload,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function deleteAgentQueueItemWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueItem>> {
+  let url: string;
+  try {
+    url = agentQueueItemUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法队列项参数",
+      },
+    };
+  }
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    url,
+    "DELETE",
+    parseAgentQueueItemEnvelope,
+    {
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentQueueReorderWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  beforeId: number | null,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueReorderResult>> {
+  let url: string;
+  try {
+    url = agentQueueReorderUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法重排参数",
+      },
+    };
+  }
+  if (beforeId !== null) {
+    if (!validateQueueItemId(beforeId) || beforeId === id) {
+      return {
+        ok: false,
+        error: {
+          kind: "bad_request",
+          message:
+            beforeId === id ? "不能将队列项移动到自身之前" : `无效的 before_id: ${beforeId}`,
+        },
+      };
+    }
+  }
+  const payload: AgentQueueReorderRequest = { before_id: beforeId };
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    url,
+    "POST",
+    parseAgentQueueReorderResult,
+    {
+      body: payload,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentQueuePromoteWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  request: AgentQueuePromoteRequest = {},
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueDispatchOutcome>> {
+  let url: string;
+  try {
+    url = agentQueuePromoteUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法置顶插队参数",
+      },
+    };
+  }
+  if (request.expected_guard !== undefined && request.force) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: "expected_guard 与 force=true 不能同时使用" },
+    };
+  }
+  const payload: AgentQueuePromoteRequest = {};
+  if (request.expected_guard !== undefined) payload.expected_guard = request.expected_guard;
+  if (request.force) payload.force = true;
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    url,
+    "POST",
+    parseAgentQueueDispatchOutcome,
+    {
+      body: payload,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentQueueRequeueWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  id: number,
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueItem>> {
+  let url: string;
+  try {
+    url = agentQueueRequeueUrl(address, id);
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: err instanceof Error ? err.message : "非法重入队参数",
+      },
+    };
+  }
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    url,
+    "POST",
+    parseAgentQueueItemEnvelope,
+    {
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentQueueDrainWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  request: AgentQueueDrainRequest = {},
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentQueueDrainOutcome>> {
+  if (!validateTerminalAddress(address)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: `非法终端地址：${address}` },
+    };
+  }
+  if (request.expected_guard !== undefined && request.force) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: "expected_guard 与 force=true 不能同时使用" },
+    };
+  }
+  const payload: AgentQueueDrainRequest = {};
+  if (request.expected_guard !== undefined) payload.expected_guard = request.expected_guard;
+  if (request.force) payload.force = true;
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    agentQueueDrainUrl(address),
+    "POST",
+    parseAgentQueueDrainOutcome,
+    {
+      body: payload,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
+}
+
+export async function postAgentEventsSyncWithFetch(
+  fetcher: AgentFetch,
+  headers: Record<string, string>,
+  address: string,
+  request: AgentEventsSyncRequest = {},
+  options: {
+    signal?: AbortSignal;
+    onUnauthorized?: () => void;
+  } = {},
+): Promise<AgentResult<AgentLedgerSyncSummary>> {
+  if (!validateTerminalAddress(address)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: `非法终端地址：${address}` },
+    };
+  }
+  if (
+    request.limit !== undefined &&
+    (!Number.isInteger(request.limit) ||
+      request.limit < 1 ||
+      request.limit > MAX_LEDGER_BATCH_EVENTS)
+  ) {
+    return {
+      ok: false,
+      error: {
+        kind: "bad_request",
+        message: `sync limit 须在 1..=${MAX_LEDGER_BATCH_EVENTS} 之间`,
+      },
+    };
+  }
+  if (request.after_key !== undefined && !validateAfterKey(request.after_key)) {
+    return {
+      ok: false,
+      error: { kind: "bad_request", message: "无效的 after_key 游标" },
+    };
+  }
+  const payload: AgentEventsSyncRequest = {};
+  if (request.limit !== undefined) payload.limit = request.limit;
+  if (request.after_key !== undefined) payload.after_key = request.after_key;
+  return mutateAgentJson(
+    fetcher,
+    headers,
+    agentEventsSyncUrl(address),
+    "POST",
+    parseAgentLedgerSyncSummary,
+    {
+      body: payload,
+      signal: options.signal,
+      onUnauthorized: options.onUnauthorized,
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2698,6 +3596,642 @@ export function describeFusedEvent(
         text: k.message,
         detail: null,
       };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AR-4C Persistent Queue & Events Ledger State Machines + Helpers
+// ---------------------------------------------------------------------------
+
+export function isQueueStatusOpen(status: AgentQueueStatus): boolean {
+  return status === "queued" || status === "delivering";
+}
+
+export type AgentQueueLoadState =
+  | { kind: "idle" }
+  | {
+      kind: "loading";
+      address: string;
+      includeClosed: boolean;
+      previous: AgentQueueList | null;
+    }
+  | {
+      kind: "ready";
+      address: string;
+      includeClosed: boolean;
+      list: AgentQueueList;
+      fetchedAtMs: number;
+    }
+  | { kind: "unauthorized"; address: string; message: string }
+  | { kind: "forbidden_external"; address: string; message: string }
+  | { kind: "not_found"; address: string; message: string }
+  | {
+      kind: "error";
+      address: string;
+      includeClosed: boolean;
+      message: string;
+      previous: AgentQueueList | null;
+    };
+
+export type AgentQueueEvent =
+  | { type: "cleared" }
+  | { type: "selected"; address: string; includeClosed: boolean }
+  | {
+      type: "fetch_succeeded";
+      address: string;
+      includeClosed: boolean;
+      list: AgentQueueList;
+      nowMs: number;
+    }
+  | {
+      type: "item_upserted";
+      address: string;
+      item: AgentQueueItem;
+      nowMs: number;
+    }
+  | {
+      type: "items_replaced";
+      address: string;
+      items: AgentQueueItem[];
+      nowMs: number;
+    }
+  | {
+      type: "fetch_failed";
+      address: string;
+      includeClosed: boolean;
+      error: AgentHttpError;
+    };
+
+function previousQueueForAddress(
+  state: AgentQueueLoadState,
+  address: string,
+): AgentQueueList | null {
+  if (state.kind === "ready" && state.address === address) {
+    return state.list;
+  }
+  if (
+    (state.kind === "loading" || state.kind === "error") &&
+    state.address === address &&
+    state.previous !== null &&
+    state.previous.address === address
+  ) {
+    return state.previous;
+  }
+  return null;
+}
+
+export function reduceAgentQueue(
+  state: AgentQueueLoadState,
+  event: AgentQueueEvent,
+): AgentQueueLoadState {
+  switch (event.type) {
+    case "cleared":
+      return { kind: "idle" };
+    case "selected": {
+      if (
+        state.kind === "ready" &&
+        state.address === event.address &&
+        state.includeClosed === event.includeClosed
+      ) {
+        return state;
+      }
+      return {
+        kind: "loading",
+        address: event.address,
+        includeClosed: event.includeClosed,
+        previous: previousQueueForAddress(state, event.address),
+      };
+    }
+    case "fetch_succeeded": {
+      if (event.list.address !== event.address) {
+        return state;
+      }
+      if (
+        state.kind === "ready" &&
+        state.address === event.address &&
+        state.includeClosed === event.includeClosed &&
+        event.nowMs - state.fetchedAtMs < 15_000 &&
+        sameJsonValue(state.list, event.list)
+      ) {
+        return state;
+      }
+      return {
+        kind: "ready",
+        address: event.address,
+        includeClosed: event.includeClosed,
+        list: event.list,
+        fetchedAtMs: event.nowMs,
+      };
+    }
+    case "item_upserted": {
+      if (event.item.terminal_address !== event.address) {
+        return state;
+      }
+      const prev = previousQueueForAddress(state, event.address);
+      const includeClosed =
+        "includeClosed" in state ? state.includeClosed : false;
+      if (!prev) {
+        if (!includeClosed && !isQueueStatusOpen(event.item.status)) {
+          return state;
+        }
+        return {
+          kind: "ready",
+          address: event.address,
+          includeClosed,
+          list: {
+            address: event.address,
+            count: 1,
+            queued_count: event.item.status === "queued" ? 1 : 0,
+            items: [event.item],
+          },
+          fetchedAtMs: event.nowMs,
+        };
+      }
+      const existsIdx = prev.items.findIndex((i) => i.id === event.item.id);
+      let nextItems: AgentQueueItem[];
+      if (!includeClosed && !isQueueStatusOpen(event.item.status)) {
+        nextItems = prev.items.filter((i) => i.id !== event.item.id);
+      } else if (existsIdx >= 0) {
+        nextItems = [...prev.items];
+        nextItems[existsIdx] = event.item;
+      } else {
+        nextItems = [...prev.items, event.item];
+      }
+      return {
+        kind: "ready",
+        address: event.address,
+        includeClosed,
+        list: {
+          address: event.address,
+          count: nextItems.length,
+          queued_count: nextItems.filter((i) => i.status === "queued").length,
+          items: nextItems,
+        },
+        fetchedAtMs: event.nowMs,
+      };
+    }
+    case "items_replaced": {
+      const includeClosed =
+        "includeClosed" in state ? state.includeClosed : false;
+      const filtered = includeClosed
+        ? [...event.items]
+        : event.items.filter((i) => isQueueStatusOpen(i.status));
+      return {
+        kind: "ready",
+        address: event.address,
+        includeClosed,
+        list: {
+          address: event.address,
+          count: filtered.length,
+          queued_count: filtered.filter((i) => i.status === "queued").length,
+          items: filtered,
+        },
+        fetchedAtMs: event.nowMs,
+      };
+    }
+    case "fetch_failed": {
+      if (event.error.kind === "unauthorized") {
+        return {
+          kind: "unauthorized",
+          address: event.address,
+          message: event.error.message,
+        };
+      }
+      if (
+        event.error.kind === "forbidden_external" ||
+        event.error.kind === "forbidden_origin"
+      ) {
+        return {
+          kind: "forbidden_external",
+          address: event.address,
+          message: event.error.message,
+        };
+      }
+      if (event.error.kind === "not_found") {
+        return {
+          kind: "not_found",
+          address: event.address,
+          message: event.error.message,
+        };
+      }
+      return {
+        kind: "error",
+        address: event.address,
+        includeClosed: event.includeClosed,
+        message: event.error.message,
+        previous: previousQueueForAddress(state, event.address),
+      };
+    }
+  }
+}
+
+export function queueListFromState(
+  state: AgentQueueLoadState,
+  selectedAddress: string | null,
+): AgentQueueList | null {
+  if (selectedAddress === null) return null;
+  if (state.kind === "ready") {
+    return state.address === selectedAddress &&
+      state.list.address === selectedAddress
+      ? state.list
+      : null;
+  }
+  if (state.kind === "loading" || state.kind === "error") {
+    return state.address === selectedAddress &&
+      state.previous !== null &&
+      state.previous.address === selectedAddress
+      ? state.previous
+      : null;
+  }
+  return null;
+}
+
+export type QueueMutationOp =
+  | "dispatch"
+  | "edit"
+  | "cancel"
+  | "reorder"
+  | "promote"
+  | "requeue"
+  | "drain";
+
+export type QueueMutationState =
+  | { kind: "idle" }
+  | { kind: "submitting"; address: string; op: QueueMutationOp }
+  | {
+      kind: "succeeded";
+      address: string;
+      op: QueueMutationOp;
+      message: string;
+      atMs: number;
+    }
+  | { kind: "conflict_idempotency"; address: string; op: QueueMutationOp; message: string }
+  | {
+      kind: "conflict_guard_mismatch";
+      address: string;
+      op: QueueMutationOp;
+      expectedGuard: string | null;
+      actualGuard: string | null;
+      message: string;
+    }
+  | { kind: "conflict_state"; address: string; op: QueueMutationOp; message: string }
+  | { kind: "forbidden_readonly"; address: string; message: string }
+  | { kind: "unauthorized"; address: string; message: string }
+  | { kind: "failed"; address: string; op: QueueMutationOp; message: string };
+
+export type QueueMutationEvent =
+  | { type: "reset" }
+  | { type: "started"; address: string; op: QueueMutationOp }
+  | {
+      type: "succeeded";
+      address: string;
+      op: QueueMutationOp;
+      message: string;
+      nowMs: number;
+    }
+  | {
+      type: "failed";
+      address: string;
+      op: QueueMutationOp;
+      error: AgentHttpError;
+    };
+
+export function reduceQueueMutation(
+  _state: QueueMutationState,
+  event: QueueMutationEvent,
+): QueueMutationState {
+  switch (event.type) {
+    case "reset":
+      return { kind: "idle" };
+    case "started":
+      return { kind: "submitting", address: event.address, op: event.op };
+    case "succeeded":
+      return {
+        kind: "succeeded",
+        address: event.address,
+        op: event.op,
+        message: event.message,
+        atMs: event.nowMs,
+      };
+    case "failed": {
+      const err = event.error;
+      if (err.kind === "idempotency_conflict") {
+        return {
+          kind: "conflict_idempotency",
+          address: event.address,
+          op: event.op,
+          message: err.message,
+        };
+      }
+      if (err.kind === "guard_mismatch") {
+        return {
+          kind: "conflict_guard_mismatch",
+          address: event.address,
+          op: event.op,
+          expectedGuard: err.expectedGuard,
+          actualGuard: err.actualGuard,
+          message: err.message,
+        };
+      }
+      if (
+        err.kind === "state_conflict" ||
+        err.kind === "unobservable_selection"
+      ) {
+        return {
+          kind: "conflict_state",
+          address: event.address,
+          op: event.op,
+          message: err.message,
+        };
+      }
+      if (
+        err.kind === "forbidden_readonly" ||
+        err.kind === "forbidden_external" ||
+        err.kind === "forbidden_origin"
+      ) {
+        return {
+          kind: "forbidden_readonly",
+          address: event.address,
+          message: err.message,
+        };
+      }
+      if (err.kind === "unauthorized") {
+        return {
+          kind: "unauthorized",
+          address: event.address,
+          message: err.message,
+        };
+      }
+      return {
+        kind: "failed",
+        address: event.address,
+        op: event.op,
+        message: err.message,
+      };
+    }
+  }
+}
+
+export type EventsSyncState =
+  | { kind: "idle" }
+  | { kind: "syncing"; address: string }
+  | {
+      kind: "succeeded";
+      address: string;
+      summary: AgentLedgerSyncSummary;
+      syncedAtMs: number;
+    }
+  | { kind: "forbidden_readonly"; address: string; message: string }
+  | { kind: "unauthorized"; address: string; message: string }
+  | { kind: "failed"; address: string; message: string };
+
+export type EventsSyncEvent =
+  | { type: "reset" }
+  | { type: "started"; address: string }
+  | {
+      type: "succeeded";
+      address: string;
+      summary: AgentLedgerSyncSummary;
+      nowMs: number;
+    }
+  | { type: "failed"; address: string; error: AgentHttpError };
+
+export function reduceEventsSync(
+  _state: EventsSyncState,
+  event: EventsSyncEvent,
+): EventsSyncState {
+  switch (event.type) {
+    case "reset":
+      return { kind: "idle" };
+    case "started":
+      return { kind: "syncing", address: event.address };
+    case "succeeded":
+      return {
+        kind: "succeeded",
+        address: event.address,
+        summary: event.summary,
+        syncedAtMs: event.nowMs,
+      };
+    case "failed":
+      if (
+        event.error.kind === "forbidden_readonly" ||
+        event.error.kind === "forbidden_external" ||
+        event.error.kind === "forbidden_origin"
+      ) {
+        return {
+          kind: "forbidden_readonly",
+          address: event.address,
+          message: event.error.message,
+        };
+      }
+      if (event.error.kind === "unauthorized") {
+        return {
+          kind: "unauthorized",
+          address: event.address,
+          message: event.error.message,
+        };
+      }
+      return {
+        kind: "failed",
+        address: event.address,
+        message: event.error.message,
+      };
+  }
+}
+
+export type QueueGuardOption = "none" | "expected_guard" | "force";
+
+/** Build fail-closed `POST /api/agents/<addr>/queue` payload honoring RBAC and mode rules. */
+export function buildQueueDispatchRequest(params: {
+  mode: AgentQueueMode;
+  text: string;
+  key: string;
+  guardOption: QueueGuardOption;
+  capabilities: ActionCapabilities;
+}): { ok: true; request: AgentQueueDispatchRequest } | { ok: false; message: string } {
+  if (params.capabilities.readOnlyReason !== null) {
+    return { ok: false, message: params.capabilities.readOnlyReason };
+  }
+  if (params.mode !== "queue") {
+    if (!params.capabilities.canMutate) {
+      return {
+        ok: false,
+        message: params.capabilities.terminalExited
+          ? `终端已退出，不能以 ${params.mode} 模式即时投递（可改用 queue 持久化入队）`
+          : "终端快照尚未就绪",
+      };
+    }
+  }
+  if (params.mode === "queue" && params.guardOption !== "none") {
+    return {
+      ok: false,
+      message: "queue 模式不接受 ScreenGuard (expected_guard) 或强制发送 (force)",
+    };
+  }
+  const keyCheck = validateQueueKey(params.key);
+  if (!keyCheck.ok) {
+    return keyCheck;
+  }
+  const allowEmpty = params.mode === "interrupt";
+  if (!(allowEmpty && params.text.length === 0)) {
+    const textCheck = validateQueueText(params.text, allowEmpty);
+    if (!textCheck.ok) {
+      return textCheck;
+    }
+  }
+  const request: AgentQueueDispatchRequest = {
+    mode: params.mode,
+    key: params.key,
+  };
+  if (params.text.length > 0 || !allowEmpty) {
+    request.text = params.text;
+  }
+  if (params.guardOption === "expected_guard") {
+    if (!params.capabilities.guarded.allowed) {
+      return { ok: false, message: params.capabilities.guarded.message };
+    }
+    request.expected_guard = params.capabilities.guarded.guard;
+  } else if (params.guardOption === "force") {
+    request.force = true;
+  }
+  return { ok: true, request };
+}
+
+export function describeQueueMode(
+  mode: AgentQueueMode,
+  locale: Locale,
+): { label: string; hint: string; tone: ObservabilityBadgeTone } {
+  switch (mode) {
+    case "auto":
+      return {
+        label: "auto",
+        hint: tr(
+          locale,
+          "终端空闲且队列为空时立即发送，否则持久入队",
+          "Deliver now if idle and queue empty; otherwise enqueue persistently",
+        ),
+        tone: "info",
+      };
+    case "steer":
+      return {
+        label: "steer",
+        hint: tr(
+          locale,
+          "如代理忙碌则先中断再立即插队发送",
+          "Interrupt active turn if busy and deliver immediately",
+        ),
+        tone: "purple",
+      };
+    case "queue":
+      return {
+        label: "queue",
+        hint: tr(
+          locale,
+          "不打扰当前回合，持久化追加到队尾",
+          "Append persistently to tail without disturbing current turn",
+        ),
+        tone: "neutral",
+      };
+    case "interrupt":
+      return {
+        label: "interrupt",
+        hint: tr(
+          locale,
+          "发送终端中断信号（可选附带后续指令文本）",
+          "Send terminal interrupt (optional follow-up text)",
+        ),
+        tone: "warning",
+      };
+  }
+}
+
+export function describeQueueStatus(
+  status: AgentQueueStatus,
+  locale: Locale,
+): { label: string; tone: ObservabilityBadgeTone; live: boolean } {
+  switch (status) {
+    case "queued":
+      return { label: tr(locale, "排队中", "queued"), tone: "info", live: false };
+    case "delivering":
+      return { label: tr(locale, "投递中", "delivering"), tone: "warning", live: true };
+    case "delivered":
+      return { label: tr(locale, "已送达", "delivered"), tone: "success", live: false };
+    case "cancelled":
+      return { label: tr(locale, "已取消", "cancelled"), tone: "neutral", live: false };
+    case "failed":
+      return { label: tr(locale, "失败", "failed"), tone: "danger", live: false };
+  }
+}
+
+export interface QueueLeaseView {
+  claimedAtMs: number;
+  leaseMs: number;
+  expiresAtMs: number;
+  elapsedMs: number;
+  remainingMs: number;
+  expired: boolean;
+  label: string;
+}
+
+export function describeQueueLease(
+  item: AgentQueueItem,
+  nowMs: number,
+  locale: Locale,
+): QueueLeaseView | null {
+  if (item.status !== "delivering" || item.claimed_at_ms === null) {
+    return null;
+  }
+  const leaseMs = Math.max(1_000, item.lease_ms);
+  const elapsedMs = Math.max(0, nowMs - item.claimed_at_ms);
+  const expiresAtMs = item.claimed_at_ms + leaseMs;
+  const remainingMs = Math.max(0, expiresAtMs - nowMs);
+  const expired = remainingMs === 0;
+  return {
+    claimedAtMs: item.claimed_at_ms,
+    leaseMs,
+    expiresAtMs,
+    elapsedMs,
+    remainingMs,
+    expired,
+    label: expired
+      ? tr(
+          locale,
+          `租约已超时 (${formatDurationCompact(elapsedMs)})`,
+          `Lease expired (${formatDurationCompact(elapsedMs)})`,
+        )
+      : tr(
+          locale,
+          `租约生效中 · 剩余 ${formatDurationCompact(remainingMs)}`,
+          `Lease active · ${formatDurationCompact(remainingMs)} left`,
+        ),
+  };
+}
+
+export type ReorderDirection = "up" | "down" | "top" | "bottom";
+
+/** Compute `before_id` (`number | null`) for `POST .../queue/<id>/reorder` over open `queued` items. */
+export function computeReorderTargetBeforeId(
+  items: readonly AgentQueueItem[],
+  itemId: number,
+  direction: ReorderDirection,
+): { ok: true; beforeId: number | null } | { ok: false } {
+  const queued = items.filter((item) => item.status === "queued");
+  const idx = queued.findIndex((item) => item.id === itemId);
+  if (idx < 0 || queued.length < 2) {
+    return { ok: false };
+  }
+  switch (direction) {
+    case "top":
+      return idx === 0 ? { ok: false } : { ok: true, beforeId: queued[0].id };
+    case "up":
+      return idx === 0 ? { ok: false } : { ok: true, beforeId: queued[idx - 1].id };
+    case "down":
+      if (idx === queued.length - 1) return { ok: false };
+      return idx + 2 < queued.length
+        ? { ok: true, beforeId: queued[idx + 2].id }
+        : { ok: true, beforeId: null };
+    case "bottom":
+      return idx === queued.length - 1 ? { ok: false } : { ok: true, beforeId: null };
   }
 }
 
