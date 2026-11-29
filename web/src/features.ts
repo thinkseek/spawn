@@ -702,6 +702,20 @@ export function relationLabel(
   return inverse ? enFallback[kind].inverseLabel : enFallback[kind].label;
 }
 
+const FEATURE_KIND_ZH: Record<FeatureKind, string> = {
+  domain: "领域",
+  capability: "能力",
+  initiative: "计划",
+  slice: "切片",
+  "research-initiative": "研究计划",
+  subsystem: "子系统",
+};
+
+/** A capability kind in the reader's language (`domain` → `领域`). */
+export function featureKindLabel(kind: FeatureKind, locale: FeatureLocale): string {
+  return locale === "zh" ? FEATURE_KIND_ZH[kind] : kind;
+}
+
 /** The capabilities in one column each, planned first; an unknown state is
  * planned, so a capability never disappears from the page. */
 export function groupByState(features: Feature[]): Array<{
@@ -723,12 +737,38 @@ export function objectiveName(mission: number, objective: number | null): string
 
 /** What a mapping gap is about, in words: the objectives it names, or its
  * detail. */
-export function gapText(gap: FeatureGap, mission: number): string {
+export function gapText(gap: FeatureGap, mission: number, locale: FeatureLocale = "en"): string {
   const named = gap.objectives.map((objective) => objectiveName(mission, objective)).join(", ");
   // A gap of a capability that names no objective (a gated owner landing)
   // says what it is about in its detail, not in objective names.
   if (gap.objectives.length === 0 && gap.detail !== null) {
     if (gap.kind === "unverified" || gap.kind === "not_deployed") return gap.detail;
+  }
+  if (locale === "zh") {
+    switch (gap.kind) {
+      case "objective_missing":
+        return `映射引用了 ${named}，但 backlog 中不存在`;
+      case "not_landed":
+        return `尚未落地：${named}`;
+      case "unverified":
+        return `已落地未验证：${named}`;
+      case "verification_failed":
+        return `验证失败：${named}`;
+      case "not_deployed":
+        return `在最近一次成功部署之后才落地：${named}`;
+      case "no_deploy_record":
+        return "没有部署记录：是否上线未知";
+      case "live_not_observable":
+        return "没有部署流水线发布此源码：无法观测是否上线";
+      case "no_task":
+        return "从未分配过任务";
+      case "no_objective":
+        return "未关联任何目标";
+      case "accepted_without_landing":
+        return "绕过门禁被接受：永远不会落地";
+      default:
+        return gap.detail ?? gap.kind;
+    }
   }
   switch (gap.kind) {
     case "objective_missing":
@@ -761,9 +801,19 @@ export function gapText(gap: FeatureGap, mission: number): string {
  * `gated owner landing · <commit> · <when>`. `when` is the landing's
  * relative time, empty when it has none. An owner landing is a gated
  * `spawn mission push`, so it names no task. */
-export function landingLabel(landing: FeatureLanding, when: string): string {
+export function landingLabel(
+  landing: FeatureLanding,
+  when: string,
+  locale: FeatureLocale = "en",
+): string {
   const commit = landing.commit ? ` · ${landing.commit.slice(0, 10)}` : "";
   const at = when ? ` · ${when}` : "";
+  if (locale === "zh") {
+    if (landing.kind === "owner_landing") return `门禁内负责人落地${commit}${at}`;
+    const task = landing.task === null ? "某任务" : `任务 #${landing.task}`;
+    const solved = landing.kind === "solved_on_base" ? "已在基线上解决" : "已落地";
+    return `${solved} ${task}${commit}${at}`;
+  }
   if (landing.kind === "owner_landing") return `gated owner landing${commit}${at}`;
   const task = landing.task === null ? "a task" : `task #${landing.task}`;
   const solved = landing.kind === "solved_on_base" ? "solved on the base" : "landed";
@@ -820,8 +870,16 @@ export function newestVerification(feature: Feature): FeatureVerification | null
 }
 
 /** One line about verification: a live capability nobody verified says so. */
-export function verificationNote(feature: Feature): string {
+export function verificationNote(feature: Feature, locale: FeatureLocale = "en"): string {
   const newest = newestVerification(feature);
+  if (locale === "zh") {
+    const by = newest?.by ?? "某人";
+    if (newest === null) return feature.live ? "从未验证" : "暂无验证记录";
+    if (newest.result !== "pass") return `${by} 的验证结果：${newest.result}`;
+    if (!feature.implemented) return `最近一次通过由 ${by} 给出；另有目标尚未落地`;
+    if (!feature.verified) return `最近一次通过由 ${by} 给出；另有已落地目标未验证`;
+    return `已由 ${by} 验证`;
+  }
   if (newest === null) {
     return feature.live ? "never verified" : "no verification recorded";
   }
@@ -847,8 +905,22 @@ export function verificationNote(feature: Feature): string {
  * the evidence (an unshipped mission, or a capability that never landed)
  * `last_deploy` is the newest Spawn deploy of any source, not this
  * capability's: say what the records do support instead of "deployed". */
-export function deployNote(feature: Feature): string {
+export function deployNote(feature: Feature, locale: FeatureLocale = "en"): string {
   const deploy = feature.evidence.deploy;
+  if (locale === "zh") {
+    if (deploy !== null) {
+      const head = deploy.head ? deploy.head.slice(0, 12) : "未知版本";
+      return deploy.ok
+        ? `已部署 ${head}`
+        : `部署 ${head} 失败${deploy.reason ? `：${deploy.reason}` : ""}`;
+    }
+    if (!feature.implemented) return "未部署：尚无任何落地";
+    const kinds = new Set(feature.gaps.map((gap) => gap.kind));
+    if (kinds.has("live_not_observable")) return "没有部署流水线发布此源码：无法观测是否上线";
+    if (kinds.has("not_deployed")) return "未部署：在最近一次成功部署之后才落地";
+    if (kinds.has("no_deploy_record")) return "没有部署记录";
+    return "尚未部署";
+  }
   if (deploy !== null) {
     const head = deploy.head ? deploy.head.slice(0, 12) : "unknown";
     return deploy.ok
@@ -887,6 +959,57 @@ export function backlogExplanation(
       ? "the capabilities below come from its mapping"
       : "so the map has no capabilities to show";
   return `The mission's backlog ${backlog} could not be read: its objectives are unknown, ${capabilities}`;
+}
+
+/** How many real problems a mission raises (blocker, unreadable backlog or
+ * mapping, graph link warnings): a control-plane snapshot raises none. */
+export function missionAlertCount(
+  mission: Pick<FeatureMission, "blocker" | "backlog_error" | "mapping">,
+  graphIssueCount: number,
+): number {
+  return (
+    (mission.blocker ? 1 : 0) +
+    (mission.backlog_error ? 1 : 0) +
+    (mission.mapping.error ? 1 : 0) +
+    (graphIssueCount > 0 ? 1 : 0)
+  );
+}
+
+const BACKLOG_MODE_ZH: Record<BacklogMode, { label: string; note: string }> = {
+  local: { label: "本地 backlog", note: "从本机 backlog 目录读取目标进度" },
+  local_fallback: {
+    label: "本地备用 backlog",
+    note: "首选 backlog 不可用，已自动改用备用路径",
+  },
+  control_plane_registry: {
+    label: "控制面只读快照",
+    note: "本机没有 backlog，展示控制面能力注册表的只读快照",
+  },
+  error: { label: "backlog 读取失败", note: "backlog 无法读取，目标进度未知" },
+};
+
+const BACKLOG_MODE_EN: Record<BacklogMode, { label: string; note: string }> = {
+  local: { label: "Local backlog", note: "Objective progress read from the local backlog directory" },
+  local_fallback: {
+    label: "Local fallback backlog",
+    note: "The preferred backlog was unavailable; a fallback path is in use",
+  },
+  control_plane_registry: {
+    label: "Control-plane snapshot",
+    note: "No local backlog here: a read-only snapshot of the control plane's registry",
+  },
+  error: { label: "Backlog unreadable", note: "The backlog could not be read: objective progress is unknown" },
+};
+
+/** Where a mission's backlog came from, in a person's words. */
+export function backlogModeLabel(mode: BacklogMode | null, locale: FeatureLocale): string | null {
+  if (mode === null) return null;
+  return locale === "zh" ? BACKLOG_MODE_ZH[mode].label : BACKLOG_MODE_EN[mode].label;
+}
+
+export function backlogModeNote(mode: BacklogMode | null, locale: FeatureLocale): string | null {
+  if (mode === null) return null;
+  return locale === "zh" ? BACKLOG_MODE_ZH[mode].note : BACKLOG_MODE_EN[mode].note;
 }
 
 /** The blocker in one line. */
