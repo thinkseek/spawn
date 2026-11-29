@@ -3853,6 +3853,11 @@ begin
         -- (`up`): one record per crossing (spawn loop, crate judge_watch.rs),
         -- read from the log by the alert step, folded into no table.
         null;
+    when 'host.gc' then
+        -- One systemic auto-GC sweep audit record (`spawn_gc_sweep` /
+        -- `spawn gc --apply`), read from the log for audit, folded into no
+        -- table.
+        null;
     when 'alert.fired' then
         -- An alert's one occurrence (spawn loop, crate alerts.rs): one row
         -- per key, and a second `fired` for it is refused (also by
@@ -7180,6 +7185,16 @@ begin
         if p_record ->> 'state' = 'up'
            and jsonb_typeof(p_record -> 'failed_calls') is distinct from 'number' then
             raise exception 'a host.judge up record counts failed_calls: %', p_record;
+        end if;
+    elsif v_type = 'host.gc' then
+        if jsonb_typeof(p_record -> 'dry_run') is distinct from 'boolean'
+           or jsonb_typeof(p_record -> 'active_bridges') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'stale_shards') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'expired_queue_leases') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'deleted_queue_rows') is distinct from 'number'
+           or jsonb_typeof(p_record -> 'deleted_remote_jobs') is distinct from 'number' then
+            raise exception 'a host.gc record requires dry_run (boolean) and numeric sweep counts: %', p_record
+                using errcode = '22023';
         end if;
     elsif v_type = 'host.messages_marked' then
         if jsonb_typeof(p_record -> 'started_at_ms') is distinct from 'number' then
@@ -11149,6 +11164,72 @@ create index if not exists spawn_agent_queue_delivering
 create index if not exists spawn_agent_queue_terminal_recent
     on spawn_agent_queue (terminal_address, id desc);
 
+-- Shared helper called under the target queue item's L3 session lock by
+-- both `spawn_human_agent_queue` and `spawn_gc_sweep` to transition expired
+-- `delivering` leases to `failed` (`'delivery_lease_expired'`) and append the
+-- matching redacted `agent.queue_updated` (`action: 'lease_expired'`) event.
+create or replace function spawn_agent_queue_expire_leases(
+    p_terminal text,
+    p_item_id  bigint,
+    p_now      bigint
+) returns integer
+language plpgsql security invoker as $$
+declare
+    v_expired    spawn_agent_queue%rowtype;
+    v_source_key text;
+    v_event_kind jsonb;
+    v_count      integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    if p_terminal is null and p_item_id is null then
+        raise exception 'spawn_agent_queue_expire_leases requires terminal or item_id'
+            using errcode = '22023';
+    end if;
+
+    for v_expired in
+        with expired as (
+            update spawn_agent_queue q
+               set status = 'failed',
+                   error = 'delivery_lease_expired',
+                   claimed_at_ms = null,
+                   updated_at_ms = p_now,
+                   revision = q.revision + 1
+             where (p_terminal is null or q.terminal_address = p_terminal)
+               and (p_item_id is null or q.id = p_item_id)
+               and q.status = 'delivering'
+               and coalesce(q.claimed_at_ms, q.updated_at_ms) + q.lease_ms <= p_now
+            returning *
+        )
+        select * from expired order by id asc
+    loop
+        v_source_key := format('ar4c:q:%s:r%s:lease_expired', v_expired.id, v_expired.revision);
+        v_event_kind := jsonb_build_object(
+            'name', 'agent.queue_updated',
+            'detail', jsonb_strip_nulls(jsonb_build_object(
+                'terminal_address', v_expired.terminal_address,
+                'queue_id', v_expired.id,
+                'action', 'lease_expired',
+                'mode', v_expired.mode,
+                'status', v_expired.status,
+                'principal', v_expired.principal,
+                'managed_session_id', v_expired.managed_session_id,
+                'error', v_expired.error
+            ))
+        );
+        perform spawn_append_trusted(
+            v_expired.agent_id,
+            v_expired.session_id,
+            null,
+            'gateway',
+            v_source_key,
+            v_event_kind
+        );
+        v_count := v_count + 1;
+    end loop;
+
+    return v_count;
+end $$;
+
 -- Atomically mutates a terminal's persistent queue and appends a redacted
 -- `agent.queue_updated` ledger event under `L0 -> L3(terminal session)` locking.
 --
@@ -11183,7 +11264,6 @@ declare
     v_target_status text;
     v_pos bigint;
     v_row spawn_agent_queue%rowtype;
-    v_expired spawn_agent_queue%rowtype;
     v_before_row spawn_agent_queue%rowtype;
     v_audit_action text;
     v_audit_summary text;
@@ -11343,44 +11423,7 @@ begin
     end if;
 
     if p_op in ('enqueue', 'edit', 'reorder', 'promote', 'claim_head', 'requeue', 'cancel') then
-        for v_expired in
-            with expired as (
-                update spawn_agent_queue q
-                   set status = 'failed',
-                       error = 'delivery_lease_expired',
-                       claimed_at_ms = null,
-                       updated_at_ms = v_now,
-                       revision = q.revision + 1
-                 where q.terminal_address = p_terminal
-                   and q.status = 'delivering'
-                   and coalesce(q.claimed_at_ms, q.updated_at_ms) + q.lease_ms <= v_now
-                returning *
-            )
-            select * from expired order by id asc
-        loop
-            v_source_key := format('ar4c:q:%s:r%s:lease_expired', v_expired.id, v_expired.revision);
-            v_event_kind := jsonb_build_object(
-                'name', 'agent.queue_updated',
-                'detail', jsonb_strip_nulls(jsonb_build_object(
-                    'terminal_address', v_expired.terminal_address,
-                    'queue_id', v_expired.id,
-                    'action', 'lease_expired',
-                    'mode', v_expired.mode,
-                    'status', v_expired.status,
-                    'principal', v_expired.principal,
-                    'managed_session_id', v_expired.managed_session_id,
-                    'error', v_expired.error
-                ))
-            );
-            perform spawn_append_trusted(
-                v_expired.agent_id,
-                v_expired.session_id,
-                null,
-                'gateway',
-                v_source_key,
-                v_event_kind
-            );
-        end loop;
+        perform spawn_agent_queue_expire_leases(p_terminal, null, v_now);
     end if;
 
     if p_op = 'enqueue' then
@@ -11880,7 +11923,21 @@ begin
 end $$;
 
 do $$
+declare
+    v_role text;
 begin
+    execute format(
+        'alter function spawn_agent_queue_expire_leases(text, bigint, bigint) set search_path = %I, pg_temp',
+        current_schema()
+    );
+    execute 'revoke execute on function spawn_agent_queue_expire_leases(text, bigint, bigint) from public';
+    foreach v_role in array array['spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format(
+            'revoke execute on function spawn_agent_queue_expire_leases(text, bigint, bigint) from %I',
+            spawn_login_role(v_role)
+        );
+    end loop;
+
     execute format(
         'alter function spawn_human_agent_queue(text, text, jsonb) set search_path = %I, pg_temp',
         current_schema()
@@ -11905,5 +11962,301 @@ begin
         'grant select on spawn_agent_queue to %I',
         spawn_login_role('spawn_reader')
     );
+end
+$$;
+
+-- Systemic auto-GC (`GC-1`, issue #263): bounded, idempotent, owner-only
+-- database hygiene sweep over stale Bridge shards, expired
+-- `spawn_agent_queue` delivery leases (via `spawn_agent_queue_expire_leases`
+-- so `agent.queue_updated` / `lease_expired` ledger events stay authoritative),
+-- and bounded retention pruning of terminal operational rows in
+-- `spawn_agent_queue` and `spawn_remote_jobs`, followed by `spawn_node_sweep()`
+-- and a single `host.gc` audit record. `Bridge::end()` exclusively owns ending
+-- agent executions; SQL GC never writes `execution.ended` and never deletes
+-- rows from append-only/immutable ledgers (`spawn_events`,
+-- `spawn_session_state`, `spawn_agent_sessions`, `mission_*`, `spawn_cost_*`,
+-- `prov_*`).
+create or replace function spawn_gc_sweep(
+    p_policy jsonb default '{}'::jsonb
+) returns jsonb
+language plpgsql security definer as $$
+declare
+    v_apply                  boolean := false;
+    v_queue_retention_ms     bigint  := 1209600000;
+    v_jobs_retention_ms      bigint  := 2592000000;
+    v_max_row_deletes        integer := 10000;
+    v_key                    text;
+    v_num                    numeric;
+    v_now                    bigint;
+    v_db_oid                 oid;
+    v_active_bridges         integer := 0;
+    v_stale_shards           integer := 0;
+    v_expired_queue_leases   integer := 0;
+    v_deleted_queue_rows     integer := 0;
+    v_deleted_remote_jobs    integer := 0;
+    v_step_rows              integer := 0;
+    v_node_sweep             jsonb   := null;
+    v_audit_event_id         bigint  := null;
+    v_last_session           text    := null;
+    v_q                      record;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not run spawn_gc_sweep', session_user
+            using errcode = '42501';
+    end if;
+    perform spawn_lock_migrate_shared();
+
+    if p_policy is null or jsonb_typeof(p_policy) is distinct from 'object' then
+        raise exception 'gc policy must be a JSON object' using errcode = '22023';
+    end if;
+
+    for v_key in select k from jsonb_object_keys(p_policy) k loop
+        if v_key not in (
+            'apply', 'queue_retention_ms', 'jobs_retention_ms', 'max_row_deletes'
+        ) then
+            raise exception 'unknown gc policy key %', quote_literal(v_key)
+                using errcode = '22023';
+        end if;
+    end loop;
+
+    if p_policy ? 'apply' then
+        if jsonb_typeof(p_policy -> 'apply') is distinct from 'boolean' then
+            raise exception 'gc policy apply must be a boolean' using errcode = '22023';
+        end if;
+        v_apply := (p_policy ->> 'apply')::boolean;
+    end if;
+
+    if p_policy ? 'queue_retention_ms' then
+        if jsonb_typeof(p_policy -> 'queue_retention_ms') is distinct from 'number'
+           or coalesce(p_policy ->> 'queue_retention_ms', '') !~ '^[0-9]+$' then
+            raise exception 'queue_retention_ms must be an integer between 3600000 and 31536000000'
+                using errcode = '22023';
+        end if;
+        v_num := (p_policy ->> 'queue_retention_ms')::numeric;
+        if v_num < 3600000 or v_num > 31536000000 then
+            raise exception 'queue_retention_ms out of bounds (3600000..=31536000000)'
+                using errcode = '22023';
+        end if;
+        v_queue_retention_ms := v_num::bigint;
+    end if;
+
+    if p_policy ? 'jobs_retention_ms' then
+        if jsonb_typeof(p_policy -> 'jobs_retention_ms') is distinct from 'number'
+           or coalesce(p_policy ->> 'jobs_retention_ms', '') !~ '^[0-9]+$' then
+            raise exception 'jobs_retention_ms must be an integer between 3600000 and 31536000000'
+                using errcode = '22023';
+        end if;
+        v_num := (p_policy ->> 'jobs_retention_ms')::numeric;
+        if v_num < 3600000 or v_num > 31536000000 then
+            raise exception 'jobs_retention_ms out of bounds (3600000..=31536000000)'
+                using errcode = '22023';
+        end if;
+        v_jobs_retention_ms := v_num::bigint;
+    end if;
+
+    if p_policy ? 'max_row_deletes' then
+        if jsonb_typeof(p_policy -> 'max_row_deletes') is distinct from 'number'
+           or coalesce(p_policy ->> 'max_row_deletes', '') !~ '^[0-9]+$' then
+            raise exception 'max_row_deletes must be an integer between 1 and 100000'
+                using errcode = '22023';
+        end if;
+        v_num := (p_policy ->> 'max_row_deletes')::numeric;
+        if v_num < 1 or v_num > 100000 then
+            raise exception 'max_row_deletes out of bounds (1..=100000)'
+                using errcode = '22023';
+        end if;
+        v_max_row_deletes := v_num::integer;
+    end if;
+
+    v_now := spawn_now_ms();
+    v_db_oid := (select oid from pg_database where datname = current_database());
+
+    if v_apply then
+        -- Global L2 lock strictly precedes any L3 session locks below and prevents
+        -- concurrent sweeps from interleaving multi-session L3 acquisitions.
+        perform pg_advisory_xact_lock(1399957402, 0);
+
+        -- Step A: clean stale Bridge shards (preserving spawn_register_bridge_shard row order).
+        perform 1 from spawn_shard_topology t where t.singleton for update;
+        delete from spawn_bridge_shards s
+         where not exists (
+             select 1
+               from pg_locks l
+              where l.database = v_db_oid
+                and l.locktype = 'advisory'
+                and l.classid = 1399957338::oid
+                and l.objsubid = 2
+                and l.granted
+                and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                            then 4294967296 else 0 end)::integer = s.lock_key
+         );
+        get diagnostics v_stale_shards = row_count;
+
+        select count(*)::integer into v_active_bridges
+          from spawn_bridge_shards s
+         where exists (
+             select 1
+               from pg_locks l
+              where l.database = v_db_oid
+                and l.locktype = 'advisory'
+                and l.classid = 1399957338::oid
+                and l.objsubid = 2
+                and l.granted
+                and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                            then 4294967296 else 0 end)::integer = s.lock_key
+         );
+
+        -- Step E (run before acquiring per-agent L3 session locks so spawn_node_state -> L3
+        -- order matches spawn_node_gw_* handlers without cross-table lock inversion).
+        v_node_sweep := spawn_node_sweep();
+
+        -- Step C: reclaim expired delivering leases deterministically per session L3 lock
+        -- before Step D's SKIP LOCKED deletes so L3 never waits behind table row locks.
+        for v_q in
+            select q.id, q.session_id
+              from spawn_agent_queue q
+             where q.status = 'delivering'
+               and coalesce(q.claimed_at_ms, q.updated_at_ms) + q.lease_ms <= v_now
+             order by q.session_id, q.id
+             limit v_max_row_deletes
+        loop
+            if v_last_session is distinct from v_q.session_id then
+                perform pg_advisory_xact_lock(1399957401, hashtext(v_q.session_id));
+                v_last_session := v_q.session_id;
+            end if;
+            v_step_rows := spawn_agent_queue_expire_leases(null, v_q.id, v_now);
+            v_expired_queue_leases := v_expired_queue_leases + v_step_rows;
+        end loop;
+
+        -- Step D: bounded pruning of terminal operational tables only (run after Step C
+        -- so rows failed in Step C keep updated_at_ms = v_now and FOR UPDATE SKIP LOCKED
+        -- avoids waiting on concurrent spawn_human_agent_queue row locks).
+        with doomed_q as (
+            select q.id
+              from spawn_agent_queue q
+             where q.status in ('delivered', 'cancelled', 'failed')
+               and q.updated_at_ms < v_now - v_queue_retention_ms
+             order by q.updated_at_ms, q.id
+             limit v_max_row_deletes
+               for update skip locked
+        )
+        delete from spawn_agent_queue q
+         using doomed_q d
+         where q.id = d.id;
+        get diagnostics v_deleted_queue_rows = row_count;
+
+        with doomed_j as (
+            select j.job_id
+              from spawn_remote_jobs j
+             where j.state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
+               and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
+             order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
+             limit v_max_row_deletes
+               for update skip locked
+        )
+        delete from spawn_remote_jobs j
+         using doomed_j d
+         where j.job_id = d.job_id;
+        get diagnostics v_deleted_remote_jobs = row_count;
+
+        -- Single audit record in control log.
+        v_audit_event_id := spawn_host_record(jsonb_build_object(
+            'type', 'host.gc',
+            'dry_run', false,
+            'active_bridges', v_active_bridges,
+            'stale_shards', v_stale_shards,
+            'expired_queue_leases', v_expired_queue_leases,
+            'deleted_queue_rows', v_deleted_queue_rows,
+            'deleted_remote_jobs', v_deleted_remote_jobs,
+            'node_sweep', v_node_sweep
+        ));
+    else
+        select count(*)::integer into v_stale_shards
+          from spawn_bridge_shards s
+         where not exists (
+             select 1
+               from pg_locks l
+              where l.database = v_db_oid
+                and l.locktype = 'advisory'
+                and l.classid = 1399957338::oid
+                and l.objsubid = 2
+                and l.granted
+                and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                            then 4294967296 else 0 end)::integer = s.lock_key
+         );
+
+        select count(*)::integer into v_active_bridges
+          from spawn_bridge_shards s
+         where exists (
+             select 1
+               from pg_locks l
+              where l.database = v_db_oid
+                and l.locktype = 'advisory'
+                and l.classid = 1399957338::oid
+                and l.objsubid = 2
+                and l.granted
+                and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                            then 4294967296 else 0 end)::integer = s.lock_key
+         );
+
+        select count(*)::integer into v_expired_queue_leases
+          from (
+              select 1
+                from spawn_agent_queue q
+               where q.status = 'delivering'
+                 and coalesce(q.claimed_at_ms, q.updated_at_ms) + q.lease_ms <= v_now
+               order by q.session_id, q.id
+               limit v_max_row_deletes
+          ) cand;
+
+        select count(*)::integer into v_deleted_queue_rows
+          from (
+              select 1
+                from spawn_agent_queue q
+               where q.status in ('delivered', 'cancelled', 'failed')
+                 and q.updated_at_ms < v_now - v_queue_retention_ms
+               order by q.updated_at_ms, q.id
+               limit v_max_row_deletes
+          ) cand;
+
+        select count(*)::integer into v_deleted_remote_jobs
+          from (
+              select 1
+                from spawn_remote_jobs j
+               where j.state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
+                 and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
+               order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
+               limit v_max_row_deletes
+          ) cand;
+    end if;
+
+    return jsonb_build_object(
+        'dry_run', not v_apply,
+        'active_bridges', v_active_bridges,
+        'stale_shards', v_stale_shards,
+        'expired_queue_leases', v_expired_queue_leases,
+        'deleted_queue_rows', v_deleted_queue_rows,
+        'deleted_remote_jobs', v_deleted_remote_jobs,
+        'node_sweep', v_node_sweep,
+        'audit_event_id', v_audit_event_id
+    );
+end
+$$;
+
+do $$
+declare
+    v_role text;
+begin
+    execute format(
+        'alter function spawn_gc_sweep(jsonb) set search_path = %I, pg_temp',
+        current_schema()
+    );
+    execute 'revoke execute on function spawn_gc_sweep(jsonb) from public';
+    foreach v_role in array array['spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format(
+            'revoke execute on function spawn_gc_sweep(jsonb) from %I',
+            spawn_login_role(v_role)
+        );
+    end loop;
 end
 $$;

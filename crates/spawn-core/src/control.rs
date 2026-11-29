@@ -3,7 +3,7 @@
 //!
 //! SQL (`crates/spawn-postgres/sql/schema.sql`) is the source of truth:
 //! - [`ControlRecord`] covers every `control.recorded` `'type'` folded or
-//!   accepted by `spawn_control_apply` / `spawn_control_record` (67 variants).
+//!   accepted by `spawn_control_apply` / `spawn_control_record` (68 variants).
 //! - [`GradingRecord`] covers every `grading.recorded` `'type'` folded by
 //!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 5 variants).
 //! - Spawn's restore drills are emitted under `backup.drilled.*`; there are no
@@ -417,7 +417,7 @@ pub enum ControlRecordError {
 }
 
 // ---------------------------------------------------------------------------
-// ControlRecord payloads (67 variants)
+// ControlRecord payloads (68 variants)
 // ---------------------------------------------------------------------------
 
 /// Payload for `mission.added`.
@@ -1727,6 +1727,30 @@ pub struct HostJudgeRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Payload for `host.gc`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostGcRecord {
+    /// Whether the sweep ran in dry-run mode (always `false` on recorded sweeps).
+    pub dry_run: bool,
+    /// Number of active Bridge shards holding live advisory locks during the sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bridges: Option<u64>,
+    /// Stale `spawn_bridge_shards` rows removed.
+    pub stale_shards: u64,
+    /// Expired `spawn_agent_queue` `delivering` leases transitioned to failed.
+    pub expired_queue_leases: u64,
+    /// Terminal `spawn_agent_queue` rows deleted past retention.
+    pub deleted_queue_rows: u64,
+    /// Terminal `spawn_remote_jobs` rows deleted past retention.
+    pub deleted_remote_jobs: u64,
+    /// Optional `spawn_node_sweep()` summary JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_sweep: Option<Value>,
+    /// Forward-compatible extra JSON fields.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Payload for `host.messages_marked`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostMessagesMarkedRecord {
@@ -2331,6 +2355,8 @@ pub enum ControlRecordKind {
     HostStorageBytes,
     /// `host.judge` record.
     HostJudge,
+    /// `host.gc` record.
+    HostGc,
     /// `host.messages_marked` record.
     HostMessagesMarked,
     /// `host.loop_started` record.
@@ -2370,8 +2396,8 @@ pub enum ControlRecordKind {
 }
 
 impl ControlRecordKind {
-    /// Every `ControlRecordKind` in canonical declaration order (67 variants).
-    pub const ALL: [Self; 67] = [
+    /// Every `ControlRecordKind` in canonical declaration order (68 variants).
+    pub const ALL: [Self; 68] = [
         Self::MissionAdded,
         Self::MissionConfigured,
         Self::MissionClosed,
@@ -2421,6 +2447,7 @@ impl ControlRecordKind {
         Self::HostCoreLines,
         Self::HostStorageBytes,
         Self::HostJudge,
+        Self::HostGc,
         Self::HostMessagesMarked,
         Self::HostLoopStarted,
         Self::ExecutionInterrupted,
@@ -2493,6 +2520,7 @@ impl ControlRecordKind {
             Self::HostCoreLines => "host.core_lines",
             Self::HostStorageBytes => "host.storage_bytes",
             Self::HostJudge => "host.judge",
+            Self::HostGc => "host.gc",
             Self::HostMessagesMarked => "host.messages_marked",
             Self::HostLoopStarted => "host.loop_started",
             Self::ExecutionInterrupted => "execution.interrupted",
@@ -2684,6 +2712,9 @@ pub enum ControlRecord {
     /// `host.judge` control record.
     #[serde(rename = "host.judge")]
     HostJudge(Box<HostJudgeRecord>),
+    /// `host.gc` control record.
+    #[serde(rename = "host.gc")]
+    HostGc(Box<HostGcRecord>),
     /// `host.messages_marked` control record.
     #[serde(rename = "host.messages_marked")]
     HostMessagesMarked(HostMessagesMarkedRecord),
@@ -2811,6 +2842,7 @@ impl ControlRecord {
         "host.core_lines",
         "host.storage_bytes",
         "host.judge",
+        "host.gc",
         "host.messages_marked",
         "host.loop_started",
         "execution.interrupted",
@@ -2883,6 +2915,7 @@ impl ControlRecord {
             Self::HostCoreLines(_) => ControlRecordKind::HostCoreLines,
             Self::HostStorageBytes(_) => ControlRecordKind::HostStorageBytes,
             Self::HostJudge(_) => ControlRecordKind::HostJudge,
+            Self::HostGc(_) => ControlRecordKind::HostGc,
             Self::HostMessagesMarked(_) => ControlRecordKind::HostMessagesMarked,
             Self::HostLoopStarted(_) => ControlRecordKind::HostLoopStarted,
             Self::ExecutionInterrupted(_) => ControlRecordKind::ExecutionInterrupted,
@@ -5109,6 +5142,7 @@ mod tests {
             json!({"type": "host.core_lines", "values": {"spawn_core": 500}}),
             json!({"type": "host.storage_bytes", "sources": {"pg": {"bytes": 4096}}}),
             json!({"type": "host.judge", "judge": "jev", "state": "down", "error": "timeout", "first_failed_ms": 100}),
+            json!({"type": "host.gc", "dry_run": false, "active_bridges": 0, "stale_shards": 1, "expired_queue_leases": 0, "deleted_queue_rows": 3, "deleted_remote_jobs": 4, "node_sweep": {"waiting": 0, "fenced": 0, "lost": 0}}),
             json!({"type": "host.messages_marked", "started_at_ms": 100}),
             json!({"type": "host.loop_started", "boot_id": "boot-1", "started_at_ms": 100}),
             json!({"type": "execution.interrupted", "agent_id": "a", "session_id": "s", "execution_id": "e", "cause": "stopped", "path": "final", "attempt": 1, "evidence": {}, "due_ms": null}),

@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -239,6 +239,13 @@ fn ran(command: &mut Command, what: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+fn touch_mtime(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(SystemTime::now())
+}
+
 /// The artifact directory: content-addressed files the gateway serves, and
 /// the integrator's small caches of what it already wrote.
 #[derive(Clone, Debug)]
@@ -268,23 +275,20 @@ impl Artifacts {
     }
 
     /// Move `file` (a scratch file of this directory) into place by its
-    /// digest; an artifact already there is kept (same bytes).
+    /// digest; an artifact already there is replaced atomically so its mtime
+    /// refreshes to now on reuse.
     pub(super) fn put_file(&self, file: &Path) -> Result<Published, String> {
         let (hex, size) =
             hash_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
         let digest = Digest::parse(&format!("sha256:{hex}"))
             .map_err(|error| format!("digest: {error:?}"))?;
         let target = self.path_of(&digest);
-        if target.is_file() {
-            let _ = std::fs::remove_file(file);
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|error| format!("{}: {error}", parent.display()))?;
-            }
-            std::fs::rename(file, &target)
-                .map_err(|error| format!("{}: {error}", target.display()))?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
+        let _ = touch_mtime(file);
+        std::fs::rename(file, &target).map_err(|error| format!("{}: {error}", target.display()))?;
         Ok(Published { digest, size })
     }
 
@@ -305,13 +309,26 @@ impl Artifacts {
     }
 
     /// What a cache entry names, when its artifact is still there whole.
+    /// Refreshes the mtime of both the blob and cache entry on hit so
+    /// concurrent `spawn gc` cannot mistake a reused artifact for an orphan.
     fn cached(&self, kind: &str, key: &str) -> Option<Published> {
-        let text = std::fs::read_to_string(self.cache_path(kind, key)).ok()?;
+        let cache_path = self.cache_path(kind, key);
+        let text = std::fs::read_to_string(&cache_path).ok()?;
         let mut words = text.split_whitespace();
         let digest = Digest::parse(words.next()?).ok()?;
         let size: u64 = words.next()?.parse().ok()?;
-        let present = std::fs::metadata(self.path_of(&digest)).ok()?.len();
-        (present == size).then_some(Published { digest, size })
+        let artifact_path = self.path_of(&digest);
+        if let Err(err) = touch_mtime(&artifact_path)
+            && err.kind() == std::io::ErrorKind::NotFound
+        {
+            return None;
+        }
+        let present = std::fs::metadata(&artifact_path).ok()?.len();
+        if present != size {
+            return None;
+        }
+        let _ = touch_mtime(&cache_path);
+        Some(Published { digest, size })
     }
 
     fn remember(&self, kind: &str, key: &str, published: &Published) {
@@ -4026,5 +4043,59 @@ pub(super) mod tests {
         assert!(warnings[0].contains(NODE_V1_LOST_SECS_ENV));
         assert!(warnings[1].contains(NODE_LEASE_TTL_SECS_ENV));
         assert!(warnings[2].contains(NODE_LEASE_GRACE_SECS_ENV));
+    }
+
+    #[test]
+    fn put_file_and_cached_refresh_mtime_on_reuse() {
+        let dir = Scratch::new("mtime-reuse");
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let stale = SystemTime::now() - Duration::from_hours(240);
+
+        let scratch_1 = artifacts.scratch("first").expect("scratch 1");
+        std::fs::write(&scratch_1, b"reused-artifact-bytes").expect("write scratch 1");
+        let pub_1 = artifacts.put_file(&scratch_1).expect("put_file 1");
+        let blob_path = artifacts.path_of(&pub_1.digest);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&blob_path)
+            .expect("open blob")
+            .set_modified(stale)
+            .expect("backdate blob");
+
+        let scratch_2 = artifacts.scratch("second").expect("scratch 2");
+        std::fs::write(&scratch_2, b"reused-artifact-bytes").expect("write scratch 2");
+        let pub_2 = artifacts.put_file(&scratch_2).expect("put_file 2");
+        assert_eq!(pub_1, pub_2);
+        let after_put = std::fs::metadata(&blob_path)
+            .expect("blob meta")
+            .modified()
+            .expect("mtime");
+        assert!(
+            after_put > stale + Duration::from_hours(24),
+            "put_file must refresh existing blob mtime on reuse"
+        );
+
+        artifacts.remember("baseline", "b-reuse", &pub_1);
+        let cache_entry = artifacts.cache_path("baseline", "b-reuse");
+        for path in [&blob_path, &cache_entry] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open for stale")
+                .set_modified(stale)
+                .expect("backdate");
+        }
+        assert_eq!(artifacts.cached("baseline", "b-reuse"), Some(pub_1));
+        for path in [&blob_path, &cache_entry] {
+            let mtime = std::fs::metadata(path)
+                .expect("meta after cached")
+                .modified()
+                .expect("mtime");
+            assert!(
+                mtime > stale + Duration::from_hours(24),
+                "cached() must refresh mtime on {}",
+                path.display()
+            );
+        }
     }
 }
