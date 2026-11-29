@@ -141,6 +141,7 @@ const MORE_USAGE: &str = concat!(
      spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]\n       \
      spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]\n       \
      spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]\n       \
+     spawn storage disks [--json]\n       \
      spawn ack <command id> done|declined [<why>]\n       \
      spawn mask --values <file>\n       \
      spawn mask-hook --values <file>\n       \
@@ -324,7 +325,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "storage",
         aliases: &[],
-        usage: &[storage::USAGE],
+        usage: &[storage::USAGE, disk::USAGE],
         run: storage::command,
     },
     Command {
@@ -1000,6 +1001,7 @@ mod tests {
             "spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]",
             "spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]",
             "spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]",
+            "spawn storage disks [--json]",
         ] {
             assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");
         }

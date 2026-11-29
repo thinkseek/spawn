@@ -263,32 +263,51 @@ test("taskGradingSummary suppresses plain unrouted historical l2 tasks while sho
   assert.equal(reworkedSameTier?.qualityRejections, 1);
 });
 
-test("GradingView keeps Episode Replay status badges and counters wrapping cleanly without single-row header overflow", () => {
+test("GradingView declutters Episode Replay diagnostics into collapsible disclosure without header overflow", () => {
   const view = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
   const tierBlock = view.slice(view.indexOf("function TierSection("), view.indexOf("function PresetRow("));
   assert.ok(tierBlock.includes("flex-wrap items-center gap-2"), "TierSection header wraps preset badge");
 
-  const episodeSection = view.slice(view.indexOf("function EpisodesTimelineSection("));
+  const episodeSection = view.slice(view.indexOf("function EpisodesTimelineSection("), view.indexOf("function EpisodeRow("));
   const cardHeaderSlice = episodeSection.slice(
     episodeSection.indexOf("<CardHeader"),
     episodeSection.indexOf("{error && !data", episodeSection.indexOf("<CardHeader")),
   );
   assert.ok(
-    !cardHeaderSlice.includes("parity drift") && !cardHeaderSlice.includes("compat skip"),
-    "EpisodesTimelineSection CardHeader keeps parity drift / compat skip badges out of the title bar",
+    !cardHeaderSlice.includes("parity drift") &&
+      !cardHeaderSlice.includes("compat skip") &&
+      !cardHeaderSlice.includes("review_sync_points") &&
+      !cardHeaderSlice.includes("gate_verdicts"),
+    "EpisodesTimelineSection CardHeader omits parity drift, compat skip, and review/gate noise",
   );
   assert.ok(
     cardHeaderSlice.includes("flex-wrap"),
     "EpisodesTimelineSection CardHeader meta wraps cleanly",
   );
 
-  const badgeBarStart = episodeSection.indexOf("parity drift");
-  const badgeBarEnd = episodeSection.indexOf("rework {data.summary.total_rework}", badgeBarStart);
-  assert.ok(badgeBarStart > 0 && badgeBarEnd > badgeBarStart, "summary badge bar located");
-  const badgeBarRegion = episodeSection.slice(Math.max(0, badgeBarStart - 300), badgeBarEnd + 120);
-  assert.ok(badgeBarRegion.includes("flex min-w-0 flex-wrap"), "summary badge bar wraps cleanly");
-  assert.ok(badgeBarRegion.includes("compat skip"), "compat skip badge lives inside wrapping summary bar");
-  assert.ok(badgeBarRegion.includes("in flight"), "in flight badge lives inside wrapping summary bar");
+  const badgeBarStart = episodeSection.indexOf("data.summary.landed");
+  const badgeBarEnd = episodeSection.indexOf("data.summary.total_reroutes", badgeBarStart);
+  assert.ok(badgeBarStart > 0 && badgeBarEnd > badgeBarStart, "operator outcome badge bar located");
+  const badgeBarRegion = episodeSection.slice(Math.max(0, badgeBarStart - 220), badgeBarEnd + 160);
+  assert.ok(badgeBarRegion.includes("flex min-w-0 flex-wrap"), "operator badge bar wraps cleanly");
+  for (const metric of ["landed", "accepted", "in flight", "rework", "reroutes"]) {
+    assert.ok(badgeBarRegion.includes(metric), `operator badge bar shows ${metric}`);
+  }
+  assert.ok(
+    !badgeBarRegion.includes("parity drift") && !badgeBarRegion.includes("compat skip"),
+    "parity drift and compat skip are kept out of top operator outcome badges",
+  );
+
+  assert.ok(
+    episodeSection.includes("const [diagOpen, setDiagOpen] = useState(false)") &&
+      episodeSection.includes("aria-expanded={diagOpen}"),
+    "Replay diagnostics live inside a collapsed-by-default disclosure toggle",
+  );
+  const diagSlice = episodeSection.slice(episodeSection.indexOf("aria-expanded={diagOpen}"));
+  assert.ok(
+    diagSlice.includes("parity drift") && diagSlice.includes("compat skip"),
+    "parity drift and compat skip live inside collapsible Replay diagnostics",
+  );
 
   const episodeRowSlice = view.slice(view.indexOf("function EpisodeRow("));
   assert.ok(
