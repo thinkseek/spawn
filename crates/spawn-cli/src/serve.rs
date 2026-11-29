@@ -116,7 +116,10 @@
 //! fleet in one small answer with a bounded Markdown block. `GET
 //! /api/stream` ([`stream`]) is the log as Server-Sent Events, on slots of
 //! its own beside [`MAX_IN_FLIGHT`], fed by one `LISTEN spawn_events`
-//! listener, with `Last-Event-ID` / `?after=` catch-up. Each node
+//! listener, with `Last-Event-ID` / `?after=` catch-up. `serve` accepts
+//! its clients itself and relays them to tiny_http through one thread
+//! ([`transport`]), so a stream's deadline ends its connection, and a
+//! client's address is its own socket's. Each node
 //! of `/api/nodes` carries its `power` and the low-battery soft drain
 //! (`low_battery_drain`, `effective_drained`, `schedulable`).
 //!
@@ -171,6 +174,7 @@ mod prov;
 mod pwa;
 mod storage;
 mod stream;
+mod transport;
 
 use auth_token::AuthPrincipal;
 
@@ -184,7 +188,7 @@ use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
 use spawn_core::event::{GlobalPosition, SessionSeq};
 use spawn_core::id::{IdempotencyKey, SessionId};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response};
 
 use spawn_core::id::{TerminalName, WorkspaceId};
 use spawn_core::port::TerminalHost;
@@ -326,36 +330,24 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     )?;
     drop(owner_url);
     let open = open_networks(env_value("SPAWN_SERVE_OPEN_NETWORKS").as_deref())?;
-    let server = Server::http(&address).map_err(|error| format!("listen {address}: {error}"))?;
-    let guard = match (&token, open.is_empty()) {
-        (None, _) => "none".to_string(),
-        (Some(_), true) => "token".to_string(),
-        (Some(_), false) => format!(
-            "token, none from {}",
-            open.iter()
-                .map(Network::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
+    let server = transport::BoundServer::bind(&address)
+        .map_err(|error| format!("listen {address}: {error}"))?;
+    let guard = guard_words(token.is_some(), &open);
     // The bound address, not the requested one: with port 0 the kernel picks.
     println!(
         "serve: http://{} web {} auth {guard} pools reads={} writes={} events={}",
-        server.server_addr(),
+        server.address(),
         web.display(),
         pool_config.reads,
         pool_config.writes,
         pool_config.events,
     );
-    let port = server.server_addr().to_ip().map(|address| address.port());
-    let hosts = port
-        .map(|port| server_hosts(&address, port))
-        .unwrap_or_default();
-    let shared = Arc::new(Shared {
+    let port = server.address().port();
+    let settings = Shared {
         web,
         token,
-        port,
-        hosts,
+        port: Some(port),
+        hosts: server_hosts(&address, port),
         open,
         pools: Ok(pools),
         agent_socket: crate::config::herdr_discovery_env().hc_socket,
@@ -364,14 +356,12 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         device_cache: Arc::new(device_auth::DeviceAuthCache::new()),
         #[cfg(test)]
         test_devices: None,
-    });
+        peers: server.peers(),
+    };
     // Listen again on the bound address, so a client's port stays right.
-    let bound = server
-        .server_addr()
-        .to_ip()
-        .map_or_else(|| address.clone(), |address| address.to_string());
+    let bound = server.address().to_string();
     let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
-    let warm_pools = shared.pools.as_ref().ok().and_then(Clone::clone);
+    let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
     std::thread::spawn(move || {
         let text = match warm_pools {
             Some(pools) => run_with_reader_pool_status(
@@ -386,14 +376,60 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         println!("serve: {text}");
     });
     keep_listening(
-        server,
+        Listening::over(server, &settings),
         &bound,
-        |server| {
-            serve_requests_with_queue(server, &shared, MAX_IN_FLIGHT, MAX_REQUEST_QUEUE, &streams)
+        |listening| {
+            serve_requests_with_queue(
+                &listening.server,
+                &listening.shared,
+                MAX_IN_FLIGHT,
+                MAX_REQUEST_QUEUE,
+                &streams,
+            )
         },
-        |address| Server::http(address).map_err(|error| error.to_string()),
+        |address| {
+            transport::BoundServer::bind(address).map(|server| Listening::over(server, &settings))
+        },
         listen_again_pause,
     )
+}
+
+/// One listener and what its requests' handlers read. The clients are the
+/// listener's own ([`transport::PeerTable`]): a request still held when the
+/// listener stopped finds no client in the table of the one that listens
+/// again, and none in its own, which is emptied as it stops.
+struct Listening {
+    server: transport::BoundServer,
+    shared: Arc<Shared>,
+}
+
+impl Listening {
+    /// `server` with `settings`, but for the clients, which are `server`'s.
+    fn over(server: transport::BoundServer, settings: &Shared) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                peers: server.peers(),
+                ..settings.clone()
+            }),
+            server,
+        }
+    }
+}
+
+/// What guards the API, as `serve` says it when it starts: the token (if
+/// one is set) and the networks that read without it.
+fn guard_words(token: bool, open: &[Network]) -> String {
+    match (token, open.is_empty()) {
+        (false, _) => "none".to_string(),
+        (true, true) => "token".to_string(),
+        (true, false) => format!(
+            "token, none from {}",
+            open.iter()
+                .map(Network::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// Serve from `listener` and, each time it stops, listen again on
@@ -473,6 +509,7 @@ const MAX_REQUEST_QUEUE: usize = 1024;
 pub(super) const STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What every request's handler reads.
+#[derive(Clone)]
 struct Shared {
     web: PathBuf,
     token: Option<String>,
@@ -496,9 +533,19 @@ struct Shared {
     /// In-memory device store double used by HTTP unit/integration tests in `serve.rs`.
     #[cfg(test)]
     test_devices: Option<Arc<device_auth::TestDeviceStore>>,
+    /// Whose request each is: tiny_http sees the front door's loopback
+    /// bridge, never the client ([`transport`]).
+    peers: Arc<transport::PeerTable>,
 }
 
 impl Shared {
+    /// The address of the client `request` came from: its own socket's,
+    /// never the front door's bridge. None for a request that did not come
+    /// through the front door, or whose listener has stopped.
+    fn peer(&self, request: &Request) -> Option<SocketAddr> {
+        self.peers.client(request).map(|client| client.peer)
+    }
+
     #[cfg(test)]
     fn pools_from_owner(owner_url: Option<String>) -> Result<Option<Arc<ipc::ServePools>>, String> {
         let Some(url) = owner_url else {
@@ -637,7 +684,7 @@ struct RequestQueue {
 
 #[cfg(test)]
 fn serve_requests(
-    server: &Server,
+    server: &transport::BoundServer,
     shared: &Arc<Shared>,
     slots: &Arc<Slots>,
     streams: &Arc<Slots>,
@@ -697,7 +744,7 @@ fn spawn_request_worker(
 /// `streams` slots, while regular requests run on `workers` fixed worker threads
 /// fed by a bounded queue of capacity `queue_cap` (answering 503 past it).
 fn serve_requests_with_queue(
-    server: &Server,
+    server: &transport::BoundServer,
     shared: &Arc<Shared>,
     workers: usize,
     queue_cap: usize,
@@ -732,7 +779,7 @@ fn serve_requests_with_queue(
             }
         };
         if stream::is_stream(&request) {
-            let taken = Slots::take_from(streams, request.remote_addr().map(SocketAddr::ip));
+            let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
                 let busy = json_response(
                     503,
@@ -1414,7 +1461,7 @@ fn access(
     let host = header(request, "Host");
     let origin = header(request, "Origin");
     let named = tokenless_request(host, origin, &shared.hosts);
-    let peer = request.remote_addr().copied();
+    let peer = shared.peer(request);
     let presented = presented_token(request, query);
     let cookie_token = device_auth::extract_device_cookie(request);
     let Some(master) = shared.token.as_deref() else {
@@ -1788,6 +1835,17 @@ fn handle_api_request(
 }
 
 fn handle(request: Request, shared: &Shared) -> Result<(), String> {
+    // A request with no client did not come through this server's listener
+    // (a process on this machine that reached tiny_http's loopback port
+    // itself, [`transport`]): nothing is served to it.
+    if shared.peers.client(&request).is_none() {
+        return request
+            .respond(json_response(
+                403,
+                &json!({ "error": "forbidden: not through this server's listener" }),
+            ))
+            .map_err(|error| error.to_string());
+    }
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
         Some((path, query)) => (path, query),
@@ -2725,8 +2783,7 @@ fn authorize_mutation_request(
                     format!("forbidden: {what} without the token needs this page's own Origin"),
                 ));
             }
-            if shared.token.is_none() && !owners_client(request.remote_addr().copied(), shared.port)
-            {
+            if shared.token.is_none() && !owners_client(shared.peer(request), shared.port) {
                 return Err((
                     403,
                     "forbidden: with no SPAWN_SERVE_TOKEN set, only the owner's own client on this \
@@ -6686,6 +6743,7 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use serde_json::json;
 
+    use super::transport::BoundServer;
     use super::{
         Arc, BAD_REQUEST, DEFAULT_LIMIT, FeatureAssociateRefusal, LogStart, MAX_IN_FLIGHT,
         MAX_INPUT_BODY, MAX_INPUT_TEXT, MAX_LIMIT, ProcSocket, Shared, Slots, access_token,
@@ -9360,8 +9418,8 @@ mod tests {
         raw: &str,
     ) -> Answer {
         use std::io::{Read, Write};
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
         let shared = Shared {
             web: std::env::temp_dir(),
             token: token.map(str::to_string),
@@ -9374,6 +9432,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         };
         let worker = std::thread::spawn(move || {
             let request = server.recv().expect("request");
@@ -9443,8 +9502,8 @@ mod tests {
         let web = std::env::temp_dir().join(format!("spawn-serve-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&web).expect("web");
         std::fs::write(web.join("big.bin"), vec![0u8; 64 << 20]).expect("big file");
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
         let shared = Arc::new(Shared {
             web: web.clone(),
             token: None,
@@ -9457,6 +9516,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         });
         let slots = Slots::new(limit);
         let streams = Slots::new(stream::SSE_SLOTS);
@@ -9527,9 +9587,9 @@ mod tests {
         let web = std::env::temp_dir().join(format!("spawn-serve-again-{}", std::process::id()));
         std::fs::create_dir_all(&web).expect("web");
         std::fs::write(web.join("index.html"), "<!doctype html>\n").expect("index");
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
-        let shared = Arc::new(Shared {
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
+        let settings = Shared {
             web: web.clone(),
             token: None,
             port: Some(port),
@@ -9541,7 +9601,8 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
-        });
+            peers: server.peers(),
+        };
         let address = format!("127.0.0.1:{port}");
         let slots = Slots::new(4);
         let streams = Slots::new(stream::SSE_SLOTS);
@@ -9551,20 +9612,19 @@ mod tests {
         let (bound, listening) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             keep_listening(
-                server,
+                super::Listening::over(server, &settings),
                 &address,
-                |server| {
+                |listening: &super::Listening| {
                     if std::mem::take(&mut first) {
                         // As a failed accept ends tiny_http's accept thread.
                         return std::io::Error::other("test: the accept thread stopped");
                     }
-                    serve_requests(server, &shared, &slots, &streams)
+                    serve_requests(&listening.server, &listening.shared, &slots, &streams)
                 },
                 |address| {
-                    let server =
-                        tiny_http::Server::http(address).map_err(|error| error.to_string())?;
+                    let server = BoundServer::bind(address)?;
                     bound.send(()).ok();
-                    Ok(server)
+                    Ok(super::Listening::over(server, &settings))
                 },
                 |_stops| std::time::Duration::from_millis(50),
             )
@@ -10369,8 +10429,8 @@ mod tests {
 
     /// A server with the read guard of `token` on these slots: its port.
     fn serving_on(token: Option<&'static str>, slots: Arc<Slots>, streams: Arc<Slots>) -> u16 {
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
         let shared = Arc::new(Shared {
             web: std::env::temp_dir(),
             token: token.map(str::to_string),
@@ -10383,6 +10443,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         });
         std::thread::spawn(move || serve_requests(&server, &shared, &slots, &streams));
         port
@@ -12109,8 +12170,8 @@ mod tests {
 
     fn send_storage_test_http(reader_url: &str, raw_req: &str) -> Answer {
         use std::io::{Read, Write};
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
         let shared = Shared {
             web: std::env::temp_dir(),
             token: None,
@@ -12123,6 +12184,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         };
         let url_for_worker = reader_url.to_string();
         let worker = std::thread::spawn(move || {
@@ -12452,8 +12514,8 @@ mod tests {
                 .expect("serve pools")
                 .expect("configured pools");
 
-            let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
-            let port = server.server_addr().to_ip().expect("ip").port();
+            let server = Arc::new(BoundServer::bind("127.0.0.1:0").expect("listen"));
+            let port = server.address().port();
             let shared = Arc::new(Shared {
                 web: std::env::temp_dir(),
                 token: Some("stress-secret".to_string()),
@@ -12466,6 +12528,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
             let server_for_loop = Arc::clone(&server);
@@ -12586,8 +12649,8 @@ mod tests {
             let pools = super::ipc::ServePools::from_serve_env(Some(owner), None, config)
                 .expect("pools")
                 .expect("configured");
-            let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
-            let port = server.server_addr().to_ip().expect("ip").port();
+            let server = Arc::new(BoundServer::bind("127.0.0.1:0").expect("listen"));
+            let port = server.address().port();
             let shared = Arc::new(Shared {
                 web: std::env::temp_dir(),
                 token: Some("reads-one-secret".to_string()),
@@ -12600,6 +12663,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: None,
+                peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
             let server_for_loop = Arc::clone(&server);
@@ -12990,8 +13054,8 @@ mod tests {
         let pools = super::ipc::ServePools::from_serve_env(Some(owner), None, config)
             .expect("pools")
             .expect("configured");
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = Arc::new(BoundServer::bind("127.0.0.1:0").expect("listen"));
+        let port = server.address().port();
         let shared = Arc::new(Shared {
             web: std::env::temp_dir(),
             token: Some(master.to_string()),
@@ -13004,6 +13068,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         });
         let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
         let server_for_loop = Arc::clone(&server);
@@ -14444,8 +14509,8 @@ mod tests {
         pools: Option<Arc<super::ipc::ServePools>>,
     ) -> Answer {
         use std::io::{Read, Write};
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let port = server.address().port();
         let shared = Shared {
             web: std::env::temp_dir(),
             token: token.map(str::to_string),
@@ -14458,6 +14523,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
+            peers: server.peers(),
         };
         let raw_req = raw.replace("PORT", &port.to_string());
         let client_handle = std::thread::spawn(move || {
@@ -15333,15 +15399,15 @@ mod tests {
     /// A server over `devices` as its device store (`None`: it has no store
     /// to ask), no database behind it, and the admin token `master-secret`.
     struct DeviceAuthServer {
-        server: Arc<tiny_http::Server>,
+        server: Arc<BoundServer>,
         port: u16,
         serving: Option<std::thread::JoinHandle<()>>,
     }
 
     impl DeviceAuthServer {
         fn start(devices: Option<Arc<super::device_auth::TestDeviceStore>>) -> Self {
-            let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
-            let port = server.server_addr().to_ip().expect("ip").port();
+            let server = Arc::new(BoundServer::bind("127.0.0.1:0").expect("listen"));
+            let port = server.address().port();
             let shared = Arc::new(Shared {
                 web: std::env::temp_dir(),
                 token: Some("master-secret".to_string()),
@@ -15354,6 +15420,7 @@ mod tests {
                 herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
                 device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
                 test_devices: devices,
+                peers: server.peers(),
             });
             let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
             let srv_loop = Arc::clone(&server);
@@ -15431,6 +15498,92 @@ mod tests {
             head.contains("Max-Age=0"),
             "logout must clear cookie: {head}"
         );
+    }
+
+    /// Round 3, over HTTP: what a client sends in `Forwarded` or
+    /// `X-Forwarded-Proto` in front of the proxy's own HTTPS marker does
+    /// not hide it. The request is HTTPS: a cookie-backed write from the
+    /// same host's `http://` page is refused, the `https://` page's passes,
+    /// and the device cookie is set and cleared `Secure`. With nothing
+    /// forwarded it is plain HTTP, as before.
+    #[test]
+    fn what_a_client_forwards_cannot_hide_the_proxys_https() {
+        let serving =
+            DeviceAuthServer::start(Some(Arc::new(super::device_auth::TestDeviceStore::new())));
+        let port = serving.port;
+        let (_, op_tok) = bind_operator_device_and_check_cookie(port);
+        let probe_body = r#"{"probe":true}"#;
+        let write_from = |origin: &str, forwarded: &str| -> u16 {
+            send_raw_http(
+                port,
+                &format!(
+                    "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: {origin}\r\n{forwarded}Cookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                    probe_body.len()
+                ),
+            )
+            .0
+        };
+        let cookies = |forwarded: &str| -> (String, String) {
+            let (st, bound, _) = send_raw_http(
+                port,
+                &format!(
+                    "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n{forwarded}Authorization: Bearer {op_tok}\r\nConnection: close\r\n\r\n"
+                ),
+            );
+            assert_eq!(st, 200, "{bound}");
+            let (st, cleared, _) = send_raw_http(
+                port,
+                &format!(
+                    "POST /api/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n{forwarded}Connection: close\r\n\r\n"
+                ),
+            );
+            assert_eq!(st, 200, "{cleared}");
+            let set_cookie = |head: &str| {
+                head.lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+                    .unwrap_or_else(|| panic!("no Set-Cookie: {head}"))
+                    .to_string()
+            };
+            (set_cookie(&bound), set_cookie(&cleared))
+        };
+        for forwarded in [
+            // The client's text and the proxy's on one line, and on two.
+            "Forwarded: for=\"unclosed, proto=https\r\n",
+            "Forwarded: for=\"unclosed\r\nForwarded: proto=https\r\n",
+            "Forwarded: for=\"dangling\\\r\nForwarded: proto=https\r\n",
+            "X-Forwarded-Proto: http, https\r\n",
+            "X-Forwarded-Proto: http\r\nX-Forwarded-Proto: https\r\n",
+            "X-Forwarded-Proto: http\r\nForwarded: for=1.2.3.4;proto=https\r\n",
+            "X-Forwarded-Proto: wss\r\n",
+        ] {
+            assert_eq!(
+                write_from("http://127.0.0.1:PORT", forwarded),
+                403,
+                "an http Origin over {forwarded:?}"
+            );
+            let passed = write_from("https://127.0.0.1:PORT", forwarded);
+            assert!(
+                passed != 401 && passed != 403,
+                "the https Origin over {forwarded:?}: {passed}"
+            );
+            let (bound, cleared) = cookies(forwarded);
+            assert!(bound.ends_with("; Secure"), "{forwarded:?}: {bound}");
+            assert!(cleared.ends_with("; Secure"), "{forwarded:?}: {cleared}");
+        }
+        for plain in [
+            "",
+            "X-Forwarded-Proto: http\r\n",
+            "Forwarded: for=1.2.3.4\r\n",
+        ] {
+            let passed = write_from("http://127.0.0.1:PORT", plain);
+            assert!(
+                passed != 401 && passed != 403,
+                "the page's own http Origin over plain HTTP ({plain:?}): {passed}"
+            );
+            let (bound, cleared) = cookies(plain);
+            assert!(!bound.contains("Secure"), "{plain:?}: {bound}");
+            assert!(!cleared.contains("Secure"), "{plain:?}: {cleared}");
+        }
     }
 
     /// `GET /api/stream` as the device of `credential` (a request header
