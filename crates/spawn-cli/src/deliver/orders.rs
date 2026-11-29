@@ -160,7 +160,7 @@ fn delivery(
 /// pass decided with: the earliest retry that is not due yet
 /// ([`Attempts::Retry`]), a cancelled resident's notice after its wait
 /// ([`cancel_order`]), or a report note refused before typing
-/// ([`note_retry`]). On this host's clock, the one those waits are compared
+/// ([`note_retry`](super::unfinished_note::note_retry)). On this host's clock, the one those waits are compared
 /// against. `None`: nothing here waits for a clock.
 pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> {
     let facts: BTreeMap<&str, &Facts> = rows
@@ -247,7 +247,7 @@ pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
 
 /// Delivery orders for the current facts: a task's delivery, its retry
 /// once due ([`attempts`]), or the one more attempt a deploy gives a spent
-/// delivery ([`moved_attempt`]) unless it is re-issued now ([`reissues`]).
+/// delivery ([`moved_attempt`]) unless it is re-issued now ([`reissues`](super::attempts::reissues)).
 pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
     let facts: BTreeMap<&str, &Facts> = rows
         .iter()

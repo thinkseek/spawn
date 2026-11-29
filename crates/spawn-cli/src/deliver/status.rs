@@ -11,7 +11,7 @@ use super::waits::not_ready_streak_diagnostic;
 use super::work::{Work, duplicate_in_flight};
 use crate::dispatch::Facts;
 
-/// Why a delivery due now is not sent, if it is held: what [`delivery`]
+/// Why a delivery due now is not sent, if it is held: what `orders::delivery`
 /// waits for on the worker. `settled`: as there.
 fn held(task: &TaskRow, found: Option<&Facts>, settled: bool) -> Option<String> {
     let facts = found?;
@@ -58,10 +58,10 @@ fn held(task: &TaskRow, found: Option<&Facts>, settled: bool) -> Option<String> 
 }
 
 /// What delivery did and does about one waiting task, for its stall
-/// ([`crate::dispatch`]'s `stall`).
+/// ([`crate::dispatch`](mod@crate::dispatch)'s `stall`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeliveryStatus {
-    /// Its retries are spent: it is re-issued, or [`Why::DeliveryFailed`]
+    /// Its retries are spent: it is re-issued, or [`Why::DeliveryFailed`](crate::dispatch::Why::DeliveryFailed)
     /// was its escalation.
     pub(crate) given_up: bool,
     /// Every attempt with its key and outcome (a failed one with its

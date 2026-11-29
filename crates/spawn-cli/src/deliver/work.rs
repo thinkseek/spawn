@@ -60,7 +60,7 @@ fn load_table<T: serde::de::DeserializeOwned>(
 }
 
 /// Refuses a row its query never yields, so no reading of one is a
-/// guess: a task's [`Predecessor`] fields that do not read as one
+/// guess: a task's [`Predecessor`](super::rows::Predecessor) fields that do not read as one
 /// ([`TaskRow::predecessor`]), and a reassign named by half
 /// (`reassigned_as` and `reassigned_to_session` are one row's id and
 /// session, `DELIVERY_TASKS` and `CANCELLED_DELIVERIES` alike).

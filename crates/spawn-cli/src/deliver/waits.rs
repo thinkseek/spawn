@@ -7,7 +7,7 @@ use super::prompts::one_line;
 use crate::dispatch::Sent;
 
 /// Retries of a failed delivery, after the first attempt; a failed Stop
-/// gets as many ([`crate::dispatch`]'s stop pursuit).
+/// gets as many ([`crate::dispatch`](mod@crate::dispatch)'s stop pursuit).
 pub(crate) const DELIVERY_RETRIES: usize = 3;
 
 /// Wait before the first counted retry of a delivery (the default of

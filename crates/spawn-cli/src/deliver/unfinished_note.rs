@@ -136,7 +136,7 @@ pub(super) fn refuse_unfinished(
 /// The key of the next attempt of the note `key` when its last attempt was
 /// refused before anything was typed (the pane not ready: the screen settles
 /// at the prompt after the turn's end reached the log) and
-/// [`NOT_READY_RETRY_MS`] has passed since: `<key>-retry-<n>`, at most
+/// [`NOT_READY_RETRY_MS`](super::waits::NOT_READY_RETRY_MS) has passed since: `<key>-retry-<n>`, at most
 /// [`NOT_READY_FREE`] times. None when the note reached the worker or may
 /// have, is in flight, or its tries are spent.
 pub(super) fn note_retry(key: &str, facts: &Facts, waits: &Waits, now_ms: i64) -> Option<String> {
