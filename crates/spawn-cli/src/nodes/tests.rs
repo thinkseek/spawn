@@ -157,11 +157,11 @@ fn names_and_ssh_destinations_are_what_ssh_reads_as_a_destination_only() {
 
 #[test]
 fn the_lost_bound_is_whole_seconds_from_thirty_and_a_bad_one_is_said() {
-    assert_eq!(lost_ms(None), (60_000, None));
-    assert_eq!(lost_ms(Some("30")), (30_000, None));
-    for bad in ["0", "29", "1.5", "-60", "x", "86401"] {
+    assert_eq!(lost_ms(None), (30_000, None));
+    assert_eq!(lost_ms(Some("10")), (10_000, None));
+    for bad in ["0", "9", "1.5", "-60", "x", "86401"] {
         let (ms, warning) = lost_ms(Some(bad));
-        assert_eq!(ms, 60_000, "{bad}");
+        assert_eq!(ms, 30_000, "{bad}");
         assert!(warning.expect("said").contains("SPAWN_NODE_LOST_SECS"));
     }
 }

@@ -49,7 +49,7 @@ To guarantee dashboard read storms or SSE catch-ups never starve node heartbeats
 | --- | --- | --- |
 | `reads` | **`16`** | All 33 canonical `GET /api/*` routes + out-of-table read-only `GET\|HEAD /api/features/truth` and `/api/episodes` + `GET /ipc/v1/hello` (`spawn_reader`) |
 | `writes` | **`4`** | All 9 `POST /api/*` routes (`spawn_human` for 7 SQL writes; `none` for 2 feature-map routes) |
-| `node` | **`16`** | All 6 `POST /ipc/v1/node/*` routes (`spawn_node_gateway`) |
+| `node` | **`16`** | All 7 `POST /ipc/v1/node/*` routes (`spawn_node_gateway`) |
 | `events` | **`2`** | `GET /ipc/v1/events` long-lived NDJSON upstream subscription (`spawn_reader`) |
 
 ---
@@ -90,9 +90,10 @@ Typed JSON bridges backing Go `spawn-node-gw` (`:18096`) verify-then-commit step
 | `POST /ipc/v1/node/beat` | `{"node_id", "boot_id", "seq", "beat"}` | `spawn_node_gw_beat` (heartbeat, lease fencing, up to 2 grants; note Rust generates canonical `Grant` bytes, Go signs) |
 | `POST /ipc/v1/node/spec` | `{"node_id", "boot_id", "spec_sha256", "spec"}` | `spawn_node_gw_spec` |
 | `POST /ipc/v1/node/result` | `{"node_id", "job_id", "lease_epoch", "result"}` | `spawn_node_gw_result` |
+| `POST /ipc/v1/node/agent-events` | `{"node_id", "boot_id", "terminal", "events"}` | `spawn_node_gw_agent_events` (node-local fused `agent.observed` ingest prefixed authoritatively with `<node_name>/<terminal>`) |
 | `POST /ipc/v1/node/cas` | `{"action": "register" \| "pin" \| "stat", "digest": "sha256:<64 hex>", "namespace": "artifacts", ...}` | Host-side CAS metadata/pin registration under `spawn-cas` `pins/.lock`; returns `{"status": "ok" \| "missing", ...}` |
 
-All 6 endpoints require `Idempotency-Key` and `Content-Length <= 4 MiB`. Large artifact streaming (`GET /node/v1/artifacts/<digest>`) and raw result log files are served locally on filesystem from shared host CAS/results directories without crossing `core.sock`.
+All 7 endpoints require `Idempotency-Key` and `Content-Length <= 4 MiB`. Large artifact streaming (`GET /node/v1/artifacts/<digest>`) and raw result log files are served locally on filesystem from shared host CAS/results directories without crossing `core.sock`.
 
 ### 3.4 `GET /ipc/v1/events?after=<id>|tail=<n>` (NDJSON Event Stream)
 
@@ -137,4 +138,5 @@ This table is locked by compile/unit tests (`crates/spawn-cli/src/serve.rs::ipc_
 | `/ipc/v1/node/beat` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
 | `/ipc/v1/node/spec` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
 | `/ipc/v1/node/result` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
+| `/ipc/v1/node/agent-events` | `POST` | `node` (`16`) | `spawn_node_gateway` | **Mandatory** |
 | `/ipc/v1/node/cas` | `POST` | `node` (`16`) | `none` | **Mandatory** |

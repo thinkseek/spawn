@@ -142,6 +142,16 @@ pub(super) const STATIC_IPC_ROUTES: &[IpcRoute] = &[
     },
     IpcRoute {
         method: "POST",
+        pattern: "/ipc/v1/node/agent-events",
+        #[cfg(test)]
+        pool: PoolKind::Node,
+        #[cfg(test)]
+        role: PgRole::NodeGateway,
+        #[cfg(test)]
+        idempotency_required: true,
+    },
+    IpcRoute {
+        method: "POST",
         pattern: "/ipc/v1/node/cas",
         #[cfg(test)]
         pool: PoolKind::Node,
@@ -1843,8 +1853,7 @@ mod truth_tests {
     }
 
     fn assert_ipc_queue_requeue_and_immutable_replay(state: &IpcState) {
-        use spawn_core::agent_queue::resolve_terminal_ledger_identity;
-        use spawn_core::tui::{TerminalAddress, TerminalOrigin};
+        use spawn_core::tui::TerminalAddress;
 
         let post_orig = ipc_queue_req(
             "POST",
@@ -1890,11 +1899,10 @@ mod truth_tests {
             409
         );
         let addr = TerminalAddress::parse("t2").unwrap();
-        let ident = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
         let pools = ipc_agent_queue_pools(state).unwrap();
         serve::agent_queue::with_pool(pools.human, |s| {
             let claimed = s
-                .agent_queue_claim_head(&addr, &ident)
+                .agent_queue_claim_head(&addr)
                 .map_err(serve::agent_queue::queue_error_tuple)?
                 .expect("claimed head");
             assert_eq!(claimed.id, id);

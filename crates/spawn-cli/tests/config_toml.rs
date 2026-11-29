@@ -1788,3 +1788,41 @@ fn config_init_defaults_workspace_backend_to_auto() {
     );
     assert!(!rendered.contains("cas_dedup"), "{rendered}");
 }
+
+#[test]
+fn advanced_node_failover_bounds_and_env_projection() {
+    let valid_toml = r#"
+schema_version = 1
+
+[instance]
+data_dir = "/srv/spawn-instance"
+
+[advanced]
+node_lost_secs = 15
+node_lease_ttl_secs = 20
+node_lease_grace_secs = 10
+"#;
+    let cfg =
+        SpawnConfig::from_toml_str_with(valid_toml, &|_| None).expect("valid failover bounds");
+    let resolved = env_as_map(resolve_env_entries_with(&cfg, &|_| None).expect("resolve env"));
+    assert_eq!(resolved["SPAWN_NODE_LOST_SECS"], "15");
+    assert_eq!(resolved["SPAWN_NODE_LEASE_TTL_SECS"], "20");
+    assert_eq!(resolved["SPAWN_NODE_LEASE_GRACE_SECS"], "10");
+
+    for (field, val) in [
+        ("node_lost_secs", 9),
+        ("node_lost_secs", 301),
+        ("node_lease_ttl_secs", 14),
+        ("node_lease_ttl_secs", 301),
+        ("node_lease_grace_secs", 4),
+        ("node_lease_grace_secs", 301),
+    ] {
+        let bad_toml = format!(
+            "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn-instance\"\n[advanced]\n{field} = {val}\n"
+        );
+        assert!(
+            SpawnConfig::from_toml_str_with(&bad_toml, &|_| None).is_err(),
+            "expected {field} = {val} to be rejected"
+        );
+    }
+}

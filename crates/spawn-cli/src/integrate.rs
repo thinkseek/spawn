@@ -3549,6 +3549,7 @@ impl Integrator {
     /// their time wait for a result, then are fenced; silent nodes are
     /// recorded lost), once a pass; never an error of the pass.
     fn sweep_nodes(store: &PostgresStore) {
+        remote::sync_failover_policy_from_env(store);
         match remote::sweep(store) {
             Ok(swept) if swept.waiting + swept.fenced + swept.lost > 0 => println!(
                 "integrate: nodes swept: {} lease(s) waiting for a result, {} fenced, {} \

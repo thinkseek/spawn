@@ -1787,13 +1787,14 @@ use self::agent_queue::agent_error_tuple;
 const MAX_AGENT_WAIT_MS: u64 = 120_000;
 const MAX_AGENT_EVENTS_LIMIT: usize = 1_000;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentQueueItemPostAction {
     Reorder,
     Promote,
     Requeue,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AgentQueueRoute {
     Collection {
         address: TerminalAddress,
@@ -1812,6 +1813,7 @@ pub(super) enum AgentQueueRoute {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AgentRoute {
     List,
     Snapshot { address: TerminalAddress },
@@ -1824,7 +1826,7 @@ pub(super) enum AgentRoute {
 }
 
 fn decode_agent_address(raw: &str) -> Option<TerminalAddress> {
-    let decoded = percent_decoded(raw)?;
+    let decoded = percent_decode_strict(raw)?;
     TerminalAddress::parse(&decoded).ok()
 }
 
@@ -1834,7 +1836,7 @@ fn parse_queue_item_id(raw: &str) -> Option<i64> {
 
 fn parse_agent_queue_subroute(rest: &str) -> Option<AgentRoute> {
     let (raw_addr, tail) = rest.rsplit_once("/queue/")?;
-    if raw_addr.is_empty() || raw_addr.contains('/') || tail.is_empty() {
+    if raw_addr.is_empty() || tail.is_empty() {
         return None;
     }
     let build = |make: fn(TerminalAddress, i64) -> AgentQueueRoute, raw_id: &str| {
@@ -6245,6 +6247,29 @@ fn label_cost_tasks(
         &labels::Context::from_board(&facts, &labels::Titles::new()),
     );
     Ok(())
+}
+
+/// Strictly decodes `%XX` escapes for URL path segments; rejects incomplete `%`,
+/// non-hex escapes, `%00` NUL bytes, and invalid UTF-8 (`None`).
+fn percent_decode_strict(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            if byte == 0 {
+                return None;
+            }
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A query parameter's value with its `%XX` escapes decoded (a `+` stays a
@@ -14054,8 +14079,7 @@ mod tests {
         admin_json_hdr: &str,
         human: &Arc<super::ipc::RoleConnPool>,
     ) {
-        use spawn_core::agent_queue::resolve_terminal_ledger_identity;
-        use spawn_core::tui::{TerminalAddress, TerminalOrigin};
+        use spawn_core::tui::TerminalAddress;
 
         let q_fail = raw_method(
             port,
@@ -14067,10 +14091,9 @@ mod tests {
         assert_eq!(q_fail.status, 202, "{q_fail:?}");
         let fail_id = q_fail.body["item"]["id"].as_i64().expect("fail id");
         let addr = TerminalAddress::parse("t2").expect("t2");
-        let id = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
         super::agent_queue::with_pool(human, |s| {
             let claimed = s
-                .agent_queue_claim_head(&addr, &id)
+                .agent_queue_claim_head(&addr)
                 .map_err(super::agent_queue::queue_error_tuple)?
                 .expect("claimed head");
             assert_eq!(claimed.id, fail_id);
@@ -14769,5 +14792,91 @@ mod tests {
                 .is_some()
         );
         assert_eq!(cache.total_bytes, 80);
+    }
+
+    #[test]
+    fn agent_routes_parse_local_and_federated_addresses_consistently() {
+        use super::{AgentQueueItemPostAction, AgentQueueRoute, AgentRoute, parse_agent_route};
+        use spawn_core::tui::{MAX_TERMINAL_ADDRESS_BYTES, TerminalAddress};
+
+        let local = TerminalAddress::parse("t7").expect("t7");
+        let remote = TerminalAddress::parse("n252/t7").expect("n252/t7");
+        for (raw, expected) in [("t7", &local), ("n252%2Ft7", &remote), ("n252/t7", &remote)] {
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/snapshot")),
+                Some(AgentRoute::Snapshot {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/events")),
+                Some(AgentRoute::Events {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/events/sync")),
+                Some(AgentRoute::EventsSync {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/action")),
+                Some(AgentRoute::Action {
+                    address: expected.clone()
+                })
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Collection {
+                    address: expected.clone()
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/drain")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Drain {
+                    address: expected.clone()
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/5")),
+                Some(AgentRoute::Queue(AgentQueueRoute::Item {
+                    address: expected.clone(),
+                    id: 5
+                }))
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{raw}/queue/5/requeue")),
+                Some(AgentRoute::Queue(AgentQueueRoute::ItemPost {
+                    address: expected.clone(),
+                    id: 5,
+                    action: AgentQueueItemPostAction::Requeue
+                }))
+            );
+        }
+
+        let too_long = "a".repeat(MAX_TERMINAL_ADDRESS_BYTES + 1);
+        for bad in [
+            "bad%ZZ",
+            "n252%00t7",
+            "bad%",
+            "a/b/c",
+            "../t1",
+            "n252/..",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{bad}/snapshot")),
+                Some(AgentRoute::InvalidAddress),
+                "snapshot {bad}"
+            );
+            assert_eq!(
+                parse_agent_route(&format!("/api/agents/{bad}/queue/5/requeue")),
+                Some(AgentRoute::InvalidAddress),
+                "requeue {bad}"
+            );
+        }
+        assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/"), None);
+        assert_eq!(parse_agent_route("/api/agents/n252/t7/queue/5/bogus"), None);
     }
 }

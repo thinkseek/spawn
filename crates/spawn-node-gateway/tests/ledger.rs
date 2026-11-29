@@ -22,7 +22,7 @@ use common::{
 use serde_json::json;
 use spawn_node_gateway::config::DEFAULT_WORKERS;
 use spawn_node_gateway::http::Timeouts;
-use spawn_node_gateway::{ResultAnswer, SpecAnswer};
+use spawn_node_gateway::{NodeAgentEventsAnswer, ResultAnswer, SpecAnswer};
 use spawn_node_proto::enroll::{EnrollAnswer, EnrollToken};
 use spawn_node_proto::grant::JobKind;
 use spawn_node_proto::heartbeat::Ack;
@@ -231,7 +231,11 @@ fn granted(owner: &PostgresStore, harness: &Harness) {
             .and_then(|cost| cost.get("gate_sandbox")),
         Some(&1)
     );
-    assert!(grant.expires_ms > now_ms() + 60_000);
+    let ttl_remaining = grant.expires_ms - now_ms();
+    assert!(
+        (15_000..=35_000).contains(&ttl_remaining),
+        "expected ~30s default lease ttl remaining, got {ttl_remaining}ms"
+    );
 }
 
 /// The result streamed, stored and completed; again; fenced; mismatched.
@@ -357,6 +361,90 @@ fn replay_rollback_and_revoke(
     harness
         .get(&node, &spawn_node_proto::artifact_path(digest), 53, &[])
         .assert_refused(Refusal::BeatFirst, 53);
+}
+
+#[test]
+fn agent_events_ingest_over_gateway_isolates_prefix_redacts_and_deduplicates() {
+    use spawn_core::event::{EventKind, GlobalPosition};
+    use spawn_core::port::EventLog;
+    use spawn_core::redact::REDACTED;
+
+    let (_schema, owner, harness) = setup("gw_agent_events");
+    let enr = enroll(&owner, &harness);
+    assert_eq!(enr.status, 200, "{}", enr.json());
+    let node = signer();
+    let payload = serde_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "terminal": "t7",
+        "fidelity": "session_enriched",
+        "latest_key": "k-obs-1",
+        "events": [{
+            "source_event_id": "gw-obs-1",
+            "kind": {
+                "name": "agent.observed",
+                "detail": {
+                    "terminal_address": "other/t1",
+                    "managed_session_id": "session_evil",
+                    "engine": "claude",
+                    "fidelity": "session_enriched",
+                    "origins": ["native_session"],
+                    "event_kind": "tool_started",
+                    "summary": "export TOKEN=ghp_0123456789abcdefghij012345",
+                    "metadata": {}
+                }
+            }
+        }]
+    }))
+    .unwrap();
+    let ok1 = harness.post(&node, "/node/v1/agent-events", 1, &payload);
+    assert_eq!(ok1.status, 200, "{}", ok1.json());
+    ok1.verify(&node_id(), &boot_id(), 1);
+    let ans1: NodeAgentEventsAnswer = serde_json::from_slice(&ok1.body).unwrap();
+    assert_eq!(ans1.terminal_address, "n252/t7");
+    assert_eq!((ans1.received, ans1.inserted, ans1.deduplicated), (1, 1, 0));
+
+    let ok2 = harness.post(&node, "/node/v1/agent-events", 2, &payload);
+    assert_eq!(ok2.status, 200);
+    let ans2: NodeAgentEventsAnswer = serde_json::from_slice(&ok2.body).unwrap();
+    assert_eq!((ans2.inserted, ans2.deduplicated), (0, 1));
+
+    let spoof_term = serde_json::to_vec(&json!({
+        "v": 1,
+        "cell_id": "c0",
+        "terminal": "other/t7",
+        "events": []
+    }))
+    .unwrap();
+    harness
+        .post(&node, "/node/v1/agent-events", 3, &spoof_term)
+        .assert_refused(Refusal::BadRequest, 3);
+
+    harness.gateway.keys().evict(&node_id());
+    assert!(owner.node_admin("n252", NodeAction::Revoke).unwrap());
+    harness
+        .post(&node, "/node/v1/agent-events", 4, &payload)
+        .assert_refused(Refusal::Revoked, 4);
+
+    let events = owner.read_global(GlobalPosition::default(), 50).unwrap();
+    let obs = events
+        .into_iter()
+        .find(|e| matches!(e.event.kind, EventKind::AgentObserved { .. }))
+        .expect("persisted agent.observed");
+    match obs.event.kind {
+        EventKind::AgentObserved {
+            terminal_address,
+            managed_session_id,
+            summary,
+            ..
+        } => {
+            assert_eq!(terminal_address, "n252/t7");
+            assert_eq!(managed_session_id, None);
+            let s = summary.unwrap_or_default();
+            assert!(!s.contains("ghp_012345") && s.contains(REDACTED));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
 }
 
 /// A beat under the node's id signed by another key.

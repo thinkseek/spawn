@@ -292,9 +292,10 @@ pub use provenance::{
     ProvEntryInput, ProvEntryRecord, ProvLink,
 };
 pub use remote_jobs::{
-    Committed, FaultNext, FaultOutcome, FaultStrike, NodeAction, NodeEnroll, NodeStatus, NodeV1,
-    RemoteJob, RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState,
-    SweepOutcome,
+    Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS, FaultNext,
+    FaultOutcome, FaultStrike, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS,
+    MIN_NODE_LOST_MS, NodeAction, NodeEnroll, NodeFailoverPolicy, NodeStatus, NodeV1, RemoteJob,
+    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, SweepOutcome,
 };
 pub use row::RETIRED_EVENTS;
 pub use sessions::{

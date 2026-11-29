@@ -458,6 +458,12 @@ fn send_policy(expected_guard: Option<ScreenGuard>, force: bool, idle_only: bool
     }
 }
 
+/// Executes a claimed `auto` delivery or requeues when the terminal turns busy.
+///
+/// Delivery semantics are **at-least-once**: if `client.execute` delivers the
+/// message and the subsequent `agent_queue_complete` DB write fails or times out,
+/// the item remains `delivering` until lease expiry or manual `requeue`, so a
+/// later delivery attempt may send it again.
 fn execute_auto_claimed(
     access: QueueStoreAccess<'_>,
     client: &HerdrGlobalClient,
@@ -649,7 +655,7 @@ pub(crate) fn drain_queue(
             format!("{BAD_REQUEST}cannot combine expected_guard with force=true"),
         ));
     }
-    let (client, snap, origin) = inspect_live_client(target)?;
+    let (client, snap, _origin) = inspect_live_client(target)?;
     if !matches!(snap.live_state(), TerminalLiveState::Live { .. }) {
         return Err((409, format!("terminal {} is not live", target.address)));
     }
@@ -664,9 +670,8 @@ pub(crate) fn drain_queue(
     {
         return Ok(empty_drain("queue_empty"));
     }
-    let identity = resolve_terminal_ledger_identity(target.address, &origin);
     let Some(claimed) = access.write(|s| {
-        s.agent_queue_claim_head(target.address, &identity)
+        s.agent_queue_claim_head(target.address)
             .map_err(queue_error_tuple)
     })?
     else {
@@ -881,6 +886,11 @@ pub(super) fn cancel_queue_item_bytes(
     serialize_json(200, json!({ "item": item }), "cancelled queue item")
 }
 
+/// Requeues a `delivering` or `failed` item back to `queued`.
+///
+/// Requeue preserves **at-least-once** delivery semantics: both recovering a
+/// `delivering` item whose transport send succeeded before a `complete` DB error
+/// and manually requeueing an in-lease `delivering` item allow re-delivery.
 pub(super) fn requeue_queue_item_bytes(
     human: &Arc<RoleConnPool>,
     target: QueueHerdrTarget<'_>,
