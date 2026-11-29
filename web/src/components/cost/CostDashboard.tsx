@@ -1,5 +1,6 @@
 import type { BudgetGauge, Dashboard, RankBar, Tile, TrendBar } from "../../cost.ts";
-import { cx } from "../ui";
+import { unpricedWord } from "../../cost.ts";
+import { cx, tr, useLocale } from "../ui";
 import { Card, CardHeader } from "../aui/kit";
 // CostView imports this file too; UnpricedMark is only called at render,
 // so the cycle never reads it before CostView has defined it.
@@ -19,25 +20,21 @@ function TileView({ name, tile }: { name: string; tile: Tile }) {
       <div className="tnum mt-1 truncate text-[1.375rem] font-semibold leading-tight text-foreground">
         {tile.value}
       </div>
-      <div className="mt-1 flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-micro">
-        <span className="tnum min-w-0 break-words text-muted-foreground">{tile.detail}</span>
-        {tile.unpriced_short && (
-          <UnpricedMark text={tile.unpriced_text ?? tile.unpriced_short} label={tile.unpriced_short} />
-        )}
-      </div>
+      <div className="tnum mt-1 min-w-0 break-words text-micro text-muted-foreground">{tile.detail}</div>
     </div>
   );
 }
 
 /** The four tiles in one card: four across, two across when narrow. */
 function Tiles({ view }: { view: Dashboard }) {
+  const { locale } = useLocale();
   return (
-    <Card as="section" aria-label="Cost at a glance">
-      <div data-cost-tiles className="grid grid-cols-2 gap-y-1 py-1 lg:grid-cols-4 [&>*]:min-w-0">
-        <TileView name="Spend" tile={view.spend} />
-        <TileView name="Tokens" tile={view.tokens} />
-        <TileView name="Cache-read share" tile={view.cache} />
-        <TileView name="Per landed task" tile={view.landing} />
+    <Card as="section" aria-label={tr(locale, "费用概览", "Cost at a glance")}>
+      <div data-cost-tiles className="grid grid-cols-2 gap-y-1 px-2 py-1 lg:grid-cols-4 [&>*]:min-w-0">
+        <TileView name={tr(locale, "支出", "Spend")} tile={view.spend} />
+        <TileView name="Token" tile={view.tokens} />
+        <TileView name={tr(locale, "缓存命中率", "Cache-read share")} tile={view.cache} />
+        <TileView name={tr(locale, "每次落地成本", "Per landed task")} tile={view.landing} />
       </div>
     </Card>
   );
@@ -46,16 +43,17 @@ function Tiles({ view }: { view: Dashboard }) {
 /** The spend by step as a row of bars; a step with use on no price gets a
  * warning cap, so it never reads as a step that cost nothing. */
 function Trend({ bars, note, unpriced }: { bars: TrendBar[]; note: string; unpriced: number }) {
+  const { locale } = useLocale();
   const ticks = new Set([0, Math.floor((bars.length - 1) / 2), bars.length - 1]);
   return (
     <Card as="section" className="min-w-0">
-      <CardHeader titleAs="h2" title="Spend over the window" description={note} />
+      <CardHeader titleAs="h2" title={tr(locale, "支出趋势", "Spend over the window")} description={note} />
       <div className="px-4 pb-3">
         {bars.length === 0 ? (
-          <p className="text-caption text-faint-foreground">No trend in this answer.</p>
+          <p className="text-caption text-faint-foreground">{tr(locale, "暂无趋势数据。", "No trend in this answer.")}</p>
         ) : (
           <>
-            <div data-cost-trend className="flex h-24 items-end gap-0.5" role="img" aria-label={`Spend, ${note}`}>
+            <div data-cost-trend className="flex h-24 items-end gap-0.5" role="img" aria-label={`${tr(locale, "支出", "Spend")}, ${note}`}>
               {bars.map((bar, index) => (
                 <div key={index} title={bar.title} className="flex h-full min-w-0 flex-1 flex-col justify-end">
                   {bar.unpriced && (
@@ -76,9 +74,9 @@ function Trend({ bars, note, unpriced }: { bars: TrendBar[]; note: string; unpri
               ))}
             </div>
             {unpriced > 0 && (
-              <p className="mt-2 text-micro text-warning">
-                {unpriced} step{unpriced === 1 ? "" : "s"} had use on a model with no price (marked): its cost is not
-                in the bars.
+              <p className="mt-2 flex items-center gap-1.5 text-micro text-faint-foreground">
+                <span aria-hidden="true" className="inline-block h-1 w-3 rounded-sm bg-warning" />
+                {tr(locale, "含未定价用量的时段", "step with unpriced use")}
               </p>
             )}
           </>
@@ -89,6 +87,7 @@ function Trend({ bars, note, unpriced }: { bars: TrendBar[]; note: string; unpri
 }
 
 function Gauge({ gauge }: { gauge: BudgetGauge }) {
+  const { locale } = useLocale();
   return (
     <li data-cost-budget className="min-w-0 py-1.5 text-caption">
       <div className="flex min-w-0 items-baseline gap-2">
@@ -106,19 +105,24 @@ function Gauge({ gauge }: { gauge: BudgetGauge }) {
       </div>
       <div
         className={cx("tnum mt-0.5 text-micro", gauge.over ? "text-warning" : "text-faint-foreground")}
-        title={gauge.over ? "At or past its daily budget: the cost_budget alert is open for today" : undefined}
+        title={gauge.over ? tr(locale, "已达或超过日预算：今日 cost_budget 告警已打开", "At or past its daily budget: the cost_budget alert is open for today") : undefined}
       >
         {gauge.text}
-        {gauge.over ? " · budget reached" : ""}
+        {gauge.over ? tr(locale, " · 已达预算", " · budget reached") : ""}
       </div>
     </li>
   );
 }
 
 function Budgets({ gauges }: { gauges: BudgetGauge[] }) {
+  const { locale } = useLocale();
   return (
     <Card as="section" className="min-w-0">
-      <CardHeader titleAs="h2" title="Daily budgets" description="each mission's spend of the UTC day so far" />
+      <CardHeader
+        titleAs="h2"
+        title={tr(locale, "日预算", "Daily budgets")}
+        description={tr(locale, "各任务今日（UTC）已用", "each mission's spend of the UTC day so far")}
+      />
       <ul className="px-4 pb-2">
         {gauges.map((gauge) => (
           <Gauge key={gauge.key} gauge={gauge} />
@@ -132,6 +136,7 @@ function Budgets({ gauges }: { gauges: BudgetGauge[] }) {
  * amount and share. A row of only unpriced use draws a dashed warning bar,
  * never an empty one. */
 function Bar({ bar }: { bar: RankBar }) {
+  const { locale } = useLocale();
   const onlyUnpriced = bar.usd === "unpriced";
   return (
     <li data-cost-bar className="min-w-0 py-1 text-caption">
@@ -145,7 +150,7 @@ function Bar({ bar }: { bar: RankBar }) {
           </span>
         )}
         <span className={cx("tnum ml-auto shrink-0", onlyUnpriced ? "text-warning" : "text-foreground")}>
-          {bar.usd}
+          {onlyUnpriced ? unpricedWord(locale) : bar.usd}
         </span>
         {bar.share !== null && (
           <span className="tnum w-9 shrink-0 text-right text-micro text-faint-foreground">{bar.share}</span>
@@ -169,12 +174,17 @@ function Bar({ bar }: { bar: RankBar }) {
   );
 }
 
-function Ranked({ title, bars }: { title: string; bars: RankBar[] }) {
+function TopModels({ bars }: { bars: RankBar[] }) {
+  const { locale } = useLocale();
   return (
     <Card as="section" className="min-w-0">
-      <CardHeader titleAs="h2" title={title} description="share of the window's dollars" />
+      <CardHeader
+        titleAs="h2"
+        title={tr(locale, "模型支出 Top 5", "Top models")}
+        description={tr(locale, "占本窗口美元支出", "share of the window's dollars")}
+      />
       {bars.length === 0 ? (
-        <p className="px-4 pb-3 text-caption text-faint-foreground">None in this window.</p>
+        <p className="px-4 pb-3 text-caption text-faint-foreground">{tr(locale, "本窗口无记录。", "None in this window.")}</p>
       ) : (
         <ul className="px-4 pb-2">
           {bars.map((bar) => (
@@ -188,20 +198,20 @@ function Ranked({ title, bars }: { title: string; bars: RankBar[] }) {
 
 /**
  * The cost page's dashboard for one window (GitHub #64), from `dashboard()`
- * (web/src/cost.ts) alone: the four tiles, the trend beside the daily
- * budgets (only when a mission has one), and the top missions and models.
+ * (web/src/cost.ts) alone: the four tiles, then the trend beside the top
+ * models and the daily budgets (only when a mission has one). The missions
+ * are the page's breakdown's, not ranked again here.
  */
 export function CostDashboard({ view }: { view: Dashboard }) {
   return (
     <div className="flex flex-col gap-4">
       <Tiles view={view} />
-      <div className={cx("grid grid-cols-1 gap-4 [&>*]:min-w-0", view.budgets.length > 0 && "lg:grid-cols-[2fr_1fr]")}>
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[3fr_2fr] [&>*]:min-w-0">
         <Trend bars={view.trend} note={view.trend_note} unpriced={view.trend_unpriced} />
-        {view.budgets.length > 0 && <Budgets gauges={view.budgets} />}
-      </div>
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-        <Ranked title="Top missions" bars={view.missions} />
-        <Ranked title="Top models" bars={view.models} />
+        <div className="flex min-w-0 flex-col gap-4">
+          <TopModels bars={view.models} />
+          {view.budgets.length > 0 && <Budgets gauges={view.budgets} />}
+        </div>
       </div>
     </div>
   );

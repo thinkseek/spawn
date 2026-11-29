@@ -4,6 +4,7 @@
 // cannot be loaded there.
 
 import { compactCount, localDateTime } from "./format.ts";
+import type { Locale } from "./i18n.ts";
 
 /** A plain number with at most `digits` decimals, grouped: 2,033.333. */
 export function formatDecimal(value: number | null, digits = 3): string {
@@ -55,21 +56,27 @@ export interface GateSpending {
  * of 1.1 h gate time decided nothing (54%)", the percent whole. Only judged
  * runs count, each by its record's gate time: a run whose verdict decided
  * nothing (aborted, no_room, host_fault or stale). Null with no gate time. */
-export function undecidedText(gate: GateSpending | null | undefined): string | null {
+export function undecidedText(gate: GateSpending | null | undefined, locale: Locale = "en"): string | null {
   const total = typeof gate?.total_ms === "number" && Number.isFinite(gate.total_ms) ? gate.total_ms : 0;
   if (total <= 0) return null;
   const raw = typeof gate?.undecided_ms === "number" && Number.isFinite(gate.undecided_ms) ? gate.undecided_ms : 0;
   const undecided = Math.min(Math.max(raw, 0), total);
   const percent = Math.round((undecided / total) * 100);
-  return `${gateSpan(undecided)} of ${gateSpan(total)} gate time decided nothing (${percent}%)`;
+  return locale === "zh"
+    ? `闸门耗时 ${gateSpan(total)} 中有 ${gateSpan(undecided)} 未得出结论（${percent}%）`
+    : `${gateSpan(undecided)} of ${gateSpan(total)} gate time decided nothing (${percent}%)`;
 }
 
 /** The line a dimension's tile shows under its value, for the fleet and
  * each mission alike: gate time's `undecidedText`; null for any other
  * dimension, or with no gate time. */
-export function tileNote(key: string, dimension: GateSpending | null | undefined): string | null {
-  if (key === "gate_time") return undecidedText(dimension);
-  if (key === "report_to_live") return reportToLiveText(dimension as ReportToLiveFields | null | undefined);
+export function tileNote(
+  key: string,
+  dimension: GateSpending | null | undefined,
+  locale: Locale = "en",
+): string | null {
+  if (key === "gate_time") return undecidedText(dimension, locale);
+  if (key === "report_to_live") return reportToLiveText(dimension as ReportToLiveFields | null | undefined, locale);
   return null;
 }
 
@@ -84,14 +91,22 @@ export interface ReportToLiveFields {
  * to live (4 landings; 1 not live yet)", the median in hours to one
  * decimal, the live landings' count, and the ones not live yet when there
  * are any; null when the dimension or its value is missing. */
-export function reportToLiveText(dimension: ReportToLiveFields | null | undefined): string | null {
+export function reportToLiveText(
+  dimension: ReportToLiveFields | null | undefined,
+  locale: Locale = "en",
+): string | null {
   const value = dimension?.value;
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   const n = typeof dimension?.n === "number" && Number.isFinite(dimension.n) ? dimension.n : 0;
   const notLive = typeof dimension?.not_live === "number" && Number.isFinite(dimension.not_live) ? dimension.not_live : 0;
+  const hours = (value / 3_600_000).toFixed(1);
+  if (locale === "zh") {
+    const waitingZh = notLive > 0 ? `；${formatDecimal(notLive, 0)} 个尚未上线` : "";
+    return `从报告到上线 ${hours} h（${formatDecimal(n, 0)} 次落地${waitingZh}）`;
+  }
   const landings = `${formatDecimal(n, 0)} ${n === 1 ? "landing" : "landings"}`;
   const waiting = notLive > 0 ? `; ${formatDecimal(notLive, 0)} not live yet` : "";
-  return `${(value / 3_600_000).toFixed(1)} h from report to live (${landings}${waiting})`;
+  return `${hours} h from report to live (${landings}${waiting})`;
 }
 
 /** From when the owner's judgings are counted, in words (objective 076):
@@ -101,12 +116,20 @@ export function reportToLiveText(dimension: ReportToLiveFields | null | undefine
  * time." when the window starts before `owner_runs_from_ms`; "Owner
  * judgings not counted yet: none carries a gate time." when it is null;
  * null when the window starts at or after it. */
-export function ownerRunsNote(since_ms: number | null, owner_runs_from_ms: number | null): string | null {
+export function ownerRunsNote(
+  since_ms: number | null,
+  owner_runs_from_ms: number | null,
+  locale: Locale = "en",
+): string | null {
   if (owner_runs_from_ms === null || !Number.isFinite(owner_runs_from_ms)) {
-    return "Owner judgings not counted yet: none carries a gate time.";
+    return locale === "zh"
+      ? "尚未计入负责人评审：没有一条带闸门耗时。"
+      : "Owner judgings not counted yet: none carries a gate time.";
   }
   if (since_ms !== null && Number.isFinite(since_ms) && since_ms >= owner_runs_from_ms) return null;
-  return `Owner judgings counted from ${localDateTime(owner_runs_from_ms)} only: earlier ones carry no gate time.`;
+  return locale === "zh"
+    ? `负责人评审仅从 ${localDateTime(owner_runs_from_ms)} 起计：更早的没有闸门耗时。`
+    : `Owner judgings counted from ${localDateTime(owner_runs_from_ms)} only: earlier ones carry no gate time.`;
 }
 
 /** The owner-runs note a dimension's tile shows, the fleet's and each
@@ -116,7 +139,8 @@ export function ownerRunsTileNote(
   key: string,
   since_ms: number | null,
   owner_runs_from_ms: number | null | undefined,
+  locale: Locale = "en",
 ): string | null {
   if (key !== "gate_time" || owner_runs_from_ms === undefined) return null;
-  return ownerRunsNote(since_ms, owner_runs_from_ms);
+  return ownerRunsNote(since_ms, owner_runs_from_ms, locale);
 }

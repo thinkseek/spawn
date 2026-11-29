@@ -79,8 +79,32 @@ test("the 24 h ladder: every step, liveness, the extra tiers and the human rate"
   assert.deepEqual(ladder.counts, { rules: 300, model: 20, dispatcher: 40, supervisor: 5, human: 2, liveness: 1 });
   assert.equal(ladder.total, 368);
   assert.deepEqual(ladder.extra, [["owner_gate", 4]]);
-  assert.deepEqual([ladder.humanPerAgentHour, ladder.agentHours, ladder.toolCallsPerHour, ladder.failuresPerHour], [0.05, 40, 140, 3]);
+  assert.deepEqual([ladder.humanPerAgentHour, ladder.agentHours, ladder.failuresPerHour], [0.05, 40, 3]);
+  // Wave 3: tool calls per hour was never answered by the page's own window
+  // (/api/scorecard/fleet): the dead field is gone.
+  assert.ok(!("toolCallsPerHour" in ladder));
   assert.equal(decisionsFromHealth({ ...health, ladder_24h: {} }).ladder.counts.human, 0, "a step the server leaves out counts 0");
+});
+
+test("the page's window: interventions by kind only, no figure the scope cards or ladder already say (wave 3)", () => {
+  const window = decisionsFromApi({
+    window: "7d",
+    ladder: { rules: 10, supervisor: 2, human: 3, liveness: 1 },
+    landed_per_day: 4.5,
+    escalations: 2,
+    interventions: { total: 3, by_kind: { command: 2, resume: 1 } },
+  });
+  assert.equal(window.ladder.window, "7 d");
+  assert.equal(window.ladder.counts.liveness, 1, "liveness restarts are counted, and the page names them in the legend");
+  assert.deepEqual(window.interventionsByKind, { command: 2, resume: 1 });
+  assert.equal(window.ladder.failuresPerHour, null);
+  for (const gone of ["landedPerDay", "escalations", "interventions"]) assert.ok(!(gone in window), gone);
+});
+
+test("the scorecard's ladder legend names liveness beside the five steps", () => {
+  const view = readFileSync(new URL("../src/components/scorecard/FleetDecisions.tsx", import.meta.url), "utf8");
+  assert.match(view, /data-ladder-liveness/);
+  assert.doesNotMatch(view, /tool calls\/h/);
 });
 
 test("idle hours by mission: owner work is said, never flagged idle, and keeps its hours", () => {

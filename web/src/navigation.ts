@@ -116,13 +116,14 @@ export function shouldExpandDiagnostics(
 }
 
 /** Where the page is: a view and its sub-path (the agent open on Overview,
- * the terminal address on Agents, `coverage` on the Feature Map). */
+ * the terminal address on Agents, the session on Sessions, `coverage` on the
+ * Feature Map). */
 export interface Route {
   view: NavView;
   detail: string | null;
 }
 
-const PLAIN_VIEWS: readonly NavView[] = ["missions", "features", "cost", "hardware", "scorecard", "grading", "sessions", "show"];
+const PLAIN_VIEWS: readonly NavView[] = ["missions", "features", "cost", "hardware", "scorecard", "grading", "show"];
 
 function decoded(part: string): string | null {
   try {
@@ -138,7 +139,7 @@ export function routeFromHash(hash: string): Route {
   const retired = retiredRoute(hash);
   if (retired) return retired;
   const [, head = "", rest = ""] = /^#\/([a-z]+)(?:\/([^?]*))?/.exec(hash) ?? [];
-  if (head === "fleet" || head === "agents") {
+  if (head === "fleet" || head === "agents" || head === "sessions") {
     return { view: head, detail: rest ? decoded(rest) : null };
   }
   if (head === "features") return { view: "features", detail: rest === "coverage" ? "coverage" : null };

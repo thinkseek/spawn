@@ -1,14 +1,17 @@
-import type {
-  AgentQueueMode,
-  AgentStatus,
-  AnsiColorTone,
-  DiscoveredTerminal,
-  SendPolicyMode,
-  SnapshotFidelity,
-  StyledSpan,
-  TerminalLiveState,
-  TuiActionOutcome,
+import {
+  describeAgentHealth,
+  describeSessionDiscovery,
+  type AgentHealth,
+  type AgentQueueMode,
+  type AgentStatus,
+  type AnsiColorTone,
+  type DiscoveredTerminal,
+  type SessionDiscoveryStatus,
+  type StyledSpan,
+  type TerminalLiveState,
+  type TuiActionOutcome,
 } from "../../agentRuntime.ts";
+import { tr, type Locale } from "../../i18n.ts";
 import { cx } from "../ui";
 import type { BadgeTone } from "../ui/badge";
 
@@ -43,113 +46,133 @@ export const QUICK_CHORDS = [
   "4",
 ] as const;
 
-export const SEND_POLICY_OPTIONS: ReadonlyArray<{
-  mode: SendPolicyMode;
-  label: string;
-  hint: string;
-}> = [
-  {
-    mode: "only_if_guard",
-    label: "仅画面未变 (only_if)",
-    hint: "附带当前 ScreenGuard，若屏幕变化返回 409 冲突",
-  },
-  {
-    mode: "only_if_guard_idle",
-    label: "画面未变 + Idle",
-    hint: "同时校验 ScreenGuard 与 agent_status == idle",
-  },
-  {
-    mode: "only_if_guard_working",
-    label: "画面未变 + Working",
-    hint: "同时校验 ScreenGuard 与 agent_status == working",
-  },
-  {
-    mode: "when_unblocked",
-    label: "非阻塞时发送",
-    hint: "agent_status != blocked 时投递（PlainTextOnly 可用）",
-  },
-  {
-    mode: "only_if_idle",
-    label: "仅 Idle 时发送",
-    hint: "要求 agent_status == idle（不校验选区 guard）",
-  },
-  {
-    mode: "only_if_working",
-    label: "仅 Working 时发送",
-    hint: "要求 agent_status == working（不校验选区 guard）",
-  },
-  {
-    mode: "force_even_if_blocked",
-    label: "强制发送 (force)",
-    hint: "即使处于 blocked 状态仍强制注入并回车",
-  },
-];
-
+/** How the workbench delivers what the operator types: through the
+ * persistent queue, or straight to the terminal as text and keys. */
+export type WorkbenchMode = "queue" | "direct";
 export type OriginFilter = "all" | "spawn_managed" | "external";
-export type ComposerTab = "queue" | "direct";
 
-export function agentStatusBadge(status: AgentStatus): {
+/** The one status pill an agent gets: what an operator needs to know first. */
+export interface AgentStatusPill {
   label: string;
   tone: BadgeTone;
-} {
+  live: boolean;
+  /** Everything folded into the pill, for its title. */
+  detail: string | null;
+}
+
+function agentStatusLabel(status: AgentStatus, locale: Locale): AgentStatusPill {
   switch (status) {
     case "working":
-      return { label: "working", tone: "info" };
+      return { label: tr(locale, "运行中", "Working"), tone: "info", live: true, detail: null };
     case "blocked":
-      return { label: "blocked", tone: "warning" };
+      return { label: tr(locale, "等待输入", "Needs input"), tone: "warning", live: false, detail: null };
     case "idle":
-      return { label: "idle", tone: "success" };
+      return { label: tr(locale, "空闲", "Idle"), tone: "success", live: false, detail: null };
     case "unknown":
-      return { label: "unknown", tone: "neutral" };
+      return { label: tr(locale, "未知", "Unknown"), tone: "neutral", live: false, detail: null };
   }
 }
 
-export function liveStateLabel(liveState: TerminalLiveState): {
-  label: string;
-  tone: BadgeTone;
-  detail: string;
-} {
-  if (liveState.state === "live") {
-    return {
-      label: liveState.pid !== null ? `Live · PID ${liveState.pid}` : "Live",
-      tone: "success",
-      detail: liveState.pid !== null ? `pid=${liveState.pid}` : "running",
-    };
+function exitedLabel(
+  cause: Extract<TerminalLiveState, { state: "exited" }>["cause"],
+  locale: Locale,
+): AgentStatusPill {
+  switch (cause.kind) {
+    case "code":
+      return {
+        label: tr(locale, `已退出 (${cause.code})`, `Exited (${cause.code})`),
+        tone: cause.code === 0 ? "neutral" : "danger",
+        live: false,
+        detail: tr(locale, `退出码 ${cause.code}`, `exit code ${cause.code}`),
+      };
+    case "signal":
+      return {
+        label: tr(locale, `已终止 (${cause.signal})`, `Killed (${cause.signal})`),
+        tone: "danger",
+        live: false,
+        detail: tr(locale, `信号 ${cause.signal}`, `signal ${cause.signal}`),
+      };
+    case "lost":
+      return {
+        label: tr(locale, "已失联", "Lost"),
+        tone: "neutral",
+        live: false,
+        detail: cause.reason ?? null,
+      };
   }
-  const cause = liveState.cause;
-  if (cause.kind === "code") {
-    return {
-      label: `Exited (${cause.code})`,
-      tone: "danger",
-      detail: `exit code ${cause.code}`,
-    };
-  }
-  if (cause.kind === "signal") {
-    return {
-      label: `Signal ${cause.signal}`,
-      tone: "danger",
-      detail: `signal ${cause.signal}`,
-    };
-  }
-  return {
-    label: cause.reason ? `Lost (${cause.reason})` : "Exited",
-    tone: "neutral",
-    detail: cause.reason ?? "exited",
-  };
 }
 
-export function readModeText(
-  fidelity: Extract<SnapshotFidelity, { fidelity: "plain_text_only" }>,
-): string {
-  switch (fidelity.read_mode.mode) {
-    case "screen":
-      return "screen";
-    case "history":
-      return "history";
-    case "stitched":
-      return "stitched";
-    case "other":
-      return `other:${fidelity.read_mode.detail}`;
+/** One status for a terminal, folded from what used to be four pills: its
+ * process (live or exited), the observed health, the screen's agent status
+ * and the session discovery. An exited process wins; then a health that
+ * needs attention; then what the screen says the agent is doing. */
+export function primaryAgentStatus(params: {
+  live: TerminalLiveState;
+  agentStatus: AgentStatus;
+  health: AgentHealth | null;
+  discovery: SessionDiscoveryStatus | null;
+  locale: Locale;
+}): AgentStatusPill {
+  const { live, agentStatus, health, discovery, locale } = params;
+  const details: string[] = [];
+  if (live.state === "live" && live.pid !== null) details.push(`PID ${live.pid}`);
+  let pill: AgentStatusPill;
+  if (live.state === "exited") {
+    pill = exitedLabel(live.cause, locale);
+  } else if (health !== null && health.health !== "healthy" && health.health !== "busy") {
+    const meta = describeAgentHealth(health, locale);
+    pill = { label: meta.label, tone: meta.tone, live: meta.live, detail: meta.detail };
+  } else {
+    pill = agentStatusLabel(
+      agentStatus === "unknown" && health?.health === "busy" ? "working" : agentStatus,
+      locale,
+    );
+  }
+  if (pill.detail) details.unshift(pill.detail);
+  if (discovery !== null) details.push(describeSessionDiscovery(discovery, locale).label);
+  return { ...pill, detail: details.length > 0 ? details.join(" · ") : null };
+}
+
+/** The sidebar's status for a terminal: its process, then its agent status. */
+export function terminalStatusPill(
+  terminal: Pick<DiscoveredTerminal, "state" | "agent_status">,
+  locale: Locale,
+): AgentStatusPill {
+  return primaryAgentStatus({
+    live: terminal.state,
+    agentStatus: terminal.agent_status,
+    health: null,
+    discovery: null,
+    locale,
+  });
+}
+
+/** The queue delivery modes, in plain words. */
+export function queueModeLabel(
+  mode: AgentQueueMode,
+  locale: Locale,
+): { label: string; hint: string } {
+  switch (mode) {
+    case "auto":
+      return {
+        label: tr(locale, "自动", "Auto"),
+        hint: tr(locale, "空闲时立即送达，忙碌时排队", "Deliver now when idle, otherwise queue"),
+      };
+    case "steer":
+      return {
+        label: tr(locale, "插话", "Steer"),
+        hint: tr(locale, "忙碌时打断当前回合并立即送达", "Interrupt a busy turn and deliver now"),
+      };
+    case "queue":
+      return {
+        label: tr(locale, "排队", "Queue"),
+        hint: tr(locale, "不打扰当前回合，追加到队尾", "Append to the queue without disturbing the turn"),
+      };
+    case "interrupt":
+      return {
+        label: tr(locale, "中断后发送", "Interrupt + send"),
+        hint: tr(locale, "先中断，再发送（可留空，仅中断）", "Interrupt, then send (leave empty to only interrupt)"),
+      };
   }
 }
 
@@ -208,26 +231,30 @@ export function spanClassName(span: StyledSpan): string {
   );
 }
 
-export function formatActionOutcome(outcome: TuiActionOutcome): string {
+/** What the terminal answered to an action, in plain words. */
+export function formatActionOutcome(outcome: TuiActionOutcome, locale: Locale): string {
+  const turnOf = (turn: number) => tr(locale, `第 ${turn} 轮`, `turn ${turn}`);
+  const statusOf = (status: string | null) =>
+    status === null ? [] : [agentStatusLabel(asAgentStatus(status), locale).label];
   switch (outcome.outcome_kind) {
     case "text_sent":
-      return `已发送文本：turn=${outcome.turn}${outcome.status ? ` · status=${outcome.status}` : ""}${outcome.started === true ? " · 新回合已启动" : ""}`;
+      return [
+        tr(locale, "已发送文本", "Text sent"),
+        turnOf(outcome.turn),
+        ...statusOf(outcome.status),
+        ...(outcome.started === true ? [tr(locale, "新回合已开始", "new turn started")] : []),
+      ].join(" · ");
     case "keys_sent":
-      return `已发送按键序列：turn=${outcome.turn}${outcome.status ? ` · status=${outcome.status}` : ""}`;
+      return [tr(locale, "已发送按键", "Keys sent"), turnOf(outcome.turn), ...statusOf(outcome.status)].join(" · ");
     case "interrupted":
-      return `已发送中断（${outcome.key_sent ?? "default"}）：outcome=${outcome.outcome.outcome === "other" ? outcome.outcome.raw : outcome.outcome.outcome}`;
-    case "waited": {
-      const reason =
-        outcome.reason.kind === "other"
-          ? outcome.reason.raw
-          : outcome.reason.kind;
-      return `等待结束（${outcome.terminal}）：reason=${reason} · turn=${outcome.turn}`;
-    }
+      return tr(locale, "已中断", "Interrupted");
+    case "waited":
+      return tr(locale, "终端已稳定", "Terminal settled");
   }
 }
 
-export function describePolicy(mode: SendPolicyMode): string {
-  return SEND_POLICY_OPTIONS.find((opt) => opt.mode === mode)?.hint ?? "";
+function asAgentStatus(raw: string): AgentStatus {
+  return raw === "idle" || raw === "working" || raw === "blocked" ? raw : "unknown";
 }
 
 const utf8Encoder = new TextEncoder();

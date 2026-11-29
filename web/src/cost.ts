@@ -1,14 +1,19 @@
 // The cost page's figures (objective 041), from what `GET /api/cost?window=`
 // answers (crates/spawn-cli/src/cost.rs): the total, and each mission, task
 // and agent, in dollars, most costly first. Pure, importing only format.ts
-// (itself import-free), so node loads it alone (type stripping, no bundler):
-// the page's fetch lives in components/cost/CostView.tsx.
+// and i18n.ts (both free of React and the DOM at import), so node loads it
+// alone (type stripping, no bundler): the page's fetch lives in
+// components/cost/CostView.tsx. Every function that writes words takes the
+// page's locale last, English by default (the scenarios and crate tests
+// read the English words).
 //
 // The scorecard's rule holds here too (GitHub #16 item 3): a cost that is
 // not zero never reads as zero. Use on a model no price names is "unpriced",
 // never "$0.00": it cost something no price says.
 
 import { compactCount } from "./format.ts";
+import { tr } from "./i18n.ts";
+import type { Locale } from "./i18n.ts";
 
 export { compactCount };
 
@@ -166,6 +171,8 @@ export interface Fold {
 }
 
 export interface CostView {
+  /** The locale its words are in (the note's title follows it). */
+  locale: Locale;
   total: string;
   unpriced: boolean;
   /** Said once for the window: how many of its tokens have no price, on
@@ -219,16 +226,22 @@ export function formatTokens(tokens: number): string {
 
 /** What a row with unpriced use says of it: "+ 220,000 tokens unpriced"
  * ("1 token"); null when it has none. */
-export function unpricedText(tokens: number): string | null {
+export function unpricedText(tokens: number, locale: Locale = "en"): string | null {
   if (!Number.isFinite(tokens) || tokens <= 0) return null;
-  return `+ ${formatTokens(tokens)} token${tokens === 1 ? "" : "s"} unpriced`;
+  return tr(locale, `+ ${formatTokens(tokens)} token 未定价`, `+ ${formatTokens(tokens)} token${tokens === 1 ? "" : "s"} unpriced`);
 }
 
 /** A row's unpriced badge, short enough to keep its dollars on the page:
  * "+485M unpriced" ([`compactCount`]); null when it has none. */
-export function unpricedShort(tokens: number): string | null {
+export function unpricedShort(tokens: number, locale: Locale = "en"): string | null {
   if (!Number.isFinite(tokens) || tokens <= 0) return null;
-  return `+${compactCount(tokens)} unpriced`;
+  return tr(locale, `+${compactCount(tokens)} 未定价`, `+${compactCount(tokens)} unpriced`);
+}
+
+/** The sentinel figure of an entry whose use was all on models with no
+ * price, as the page shows it. */
+export function unpricedWord(locale: Locale = "en"): string {
+  return tr(locale, "未定价", "unpriced");
 }
 
 function count(value: unknown): number {
@@ -257,12 +270,16 @@ const COUNT = new Intl.NumberFormat("en-US");
 /** What a landing cost in the window: "<dollars> per landing (<n>
  * landed)", the dollars as [`formatUsd`] says them; "no landing in the
  * window" when none landed. */
-export function perLanding(entry: Partial<CostLandings> | null | undefined): string {
+export function perLanding(entry: Partial<CostLandings> | null | undefined, locale: Locale = "en"): string {
   const landed = count(entry?.landed);
-  if (landed <= 0) return "no landing in the window";
+  if (landed <= 0) return tr(locale, "窗口内无落地", "no landing in the window");
   const per = entry?.usd_per_landing;
   const usd = typeof per === "number" && Number.isFinite(per) ? per : null;
-  return `${formatUsd(usd)} per landing (${COUNT.format(landed)} landed)`;
+  return tr(
+    locale,
+    `每次落地 ${formatUsd(usd)}（落地 ${COUNT.format(landed)} 次）`,
+    `${formatUsd(usd)} per landing (${COUNT.format(landed)} landed)`,
+  );
 }
 
 /** How many rows of tasks and of agents the page names; the rest fold. */
@@ -281,14 +298,20 @@ export function shareText(usd: number, windowUsd: number): string | null {
 /** The rows past the first `top`, folded into one line: their count, their
  * dollars summed and rounded to the cent, and "<n> more <noun>s ·
  * <dollars>" ("1 more <noun>"); null when none is past them. */
-export function fold(dollars: number[], noun: string, top = TOP_ROWS): Fold | null {
+const NOUN_ZH: Record<string, string> = { task: "任务", agent: "Agent", mission: "任务组" };
+
+export function fold(dollars: number[], noun: string, top = TOP_ROWS, locale: Locale = "en"): Fold | null {
   const rest = dollars.slice(top);
   if (rest.length === 0) return null;
   const sum = rest.reduce((all, usd) => all + (Number.isFinite(usd) ? usd : 0), 0);
   const usd = Math.round(sum * 100) / 100 + 0;
   // Said from the sum itself, so a fold that cost under a cent reads
   // "<$0.01", never "$0.00".
-  const text = `${COUNT.format(rest.length)} more ${noun}${rest.length === 1 ? "" : "s"} · ${formatUsd(sum)}`;
+  const text = tr(
+    locale,
+    `另 ${COUNT.format(rest.length)} 个${NOUN_ZH[noun] ?? noun} · ${formatUsd(sum)}`,
+    `${COUNT.format(rest.length)} more ${noun}${rest.length === 1 ? "" : "s"} · ${formatUsd(sum)}`,
+  );
   return { count: rest.length, usd, text };
 }
 
@@ -301,13 +324,14 @@ function rows<T>(
   key: (entry: T) => string,
   label: (entry: T) => string | null = () => null,
   landings = false,
+  locale: Locale = "en",
 ): { rows: Row[]; dollars: number[] } {
   if (!Array.isArray(entries)) return { rows: [], dollars: [] };
   const sorted = (entries as T[])
     .map((entry) => ({
       key: key(entry),
       label: label(entry),
-      per_landing: landings ? perLanding(entry as Partial<CostLandings>) : undefined,
+      per_landing: landings ? perLanding(entry as Partial<CostLandings>, locale) : undefined,
       ...shown(entry as Partial<CostEntry>),
     }))
     .sort((a, b) => b.order - a.order || b.weight - a.weight || a.key.localeCompare(b.key));
@@ -318,8 +342,8 @@ function rows<T>(
         usd,
         unpriced,
         unpriced_tokens: weight,
-        unpriced_text: unpricedText(weight),
-        unpriced_short: unpricedShort(weight),
+        unpriced_text: unpricedText(weight, locale),
+        unpriced_short: unpricedShort(weight, locale),
         label: named,
         share: shareText(order, windowUsd),
       };
@@ -349,6 +373,7 @@ function missionName(entry: CostMission): string | null {
 export function unpricedNote(
   answer: Partial<CostAnswer> | null | undefined,
   say: (tokens: number) => string = formatTokens,
+  locale: Locale = "en",
 ): string | null {
   const unpriced = count(answer?.total?.unpriced_tokens);
   if (unpriced <= 0) return null;
@@ -364,6 +389,20 @@ export function unpricedNote(
     .filter((model) => model.tokens > 0 && model.name !== "")
     .sort((a, b) => b.tokens - a.tokens || a.name.localeCompare(b.name));
   const share = all > 0 ? unpriced / all : 0;
+  if (locale === "zh") {
+    const percentZh = share >= 0.01 ? `${Math.round(share * 100)}%` : "不足 1%";
+    const ofZh = all >= unpriced && all > 0 ? `（占 ${say(all)} 的 ${percentZh}）` : "";
+    const namedZh =
+      models.length === 1
+        ? `（${models[0].name}）`
+        : models.length > 1
+          ? `（${models.map((model) => `${model.name} ${say(model.tokens)}`).join("、")}）`
+          : "";
+    return (
+      `${say(unpriced)} 个 token${ofZh}运行在未定价的模型上${namedZh}：其费用未计入本页数字。` +
+      `可在 SPAWN_MODEL_PRICES 中为其定价（每百万 token 美元价：input、output、cache_write、cache_read）。`
+    );
+  }
   const percent = share >= 0.01 ? `${Math.round(share * 100)}%` : "under 1%";
   const of = all >= unpriced && all > 0 ? ` of ${say(all)} tokens (${percent})` : " tokens";
   const named =
@@ -387,7 +426,7 @@ function twoDigits(value: number): string {
 /** The note of a window that starts before the record's first message:
  * "Counted since <YYYY-MM-DD HH:MM> UTC", to the minute; null when the
  * record holds nothing or counts from the window's start. */
-export function countedSince(answer: Partial<CostAnswer> | null | undefined): string | null {
+export function countedSince(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): string | null {
   const counted = answer?.counted_since_ms;
   const since = answer?.since_ms;
   if (typeof counted !== "number" || !Number.isFinite(counted)) return null;
@@ -395,7 +434,20 @@ export function countedSince(answer: Partial<CostAnswer> | null | undefined): st
   const at = new Date(counted);
   if (Number.isNaN(at.getTime())) return null;
   const day = `${at.getUTCFullYear()}-${twoDigits(at.getUTCMonth() + 1)}-${twoDigits(at.getUTCDate())}`;
-  return `Counted since ${day} ${twoDigits(at.getUTCHours())}:${twoDigits(at.getUTCMinutes())} UTC`;
+  const minute = `${day} ${twoDigits(at.getUTCHours())}:${twoDigits(at.getUTCMinutes())} UTC`;
+  return tr(locale, `自 ${minute} 起计（此前无记录，数字可能偏低）`, `Counted since ${minute}`);
+}
+
+/** The title of the cost page's unpriced note (t505u P4): the note with
+ * every count in full (`unpriced_note`), a blank line, then how to price a
+ * model. The page shows the note compact; this keeps it exact. */
+export function unpricedNoteTitle(view: Pick<CostView, "unpriced_note"> & { locale?: Locale }): string {
+  const hint = tr(
+    view.locale ?? "en",
+    "SPAWN_MODEL_PRICES 是从模型名到四档单价的 JSON 对象；设置后整体替换内置价格，只对设置之后记录的调用生效。",
+    "SPAWN_MODEL_PRICES is a JSON object from model name to its four rates; set, it replaces the built-in prices whole. A price applies to calls recorded after it is set.",
+  );
+  return view.unpriced_note ? `${view.unpriced_note}\n\n${hint}` : hint;
 }
 
 /** The page's figures for one window's answer: the total, what a landing
@@ -405,48 +457,40 @@ export function countedSince(answer: Partial<CostAnswer> | null | undefined): st
  * line, most costly first, each with its unpriced count and its share of
  * the window; and since when the record counts, when the window starts
  * before it. */
-/** The title of the cost page's unpriced note (t505u P4): the note with
- * every count in full (`unpriced_note`), a blank line, then how to price a
- * model. The page shows the note compact; this keeps it exact. */
-export function unpricedNoteTitle(view: Pick<CostView, "unpriced_note">): string {
-  const hint =
-    "SPAWN_MODEL_PRICES is a JSON object from model name to its four rates; set, it replaces the built-in prices whole. A price applies to calls recorded after it is set.";
-  return view.unpriced_note ? `${view.unpriced_note}\n\n${hint}` : hint;
-}
-
-export function costView(answer: Partial<CostAnswer> | null | undefined): CostView {
+export function costView(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): CostView {
   const total = shown(answer?.total);
   const windowUsd = total.order;
-  const missions = rows<CostMission>(answer?.missions, windowUsd, (entry) => `#${entry.mission}`, missionName, true);
-  const tasks = rows<CostTask>(answer?.tasks, windowUsd, (entry) => `T${entry.task}`, taskLabel);
-  const agents = rows<CostAgent>(answer?.agents, windowUsd, (entry) => String(entry.agent));
+  const missions = rows<CostMission>(answer?.missions, windowUsd, (entry) => `#${entry.mission}`, missionName, true, locale);
+  const tasks = rows<CostTask>(answer?.tasks, windowUsd, (entry) => `T${entry.task}`, taskLabel, false, locale);
+  const agents = rows<CostAgent>(answer?.agents, windowUsd, (entry) => String(entry.agent), () => null, false, locale);
   return {
+    locale,
     total: total.usd,
     unpriced: total.unpriced,
-    unpriced_note: unpricedNote(answer),
-    unpriced_note_compact: unpricedNote(answer, compactCount),
-    per_landing: perLanding(answer),
+    unpriced_note: unpricedNote(answer, formatTokens, locale),
+    unpriced_note_compact: unpricedNote(answer, compactCount, locale),
+    per_landing: perLanding(answer, locale),
     missions: missions.rows,
     tasks: tasks.rows.slice(0, TOP_ROWS),
-    tasks_more: fold(tasks.dollars, "task"),
+    tasks_more: fold(tasks.dollars, "task", TOP_ROWS, locale),
     agents: agents.rows.slice(0, TOP_ROWS),
-    agents_more: fold(agents.dollars, "agent"),
-    since: countedSince(answer),
+    agents_more: fold(agents.dollars, "agent", TOP_ROWS, locale),
+    since: countedSince(answer, locale),
   };
 }
 
 // --- The dashboard (GitHub #64): four tiles, the trend, the budgets and the
-// ranked bars, from the same answer. Presentation only.
+// models ranked, from the same answer. Presentation only. The missions are
+// not ranked here: the page's one mission breakdown is costView's, with each
+// mission's dollars per landing. Unpriced use is said once, by the page's
+// note (costView's `unpriced_note`), not again on the tiles.
 
-/** One tile of the KPI row: its value as shown, the line under it, and the
- * unpriced mark's compact text when part of the figure has no price. */
+/** One tile of the KPI row: its value as shown, the line under it, and its
+ * hover. */
 export interface Tile {
   value: string;
   detail: string;
   title: string;
-  unpriced_short: string | null;
-  /** The same count in full ("+ 1,250,000 tokens unpriced"), for its title. */
-  unpriced_text: string | null;
 }
 
 /** One step of the trend: its bar's height (0-100, of the costliest step),
@@ -488,11 +532,10 @@ export interface Dashboard {
   /** How many steps had use with no price (not in their bar's height). */
   trend_unpriced: number;
   budgets: BudgetGauge[];
-  missions: RankBar[];
   models: RankBar[];
 }
 
-/** How many bars each ranking shows. */
+/** How many bars the model ranking shows. */
 export const TOP_BARS = 5;
 
 function finiteOr(value: unknown, otherwise: number): number {
@@ -500,27 +543,38 @@ function finiteOr(value: unknown, otherwise: number): number {
 }
 
 /** A window's length in words: "24 h", "7 days". */
-function lengthWords(answer: Partial<CostAnswer> | null | undefined): string {
+function lengthWords(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): string {
   const length = finiteOr(answer?.until_ms, 0) - finiteOr(answer?.since_ms, 0);
-  if (length > 0 && length <= 86_400_000) return `${Math.round(length / 3_600_000)} h`;
-  if (length > 86_400_000) return `${Math.round(length / 86_400_000)} days`;
-  return String(answer?.window ?? "window");
+  if (length > 0 && length <= 86_400_000) {
+    const hours = Math.round(length / 3_600_000);
+    return tr(locale, `${hours} 小时`, `${hours} h`);
+  }
+  if (length > 86_400_000) {
+    const days = Math.round(length / 86_400_000);
+    return tr(locale, `${days} 天`, `${days} days`);
+  }
+  return String(answer?.window ?? tr(locale, "窗口", "window"));
 }
 
 /** The spend's change against the previous window of equal length:
  * "▲ 23% vs previous 24 h", "▼ 8% …", "same as previous 24 h"; when the
  * previous window cost nothing priced, its amount ("previous 24 h:
  * $0.00"); null with no previous window in the answer. */
-export function spendDelta(answer: Partial<CostAnswer> | null | undefined): string | null {
+export function spendDelta(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): string | null {
   const previous = answer?.previous;
   if (!previous || typeof previous !== "object") return null;
   const now = finiteOr(answer?.total?.usd, 0);
   const before = finiteOr(previous.total?.usd, 0);
-  const span = `previous ${lengthWords(answer)}`;
-  if (before <= 0) return `${span}: ${shown(previous.total).usd}`;
+  const length = lengthWords(answer, locale);
+  if (before <= 0) {
+    const was = shown(previous.total).usd;
+    const figure = was === "unpriced" ? unpricedWord(locale) : was;
+    return tr(locale, `前 ${length}：${figure}`, `previous ${length}: ${figure}`);
+  }
   const percent = Math.round(((now - before) * 100) / before);
-  if (percent === 0) return `same as ${span}`;
-  return `${percent > 0 ? "▲" : "▼"} ${Math.abs(percent)}% vs ${span}`;
+  if (percent === 0) return tr(locale, `与前 ${length} 持平`, `same as previous ${length}`);
+  const arrow = percent > 0 ? "▲" : "▼";
+  return tr(locale, `${arrow} ${Math.abs(percent)}% 较前 ${length}`, `${arrow} ${Math.abs(percent)}% vs previous ${length}`);
 }
 
 function tokenParts(entry: Partial<CostEntry> | null | undefined) {
@@ -563,7 +617,7 @@ function stepLabel(sinceMs: number, stepMs: number): string {
  * that cost anything at least 2, so it never looks empty), and its hover:
  * "<start> – <end> UTC: $1.20", to the minute, with its unpriced count
  * when it has one. */
-export function trendBars(answer: Partial<CostAnswer> | null | undefined): TrendBar[] {
+export function trendBars(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): TrendBar[] {
   const steps = Array.isArray(answer?.trend) ? answer.trend : [];
   const step = finiteOr(answer?.trend_step_ms, HOUR_MS);
   const until = finiteOr(answer?.until_ms, Number.POSITIVE_INFINITY);
@@ -572,7 +626,7 @@ export function trendBars(answer: Partial<CostAnswer> | null | undefined): Trend
     const usd = finiteOr(s?.usd, 0);
     const unpricedTokens = count(s?.unpriced_tokens);
     const since = finiteOr(s?.since_ms, 0);
-    const extra = unpricedText(unpricedTokens);
+    const extra = unpricedText(unpricedTokens, locale);
     return {
       label: stepLabel(since, step),
       title: `${utcMinute(since)} – ${utcMinute(Math.min(since + step, until))} UTC: ${formatUsd(usd)}${extra ? ` ${extra}` : ""}`,
@@ -585,7 +639,7 @@ export function trendBars(answer: Partial<CostAnswer> | null | undefined): Trend
 /** Each mission's daily budget as a gauge, named as the mission rows name
  * it: "$3.20 of $5.00 today (UTC)", "64%"; `over` at or past the budget,
  * the `cost_budget` alert's rule. A budget not above zero is no gauge. */
-export function budgetGauges(answer: Partial<CostAnswer> | null | undefined): BudgetGauge[] {
+export function budgetGauges(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): BudgetGauge[] {
   const budgets = Array.isArray(answer?.budgets) ? answer.budgets : [];
   const names = new Map<number, string | null>();
   for (const m of Array.isArray(answer?.missions) ? answer.missions : []) names.set(m.mission, missionName(m));
@@ -598,7 +652,11 @@ export function budgetGauges(answer: Partial<CostAnswer> | null | undefined): Bu
       return {
         key: `#${b.mission}`,
         label: names.get(b.mission) ?? null,
-        text: `${formatUsd(spent)} of ${formatUsd(budget)} today (UTC)`,
+        text: tr(
+          locale,
+          `今日已用 ${formatUsd(spent)} / ${formatUsd(budget)}（UTC）`,
+          `${formatUsd(spent)} of ${formatUsd(budget)} today (UTC)`,
+        ),
         percent: ratio > 0 && ratio < 0.01 ? "<1%" : `${Math.round(ratio * 100)}%`,
         width: Math.min(100, Math.max(0, ratio * 100)),
         over: spent >= budget,
@@ -617,54 +675,70 @@ function bars(rowsOf: Row[], dollars: number[], windowUsd: number): RankBar[] {
 }
 
 /** The dashboard of one window's answer: the four tiles (spend with its
- * change, tokens priced and unpriced, the cache-read share, the cost of a
- * landed task), the trend, the budget gauges, and the top missions and
- * models as bars of their share. */
-export function dashboard(answer: Partial<CostAnswer> | null | undefined): Dashboard {
+ * change, tokens with the priced part, the cache-read share, the cost of a
+ * landed task), the trend, the budget gauges, and the top models as bars of
+ * their share. */
+export function dashboard(answer: Partial<CostAnswer> | null | undefined, locale: Locale = "en"): Dashboard {
   const total = shown(answer?.total);
   const windowUsd = total.order;
   const { all, input, cache_read } = tokenParts(answer?.total);
   const unpricedTokens = count(answer?.total?.unpriced_tokens);
   const landed = count(answer?.landed);
   const perLandingUsd = answer?.usd_per_landing;
-  const missions = rows<CostMission>(answer?.missions, windowUsd, (entry) => `#${entry.mission}`, missionName);
-  const models = rows<CostModel>(answer?.models, windowUsd, (entry) => String(entry.model));
-  const trend = trendBars(answer);
+  const models = rows<CostModel>(answer?.models, windowUsd, (entry) => String(entry.model), () => null, false, locale);
+  const trend = trendBars(answer, locale);
   const step = finiteOr(answer?.trend_step_ms, HOUR_MS);
   return {
     spend: {
-      value: total.usd,
-      detail: spendDelta(answer) ?? `last ${lengthWords(answer)}`,
-      title: "The window's priced dollars, against the window of equal length just before it",
-      unpriced_short: unpricedShort(unpricedTokens),
-      unpriced_text: unpricedText(unpricedTokens),
+      value: total.usd === "unpriced" ? unpricedWord(locale) : total.usd,
+      detail: spendDelta(answer, locale) ?? tr(locale, `近 ${lengthWords(answer, locale)}`, `last ${lengthWords(answer)}`),
+      title: tr(
+        locale,
+        "本窗口已定价的美元支出，与紧邻其前、等长的上一窗口相比",
+        "The window's priced dollars, against the window of equal length just before it",
+      ),
     },
     tokens: {
       value: compactCount(all),
-      detail: `${compactCount(Math.max(0, all - unpricedTokens))} priced`,
-      title: `${formatTokens(all)} tokens: input, output, cache write and cache read`,
-      unpriced_short: unpricedShort(unpricedTokens),
-      unpriced_text: unpricedText(unpricedTokens),
+      detail: tr(
+        locale,
+        `已定价 ${compactCount(Math.max(0, all - unpricedTokens))}`,
+        `${compactCount(Math.max(0, all - unpricedTokens))} priced`,
+      ),
+      title: tr(
+        locale,
+        `${formatTokens(all)} token：input、output、cache write 与 cache read`,
+        `${formatTokens(all)} tokens: input, output, cache write and cache read`,
+      ),
     },
     cache: {
       value: cacheShare(answer?.total),
-      detail: `${compactCount(cache_read)} of ${compactCount(cache_read + input)} read from cache`,
-      title: "Cache-read tokens over cache-read plus input tokens",
-      unpriced_short: null,
-      unpriced_text: null,
+      detail: tr(
+        locale,
+        `${compactCount(cache_read + input)} 中 ${compactCount(cache_read)} 命中缓存`,
+        `${compactCount(cache_read)} of ${compactCount(cache_read + input)} read from cache`,
+      ),
+      title: tr(locale, "cache read token ÷（cache read + input token）", "Cache-read tokens over cache-read plus input tokens"),
     },
     landing: {
       value: landed > 0 ? formatUsd(finiteOr(perLandingUsd, Number.NaN)) : "—",
-      detail: landed > 0 ? `${COUNT.format(landed)} landed` : "no landing in the window",
-      title: "The window's priced dollars over the tasks that landed or were accepted in it",
-      unpriced_short: null,
-      unpriced_text: null,
+      detail:
+        landed > 0
+          ? tr(locale, `落地 ${COUNT.format(landed)} 次`, `${COUNT.format(landed)} landed`)
+          : tr(locale, "窗口内无落地", "no landing in the window"),
+      title: tr(
+        locale,
+        "本窗口已定价美元 ÷ 窗口内落地或被验收的任务数",
+        "The window's priced dollars over the tasks that landed or were accepted in it",
+      ),
     },
     trend,
-    trend_note: step <= HOUR_MS ? "hours back from now, UTC" : "days back from now, UTC",
+    trend_note:
+      step <= HOUR_MS
+        ? tr(locale, "按小时从现在回溯，UTC", "hours back from now, UTC")
+        : tr(locale, "按天从现在回溯，UTC", "days back from now, UTC"),
     trend_unpriced: trend.filter((bar) => bar.unpriced).length,
-    budgets: budgetGauges(answer),
-    missions: bars(missions.rows, missions.dollars, windowUsd),
+    budgets: budgetGauges(answer, locale),
     models: bars(models.rows, models.dollars, windowUsd),
   };
 }
