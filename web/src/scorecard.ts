@@ -6,6 +6,8 @@
 
 import { readApi } from "./api";
 import { compactCount } from "./format.ts";
+import { tr } from "./i18n.ts";
+import type { Locale } from "./i18n.ts";
 import { formatCost, formatDecimal, modelCostText, modelCostTitle } from "./scorecardFormat.ts";
 import { tokenReachOf } from "./tokenReach.ts";
 
@@ -369,39 +371,45 @@ export async function fetchScorecard(
 // ---------------------------------------------------------------------------
 // Meaning: labels and formatting. Pure, no React.
 
-export interface DimensionInfo {
-  label: string;
-  /** Column heading of the per-day table. */
-  short: string;
-  /** What the value counts. */
-  unit: string;
+/** Words in both of the page's locales. */
+export interface Words {
+  zh: string;
+  en: string;
 }
 
+export interface DimensionInfo {
+  label: Words;
+  /** What the value counts. */
+  unit: Words;
+}
+
+/** Nine dimensions: the page lays them out as one 3×3 grid. */
 export const DIMENSION_INFO: Record<DimensionKey, DimensionInfo> = {
-  throughput: { label: "Throughput", short: "Throughput", unit: "landings per open hour" },
-  lead_time: { label: "Lead time", short: "Lead time", unit: "per landing" },
-  report_to_live: { label: "Report to live", short: "Report to live", unit: "per landing" },
-  first_pass: { label: "First-pass quality", short: "First pass", unit: "of landings, first pass" },
-  rework: { label: "Rework", short: "Rework", unit: "send-backs per landing" },
-  autonomy: { label: "Autonomy", short: "Autonomy", unit: "interventions per landing" },
-  reliability: { label: "Reliability", short: "Reliability", unit: "events per landing" },
-  cost: { label: "Cost", short: "Cost", unit: "tokens per landing" },
-  gate_time: { label: "Gate time", short: "Gate time", unit: "per gate run" },
+  throughput: { label: { zh: "吞吐", en: "Throughput" }, unit: { zh: "每开放小时落地数", en: "landings per open hour" } },
+  lead_time: { label: { zh: "交付周期", en: "Lead time" }, unit: { zh: "每次落地", en: "per landing" } },
+  report_to_live: { label: { zh: "报告到上线", en: "Report to live" }, unit: { zh: "每次落地", en: "per landing" } },
+  first_pass: { label: { zh: "一次通过率", en: "First pass" }, unit: { zh: "落地中一次通过", en: "of landings, first pass" } },
+  rework: { label: { zh: "返工", en: "Rework" }, unit: { zh: "每次落地退回次数", en: "send-backs per landing" } },
+  autonomy: { label: { zh: "自治度", en: "Autonomy" }, unit: { zh: "每次落地人工干预", en: "interventions per landing" } },
+  reliability: { label: { zh: "可靠性", en: "Reliability" }, unit: { zh: "每次落地故障事件", en: "events per landing" } },
+  cost: { label: { zh: "成本", en: "Cost" }, unit: { zh: "每次落地 token", en: "tokens per landing" } },
+  gate_time: { label: { zh: "门禁耗时", en: "Gate time" }, unit: { zh: "每次门禁运行", en: "per gate run" } },
 };
 
-export function directionLabel(better: Better): string {
-  return better === "higher" ? "higher is better" : "lower is better";
+/** Words in the page's locale. */
+export function say(locale: Locale, words: Words): string {
+  return tr(locale, words.zh, words.en);
 }
 
 /** What `n` counts: landings, or gate runs for gate time. */
-export function nUnit(key: DimensionKey, n: number): string {
-  if (key === "gate_time") return n === 1 ? "gate run" : "gate runs";
-  return n === 1 ? "landing" : "landings";
+export function nUnit(key: DimensionKey, n: number, locale: Locale = "en"): string {
+  if (key === "gate_time") return tr(locale, "次门禁", n === 1 ? "gate run" : "gate runs");
+  return tr(locale, "次落地", n === 1 ? "landing" : "landings");
 }
 
 /** Exactly what a dimension below the minimum reads. */
-export function notEnoughText(n: number, minN: number): string {
-  return `not enough data (n ${n}, minimum ${minN})`;
+export function notEnoughText(n: number, minN: number, locale: Locale = "en"): string {
+  return tr(locale, `数据不足（n ${n}，至少 ${minN}）`, `not enough data (n ${n}, minimum ${minN})`);
 }
 
 /** Milliseconds as hours, the unit the titles spell out: "5.00 h". */
@@ -480,9 +488,10 @@ export function showValue(
   key: DimensionKey,
   dimension: DimensionBase,
   minN: number,
+  locale: Locale = "en",
 ): Shown {
   if (!dimension.enough) {
-    const words = notEnoughText(dimension.n, minN);
+    const words = notEnoughText(dimension.n, minN, locale);
     return { text: words, title: words, enough: false };
   }
   return {
@@ -498,12 +507,13 @@ export function showCell(
   key: DimensionKey,
   dimension: DimensionBase,
   minN: number,
+  locale: Locale = "en",
 ): Shown {
   if (!dimension.enough) {
-    return { text: "—", title: notEnoughText(dimension.n, minN), enough: false };
+    return { text: "—", title: notEnoughText(dimension.n, minN, locale), enough: false };
   }
   const raw = rawTitle(key, dimension.value);
-  const n = `n ${dimension.n} ${nUnit(key, dimension.n)}`;
+  const n = `n ${dimension.n} ${nUnit(key, dimension.n, locale)}`;
   return {
     text: formatValue(key, dimension.value),
     title: raw ? `${raw} · ${n}` : n,
@@ -524,14 +534,14 @@ export interface TrendMark {
 /** The arrow and colour of a trend. The arrow is the way the value moved,
  * the tone whether that was good: a throughput that got worse went down,
  * a lead time that got worse went up. Null trend, no mark. */
-export function trendMark(trend: Trend | null, better: Better): TrendMark | null {
+export function trendMark(trend: Trend | null, better: Better, locale: Locale = "en"): TrendMark | null {
   if (trend === null) return null;
-  if (trend === "same") return { arrow: "→", tone: "flat", label: "same" };
+  if (trend === "same") return { arrow: "→", tone: "flat", label: tr(locale, "持平", "same") };
   const up = (trend === "better") === (better === "higher");
   return {
     arrow: up ? "↑" : "↓",
     tone: trend === "better" ? "good" : "bad",
-    label: trend,
+    label: trend === "better" ? tr(locale, "变好", "better") : tr(locale, "变差", "worse"),
   };
 }
 
@@ -721,9 +731,9 @@ export function isoUtc(ms: number | null): string {
 }
 
 /** How a scope is named: "Fleet", or "Mission #2". */
-export function scopeLabel(scope: Pick<ScorecardScope, "scope" | "mission">): string {
-  if (scope.scope === "fleet") return "Fleet";
-  return scope.mission === null ? "Mission" : `Mission #${scope.mission}`;
+export function scopeLabel(scope: Pick<ScorecardScope, "scope" | "mission">, locale: Locale = "en"): string {
+  if (scope.scope === "fleet") return tr(locale, "全舰队", "Fleet");
+  return scope.mission === null ? tr(locale, "任务", "Mission") : tr(locale, `任务 #${scope.mission}`, `Mission #${scope.mission}`);
 }
 
 /** The windows the picker offers, passed to the server as `since`. */

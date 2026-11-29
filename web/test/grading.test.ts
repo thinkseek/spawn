@@ -102,6 +102,41 @@ test("normalizeGrading handles empty, malformed, and top-down catalog payloads",
   assert.equal(groups[3].presets[0].preset_id, "fresh-unexamined");
 });
 
+test("tier groups carry data only: which models fill a tier comes from the catalog, not from copy", () => {
+  const empty = groupByTopDownTier([]);
+  assert.deepEqual(empty, [
+    { id: "t3", grade: "l3", tierRole: "top-decision", presets: [] },
+    { id: "t2", grade: "l2", tierRole: "mainline", presets: [] },
+    { id: "t1", grade: "l1", tierRole: "mechanical-offload", presets: [] },
+  ]);
+  const sources = [
+    readFileSync(new URL("../src/grading.ts", import.meta.url), "utf8"),
+    readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8"),
+  ];
+  for (const source of sources) {
+    assert.doesNotMatch(source, /fable|gemini|deepseek|kimi|neon/i, "no concrete model name is written into the grading page");
+  }
+});
+
+test("GradingView tells the three tiers once, in one hierarchy, with each preset's track record", () => {
+  const view = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
+  assert.ok(!view.includes("function TopDownOverview(") && !view.includes("function TierSection("), "the overview and per-tier cards are one view");
+  assert.ok(view.includes("function TierHierarchy(") && view.includes("<TierBlock "), "tiers nest their presets");
+  assert.ok(view.includes("episodeStatsByPreset(") && view.includes("<PresetStats "), "each preset shows its episode aggregate");
+});
+
+test("EpisodeRow is compact: no duplicate state chip, no zero rework, no bare seq, linked ids, truncated list", () => {
+  const view = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
+  const row = view.slice(view.indexOf("function EpisodeRow("));
+  assert.ok(row.includes("episode.state !== episode.outcome &&"), "state chip only when it differs from outcome");
+  assert.ok(row.includes("episode.rework > 0 &&"), "rework shown only when non-zero");
+  assert.doesNotMatch(row, /seq \{/, "no bare event seq is printed");
+  assert.ok(row.includes('hashFor({ view: "sessions", detail: episode.session_id })'), "session id links to its session");
+  assert.ok(row.includes('hashFor({ view: "missions", detail: null })'), "mission id links to Missions");
+  const section = view.slice(view.indexOf("function EpisodesTimelineSection("), view.indexOf("function EpisodeRow("));
+  assert.ok(section.includes("filtered.slice(0, EPISODE_PREVIEW)") && section.includes("aria-expanded={showAll}"), "list truncates with a show-all toggle");
+});
+
 test("groupByTopDownTier sorts active ahead of demoted and omits empty ungraded bucket", () => {
   const catalog = normalizeGrading({
     presets: [
@@ -265,8 +300,8 @@ test("taskGradingSummary suppresses plain unrouted historical l2 tasks while sho
 
 test("GradingView declutters Episode Replay diagnostics into collapsible disclosure without header overflow", () => {
   const view = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
-  const tierBlock = view.slice(view.indexOf("function TierSection("), view.indexOf("function PresetRow("));
-  assert.ok(tierBlock.includes("flex-wrap items-center gap-2"), "TierSection header wraps preset badge");
+  const tierBlock = view.slice(view.indexOf("function TierBlock("), view.indexOf("function PresetRow("));
+  assert.ok(tierBlock.includes("flex min-w-0 flex-wrap items-center"), "TierBlock header wraps grade badge and role");
 
   const episodeSection = view.slice(view.indexOf("function EpisodesTimelineSection("), view.indexOf("function EpisodeRow("));
   const cardHeaderSlice = episodeSection.slice(

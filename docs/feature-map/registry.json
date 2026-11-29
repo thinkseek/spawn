@@ -2481,10 +2481,6 @@
         },
         {
           "kind": "depends_on",
-          "target": "cap-web-fleet-board"
-        },
-        {
-          "kind": "depends_on",
           "target": "cap-web-shell-design-system"
         }
       ],
@@ -3620,7 +3616,7 @@
         "web/src/components/agents/AgentComposerPanel.tsx",
         "web/src/components/agents/AgentDiscoverySidebar.tsx",
         "web/src/components/agents/AgentObservabilityCard.tsx",
-        "web/src/components/agents/AgentQueueInspectorCard.tsx",
+        "web/src/components/agents/AgentQueueList.tsx",
         "web/src/components/agents/AgentScreenPanel.tsx",
         "web/src/components/agents/AgentsConsoleView.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
@@ -4169,6 +4165,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-session-trace-views"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-agent-grading"
         }
       ],
       "provenance": {

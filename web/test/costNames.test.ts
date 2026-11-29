@@ -97,7 +97,8 @@ test("(c) the page's unpriced mark sits on the row's second line, its full count
   // t505u P4: the mark shows the compact count (row.unpriced_short), the
   // full one stays in its title (`text`).
   assert.match(page, /<UnpricedMark key=\{text\} text=\{text\} label=\{row\.unpriced_short \?\? text\} \/>/);
-  assert.match(page, /title=\{`\$\{text\}: these tokens ran on a model SPAWN_MODEL_PRICES does not price/);
+  // Wave 3: the title is bilingual; its English half still opens with the full count.
+  assert.match(page, /title=\{tr\(\s*locale,[\s\S]*?`\$\{text\}: these tokens ran on a model SPAWN_MODEL_PRICES does not price/);
   assert.match(page, /"tnum ml-auto shrink-0 whitespace-nowrap"/);
   assert.match(page, /first\.label \? "shrink-0" : "min-w-0 truncate"/);
   assert.match(page, /<span className="min-w-0 flex-1 truncate text-foreground" title=\{first\.label\}>/);

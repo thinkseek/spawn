@@ -18,6 +18,7 @@ import {
 import {
   buildQueueDispatchRequest,
   buildQueueGuardFields,
+  defaultSendPolicyMode,
   buildSendKeysAction,
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
@@ -25,10 +26,7 @@ import {
   createActionChain,
   DEFAULT_AGENT_EVENTS_LIMIT,
   DEFAULT_QUEUE_LIST_LIMIT,
-  defaultSendPolicyMode,
-  describeAgentHealth,
   describeDirectKeyNotice,
-  describeSessionDiscovery,
   directKeyboardSupport,
   directKeyFromEvent,
   directKeyToAction,
@@ -49,7 +47,6 @@ import {
   reduceAgentEvents,
   reduceAgentQueue,
   reduceDiscovery,
-  reduceEventsSync,
   reduceQueueMutation,
   reduceSnapshot,
   resetDirectKeyQueue,
@@ -69,15 +66,12 @@ import {
   type AgentQueuePromoteRequest,
   type DirectKeyNotice,
   type DiscoveredTerminal,
-  type EventsSyncState,
   type HeldQueueKey,
   type LatestSnapshot,
-  type QueueGuardOption,
   type QueueKeyUse,
   type QueueMutationState,
   type QueueRequestIdentity,
   type ReorderDirection,
-  type SendPolicyMode,
   type SerializedActionPorts,
   type SnapshotLoadState,
   type TuiAction,
@@ -87,12 +81,10 @@ import {
   deleteGlobalAgentQueueItem,
   fetchGlobalAgentEvents,
   fetchGlobalAgentQueue,
-  fetchGlobalAgentQueueItem,
   fetchGlobalAgentSnapshot,
   fetchGlobalAgents,
   patchGlobalAgentQueueItem,
   postGlobalAgentAction,
-  postGlobalAgentEventsSync,
   postGlobalAgentQueueDispatch,
   postGlobalAgentQueueDrain,
   postGlobalAgentQueuePromote,
@@ -122,15 +114,16 @@ import {
   QUEUE_POLL_MS,
   SNAPSHOT_POLL_MS,
   matchesSearch,
-  type ComposerTab,
+  primaryAgentStatus,
   type OriginFilter,
+  type WorkbenchMode,
 } from "./agentConsoleHelpers";
 import { AgentDiscoverySidebar } from "./AgentDiscoverySidebar";
-import { AgentObservabilityCard } from "./AgentObservabilityCard";
 import {
-  AgentQueueInspectorCard,
-  type InspectedQueueItemState,
-} from "./AgentQueueInspectorCard";
+  AgentObservabilityCard,
+  type ObservabilityTab,
+} from "./AgentObservabilityCard";
+import { AgentQueueList } from "./AgentQueueList";
 import { AgentScreenPanel } from "./AgentScreenPanel";
 
 /** What a composer action builder answers: the action, or why there is none. */
@@ -219,13 +212,9 @@ export function AgentsConsoleView({
   );
   const [queueMutationState, setQueueMutationState] =
     useState<QueueMutationState>({ kind: "idle" });
-  const [eventsSyncState, setEventsSyncState] = useState<EventsSyncState>({
-    kind: "idle",
-  });
-  const [observabilityTab, setObservabilityTab] = useState<"events" | "procs">(
-    "events",
-  );
-  const [observabilityExpanded, setObservabilityExpanded] = useState(true);
+  const [observabilityTab, setObservabilityTab] =
+    useState<ObservabilityTab>("events");
+  const [observabilityExpanded, setObservabilityExpanded] = useState(false);
   const [actionState, setActionState] = useState<ActionSubmissionState>({
     kind: "idle",
   });
@@ -252,25 +241,25 @@ export function AgentsConsoleView({
     null,
   );
 
-  // Action & AR-4C queue composer inputs
-  const [composerTab, setComposerTab] = useState<ComposerTab>("queue");
+  // The workbench: how a message is sent, and the queue's delivery options.
+  const [workbenchMode, setWorkbenchMode] = useState<WorkbenchMode>("queue");
   const [queueMode, setQueueMode] = useState<AgentQueueMode>("auto");
-  const [queueGuardOption, setQueueGuardOption] =
-    useState<QueueGuardOption>("none");
+  // Deliveries from the queue carry the screen's guard while this is on.
+  const [screenCheck, setScreenCheck] = useState(false);
+  // The idempotency key the next dispatch leaves with. The view makes every
+  // key itself; the operator never types one.
   const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(freshQueueKey);
   // Every idempotency key this view has sent a queue dispatch with, and what
   // became of it. A ref, read when a dispatch leaves: the key it carries is
   // judged against what has been sent by then, not against a render.
   const queueKeyUsesRef = useRef(new Map<string, QueueKeyUse>());
   const textDraft = useDraft();
-  const [policyMode, setPolicyMode] =
-    useState<SendPolicyMode>("only_if_guard");
-  const [waitAfterSendMs, setWaitAfterSendMs] = useState<string>("");
   const chordDraft = useDraft();
   const [interruptConfirming, setInterruptConfirming] = useState(false);
 
-  // Queue inspector interactive state
-  const [drainConfirmForce, setDrainConfirmForce] = useState(false);
+  // Queue list interactive state. `queueOpen` is the operator's choice for
+  // the selection on show; null follows the queue (open while items wait).
+  const [queueOpen, setQueueOpen] = useState<boolean | null>(null);
   const [editingItemId, setEditingItemId] = useState<number | null>(null);
   const editDraft = useDraft();
   const setEditDraft = editDraft.set;
@@ -278,10 +267,7 @@ export function AgentsConsoleView({
     number | null
   >(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
-  const [inspectedItem, setInspectedItem] =
-    useState<InspectedQueueItemState | null>(null);
 
-  const policyInitAddressRef = useRef<string | null>(null);
   const eventsCursorRef = useRef<{
     address: string | null;
     key: string | null;
@@ -383,26 +369,18 @@ export function AgentsConsoleView({
         ? curr
         : { kind: "idle" },
     );
-    setEventsSyncState((curr) =>
-      curr.kind === "idle" ||
-      ("address" in curr && curr.address === selectedAddress)
-        ? curr
-        : { kind: "idle" },
-    );
     setStaleGuardAddress((curr) => (curr === selectedAddress ? curr : null));
     setInterruptConfirming(false);
     setRequeueConfirmItemId(null);
     setEditingItemId(null);
     setEditDraft("");
-    setDrainConfirmForce(false);
-    setInspectedItem(null);
+    setQueueOpen(null);
     if (selectedAddress === null) {
       setMobileDetailOpen(false);
       setSnapshotState({ kind: "idle" });
       setEventsState({ kind: "idle" });
       setQueueState({ kind: "idle" });
       eventsCursorRef.current = { address: null, key: null };
-      policyInitAddressRef.current = null;
     } else {
       if (eventsCursorRef.current.address !== selectedAddress) {
         eventsCursorRef.current = { address: selectedAddress, key: null };
@@ -576,10 +554,6 @@ export function AgentsConsoleView({
             nowMs: Date.now(),
           }),
         );
-        if (policyInitAddressRef.current !== address) {
-          policyInitAddressRef.current = address;
-          setPolicyMode(defaultSendPolicyMode(res.data));
-        }
         setActionState((curr) =>
           reduceAction(curr, {
             type: "conflict_snapshot_refreshed",
@@ -860,14 +834,6 @@ export function AgentsConsoleView({
     return () => window.clearInterval(timer);
   }, [hasActiveDelivering]);
 
-  const healthMeta = useMemo(
-    () =>
-      eventsData
-        ? describeAgentHealth(eventsData.summary.health, locale)
-        : null,
-    [eventsData, locale],
-  );
-
   const visibleActionState: ActionSubmissionState =
     actionState.kind === "idle" ||
     (selectedAddress !== null && actionState.address === selectedAddress)
@@ -880,14 +846,7 @@ export function AgentsConsoleView({
       ? queueMutationState
       : { kind: "idle" };
 
-  const visibleEventsSyncState: EventsSyncState =
-    eventsSyncState.kind === "idle" ||
-    (selectedAddress !== null && eventsSyncState.address === selectedAddress)
-      ? eventsSyncState
-      : { kind: "idle" };
-
   const queueSubmitting = queueMutationState.kind === "submitting";
-  const eventsSyncing = eventsSyncState.kind === "syncing";
 
   const activeSnapshot: TuiSnapshot | null = snapshotFromState(
     snapshotState,
@@ -1267,27 +1226,23 @@ export function AgentsConsoleView({
 
   const handleSendText = async () => {
     if (!selectedAddress || actionSubmitting) return;
-    const waitMsRaw = waitAfterSendMs.trim();
-    let waitTimeoutMs: number | undefined;
-    if (waitMsRaw.length > 0) {
-      const parsed = Number.parseInt(waitMsRaw, 10);
-      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 120_000) {
-        setActionState({
-          kind: "failed",
-          address: selectedAddress,
-          message: "发送后等待超时需为 1..=120000 的整数毫秒",
-        });
-        return;
-      }
-      waitTimeoutMs = parsed;
-    }
     const text = textDraft.text;
     const draftVersion = textDraft.version();
-    const mode = policyMode;
+    // The policy follows the screen the text is sent on: guarded on a styled
+    // screen, "not while blocked" on a plain-text one. Chosen when its turn
+    // comes, from the newest snapshot, like the guard it carries.
     await dispatchAction(
       selectedAddress,
       (fresh) =>
-        buildSendTextAction({ text, mode, waitTimeoutMs, capabilities: fresh }),
+        buildSendTextAction({
+          text,
+          mode: defaultSendPolicyMode(
+            latestSnapshotRef.current?.address === selectedAddress
+              ? latestSnapshotRef.current.snapshot
+              : null,
+          ),
+          capabilities: fresh,
+        }),
       // Only the draft that was sent: one typed since stays, the same words
       // included.
       () => textDraft.release(draftVersion),
@@ -1335,21 +1290,6 @@ export function AgentsConsoleView({
     await dispatchAction(selectedAddress, () => ({
       ok: true,
       action: { action: "interrupt", timeout_ms: 5_000 },
-    }));
-  };
-
-  const handleWaitSettled = async () => {
-    if (
-      !selectedAddress ||
-      actionSubmitting ||
-      isReadOnly ||
-      capabilities.terminalExited
-    ) {
-      return;
-    }
-    await dispatchAction(selectedAddress, () => ({
-      ok: true,
-      action: { action: "wait_settled", timeout_ms: 5_000 },
     }));
   };
 
@@ -1491,7 +1431,7 @@ export function AgentsConsoleView({
       mode: identity.mode,
       text: identity.text,
       key: leaving.key,
-      guardOption: queueGuardOption,
+      guardOption: screenCheck ? "expected_guard" : "none",
       // Bound when the request leaves, like every guarded action: never the
       // guard a render from before an answered action still holds.
       capabilities: capabilitiesNow(targetAddress),
@@ -1527,17 +1467,12 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
+      const replayNote = replayed
+        ? tr(locale, " · 重复提交已合并", " · duplicate merged")
+        : "";
       const summaryMsg = dispatched
-        ? tr(
-            locale,
-            `#${item.id} (${item.mode}) 已立即投递${replayed ? " · 幂等重放 (replayed)" : ""}`,
-            `#${item.id} (${item.mode}) dispatched immediately${replayed ? " · idempotent replay" : ""}`,
-          )
-        : tr(
-            locale,
-            `#${item.id} (${item.mode}) 已持久化入队 · pos=${item.position}${replayed ? " · 幂等重放 (replayed)" : ""}`,
-            `#${item.id} (${item.mode}) queued persistently · pos=${item.position}${replayed ? " · idempotent replay" : ""}`,
-          );
+        ? tr(locale, `#${item.id} 已送达${replayNote}`, `#${item.id} delivered${replayNote}`)
+        : tr(locale, `#${item.id} 已加入队列${replayNote}`, `#${item.id} queued${replayNote}`);
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
           type: "succeeded",
@@ -1566,11 +1501,7 @@ export function AgentsConsoleView({
     }
     const targetAddress = selectedAddress;
     const guard = buildQueueGuardFields(
-      drainConfirmForce
-        ? "force"
-        : queueGuardOption === "expected_guard"
-          ? "expected_guard"
-          : "none",
+      screenCheck ? "expected_guard" : "none",
       capabilitiesNow(targetAddress),
     );
     if (!guard.ok) {
@@ -1604,14 +1535,16 @@ export function AgentsConsoleView({
       const msg = drained
         ? tr(
             locale,
-            `已排空队头${item ? ` #${item.id}` : ""}`,
-            `Drained queue head${item ? ` #${item.id}` : ""}`,
+            `已送出下一条${item ? ` #${item.id}` : ""}`,
+            `Sent the next item${item ? ` #${item.id}` : ""}`,
           )
-        : tr(
-            locale,
-            `暂未排空（${reason ?? "no_change"}）${item ? ` · 队头 #${item.id}` : ""}`,
-            `Not drained (${reason ?? "no_change"})${item ? ` · head #${item.id}` : ""}`,
-          );
+        : reason === "empty"
+          ? tr(locale, "队列里没有等待的指令", "Nothing is waiting in the queue")
+          : tr(
+              locale,
+              `暂未送出${item ? ` #${item.id}` : ""}${reason ? `（${reason}）` : ""}`,
+              `Not sent yet${item ? ` #${item.id}` : ""}${reason ? ` (${reason})` : ""}`,
+            );
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
           type: "succeeded",
@@ -1621,7 +1554,6 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
-      setDrainConfirmForce(false);
       refreshAfterQueueMutation(targetAddress, true);
     } else {
       handleQueueMutationFailure(targetAddress, "drain", res.error);
@@ -1656,11 +1588,6 @@ export function AgentsConsoleView({
           item: res.data,
           nowMs: Date.now(),
         }),
-      );
-      setInspectedItem((curr) =>
-        curr && curr.address === targetAddress && curr.item?.id === id
-          ? { ...curr, item: res.data }
-          : curr,
       );
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
@@ -1705,11 +1632,6 @@ export function AgentsConsoleView({
           item: res.data,
           nowMs: Date.now(),
         }),
-      );
-      setInspectedItem((curr) =>
-        curr && curr.address === targetAddress && curr.item?.id === id
-          ? { ...curr, item: res.data }
-          : curr,
       );
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
@@ -1768,8 +1690,8 @@ export function AgentsConsoleView({
           op: "reorder",
           message: tr(
             locale,
-            `已调整 #${res.data.item.id} 顺序（pos=${res.data.item.position}）`,
-            `Reordered #${res.data.item.id} (pos=${res.data.item.position})`,
+            `已调整 #${res.data.item.id} 的顺序`,
+            `Moved #${res.data.item.id}`,
           ),
           nowMs: Date.now(),
         }),
@@ -1791,7 +1713,7 @@ export function AgentsConsoleView({
     }
     const targetAddress = selectedAddress;
     const guard = buildQueueGuardFields(
-      queueGuardOption,
+      screenCheck ? "expected_guard" : "none",
       capabilitiesNow(targetAddress),
     );
     if (!guard.ok) {
@@ -1819,11 +1741,6 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
-      setInspectedItem((curr) =>
-        curr && curr.address === targetAddress && curr.item?.id === id
-          ? { ...curr, item: res.data.item }
-          : curr,
-      );
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
           type: "succeeded",
@@ -1832,10 +1749,10 @@ export function AgentsConsoleView({
           message: res.data.dispatched
             ? tr(
                 locale,
-                `已置顶并立即投递 #${id}`,
-                `Promoted and dispatched #${id}`,
+                `#${id} 已插队并送达`,
+                `#${id} moved up and delivered`,
               )
-            : tr(locale, `已置顶 #${id}`, `Promoted #${id}`),
+            : tr(locale, `#${id} 已插到最前`, `#${id} moved to the front`),
           nowMs: Date.now(),
         }),
       );
@@ -1872,11 +1789,6 @@ export function AgentsConsoleView({
           nowMs: Date.now(),
         }),
       );
-      setInspectedItem((curr) =>
-        curr && curr.address === targetAddress && curr.item?.id === id
-          ? { ...curr, item: res.data }
-          : curr,
-      );
       setQueueMutationState((curr) =>
         reduceQueueMutation(curr, {
           type: "succeeded",
@@ -1884,8 +1796,8 @@ export function AgentsConsoleView({
           op: "requeue",
           message: tr(
             locale,
-            `已重新入队 #${id}（请注意至少一次投递可能重复）`,
-            `Requeued #${id} (at-least-once delivery may duplicate)`,
+            `#${id} 已重新排队（可能重复送达）`,
+            `#${id} requeued (may be delivered twice)`,
           ),
           nowMs: Date.now(),
         }),
@@ -1896,109 +1808,22 @@ export function AgentsConsoleView({
     }
   };
 
-  const handleInspectQueueItem = async (id: number) => {
-    if (!selectedAddress) return;
-    if (
-      inspectedItem &&
-      inspectedItem.address === selectedAddress &&
-      inspectedItem.item?.id === id &&
-      !inspectedItem.loading
-    ) {
-      setInspectedItem(null);
-      return;
-    }
-    const targetAddress = selectedAddress;
-    setInspectedItem({
-      address: targetAddress,
-      loading: true,
-      item: null,
-      error: null,
-    });
-    const epoch = selectionEpochRef.current;
-    const res = await fetchGlobalAgentQueueItem(targetAddress, id, {
-      bypassEtag: true,
-    });
-    if (selectionEpochRef.current !== epoch) return;
-    if (res.ok) {
-      setInspectedItem({
-        address: targetAddress,
-        loading: false,
-        item: res.data,
-        error: null,
-      });
-    } else {
-      setInspectedItem({
-        address: targetAddress,
-        loading: false,
-        item: null,
-        error: res.error.message,
-      });
-    }
-  };
-
-  const handleSyncEventsLedger = async () => {
-    if (!selectedAddress || eventsSyncing || isReadOnly) return;
-    const targetAddress = selectedAddress;
-    setEventsSyncState((curr) =>
-      reduceEventsSync(curr, { type: "started", address: targetAddress }),
-    );
-    const epoch = selectionEpochRef.current;
-    const res = await postGlobalAgentEventsSync(targetAddress, {});
-    if (selectionEpochRef.current !== epoch) return;
-    if (res.ok) {
-      setEventsSyncState((curr) =>
-        reduceEventsSync(curr, {
-          type: "succeeded",
-          address: targetAddress,
-          summary: res.data,
-          nowMs: Date.now(),
-        }),
-      );
-      const ctrl = new AbortController();
-      void refreshEventsOnce(targetAddress, false, ctrl.signal).catch(
-        () => undefined,
-      );
-    } else {
-      if (res.error.kind === "forbidden_readonly") {
-        setServerReadOnlyRefused(true);
-      }
-      setEventsSyncState((curr) =>
-        reduceEventsSync(curr, {
-          type: "failed",
-          address: targetAddress,
-          error: res.error,
-        }),
-      );
-    }
-  };
-
-  const selectedDiscoveryStatus =
-    eventsData?.summary.discovery_status ??
-    selectedSummary?.telemetry?.discovery_status ??
-    null;
-  const discoveryStatusMeta = useMemo(
+  const statusPill = useMemo(
     () =>
-      selectedDiscoveryStatus
-        ? describeSessionDiscovery(selectedDiscoveryStatus, locale)
+      activeSnapshot
+        ? primaryAgentStatus({
+            live: activeSnapshot.live_state,
+            agentStatus: activeSnapshot.agent_status,
+            health: eventsData?.summary.health ?? null,
+            discovery:
+              eventsData?.summary.discovery_status ??
+              selectedSummary?.telemetry?.discovery_status ??
+              null,
+            locale,
+          })
         : null,
-    [selectedDiscoveryStatus, locale],
+    [activeSnapshot, eventsData, selectedSummary, locale],
   );
-  const selectedRssKib =
-    eventsData?.process_tree?.total_rss_kib ??
-    selectedSummary?.telemetry?.total_rss_kib ??
-    null;
-  const selectedChildCount =
-    eventsData?.process_tree?.child_count ??
-    selectedSummary?.telemetry?.child_count ??
-    null;
-  const selectedProcessCount =
-    eventsData?.process_tree?.process_count ??
-    selectedSummary?.telemetry?.process_count ??
-    null;
-  const selectedLeafCommand =
-    eventsData?.process_tree?.active_leaf_command ??
-    selectedSummary?.telemetry?.active_command ??
-    null;
   const showListOnMobile = !mobileDetailOpen || selectedAddress === null;
 
   return (
@@ -2014,25 +1839,25 @@ export function AgentsConsoleView({
               Agents
             </h1>
             <Badge tone="neutral" count={visibleAgents.length} />
-            {isReadOnly ? (
+            {isReadOnly && (
               <Badge
                 tone="info"
                 size="md"
                 icon={<Lock size={11} />}
                 title={
                   role.kind === "viewer"
-                    ? `ReadOnlyViewer token 过期时间：${new Date(role.expiresAtMs).toLocaleString()}`
-                    : "服务端拒绝变更请求（只读会话）"
+                    ? tr(
+                        locale,
+                        `只读凭据到期：${new Date(role.expiresAtMs).toLocaleString()}`,
+                        `Read-only token expires ${new Date(role.expiresAtMs).toLocaleString()}`,
+                      )
+                    : tr(locale, "服务端拒绝了变更（只读会话）", "The server refused changes (read-only session)")
                 }
               >
-                {tr(locale, "只读观察", "Read-Only")} · ReadOnlyViewer
+                {tr(locale, "只读", "Read-only")}
                 {role.kind === "viewer"
-                  ? ` (${relativeTime(role.expiresAtMs)})`
+                  ? ` · ${relativeTime(role.expiresAtMs)}`
                   : ""}
-              </Badge>
-            ) : (
-              <Badge tone="success" size="md">
-                {tr(locale, "操作模式", "Interactive")}
               </Badge>
             )}
           </>
@@ -2043,23 +1868,21 @@ export function AgentsConsoleView({
           onClick={() => setIncludeAll((v) => !v)}
           aria-pressed={includeAll}
           className={cx(chip(includeAll), "pointer-coarse:h-10", FOCUS_RING)}
-          title={
-            isReadOnly
-              ? "切换 GET /api/agents?all=true（包含已退出的 Spawn 托管终端）"
-              : "切换 GET /api/agents?all=true（包含已退出终端；外部终端可见性由角色权限控制）"
-          }
+          title={tr(
+            locale,
+            "列表中也显示已退出的终端",
+            "Also list terminals that have exited",
+          )}
         >
-          {includeAll
-            ? tr(locale, "包含已退出 (?all=true)", "Include exited (?all=true)")
-            : tr(locale, "仅运行中", "Live only")}
+          {tr(locale, "含已退出", "Include exited")}
         </button>
         <Button
           onClick={() => setRefreshSeq((s) => s + 1)}
           className="pointer-coarse:h-10"
           title={tr(
             locale,
-            "立即刷新全局终端列表与当前屏幕快照",
-            "Refresh agents list and terminal snapshot",
+            "立即刷新终端列表与当前屏幕",
+            "Refresh the terminal list and the screen now",
           )}
         >
           <RefreshCw size={13} />
@@ -2089,7 +1912,7 @@ export function AgentsConsoleView({
         />
 
         <section
-          aria-label="Selected terminal console"
+          aria-label={tr(locale, "所选终端", "Selected terminal")}
           className={cx(
             "min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-3 sm:p-4",
             !showListOnMobile ? "flex" : "hidden md:flex",
@@ -2102,7 +1925,7 @@ export function AgentsConsoleView({
                 className="pointer-coarse:h-11"
               >
                 <ArrowLeft size={14} />
-                返回终端列表
+                {tr(locale, "终端列表", "Terminals")}
               </Button>
               <span className="truncate font-mono text-caption text-muted-foreground">
                 {selectedAddress}
@@ -2114,8 +1937,12 @@ export function AgentsConsoleView({
             <div className="grid min-h-60 flex-1 place-items-center">
               <EmptyState
                 icon={<SquareTerminal size={20} />}
-                title="选择一个全局终端"
-                hint="从左侧列表选择终端以查看实时屏幕保真度、ScreenGuard 摘要与可控操作。"
+                title={tr(locale, "选择一个终端", "Pick a terminal")}
+                hint={tr(
+                  locale,
+                  "从左侧列表选择终端，查看实时屏幕并向它发送指令。",
+                  "Pick a terminal on the left to watch its screen and send it messages.",
+                )}
               />
             </div>
           ) : scopedSnapshotState.kind === "forbidden_external" ? (
@@ -2127,13 +1954,17 @@ export function AgentsConsoleView({
                 />
                 <div className="space-y-1">
                   <h2 className="text-body font-semibold text-foreground">
-                    外部终端观察已拦截（HTTP 403）
+                    {tr(locale, "无权查看外部终端", "External terminals are not visible to you")}
                   </h2>
                   <p className="text-caption text-destructive">
                     {scopedSnapshotState.message}
                   </p>
                   <p className="text-caption text-muted-foreground">
-                    `ReadOnlyViewer` 凭据仅允许列出和读取 Spawn 受管终端的屏幕快照；未触发任何外部读屏操作。
+                    {tr(
+                      locale,
+                      "只读凭据只能查看 Spawn 受管终端；没有读取这个外部终端的屏幕。",
+                      "Read-only credentials only see Spawn-managed terminals; this external screen was not read.",
+                    )}
                   </p>
                 </div>
               </div>
@@ -2147,7 +1978,11 @@ export function AgentsConsoleView({
           ) : scopedSnapshotState.kind === "not_found" ? (
             <Card className="p-5">
               <EmptyState
-                title={`终端 ${scopedSnapshotState.address} 已不存在或已释放`}
+                title={tr(
+                  locale,
+                  `终端 ${scopedSnapshotState.address} 已不存在或已释放`,
+                  `Terminal ${scopedSnapshotState.address} no longer exists`,
+                )}
                 hint={
                   <div className="flex flex-col items-center gap-3">
                     <span>{scopedSnapshotState.message}</span>
@@ -2157,28 +1992,23 @@ export function AgentsConsoleView({
                         setRefreshSeq((s) => s + 1);
                       }}
                     >
-                      清除选择并刷新列表
+                      {tr(locale, "清除选择并刷新", "Clear and refresh")}
                     </Button>
                   </div>
                 }
               />
             </Card>
           ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3">
+            // Cards keep their height and the pane scrolls; only the screen
+            // grows into spare room, never below its own minimum.
+            <div className="flex flex-1 flex-col gap-3 [&>*]:shrink-0">
               <AgentScreenPanel
                 selectedAddress={selectedAddress}
                 selectedSummary={selectedSummary}
                 scopedSnapshotState={scopedSnapshotState}
                 activeSnapshot={activeSnapshot}
                 parsedStyledLines={parsedStyledLines}
-                eventsState={eventsState}
-                eventsData={eventsData}
-                healthMeta={healthMeta}
-                discoveryStatusMeta={discoveryStatusMeta}
-                selectedRssKib={selectedRssKib}
-                selectedChildCount={selectedChildCount}
-                selectedProcessCount={selectedProcessCount}
-                selectedLeafCommand={selectedLeafCommand}
+                status={statusPill}
                 isReadOnly={isReadOnly}
                 directKeyboard={directKeyboard}
                 directKeyboardSupport={directKeyboardSupport(capabilities)}
@@ -2204,28 +2034,19 @@ export function AgentsConsoleView({
                 onDismissQueueMutationState={() =>
                   setQueueMutationState({ kind: "idle" })
                 }
-                composerTab={composerTab}
-                onComposerTabChange={setComposerTab}
+                mode={capabilities.terminalExited ? "queue" : workbenchMode}
+                onModeChange={setWorkbenchMode}
                 queueMode={queueMode}
                 onQueueModeChange={(mode) => {
                   setQueueMode(mode);
-                  if (mode === "queue") setQueueGuardOption("none");
+                  if (mode === "queue") setScreenCheck(false);
                 }}
-                queueGuardOption={queueGuardOption}
-                onQueueGuardOptionChange={setQueueGuardOption}
-                idempotencyKey={heldQueueKey.key}
-                onIdempotencyKeyChange={(key) =>
-                  setHeldQueueKey({ origin: "manual", key })
-                }
-                onRegenerateIdempotencyKey={() =>
-                  setHeldQueueKey(freshQueueKey())
-                }
+                screenCheck={screenCheck}
+                onScreenCheckChange={setScreenCheck}
+                queueKey={heldQueueKey.key}
+                onRegenerateQueueKey={() => setHeldQueueKey(freshQueueKey())}
                 textDraft={textDraft.text}
                 onTextDraftChange={textDraft.set}
-                policyMode={policyMode}
-                onPolicyModeChange={setPolicyMode}
-                waitAfterSendMs={waitAfterSendMs}
-                onWaitAfterSendMsChange={setWaitAfterSendMs}
                 chordInput={chordDraft.text}
                 onChordInputChange={chordDraft.set}
                 interruptConfirming={interruptConfirming}
@@ -2236,68 +2057,53 @@ export function AgentsConsoleView({
                 onSendText={() => void handleSendText()}
                 onSendQuickChords={(keys) => sendGuardedChords(keys)}
                 onSendCustomChords={handleSendCustomChords}
-                onWaitSettled={() => void handleWaitSettled()}
                 onInterrupt={() => void handleInterrupt()}
-              />
-
-              <AgentQueueInspectorCard
-                locale={locale}
-                selectedAddress={selectedAddress}
-                isReadOnly={isReadOnly}
-                capabilities={capabilities}
-                queueGuardOption={queueGuardOption}
-                queueIncludeClosed={queueIncludeClosed}
-                onQueueIncludeClosedChange={setQueueIncludeClosed}
-                drainConfirmForce={drainConfirmForce}
-                onDrainConfirmForceChange={setDrainConfirmForce}
-                queueSubmitting={queueSubmitting}
-                scopedQueueState={scopedQueueState}
-                queueData={queueData}
-                queueNowMs={queueNowMs}
-                editingItemId={editingItemId}
-                editingDraftText={editDraft.text}
-                onStartEdit={(item) => {
-                  setEditingItemId(item.id);
-                  editDraft.set(item.text);
-                }}
-                onEditingDraftTextChange={editDraft.set}
-                onCancelEdit={() => {
-                  setEditingItemId(null);
-                  editDraft.set("");
-                }}
-                onSaveEdit={(id) => void handleQueueEditSave(id)}
-                requeueConfirmItemId={requeueConfirmItemId}
-                onCancelRequeueConfirm={() => setRequeueConfirmItemId(null)}
-                onRequeue={(id) => void handleQueueRequeue(id)}
-                inspectedItem={inspectedItem}
-                onInspect={(id) => void handleInspectQueueItem(id)}
-                onCloseInspect={() => setInspectedItem(null)}
-                onDrain={() => void handleQueueDrain()}
-                onReorder={(id, dir) => void handleQueueReorder(id, dir)}
-                onPromote={(id) => void handleQueuePromote(id)}
-                onCancelItem={(id) => void handleQueueCancel(id)}
+                queue={
+                  <AgentQueueList
+                    locale={locale}
+                    isReadOnly={isReadOnly}
+                    capabilities={capabilities}
+                    screenCheck={screenCheck}
+                    open={queueOpen ?? (queueData?.items.length ?? 0) > 0}
+                    onOpenChange={setQueueOpen}
+                    includeClosed={queueIncludeClosed}
+                    onIncludeClosedChange={setQueueIncludeClosed}
+                    queueSubmitting={queueSubmitting}
+                    scopedQueueState={scopedQueueState}
+                    queueData={queueData}
+                    queueNowMs={queueNowMs}
+                    editingItemId={editingItemId}
+                    editingDraftText={editDraft.text}
+                    onStartEdit={(item) => {
+                      setEditingItemId(item.id);
+                      editDraft.set(item.text);
+                    }}
+                    onEditingDraftTextChange={editDraft.set}
+                    onCancelEdit={() => {
+                      setEditingItemId(null);
+                      editDraft.set("");
+                    }}
+                    onSaveEdit={(id) => void handleQueueEditSave(id)}
+                    requeueConfirmItemId={requeueConfirmItemId}
+                    onCancelRequeueConfirm={() => setRequeueConfirmItemId(null)}
+                    onRequeue={(id) => void handleQueueRequeue(id)}
+                    onDrain={() => void handleQueueDrain()}
+                    onReorder={(id, dir) => void handleQueueReorder(id, dir)}
+                    onPromote={(id) => void handleQueuePromote(id)}
+                    onCancelItem={(id) => void handleQueueCancel(id)}
+                  />
+                }
               />
 
               <AgentObservabilityCard
                 locale={locale}
-                isReadOnly={isReadOnly}
                 eventsState={eventsState}
                 eventsData={eventsData}
-                visibleEventsSyncState={visibleEventsSyncState}
-                eventsSyncing={eventsSyncing}
-                onSyncEventsLedger={() => void handleSyncEventsLedger()}
-                onDismissEventsSyncState={() =>
-                  setEventsSyncState({ kind: "idle" })
-                }
-                observabilityTab={observabilityTab}
-                onObservabilityTabChange={(tab) => {
-                  setObservabilityTab(tab);
-                  setObservabilityExpanded(true);
-                }}
-                observabilityExpanded={observabilityExpanded}
-                onToggleObservabilityExpanded={() =>
-                  setObservabilityExpanded((v) => !v)
-                }
+                telemetry={selectedSummary?.telemetry ?? null}
+                tab={observabilityTab}
+                onTabChange={setObservabilityTab}
+                expanded={observabilityExpanded}
+                onToggleExpanded={() => setObservabilityExpanded((v) => !v)}
               />
             </div>
           )}

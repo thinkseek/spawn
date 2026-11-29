@@ -37,8 +37,8 @@ export interface LadderFigures {
   total: number;
   humanPerAgentHour: number | null;
   agentHours: number | null;
-  /** The last hour's tool calls and failures (rates the ladder card shows). */
-  toolCallsPerHour: number | null;
+  /** The last hour's failures, from home's health only; null from
+   * /api/scorecard/fleet, which has no such rate. */
   failuresPerHour: number | null;
 }
 
@@ -60,24 +60,17 @@ export interface MissionIdle {
   ownerWork: boolean;
 }
 
-/** The window's interventions (design §15 autonomy (a)-(d)), by kind. */
-export interface InterventionFigures {
-  total: number;
-  byKind: Record<string, number>;
-}
-
 /** What the scorecard's "How the fleet decides" section shows. A longer
- * window fills the same two parts; figures it adds (landed per day,
- * escalations, interventions, idle hours per mission) go beside them as
- * optional fields. */
+ * window fills the same two parts and adds what only it knows: the
+ * window's interventions by kind (design §15 autonomy (a)-(d)), said on the
+ * ladder's human step, and each mission's idle hours. Landings per day,
+ * escalations and the interventions' total are not repeated here: the
+ * scope cards' throughput and autonomy, and the ladder's supervisor and
+ * human steps, already say them. */
 export interface DecisionWindow {
   judgements: JudgementFigures;
   ladder: LadderFigures;
-  /** Tasks landed per day (landed, or accepted by review without a gate). */
-  landedPerDay?: number | null;
-  /** Distinct escalations the dispatcher sent into the supervisor. */
-  escalations?: number;
-  interventions?: InterventionFigures;
+  interventionsByKind?: Record<string, number>;
   idleHoursByMission?: MissionIdle[];
 }
 
@@ -145,12 +138,9 @@ export function decisionsFromApi(answer: unknown): DecisionWindow {
       total: Object.values(counts).reduce((sum, n) => sum + n, 0),
       humanPerAgentHour: maybeNum(raw.human_per_agent_hour),
       agentHours: maybeNum(raw.agent_hours),
-      toolCallsPerHour: null,
       failuresPerHour: null,
     },
-    landedPerDay: maybeNum(raw.landed_per_day),
-    escalations: num(raw.escalations),
-    interventions: { total: num(interventions.total), byKind },
+    interventionsByKind: byKind,
     idleHoursByMission: missions.map((entry) => {
       const mission = record(entry);
       return {
@@ -174,7 +164,6 @@ export interface HealthLike {
     judge_unavailable: number;
     model_latency_p50_ms: number | null;
     disagreements: number;
-    tool_calls: number;
     failures: number;
   };
   ladder_24h: Record<string, number>;
@@ -211,7 +200,6 @@ export function decisionsFromHealth(health: HealthLike): DecisionWindow {
       total: Object.values(counts).reduce((sum, n) => sum + n, 0),
       humanPerAgentHour: health.human_per_agent_hour,
       agentHours: health.agent_hours_24h,
-      toolCallsPerHour: hour.tool_calls,
       failuresPerHour: hour.failures,
     },
   };

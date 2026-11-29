@@ -1,10 +1,11 @@
-import { CalendarDays, Gauge, OctagonAlert, Target } from "lucide-react";
+import { ChevronRight, Gauge, Info, OctagonAlert, Target } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { readApi, usePoll } from "../../api";
 import type { FleetHealth } from "../../fleet";
 import { decisionsFromApi, decisionsFromHealth } from "../../fleetDecisions";
-import { absoluteTitle, localDateTime, relativeTime } from "../../format";
+import { relativeTime } from "../../format";
+import type { Locale } from "../../i18n";
 import type { Missions } from "../../missions";
 import { isQuietScope, orderScopes } from "../../ordering";
 import type {
@@ -21,11 +22,11 @@ import {
   DIMENSION_KEYS,
   WINDOW_PRESETS,
   dimensionParts,
-  directionLabel,
   fetchScorecard,
   formatValue,
   nUnit,
   rawTitle,
+  say,
   scopeLabel,
   scorecardQuery,
   showCell,
@@ -34,9 +35,9 @@ import {
 } from "../../scorecard";
 import { ownerRunsTileNote, tileNote } from "../../scorecardFormat";
 import type { GateSpending } from "../../scorecardFormat";
-import { Fact, SectionLabel } from "../fleet/bits";
+import { SectionLabel } from "../fleet/bits";
 import { Collapsible } from "../missions/parts";
-import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, useNow } from "../ui";
+import { Card, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale, useNow } from "../ui";
 import { ViewToggle, useStoredChoice } from "../ViewToggle";
 import type { ViewOption } from "../ViewToggle";
 import { keptAnswer } from "../../keptAnswer.ts";
@@ -63,12 +64,15 @@ interface Loaded {
 }
 
 /**
- * How the fleet and each mission did over a window: throughput, lead time,
- * first-pass quality, rework, autonomy, reliability, cost and gate time,
- * each against the previous window of the same length. Strictly read-only:
- * the only requests are GET /api/scorecard and /api/scorecard/fleet (and
- * GET /api/missions, polled by
- * App, for the missions' titles and order).
+ * How the fleet and each mission did over a window: nine dimensions
+ * (throughput, lead time, report to live, first-pass quality, rework,
+ * autonomy, reliability, cost and gate time) as one 3×3 grid per scope,
+ * each against the previous window of the same length; then how the fleet
+ * decides, and the core lines. The scope picked at the top applies to the
+ * whole page: one mission's card, its idle hours, and a line saying the
+ * fleet-wide sections are the fleet's. Strictly read-only: the only
+ * requests are GET /api/scorecard and /api/scorecard/fleet (and GET
+ * /api/missions, polled by App, for the missions' titles and order).
  */
 export function ScorecardView({
   missions,
@@ -79,6 +83,7 @@ export function ScorecardView({
   health: FleetHealth | null;
 }) {
   useNow(10_000);
+  const { locale } = useLocale();
   const [since, chooseSince] = useStoredChoice<WindowPreset>(
     "spawn.scorecard.window",
     WINDOW_PRESETS,
@@ -122,9 +127,16 @@ export function ScorecardView({
     }
     return out;
   }, [missions]);
+  // The picked scope applies to every section: with one mission picked,
+  // only its own card (the server may answer the fleet's beside it).
   const scopes = useMemo(
-    () => (data ? orderScopes(data.scopes, missions?.missions ?? []) : []),
-    [data, missions],
+    () =>
+      data
+        ? orderScopes(data.scopes, missions?.missions ?? []).filter(
+            (scope) => mission === null || scope.mission === mission,
+          )
+        : [],
+    [data, missions, mission],
   );
 
   // Every mission the scorecard has answered for stays a choice, so picking
@@ -153,12 +165,12 @@ export function ScorecardView({
         repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
-            Scorecard
+            {tr(locale, "评分卡", "Scorecard")}
           </h1>
         }
       >
         <ViewToggle
-          label="Window"
+          label={tr(locale, "时间窗", "Window")}
           options={WINDOW_OPTIONS}
           value={since}
           onChange={chooseSince}
@@ -174,17 +186,17 @@ export function ScorecardView({
           error={scorecard.error}
           label={
             refreshing
-              ? "Updating…"
+              ? tr(locale, "更新中…", "Updating…")
               : loaded
-                ? `Updated ${relativeTime(loaded.at_ms)}`
-                : "Connecting"
+                ? `${tr(locale, "更新于", "Updated")} ${relativeTime(loaded.at_ms)}`
+                : tr(locale, "连接中", "Connecting")
           }
         />
       </PageHeader>
 
       {/* The scope filter, below the header on a phone. */}
       <div className="flex shrink-0 items-center gap-2 border-b border-surface-border px-3 py-2 sm:hidden">
-        <span className="text-caption text-muted-foreground">Scope</span>
+        <span className="text-caption text-muted-foreground">{tr(locale, "作用域", "Scope")}</span>
         <ScopeSelect
           value={mission}
           onChange={setMission}
@@ -198,8 +210,8 @@ export function ScorecardView({
         <div className="grid flex-1 place-items-center px-6 text-center">
           <p className="max-w-xl text-caption text-faint-foreground">
             {scorecard.error
-              ? `Could not load the scorecard: ${scorecard.error}`
-              : "Loading the scorecard…"}
+              ? `${tr(locale, "评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
+              : tr(locale, "正在加载评分卡…", "Loading the scorecard…")}
           </p>
         </div>
       ) : (
@@ -210,24 +222,23 @@ export function ScorecardView({
                 <OctagonAlert size={14} className="mt-0.5 shrink-0 text-destructive" />
                 <div className="min-w-0 text-label">
                   <span className="font-medium text-destructive">
-                    The last refresh failed
+                    {tr(locale, "最近一次刷新失败", "The last refresh failed")}
                   </span>
                   <span className="text-foreground/85"> — {scorecard.error}</span>
                   <div className="text-caption text-muted-foreground">
-                    Showing the answer from{" "}
-                    {relativeTime(loaded?.at_ms)}.
+                    {tr(locale, "显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms)}
+                    {tr(locale, "的结果。", ".")}
                   </div>
                 </div>
               </div>
             )}
-            <WindowCard card={data} />
-            <FleetDecisions decisions={decisions} />
+            <WindowNotes card={data} />
             {scopes.length === 0 ? (
               <Card>
                 <EmptyState
                   icon={<Gauge size={20} />}
-                  title="Nothing to score"
-                  hint="No fleet or mission scope in this window."
+                  title={tr(locale, "暂无可评分数据", "Nothing to score")}
+                  hint={tr(locale, "此时间窗内没有舰队或任务数据。", "No fleet or mission scope in this window.")}
                 />
               </Card>
             ) : (
@@ -251,7 +262,8 @@ export function ScorecardView({
                 />
               </>
             )}
-            <CoreLinesSection />
+            <FleetDecisions decisions={decisions} mission={mission} />
+            {mission === null && <CoreLinesSection />}
           </div>
         </div>
       )}
@@ -273,9 +285,10 @@ function ScopeSelect({
   titles: Map<number, string>;
   className?: string;
 }) {
+  const { locale } = useLocale();
   return (
     <select
-      aria-label="Scope"
+      aria-label={tr(locale, "作用域", "Scope")}
       value={value === null ? "" : String(value)}
       onChange={(event) => {
         const next = event.target.value;
@@ -286,20 +299,21 @@ function ScopeSelect({
         className,
       )}
     >
-      <option value="">All scopes</option>
+      <option value="">{tr(locale, "全部作用域", "All scopes")}</option>
       {choices.map((id) => (
         <option key={id} value={String(id)}>
-          {missionOption(id, titles.get(id))}
+          {missionOption(id, titles.get(id), locale)}
         </option>
       ))}
     </select>
   );
 }
 
-function missionOption(id: number, title: string | undefined): string {
-  if (!title) return `Mission #${id}`;
+function missionOption(id: number, title: string | undefined, locale: Locale): string {
+  const name = tr(locale, `任务 #${id}`, `Mission #${id}`);
+  if (!title) return name;
   const short = title.length > 48 ? `${title.slice(0, 47)}…` : title;
-  return `Mission #${id} — ${short}`;
+  return `${name} — ${short}`;
 }
 
 /** The first non-empty line of a mission's text, without a heading mark. */
@@ -313,83 +327,24 @@ function firstLine(text: string | null): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Window
+// Window notes
 
-function WindowCard({ card }: { card: Scorecard }) {
+/** What the page must say of its window, when anything: the cost may still
+ * grow while the archive settles, and the tokens may begin after the
+ * window's start. Nothing otherwise: the window itself is the toggle's. */
+function WindowNotes({ card }: { card: Scorecard }) {
+  const { locale } = useLocale();
+  const notes = [settlingNote(card, locale), tokenReachNote(card, locale)].filter((note): note is string => note !== null);
+  if (notes.length === 0) return null;
   return (
-    <Card className="min-w-0">
-      <CardHeader
-        icon={<CalendarDays size={14} />}
-        title="Window"
-        meta={<span>local time · hover for UTC</span>}
-      />
-      <div className="grid grid-cols-1 gap-x-4 gap-y-2 px-4 py-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Fact label="Since">
-          <WindowTime ms={card.since_ms} />
-        </Fact>
-        <Fact label="Until">
-          <WindowTime ms={card.until_ms} />
-        </Fact>
-        {card.previous_since_ms !== null && (
-          <Fact label="Previous window since">
-            <WindowTime
-              ms={card.previous_since_ms}
-              note="the previous window runs up to this window's start"
-            />
-          </Fact>
-        )}
-        <Fact label="Minimum n">
-          <span
-            className="tnum"
-            title="Below this many landings (gate runs for gate time) a dimension shows no value"
-          >
-            {card.min_n}
-          </span>
-        </Fact>
+    <div role="note" className="flex min-w-0 items-start gap-2 rounded-md border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground">
+      <Info size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-faint-foreground" />
+      <div className="min-w-0 space-y-0.5 break-words">
+        {notes.map((note) => (
+          <p key={note}>{note}</p>
+        ))}
       </div>
-      <SettlingNote card={card} />
-      <TokenReachNote card={card} />
-    </Card>
-  );
-}
-
-/** Under the window, while the archive may still lack a model call made
- * before its end: the cost shown may still grow. */
-function SettlingNote({ card }: { card: Scorecard }) {
-  const note = settlingNote(card);
-  if (note === null) return null;
-  return (
-    <p className="border-t border-surface-border px-4 py-2 text-caption text-muted-foreground" role="status">
-      {note}
-    </p>
-  );
-}
-
-/** Under the window, when it (or the previous window) starts before the
- * transcript archive's oldest model call: its tokens begin there. */
-function TokenReachNote({ card }: { card: Scorecard }) {
-  const note = tokenReachNote(card);
-  if (note === null) return null;
-  return (
-    <p className="border-t border-surface-border px-4 py-2 text-caption text-muted-foreground" role="note">
-      {note}
-    </p>
-  );
-}
-
-/** A window bound in local time; UTC (and the raw milliseconds) in the
- * tooltip. */
-function WindowTime({ ms, note }: { ms: number | null; note?: string }) {
-  if (ms === null) return <span className="text-faint-foreground">—</span>;
-  return (
-    <time
-      dateTime={new Date(ms).toISOString()}
-      className="tnum"
-      title={`${absoluteTitle(ms)} · ${ms} ms${note ? `; ${note}` : ""}`}
-    >
-      {localDateTime(ms)}
-      <span className="ml-1.5 text-muted-foreground">({relativeTime(ms)})</span>
-    </time>
+    </div>
   );
 }
 
@@ -404,6 +359,7 @@ function QuietScopes({
   window: WindowPreset;
   titles: Map<number, string>;
 }) {
+  const { locale } = useLocale();
   if (scopes.length === 0) return null;
   return (
     <Card className="min-w-0">
@@ -417,7 +373,7 @@ function QuietScopes({
             >
               <Target size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" />
               <span className="shrink-0 font-medium text-muted-foreground">
-                {scopeLabel(scope)} · no landings in {window}
+                {scopeLabel(scope, locale)} · {tr(locale, `${window} 内无落地`, `no landings in ${window}`)}
               </span>
               {title && (
                 <span className="min-w-0 truncate text-faint-foreground" title={title}>
@@ -448,45 +404,44 @@ function ScopeCard({
   sinceMs: number | null;
   ownerRunsFromMs: number | null | undefined;
 }) {
+  const { locale } = useLocale();
   const landings = scope.dimensions.throughput.n;
   return (
     <Card className="min-w-0">
-      <header className="flex flex-wrap items-center gap-2 border-b border-surface-border px-4 py-2.5">
+      <header className="flex min-w-0 flex-wrap items-center gap-2 border-b border-surface-border px-4 py-2.5">
         <span className="flex shrink-0 text-faint-foreground">
           {scope.scope === "fleet" ? <Gauge size={14} /> : <Target size={14} />}
         </span>
-        <h2 className="text-label font-medium text-foreground">{scopeLabel(scope)}</h2>
+        <h2 className="text-label font-medium text-foreground">{scopeLabel(scope, locale)}</h2>
         {title && (
-          <span
-            className="min-w-0 flex-1 truncate text-caption text-muted-foreground"
-            title={title}
-          >
+          <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={title}>
             {title}
           </span>
         )}
         <span className="tnum ml-auto text-caption text-muted-foreground">
-          {landings} {nUnit("throughput", landings)}
+          {landings} {nUnit("throughput", landings, locale)}
         </span>
       </header>
 
-      <div className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-4">
+      {/* Nine dimensions, one 3×3 grid (two across on a phone). */}
+      <div data-sc-kpi-grid className="grid grid-cols-2 gap-2 p-3 sm:gap-3 sm:p-4 lg:grid-cols-3 [&>*]:min-w-0">
         {DIMENSION_KEYS.map((key) => (
           <DimensionTile
             key={key}
             dimKey={key}
             dimensions={scope.dimensions}
             minN={minN}
-            ownerNote={ownerRunsTileNote(key, sinceMs, ownerRunsFromMs)}
+            ownerNote={ownerRunsTileNote(key, sinceMs, ownerRunsFromMs, locale)}
           />
         ))}
       </div>
 
       <div className="border-t border-surface-border px-4 py-3">
         {scope.days.length === 0 ? (
-          <SectionLabel>Per day · no days in this window</SectionLabel>
+          <SectionLabel>{tr(locale, "按天 · 此时间窗无数据", "Per day · no days in this window")}</SectionLabel>
         ) : (
-          <Collapsible label={`Per day (UTC) · ${scope.days.length}`}>
-            <DaysTable days={scope.days} dimensions={scope.dimensions} minN={minN} />
+          <Collapsible label={`${tr(locale, "按天（UTC）", "Per day (UTC)")} · ${scope.days.length}`}>
+            <DaysTable days={scope.days} minN={minN} />
           </Collapsible>
         )}
       </div>
@@ -494,6 +449,8 @@ function ScopeCard({
   );
 }
 
+/** One dimension: its value, its trend against the previous window, n and
+ * the previous value; what it is made of folded under it. */
 function DimensionTile({
   dimKey,
   dimensions,
@@ -506,120 +463,115 @@ function DimensionTile({
   /** Gate time's owner-runs note (objective 076), beside the owner's runs. */
   ownerNote: string | null;
 }) {
+  const { locale } = useLocale();
   const dimension = dimensions[dimKey];
   const info = DIMENSION_INFO[dimKey];
-  const shown = showValue(dimKey, dimension, minN);
-  const mark = trendMark(dimension.trend, dimension.better);
+  const label = say(locale, info.label);
+  const shown = showValue(dimKey, dimension, minN, locale);
+  const mark = trendMark(dimension.trend, dimension.better, locale);
   const previous = formatValue(dimKey, dimension.previous);
   const groups = dimensionParts(dimKey, dimensions);
   // Gate time says how much of it decided nothing (objective 067); report
   // to live says its median in hours and how many are live (objective 081).
-  const note = tileNote(dimKey, dimension as GateSpending);
+  const note = tileNote(dimKey, dimension as GateSpending, locale);
 
   return (
     <section
-      aria-label={info.label}
-      className="flex min-w-0 flex-col gap-2 rounded-md border border-surface-border bg-page-canvas/40 p-3"
+      aria-label={label}
+      className="flex min-w-0 flex-col gap-1.5 rounded-md border border-surface-border bg-page-canvas/40 p-2.5 sm:p-3"
     >
-      <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="text-caption text-muted-foreground">{info.label}</div>
-          {shown.enough ? (
-            <div
-              className="tnum mt-0.5 truncate text-title-sm font-semibold text-foreground"
-              title={shown.title || undefined}
-            >
-              {shown.text}
-            </div>
-          ) : (
-            <div className="mt-0.5 text-label font-medium text-muted-foreground">
-              {shown.text}
-            </div>
-          )}
-          <div className="text-micro text-faint-foreground">{info.unit}</div>
-          {note && (
-            <div className="mt-0.5 text-micro text-muted-foreground" title={note}>
-              {note}
-            </div>
-          )}
+      <div className="flex min-w-0 items-center gap-1.5">
+        <div className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={label}>
+          {label}
         </div>
         {mark && (
           <span
-            title={`${mark.label} than the previous window${
-              dimension.previous === null ? "" : ` (${previous})`
-            }`}
+            title={`${mark.label}${dimension.previous === null ? "" : ` (${tr(locale, "上一窗口", "previous")} ${previous})`}`}
             className={cx(
-              "inline-flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
+              "inline-flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
               TONE_STYLE[mark.tone],
             )}
           >
             <span aria-hidden="true">{mark.arrow}</span>
-            {mark.label}
+            <span className="hidden sm:inline">{mark.label}</span>
+            <span className="sr-only sm:hidden">{mark.label}</span>
           </span>
         )}
       </div>
+      {shown.enough ? (
+        <div className="tnum truncate text-title-sm font-semibold text-foreground" title={shown.title || undefined}>
+          {shown.text}
+        </div>
+      ) : (
+        <div className="text-caption font-medium text-muted-foreground">{shown.text}</div>
+      )}
+      <div className="truncate text-micro text-faint-foreground" title={say(locale, info.unit)}>
+        {say(locale, info.unit)}
+      </div>
+      {note && (
+        <div className="truncate text-micro text-muted-foreground" title={note}>
+          {note}
+        </div>
+      )}
 
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-muted-foreground">
-        <span className="tnum" title={`${dimension.n} ${nUnit(dimKey, dimension.n)}`}>
+      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-muted-foreground">
+        <span className="tnum" title={`${dimension.n} ${nUnit(dimKey, dimension.n, locale)}`}>
           n {dimension.n}
         </span>
-        <span>{directionLabel(dimension.better)}</span>
         {/* No previous window, no "previous —" (design §2.8). */}
         {dimension.previous !== null && (
-          <span className="tnum">
-            previous{" "}
-            <span
-              className="text-foreground"
-              title={rawTitle(dimKey, dimension.previous) || undefined}
-            >
+          <span className="tnum min-w-0 truncate">
+            {tr(locale, "上一窗口", "prev")}{" "}
+            <span className="text-foreground" title={rawTitle(dimKey, dimension.previous) || undefined}>
               {previous}
             </span>
           </span>
         )}
       </div>
+      {ownerNote && (
+        <p className="text-micro text-warning" role="note" title={ownerNote}>
+          {ownerNote}
+        </p>
+      )}
 
-      <div className="space-y-1.5 border-t border-surface-border pt-2">
-        {groups.map((group, index) => (
-          <div key={group.title ?? `own-${index}`}>
-            {group.title && (
-              <div className="text-micro text-faint-foreground">{group.title}</div>
-            )}
-            {group.parts.length === 0 ? (
-              <p className="text-micro text-faint-foreground">none</p>
-            ) : (
-              <dl className="space-y-px">
-                {group.parts.map((part) => (
-                  <div
-                    key={part.label}
-                    className={cx(
-                      // A long value ("3,123,319,774 tokens · 16,882,810 per
-                      // landing") wraps under its label, which keeps its
-                      // width: the model's name is the row's point (§2.8).
-                      "flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption",
-                      group.title && "pl-2",
-                    )}
-                  >
-                    <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={part.title ?? part.label}>
-                      {part.label}
-                    </dt>
-                    <dd
-                      className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground"
-                      title={part.title}
+      <details className="group min-w-0 border-t border-surface-border pt-1.5">
+        <summary className="flex cursor-pointer list-none items-center gap-1 text-micro text-faint-foreground select-none hover:text-muted-foreground [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={11} aria-hidden="true" className="transition-transform group-open:rotate-90" />
+          {tr(locale, "构成", "Breakdown")}
+        </summary>
+        <div className="mt-1 space-y-1.5">
+          {groups.map((group, index) => (
+            <div key={group.title ?? `own-${index}`}>
+              {group.title && <div className="text-micro text-faint-foreground">{group.title}</div>}
+              {group.parts.length === 0 ? (
+                <p className="text-micro text-faint-foreground">{tr(locale, "无", "none")}</p>
+              ) : (
+                <dl className="space-y-px">
+                  {group.parts.map((part) => (
+                    <div
+                      key={part.label}
+                      className={cx(
+                        // A long value ("3,123,319,774 tokens · 16,882,810 per
+                        // landing") wraps under its label, which keeps its
+                        // width: the model's name is the row's point (§2.8).
+                        "flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption",
+                        group.title && "pl-2",
+                      )}
                     >
-                      {part.value}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            )}
-          </div>
-        ))}
-        {ownerNote && (
-          <p className="text-micro text-warning" role="note" title={ownerNote}>
-            {ownerNote}
-          </p>
-        )}
-      </div>
+                      <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={part.title ?? part.label}>
+                        {part.label}
+                      </dt>
+                      <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={part.title}>
+                        {part.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </div>
+          ))}
+        </div>
+      </details>
     </section>
   );
 }
@@ -627,15 +579,8 @@ function DimensionTile({
 // ---------------------------------------------------------------------------
 // Per day
 
-function DaysTable({
-  days,
-  dimensions,
-  minN,
-}: {
-  days: ScorecardDay[];
-  dimensions: Dimensions;
-  minN: number;
-}) {
+function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
+  const { locale } = useLocale();
   return (
     <div className="-mx-3 -my-2">
       <div className="overflow-x-auto">
@@ -643,16 +588,16 @@ function DaysTable({
           <thead>
             <tr className="border-b border-surface-border text-micro text-faint-foreground">
               <th scope="col" className="px-3 py-1.5 text-left font-medium">
-                Day
+                {tr(locale, "日期", "Day")}
               </th>
               {DIMENSION_KEYS.map((key) => (
                 <th
                   key={key}
                   scope="col"
-                  title={`${DIMENSION_INFO[key].label}: ${DIMENSION_INFO[key].unit}, ${directionLabel(dimensions[key].better)}`}
+                  title={`${say(locale, DIMENSION_INFO[key].label)}: ${say(locale, DIMENSION_INFO[key].unit)}`}
                   className="px-3 py-1.5 text-right font-medium whitespace-nowrap"
                 >
-                  {DIMENSION_INFO[key].short}
+                  {say(locale, DIMENSION_INFO[key].label)}
                 </th>
               ))}
             </tr>
@@ -667,7 +612,7 @@ function DaysTable({
                   {day.day || "—"}
                 </th>
                 {DIMENSION_KEYS.map((key) => {
-                  const cell = showCell(key, day.dimensions[key], minN);
+                  const cell = showCell(key, day.dimensions[key], minN, locale);
                   return (
                     <td
                       key={key}
@@ -678,7 +623,7 @@ function DaysTable({
                       )}
                     >
                       {cell.text}
-                      {!cell.enough && <span className="sr-only"> not enough data</span>}
+                      {!cell.enough && <span className="sr-only"> {tr(locale, "数据不足", "not enough data")}</span>}
                     </td>
                   );
                 })}
@@ -688,7 +633,11 @@ function DaysTable({
         </table>
       </div>
       <p className="border-t border-surface-border px-3 py-1.5 text-micro text-faint-foreground">
-        — not enough data that day (fewer than {minN}); hover a cell for its raw value and n.
+        {tr(
+          locale,
+          `— 表示当天数据不足（少于 ${minN}）；悬停单元格查看原始值与 n。`,
+          `— not enough data that day (fewer than ${minN}); hover a cell for its raw value and n.`,
+        )}
       </p>
     </div>
   );

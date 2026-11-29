@@ -90,6 +90,10 @@ test("retired routes land on their successors; live routes round-trip through th
   assert.deepEqual(agent, { view: "fleet", detail: "session/a" });
   assert.equal(hashFor(agent), "#/fleet/session%2Fa");
   assert.deepEqual(routeFromHash("#/agents/host%3Aw1"), { view: "agents", detail: "host:w1" });
+  // A session link (Grading's episode rows) keeps its session through the hash.
+  const session = routeFromHash("#/sessions/sess%2F42");
+  assert.deepEqual(session, { view: "sessions", detail: "sess/42" });
+  assert.equal(hashFor(session), "#/sessions/sess%2F42");
   // Show keeps its own options and stays reachable unlisted.
   assert.deepEqual(routeFromHash("#/show?present"), { view: "show", detail: null });
   assert.equal(hashFor({ view: "show", detail: null }, "#/show?present"), "#/show?present");
