@@ -90,6 +90,8 @@ mod objectives;
 mod provenance;
 mod push;
 mod recover;
+#[cfg(test)]
+mod remote_agent;
 mod resolve;
 mod rewrite_guard;
 mod runtime;

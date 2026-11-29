@@ -6,6 +6,7 @@
 //! specs, results, refusals and targets without pulling TLS or key libraries
 //! into their dependency closure.
 
+pub mod agent;
 pub mod agent_events;
 pub mod codec;
 pub mod grant;
@@ -110,6 +111,10 @@ pub enum Error {
     /// Grant `env` attempted to set a node-reserved variable name.
     #[error("grant env names {0}, which the node sets itself")]
     ForbiddenEnv(String),
+    /// An agent grant's `env` named a variable outside
+    /// [`grant::AGENT_GRANT_ENV`], or a database credential.
+    #[error("agent grant env names {0}, which is not in AGENT_GRANT_ENV")]
+    AgentEnv(String),
     /// Content digest string did not match `sha256:<64 lowercase hex>`.
     #[error("bad content digest")]
     Digest,

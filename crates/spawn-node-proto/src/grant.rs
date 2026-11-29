@@ -7,8 +7,8 @@ use crate::keys::{PublicKey, SigningKey, decode_signature};
 use crate::{Error, Limit};
 
 pub use spawn_core::node_proto::grant::{
-    ArtifactRole, ArtifactUrl, GRANT_PREFIX, Grant, GrantInputs, JobKind, NODE_OWNED_ENV,
-    grant_signing_input,
+    ArtifactRole, ArtifactUrl, GRANT_PREFIX, GateInputs, Grant, GrantInputs, JobKind,
+    NODE_OWNED_ENV, grant_signing_input,
 };
 
 /// A grant as an answer carries it: the base64url of its exact JSON bytes
@@ -121,14 +121,14 @@ mod tests {
                     .collect(),
             ),
             timeout_s: Some(7200),
-            inputs: Some(GrantInputs {
+            inputs: Some(GrantInputs::Gate(GateInputs {
                 repo: "spawn".into(),
                 base: "a".repeat(40),
                 candidate: "b".repeat(40),
                 controller: "c".repeat(40),
                 scenarios_sha256: "d".repeat(64),
                 scenario: None,
-            }),
+            })),
             env: Some([("SPAWN_GATE_JOBS", "8".to_string())].into_iter().collect()),
             requires: Some(Holds {
                 pg: Some("16".into()),
