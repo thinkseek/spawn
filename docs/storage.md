@@ -829,7 +829,8 @@ holds the agents' history; none of them is pruned automatically.
 ### Systemic Auto-GC (`spawn gc` & `spawn-gc.timer`) {#systemic-auto-gc}
 
 Complementary to `spawn-maintenance.timer` and CAS `spawn storage gc`, the
-3-layer systemic auto-GC reconciles transient runtime and release state safely
+3-layer systemic auto-GC (plus the opt-in host scratch sweep, item 3) reconciles
+transient runtime and release state safely
 without touching immutable ledgers or active upgrades (`Part of #263`):
 
 1. **PostgreSQL sweep (`public.spawn_gc_sweep(p_policy)` · owner-only)**:
@@ -858,7 +859,7 @@ without touching immutable ledgers or active upgrades (`Part of #263`):
    - **Step E & audit**: invokes `spawn_node_sweep()` prior to per-session L3
      locks and records a single `host.gc` control event when `apply = true`.
 
-2. **Host disk & release GC (`crates/spawn-cli/src/gc.rs` · `spawn gc`)**:
+2. **Host disk & release GC (`crates/spawn-cli/src/gc/` · `spawn gc`)**:
    - Dry-run by default; pass `--apply` (and `--json`, `--db-only`, or
      `--disk-only`) to apply.
    - Holds non-blocking `flock` on `<rsi-dir>/self-upgrade.lock` (default
@@ -885,7 +886,51 @@ without touching immutable ledgers or active upgrades (`Part of #263`):
      with a pre-delete `symlink_metadata` freshness re-stat and canonical
      parent verification (zero shell invocation, zero symlink traversal).
 
-3. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
+3. **Host scratch sweep (`crates/spawn-cli/src/gc/host/` · `spawn gc --host`, `--all`)**:
+   - Opt-in: `--host` sweeps only the host's own scratch, `--all` runs the
+     standard sweeps above and then it; dry-run unless `--apply`
+     (`--dry-run` says so explicitly). The timer does not run it.
+   - **L0 first (RAM)**: `spawn-*`/`.spawn-*` directories at the top of
+     `--ram-root` (default `/dev/shm`, swept only when `/proc/self/mountinfo`
+     shows it on `tmpfs`/`ramfs`; an explicit root that is not refuses the
+     run), untouched for `--ram-ttl-minutes` (default `60`). Files there are
+     never candidates (POSIX shared memory objects). Under memory pressure
+     (`MemAvailable` under 10% of `MemTotal`) the biggest go first, and the
+     whole RAM tier is reclaimed before any disk tree is walked.
+   - **L1 (disk)**: at the top of each tmp root (`--tmp-root`, which must
+     be in `/tmp`, `/var/tmp` or `TMPDIR`; default `TMPDIR` and `/tmp`)
+     Spawn scratch directories and `spawn-*.log` runner logs, and
+     PostgreSQL test clusters named `*-pg*` (a `PG_VERSION` or
+     `.s.PGSQL.*` there or one below), untouched for `--tmp-ttl-hours`
+     (default `24`); under `--worktree-root` (no default) the
+     `target`/`target-*` build directories holding cargo's `CACHEDIR.TAG`
+     of linked worktrees, untouched for `--target-ttl-days` (default `7`).
+     A worktree's sources are never touched.
+   - **Fail-closed**: each candidate stays for the first reason that holds,
+     reported per item (`skip`: `symlink_refused`, `not_owned`,
+     `outside_allowed_root`, `protected_main_checkout`, `holds_transcript`,
+     `active_cargo_process`, `live_postgres_postmaster`, `active_pid_lock`,
+     `within_ttl`, `dry_run`): a symlink; another user's; moved; on, in or
+     around D6's stores (`spawn-d6*` by name under any root, any tree
+     holding a `.d6` state directory, and `SPAWN_D6_TMPFS_ROOT` — its
+     per-branch layers hold uncommitted work behind no lock) or a configured
+     Spawn directory (`SPAWN_D6_CAS_DIR`, `SPAWN_WORKSPACE_ROOT`,
+     `SPAWN_RSI_DIR`, `SPAWN_BACKUP_DIR`, `FLEET_PG`, `PGDATA`, the release
+     directory); a mount point, holding one or another filesystem; a
+     transcript (`*.jsonl`) inside; a held `flock`, a `*.pid` /
+     `postmaster.pid` / socket lock naming a live (or unreadable) pid, a
+     gate owner record (`.gate-owner`) of a running gate; on Linux a process
+     working in it, holding a file in it open or mapped, a cargo-family
+     process naming it or working in its checkout, or a Unix socket bound
+     in it (`/proc` unreadable for this process itself keeps everything);
+     an mtime within its TTL.
+   - `--apply` removes from file descriptors: the parent and the entry are
+     each checked by device and inode, directories are emptied from their
+     own descriptor (never following a symlink, never leaving the
+     filesystem, stopping at a transcript) and unlinked only while the name
+     still holds the judged directory.
+
+4. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
    - `Bridge::end()` ends an execution immediately when `Runner::Gone` and
      `!workspaces.is_mounted(&active.workspace)` (e.g. a leftover foreign-host
      workspace path), avoiding a 20-tick `execution.end_stalled` wait.

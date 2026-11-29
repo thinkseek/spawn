@@ -1,7 +1,7 @@
 //! Path primitives every host sweep shares: a child named by one plain
-//! component, under a parent whose canonical path is checked again; sizes
-//! and ages read without following a symlink; removal of a verified entry.
-//! A symlink is never followed and never removed through.
+//! component, under a parent whose canonical path is checked again; one
+//! tree walk, sizes and ages read without following a symlink; removal of a
+//! verified entry. A symlink is never followed and never removed through.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -77,6 +77,27 @@ pub(super) fn verified_child_path(
     Ok(Some((label, child, meta)))
 }
 
+/// Every entry under `dir`, depth first, no symlink followed: `visit` gets
+/// each entry's path and own metadata and says whether to enter it, when it
+/// is a directory. An entry that vanishes or cannot be read is passed over.
+pub(super) fn walk_no_follow(dir: &Path, visit: &mut dyn FnMut(&Path, &fs::Metadata) -> bool) {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if visit(&path, &meta) && meta.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+}
+
 pub(super) fn tree_bytes_no_follow(path: &Path, meta: &fs::Metadata) -> u64 {
     if meta.file_type().is_symlink() {
         return 0;
@@ -85,15 +106,12 @@ pub(super) fn tree_bytes_no_follow(path: &Path, meta: &fs::Metadata) -> u64 {
         return meta.len();
     }
     let mut total = 0_u64;
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(m) = fs::symlink_metadata(&p) {
-            total = total.saturating_add(tree_bytes_no_follow(&p, &m));
+    walk_no_follow(path, &mut |_, entry| {
+        if !entry.is_dir() && !entry.file_type().is_symlink() {
+            total = total.saturating_add(entry.len());
         }
-    }
+        true
+    });
     total
 }
 
