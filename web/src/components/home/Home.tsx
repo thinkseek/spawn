@@ -39,8 +39,8 @@ import { awayFrom, needsSummary } from "../../home";
 import { tr } from "../../i18n";
 import {
   TRUST_MODES,
+  formatCadenceLabel,
   trustModeMeta,
-  type AgentCadenceInfo,
   type BoundaryKind,
   type TrustMode,
 } from "../../triage";
@@ -1037,26 +1037,21 @@ export function NeedsYou({
 export function AgentsNowCard({
   model,
   trustMode = "balanced",
-  cadenceById,
   onOpenAgent,
 }: {
   model: AgentsNow;
   trustMode?: TrustMode;
-  cadenceById?: ReadonlyMap<string, AgentCadenceInfo>;
   onOpenAgent: (session: string) => void;
 }) {
   const { locale } = useLocale();
   const [showAllWorking, setShowAllWorking] = useState(false);
   const [showIdle, setShowIdle] = useState(false);
 
-  const orderedWorking =
-    cadenceById && cadenceById.size > 0
-      ? [...model.working].sort((a, b) => {
-          const sa = cadenceById.get(a.session_id)?.status === "quiet_long" ? 0 : 1;
-          const sb = cadenceById.get(b.session_id)?.status === "quiet_long" ? 0 : 1;
-          return sa - sb;
-        })
-      : model.working;
+  const orderedWorking = [...model.working].sort((a, b) => {
+    const sa = a.cadence === "quiet_long" ? 0 : 1;
+    const sb = b.cadence === "quiet_long" ? 0 : 1;
+    return sa - sb;
+  });
 
   const limit = trustMode === "quiet" && !showAllWorking ? 4 : orderedWorking.length;
   const shownWorking = orderedWorking.slice(0, limit);
@@ -1077,10 +1072,11 @@ export function AgentsNowCard({
         <>
           <ul className="divide-y divide-surface-border">
             {shownWorking.map((agent) => {
-              const cadence = cadenceById?.get(agent.session_id);
+              const cadenceLabel = formatCadenceLabel(agent.cadence, agent.silence_ms, locale);
               const showCadence =
-                cadence?.label &&
-                (cadence.status === "quiet_long" || (trustMode === "verbose" && cadence.status === "flowing"));
+                cadenceLabel !== null &&
+                (agent.cadence === "quiet_long" ||
+                  (trustMode === "verbose" && agent.cadence === "flowing"));
               return (
                 <li key={agent.session_id}>
                   <button
@@ -1099,16 +1095,16 @@ export function AgentsNowCard({
                       {agent.task ?? tr(locale, "无绑定任务", "no task")}
                     </span>
                     <span className="tnum flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-foreground sm:justify-end">
-                      {cadence && showCadence && (
+                      {cadenceLabel && showCadence && (
                         <span
                           className={cx(
                             "shrink-0 rounded-chip px-1.5 py-px text-micro font-medium",
-                            cadence.status === "quiet_long"
+                            agent.cadence === "quiet_long"
                               ? "bg-wait-tint text-warning"
                               : "bg-ok-tint text-success",
                           )}
                         >
-                          {cadence.label}
+                          {cadenceLabel}
                         </span>
                       )}
                       <ToolChip label={agent.doing} tone="active" />

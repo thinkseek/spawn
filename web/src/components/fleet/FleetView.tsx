@@ -1,12 +1,11 @@
 import { Suspense, useCallback, useMemo, useState } from "react";
 import { ChevronRight, Inbox, ShieldAlert, X } from "lucide-react";
 
-import { fetchApprovals, readApi, usePoll, type Alert, type PollResult } from "../../api";
+import { fetchApprovals, usePoll, type Alert, type PollResult } from "../../api";
 import { freshAt } from "../../validated";
 import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
-import { mergeNodeRows, normalizeNodes } from "../../nodes";
 import type { NeedItem } from "../../home";
 import {
   actionableHomeNeeds,
@@ -37,9 +36,7 @@ import {
   TRUST_MODE_KEY,
   boundaryMeta,
   buildStatusBrief,
-  buildTriageModel,
-  classifyApprovalBoundary,
-  evaluateAgentCadence,
+  projectTriageView,
   type BoundaryKind,
   type TrustMode,
 } from "../../triage";
@@ -58,8 +55,6 @@ const loadAgentDetail = () =>
 const loadFleetDetailsSection = () => import("./FleetDetailsSection");
 const loadTriageInboxDrawer = () =>
   import("../home/TriageInboxDrawer").then((mod) => ({ default: mod.TriageInboxDrawer }));
-
-const fetchNodes = (signal: AbortSignal) => readApi("/api/nodes", signal, normalizeNodes);
 
 const AgentDetail = retryableLazy(loadAgentDetail);
 const FleetDetailsSection = retryableLazy(loadFleetDetailsSection);
@@ -160,16 +155,10 @@ export function FleetView({
   const [dismissedInterruptSig, setDismissedInterruptSig] = useState<string | null>(null);
   const now = useNow(15_000);
   const approvalsPoll = usePoll("approvals", fetchApprovals, 10_000, {
-    live: ["approvals"],
-  });
-  const nodesPoll = usePoll("nodes", fetchNodes, 30_000, {
-    live: ["nodes"],
+    live: ["approvals", "attention", "alerts", "missions"],
   });
   const data = fleet.data;
-  const effectiveNodes = useMemo(
-    () => mergeNodeRows(nodesPoll.data, data?.nodes),
-    [nodesPoll.data, data?.nodes],
-  );
+  const effectiveNodes = data?.nodes ?? [];
   const selected =
     data?.agents.find((agent) => agent.session_id === selectedId) ?? null;
   const updated = data?.health.generated_at_ms ?? null;
@@ -288,24 +277,15 @@ export function FleetView({
   }, [away?.from, missions, alerts, now, agents]);
   const triage = useMemo(
     () =>
-      buildTriageModel({
-        needs: actionItems,
-        allNeeds: needs,
-        approvals: approvalsPoll.data?.items ?? [],
+      projectTriageView({
+        serverTriage: approvalsPoll.data?.triage ?? null,
         freshnessLevel: freshness.level,
         snoozedUntilByKey,
         nowMs: now,
         locale,
       }),
-    [actionItems, needs, approvalsPoll.data?.items, freshness.level, snoozedUntilByKey, now, locale],
+    [approvalsPoll.data?.triage, freshness.level, snoozedUntilByKey, now, locale],
   );
-  const agentCadenceById = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof evaluateAgentCadence>>();
-    for (const agent of agents ?? []) {
-      map.set(agent.session_id, evaluateAgentCadence(agent, now, locale));
-    }
-    return map;
-  }, [agents, now, locale]);
   const systemStatus = useMemo(
     () =>
       buildSystemStatusModel({
@@ -440,7 +420,6 @@ export function FleetView({
                 absorbedCount: triage.absorbedCount + triage.coalescedCount,
               }}
               onOpenInbox={openInbox}
-              agentCadenceById={agentCadenceById}
               masterControl={<MasterComposer />}
               agents={agentsNowModel}
               onOpenAgent={openAgent}
@@ -504,7 +483,6 @@ export function FleetView({
                     liveness={liveness}
                     groups={groups}
                     engine={engine}
-                    nodesPoll={nodesPoll}
                     selectedId={selectedId}
                     onSelect={onSelect}
                   />
@@ -567,15 +545,15 @@ export function FleetView({
                   }}
                   filterItem={(item) => {
                     const id = `approval:${item.id}`;
-                    const cls = classifyApprovalBoundary(item);
-                    if (cls.boundary !== "risk" && (snoozedUntilByKey[id] ?? 0) > now) {
+                    const boundary = item.boundary ?? "tradeoff";
+                    if (boundary !== "risk" && (snoozedUntilByKey[id] ?? 0) > now) {
                       return false;
                     }
-                    return activeBoundary === "all" || cls.boundary === activeBoundary;
+                    return activeBoundary === "all" || boundary === activeBoundary;
                   }}
                   itemBadge={(item) => {
-                    const cls = classifyApprovalBoundary(item);
-                    const meta = boundaryMeta(cls.boundary, locale);
+                    const boundary = item.boundary ?? "tradeoff";
+                    const meta = boundaryMeta(boundary, locale);
                     return <Badge tone={meta.tone}>{meta.label}</Badge>;
                   }}
                 />

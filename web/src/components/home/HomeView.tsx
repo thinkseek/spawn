@@ -7,7 +7,7 @@ import type {
   NeedItem,
   SystemStatusModel,
 } from "../../home";
-import type { AgentCadenceInfo, BoundaryKind, TrustMode } from "../../triage";
+import type { BoundaryKind, TrustMode } from "../../triage";
 import {
   AgentsNowCard,
   MissionCompletionCard,
@@ -42,7 +42,6 @@ export interface HomeData {
     absorbedCount: number;
   };
   onOpenInbox?: (boundary?: BoundaryKind) => void;
-  agentCadenceById?: ReadonlyMap<string, AgentCadenceInfo>;
   approvals?: ReactNode;
   masterControl?: ReactNode;
   agents: AgentsNow;
@@ -91,7 +90,6 @@ export function HomeView(props: HomeData) {
       <AgentsNowCard
         model={props.agents}
         trustMode={props.trustMode}
-        cadenceById={props.agentCadenceById}
         onOpenAgent={props.onOpenAgent}
       />
       {props.masterControl}

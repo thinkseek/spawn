@@ -13,8 +13,18 @@
 //
 // Pure (type imports only), tested in web/test/approvals.test.ts.
 
+import type {
+  BoundaryKind,
+  ServerTriage,
+  ServerTriageEntry,
+  TriageTier,
+} from "./triage.ts";
+
 export type ApprovalKind = "choice" | "permission" | "yes_no" | "confirm" | "attention" | "mission_halted";
 export type ApprovalAction = "allow" | "allow_always" | "deny" | "keys" | "resume";
+export type ApprovalBoundary = BoundaryKind;
+export type ApprovalTier = TriageTier;
+export type { ServerTriage, ServerTriageEntry };
 
 export interface ApprovalOption {
   id: string;
@@ -43,11 +53,16 @@ export interface Approval {
   resume: { mission: number; halt: number } | null;
   judgement: { state: string | null; needs_human: number | null; reason: string | null } | null;
   detected_at_ms: number | null;
+  /** Server-classified Push boundary (`risk` / `stall` / `verify` / `tradeoff` / `org`). */
+  boundary?: ApprovalBoundary | null;
+  /** Server-classified escalation tier (`interrupt` / `inbox`). */
+  tier?: ApprovalTier | null;
 }
 
 export interface Approvals {
   generated_at_ms: number | null;
   items: Approval[];
+  triage?: ServerTriage | null;
   warnings: string[];
 }
 
@@ -61,6 +76,73 @@ const number = (value: unknown): number | null =>
 
 const KINDS: readonly string[] = ["choice", "permission", "yes_no", "confirm", "attention", "mission_halted"];
 const ACTIONS: readonly string[] = ["allow", "allow_always", "deny", "keys", "resume"];
+const BOUNDARIES: readonly string[] = ["risk", "stall", "verify", "tradeoff", "org"];
+const TIERS: readonly string[] = ["interrupt", "inbox"];
+const SOURCES: readonly string[] = ["approval", "need", "control"];
+
+function boundaryOf(raw: unknown): ApprovalBoundary | null {
+  return typeof raw === "string" && BOUNDARIES.includes(raw) ? (raw as ApprovalBoundary) : null;
+}
+
+function tierOf(raw: unknown): ApprovalTier | null {
+  return typeof raw === "string" && TIERS.includes(raw) ? (raw as ApprovalTier) : null;
+}
+
+function triageResumeOf(raw: unknown): { mission: number; halt: number } | null {
+  const value = object(raw);
+  const mission = number(value?.mission);
+  const halt = number(value?.halt);
+  return mission !== null && halt !== null ? { mission, halt } : null;
+}
+
+function normalizeServerTriage(raw: unknown): ServerTriage | null {
+  const value = object(raw);
+  if (!value || !Array.isArray(value.items)) return null;
+  const items: ServerTriageEntry[] = [];
+  for (const entryRaw of value.items) {
+    const entry = object(entryRaw);
+    const id = text(entry?.id);
+    const boundary = boundaryOf(entry?.boundary);
+    const tier = tierOf(entry?.tier);
+    const src = text(entry?.source);
+    if (!entry || !id || !boundary || !tier || !src || !SOURCES.includes(src)) continue;
+    const coalesced = number(entry.coalesced_count);
+    items.push({
+      id,
+      source: src as ServerTriageEntry["source"],
+      boundary,
+      tier,
+      title: text(entry.title) ?? "",
+      detail: text(entry.detail),
+      full: text(entry.full),
+      since_ms: number(entry.since_ms),
+      session: text(entry.session),
+      command: text(entry.command),
+      resume: triageResumeOf(entry.resume),
+      coalesced_count: coalesced !== null && coalesced >= 1 ? Math.round(coalesced) : 1,
+      extra_details: Array.isArray(entry.extra_details)
+        ? entry.extra_details.filter((d): d is string => typeof d === "string")
+        : [],
+      can_snooze: typeof entry.can_snooze === "boolean" ? entry.can_snooze : boundary !== "risk",
+    });
+  }
+  const rawBy = object(value.by_boundary);
+  const byBoundary: Record<ApprovalBoundary, number> = {
+    risk: number(rawBy?.risk) ?? 0,
+    stall: number(rawBy?.stall) ?? 0,
+    verify: number(rawBy?.verify) ?? 0,
+    tradeoff: number(rawBy?.tradeoff) ?? 0,
+    org: number(rawBy?.org) ?? 0,
+  };
+  return {
+    items,
+    total_count: number(value.total_count) ?? items.length,
+    interrupt_count: number(value.interrupt_count) ?? items.filter((i) => i.tier === "interrupt").length,
+    absorbed_count: number(value.absorbed_count) ?? 0,
+    coalesced_count: number(value.coalesced_count) ?? 0,
+    by_boundary: byBoundary,
+  };
+}
 
 function option(raw: unknown): ApprovalOption | null {
   const value = object(raw);
@@ -115,10 +197,13 @@ export function normalizeApprovals(raw: unknown): Approvals {
       resume: item.kind === "mission_halted" ? resumeOf(item.resume) : null,
       judgement: judgement(item.judgement),
       detected_at_ms: number(item.detected_at_ms),
+      boundary: boundaryOf(item.boundary),
+      tier: tierOf(item.tier),
     }));
   return {
     generated_at_ms: number(value.generated_at_ms),
     items,
+    triage: normalizeServerTriage(value.triage),
     warnings: Array.isArray(value.warnings)
       ? value.warnings.filter((warning): warning is string => typeof warning === "string")
       : [],

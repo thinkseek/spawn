@@ -11,7 +11,7 @@
 import type { Alert } from "./api";
 import type { Attention, AttentionItem } from "./attention";
 import { itemSince, questionSummary } from "./attention.ts";
-import type { Activity, FleetAgent, FleetHealth } from "./fleet";
+import type { Activity, AgentCadence, ComputeNodeBreakdown, ComputeSummary, FleetAgent, FleetHealth } from "./fleet";
 import type { Locale } from "./i18n.ts";
 import type { Mission, Missions, MissionTask } from "./missions";
 import type { FleetContext, TaskRef } from "./ordering";
@@ -797,6 +797,8 @@ export interface WorkingAgent {
   /** What it is doing, in words. */
   doing: string;
   since_ms: number | null;
+  cadence?: AgentCadence | null;
+  silence_ms?: number | null;
 }
 
 export interface AgentsNow {
@@ -926,6 +928,8 @@ export function agentsNow(agents: readonly FleetAgent[] | null, context: FleetCo
       task: task?.title ?? agent.task_title,
       doing: doingWords(agent, task),
       since_ms: agent.state_since_ms,
+      cadence: agent.cadence ?? null,
+      silence_ms: agent.silence_ms ?? null,
     });
   }
   const rank = (row: { name: string }) => (row.name === "supervisor" ? 0 : row.name.startsWith("resident") ? 1 : 2);
@@ -1466,53 +1470,18 @@ export interface SystemLivenessInput {
   up: number;
 }
 
+export type { ComputeNodeBreakdown, ComputeSummary };
+export type ComputeResourceSummary = ComputeSummary;
+
 export interface NodeStatusInput {
-  name?: string;
   state: string;
-  cores?: number | null;
-  mem_bytes?: number | null;
-  mem_available_bytes?: number | null;
-  disk_free_bytes?: number | null;
-  disk_total_bytes?: number | null;
-  tmpfs_free_bytes?: number | null;
-  tmpfs_total_bytes?: number | null;
-  schedulable?: boolean | null;
-}
-
-export interface ComputeNodeBreakdown {
-  name: string;
-  cores: number | null;
-  memAvailBytes: number | null;
-  memTotalBytes: number | null;
-  diskFreeBytes: number | null;
-  diskTotalBytes: number | null;
-  tmpfsFreeBytes: number | null;
-  tmpfsTotalBytes: number | null;
-}
-
-export interface ComputeResourceSummary {
-  liveNodes: number;
-  schedulableNodes: number;
-  coresTotal: number | null;
-  memAvailBytes: number | null;
-  memTotalBytes: number | null;
-  memUsedPct: number | null;
-  diskFreeBytes: number | null;
-  tightestDiskFreeBytes: number | null;
-  tightestDiskNode: string | null;
-  diskTotalBytes: number | null;
-  tmpfsFreeBytes: number | null;
-  tmpfsTotalBytes: number | null;
-  diskLow: boolean;
-  memoryLow: boolean;
-  breakdown: ComputeNodeBreakdown[];
 }
 
 export interface SystemStatusInput {
   health: FleetHealth | null;
   liveness: SystemLivenessInput | null;
   agents: readonly FleetAgent[] | null;
-  nodes: readonly NodeStatusInput[];
+  nodes?: readonly NodeStatusInput[];
   missionProgress: MissionProgressSummary;
   actionCount: number;
   criticalOutageCount?: number;
@@ -1542,117 +1511,50 @@ export interface SystemStatusModel {
   actionCount: number;
 }
 
-const NODE_MIB = 1024 * 1024;
-const NODE_GIB = 1024 ** 3;
-const NODE_DISK_WARN_BYTES = 20 * NODE_GIB;
-
-function sumOptionalBytes(values: ReadonlyArray<number | null | undefined>): number | null {
-  let sum = 0;
-  let count = 0;
-  for (const val of values) {
-    if (typeof val === "number" && Number.isFinite(val)) {
-      sum += val;
-      count += 1;
-    }
-  }
-  return count > 0 ? sum : null;
-}
-
-function summarizeComputeNodes(nodes: readonly NodeStatusInput[]): ComputeResourceSummary {
-  const liveNodes = nodes.filter((node) => node.state === "live");
-  const schedulableNodes = liveNodes.filter((node) => node.schedulable !== false).length;
-  const coresTotal = sumOptionalBytes(liveNodes.map((node) => node.cores));
-  const memAvailBytes = sumOptionalBytes(liveNodes.map((node) => node.mem_available_bytes));
-  const memTotalBytes = sumOptionalBytes(liveNodes.map((node) => node.mem_bytes));
-
-  let pairedMemAvail = 0;
-  let pairedMemTotal = 0;
-  let memoryLow = false;
-  let diskLow = false;
-  let tightestDiskFreeBytes: number | null = null;
-  let tightestDiskNode: string | null = null;
-
-  const breakdown: ComputeNodeBreakdown[] = [];
-  for (const node of liveNodes) {
-    const avail = node.mem_available_bytes ?? null;
-    const total = node.mem_bytes ?? null;
-    const diskFree = node.disk_free_bytes ?? null;
-    const diskTotal = node.disk_total_bytes ?? null;
-    const tmpfsFree = node.tmpfs_free_bytes ?? null;
-    const tmpfsTotal = node.tmpfs_total_bytes ?? null;
-
-    if (avail !== null && total !== null && total > 0) {
-      pairedMemAvail += avail;
-      pairedMemTotal += total;
-    }
-    if (avail !== null) {
-      const memWarn =
-        total !== null && total > 0
-          ? Math.min(4 * NODE_GIB, Math.max(128 * NODE_MIB, total * 0.1))
-          : 4 * NODE_GIB;
-      if (avail < memWarn) memoryLow = true;
-    }
-    if (diskFree !== null) {
-      if (diskFree < NODE_DISK_WARN_BYTES) diskLow = true;
-      if (tightestDiskFreeBytes === null || diskFree < tightestDiskFreeBytes) {
-        tightestDiskFreeBytes = diskFree;
-        tightestDiskNode = node.name ?? null;
-      }
-    }
-
-    breakdown.push({
-      name: node.name ?? "node",
-      cores: node.cores ?? null,
-      memAvailBytes: avail,
-      memTotalBytes: total,
-      diskFreeBytes: diskFree,
-      diskTotalBytes: diskTotal,
-      tmpfsFreeBytes: tmpfsFree,
-      tmpfsTotalBytes: tmpfsTotal,
-    });
-  }
-
-  const memUsedPct =
-    pairedMemTotal > 0
-      ? Math.max(0, Math.min(100, Math.round(((pairedMemTotal - pairedMemAvail) / pairedMemTotal) * 100)))
-      : null;
-
+function emptyComputeSummary(
+  nodesOnline: number,
+  nodesTotal: number,
+  nodesLost: boolean,
+  primaryMemoryLow: boolean,
+  primaryDiskLow: boolean,
+): ComputeResourceSummary {
   return {
-    liveNodes: liveNodes.length,
-    schedulableNodes,
-    coresTotal,
-    memAvailBytes,
-    memTotalBytes,
-    memUsedPct,
-    diskFreeBytes: sumOptionalBytes(liveNodes.map((node) => node.disk_free_bytes)),
-    tightestDiskFreeBytes,
-    tightestDiskNode,
-    diskTotalBytes: sumOptionalBytes(liveNodes.map((node) => node.disk_total_bytes)),
-    tmpfsFreeBytes: sumOptionalBytes(liveNodes.map((node) => node.tmpfs_free_bytes)),
-    tmpfsTotalBytes: sumOptionalBytes(liveNodes.map((node) => node.tmpfs_total_bytes)),
-    diskLow,
-    memoryLow,
-    breakdown,
+    nodesTotal,
+    nodesOnline,
+    nodesLost,
+    schedulableNodes: nodesOnline,
+    coresTotal: null,
+    memAvailBytes: null,
+    memTotalBytes: null,
+    memUsedPct: null,
+    diskFreeBytes: null,
+    tightestDiskFreeBytes: null,
+    tightestDiskNode: null,
+    diskTotalBytes: null,
+    tmpfsFreeBytes: null,
+    tmpfsTotalBytes: null,
+    diskLow: false,
+    memoryLow: false,
+    primaryMemoryLow,
+    primaryDiskLow,
+    breakdown: [],
   };
 }
 
 /**
- * Aggregate live host/agent/mission health into a single Home hero model.
+ * Build Home hero view model from server-provided `health`, `health.compute`, and mission summary.
  */
 export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusModel {
   const {
     health,
     liveness,
     agents,
-    nodes,
+    nodes = [],
     missionProgress,
     actionCount,
     criticalOutageCount = 0,
     freshnessLevel,
   } = input;
-  const nodesTotal = nodes.length;
-  const nodesOnline = nodes.filter((node) => node.state === "live").length;
-  const compute = summarizeComputeNodes(nodes);
   const alwaysOnTotal = liveness?.total ?? 0;
   const alwaysOnUp = liveness?.up ?? 0;
   const restarts24h = health?.ladder_24h.liveness ?? 0;
@@ -1696,8 +1598,25 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
     }
   }
 
+  const serverCompute = health?.compute ?? null;
+  const nodesTotal = serverCompute ? serverCompute.nodesTotal : nodes.length;
+  const nodesOnline = serverCompute
+    ? serverCompute.nodesOnline
+    : nodes.filter((node) => node.state === "live").length;
+  const nodesLost = serverCompute
+    ? serverCompute.nodesLost
+    : nodes.some((node) => node.state === "lost");
+  const compute =
+    serverCompute ??
+    emptyComputeSummary(
+      nodesOnline,
+      nodesTotal,
+      nodesLost,
+      primaryMemoryLow,
+      diskLowCount > 0,
+    );
+
   const haltedMissions = missionProgress.rows.filter((row) => row.status === "halted").length;
-  const nodesLost = nodes.some((node) => node.state === "lost");
   const alwaysOnDown = alwaysOnTotal > 0 && alwaysOnUp < alwaysOnTotal;
 
   const tone: SystemHealthTone =

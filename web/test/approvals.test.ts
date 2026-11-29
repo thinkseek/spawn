@@ -243,3 +243,75 @@ test("the probe says whether this page may answer", () => {
   assert.deepEqual(probeWritable(null, null), { writable: false, reason: "Cannot reach the server." });
   assert.equal(probeWritable(200, { writable: false }).writable, false);
 });
+
+test("normalizeApprovals reads server boundary, tier, and triage and defaults to null on legacy payloads", () => {
+  const legacy = normalizeApprovals(ANSWER);
+  assert.equal(legacy.triage, null);
+  assert.equal(legacy.items[0].boundary, null);
+  assert.equal(legacy.items[0].tier, null);
+
+  const enriched = normalizeApprovals({
+    generated_at_ms: 9_000,
+    items: [
+      {
+        id: "sess_1:1",
+        kind: "permission",
+        session_id: "sess_1",
+        agent_id: "worker-1",
+        backend: "herdr",
+        label: "Deploy prod",
+        boundary: "risk",
+        tier: "interrupt",
+      },
+    ],
+    triage: {
+      items: [
+        {
+          id: "approval:sess_1:1",
+          source: "approval",
+          boundary: "risk",
+          tier: "interrupt",
+          title: "worker-1 · Deploy prod",
+          detail: "prod deploy",
+          full: "prod deploy full",
+          since_ms: 8_000,
+          session: "sess_1",
+          command: null,
+          resume: { endpoint: "/api/missions/9/resume", halt: 12 },
+          coalesced_count: 2,
+          extra_details: ["duplicate blocked"],
+          can_snooze: false,
+        },
+        {
+          id: "need:stall:halt:9",
+          source: "need",
+          boundary: "stall",
+          tier: "interrupt",
+          title: "Mission #9 halted",
+          resume: { mission: 9, halt: 12 },
+        },
+      ],
+      total_count: 2,
+      interrupt_count: 2,
+      absorbed_count: 3,
+      coalesced_count: 1,
+      by_boundary: { risk: 1, stall: 1, verify: 0, tradeoff: 0, org: 0 },
+    },
+  });
+
+  assert.equal(enriched.items[0].boundary, "risk");
+  assert.equal(enriched.items[0].tier, "interrupt");
+  assert.ok(enriched.triage !== null && enriched.triage !== undefined);
+  assert.equal(enriched.triage.total_count, 2);
+  assert.equal(enriched.triage.interrupt_count, 2);
+  assert.equal(enriched.triage.absorbed_count, 3);
+  assert.equal(enriched.triage.coalesced_count, 1);
+  assert.deepEqual(enriched.triage.by_boundary, { risk: 1, stall: 1, verify: 0, tradeoff: 0, org: 0 });
+  assert.equal(enriched.triage.items[0].coalesced_count, 2);
+  assert.deepEqual(enriched.triage.items[0].extra_details, ["duplicate blocked"]);
+  assert.equal(enriched.triage.items[0].can_snooze, false);
+  // Note: triageResumeOf expects `{ mission, halt }` directly on triage entries.
+  assert.equal(enriched.triage.items[0].resume, null);
+  assert.deepEqual(enriched.triage.items[1].resume, { mission: 9, halt: 12 });
+  assert.equal(enriched.triage.items[1].can_snooze, true);
+});

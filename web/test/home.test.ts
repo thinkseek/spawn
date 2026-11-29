@@ -1288,10 +1288,9 @@ test("closed mission digest matches between full /api/missions and ?summary=1 pa
   );
 });
 
-test("buildSystemStatusModel keeps compute node memory/storage distinct from primary controller telemetry", () => {
-  const GIB = 1024 ** 3;
+test("buildSystemStatusModel consumes server health.compute and keeps primary telemetry distinct", () => {
   const progress = missionProgressSummary(normalizeMissions({ missions: [], residents: [], holds: [] }), NOW);
-  const healthyHealth: FleetHealth = {
+  const healthyBase: Omit<FleetHealth, "compute"> = {
     generated_at_ms: NOW,
     live: 1,
     agents_total: 1,
@@ -1304,43 +1303,56 @@ test("buildSystemStatusModel keeps compute node memory/storage distinct from pri
     backups: null,
   };
 
-  // Multi-node cluster: compute nodes live + lost, with unpaired total-only node included safely.
+  // Multi-node cluster: backend health.compute surfaces cluster totals while primary stays untouched.
   const cluster = buildSystemStatusModel({
-    health: healthyHealth,
+    health: {
+      ...healthyBase,
+      compute: {
+        nodesTotal: 3,
+        nodesOnline: 2,
+        nodesLost: false,
+        schedulableNodes: 2,
+        coresTotal: 224,
+        memAvailBytes: 1500 * GIB,
+        memTotalBytes: 2128 * GIB,
+        memUsedPct: 25,
+        diskFreeBytes: 300 * GIB,
+        tightestDiskFreeBytes: 300 * GIB,
+        tightestDiskNode: "runner-2",
+        diskTotalBytes: 3900 * GIB,
+        tmpfsFreeBytes: 200 * GIB,
+        tmpfsTotalBytes: 256 * GIB,
+        diskLow: false,
+        memoryLow: false,
+        primaryMemoryLow: false,
+        primaryDiskLow: false,
+        breakdown: [
+          {
+            name: "n252",
+            cores: 192,
+            memAvailBytes: 1500 * GIB,
+            memTotalBytes: 2000 * GIB,
+            diskFreeBytes: null,
+            diskTotalBytes: 3400 * GIB,
+            tmpfsFreeBytes: 200 * GIB,
+            tmpfsTotalBytes: 256 * GIB,
+          },
+          {
+            name: "runner-2",
+            cores: 32,
+            memAvailBytes: null,
+            memTotalBytes: 128 * GIB,
+            diskFreeBytes: 300 * GIB,
+            diskTotalBytes: 500 * GIB,
+            tmpfsFreeBytes: null,
+            tmpfsTotalBytes: null,
+          },
+        ],
+      },
+    },
     liveness: { total: 1, up: 1 },
     agents: null,
-    nodes: [
-      {
-        name: "n252",
-        state: "live",
-        cores: 192,
-        mem_bytes: 2000 * GIB,
-        mem_available_bytes: 1500 * GIB,
-        disk_total_bytes: 3400 * GIB,
-        disk_free_bytes: null,
-        tmpfs_free_bytes: 200 * GIB,
-        tmpfs_total_bytes: 256 * GIB,
-        schedulable: true,
-      },
-      {
-        name: "runner-2",
-        state: "live",
-        cores: 32,
-        mem_bytes: 128 * GIB,
-        mem_available_bytes: null, // Unpaired: omitted from paired memUsedPct denominator!
-        disk_total_bytes: 500 * GIB,
-        disk_free_bytes: 300 * GIB,
-        schedulable: true,
-      },
-      {
-        name: "offline-1",
-        state: "lost",
-        cores: 64,
-        mem_bytes: 512 * GIB,
-        mem_available_bytes: 400 * GIB,
-        disk_free_bytes: 400 * GIB,
-      },
-    ],
+    nodes: [{ state: "live" }, { state: "live" }, { state: "lost" }],
     missionProgress: progress,
     actionCount: 0,
     freshnessLevel: "fresh",
@@ -1350,10 +1362,10 @@ test("buildSystemStatusModel keeps compute node memory/storage distinct from pri
   assert.equal(cluster.memoryAvailBytes, 64 * GIB);
   assert.equal(cluster.tightestDiskFreeBytes, 500 * GIB);
   assert.equal(cluster.primaryMemoryLow, false);
-  // Compute metrics sum ONLY over live nodes; memUsedPct uses only paired node (`n252`: 25%).
+  // Compute metrics come straight from server health.compute.
   assert.equal(cluster.nodesOnline, 2);
   assert.equal(cluster.nodesTotal, 3);
-  assert.equal(cluster.compute.liveNodes, 2);
+  assert.equal(cluster.compute.nodesOnline, 2);
   assert.equal(cluster.compute.coresTotal, 224);
   assert.equal(cluster.compute.memAvailBytes, 1500 * GIB);
   assert.equal(cluster.compute.memTotalBytes, 2128 * GIB);
@@ -1365,19 +1377,44 @@ test("buildSystemStatusModel keeps compute node memory/storage distinct from pri
 
   // Low compute disk elevates system tone to attention even when primary host is healthy.
   const tightCompute = buildSystemStatusModel({
-    health: healthyHealth,
+    health: {
+      ...healthyBase,
+      compute: {
+        nodesTotal: 1,
+        nodesOnline: 1,
+        nodesLost: false,
+        schedulableNodes: 1,
+        coresTotal: 16,
+        memAvailBytes: 32 * GIB,
+        memTotalBytes: 64 * GIB,
+        memUsedPct: 50,
+        diskFreeBytes: 10 * GIB,
+        tightestDiskFreeBytes: 10 * GIB,
+        tightestDiskNode: "tight-node",
+        diskTotalBytes: 100 * GIB,
+        tmpfsFreeBytes: null,
+        tmpfsTotalBytes: null,
+        diskLow: true,
+        memoryLow: false,
+        primaryMemoryLow: false,
+        primaryDiskLow: false,
+        breakdown: [
+          {
+            name: "tight-node",
+            cores: 16,
+            memAvailBytes: 32 * GIB,
+            memTotalBytes: 64 * GIB,
+            diskFreeBytes: 10 * GIB,
+            diskTotalBytes: 100 * GIB,
+            tmpfsFreeBytes: null,
+            tmpfsTotalBytes: null,
+          },
+        ],
+      },
+    },
     liveness: { total: 1, up: 1 },
     agents: null,
-    nodes: [
-      {
-        name: "tight-node",
-        state: "live",
-        cores: 16,
-        mem_bytes: 64 * GIB,
-        mem_available_bytes: 32 * GIB,
-        disk_free_bytes: 10 * GIB,
-      },
-    ],
+    nodes: [{ state: "live" }],
     missionProgress: progress,
     actionCount: 0,
     freshnessLevel: "fresh",
@@ -1385,9 +1422,9 @@ test("buildSystemStatusModel keeps compute node memory/storage distinct from pri
   assert.equal(tightCompute.compute.diskLow, true);
   assert.equal(tightCompute.tone, "attention");
 
-  // Single-host mode (`nodes: []`) reports 0 compute nodes and preserves primary values.
+  // Single-host fallback (`compute: null`, `nodes: []`) reports 0 compute nodes and preserves primary values.
   const singleHost = buildSystemStatusModel({
-    health: healthyHealth,
+    health: { ...healthyBase, compute: null },
     liveness: { total: 1, up: 1 },
     agents: null,
     nodes: [],
@@ -1396,9 +1433,35 @@ test("buildSystemStatusModel keeps compute node memory/storage distinct from pri
     freshnessLevel: "fresh",
   });
   assert.equal(singleHost.nodesTotal, 0);
-  assert.equal(singleHost.compute.liveNodes, 0);
+  assert.equal(singleHost.compute.nodesOnline, 0);
   assert.equal(singleHost.compute.memAvailBytes, null);
   assert.equal(singleHost.memoryAvailBytes, 64 * GIB);
   assert.equal(singleHost.tightestDiskFreeBytes, 500 * GIB);
   assert.equal(singleHost.tone, "healthy");
+});
+
+test("agentsNow forwards server-evaluated cadence and silence_ms onto WorkingAgent", () => {
+  const ctx = fleetContext(normalizeMissions({ missions: [], residents: [], holds: [] }));
+  const nowModel = agentsNow(
+    [
+      agent("session_flowing", {
+        state: "WORKING",
+        cadence: "flowing",
+        silence_ms: 15_000,
+      }),
+      agent("session_stalled", {
+        state: "WORKING",
+        cadence: "quiet_long",
+        silence_ms: 14 * MIN,
+      }),
+    ],
+    ctx,
+  );
+  assert.equal(nowModel.working.length, 2);
+  const flowingRow = nowModel.working.find((row) => row.session_id === "session_flowing");
+  const stalledRow = nowModel.working.find((row) => row.session_id === "session_stalled");
+  assert.equal(flowingRow?.cadence, "flowing");
+  assert.equal(flowingRow?.silence_ms, 15_000);
+  assert.equal(stalledRow?.cadence, "quiet_long");
+  assert.equal(stalledRow?.silence_ms, 14 * MIN);
 });

@@ -946,8 +946,25 @@ pub(super) fn approvals() -> Result<Value, String> {
             item["auto"] = crate::resolve::auto_for(mode, &ledger, &session, clock);
         }
     }
+    let alerts = crate::alerts::window(&store, Some("24h")).unwrap_or_else(|error| {
+        warnings.push(format!("approvals: the alerts: {error}"));
+        Value::Array(Vec::new())
+    });
+    let disk = store
+        .host_disk()
+        .map(|raw| crate::disk::report(&raw))
+        .unwrap_or_else(|_| json!([]));
+    let memory = crate::memory::report();
+    let nodes = super::nodes_for_store(&store).unwrap_or_else(|error| {
+        warnings.push(format!("approvals: the nodes: {error}"));
+        Value::Array(Vec::new())
+    });
+    let compute = super::triage::compute_resources_summary(&nodes, &memory, &disk);
+    let triage =
+        super::triage::build_triage(&mut listed, &alerts, &board, &compute, &disk, &memory);
     Ok(json!({
         "items": listed,
+        "triage": triage,
         "generated_at_ms": now,
         "warnings": warnings,
     }))
