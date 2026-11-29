@@ -5,7 +5,6 @@
 // Pure at module load (no static React/DOM imports) so `node --test` executes
 // this module directly and shared grading types come cleanly from `./grading.ts`.
 
-import type { RsiSummary } from "./api.ts";
 import type { Labels } from "./label.ts";
 import { labels } from "./label.ts";
 import {
@@ -95,24 +94,6 @@ export const TASK_STATES = [
 ] as const;
 export type TaskState = (typeof TASK_STATES)[number] | "unknown";
 
-/** The happy path a task walks; `revise` and `cancelled` branch off it. */
-export const PIPELINE: ReadonlyArray<TaskState> = [
-  "assigned",
-  "delivered",
-  "reported",
-  "accepted",
-];
-
-/** The path of a task in a mission with a gate (docs/fleet-architecture.md
- * §10.3): after the supervisor's review (`accept` = review) or on the gate
- * alone (`gate`), the integrator lands it. */
-export function pipelineOf(mission: Pick<Mission, "gate" | "accept">): ReadonlyArray<TaskState> {
-  if (!mission.gate) return PIPELINE;
-  return mission.accept === "gate"
-    ? ["assigned", "delivered", "reported", "landing", "landed"]
-    : ["assigned", "delivered", "reported", "accepted", "landing", "landed"];
-}
-
 /** The last `task.gated` record of a task. */
 export interface LastGate {
   verdict: string;
@@ -142,32 +123,6 @@ export interface TaskStage {
   at_ms: number | null;
   /** The time since the task's previous record; null on the first. */
   took_ms: number | null;
-}
-
-/** A stage is slow when it took over ten minutes and over three times the
- * median of the task's other stages: a delivery that waited for an hour
- * while the rest took minutes stands out, a long piece of work among long
- * ones does not. */
-export const SLOW_STAGE_MS = 10 * 60_000;
-
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((left, right) => left - right);
-  const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1
-    ? sorted[middle]
-    : (sorted[middle - 1] + sorted[middle]) / 2;
-}
-
-export function slowStages(stages: ReadonlyArray<TaskStage>): boolean[] {
-  return stages.map((stage, index) => {
-    if (stage.took_ms === null || stage.took_ms <= SLOW_STAGE_MS) return false;
-    const others = stages
-      .filter((_, other) => other !== index)
-      .map((other) => other.took_ms)
-      .filter((ms): ms is number => ms !== null);
-    return stage.took_ms > 3 * median(others);
-  });
 }
 
 /** What a mission's tasks are budgeted, when it has a budget. */
@@ -621,38 +576,6 @@ export function stageStep(stage: TaskStage): StageStep {
   }
 }
 
-/** Whether the task's current step shows as a success: it landed, or was
- * accepted. A cancelled task never does. */
-export function endedWell(state: TaskState): boolean {
-  return state === "landed" || state === "accepted";
-}
-
-/** States of a task in a gated mission whose worker idles while its work is
- * judged or lands: the worker is not idle, the task is not done. */
-const AT_THE_GATE: ReadonlyArray<string> = ["accepted", "landing"];
-
-/** The sidebar's RSI line: halted first, then the state of the task in
- * flight (accepted and landing included), else idle. */
-export function rsiPhase(
-  rsi: Pick<RsiSummary, "halted" | "open_task"> | null,
-): string | null {
-  if (!rsi) return null;
-  if (rsi.halted) return "halted";
-  return rsi.open_task?.state ?? "idle";
-}
-
-/** What a session row says instead of its engine's state, when the
- * session's task waits for the gate or lands: `task accepted`, `task
- * landing`. Null when the row shows the observed state. */
-export function sessionTaskLabel(
-  sessionId: string,
-  rsi: Pick<RsiSummary, "open_task"> | null,
-): string | null {
-  const task = rsi?.open_task;
-  if (!task || task.session_id !== sessionId) return null;
-  return AT_THE_GATE.includes(task.state) ? `task ${task.state}` : null;
-}
-
 /** The exact CLI command a human runs to approve a proposed resident. */
 export function approveCommand(name: string | null): string {
   return `spawn resident approve --name ${name ?? "<name>"}`;
@@ -835,15 +758,31 @@ export interface TaskReviewCommand {
 /** Operator review and dry-run land CLI commands for a task (PR #172).
  * Validates strictly that `taskId` is a positive safe integer so invalid
  * values never produce malformed or injected command strings. */
-export function taskReviewCommands(taskId: number | null | undefined): TaskReviewCommand[] {
+export function taskReviewCommands(
+  taskId: number | null | undefined,
+  locale: "zh" | "en" = "en",
+): TaskReviewCommand[] {
   if (typeof taskId !== "number" || !Number.isSafeInteger(taskId) || taskId <= 0) {
     return [];
   }
   const id = String(taskId);
+  const zh = locale === "zh";
   return [
-    { label: "Commits ahead of main", command: `spawn task commits ${id}` },
-    { label: "Diff summary", command: `spawn task diff ${id} --stat` },
-    { label: "Land dry-run (ff-only)", command: `spawn task land ${id} --dry-run` },
-    { label: "Land dry-run (squash)", command: `spawn task land ${id} --squash --dry-run` },
+    { label: zh ? "领先 main 的提交" : "Commits ahead of main", command: `spawn task commits ${id}` },
+    { label: zh ? "差异摘要" : "Diff summary", command: `spawn task diff ${id} --stat` },
+    { label: zh ? "合入演练（ff-only）" : "Land dry-run (ff-only)", command: `spawn task land ${id} --dry-run` },
+    { label: zh ? "合入演练（squash）" : "Land dry-run (squash)", command: `spawn task land ${id} --squash --dry-run` },
   ];
+}
+
+/** States in which a task's work waits on a judgement: reported, sent back,
+ * accepted, or landing. */
+const UNDER_REVIEW: ReadonlyArray<TaskState> = ["reported", "revise", "accepted", "landing"];
+
+/** Whether the owner can still review and land the task's work: it has not
+ * landed or been cancelled, and it carries work (a candidate commit, or a
+ * report under judgement). The review commands show only then. */
+export function isReviewable(task: Pick<MissionTask, "state" | "candidate">): boolean {
+  if (task.state === "landed" || task.state === "cancelled" || task.state === "unknown") return false;
+  return task.candidate !== null || UNDER_REVIEW.includes(task.state);
 }

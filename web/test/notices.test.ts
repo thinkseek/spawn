@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import type { Alert } from "../src/api.ts";
@@ -268,22 +267,11 @@ test("source-main notices sanitize embedded URL credentials, strip unsafe fields
   assert.equal(safeNoticeEvidence(sparse), null);
 });
 
-test("externalMainAdvanceCount and AlertsView wire source-main notice formatting", () => {
+test("externalMainAdvanceCount counts source-main advances among the current notices", () => {
   const notices = currentNotices([
     row("source_main_synced:s1", "notice", "source_main_advanced:s2", { kind: "source_main_synced" }),
     row("source_main_advanced:s2", "notice", null, { kind: "source_main_advanced" }),
     row("task_state:7:1", "notice"),
   ]);
   assert.equal(externalMainAdvanceCount(notices), 1);
-
-  const view = readFileSync(new URL("../src/components/alerts/AlertsView.tsx", import.meta.url), "utf8");
-  for (const symbol of [
-    "sourceMainNotice",
-    "noticeTitle",
-    "safeNoticeEvidence",
-    "externalMainAdvanceCount",
-    "SourceMainDetails",
-  ]) {
-    assert.ok(view.includes(symbol), `AlertsView.tsx uses ${symbol}`);
-  }
 });

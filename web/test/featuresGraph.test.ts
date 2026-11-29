@@ -1133,10 +1133,13 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mapView, /window\.addEventListener\("keydown"/);
   assert.match(mapView, /mindMapEscapeAction\(/);
 
-  // The view-mode group holds the three views only; the coverage link and the
-  // mission picker sit outside it, the picker as a <select>.
+  // The view-mode group holds the three map views and the Coverage tab
+  // (`#/features/coverage`, Wave 2: no separate page or outbound link); the
+  // mission picker sits outside it, as a <select>.
   const group = mapView.slice(mapView.indexOf('role="group"'), mapView.indexOf("</div>", mapView.indexOf('role="group"')));
-  assert.doesNotMatch(group, /onOpenCoverage/);
+  assert.match(group, /onClick=\{onOpenCoverage\}[\s\S]*aria-pressed=\{coverage\}/);
+  assert.equal((group.match(/<button/g) ?? []).length, 4, "Dependencies, Mind map, States, Coverage");
+  assert.match(mapView, /coverage \? \([\s\S]*<CoveragePage \/>/);
   assert.match(mapView, /<select[\s\S]*`#\$\{entry\.id\} — \$\{missionText\(entry, locale\)\}`/);
   // One-line mission head: live/total, and only non-zero warnings.
   assert.match(mapView, /data-mission-head="true"/);

@@ -28,7 +28,6 @@ import type {
   StateFilter,
   TaskBar,
   VerdictMark,
-  VerdictReasons,
 } from "../../missionTimeline";
 import type { SourceHold } from "../../attention";
 import { formatTaskGrading, type Mission } from "../../missions";
@@ -63,7 +62,7 @@ import {
 import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx } from "../ui";
 import { useStoredChoice } from "../ViewToggle";
 import { TaskPanel } from "./TaskPanel";
-import { TaskGradingCompact } from "./parts";
+import type { HaltGuards } from "./TaskGate";
 import { PHASE_COLOR, PHASE_LEGEND, verdictColor } from "./timelineStyle";
 
 const LANE_H = 40;
@@ -130,32 +129,29 @@ interface Hover {
 
 /** Missions as lanes and their tasks as bars on one time axis: when each
  * task ran, how long every phase took, what the gate said and when work
- * was sent back. `compact` (the RSI page) shows one mission without lane
- * headers or the mission filter; `onSelectTask` there opens the page's own
- * task drawer instead of the panel. */
+ * was sent back. The mission filter is the page's (it also picks the
+ * mission whose objectives and actions show above); a task's row opens its
+ * panel beside the axis. */
 export function MissionTimeline({
   missions,
-  header,
-  reasons,
-  compact = false,
-  onSelectTask,
-  selectedTask = null,
   holds = [],
+  missionFilter,
+  onMissionFilter,
+  guards,
 }: {
   missions: readonly Mission[];
-  header: ReactNode;
-  reasons?: VerdictReasons;
-  compact?: boolean;
-  onSelectTask?: (task: number) => void;
-  selectedTask?: number | null;
   /** The owner's holds on sources: a held one shows on its mission's row. */
   holds?: readonly SourceHold[];
+  missionFilter: number | null;
+  onMissionFilter: (mission: number | null) => void;
+  /** Each objective mission's halt guards, by mission id. */
+  guards: ReadonlyMap<number, HaltGuards>;
 }) {
   const reduceMotion = useReducedMotion() ?? false;
   const ids = useId();
   // Seeded at the wall clock so a board with no bars at all (a mission
   // before its first task) has today's fallback extent, not epoch 0.
-  const all = useMemo(() => deriveMissionTimeline(missions, Date.now(), reasons), [missions, reasons]);
+  const all = useMemo(() => deriveMissionTimeline(missions, Date.now()), [missions]);
   const live = isLive(all);
   const now = useNowWhile(live);
   // The headers' words ("in 24 h", "2 h ago", "expires in") age on a quiet
@@ -164,11 +160,10 @@ export function MissionTimeline({
   const clock = Math.max(now, minute);
   // Ordering and extent depend on now only through open bars.
   const timeline = useMemo(
-    () => (all.openCount > 0 ? deriveMissionTimeline(missions, now, reasons) : all),
-    [all, missions, now, reasons],
+    () => (all.openCount > 0 ? deriveMissionTimeline(missions, now) : all),
+    [all, missions, now],
   );
 
-  const [missionFilter, pickMission] = useState<number | null>(null);
   const [stateFilter, pickState] = useState<StateFilter>("all");
   // Folds the reader set, by lane or section key; the rest follow their
   // default (see `folded`).
@@ -176,7 +171,7 @@ export function MissionTimeline({
   const [moreMissions, setMoreMissions] = useState(false);
   // A new filter starts from its own defaults (nothing folded under one).
   const setMissionFilter = (next: number | null) => {
-    pickMission(next);
+    onMissionFilter(next);
     setFolds(new Map());
   };
   const setStateFilter = (next: StateFilter) => {
@@ -200,9 +195,8 @@ export function MissionTimeline({
   // a filter is on (it shows what it picked) or they hold the selected task
   // (its row and panel stay in view); a fold the reader set wins.
   const holdsSelection = useCallback(
-    (bars: readonly TaskBar[]) =>
-      bars.some((bar) => (onSelectTask ? bar.task.id === selectedTask : bar.key === selectedKey)),
-    [onSelectTask, selectedTask, selectedKey],
+    (bars: readonly TaskBar[]) => bars.some((bar) => bar.key === selectedKey),
+    [selectedKey],
   );
   const folded = useCallback(
     (key: string, byDefault: boolean, bars: readonly TaskBar[]) =>
@@ -214,11 +208,9 @@ export function MissionTimeline({
     const list: Row[] = [];
     let y = 0;
     for (const lane of lanes) {
-      const laneFolded = !compact && folded(lane.key, missionClass(lane.mission) === "closed", lane.bars);
-      if (!compact) {
-        list.push({ kind: "lane", key: lane.key, lane, y, h: LANE_H, folded: laneFolded });
-        y += LANE_H;
-      }
+      const laneFolded = folded(lane.key, missionClass(lane.mission) === "closed", lane.bars);
+      list.push({ kind: "lane", key: lane.key, lane, y, h: LANE_H, folded: laneFolded });
+      y += LANE_H;
       if (laneFolded) continue;
       // The one task order (ordering.ts): in flight, landed or accepted,
       // sent back, cancelled; an objective's retries nest under its latest.
@@ -301,7 +293,7 @@ export function MissionTimeline({
       }
     }
     return { list, height: y };
-  }, [lanes, folded, compact, edge, earlierShown, holdsSelection]);
+  }, [lanes, folded, edge, earlierShown, holdsSelection]);
 
   // The axis spans what the filters show, so one mission fills the width.
   const shown = useMemo(() => {
@@ -331,7 +323,7 @@ export function MissionTimeline({
   const rowsRef = useRef<HTMLDivElement>(null);
   const width = useWidth(scrollRef);
   // Rows carry a title beside the id, so the label column grows on wide screens.
-  const labelW = width < 640 ? 132 : compact ? (width >= 900 ? 250 : 150) : width >= 1200 ? 330 : 236;
+  const labelW = width < 640 ? 132 : width >= 1200 ? 330 : 236;
   const plotW = Math.max(0, width - labelW - 20);
   const view = useTimeWindow(extent, plotW, reduceMotion);
   const { domain } = view;
@@ -397,10 +389,7 @@ export function MissionTimeline({
     );
   }, [shown, fold]);
 
-  const selected =
-    (onSelectTask
-      ? rows.list.find((row) => row.kind === "task" && row.bar.task.id === selectedTask)
-      : rows.list.find((row) => row.key === selectedKey)) ?? null;
+  const selected = rows.list.find((row) => row.key === selectedKey) ?? null;
   const selectedRow = selected?.kind === "task" ? selected : null;
 
   const zoomToBar = (bar: TaskBar) =>
@@ -414,9 +403,7 @@ export function MissionTimeline({
       toggleFold(row.key, row.folded);
       return;
     }
-    if (onSelectTask) {
-      if (row.bar.task.id !== null) onSelectTask(row.bar.task.id);
-    } else setSelectedKey((current) => (current === row.key ? null : row.key));
+    setSelectedKey((current) => (current === row.key ? null : row.key));
   };
   const toggleFold = (key: string, wasFolded: boolean) =>
     setFolds((current) => new Map(current).set(key, !wasFolded));
@@ -526,60 +513,6 @@ export function MissionTimeline({
 
   return (
     <div ref={rootRef} className="relative flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-5">
-        {header}
-        {/* The phases' colours are read once: behind a "?" (design §2.3). */}
-        {!empty && (
-          <button
-            type="button"
-            aria-expanded={legendOpen}
-            aria-label="What the colours mean"
-            title="What the colours mean"
-            onClick={() => setLegendOpen((open) => !open)}
-            className={cx(
-              "inline-flex size-7 items-center justify-center rounded-md text-faint-foreground hover:bg-surface-hover hover:text-foreground",
-              legendOpen && "text-foreground",
-              FOCUS_RING,
-            )}
-          >
-            <CircleHelp size={14} />
-          </button>
-        )}
-        {!empty && legendOpen && <Legend />}
-        {!empty && (
-          <div className="ml-auto flex items-center gap-1">
-            {fold !== LINEAR || folding === "off" ? (
-              <button
-                type="button"
-                aria-pressed={folding === "on"}
-                onClick={() => setFolding(folding === "on" ? "off" : "on")}
-                title={
-                  folding === "on"
-                    ? "Idle stretches of 30 min or more are folded into marked breaks; click for a linear axis"
-                    : "A linear axis; click to fold idle stretches into breaks"
-                }
-                className={cx(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover",
-                  folding === "on" ? "text-foreground" : "text-muted-foreground",
-                )}
-              >
-                <FoldHorizontal size={13} />
-                {folding === "on" ? "Idle folded" : "Linear"}
-              </button>
-            ) : null}
-            <ZoomControls view={view} fitLabel="Fit every task">
-              <IconButton
-                label="Today: the last 24 h, following the live end (t)"
-                onClick={today}
-                active={view.follow.mode === "since"}
-              >
-                <CalendarClock size={13} />
-              </IconButton>
-            </ZoomControls>
-          </div>
-        )}
-      </div>
-
       {empty ? (
         <EmptyState
           className="flex-1"
@@ -588,50 +521,96 @@ export function MissionTimeline({
         />
       ) : (
         <>
-          {!compact && (
-            <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 px-4 pb-2 sm:px-5">
-              {timeline.lanes.length > 1 && (
-                <MissionChips
-                  lanes={timeline.lanes}
-                  value={missionFilter}
-                  onChange={setMissionFilter}
-                  more={moreMissions}
-                  onMore={() => setMoreMissions(!moreMissions)}
-                />
-              )}
-              <Chips
-                label="Task state"
-                value={stateFilter}
-                onChange={setStateFilter}
-                options={STATE_FILTERS.map((entry) => ({ id: entry.id, label: entry.label }))}
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 sm:px-5">
+            {timeline.lanes.length > 1 && (
+              <MissionChips
+                lanes={timeline.lanes}
+                value={missionFilter}
+                onChange={setMissionFilter}
+                more={moreMissions}
+                onMore={() => setMoreMissions(!moreMissions)}
               />
+            )}
+            <Chips
+              label="Task state"
+              value={stateFilter}
+              onChange={setStateFilter}
+              options={STATE_FILTERS.map((entry) => ({ id: entry.id, label: entry.label }))}
+            />
+            <div className="ml-auto flex items-center gap-1">
+              {/* The phases' colours are read once: behind a "?" (design §2.3). */}
+              <button
+                type="button"
+                aria-expanded={legendOpen}
+                aria-label="What the colours mean"
+                title="What the colours mean"
+                onClick={() => setLegendOpen((open) => !open)}
+                className={cx(
+                  "inline-flex size-7 items-center justify-center rounded-md text-faint-foreground hover:bg-surface-hover hover:text-foreground",
+                  legendOpen && "text-foreground",
+                  FOCUS_RING,
+                )}
+              >
+                <CircleHelp size={14} />
+              </button>
+              {fold !== LINEAR || folding === "off" ? (
+                <button
+                  type="button"
+                  aria-pressed={folding === "on"}
+                  onClick={() => setFolding(folding === "on" ? "off" : "on")}
+                  title={
+                    folding === "on"
+                      ? "Idle stretches of 30 min or more are folded into marked breaks; click for a linear axis"
+                      : "A linear axis; click to fold idle stretches into breaks"
+                  }
+                  className={cx(
+                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover",
+                    folding === "on" ? "text-foreground" : "text-muted-foreground",
+                  )}
+                >
+                  <FoldHorizontal size={13} />
+                  {folding === "on" ? "Idle folded" : "Linear"}
+                </button>
+              ) : null}
+              <ZoomControls view={view} fitLabel="Fit every task">
+                <IconButton
+                  label="Today: the last 24 h, following the live end (t)"
+                  onClick={today}
+                  active={view.follow.mode === "since"}
+                >
+                  <CalendarClock size={13} />
+                </IconButton>
+              </ZoomControls>
+            </div>
+          </div>
+          {legendOpen && (
+            <div className="shrink-0 px-4 pb-2 sm:px-5">
+              <Legend />
             </div>
           )}
 
-          {!compact && (
-            <div className="flex shrink-0 items-stretch px-4 sm:px-5">
-              <div
-                className="flex shrink-0 flex-col justify-center pr-3 text-caption"
-                style={{ width: labelW - 16 }}
-              >
-                <span className="tnum text-muted-foreground">
-                  {formatDuration(timeline.end - timeline.start)}
-                </span>
-                <span className="tnum truncate text-faint-foreground">
-                  {totalTasks} task{totalTasks === 1 ? "" : "s"}
-                  {timeline.openCount > 0 && ` · ${timeline.openCount} open`}
-                </span>
-              </div>
-              <Overview
-                lines={overviewLines}
-                extent={extent}
-                domain={domain}
-                width={plotW}
-                onDomain={view.setDomain}
-                onGlide={view.glideTo}
-              />
+          <div className="flex shrink-0 items-stretch px-4 sm:px-5">
+            <div
+              className="flex shrink-0 flex-col justify-center pr-3 text-caption"
+              style={{ width: labelW - 16 }}
+            >
+              <span className="tnum text-muted-foreground">
+                {formatDuration(timeline.end - timeline.start)}
+              </span>
+              <span className="tnum truncate text-faint-foreground">
+                {totalTasks} task{totalTasks === 1 ? "" : "s"}
+                {timeline.openCount > 0 && ` · ${timeline.openCount} open`}
+              </span>
             </div>
-          )}
+            <Overview
+              lines={overviewLines}
+              extent={extent}
+              domain={domain}
+              width={plotW}
+              onDomain={view.setDomain}
+              onGlide={view.glideTo}
+            />
+          </div>
 
           <div className="relative flex min-h-0 flex-1">
             <div className="flex min-w-0 flex-1 flex-col">
@@ -640,7 +619,7 @@ export function MissionTimeline({
                 breaks={breaks}
                 labelW={labelW}
                 plotW={plotW}
-                caption={compact ? "Task" : "Mission · task"}
+                caption="Mission · task"
               />
               <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6">
                 {rows.list.length === 0 ? (
@@ -677,7 +656,6 @@ export function MissionTimeline({
                           row={row}
                           labelW={labelW}
                           short={labelW < 200}
-                          onSurface={compact}
                           onToggle={() => toggleEarlier(row.key)}
                         />
                       ) : row.kind === "section" ? (
@@ -685,7 +663,6 @@ export function MissionTimeline({
                           key={row.key}
                           row={row}
                           short={labelW < 200}
-                          onSurface={compact}
                           folded={row.folded}
                           onToggle={() => toggleFold(row.key, row.folded)}
                         />
@@ -770,21 +747,20 @@ export function MissionTimeline({
               </div>
             </div>
 
-            {!onSelectTask && (
-              <AnimatePresence>
-                {selectedRow && (
-                  <TaskPanel
-                    key="task"
-                    bar={selectedRow.bar}
-                    lane={selectedRow.lane}
-                    now={now}
-                    reduceMotion={reduceMotion}
-                    onClose={() => setSelectedKey(null)}
-                    onZoom={() => zoomToBar(selectedRow.bar)}
-                  />
-                )}
-              </AnimatePresence>
-            )}
+            <AnimatePresence>
+              {selectedRow && (
+                <TaskPanel
+                  key="task"
+                  bar={selectedRow.bar}
+                  lane={selectedRow.lane}
+                  now={now}
+                  guards={selectedRow.lane.mission.id !== null ? (guards.get(selectedRow.lane.mission.id) ?? null) : null}
+                  reduceMotion={reduceMotion}
+                  onClose={() => setSelectedKey(null)}
+                  onZoom={() => zoomToBar(selectedRow.bar)}
+                />
+              )}
+            </AnimatePresence>
           </div>
         </>
       )}
@@ -950,7 +926,6 @@ function EarlierRowLabel({
   row,
   labelW,
   short,
-  onSurface,
   onToggle,
 }: {
   row: Extract<Row, { kind: "earlier" }>;
@@ -958,7 +933,6 @@ function EarlierRowLabel({
   /** A narrow label column (a phone): "28 earlier", the whole words in the
    * title and the accessible name. */
   short: boolean;
-  onSurface: boolean;
   onToggle: () => void;
 }) {
   return (
@@ -976,8 +950,7 @@ function EarlierRowLabel({
         aria-label={row.label}
         title={`${row.label}: ${row.shown ? "fold them again" : "show them, dimmed; Fit (0) shows their bars"}`}
         className={cx(
-          "pointer-events-auto inline-flex min-w-0 items-center gap-1.5 rounded px-1 text-micro text-faint-foreground hover:text-foreground",
-          onSurface ? "bg-surface" : "bg-page-canvas",
+          "pointer-events-auto inline-flex min-w-0 items-center gap-1.5 rounded bg-page-canvas px-1 text-micro text-faint-foreground hover:text-foreground",
           FOCUS_RING,
         )}
         style={{ maxWidth: Math.max(0, labelW - 44) }}
@@ -996,14 +969,11 @@ function EarlierRowLabel({
 function SectionRowLabel({
   row,
   short,
-  onSurface,
   folded,
   onToggle,
 }: {
   row: Extract<Row, { kind: "section" }>;
   short: boolean;
-  /** Drawn inside a card (the RSI page), not on the page canvas. */
-  onSurface: boolean;
   folded: boolean;
   onToggle: () => void;
 }) {
@@ -1020,8 +990,7 @@ function SectionRowLabel({
         aria-expanded={!folded}
         onClick={onToggle}
         className={cx(
-          "pointer-events-auto mb-0.5 inline-flex items-center gap-1.5 rounded px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground",
-          onSurface ? "bg-surface" : "bg-page-canvas",
+          "pointer-events-auto mb-0.5 inline-flex items-center gap-1.5 rounded bg-page-canvas px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground",
           FOCUS_RING,
         )}
       >
@@ -1151,13 +1120,22 @@ function TaskLabel({
 }) {
   const { bar } = row;
   const nested = row.depth === 1;
-  const grading = formatTaskGrading(bar.task);
   const labelText = row.title
     ? `${bar.label} · ${row.title}`
     : row.outcome
       ? `${bar.label} · ${row.outcome}`
       : bar.label;
-  const buttonTitle = grading?.tooltipLine ? `${labelText}\n${grading.tooltipLine}` : row.title || row.outcome ? labelText : undefined;
+  // One marker for every redo: earlier attempts at the objective (nested
+  // below) and rounds this task was sent back.
+  const retried = nested ? 0 : row.retries - 1;
+  const sentBack = bar.attempts - 1;
+  const again = retried + sentBack;
+  const againTitle = [
+    retried > 0 ? `attempt ${row.retries} at objective ${bar.task.objective ?? "?"}` : null,
+    sentBack > 0 ? `sent back ${sentBack} time${sentBack === 1 ? "" : "s"}` : null,
+  ]
+    .filter(Boolean)
+    .join("; ");
   return (
     <div
       role="treeitem"
@@ -1176,7 +1154,7 @@ function TaskLabel({
         tabIndex={-1}
         onClick={onSelect}
         onPointerDown={(event) => event.stopPropagation()}
-        title={buttonTitle}
+        title={row.title || row.outcome ? labelText : undefined}
         className={cx(
           "flex h-full shrink-0 items-center gap-2 pr-3 text-left outline-none",
           nested ? "pl-12" : "pl-9",
@@ -1215,22 +1193,14 @@ function TaskLabel({
             )}
           </>
         )}
-        {grading && <TaskGradingCompact grading={grading} showPreset={!nested && labelW >= 300} />}
-        {!nested && row.retries > 1 && (
+        {again > 0 && (
           <span
-            className="tnum flex shrink-0 items-center gap-0.5 text-micro text-muted-foreground"
-            title={`Attempt ${row.retries} at objective ${bar.task.objective ?? "?"}; the earlier ones are nested below`}
+            className="tnum flex shrink-0 items-center gap-0.5 text-micro text-warning"
+            title={againTitle}
+            aria-label={againTitle}
           >
-            ×{row.retries}
-          </span>
-        )}
-        {bar.attempts > 1 && (
-          <span
-            className="flex shrink-0 items-center gap-0.5 text-caption text-warning"
-            title={`${bar.attempts} rounds: sent back ${bar.attempts - 1} time${bar.attempts === 2 ? "" : "s"}`}
-          >
-            <RotateCcw size={10} />
-            {bar.attempts}
+            <RotateCcw size={10} aria-hidden="true" />
+            {again}
           </span>
         )}
         <span className={cx("flex shrink-0 items-center", nested ? "" : "ml-auto")}>{OUTCOME_ICON[bar.outcome]}</span>
