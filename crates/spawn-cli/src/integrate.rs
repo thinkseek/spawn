@@ -4551,6 +4551,11 @@ impl Integrator {
     }
 }
 
+pub(super) enum D6SnapshotLookup {
+    Found(spawn_host::LedgerSnapshot),
+    NotInD6,
+}
+
 impl Judge {
     /// The gate's environment for a judging with `scenarios`, given `jobs`:
     /// the test server never the owner's, by identity, asked now (a socket
@@ -4737,6 +4742,18 @@ impl Judge {
         .map(|()| true)
     }
 
+    pub(super) fn lookup_d6_snapshot<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        rev: &str,
+    ) -> Result<D6SnapshotLookup, String> {
+        d6.try_resolve_snapshot(rev)
+            .map(|opt| match opt {
+                Some(snap) => D6SnapshotLookup::Found(snap),
+                None => D6SnapshotLookup::NotInD6,
+            })
+            .map_err(|error| error.to_string())
+    }
+
     fn resolve_d6_snapshot<L: spawn_host::RefLedger>(
         d6: &spawn_host::d6_workspace::D6Workspace<L>,
         rev: &str,
@@ -4863,8 +4880,10 @@ impl Judge {
         mirror_path: &str,
         commit: &str,
     ) -> Result<String, String> {
-        if let Some(d6) = repo.d6_workspace() {
-            return Self::resolve_d6_snapshot(d6, commit).map(|snap| snap.tree.to_string());
+        if let D6SnapshotLookup::Found(snap) =
+            Self::lookup_d6_snapshot(repo.d6_workspace(), commit)?
+        {
+            return Ok(snap.tree.to_string());
         }
         git(&[
             "--git-dir",
@@ -4875,16 +4894,61 @@ impl Judge {
     }
 
     pub(super) fn store_has_pending_merge(repo: &LocalWorkspaceStore, agent: &str) -> bool {
-        repo.has_pending_merge(agent)
+        repo.has_pending_merge(agent) || repo.root().join(".merge").join(agent).is_file()
     }
 
     pub(super) fn store_conflict_markers(
         repo: &LocalWorkspaceStore,
+        mirror_path: &str,
         base: &str,
         commit: &str,
     ) -> Result<Vec<String>, String> {
-        repo.conflict_markers(base, commit)
-            .map_err(|error| error.to_string())
+        match (
+            Self::lookup_d6_snapshot(repo.d6_workspace(), base)?,
+            Self::lookup_d6_snapshot(repo.d6_workspace(), commit)?,
+        ) {
+            (D6SnapshotLookup::Found(_), _) | (_, D6SnapshotLookup::Found(_)) => {
+                return repo
+                    .conflict_markers(base, commit)
+                    .map_err(|error| error.to_string());
+            }
+            (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => {}
+        }
+        let diff = sources::controller_git()
+            .args([
+                "--git-dir",
+                mirror_path,
+                "diff",
+                "--name-only",
+                "--diff-filter=AM",
+                "-z",
+                base,
+                commit,
+            ])
+            .output()
+            .map_err(|error| format!("git diff failed: {error}"))?;
+        if !diff.status.success() {
+            return Err(String::from_utf8_lossy(&diff.stderr).trim().to_string());
+        }
+        let mut marked = Vec::new();
+        for raw_path in diff
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|p| !p.is_empty())
+        {
+            let path = std::str::from_utf8(raw_path)
+                .map_err(|error| format!("non-utf8 path in mirror diff: {error}"))?;
+            let spec = format!("{commit}:{path}");
+            let blob = sources::controller_git()
+                .args(["--git-dir", mirror_path, "cat-file", "blob", &spec])
+                .output()
+                .map_err(|error| format!("git cat-file failed: {error}"))?;
+            if blob.status.success() && spawn_host::has_conflict_block(&blob.stdout) {
+                marked.push(path.to_string());
+            }
+        }
+        marked.sort();
+        Ok(marked)
     }
 
     fn entry_blob_bytes(
@@ -4981,15 +5045,34 @@ impl Judge {
 
     pub(super) fn store_patch_len(
         repo: &LocalWorkspaceStore,
+        mirror_path: &str,
         base: &str,
         candidate: &str,
     ) -> Result<usize, String> {
-        if let Some(d6) = repo.d6_workspace() {
-            return Self::d6_patch_len(d6, base, candidate);
+        match (
+            Self::lookup_d6_snapshot(repo.d6_workspace(), base)?,
+            Self::lookup_d6_snapshot(repo.d6_workspace(), candidate)?,
+        ) {
+            (D6SnapshotLookup::Found(_), _) | (_, D6SnapshotLookup::Found(_)) => {
+                return Self::d6_patch_len(repo.d6_workspace(), base, candidate);
+            }
+            (D6SnapshotLookup::NotInD6, D6SnapshotLookup::NotInD6) => {}
         }
-        repo.patch_between(base, candidate)
-            .map(|patch| patch.len())
-            .map_err(|error| error.to_string())
+        let out = sources::controller_git()
+            .args([
+                "--git-dir",
+                mirror_path,
+                "diff",
+                "--binary",
+                base,
+                candidate,
+            ])
+            .output()
+            .map_err(|error| format!("git diff --binary failed: {error}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out.stdout.len())
     }
 
     /// Judge `branch`, the agent's pushed head already in the mirror (`None`:
@@ -5008,7 +5091,10 @@ impl Judge {
         jobs: Option<usize>,
     ) -> Result<(), String> {
         let repo = sources::open_workspace_store_readonly(mirror, &self.root, store)?;
-        if repo.d6_workspace().is_some() {
+        if matches!(
+            Self::lookup_d6_snapshot(repo.d6_workspace(), main)?,
+            D6SnapshotLookup::Found(_)
+        ) {
             return self.judge_pushed_using(
                 store,
                 mirror,
@@ -5020,10 +5106,7 @@ impl Judge {
                 branch,
                 jobs,
                 |_mirror_path, base, head, message| {
-                    let Some(d6) = repo.d6_workspace() else {
-                        unreachable!()
-                    };
-                    Self::d6_landing_candidate(d6, base, head, message)
+                    Self::d6_landing_candidate(repo.d6_workspace(), base, head, message)
                 },
             );
         }
@@ -5271,7 +5354,7 @@ impl Judge {
             // A merge of main whose markers are not resolved is not judged: the
             // markers could land, and a file rewritten instead of resolved would
             // revert main.
-            let marked = Self::store_conflict_markers(&repo, main, &branch)?;
+            let marked = Self::store_conflict_markers(&repo, &mirror_path, main, &branch)?;
             if let Some(note) = markers_note(
                 Self::store_has_pending_merge(&repo, &task.agent_id),
                 &marked,
@@ -5310,7 +5393,7 @@ impl Judge {
             if tree_of(&candidate)? == tree_of(main)? && task.objective.is_none() {
                 return rejected("the work changes nothing on main", "");
             }
-            let patch_len = Self::store_patch_len(&repo, main, &candidate)?;
+            let patch_len = Self::store_patch_len(&repo, &mirror_path, main, &candidate)?;
             if patch_len > MAX_PATCH_BYTES {
                 return rejected("the patch is larger than 1 MiB", "");
             }
@@ -5401,9 +5484,13 @@ impl Judge {
         // SPAWN_GATE_REMOTE=node: the candidate's gate on a node first, its
         // verdict believed by M3a or M3b; anything else is judged here, as
         // without it ([`Judge::remote_primary`]).
-        let d6_border = repo
-            .d6_workspace()
-            .map(|d6| (Arc::clone(d6.store()), Arc::clone(&**d6.ledger())));
+        let d6 = repo.d6_workspace();
+        let d6_border = match Self::lookup_d6_snapshot(d6, main)? {
+            D6SnapshotLookup::Found(_) => {
+                Some((Arc::clone(d6.store()), Arc::clone(&**d6.ledger())))
+            }
+            D6SnapshotLookup::NotInD6 => None,
+        };
         let remote = self.remote_primary(
             store,
             mirror,

@@ -5420,6 +5420,7 @@ mod tests {
             "its target is never touched"
         );
 
+        held.unlock().unwrap();
         drop(held);
         let reclaimed = reclaim_stale_exports(base.path(), label);
         assert_eq!(

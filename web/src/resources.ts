@@ -799,9 +799,9 @@ function trimmedString(value: unknown): string | null {
   return trimmed !== "" ? trimmed : null;
 }
 
-/** Normalize `health.workspace_backend` from either a plain string (e.g.
- * `"d6-shadow"`, `"d6"`, `"git"`) or a peek object (`{ active, root, configured }`);
- * returns null when omitted or unusable. */
+/** Normalize `health.workspace_backend` from either a plain string (e.g. `"d6"`)
+ * or a peek object (`{ active, root, configured }`); returns null when omitted or
+ * unusable. */
 export function normalizeWorkspaceBackend(value: unknown): string | null {
   const direct = trimmedString(value);
   if (direct !== null) return direct;
@@ -816,10 +816,6 @@ export function normalizeWorkspaceBackend(value: unknown): string | null {
 
 const WORKSPACE_BACKEND_META: Record<string, { tone: WorkspaceBackendTone; note?: string }> = {
   d6: { tone: "accent" },
-  "d6-shadow": { tone: "accent", note: "D6 shadow mode" },
-  overlay: { tone: "warning", note: "experimental" },
-  cow: { tone: "neutral", note: "copy-on-write" },
-  git: { tone: "neutral" },
 };
 
 /** View model for the compact workspace backend badge in `HealthStrip`;

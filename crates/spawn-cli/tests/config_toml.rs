@@ -8,9 +8,6 @@
 #[path = "../src/toml_parser.rs"]
 mod toml_parser;
 
-#[path = "../src/workspace_backend.rs"]
-mod workspace_backend;
-
 #[allow(dead_code)]
 #[path = "../src/config_file.rs"]
 mod config_file;
@@ -1494,10 +1491,40 @@ workspace_backend = "zfs"
 "#;
     let err = SpawnConfig::from_toml_str_with(bad_backend, &|_| None)
         .expect_err("invalid workspace_backend");
-    assert!(
-        err.contains("d6") && err.contains("git") && err.contains("auto"),
-        "{err}"
+    assert!(err.contains("d6") && err.contains("zfs"), "{err}");
+
+    for retired in ["git", "auto", "d6-shadow", "d6_shadow", "cow", "overlay"] {
+        let toml = format!(
+            "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n[storage]\nworkspace_backend = \"{retired}\"\n"
+        );
+        let retired_err = SpawnConfig::from_toml_str_with(&toml, &|_| None)
+            .expect_err("retired workspace_backend must fail closed");
+        assert!(
+            retired_err.contains("retired") && retired_err.contains("d6"),
+            "{retired}: {retired_err}"
+        );
+    }
+
+    // Trim parity with SPAWN_WORKSPACE_BACKEND: whitespace around "d6" succeeds,
+    // while whitespace around retired values is rejected as retired (not unknown).
+    let padded_d6 = "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n[storage]\nworkspace_backend = \" d6 \"\n";
+    let parsed_d6 = SpawnConfig::from_toml_str_with(padded_d6, &|_| None)
+        .expect("trimmed d6 must parse in TOML just like env");
+    assert_eq!(
+        parsed_d6.storage.workspace_backend,
+        Some(WorkspaceBackend::D6)
     );
+    for padded_retired in [" git ", " auto "] {
+        let toml = format!(
+            "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n[storage]\nworkspace_backend = \"{padded_retired}\"\n"
+        );
+        let err = SpawnConfig::from_toml_str_with(&toml, &|_| None)
+            .expect_err("trimmed retired backend must fail closed");
+        assert!(
+            err.contains("retired") && err.contains("d6"),
+            "{padded_retired}: {err}"
+        );
+    }
 
     for bad_cas in ["relative/cas", "/", "/tmp", "/var/lib", "/srv/d6/../bad"] {
         let toml = format!(
@@ -1631,7 +1658,7 @@ fn config_origin_and_secret_string_enforce_redaction_and_non_serialization() {
 fn effective_json_origins_distinguish_file_defaults_and_secret_subrefs() {
     let parse = |raw: &str| SpawnConfig::from_toml_str_with(raw, &|_| None);
     // Passfile-authenticated [database] (host/user/name only) must report "file",
-    // while omitted [storage].workspace_backend must report "default" and project "auto".
+    // while omitted [storage].workspace_backend must report "default" and project "d6".
     let passfile_toml = r#"
 schema_version = 1
 [instance]
@@ -1652,12 +1679,9 @@ user = "spawn"
         passfile_eff["origins"]["storage.workspace_backend"],
         json!("default")
     );
-    assert_eq!(
-        passfile_eff["env"]["SPAWN_WORKSPACE_BACKEND"],
-        json!("auto")
-    );
+    assert_eq!(passfile_eff["env"]["SPAWN_WORKSPACE_BACKEND"], json!("d6"));
 
-    // Omitted [database] -> "default"; explicit workspace_backend = "auto" even inside empty [storage]
+    // Omitted [database] -> "default"; omitted workspace_backend inside [storage] -> "default" / "d6"
     let dir = TempDir::new("origins-probes");
     let pw_file = dir.path().join("db.pw");
     fs::write(&pw_file, "S3cr3tPass_991\n").expect("write pw");
@@ -1678,7 +1702,7 @@ max_checkpoint_file_mb = 250
         bare_eff["origins"]["storage.workspace_backend"],
         json!("default")
     );
-    assert_eq!(bare_eff["env"]["SPAWN_WORKSPACE_BACKEND"], json!("auto"));
+    assert_eq!(bare_eff["env"]["SPAWN_WORKSPACE_BACKEND"], json!("d6"));
 
     // Secret sub-refs under [database] report database = "file" + database.{url,password} = env/credential
     let subref_pw_toml = format!(
@@ -1691,14 +1715,14 @@ name = "spawn"
 user = "spawn"
 password = {{ from_file = "{}" }}
 [storage]
-workspace_backend = "auto"
+workspace_backend = "d6"
 "#,
         pw_file.display()
     );
     let subref_pw_cfg = parse(&subref_pw_toml).expect("subref pw parses");
     assert_eq!(
         subref_pw_cfg.storage.workspace_backend,
-        Some(WorkspaceBackend::Auto)
+        Some(WorkspaceBackend::D6)
     );
     let subref_pw_eff = effective_json_with(&subref_pw_cfg, &|_| None).expect("subref pw eff");
     assert_eq!(subref_pw_eff["origins"]["database"], json!("file"));
@@ -1724,7 +1748,7 @@ workspace_backend = "d6"
     let subref_url_cfg = parse(subref_url_toml).expect("subref url parses");
     assert_eq!(
         subref_url_cfg.storage.workspace_backend,
-        Some(WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6))
+        Some(WorkspaceBackend::D6)
     );
     let url_env = env_map(&[("PROBE_DB_URL", "postgres://u:pw@127.0.0.1:5432/db")]);
     let subref_url_eff =
@@ -1739,29 +1763,26 @@ workspace_backend = "d6"
 }
 
 #[test]
-fn workspace_backend_host_roundtrip_and_auto() {
-    let concrete = [
-        (spawn_host::WorkspaceBackend::Git, "git"),
-        (spawn_host::WorkspaceBackend::D6, "d6"),
-    ];
-    for (host, name) in concrete {
-        let converted = WorkspaceBackend::Named(host);
-        assert_eq!(converted.to_host(), Some(host));
-        assert_eq!(converted.name(), name);
-        assert_eq!(WorkspaceBackend::parse(name), Some(converted));
+fn workspace_backend_pure_d6_roundtrip_and_retired_rejection() {
+    assert_eq!(WorkspaceBackend::default(), WorkspaceBackend::D6);
+    assert_eq!(WorkspaceBackend::D6.name(), "d6");
+    assert_eq!(WorkspaceBackend::parse("d6"), Some(WorkspaceBackend::D6));
+    for retired in [
+        "git",
+        "auto",
+        "d6-shadow",
+        "d6_shadow",
+        "cow",
+        "overlay",
+        "unknown",
+    ] {
+        assert_eq!(WorkspaceBackend::parse(retired), None, "{retired}");
     }
-    assert_eq!(WorkspaceBackend::Auto.to_host(), None);
-    assert_eq!(WorkspaceBackend::Auto.name(), "auto");
-    assert_eq!(
-        WorkspaceBackend::parse("auto"),
-        Some(WorkspaceBackend::Auto)
-    );
-    assert_eq!(WorkspaceBackend::parse("unknown"), None);
 }
 
 #[test]
-fn config_init_defaults_workspace_backend_to_auto() {
-    let dir = TempDir::new("init-auto");
+fn config_init_defaults_workspace_backend_to_d6() {
+    let dir = TempDir::new("init-d6");
     let data_dir = dir.path().join("data");
     let out_toml = dir.path().join("spawn.toml");
     let out = spawn_bin(
@@ -1783,7 +1804,7 @@ fn config_init_defaults_workspace_backend_to_auto() {
     );
     let rendered = fs::read_to_string(&out_toml).expect("read init toml");
     assert!(
-        rendered.contains("workspace_backend = \"auto\""),
+        rendered.contains("workspace_backend = \"d6\""),
         "{rendered}"
     );
     assert!(!rendered.contains("cas_dedup"), "{rendered}");
@@ -1798,7 +1819,6 @@ schema_version = 1
 data_dir = "/srv/spawn-instance"
 
 [advanced]
-node_lost_secs = 450
 node_v1_lost_secs = 15
 node_lease_ttl_secs = 20
 node_lease_grace_secs = 10
@@ -1806,14 +1826,14 @@ node_lease_grace_secs = 10
     let cfg =
         SpawnConfig::from_toml_str_with(valid_toml, &|_| None).expect("valid failover bounds");
     let resolved = env_as_map(resolve_env_entries_with(&cfg, &|_| None).expect("resolve env"));
-    assert_eq!(resolved["SPAWN_NODE_LOST_SECS"], "450");
+    // The P1 SSH watcher's bound was retired with it (ADR-008 Purge-2B).
+    assert!(!resolved.contains_key("SPAWN_NODE_LOST_SECS"));
     assert_eq!(resolved["SPAWN_NODE_V1_LOST_SECS"], "15");
     assert_eq!(resolved["SPAWN_NODE_LEASE_TTL_SECS"], "20");
     assert_eq!(resolved["SPAWN_NODE_LEASE_GRACE_SECS"], "10");
 
     for (field, val) in [
-        ("node_lost_secs", 29),
-        ("node_lost_secs", 86_401),
+        ("node_lost_secs", 60),
         ("node_v1_lost_secs", 9),
         ("node_v1_lost_secs", 301),
         ("node_lease_ttl_secs", 14),

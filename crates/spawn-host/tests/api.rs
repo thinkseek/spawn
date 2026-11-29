@@ -6,19 +6,25 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use spawn_cas::{Digest, GitOid};
 use spawn_core::contract;
 use spawn_core::id::{BranchName, TerminalName, WorkspaceId};
 use spawn_core::port::{
     Commit, Launch, Runner, ServerSeen, TerminalError, TerminalHost, WorkspaceStore,
 };
-use spawn_host::{GitWorkspace, HerdrCoreHost, Scratch, TerminalHostEnv};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, HerdrCoreHost, LedgerRef, LedgerSnapshot,
+    PublishRequest, RefLedger, Scratch, TerminalHostEnv,
+};
 
 /// Serialize the external programs of this test binary.
 ///
@@ -125,31 +131,262 @@ fn script(directory: &Scratch, name: &str, body: &str) -> String {
     target.to_string_lossy().into_owned()
 }
 
-fn git(directory: &PathBuf, arguments: &[&str]) {
-    let status = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=spawn-test"])
-        .args(["-c", "user.email=spawn@localhost"])
-        .args(arguments)
-        .status()
-        .expect("git is installed");
-    assert!(status.success(), "git {arguments:?} failed");
+const PROJECT: &str = "proj-api";
+
+#[derive(Default)]
+struct TestLedgerState {
+    snapshots: HashMap<Digest, LedgerSnapshot>,
+    by_oid: HashMap<GitOid, Digest>,
+    refs: BTreeMap<(String, String), LedgerRef>,
+    next_seq: u64,
 }
 
-/// Repository with one base commit, and an empty workspace root; first, the
-/// scratch that holds both, which the test keeps until it ends.
-fn repository(tag: &str) -> (Scratch, PathBuf, PathBuf) {
-    let base = Scratch::new(&format!("spawn-git-{tag}"));
-    let repo = base.join("repo");
-    fs::create_dir_all(&repo).expect("create repository directory");
-    git(&repo, &["init", "-q", "--initial-branch=main"]);
-    fs::write(repo.join("README.md"), "base\n").expect("write base file");
-    git(&repo, &["add", "-A"]);
-    git(&repo, &["commit", "-qm", "base"]);
+#[derive(Default)]
+struct TestLedger {
+    state: Mutex<TestLedgerState>,
+}
+
+impl TestLedger {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn delete_ref(&self, project: &str, name: &str) {
+        let mut s = self.state.lock().expect("lock");
+        s.refs.remove(&(project.to_string(), name.to_string()));
+    }
+
+    fn set_raw_ref(&self, project: &str, name: &str, kind: D6RefKind, snapshot: Digest) {
+        let mut s = self.state.lock().expect("lock");
+        s.next_seq += 1;
+        s.refs.insert(
+            (project.to_string(), name.to_string()),
+            LedgerRef {
+                project: project.to_string(),
+                name: name.to_string(),
+                kind,
+                snapshot,
+                updated_at_ms: 1_000_000,
+            },
+        );
+    }
+
+    fn raw_ref(&self, project: &str, name: &str) -> Option<LedgerRef> {
+        let s = self.state.lock().expect("lock");
+        s.refs
+            .get(&(project.to_string(), name.to_string()))
+            .cloned()
+    }
+}
+
+impl RefLedger for TestLedger {
+    fn record_snapshot(
+        &self,
+        id: &Digest,
+        git_oid: &GitOid,
+        tree: &Digest,
+        parents: &[Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<Digest, D6StoreError> {
+        let mut s = self.state.lock().expect("lock");
+        if s.snapshots.contains_key(id) {
+            return Ok(id.clone());
+        }
+        if let Some(existing_id) = s.by_oid.get(git_oid) {
+            return Ok(existing_id.clone());
+        }
+        let row = LedgerSnapshot {
+            id: id.clone(),
+            git_oid: *git_oid,
+            tree: tree.clone(),
+            parents: parents.to_vec(),
+            project: project.to_string(),
+            created_at_ms,
+        };
+        s.by_oid.insert(*git_oid, id.clone());
+        s.snapshots.insert(id.clone(), row);
+        Ok(id.clone())
+    }
+
+    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        Ok(self.state.lock().expect("lock").snapshots.get(id).cloned())
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &GitOid,
+    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        let s = self.state.lock().expect("lock");
+        Ok(s.by_oid
+            .get(git_oid)
+            .and_then(|id| s.snapshots.get(id))
+            .cloned())
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: D6RefKind,
+        expected: Option<&Digest>,
+        new_snapshot: &Digest,
+        _reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        let mut s = self.state.lock().expect("lock");
+        if !s.snapshots.contains_key(new_snapshot) {
+            return Err(D6StoreError::Ledger(format!(
+                "missing snapshot {new_snapshot}"
+            )));
+        }
+        let key = (project.to_string(), name.to_string());
+        let cur = s.refs.get(&key).map(|r| &r.snapshot);
+        if cur != expected {
+            return Err(D6StoreError::Ledger(format!(
+                "cas_ref mismatch for {project}/{name}"
+            )));
+        }
+        s.next_seq += 1;
+        let seq = s.next_seq;
+        s.refs.insert(
+            key,
+            LedgerRef {
+                project: project.to_string(),
+                name: name.to_string(),
+                kind,
+                snapshot: new_snapshot.clone(),
+                updated_at_ms: 1_000_000,
+            },
+        );
+        Ok(seq)
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&Digest>,
+        new_snapshot: &Digest,
+        task_id: Option<i64>,
+        _reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        if expected_base.is_some() && task_id.is_none() {
+            return Err(D6StoreError::Ledger(
+                "advancing main ref requires accepted task_id".to_string(),
+            ));
+        }
+        self.cas_ref(
+            project,
+            name,
+            D6RefKind::Main,
+            expected_base,
+            new_snapshot,
+            "land",
+        )
+    }
+
+    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+        let s = self.state.lock().expect("lock");
+        Ok(s.refs
+            .values()
+            .filter(|r| project.is_none_or(|p| r.project == p))
+            .cloned()
+            .collect())
+    }
+}
+
+/// CAS store seeded with one `main` commit (`README.md`), and an empty workspace root.
+fn repository(tag: &str) -> (Scratch, Arc<CasMerkleStore>, Arc<TestLedger>, PathBuf) {
+    let base = Scratch::new(&format!("spawn-d6-{tag}"));
     let root = base.join("work");
     fs::create_dir_all(&root).expect("create workspace root");
-    (base, repo.join(".git"), root)
+    let cas = Arc::new(CasMerkleStore::open(base.join("cas")).expect("open cas"));
+    let ledger = Arc::new(TestLedger::new());
+    let (blob, size) = cas.put_bytes_blob(b"base\n").expect("blob");
+    let tree = cas
+        .put_tree_cached(
+            &spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+                b"README.md".to_vec(),
+                &blob,
+                size,
+            )])
+            .expect("tree"),
+        )
+        .expect("put tree");
+    let body = spawn_host::format_commit_body(
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "spawn-test <spawn@localhost> 1000 +0000",
+        "base\n",
+    );
+    cas.publish_snapshot(
+        ledger.as_ref(),
+        &PublishRequest {
+            project: PROJECT,
+            ref_name: "main",
+            kind: D6RefKind::Main,
+            expected_ref: None,
+            tree: &tree,
+            parents: &[],
+            commit_body: &body,
+            created_at_ms: 1_000_000,
+            reason: "seed main",
+            landing_task_id: None,
+        },
+    )
+    .expect("publish main");
+    (base, cas, ledger, root)
+}
+
+fn new_store(
+    cas: &Arc<CasMerkleStore>,
+    ledger: &Arc<TestLedger>,
+    root: &Path,
+    max_file_bytes: u64,
+) -> D6Workspace<TestLedger> {
+    D6Workspace::new(
+        PROJECT,
+        root,
+        Arc::clone(cas),
+        Arc::clone(ledger),
+        max_file_bytes,
+    )
+}
+
+fn blob_text(cas: &CasMerkleStore, ledger: &TestLedger, rev: &str, file: &str) -> String {
+    let bytes = blob_bytes(cas, ledger, rev, file.as_bytes());
+    String::from_utf8(bytes).expect("utf8")
+}
+
+fn blob_bytes(cas: &CasMerkleStore, ledger: &TestLedger, rev: &str, file: &[u8]) -> Vec<u8> {
+    let snap = resolve_test_snapshot(ledger, rev);
+    let flat = cas.flatten_tree(&snap.tree).expect("flatten");
+    let digest = flat
+        .get(file)
+        .expect("file present")
+        .digest()
+        .expect("blob");
+    cas.cas().read_blob(&digest).expect("read blob")
+}
+
+fn resolve_test_snapshot(ledger: &TestLedger, rev: &str) -> LedgerSnapshot {
+    if let Ok(oid) = GitOid::parse_hex(rev) {
+        return ledger
+            .get_snapshot_by_oid(&oid)
+            .expect("lookup")
+            .expect("snapshot by oid");
+    }
+    let name = rev.strip_prefix("refs/heads/").unwrap_or(rev);
+    let r = ledger.raw_ref(PROJECT, name).expect("ref present");
+    ledger
+        .get_snapshot(&r.snapshot)
+        .expect("lookup")
+        .expect("snapshot by ref")
+}
+
+fn list_tree_bytes(cas: &CasMerkleStore, ledger: &TestLedger, rev: &str) -> Vec<Vec<u8>> {
+    let snap = resolve_test_snapshot(ledger, rev);
+    let flat = cas.flatten_tree(&snap.tree).expect("flatten");
+    flat.keys().cloned().collect()
 }
 
 fn branch() -> BranchName {
@@ -159,16 +396,16 @@ fn branch() -> BranchName {
 #[test]
 fn mount_of_an_unknown_branch_fails() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("unknown");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("unknown");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     assert!(store.mount(&branch()).is_err(), "no commit, no mount");
 }
 
 #[test]
 fn ensure_branch_is_idempotent_and_mount_extracts_the_base() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("mount");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("mount");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -191,8 +428,8 @@ fn ensure_branch_is_idempotent_and_mount_extracts_the_base() {
 #[test]
 fn an_untouched_workspace_produces_no_commit() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("unchanged");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("unchanged");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -207,8 +444,8 @@ fn an_untouched_workspace_produces_no_commit() {
 #[test]
 fn a_changed_workspace_advances_the_branch() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("created");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("created");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -220,13 +457,10 @@ fn a_changed_workspace_advances_the_branch() {
         Commit::Unchanged => panic!("a changed workspace must produce a commit"),
         Commit::Recreated { .. } => panic!("the branch is there: nothing to make again"),
     }
-    let head = spawn_host::test_git_command()
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["show", &format!("{}:new.txt", branch())])
-        .output()
-        .expect("read the branch");
-    assert_eq!(String::from_utf8_lossy(&head.stdout), "work\n");
+    assert_eq!(
+        blob_text(&cas, &ledger, branch().as_str(), "new.txt"),
+        "work\n"
+    );
     store.unmount(&workspace).expect("unmount succeeds");
 }
 
@@ -236,8 +470,8 @@ const CAP: u64 = 1 << 20;
 #[test]
 fn a_file_over_the_cap_stays_out_of_the_checkpoint_and_the_rest_goes_in() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("large");
-    let store = GitWorkspace::new(&repo, &root, CAP);
+    let (_scratch, cas, ledger, root) = repository("large");
+    let store = new_store(&cas, &ledger, &root, CAP);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -250,28 +484,15 @@ fn a_file_over_the_cap_stays_out_of_the_checkpoint_and_the_rest_goes_in() {
         store.commit(&workspace, "work").expect("commit succeeds"),
         Commit::Created(_)
     ));
-    let listed = git_out(
-        &repo,
-        &["ls-tree", "-r", "--name-only", &branch().to_string()],
-    );
-    assert!(listed.lines().any(|line| line == "code.rs"), "{listed}");
-    assert!(!listed.lines().any(|line| line == "model.bin"), "{listed}");
-    // The kept index sees an unchanged tree as unchanged, large file and all.
+    let listed = list_tree_bytes(&cas, &ledger, branch().as_str());
+    assert!(listed.contains(&b"code.rs".to_vec()), "{listed:?}");
+    assert!(!listed.contains(&b"model.bin".to_vec()), "{listed:?}");
+    // The kept stat cache sees an unchanged tree as unchanged, large file and all.
     assert_eq!(
         store.commit(&workspace, "again").expect("commit succeeds"),
         Commit::Unchanged
     );
     store.unmount(&workspace).expect("unmount succeeds");
-}
-
-fn git_out(repo: &PathBuf, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg("--git-dir")
-        .arg(repo)
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 /// Deterministic incompressible bytes (xorshift).
@@ -293,9 +514,8 @@ fn noise(seed: u64, length: usize) -> Vec<u8> {
 #[test]
 fn a_file_under_the_cap_is_a_blob_across_remounts() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("kept");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
-    let reference = format!("refs/heads/{}", branch());
+    let (_scratch, cas, ledger, root) = repository("kept");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -310,11 +530,8 @@ fn a_file_under_the_cap_is_a_blob_across_remounts() {
         Commit::Created(_)
     ));
     assert_eq!(
-        git_out(
-            &repo,
-            &["cat-file", "-s", &format!("{reference}:data/model.bin")]
-        ),
-        (9u64 << 20).to_string()
+        blob_bytes(&cas, &ledger, branch().as_str(), b"data/model.bin").len(),
+        9 << 20
     );
     store.unmount(&workspace).expect("unmount succeeds");
 
@@ -348,8 +565,8 @@ fn a_file_under_the_cap_is_a_blob_across_remounts() {
 #[test]
 fn a_file_over_the_cap_named_like_a_pattern_drops_nothing_else() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("pattern");
-    let store = GitWorkspace::new(&repo, &root, CAP);
+    let (_scratch, cas, ledger, root) = repository("pattern");
+    let store = new_store(&cas, &ledger, &root, CAP);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -365,20 +582,17 @@ fn a_file_over_the_cap_named_like_a_pattern_drops_nothing_else() {
         store.commit(&workspace, "work").expect("commit succeeds"),
         Commit::Created(_)
     ));
-    let listed = git_out(
-        &repo,
-        &["ls-tree", "-r", "--name-only", &branch().to_string()],
-    );
+    let listed = list_tree_bytes(&cas, &ledger, branch().as_str());
     for kept in ["a.txt", "b.txt", "README.md"] {
         assert!(
-            listed.lines().any(|line| line == kept),
-            "{kept} kept: {listed}"
+            listed.contains(&kept.as_bytes().to_vec()),
+            "{kept} kept: {listed:?}"
         );
     }
     for large in ["*", "*.txt", ":"] {
         assert!(
-            !listed.lines().any(|line| line == large),
-            "{large} out: {listed}"
+            !listed.contains(&large.as_bytes().to_vec()),
+            "{large} out: {listed:?}"
         );
     }
     store.unmount(&workspace).expect("unmount succeeds");
@@ -397,8 +611,8 @@ const ODD_LARGE_NAMES: [&[u8]; 4] = [
 fn a_file_over_the_cap_of_any_name_is_left_out_and_told_of() {
     use std::os::unix::ffi::OsStrExt;
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("odd-names");
-    let store = GitWorkspace::new(&repo, &root, CAP);
+    let (_scratch, cas, ledger, root) = repository("odd-names");
+    let store = new_store(&cas, &ledger, &root, CAP);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -415,18 +629,14 @@ fn a_file_over_the_cap_of_any_name_is_left_out_and_told_of() {
         store.commit(&workspace, "work").expect("commit succeeds"),
         Commit::Created(_)
     ));
-    let listed = spawn_host::test_git_command()
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["ls-tree", "-r", "-z", "--name-only", &branch().to_string()])
-        .output()
-        .expect("list the branch")
-        .stdout;
-    let listed: Vec<&[u8]> = listed.split(|byte| *byte == 0).collect();
+    let listed = list_tree_bytes(&cas, &ledger, branch().as_str());
     for name in ODD_LARGE_NAMES {
-        assert!(!listed.contains(&name), "out of git: {listed:?}");
+        assert!(
+            !listed.iter().any(|p| p.as_slice() == name),
+            "out of CAS: {listed:?}"
+        );
     }
-    assert!(listed.contains(&b"kept.txt".as_slice()), "{listed:?}");
+    assert!(listed.contains(&b"kept.txt".to_vec()), "{listed:?}");
     let notices = store.notices(&workspace);
     assert_eq!(notices.len(), ODD_LARGE_NAMES.len());
     assert_eq!(store.notices(&workspace), notices, "untold until carried");
@@ -442,8 +652,8 @@ fn a_file_over_the_cap_of_any_name_is_left_out_and_told_of() {
 #[test]
 fn a_commit_records_the_branch_from_the_identifier() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("identity");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("identity");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store
         .ensure_branch(&branch(), None)
         .expect("create the branch");
@@ -900,10 +1110,10 @@ fn a_capture_from_a_herdr_core_that_never_answers_fails_in_time() {
 #[test]
 fn the_adapters_pass_the_shared_contract() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("contract");
+    let (_scratch, cas, ledger, root) = repository("contract");
     contract::workspace_store(
         "host_ws",
-        &GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES),
+        &new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES),
     );
     let hc = isolated_herdr_core("contract");
     let host = hc.host();
@@ -968,11 +1178,18 @@ fn a_terminal_server_is_told_by_its_identity_and_asking_never_starts_one() {
 }
 
 /// The parents of `commit`, in order.
-fn parents(repo: &PathBuf, commit: &str) -> Vec<String> {
-    git_out(repo, &["rev-list", "--parents", "-n", "1", commit])
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_string)
+fn parents(ledger: &TestLedger, commit: &str) -> Vec<String> {
+    let snap = resolve_test_snapshot(ledger, commit);
+    snap.parents
+        .iter()
+        .map(|pid| {
+            ledger
+                .get_snapshot(pid)
+                .expect("lookup")
+                .expect("parent")
+                .git_oid
+                .to_hex()
+        })
         .collect()
 }
 
@@ -980,13 +1197,13 @@ fn parents(repo: &PathBuf, commit: &str) -> Vec<String> {
 /// workspace is made again by the next checkpoint, from the workspace: on
 /// the store's main, with the workspace's files; the checkpoint after it is
 /// an ordinary one. With no main, the commit has no parent. A branch ref
-/// that exists but names no commit (written by hand) is refused, never
-/// written over (the empty old value).
+/// that exists but names no snapshot (written by hand) is refused, never
+/// written over.
 #[test]
 fn a_branch_deleted_under_its_mounted_workspace_is_made_again_from_the_workspace() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("recreate");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("recreate");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store.ensure_branch(&branch(), None).expect("branch");
     let workspace = store.mount(&branch()).expect("mount");
     let directory = PathBuf::from(workspace.path());
@@ -994,11 +1211,10 @@ fn a_branch_deleted_under_its_mounted_workspace_is_made_again_from_the_workspace
     let Commit::Created(_) = store.commit(&workspace, "one").expect("commit") else {
         panic!("a change");
     };
-    let main = git_out(&repo, &["rev-parse", "refs/heads/main"]);
-    let reference = format!("refs/heads/{}", branch());
+    let main = resolve_test_snapshot(&ledger, "main").git_oid.to_hex();
 
     // Deleted under the workspace: made again on main, from the workspace.
-    git_out(&repo, &["update-ref", "-d", &reference]);
+    ledger.delete_ref(PROJECT, branch().as_str());
     fs::write(directory.join("two.txt"), "two\n").expect("write");
     let Commit::Recreated { commit, parent } =
         store.commit(&workspace, "again").expect("made again")
@@ -1009,15 +1225,23 @@ fn a_branch_deleted_under_its_mounted_workspace_is_made_again_from_the_workspace
         parent.as_ref().map(spawn_core::id::CommitId::as_str),
         Some(main.as_str())
     );
-    assert_eq!(git_out(&repo, &["rev-parse", &reference]), commit.as_str());
-    assert_eq!(parents(&repo, commit.as_str()), std::slice::from_ref(&main));
+    assert_eq!(
+        resolve_test_snapshot(&ledger, branch().as_str())
+            .git_oid
+            .to_hex(),
+        commit.as_str()
+    );
+    assert_eq!(
+        parents(&ledger, commit.as_str()),
+        std::slice::from_ref(&main)
+    );
     for (file, text) in [
-        ("README.md", "base"),
-        ("one.txt", "one"),
-        ("two.txt", "two"),
+        ("README.md", "base\n"),
+        ("one.txt", "one\n"),
+        ("two.txt", "two\n"),
     ] {
         assert_eq!(
-            git_out(&repo, &["show", &format!("{commit}:{file}")]),
+            blob_text(&cas, &ledger, commit.as_str(), file),
             text,
             "{file}"
         );
@@ -1028,62 +1252,49 @@ fn a_branch_deleted_under_its_mounted_workspace_is_made_again_from_the_workspace
     let Commit::Created(next) = store.commit(&workspace, "three").expect("commit") else {
         panic!("an ordinary checkpoint");
     };
-    assert_eq!(parents(&repo, next.as_str()), [commit.as_str().to_string()]);
+    assert_eq!(
+        parents(&ledger, next.as_str()),
+        [commit.as_str().to_string()]
+    );
     assert_eq!(
         store.commit(&workspace, "same").expect("commit"),
         Commit::Unchanged
     );
 
     // No main: a commit with no parent, holding the workspace's files.
-    git_out(&repo, &["update-ref", "-d", &reference]);
-    git_out(&repo, &["update-ref", "-d", "refs/heads/main"]);
+    ledger.delete_ref(PROJECT, branch().as_str());
+    ledger.delete_ref(PROJECT, "main");
     let Commit::Recreated { commit, parent } =
         store.commit(&workspace, "again").expect("made again")
     else {
         panic!("the branch is made again with no main");
     };
     assert_eq!(parent, None);
-    assert!(parents(&repo, commit.as_str()).is_empty());
+    assert!(parents(&ledger, commit.as_str()).is_empty());
     for (file, text) in [
-        ("one.txt", "one"),
-        ("two.txt", "two"),
-        ("three.txt", "three"),
+        ("one.txt", "one\n"),
+        ("two.txt", "two\n"),
+        ("three.txt", "three\n"),
     ] {
         assert_eq!(
-            git_out(&repo, &["show", &format!("{commit}:{file}")]),
+            blob_text(&cas, &ledger, commit.as_str(), file),
             text,
             "{file}"
         );
     }
 
-    // A ref that names no commit: refused, never written over.
-    let blob = {
-        let mut child = spawn_host::test_git_command()
-            .arg("--git-dir")
-            .arg(&repo)
-            .args(["hash-object", "-w", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .expect("git");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(b"not a commit\n")
-            .expect("write");
-        let output = child.wait_with_output().expect("hash");
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    };
-    git_out(&repo, &["pack-refs", "--all"]);
-    let loose = repo.join("refs/heads").join(branch().as_str());
-    fs::write(&loose, format!("{blob}\n")).expect("write the ref by hand");
+    // A ref that names no snapshot: refused, never written over.
+    let (blob, _) = cas.put_bytes_blob(b"not a snapshot\n").expect("blob");
+    ledger.set_raw_ref(PROJECT, branch().as_str(), D6RefKind::Branch, blob.clone());
     fs::write(directory.join("four.txt"), "four\n").expect("write");
     let refused = store.commit(&workspace, "four");
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(
-        fs::read_to_string(&loose).expect("the ref"),
-        format!("{blob}\n")
+        ledger
+            .raw_ref(PROJECT, branch().as_str())
+            .expect("ref still there")
+            .snapshot,
+        blob
     );
     store.unmount(&workspace).expect("unmount");
 }
@@ -1095,12 +1306,11 @@ fn a_branch_deleted_under_its_mounted_workspace_is_made_again_from_the_workspace
 #[test]
 fn a_take_back_is_asked_under_the_lock_only_when_the_branch_is_gone() {
     let _exclusive = exclusive();
-    let (_scratch, repo, root) = repository("take-back");
-    let store = GitWorkspace::new(&repo, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let (_scratch, cas, ledger, root) = repository("take-back");
+    let store = new_store(&cas, &ledger, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
     store.ensure_branch(&branch(), None).expect("branch");
     let workspace = store.mount(&branch()).expect("mount");
     let directory = PathBuf::from(workspace.path());
-    let reference = format!("refs/heads/{}", branch());
     let asked = std::cell::Cell::new(0);
 
     // There: not asked.
@@ -1114,10 +1324,11 @@ fn a_take_back_is_asked_under_the_lock_only_when_the_branch_is_gone() {
     else {
         panic!("a change");
     };
+    let published_snap = resolve_test_snapshot(&ledger, published.as_str());
     assert_eq!(asked.get(), 0, "not asked while the branch is there");
 
     // Gone, and the take-back fails: the commit fails, no branch is made.
-    git_out(&repo, &["update-ref", "-d", &reference]);
+    ledger.delete_ref(PROJECT, branch().as_str());
     fs::write(directory.join("two.txt"), "two\n").expect("write");
     let failed = store.commit_or_take_back(&workspace, "two", &|| {
         asked.set(asked.get() + 1);
@@ -1131,16 +1342,22 @@ fn a_take_back_is_asked_under_the_lock_only_when_the_branch_is_gone() {
         "{failed:?}"
     );
     assert_eq!(asked.get(), 1);
-    assert_eq!(
-        git_out(&repo, &["rev-parse", "--verify", "--quiet", &reference]),
-        ""
-    );
+    assert!(ledger.raw_ref(PROJECT, branch().as_str()).is_none());
 
     // Gone, and the take-back makes it: the commit goes on what it made.
     let commit = store
         .commit_or_take_back(&workspace, "two", &|| {
             asked.set(asked.get() + 1);
-            git_out(&repo, &["update-ref", &reference, published.as_str(), ""]);
+            ledger
+                .cas_ref(
+                    PROJECT,
+                    branch().as_str(),
+                    D6RefKind::Branch,
+                    None,
+                    &published_snap.id,
+                    "take-back",
+                )
+                .map_err(|e| spawn_core::port::WorkspaceError::Unavailable(e.to_string()))?;
             Ok(())
         })
         .expect("commit");
@@ -1149,12 +1366,9 @@ fn a_take_back_is_asked_under_the_lock_only_when_the_branch_is_gone() {
         panic!("an ordinary commit on what the take-back made: {commit:?}");
     };
     assert_eq!(
-        parents(&repo, on_it.as_str()),
+        parents(&ledger, on_it.as_str()),
         [published.as_str().to_string()]
     );
-    assert_eq!(
-        git_out(&repo, &["show", &format!("{on_it}:two.txt")]),
-        "two"
-    );
+    assert_eq!(blob_text(&cas, &ledger, on_it.as_str(), "two.txt"), "two\n");
     store.unmount(&workspace).expect("unmount");
 }

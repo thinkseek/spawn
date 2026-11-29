@@ -57,11 +57,6 @@ function backendTone(backend: StorageBackend): BadgeTone {
   switch (backend) {
     case "d6":
       return "success";
-    case "cow":
-    case "overlay":
-      return "info";
-    case "git":
-      return "neutral";
   }
 }
 
@@ -205,16 +200,12 @@ export function StorageTreeView() {
               <Card>
                 <EmptyState
                   icon={<GitBranch size={20} />}
-                  title={
-                    data.summary.backend === "d6"
-                      ? "No D6 snapshots recorded yet"
-                      : `Storage tree unavailable in ${data.summary.backend} mode`
-                  }
+                  title="No D6 snapshots recorded yet"
                   hint={
                     <div className="mt-1 flex max-w-xl flex-col items-center gap-2 text-caption text-muted-foreground">
                       <p>{data.summary.mode_note}</p>
                       <code className="rounded bg-muted px-2 py-1 font-mono text-micro text-foreground select-all">
-                        spawn storage cutover --status --json
+                        spawn doctor --json
                       </code>
                     </div>
                   }
@@ -779,9 +770,9 @@ function SnapshotDrawer({
     <Drawer
       onClose={onClose}
       header={
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <GitCommitHorizontal size={16} className="shrink-0 text-muted-foreground" />
-          <span className="truncate font-mono text-body font-semibold text-foreground">
+          <span className="min-w-0 truncate font-mono text-body font-semibold text-foreground">
             Snapshot {shortOid(snap.snapshot_id, 12)}
           </span>
           {isMergeSnapshot(snap) && (

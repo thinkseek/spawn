@@ -1,12 +1,8 @@
-//! The workspace store of the machine Spawn runs on: one type over the two
-//! workspace backends ([`GitWorkspace`] by default and [`D6Workspace`] for
-//! opt-in / cutover CAS Merkle workspaces), told apart only here, as
-//! [`crate::LocalTerminalHost`] tells the terminal hosts apart.
+//! The pure D6 workspace store of the machine Spawn runs on ([`D6Workspace`]).
 //!
-//! Every backend obeys the same [`WorkspaceStore`] contract (the branch lock
-//! under `mount_when`, `unmount_when`, `hold` and `set_aside_when`, the
-//! `is_mounted` the Bridge's recovery asks). A backend is chosen in one place
-//! ([`WorkspaceBackend`]), and a root runs one backend only ([`claim_root`]).
+//! Every workspace root runs the single supported backend ([`WorkspaceBackend::D6`]),
+//! claimed once via [`claim_root`]. Legacy Git, `cow`, `overlay`, and `d6-shadow`
+//! markers or directories fail closed in [`root_backend`] / [`claim_root`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -19,7 +15,6 @@ use spawn_core::port::{BaseMerge, Branch, Commit, Hold, SetAside, WorkspaceError
 
 use crate::cas_merkle::{CasMerkleStore, RefLedger};
 use crate::d6_workspace::{D6Workspace, L1TmpfsPolicy};
-use crate::git::GitWorkspace;
 
 /// Type-erased thread-safe D6 ledger handle stored inside [`LocalWorkspaceStore`].
 pub type DynRefLedger = Arc<dyn RefLedger + Send + Sync>;
@@ -71,38 +66,78 @@ impl std::fmt::Debug for D6StoreOptions {
 /// workspaces run on ([`claim_root`]).
 pub const BACKEND_MARKER: &str = ".spawn-workspace-backend";
 
-/// The two backends a [`LocalWorkspaceStore`] can be: `git` (default)
-/// or opt-in pure-Rust `d6`.
+/// Legacy workspace backend names retired by ADR-008 (`Purge-1`).
+pub const RETIRED_BACKEND_NAMES: &[&str] =
+    &["git", "auto", "cow", "overlay", "d6-shadow", "d6_shadow"];
+
+/// Why a candidate workspace backend name failed strict validation in [`WorkspaceBackend::parse_strict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendNameError<'a> {
+    /// Name belongs to [`RETIRED_BACKEND_NAMES`].
+    Retired(&'a str),
+    /// Name is unknown / unsupported.
+    Unsupported(&'a str),
+}
+
+/// The workspace backend supported by [`LocalWorkspaceStore`]: pure-Rust `d6`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum WorkspaceBackend {
-    /// [`GitWorkspace`].
-    #[default]
-    Git,
     /// Pure-Rust CAS Merkle + transactional ledger workspace store ([`D6Workspace`]).
+    #[default]
     D6,
 }
 
 impl WorkspaceBackend {
-    /// `"git"` or `"d6"`.
-    pub fn name(self) -> &'static str {
+    /// Canonical lowercase identifier (`"d6"`).
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Git => "git",
             Self::D6 => "d6",
         }
     }
 
-    /// The backend `name` names ([`Self::name`]), exactly.
+    /// Parse a concrete backend name (`"d6"` only).
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "git" => Some(Self::Git),
-            "d6" => Some(Self::D6),
-            _ => None,
-        }
+        (name == "d6").then_some(Self::D6)
     }
 
-    /// Default backend (`Git`) when selecting `"auto"` for a clean root.
-    pub const fn auto(_root: &Path) -> Self {
-        Self::Git
+    /// Whether `name` matches one of [`RETIRED_BACKEND_NAMES`].
+    pub fn is_retired_name(name: &str) -> bool {
+        RETIRED_BACKEND_NAMES.contains(&name)
+    }
+
+    /// Parse a configured or marker backend string after ASCII/Unicode edge trimming,
+    /// distinguishing retired names ([`BackendNameError::Retired`]) from unknown values
+    /// ([`BackendNameError::Unsupported`]).
+    pub fn parse_strict(raw: &str) -> Result<Self, BackendNameError<'_>> {
+        let trimmed = raw.trim();
+        if let Some(backend) = Self::parse(trimmed) {
+            return Ok(backend);
+        }
+        if Self::is_retired_name(trimmed) {
+            return Err(BackendNameError::Retired(trimmed));
+        }
+        Err(BackendNameError::Unsupported(trimmed))
+    }
+}
+
+impl serde::Serialize for WorkspaceBackend {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorkspaceBackend {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match Self::parse_strict(&name) {
+            Ok(backend) => Ok(backend),
+            Err(BackendNameError::Retired(retired)) => Err(serde::de::Error::custom(format!(
+                "storage.workspace_backend={retired:?} names a retired workspace backend: only \"d6\" is supported"
+            ))),
+            Err(BackendNameError::Unsupported(unknown)) => Err(serde::de::Error::custom(format!(
+                "storage.workspace_backend={unknown:?} is unsupported: only \"d6\" is supported"
+            ))),
+        }
     }
 }
 
@@ -111,7 +146,6 @@ pub const fn backends_compatible(existing: WorkspaceBackend, requested: Workspac
     matches!(
         (existing, requested),
         (WorkspaceBackend::D6, WorkspaceBackend::D6)
-            | (WorkspaceBackend::Git, WorkspaceBackend::Git)
     )
 }
 
@@ -126,39 +160,39 @@ fn retired_backend_dir_error(root: &Path, entry_path: &Path, backend: &str) -> s
         std::io::ErrorKind::InvalidData,
         format!(
             "workspace root {} contains retired {backend} backend directory {} \
-             (removed in S3a; migrate or use a new SPAWN_WORKSPACE_ROOT — see docs/upgrading.md)",
+             (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
             root.display(),
             entry_path.display()
         ),
     )
 }
 
-/// The backend `root`'s workspaces run on, read and never written: the one
-/// its [`BACKEND_MARKER`] names, else the one what is there shows (`.d6/` is
-/// native D6's, `.sources/` or any workspace directory is Git's), else `None`
-/// (a new or empty root). A marker that names no supported backend or an
-/// unmarked root containing retired `.cow/`, `.overlay/`, or `.d6-shadow/`
-/// directories fails closed.
+/// The backend `root` runs on, read and never written: `"d6"` from [`BACKEND_MARKER`]
+/// or `.d6/`, `None` for a non-existent/empty root. Any retired backend marker
+/// ([`RETIRED_BACKEND_NAMES`]), unknown marker, retired backend directory
+/// (`.cow/`, `.overlay/`, `.d6-shadow/`), or unmarked legacy Git worktree directory
+/// (containing `.git`) without `.d6/` fails closed.
 pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
     match std::fs::read_to_string(root.join(BACKEND_MARKER)) {
         Ok(text) => {
-            let trimmed = text.trim();
-            return WorkspaceBackend::parse(trimmed).map(Some).ok_or_else(|| {
-                let message = if matches!(trimmed, "cow" | "overlay" | "d6-shadow") {
+            return match WorkspaceBackend::parse_strict(&text) {
+                Ok(backend) => Ok(Some(backend)),
+                Err(BackendNameError::Retired(retired)) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
                     format!(
-                        "{} names retired workspace backend {trimmed:?} \
-                         (removed in S3a; migrate or use a new SPAWN_WORKSPACE_ROOT — see docs/upgrading.md)",
+                        "{} names retired workspace backend {retired:?} \
+                         (use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
                         root.join(BACKEND_MARKER).display(),
-                    )
-                } else {
+                    ),
+                )),
+                Err(BackendNameError::Unsupported(unknown)) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
                     format!(
-                        "{} names no workspace backend: {:?}",
+                        "{} names no workspace backend: {unknown:?}",
                         root.join(BACKEND_MARKER).display(),
-                        trimmed
-                    )
-                };
-                std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-            });
+                    ),
+                )),
+            };
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -169,7 +203,7 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
         Err(error) => return Err(error),
     };
     let mut has_d6 = false;
-    let mut workspaces = false;
+    let mut legacy_ws_entry = None;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -185,47 +219,38 @@ pub fn root_backend(root: &Path) -> std::io::Result<Option<WorkspaceBackend>> {
                 continue;
             }
         }
-        let is_git_dir = (name.to_str() == Some(".sources")
-            || !name.as_encoded_bytes().starts_with(b"."))
-            && entry.file_type()?.is_dir();
-        workspaces |= is_git_dir;
+        if !name.as_encoded_bytes().starts_with(b".")
+            && entry.file_type()?.is_dir()
+            && entry.path().join(".git").symlink_metadata().is_ok()
+            && legacy_ws_entry.is_none()
+        {
+            legacy_ws_entry = Some(entry.path());
+        }
     }
     if has_d6 {
         Ok(Some(WorkspaceBackend::D6))
+    } else if let Some(entry_path) = legacy_ws_entry {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "workspace root {} contains non-D6 workspace directory {} without .d6/ \
+                 (refusing unmarked legacy root; use a clean D6 SPAWN_WORKSPACE_ROOT or follow the two-step bridge via 5fc1aeaa — see docs/upgrading.md)",
+                root.display(),
+                entry_path.display()
+            ),
+        ))
     } else {
-        Ok(workspaces.then_some(WorkspaceBackend::Git))
+        Ok(None)
     }
 }
 
-/// Claim `root` for `backend`: the first store of any process to use the
-/// root writes its [`BACKEND_MARKER`] (made beside it and linked into
-/// place, so two processes racing to claim it see one winner), and every
-/// later one must ask for a compatible backend ([`backends_compatible`]).
-/// Refused, with nothing written, when the root belongs to an incompatible
-/// backend ([`root_backend`]): pure `git` and pure `d6` never share a root
-/// without an explicit cutover.
+/// Claim `root` for `backend`: atomically writes [`BACKEND_MARKER`] via hard-link so
+/// concurrent processes see one winner. Refuses, with nothing written, when `root`
+/// holds a retired backend marker/directory or unmarked non-D6 workspaces ([`root_backend`]).
 pub fn claim_root(root: &Path, backend: WorkspaceBackend) -> Result<(), String> {
     let marker = root.join(BACKEND_MARKER);
-    let refused = |there: WorkspaceBackend| {
-        let why = if marker.is_file() {
-            format!("named by {}", marker.display())
-        } else {
-            "by what the root holds".to_string()
-        };
-        format!(
-            "workspace root {} is the {} backend's ({why}); refusing to run the {} backend on \
-             it: set SPAWN_WORKSPACE_BACKEND={} (or auto, which follows the root) (complete D6 \
-             project cutover before switching between git and pure d6, or use another \
-             SPAWN_WORKSPACE_ROOT)",
-            root.display(),
-            there.name(),
-            backend.name(),
-            there.name()
-        )
-    };
     let read = |root: &Path| root_backend(root).map_err(|error| error.to_string());
     let existing = match read(root)? {
-        Some(there) if !backends_compatible(there, backend) => return Err(refused(there)),
         Some(_) if marker.is_file() => return Ok(()),
         other => other,
     };
@@ -244,31 +269,22 @@ pub fn claim_root(root: &Path, backend: WorkspaceBackend) -> Result<(), String> 
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match read(root)? {
             Some(there) if backends_compatible(there, backend) => Ok(()),
-            Some(there) => Err(refused(there)),
+            Some(there) => Err(format!(
+                "workspace root {} has incompatible backend {}",
+                root.display(),
+                there.name()
+            )),
             None => Err(format!("{} vanished while claimed", marker.display())),
         },
         Err(error) => Err(format!("claim {}: {error}", marker.display())),
     }
 }
 
-/// The workspace store of this machine: `git` (the default) or opt-in
-/// pure-Rust `d6` (`D6Workspace`).
+/// The pure D6 workspace store of this machine ([`D6Workspace`]).
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant)]
-pub enum LocalWorkspaceStore {
-    /// Pure-Rust CAS Merkle + transactional ledger workspace store ([`D6Workspace`]).
-    D6(D6Workspace<DynRefLedger>),
-    /// One `git worktree`-style working copy per branch ([`GitWorkspace`]).
-    Git(GitWorkspace),
-}
+pub struct LocalWorkspaceStore(D6Workspace<DynRefLedger>);
 
 impl LocalWorkspaceStore {
-    /// The Git store over the bare repository `repo`, workspaces under
-    /// `root`, with checkpoint file size cap `max_file_bytes`.
-    pub fn git(repo: impl AsRef<Path>, root: impl AsRef<Path>, max_file_bytes: u64) -> Self {
-        Self::Git(GitWorkspace::new(repo, root, max_file_bytes))
-    }
-
     /// Pure-Rust CAS Merkle + ledger workspace store (`D6Workspace`) for `project`
     /// with workspaces under `root`.
     pub fn d6(project: impl Into<String>, root: impl AsRef<Path>, options: D6StoreOptions) -> Self {
@@ -282,76 +298,42 @@ impl LocalWorkspaceStore {
         if let Some(policy) = options.l1_policy {
             store = store.with_l1_policy(policy);
         }
-        Self::D6(store)
+        Self(store)
     }
 
-    /// Checkpoint file size cap in bytes across whichever backend this store wraps.
+    /// Checkpoint file size cap in bytes.
     pub const fn max_file_bytes(&self) -> u64 {
-        match self {
-            Self::D6(d6) => d6.max_file_bytes(),
-            Self::Git(git) => git.max_file_bytes(),
-        }
+        self.0.max_file_bytes()
     }
 
-    /// Open `backend` over `repo`, workspaces under `root`, with checkpoint
-    /// file size cap `max_file_bytes`. Native `d6` requires CAS + ledger
-    /// configuration via [`Self::d6`].
-    pub fn open(
-        backend: WorkspaceBackend,
-        repo: impl AsRef<Path>,
-        root: impl AsRef<Path>,
-        max_file_bytes: u64,
-    ) -> Result<Self, String> {
-        match backend {
-            WorkspaceBackend::Git => Ok(Self::git(repo, root, max_file_bytes)),
-            WorkspaceBackend::D6 => Err(
-                "workspace backend d6 requires CAS and RefLedger configuration (use \
-                 LocalWorkspaceStore::d6 or WorkspaceSettings)"
-                    .to_string(),
-            ),
-        }
+    /// Which backend this is ([`WorkspaceBackend::D6`]).
+    pub const fn backend(&self) -> WorkspaceBackend {
+        WorkspaceBackend::D6
     }
 
-    /// Which backend this is.
-    pub fn backend(&self) -> WorkspaceBackend {
-        match self {
-            Self::D6(_) => WorkspaceBackend::D6,
-            Self::Git(_) => WorkspaceBackend::Git,
-        }
-    }
-
-    /// Which backend this is: `"d6"` or `"git"`.
-    pub fn backend_name(&self) -> &'static str {
+    /// Canonical backend name (`"d6"`).
+    pub const fn backend_name(&self) -> &'static str {
         self.backend().name()
     }
 
-    /// Reserved L1 `tmpfs` bytes across mounted branches when backed by D6.
-    pub fn d6_l1_reserved_bytes(&self) -> Option<u64> {
-        match self {
-            Self::D6(store) => Some(store.l1_total_reserved_bytes()),
-            Self::Git(_) => None,
-        }
+    /// Reserved L1 `tmpfs` bytes across mounted branches.
+    pub fn d6_l1_reserved_bytes(&self) -> u64 {
+        self.0.l1_total_reserved_bytes()
     }
 
-    /// Borrow the underlying [`D6Workspace`] when backed by [`Self::D6`].
-    pub const fn d6_workspace(&self) -> Option<&D6Workspace<DynRefLedger>> {
-        match self {
-            Self::D6(store) => Some(store),
-            Self::Git(_) => None,
-        }
+    /// Borrow the underlying [`D6Workspace`].
+    pub const fn d6_workspace(&self) -> &D6Workspace<DynRefLedger> {
+        &self.0
     }
 
-    /// Claim this store's root for its backend ([`claim_root`]).
+    /// Claim this store's root for [`WorkspaceBackend::D6`] ([`claim_root`]).
     pub fn claim(&self) -> Result<(), String> {
         claim_root(self.root(), self.backend())
     }
 
     /// The resolved root workspaces live under.
     pub fn root(&self) -> &Path {
-        match self {
-            Self::D6(store) => store.root(),
-            Self::Git(store) => store.root(),
-        }
+        self.0.root()
     }
 
     /// Checkpoint the mounted `workspace` directory cleanly under `WorkspaceStore::commit`.
@@ -360,15 +342,12 @@ impl LocalWorkspaceStore {
         workspace: &WorkspaceId,
         message: &str,
     ) -> Result<Commit, WorkspaceError> {
-        self.inner().commit(workspace, message)
+        self.0.commit(workspace, message)
     }
 
     /// Discard the mounted `workspace` directory cleanly (and any L1 state).
     pub fn discard(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
-        match self {
-            Self::D6(store) => store.discard(workspace),
-            Self::Git(_) => self.inner().unmount(workspace),
-        }
+        self.0.discard(workspace)
     }
 
     /// [`WorkspaceStore::set_aside`], only while `ready` says the agent is
@@ -380,10 +359,7 @@ impl LocalWorkspaceStore {
         message: &str,
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<SetAside, WorkspaceError> {
-        match self {
-            Self::D6(store) => store.set_aside_when(branch, start, message, ready),
-            Self::Git(store) => store.set_aside_when(branch, start, message, ready),
-        }
+        self.0.set_aside_when(branch, start, message, ready)
     }
 
     /// Commit the workspace, asking `take_back` first, under the branch's
@@ -394,24 +370,18 @@ impl LocalWorkspaceStore {
         message: &str,
         take_back: &dyn Fn() -> Result<(), WorkspaceError>,
     ) -> Result<Commit, WorkspaceError> {
-        match self {
-            Self::D6(store) => store.commit_or_take_back(workspace, message, take_back),
-            Self::Git(store) => store.commit_or_take_back(workspace, message, take_back),
-        }
+        self.0.commit_or_take_back(workspace, message, take_back)
     }
 
     /// Persists worker workspace changes/HEAD into `refs/spawn/workers/<branch>/head`
-    /// and `target_refs` without modifying `refs/heads/*` (`#103`, `#110`).
+    /// and `target_refs`.
     pub fn pin_worker_head(
         &self,
         branch: &str,
         directory: Option<&Path>,
         target_refs: &[&str],
     ) -> Result<Option<CommitId>, WorkspaceError> {
-        match self {
-            Self::D6(store) => store.pin_worker_head(branch, directory, target_refs),
-            Self::Git(store) => store.pin_worker_head(branch, directory, target_refs),
-        }
+        self.0.pin_worker_head(branch, directory, target_refs)
     }
 
     /// Files `commit` changes against `base` that hold an unresolved conflict marker block.
@@ -420,49 +390,23 @@ impl LocalWorkspaceStore {
         base: &str,
         commit: &str,
     ) -> Result<Vec<String>, WorkspaceError> {
-        match self {
-            Self::D6(store) => store.conflict_markers(base, commit),
-            Self::Git(store) => store.conflict_markers(base, commit),
-        }
-    }
-
-    /// Unified patch turning `from` into `to` for Git-backed stores.
-    pub fn patch_between(&self, from: &str, to: &str) -> Result<String, WorkspaceError> {
-        match self {
-            Self::D6(_) => Err(WorkspaceError::Unavailable(
-                "D6 workspace does not render textual git patches".to_string(),
-            )),
-            Self::Git(store) => store.patch_between(from, to),
-        }
+        self.0.conflict_markers(base, commit)
     }
 
     /// Non-marker conflict `main` copies recorded for `branch`, if any.
     pub fn main_copies(&self, branch: &str) -> Option<(String, Vec<String>)> {
-        match self {
-            Self::D6(store) => store.main_copies(branch),
-            Self::Git(store) => store.main_copies(branch),
-        }
+        self.0.main_copies(branch)
     }
 
     /// Whether a merge of `main` into `branch` is waiting on conflict marker resolution.
     pub fn has_pending_merge(&self, branch: &str) -> bool {
-        match self {
-            Self::D6(store) => store.has_pending_merge(branch),
-            Self::Git(store) => store.has_pending_merge(branch),
-        }
-    }
-
-    fn inner(&self) -> &dyn WorkspaceStore {
-        match self {
-            Self::D6(store) => store,
-            Self::Git(store) => store,
-        }
+        self.0.has_pending_merge(branch)
     }
 }
 
 impl WorkspaceStore for LocalWorkspaceStore {
     fn project(&self) -> &str {
-        self.inner().project()
+        self.0.project()
     }
 
     fn ensure_branch(
@@ -470,11 +414,11 @@ impl WorkspaceStore for LocalWorkspaceStore {
         branch: &BranchName,
         from: Option<&str>,
     ) -> Result<Branch, WorkspaceError> {
-        self.inner().ensure_branch(branch, from)
+        self.0.ensure_branch(branch, from)
     }
 
     fn mount(&self, branch: &BranchName) -> Result<WorkspaceId, WorkspaceError> {
-        self.inner().mount(branch)
+        self.0.mount(branch)
     }
 
     fn mount_when(
@@ -482,19 +426,19 @@ impl WorkspaceStore for LocalWorkspaceStore {
         branch: &BranchName,
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<WorkspaceId, WorkspaceError> {
-        self.inner().mount_when(branch, ready)
+        self.0.mount_when(branch, ready)
     }
 
     fn canonical(&self, workspace: &WorkspaceId) -> WorkspaceId {
-        self.inner().canonical(workspace)
+        self.0.canonical(workspace)
     }
 
     fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError> {
-        self.inner().commit(workspace, message)
+        self.0.commit(workspace, message)
     }
 
     fn unmount(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
-        self.inner().unmount(workspace)
+        self.0.unmount(workspace)
     }
 
     fn unmount_when(
@@ -502,19 +446,19 @@ impl WorkspaceStore for LocalWorkspaceStore {
         workspace: &WorkspaceId,
         ready: &dyn Fn() -> Result<(), WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        self.inner().unmount_when(workspace, ready)
+        self.0.unmount_when(workspace, ready)
     }
 
     fn is_mounted(&self, workspace: &WorkspaceId) -> bool {
-        self.inner().is_mounted(workspace)
+        self.0.is_mounted(workspace)
     }
 
     fn merge_main_clean(&self, branch: &BranchName) -> Result<BaseMerge, WorkspaceError> {
-        self.inner().merge_main_clean(branch)
+        self.0.merge_main_clean(branch)
     }
 
     fn merge_base(&self, workspace: &WorkspaceId) -> Result<BaseMerge, WorkspaceError> {
-        self.inner().merge_base(workspace)
+        self.0.merge_base(workspace)
     }
 
     fn merge_base_when(
@@ -522,11 +466,11 @@ impl WorkspaceStore for LocalWorkspaceStore {
         workspace: &WorkspaceId,
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<BaseMerge, WorkspaceError> {
-        self.inner().merge_base_when(workspace, ready)
+        self.0.merge_base_when(workspace, ready)
     }
 
     fn hold(&self, workspace: &WorkspaceId) -> Option<Hold> {
-        self.inner().hold(workspace)
+        self.0.hold(workspace)
     }
 
     fn set_aside(
@@ -535,31 +479,25 @@ impl WorkspaceStore for LocalWorkspaceStore {
         start: Option<&str>,
         message: &str,
     ) -> Result<SetAside, WorkspaceError> {
-        self.inner().set_aside(branch, start, message)
+        self.0.set_aside(branch, start, message)
     }
 
     fn notices(&self, workspace: &WorkspaceId) -> Vec<String> {
-        self.inner().notices(workspace)
+        self.0.notices(workspace)
     }
 
     fn notices_told(&self, workspace: &WorkspaceId, notices: &[String]) {
-        self.inner().notices_told(workspace, notices);
+        self.0.notices_told(workspace, notices);
     }
 
     fn branch_head(&self, branch: &BranchName) -> Result<Option<CommitId>, WorkspaceError> {
-        self.inner().branch_head(branch)
-    }
-}
-
-impl From<GitWorkspace> for LocalWorkspaceStore {
-    fn from(store: GitWorkspace) -> Self {
-        Self::Git(store)
+        self.0.branch_head(branch)
     }
 }
 
 impl From<D6Workspace<DynRefLedger>> for LocalWorkspaceStore {
     fn from(store: D6Workspace<DynRefLedger>) -> Self {
-        Self::D6(store)
+        Self(store)
     }
 }
 
@@ -580,90 +518,82 @@ mod tests {
     }
 
     #[test]
-    fn backend_parse_and_default_is_git() {
-        for (backend, expected) in [(WorkspaceBackend::Git, "git"), (WorkspaceBackend::D6, "d6")] {
-            assert_eq!(backend.name(), expected);
-            assert_eq!(WorkspaceBackend::parse(expected), Some(backend));
-        }
-        assert_eq!(WorkspaceBackend::default(), WorkspaceBackend::Git);
-        for retired in ["auto", "cow", "overlay", "d6-shadow", "d6_shadow"] {
+    fn backend_parse_and_default_is_d6() {
+        assert_eq!(WorkspaceBackend::D6.name(), "d6");
+        assert_eq!(WorkspaceBackend::parse("d6"), Some(WorkspaceBackend::D6));
+        assert_eq!(WorkspaceBackend::default(), WorkspaceBackend::D6);
+        for retired in ["git", "auto", "cow", "overlay", "d6-shadow", "d6_shadow"] {
             assert_eq!(WorkspaceBackend::parse(retired), None, "{retired}");
         }
-        let dir = scratch_dir("auto");
-        assert_eq!(WorkspaceBackend::auto(&dir), WorkspaceBackend::Git);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn claim_root_refuses_incompatible_d6_and_git_mixes() {
+    fn claim_root_accepts_d6_and_refuses_retired_git_and_legacy_dirs_fail_closed() {
         let base = scratch_dir("claim");
 
-        // 1. Marked Git root refuses D6.
-        let git_root = base.join("git");
-        claim_root(&git_root, WorkspaceBackend::Git).expect("claim git");
-        assert_eq!(
-            root_backend(&git_root).expect("read"),
-            Some(WorkspaceBackend::Git)
-        );
-        let err = claim_root(&git_root, WorkspaceBackend::D6).expect_err("git vs d6 refused");
-        assert!(err.contains("cutover"), "{err}");
-
-        // 2. Unmarked legacy Git root reads as Git and refuses D6 without writing marker.
-        let legacy_git = base.join("legacy-git");
-        std::fs::create_dir_all(legacy_git.join("agent-1")).expect("agent dir");
-        assert_eq!(
-            root_backend(&legacy_git).expect("legacy"),
-            Some(WorkspaceBackend::Git)
-        );
-        assert!(claim_root(&legacy_git, WorkspaceBackend::D6).is_err());
-        assert!(!legacy_git.join(BACKEND_MARKER).exists());
-
-        // 2b. Unmarked legacy Git root holding only `.sources/` reads as Git; explicit d6 marker wins.
-        let legacy_sources = base.join("legacy-sources");
-        std::fs::create_dir_all(legacy_sources.join(".sources")).expect("mkdir .sources");
-        assert_eq!(
-            root_backend(&legacy_sources).expect("sources"),
-            Some(WorkspaceBackend::Git)
-        );
-        assert!(claim_root(&legacy_sources, WorkspaceBackend::D6).is_err());
-        let sources_marked_d6 = base.join("sources-marked-d6");
-        std::fs::create_dir_all(sources_marked_d6.join(".sources")).expect("mkdir .sources");
-        std::fs::write(sources_marked_d6.join(BACKEND_MARKER), "d6\n").expect("write d6 marker");
-        assert_eq!(
-            root_backend(&sources_marked_d6).expect("explicit d6 over .sources"),
-            Some(WorkspaceBackend::D6)
-        );
-
-        // 3. Pure D6 root (marked or unmarked .d6/) refuses Git.
+        // 1. Marked D6 root succeeds idempotently.
         let d6_root = base.join("d6");
         claim_root(&d6_root, WorkspaceBackend::D6).expect("claim d6");
-        assert!(claim_root(&d6_root, WorkspaceBackend::Git).is_err());
+        assert_eq!(
+            root_backend(&d6_root).expect("read"),
+            Some(WorkspaceBackend::D6)
+        );
+        claim_root(&d6_root, WorkspaceBackend::D6).expect("re-claim d6");
+
+        // 2. Unmarked D6 root holding `.d6/` reads as D6 and claims cleanly.
         let d6_unmarked = base.join("d6-unmarked");
         std::fs::create_dir_all(d6_unmarked.join(".d6")).expect("mkdir .d6");
         assert_eq!(
             root_backend(&d6_unmarked).expect("unmarked d6"),
             Some(WorkspaceBackend::D6)
         );
-        assert!(claim_root(&d6_unmarked, WorkspaceBackend::Git).is_err());
+        claim_root(&d6_unmarked, WorkspaceBackend::D6).expect("claim unmarked d6");
+        assert_eq!(
+            std::fs::read_to_string(d6_unmarked.join(BACKEND_MARKER)).expect("marker"),
+            "d6\n"
+        );
+
+        // 3. Unmarked legacy Git worktree directory containing `.git` without `.d6/` fails closed without writing marker.
+        let legacy_git = base.join("legacy-git");
+        std::fs::create_dir_all(legacy_git.join("agent-1")).expect("agent dir");
+        std::fs::write(legacy_git.join("agent-1/.git"), "gitdir: /nowhere\n").expect("gitfile");
+        let err = root_backend(&legacy_git)
+            .expect_err("unmarked legacy git worktree must fail closed")
+            .to_string();
+        assert!(err.contains("non-D6"), "{err}");
+        assert!(claim_root(&legacy_git, WorkspaceBackend::D6).is_err());
+        assert!(!legacy_git.join(BACKEND_MARKER).exists());
+
+        // 3b. Spawn control subdirectories without `.git` (judgings, owner-gates, nightly) are allowed on an unclaimed root.
+        let control_root = base.join("control-dirs");
+        for subdir in ["judgings", "owner-gates", "nightly"] {
+            std::fs::create_dir_all(control_root.join(subdir)).expect("mkdir control subdir");
+        }
+        assert_eq!(
+            root_backend(&control_root).expect("control subdirs allowed"),
+            None
+        );
+        claim_root(&control_root, WorkspaceBackend::D6).expect("claim control root");
+        assert_eq!(
+            root_backend(&control_root).expect("claimed control root"),
+            Some(WorkspaceBackend::D6)
+        );
 
         // 4. Retired and unknown markers fail closed.
-        for legacy_marker in ["cow", "overlay", "d6-shadow"] {
-            std::fs::write(
-                base.join("d6").join(BACKEND_MARKER),
-                format!("{legacy_marker}\n"),
-            )
-            .expect("write retired marker");
-            let err = root_backend(&base.join("d6"))
+        for legacy_marker in ["git", "cow", "overlay", "d6-shadow", "d6_shadow"] {
+            std::fs::write(d6_root.join(BACKEND_MARKER), format!("{legacy_marker}\n"))
+                .expect("write retired marker");
+            let err = root_backend(&d6_root)
                 .expect_err("retired marker must fail closed")
                 .to_string();
             assert!(
                 err.contains("retired") && err.contains(legacy_marker),
                 "{err}"
             );
+            assert!(claim_root(&d6_root, WorkspaceBackend::D6).is_err());
         }
-        std::fs::write(base.join("d6").join(BACKEND_MARKER), "zfs\n")
-            .expect("write unknown marker");
-        let unknown_err = root_backend(&base.join("d6"))
+        std::fs::write(d6_root.join(BACKEND_MARKER), "zfs\n").expect("write unknown marker");
+        let unknown_err = root_backend(&d6_root)
             .expect_err("unknown marker must fail closed")
             .to_string();
         assert!(
@@ -682,7 +612,7 @@ mod tests {
             (".overlay", "overlay"),
             (".d6-shadow", "d6-shadow"),
         ] {
-            // Alone: must fail closed and refuse claim_root without writing a marker.
+            // Alone: fails closed and refuses claim_root without writing marker.
             let alone = base.join(format!("alone-{backend_name}"));
             std::fs::create_dir_all(alone.join(dir_name)).expect("mkdir retired alone");
             let err = root_backend(&alone)
@@ -692,23 +622,10 @@ mod tests {
                 err.contains("retired") && err.contains(backend_name),
                 "{err}"
             );
-            assert!(claim_root(&alone, WorkspaceBackend::Git).is_err());
             assert!(claim_root(&alone, WorkspaceBackend::D6).is_err());
             assert!(!alone.join(BACKEND_MARKER).exists());
 
-            // With sibling plain workspace dir: must not fall back to Git.
-            let with_ws = base.join(format!("ws-{backend_name}"));
-            std::fs::create_dir_all(with_ws.join("agent-1")).expect("mkdir workspace");
-            std::fs::create_dir_all(with_ws.join(dir_name)).expect("mkdir retired with ws");
-            let err = root_backend(&with_ws)
-                .expect_err("retired dir with workspaces must fail closed")
-                .to_string();
-            assert!(
-                err.contains("retired") && err.contains(backend_name),
-                "{err}"
-            );
-
-            // With sibling `.d6`: must not fall back to D6 regardless of directory iteration order.
+            // With sibling `.d6`: must still fail closed rather than falling back to D6.
             let with_d6 = base.join(format!("d6-{backend_name}"));
             std::fs::create_dir_all(with_d6.join(".d6")).expect("mkdir .d6");
             std::fs::create_dir_all(with_d6.join(dir_name)).expect("mkdir retired with .d6");
@@ -720,28 +637,13 @@ mod tests {
                 "{err}"
             );
         }
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn open_requires_d6_options_and_never_falls_back_to_git() {
-        let base = scratch_dir("open");
-        let err = LocalWorkspaceStore::open(
-            WorkspaceBackend::D6,
-            base.join("r.git"),
-            &base,
-            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
-        )
-        .expect_err("requires options");
-        assert!(err.contains("d6"), "{err}");
-        let git = LocalWorkspaceStore::open(
-            WorkspaceBackend::Git,
-            base.join("r.git"),
-            &base,
-            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
-        )
-        .expect("open git");
-        assert_eq!(git.backend(), WorkspaceBackend::Git);
+        // `.sources/` mirrors external MissionSources and is still valid without `.d6/`.
+        let sources_only = base.join("sources-only");
+        std::fs::create_dir_all(sources_only.join(".sources")).expect("mkdir .sources");
+        assert_eq!(
+            root_backend(&sources_only).expect("sources-only root_backend"),
+            None
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

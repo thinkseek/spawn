@@ -209,7 +209,7 @@ export interface FleetHealth {
   storage: Storage | null;
   /** The newest database copy and bundle uploaded; null when not reported. */
   backups: Backups | null;
-  /** Active workspace backend (e.g. `d6-shadow`, `d6`, `git`); null when omitted. */
+  /** Active workspace backend (e.g. `d6`); null when omitted. */
   workspace_backend: string | null;
 }
 

@@ -315,13 +315,43 @@ fn land_as_the_integrator(mirror: &std::path::Path, source: &str, agent: &str, t
 /// pusher), so `spawn/<agent>` contains main again once pushed. Both
 /// landing shapes that are not the branch head itself: a commit without
 /// the large-file trailer, and a merge with a main that moved.
+fn add_large_trailer_head(mirror_path: &str, agent: &str) {
+    use crate::sources::test_git as git;
+    let reference = format!("refs/heads/{agent}");
+    let head = git(&["--git-dir", mirror_path, "rev-parse", &reference]).expect("rev-parse");
+    let message = format!("work\n\nSpawn-Large: {}", "a".repeat(64));
+    let named = git(&[
+        "--git-dir",
+        mirror_path,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit-tree",
+        &format!("{head}^{{tree}}"),
+        "-p",
+        &head,
+        "-m",
+        &message,
+    ])
+    .expect("a head with the trailer");
+    git(&[
+        "--git-dir",
+        mirror_path,
+        "update-ref",
+        &reference,
+        &named,
+        &head,
+    ])
+    .expect("move the branch");
+}
+
 #[test]
 fn a_landing_reaches_the_agents_pushed_branch_through_the_next_merge() {
     use crate::push::{Pushed, push_branch};
     use crate::sources::{ensure_mirror, test_git as git};
     use spawn_core::id::BranchName;
     use spawn_core::port::{BaseMerge, Commit, WorkspaceStore};
-    use spawn_host::GitWorkspace;
 
     // Removed when the test ends (kept when it fails).
     let base = spawn_host::Scratch::new("spawn-land-push");
@@ -336,7 +366,7 @@ fn a_landing_reaches_the_agents_pushed_branch_through_the_next_merge() {
     let root = base.join("host");
     let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
     let mirror_path = mirror.to_string_lossy().to_string();
-    let store = GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let store = d6_store_for_mirror(&root, &mirror, "land-push");
     let rev = |reference: &str| {
         git(&["--git-dir", &mirror_path, "rev-parse", reference]).expect("rev-parse")
     };
@@ -354,37 +384,12 @@ fn a_landing_reaches_the_agents_pushed_branch_through_the_next_merge() {
             store.commit(&workspace, "work").expect("commit"),
             Commit::Created(_)
         ));
+        sync_d6_branch_to_mirror(&store, &mirror, agent);
         if !main_moves {
             // A head an earlier version wrote, naming large files kept
             // outside git: the landing is a commit of its own, without
             // the trailer.
-            let head = rev(&format!("refs/heads/{agent}"));
-            let message = format!("work\n\nSpawn-Large: {}", "a".repeat(64));
-            let named = git(&[
-                "--git-dir",
-                &mirror_path,
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit-tree",
-                &format!("{head}^{{tree}}"),
-                "-p",
-                &head,
-                "-m",
-                &message,
-            ])
-            .expect("a head with the trailer");
-            let reference = format!("refs/heads/{agent}");
-            git(&[
-                "--git-dir",
-                &mirror_path,
-                "update-ref",
-                &reference,
-                &named,
-                &head,
-            ])
-            .expect("move the branch");
+            add_large_trailer_head(&mirror_path, agent);
         }
         assert_eq!(push_branch(&mirror, &source, agent), Pushed::Done);
         if main_moves {
@@ -405,12 +410,17 @@ fn a_landing_reaches_the_agents_pushed_branch_through_the_next_merge() {
             agent_head,
             "the integrator moves no ref of the agent"
         );
+        if !main_moves {
+            sync_d6_branch_to_mirror(&store, &mirror, agent);
+        }
+        sync_mirror_main_to_d6(&store, &mirror);
 
         // The Bridge's next merge of main is a new commit, and once
         // pushed the agent's branch on the source holds the landing.
         let BaseMerge::Merged { commit, .. } = store.merge_base(&workspace).expect("merge") else {
             panic!("the landing is new to the branch");
         };
+        sync_d6_branch_to_mirror(&store, &mirror, agent);
         assert_eq!(push_branch(&mirror, &source, agent), Pushed::Done);
         let pushed_now = source_rev(&format!("refs/heads/spawn/{agent}"));
         assert_eq!(pushed_now, commit.as_str());
@@ -427,6 +437,262 @@ fn a_landing_reaches_the_agents_pushed_branch_through_the_next_merge() {
     }
 }
 
+#[derive(Default)]
+pub(super) struct TestBorderLedger(spawn_host::InMemoryRefLedger);
+
+impl spawn_host::RefLedger for TestBorderLedger {
+    fn record_snapshot(
+        &self,
+        id: &spawn_cas::Digest,
+        git_oid: &spawn_cas::GitOid,
+        tree: &spawn_cas::Digest,
+        parents: &[spawn_cas::Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<spawn_cas::Digest, spawn_host::D6StoreError> {
+        self.0
+            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn get_snapshot(
+        &self,
+        id: &spawn_cas::Digest,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+        self.0.get_snapshot(id)
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &spawn_cas::GitOid,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+        self.0.get_snapshot_by_oid(git_oid)
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: spawn_host::D6RefKind,
+        expected: Option<&spawn_cas::Digest>,
+        new_snapshot: &spawn_cas::Digest,
+        reason: &str,
+    ) -> Result<u64, spawn_host::D6StoreError> {
+        self.0
+            .cas_ref(project, name, kind, expected, new_snapshot, reason)
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&spawn_cas::Digest>,
+        new_snapshot: &spawn_cas::Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, spawn_host::D6StoreError> {
+        let tid = expected_base.map(|_| task_id.unwrap_or(1));
+        self.0
+            .land_main_ref(project, name, expected_base, new_snapshot, tid, reason)
+    }
+
+    fn list_refs(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
+        self.0.list_refs(project)
+    }
+}
+
+pub(super) type TestD6Store = spawn_host::D6Workspace<TestBorderLedger>;
+
+pub(super) fn d6_store_for_mirror(
+    root: &std::path::Path,
+    mirror: &std::path::Path,
+    project: &str,
+) -> TestD6Store {
+    std::fs::create_dir_all(root).expect("create workspace root");
+    let cas = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(root.join(".d6/cas")).expect("open cas"),
+    );
+    let ledger = std::sync::Arc::new(TestBorderLedger::default());
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_repo(&cas, ledger.as_ref(), project, mirror, "seed from mirror")
+        .expect("import bare repo");
+    spawn_host::D6Workspace::new(
+        project,
+        root,
+        cas,
+        ledger,
+        spawn_host::DEFAULT_MAX_FILE_BYTES,
+    )
+}
+
+pub(super) fn sync_d6_branch_to_mirror(store: &TestD6Store, mirror: &std::path::Path, agent: &str) {
+    let snap = store
+        .branch_snapshot(agent)
+        .expect("branch snap")
+        .expect("branch present in D6");
+    spawn_host::GitBorderAdapter::new()
+        .export_refs(
+            store.store(),
+            Some(store.ledger().as_ref()),
+            mirror,
+            &[spawn_host::BorderRefTarget {
+                git_ref: format!("refs/heads/{agent}"),
+                snapshot: snap.id,
+            }],
+        )
+        .expect("export branch to mirror");
+}
+
+fn build_mirror_commit_tree(
+    cas: &spawn_host::CasMerkleStore,
+    mirror_s: &str,
+    hex: &str,
+) -> spawn_cas::Digest {
+    let ls_out = crate::sources::controller_git()
+        .args(["--git-dir", mirror_s, "ls-tree", "-r", "-z", hex])
+        .output()
+        .expect("ls-tree");
+    assert!(ls_out.status.success(), "ls-tree {hex} failed");
+    let mut mutations = Vec::new();
+    for rec in ls_out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = rec
+            .iter()
+            .position(|&b| b == b'\t')
+            .expect("tab in ls-tree");
+        let meta = std::str::from_utf8(&rec[..tab]).expect("utf8 ls-tree meta");
+        let path_bytes = &rec[tab + 1..];
+        let parts: Vec<&str> = meta.split(' ').collect();
+        assert_eq!(parts.len(), 3, "unexpected ls-tree meta {meta:?}");
+        let (mode, blob_hex) = (parts[0], parts[2]);
+        let blob_out = crate::sources::controller_git()
+            .args(["--git-dir", mirror_s, "cat-file", "blob", blob_hex])
+            .output()
+            .expect("cat-file blob");
+        assert!(blob_out.status.success(), "cat-file blob {blob_hex} failed");
+        let (digest, size) = cas.put_bytes_blob(&blob_out.stdout).expect("put blob");
+        let kind = match mode {
+            "100755" => spawn_cas::TreeEntryKind::Executable,
+            "120000" => spawn_cas::TreeEntryKind::Symlink,
+            _ => spawn_cas::TreeEntryKind::File,
+        };
+        let segments: Vec<Vec<u8>> = path_bytes
+            .split(|&b| b == b'/')
+            .map(<[u8]>::to_vec)
+            .collect();
+        mutations.push(spawn_cas::TreeMutation::Upsert {
+            path: segments,
+            kind,
+            id: digest.as_bytes(),
+            size,
+        });
+    }
+    cas.apply_mutations(&spawn_cas::empty_tree_digest(), &mutations)
+        .expect("apply_mutations")
+}
+
+fn import_mirror_commit_to_d6(store: &TestD6Store, mirror_s: &str, hex: &str) -> spawn_cas::Digest {
+    use spawn_host::RefLedger as _;
+
+    let oid = spawn_cas::GitOid::parse_hex(hex).expect("parse commit oid");
+    if let Some(existing) = store
+        .ledger()
+        .get_snapshot_by_oid(&oid)
+        .expect("lookup snapshot")
+    {
+        return existing.id;
+    }
+
+    let out = crate::sources::controller_git()
+        .args(["--git-dir", mirror_s, "cat-file", "commit", hex])
+        .output()
+        .expect("cat-file commit");
+    assert!(out.status.success(), "cat-file commit {hex} failed");
+    let raw = out.stdout;
+    let first_nl = raw.iter().position(|&b| b == b'\n').expect("tree header");
+    assert!(
+        raw[..first_nl].starts_with(b"tree "),
+        "expected tree header"
+    );
+    let mut pos = first_nl + 1;
+    let mut parent_oids = Vec::new();
+    let mut parents = Vec::new();
+    while let Some(rel) = raw[pos..].iter().position(|&b| b == b'\n') {
+        let line = &raw[pos..pos + rel];
+        if let Some(p_bytes) = line.strip_prefix(b"parent ") {
+            let p_hex = std::str::from_utf8(p_bytes).expect("utf8 parent oid");
+            let p_oid = spawn_cas::GitOid::parse_hex(p_hex).expect("parse parent oid");
+            let p_snap = store
+                .ledger()
+                .get_snapshot_by_oid(&p_oid)
+                .expect("lookup parent snapshot")
+                .expect("parent snapshot must already be recorded");
+            parent_oids.push(p_oid);
+            parents.push(p_snap.id);
+            pos += rel + 1;
+        } else {
+            break;
+        }
+    }
+    let commit_body = raw[pos..].to_vec();
+
+    let cas = store.store();
+    let tree = build_mirror_commit_tree(cas, mirror_s, hex);
+    let snap = spawn_cas::Snapshot {
+        tree: tree.clone(),
+        parents: parents.clone(),
+        commit_body,
+    };
+    let snap_id = cas.cas().put_merkle_snapshot(&snap).expect("put snapshot");
+    let projected = cas
+        .project_snapshot_oid(&snap, &parent_oids)
+        .expect("project snapshot oid");
+    assert_eq!(projected, oid, "projected oid mismatch for {hex}");
+    cas.cas().sync_store().expect("sync store");
+    store
+        .ledger()
+        .record_snapshot(
+            &snap_id,
+            &oid,
+            &tree,
+            &parents,
+            store.project_name(),
+            1_700_000_000_000,
+        )
+        .expect("record snapshot")
+}
+
+pub(super) fn sync_mirror_main_to_d6(store: &TestD6Store, mirror: &std::path::Path) {
+    let mirror_s = mirror.to_string_lossy();
+    let rev_list = crate::sources::test_git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-list",
+        "--topo-order",
+        "--reverse",
+        "refs/heads/main",
+    ])
+    .expect("rev-list main");
+    let mut tip = None;
+    for hex in rev_list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        tip = Some(import_mirror_commit_to_d6(store, &mirror_s, hex));
+    }
+    if let Some(new_main) = tip {
+        let prev_main = store.main_snapshot().expect("main").map(|s| s.id);
+        if prev_main.as_ref() != Some(&new_main) {
+            store
+                .land_main_snapshot(
+                    prev_main.as_ref(),
+                    &new_main,
+                    prev_main.as_ref().map(|_| 1),
+                    "sync mirror main to d6",
+                )
+                .expect("land mirror main");
+        }
+    }
+}
+
 /// A source with `README.md` and `notes.txt` on main, its mirror under a
 /// host root, and that host's store: `(base, source, root, mirror, store)`.
 fn world(
@@ -436,7 +702,7 @@ fn world(
     String,
     std::path::PathBuf,
     std::path::PathBuf,
-    spawn_host::GitWorkspace,
+    TestD6Store,
 ) {
     use crate::sources::{ensure_mirror, test_git as git};
     let base = std::env::temp_dir().join(format!("spawn-{tag}-{}", std::process::id()));
@@ -452,7 +718,7 @@ fn world(
     git(&["clone", "-q", "--bare", &seed_path, &source]).expect("bare source");
     let root = base.join("host");
     let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
-    let store = spawn_host::GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
+    let store = d6_store_for_mirror(&root, &mirror, tag);
     (base, source, root, mirror, store)
 }
 
@@ -490,7 +756,7 @@ fn fastrand_name() -> String {
 /// An agent's branch with one checkpoint by `work`, mounted, and pushed
 /// as `spawn/<agent>`: its workspace.
 fn agent_with_work(
-    store: &spawn_host::GitWorkspace,
+    store: &TestD6Store,
     mirror: &std::path::Path,
     source: &str,
     agent: &str,
@@ -507,6 +773,7 @@ fn agent_with_work(
         store.commit(&workspace, "work").expect("commit"),
         Commit::Created(_)
     ));
+    sync_d6_branch_to_mirror(store, mirror, agent);
     assert_eq!(push_branch(mirror, source, agent), Pushed::Done);
     workspace
 }
@@ -556,6 +823,7 @@ fn a_conflict_verdict_leaves_markers_the_resolution_merges_main_and_lands() {
     let main = main_moves(&base, &source, &mirror, |clone| {
         std::fs::write(clone.join("README.md"), "one\nTWO on main\nthree\n").expect("write");
     });
+    sync_mirror_main_to_d6(&store, &mirror);
     assert_eq!(judged(&mirror, &source, agent), None, "a conflict verdict");
 
     // The verdict's merge, before the note is written.
@@ -591,6 +859,7 @@ fn a_conflict_verdict_leaves_markers_the_resolution_merges_main_and_lands() {
         store.commit(&workspace, "markers").expect("commit"),
         Commit::Created(_)
     ));
+    sync_d6_branch_to_mirror(&store, &mirror, agent);
     assert_eq!(push_branch(&mirror, &source, agent), Pushed::Done);
     let head = git(&[
         "--git-dir",
@@ -614,6 +883,7 @@ fn a_conflict_verdict_leaves_markers_the_resolution_merges_main_and_lands() {
     let Commit::Created(resolved) = store.commit(&workspace, "resolved").expect("commit") else {
         panic!("the resolution is a commit");
     };
+    sync_d6_branch_to_mirror(&store, &mirror, agent);
     assert_eq!(
         git(&[
             "--git-dir",
@@ -691,6 +961,7 @@ fn a_conflict_without_markers_is_explained_and_resolvable_without_git() {
         std::fs::write(clone.join("notes.txt"), "notes, revised\n").expect("write");
         std::fs::remove_file(clone.join("README.md")).expect("delete");
     });
+    sync_mirror_main_to_d6(&store, &mirror);
     assert_eq!(judged(&mirror, &source, agent), None, "a conflict verdict");
 
     let merge = into_workspace(&store, &mirror, &root, agent);
@@ -729,6 +1000,7 @@ fn a_conflict_without_markers_is_explained_and_resolvable_without_git() {
         store.commit(&workspace, "resolved").expect("commit"),
         Commit::Created(_)
     ));
+    sync_d6_branch_to_mirror(&store, &mirror, agent);
     assert_eq!(push_branch(&mirror, &source, agent), Pushed::Done);
     assert!(
         judged(&mirror, &source, agent).is_some(),
@@ -765,8 +1037,10 @@ fn a_delivery_to_a_stale_branch_merges_main_first() {
         std::fs::write(clone.join("README.md"), "one\nTWO on main\nthree\n").expect("write");
         std::fs::write(clone.join("added.txt"), "from main\n").expect("write");
     });
+    sync_mirror_main_to_d6(&store, &mirror);
 
     let merge = into_workspace(&store, &mirror, &root, "agent_clean");
+    sync_d6_branch_to_mirror(&store, &mirror, "agent_clean");
     let Merge::Merged { commit, files } = &merge else {
         panic!("a clean merge: {merge:?}");
     };
@@ -2312,10 +2586,10 @@ fn own_commits_under_forced_signing() {
     );
 
     let mirror = format!("{seed_path}/.git");
-    let store = spawn_host::GitWorkspace::new(
-        &mirror,
-        base.join("work"),
-        spawn_host::DEFAULT_MAX_FILE_BYTES,
+    let store = d6_store_for_mirror(
+        &base.join("work"),
+        std::path::Path::new(&mirror),
+        "signed-commits",
     );
     let branch = spawn_core::id::BranchName::new("agent_signed").expect("valid branch");
     store.ensure_branch(&branch, None).expect("branch");
@@ -2330,6 +2604,7 @@ fn own_commits_under_forced_signing() {
         panic!("a change");
     };
     store.unmount(&workspace).expect("unmount");
+    sync_d6_branch_to_mirror(&store, std::path::Path::new(&mirror), branch.as_str());
     let message = "Work (task 7)\n\nThe work.\n\nSpawn-Task: 7\n";
     let landing = super::landing_candidate(&mirror, &main, checkpoint.as_str(), message)
         .expect("a landing")
@@ -3007,7 +3282,7 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
         spawn_host::DEFAULT_MAX_FILE_BYTES,
     );
     let local = LocalWorkspaceStore::d6("d6-judge-proj", &root, opts);
-    let d6 = local.d6_workspace().expect("d6");
+    let d6 = local.d6_workspace();
     let d6_ledger = d6.ledger();
 
     // Seed main at m1 with `.gitattributes` lowering marker threshold in `custom/` and clean file.
@@ -3088,8 +3363,13 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
             .expect("tree id"),
         main_tree.to_string()
     );
-    let markers = super::Judge::store_conflict_markers(&local, &main_oid, &marked_oid)
-        .expect("conflict markers");
+    let markers = super::Judge::store_conflict_markers(
+        &local,
+        &nonexistent_mirror.to_string_lossy(),
+        &main_oid,
+        &marked_oid,
+    )
+    .expect("conflict markers");
     assert_eq!(markers, vec!["custom/code.c".to_string()]);
 
     // Resolve markers in small clean commit and test D6 patch length + landing candidate.
@@ -3103,12 +3383,22 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
     };
     let clean_oid = clean_commit.as_str().to_string();
     assert!(
-        super::Judge::store_conflict_markers(&local, &main_oid, &clean_oid)
-            .expect("no markers")
-            .is_empty()
+        super::Judge::store_conflict_markers(
+            &local,
+            &nonexistent_mirror.to_string_lossy(),
+            &main_oid,
+            &clean_oid
+        )
+        .expect("no markers")
+        .is_empty()
     );
-    let small_len =
-        super::Judge::store_patch_len(&local, &main_oid, &clean_oid).expect("small patch");
+    let small_len = super::Judge::store_patch_len(
+        &local,
+        &nonexistent_mirror.to_string_lossy(),
+        &main_oid,
+        &clean_oid,
+    )
+    .expect("small patch");
     assert!(
         small_len > 0 && small_len < super::MAX_PATCH_BYTES,
         "{small_len}"
@@ -3135,11 +3425,213 @@ fn d6_judge_inspects_pending_merge_conflict_markers_and_patch_without_git_mirror
     let Commit::Created(big_commit) = local.commit(&ws, "oversized").expect("commit big") else {
         panic!("expected Created");
     };
-    let big_len =
-        super::Judge::store_patch_len(&local, &main_oid, big_commit.as_str()).expect("big patch");
+    let big_len = super::Judge::store_patch_len(
+        &local,
+        &nonexistent_mirror.to_string_lossy(),
+        &main_oid,
+        big_commit.as_str(),
+    )
+    .expect("big patch");
     assert!(big_len > super::MAX_PATCH_BYTES, "{big_len}");
     assert!(!nonexistent_mirror.exists());
 
     local.unmount(&ws).expect("unmount");
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn integrate_d6_ledger_outage_fails_closed_instead_of_falling_back_to_git() {
+    use spawn_host::{
+        CasMerkleStore, D6StoreError, DynRefLedger, LedgerRef, LedgerSnapshot, LocalWorkspaceStore,
+        RefLedger, workspace::D6StoreOptions,
+    };
+
+    struct FaultyRefLedger;
+
+    impl RefLedger for FaultyRefLedger {
+        fn record_snapshot(
+            &self,
+            _: &spawn_cas::Digest,
+            _: &spawn_cas::GitOid,
+            _: &spawn_cas::Digest,
+            _: &[spawn_cas::Digest],
+            _: &str,
+            _: i64,
+        ) -> Result<spawn_cas::Digest, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+
+        fn get_snapshot(
+            &self,
+            _: &spawn_cas::Digest,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            _: &spawn_cas::GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+
+        fn cas_ref(
+            &self,
+            _: &str,
+            _: &str,
+            _: spawn_host::D6RefKind,
+            _: Option<&spawn_cas::Digest>,
+            _: &spawn_cas::Digest,
+            _: &str,
+        ) -> Result<u64, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+
+        fn land_main_ref(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&spawn_cas::Digest>,
+            _: &spawn_cas::Digest,
+            _: Option<i64>,
+            _: &str,
+        ) -> Result<u64, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+
+        fn list_refs(&self, _: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            Err(D6StoreError::Ledger("injected ledger outage".to_string()))
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "spawn-int-d6-outage-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mirror_s = tmp.join("mirror.git").to_string_lossy().into_owned();
+    let main_oid = "11".repeat(20);
+    let faulty_root = tmp.join("faulty-root");
+    let faulty_cas = std::sync::Arc::new(
+        CasMerkleStore::open(faulty_root.join(".d6/cas")).expect("open faulty cas"),
+    );
+    let faulty_ledger: DynRefLedger = std::sync::Arc::new(FaultyRefLedger);
+    let faulty_repo = LocalWorkspaceStore::d6(
+        &mirror_s,
+        &faulty_root,
+        D6StoreOptions::new(
+            faulty_cas,
+            faulty_ledger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+    let err = super::Judge::lookup_d6_snapshot(faulty_repo.d6_workspace(), &main_oid)
+        .err()
+        .expect("lookup must fail closed");
+    assert!(err.contains("injected ledger outage"), "{err}");
+
+    for res in [
+        super::Judge::store_tree_id(&faulty_repo, &mirror_s, &main_oid).map(|_| ()),
+        super::Judge::store_conflict_markers(&faulty_repo, &mirror_s, &main_oid, &main_oid)
+            .map(|_| ()),
+        super::Judge::store_patch_len(&faulty_repo, &mirror_s, &main_oid, &main_oid).map(|_| ()),
+    ] {
+        let e = res.expect_err("must propagate ledger outage instead of using mirror git");
+        assert!(e.contains("injected ledger outage"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn integrate_d6_corrupt_cas_tree_fails_closed_and_absent_oid_returns_not_in_d6() {
+    use spawn_host::{
+        CasMerkleStore, DynRefLedger, LocalWorkspaceStore, RefLedger, workspace::D6StoreOptions,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "spawn-int-d6-corrupt-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mirror_s = tmp.join("mirror.git").to_string_lossy().into_owned();
+    let corrupt_root = tmp.join("corrupt-root");
+    let corrupt_cas = std::sync::Arc::new(
+        CasMerkleStore::open(corrupt_root.join(".d6/cas")).expect("open corrupt cas"),
+    );
+    let mem_concrete = std::sync::Arc::new(TestBorderLedger::default());
+    let (seed_blob, seed_size) = corrupt_cas.put_bytes_blob(b"seed\n").expect("seed blob");
+    let seed_tree = corrupt_cas
+        .put_tree_cached(
+            &spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+                b"seed.txt".to_vec(),
+                &seed_blob,
+                seed_size,
+            )])
+            .expect("seed tree"),
+        )
+        .expect("put seed tree");
+    let seed_body =
+        spawn_host::format_commit_body("t <t@t> 1000 +0000", "t <t@t> 1000 +0000", "seed\n");
+    let main_pub = corrupt_cas
+        .publish_snapshot(
+            mem_concrete.as_ref(),
+            &spawn_host::PublishRequest {
+                project: &mirror_s,
+                ref_name: "main",
+                kind: spawn_host::D6RefKind::Main,
+                expected_ref: None,
+                tree: &seed_tree,
+                parents: &[],
+                commit_body: &seed_body,
+                created_at_ms: 1_700_000_000_000,
+                reason: "test:seed",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish seed main");
+    let seeded_main_oid = main_pub.git_oid.to_hex();
+    let bogus_tree =
+        spawn_cas::Digest::parse(&format!("sha256:{}", "ff".repeat(32))).expect("bogus digest");
+    let bad_git_oid = spawn_cas::GitOid::parse_hex(&"de".repeat(20)).expect("bad oid");
+    let bad_snap_id =
+        spawn_cas::Digest::parse(&format!("sha256:{}", "ee".repeat(32))).expect("bad snap digest");
+    mem_concrete
+        .record_snapshot(
+            &bad_snap_id,
+            &bad_git_oid,
+            &bogus_tree,
+            std::slice::from_ref(&main_pub.snapshot),
+            &mirror_s,
+            1_700_000_001_000,
+        )
+        .expect("record missing-tree snap");
+    let corrupt_repo = LocalWorkspaceStore::d6(
+        &mirror_s,
+        &corrupt_root,
+        D6StoreOptions::new(
+            corrupt_cas,
+            mem_concrete as DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+    let bad_hex = bad_git_oid.to_hex();
+    let cm_err =
+        super::Judge::store_conflict_markers(&corrupt_repo, &mirror_s, &seeded_main_oid, &bad_hex)
+            .expect_err("corrupt/missing D6 tree must fail closed in conflict_markers");
+    assert!(!cm_err.is_empty());
+    let pl_err =
+        super::Judge::store_patch_len(&corrupt_repo, &mirror_s, &seeded_main_oid, &bad_hex)
+            .expect_err("corrupt/missing D6 tree must fail closed in patch_len");
+    assert!(!pl_err.is_empty());
+
+    // Absent OID cleanly returns NotInD6 and allows non-D6 fallback.
+    let absent_oid = "ab".repeat(20);
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(corrupt_repo.d6_workspace(), &absent_oid)
+            .expect("absent oid lookup succeeds as NotInD6"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -12,11 +12,11 @@ file whole. Measured on this host (git 2.56, btrfs):
 | Case | Cost per checkpoint |
 | --- | --- |
 | This repository's tree (5.8k files, ignored build output), index rebuilt for every checkpoint | 7–25 ms |
-| Same, index kept between checkpoints (what the Bridge does) | 2–3 ms |
+| Same, index kept between checkpoints (historical Git workspace baseline) | 2–3 ms |
 | A 200 MiB binary committed to git, with 1 MiB rewritten between checkpoints | **3.1 s** on the Bridge's loop, **+211 MiB** in the repository each time; repacking three versions still takes 622 MiB |
 
 So each kind of object goes where its shape fits, and a workspace file
-over a size cap stays out of git (below). The repeatable end-to-end benchmark
+over a size cap stays out of workspace checkpoints (below). The repeatable end-to-end benchmark
 for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
 
 ## Kinds of object
@@ -25,19 +25,22 @@ for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
 | --- | --- | --- | --- | --- | --- |
 | Facts | events, commands, missions, tasks, gate verdicts, landings | small rows, append-only | no branches: one truth, folded | PostgreSQL (`spawn_events` and folds) | yes |
 | Source text | code, docs, configs, scenarios, backlog | small text files | branch per agent; three-way merge with the source's `.gitattributes` rules (read from `main`) | git: the mission's source repository | yes |
-| Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | a branch is a git commit; fork is O(1) | the agent's git branch | yes |
-| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | as git merges binary files | git blobs up to `SPAWN_MAX_FILE_MB` (default 100); a larger file stays out of the checkpoint | yes, up to the cap |
+| Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | immutable D6 Merkle snapshot tracked by CAS ref; fork is O(1) | `.d6/cas` + PostgreSQL `spawn_refs` (`RefLedger`); exported at the Git border via `GitBorderAdapter` | yes |
+| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | content-addressed chunked CAS; binary merge across borders | D6 CAS chunks in `.d6/cas` (workspace capture capped at `SPAWN_MAX_FILE_MB`, default 100 MiB); Git border export streams raw blobs up to the fixed 100 MiB `spawn_cas::GIT_POINTER_THRESHOLD` (`<= 100 MiB`) and `spawn-pointer-v1` pointers strictly above it (`> 100 MiB`), regardless of `SPAWN_MAX_FILE_MB` | yes |
 | Streams | transcripts, engine output, gate logs | append-only, read in order | none | the transcript archive beside the workspaces (below); gate logs in `task.gated` records | yes, host-local |
 | Derived caches | `target/`, `node_modules/`, the kache store | rebuildable, large, hot | none; never authoritative | local to each host (kache may share a remote) | yes |
 | Secrets | `spawn.env`, test URLs, keys | tiny | none | never stored centrally | yes |
 
 ## Branching and merging
 
-A workspace snapshot is one git commit: its tree holds every file git would
-commit, each up to the size cap ("Files over the cap", below), except build
-output, `.spawn/` and the engine's own runtime files ("The engine's runtime
-files", below). The branch head alone is the whole workspace, so everything
-below is a git operation.
+A workspace snapshot is an immutable content-addressed D6 Merkle snapshot
+stored in `.d6/cas` and tracked in PostgreSQL `RefLedger` (`spawn_refs`,
+see [d6-cas-v1.md](d6-cas-v1.md)): its tree holds every workspace file up
+to the size cap ("Files over the cap", below), except build output,
+`.spawn/` and the engine's own runtime files ("The engine's runtime
+files", below). The snapshot digest alone represents the whole workspace;
+`.sources/` mirrors, gate bundles, and `main` landings cross the external
+Git border through `GitBorderAdapter`.
 
 Every git Spawn runs, the store's and the controller's, runs in the C
 locale (`LC_ALL=C`, no `LANGUAGE`; `spawn_host::git_command`). Spawn reads
@@ -49,50 +52,54 @@ given no forced `LC_ALL=C` override: its RPC protocol is JSON rather than
 translated prose, and forcing a locale on the server would reach every
 terminal pane.
 
-Spawn's own commits never sign, whatever the host's git configuration says:
-a checkpoint is `commit-tree`, which ignores `commit.gpgSign`, and a landing
-passes `--no-gpg-sign` (a test forces signing and makes both). A test's own
-git (a seed's `init`, `add` and `commit`) runs through
-`spawn_host::test_git_command` (feature `testing`), without the user's or
-the system's git configuration, so a host whose `~/.gitconfig` signs every
+Workspace checkpoints are pure-Rust D6 CAS snapshots (no `git` subprocess);
+external Git border exports (`GitBorderAdapter` and landings) never sign,
+whatever the host's git configuration says (`commit-tree` ignores
+`commit.gpgSign`, and a landing passes `--no-gpg-sign`; a test forces signing
+and makes both). A test's own git (a seed's `init`, `add` and `commit`) runs
+through `spawn_host::test_git_command` (feature `testing`), without the user's
+or the system's git configuration, so a host whose `~/.gitconfig` signs every
 commit with a key no agent holds cannot hang or fail a test.
 
-- **Checkpoint** (every tool call, turn end, exit): the Bridge commits the
-  tree against the kept index (a stat cache: only changed files are hashed).
-  Cost is proportional to what changed. The same tree is built for the
-  workspace a set-aside keeps and for a stale workspace's snapshot.
+- **Checkpoint** (every tool call, turn end, exit): `D6Workspace` scans the
+  working tree against the previous D6 Merkle snapshot (reusing unchanged blob
+  and tree digests via stat metadata) and advances the branch ref
+  transactionally in `RefLedger`. Cost is proportional to what changed. The same
+  Merkle snapshot is recorded for the workspace a set-aside keeps and for a
+  stale workspace's snapshot.
 - **A turn's checkpoint is part of the turn's end.** When the Bridge reads a
-  turn's end from the transcript, it commits the workspace and records the
+  turn's end from the transcript, it checkpoints the workspace and records the
   `artifact.committed` first, then the `turn.stopped` (or `turn.failed`),
-  in the same tick. A commit that fails holds the line back: the end is
-  recorded only once the commit works. A turn that changed nothing has no
-  new commit and no `artifact.committed`: its checkpoint is the branch head
+  in the same tick. A checkpoint that fails holds the line back: the end is
+  recorded only once the snapshot works. A turn that changed nothing has no
+  new snapshot and no `artifact.committed`: its checkpoint is the branch head
   as it stands (the agent's latest `artifact.committed`). So whoever reads a
   turn's end from the log, wherever it runs, also finds the checkpoint of
   what the turn wrote.
-- **Branch**: `refs/heads/<agent>`, moved by compare-and-swap on the old
-  commit. A checkpoint or merge removes git's own `<index>.lock` under the
-  branch's lock before it runs git on the index: one that is there was
-  left by a git that died mid-command, and would fail every later
-  checkpoint and merge of the branch.
+- **Branch**: tracked in PostgreSQL `RefLedger` (`spawn_refs` plus append-only
+  `refs.journal`) per `(project, branch)`, advanced by compare-and-swap
+  (`spawn_ref_cas`) on the expected snapshot digest (no per-branch git
+  `<index>.lock` files), and exported at the external Git border as
+  `spawn/<agent>`.
 - **Files the agent wrote** are opened by the controller one way only
   (`spawn_host::agent_files`): parents walked through held descriptors
   without following a symlink, the file `O_NOFOLLOW | O_NONBLOCK`, its stat
   from the descriptor, anything but a regular file refused, reads bounded.
   The pending-merge marker check and the task report and delivery marks
   (`.spawn/report.md`, `.spawn/deliveries/`) read and write that way.
-- **Fork from any commit**: a new branch at an existing commit. No data is
+- **Fork from any commit**: a new branch at an existing snapshot. No data is
   copied; sub-agents fork recursively.
   `start {from}` names another agent of the same mission source (its branch
-  head) or a full commit id in the mirror; anything else fails the start. An
-  agent whose branch exists keeps it (the tick report warns that `from` was
-  ignored). The start that creates a branch records where it began on
-  `execution.started` (`fork: {from, commit}`; `from` is `main` or the
+  head) or a full commit/snapshot id in the store; anything else fails the
+  start. An agent whose branch exists keeps it (the tick report warns that
+  `from` was ignored). The start that creates a branch records where it began
+  on `execution.started` (`fork: {from, commit}`; `from` is `main` or the
   start's `from`; only records from before the cross-host cut say
   `spawn/<agent>`).
-- **One host**: a branch lives in this host's mirror, and a start takes
-  nothing from the source but `main` (the owner's decision: Spawn runs on
-  one host).
+- **One host**: a branch lives in this host's D6 store (`.d6/cas` +
+  `RefLedger`, exported at the border through this host's `.sources/` mirror),
+  and a start takes nothing from the source but `main` (the owner's decision:
+  Spawn runs on one host).
 - **Published for landing**: every branch that moved (a checkpoint commit, a
   merge, a new branch) is pushed to the mission's source as `spawn/<agent>`
   without force (a rewritten branch is refused and warned, not overwritten),
@@ -120,12 +127,14 @@ commit with a key no agent holds cannot hang or fail a test.
   mounted, and never while a turn runs: nothing changes files under a
   working agent (two merges between turns, below, are not the Bridge's).
   When the source's `main` moved (the mirror's `main` is fetched at most
-  every 30 s for this), it is merged into the branch if, and only if, the
-  merge is clean (`merge-tree --attr-source=main`, so the rules come from
-  `main`, which only the gate moves; the integrator lands with the same
-  rules). The branch then moves by compare-and-swap to a merge commit
-  (parents: the head, `main`), recorded as `artifact.committed` with reason
-  `base_merged` and the files it changed, and the mount exports it. Any
+  every 30 s and imported into D6 for this), it is merged into the branch if,
+  and only if, the merge is clean (`spawn_host::merkle_merge::merge_snapshots`,
+  reading `.gitattributes` rules from `main`, which only the gate moves; the
+  integrator lands at the Git border with the same `main` rules via
+  `git merge-tree --attr-source=main`). The branch then moves by
+  compare-and-swap in `RefLedger` to a merge snapshot (parents: the head,
+  `main`), recorded as `artifact.committed` with reason `base_merged` and the
+  files it changed, and the mount materializes it. Any
   conflict leaves the branch as it is: the execution starts on it, and the
   conflict is recorded as `merge.conflicted {files, marked: false}` (keyed by
   the branch head and the files, so a retried start records it once) for the
@@ -193,7 +202,7 @@ commit with a key no agent holds cannot hang or fail a test.
   start's or resume's clean-only merge that finds the unmounted branch in
   conflict with a newer `main` rewrites an open record for that `main` (or
   removes it when markers would show the conflict), so the mount after it
-  restores the versions the conflict is with. A version git cannot read or
+  restores the versions the conflict is with. A version the store cannot read or
   a copy that cannot be written is a failure of the merge or the mount,
   never a file `main` does not have, and no record is written for it. An agent with no workspace on
   the integrator's host gets no merge, and its note says so.
@@ -227,15 +236,16 @@ commit with a key no agent holds cannot hang or fail a test.
   task) and writes nothing, so that pass records and pushes it (a
   checkpoint that landed on top meanwhile is set aside by a set-aside of
   its own, and that one is recorded). A merge pending its markers is set
-  aside with the work. A file the checkpoints leave out (over the cap, or
-  special: "Files over the cap") is in no commit, and nothing says which
-  task made it: a set-aside leaves it in a mounted directory where it is,
-  and the notice says such files stay. Only one at a path the start's tree
-  holds a file at makes way, because the two-tree move would refuse: a file
-  over the cap is moved, never deleted, to
+  aside with the work. A file over the cap ("Files over the cap") is in no
+  snapshot, and nothing says which task made it: a set-aside leaves it in a
+  mounted directory where it is, and the notice says such files stay. Only an
+  oversized file at a path the start's tree holds a file at makes way, because
+  the two-tree update would refuse: `D6Workspace::make_way_for_start` moves it,
+  never deleting it, to
   `.spawn/set-aside/<the commit that keeps the work>/<path>` (in the
-  workspace only, like any file over the cap), and a special file, which
-  holds nothing, is removed.
+  workspace only, like any file over the cap). Special files (FIFOs, sockets,
+  devices) fail closed during the workspace scan instead of being silently
+  skipped or deleted.
 - **A merge that loses the branch race**: when another writer moved the
   branch between the merge's directory update and its compare-and-swap,
   the directory follows the head that won by the same two-tree update
@@ -243,17 +253,17 @@ commit with a key no agent holds cannot hang or fail a test.
   the lost merge as edits. When that is refused (a file the two sides
   differ in changed in the workspace meanwhile) the workspace is marked
   **stale** (`<root>/.stale/<agent>`). It keeps its work: each checkpoint of
-  a stale workspace commits its tree to
-  `refs/spawn-stale/<agent>` (first parent the branch head, second the
-  snapshot before it), never to the branch, and answers `WorkspaceStale`;
-  merges of `main` are refused. A mount or an unmount commits that snapshot
-  before it replaces or removes the directory, and fails, changing nothing,
-  when it cannot. The Bridge ends an execution whose workspace answers
-  `WorkspaceStale` (its state is kept, so the unmount loses nothing) instead
-  of retrying; the next start mounts the branch head afresh. What the
-  snapshot holds is not merged back: a person or the supervisor takes what
-  they need from `refs/spawn-stale/<agent>` (it is never pushed or
-  landed).
+  a stale workspace publishes its snapshot to `wip/stale/<agent>` in
+  `RefLedger` (`D6RefKind::Wip`; first parent the branch head, second the
+  snapshot before it — replacing the retired git store's
+  `refs/spawn-stale/<agent>`), never to the branch, and answers
+  `WorkspaceStale`; merges of `main` are refused. A mount or an unmount
+  records that snapshot before it replaces or removes the directory, and
+  fails, changing nothing, when it cannot. The Bridge ends an execution whose
+  workspace answers `WorkspaceStale` (its state is kept, so the unmount loses
+  nothing) instead of retrying; the next start mounts the branch head afresh.
+  What the snapshot holds is not merged back: a person or the supervisor takes
+  what they need from `wip/stale/<agent>` (it is never pushed or landed).
 - **Ending an execution**: terminal killed, final checkpoint, workspace
   unmounted, then `execution.ended`. The kill comes first and returns only
   once the runner and every process it started have exited
@@ -348,7 +358,7 @@ commit with a key no agent holds cannot hang or fail a test.
   resolved working directory (every character but ASCII letters and digits
   replaced by `-`). So the workspace root is resolved through its symlinks
   once, where it is configured (`spawn_host::canonical_root`, from
-  spawn-cli's `workspace_root` and in `GitWorkspace::new`, the store that
+  spawn-cli's `workspace_root` and in `D6Workspace::new`, the store that
   mints workspace ids), and the mount, the pane's working directory, the
   workspace id, the runner's exit file (`.spawn/exit-<execution>`) and the
   transcript path all derive from that one id. A root reached through a
@@ -367,7 +377,7 @@ commit with a key no agent holds cannot hang or fail a test.
   resolves to the store's root), the Bridge reads every execution's
   workspace through it (so an execution started before the upgrade is
   followed where its engine writes, its transcript read at the first tick
-  after the restart), and the git store's path check accepts it for a
+  after the restart), and `D6Workspace::checked_path` accepts it for a
   checkpoint, a merge or an unmount.
 - **Landing**: text only, from what the agent published. The candidate is
   the source's `refs/heads/spawn/<agent>`, the branch the pusher publishes,
@@ -468,29 +478,29 @@ commit with a key no agent holds cannot hang or fail a test.
 ## Workspace backends
 
 Every workspace a process mounts (the default repository's, every mission's,
-the one-shot stores of a merge of main or a set-aside) runs on one backend,
-chosen once per workspace root by `SPAWN_WORKSPACE_BACKEND`. The backends sit
-behind one type, `spawn_host::LocalWorkspaceStore`, and pass the same shared
-`WorkspaceStore` contract (`spawn_core::contract::workspace_store`, run
-against each): `mount_when` and `unmount_when` ask the caller under the
-branch's lock, `is_mounted` and `hold` mean the same thing, and a set-aside
-follows one rule, step by step, in all three ("Work set aside" above: the
-start must be an ancestor; a mounted workspace's work is checkpointed first;
-a new commit with the start's tree goes on top; asked again with the same
-message, the same answer and nothing written; the branch moves by
-compare-and-swap). Every backend commits to the same git branches.
+the one-shot stores of a merge of main or a set-aside) runs on the single
+supported Pure-D6 backend (`d6`, validated by `SPAWN_WORKSPACE_BACKEND`).
+`D6Workspace` sits behind `spawn_host::LocalWorkspaceStore` and satisfies the
+shared `WorkspaceStore` contract (`spawn_core::contract::workspace_store`):
+`mount_when` and `unmount_when` ask the caller under the branch's lock,
+`is_mounted` and `hold` keep the same semantics, and a set-aside follows one
+rule, step by step ("Work set aside" above: the start must be an ancestor; a
+mounted workspace's work is checkpointed first; a new snapshot with the
+start's tree goes on top; asked again with the same message, the same answer
+and nothing written; the branch moves by compare-and-swap). Checkpoints,
+merges, and set-asides all advance immutable D6 Merkle snapshots in `.d6/cas`
+and transactional refs in `RefLedger` (`spawn_refs` + `refs.journal`),
+exported at the external Git border via `GitBorderAdapter`.
 
 | `SPAWN_WORKSPACE_BACKEND` | Backend | A workspace is | Where it fits |
 | --- | --- | --- | --- |
-| `git` (unset or empty) | Git | a git working copy (`GitWorkspace`) | the default |
-| `d6` | D6 (`docs/d6-cas-v1.md`) | opt-in content-addressed Merkle workspace (`D6Workspace`) backed by `.d6/cas`, optional bounded `tmpfs` L1, and PostgreSQL ref ledger (with `GitBorderAdapter` export) | isolated root / explicit cutover |
-| `auto` | follows `.spawn-workspace-backend` or existing `.d6/` / `.sources/` / workspace dirs, else `git` on clean roots | whichever backend owns the root (`git` or `d6`) | preserving existing roots |
+| `d6` (unset or empty) | D6 (`docs/d6-cas-v1.md`) | content-addressed Merkle workspace (`D6Workspace`) backed by `.d6/cas`, optional bounded `tmpfs` L1, and PostgreSQL `RefLedger` (with `GitBorderAdapter` export) | the default and only supported runtime backend |
 
-The choice is made in one place (`spawn_host::WorkspaceBackend::auto`), which the CLI uses as it is. Anything else in `SPAWN_WORKSPACE_BACKEND` (including retired `cow`, `overlay`, `d6-shadow`) is refused at start, naming the setting, never read as `git`. `spawn loop` says the backend it runs at start (`spawn loop: workspace backend git under <root> (SPAWN_WORKSPACE_BACKEND=git)`). `spawn mission show` gives it as `workspace_backend` (`configured`, `active`, `root`), or why the loop would refuse as `error`; it is read from the environment and the root's marker alone, and makes nothing (no root). With `auto` on a root no loop has claimed yet, `active` is `null`: it is decided at the first start.
+The choice is made in one place (`spawn_host::WorkspaceBackend::parse_strict`), which the CLI uses as it is. Anything else in `SPAWN_WORKSPACE_BACKEND` (including retired `git`, `auto`, `cow`, `overlay`, `d6-shadow`) is refused fail-closed at start, never falling back silently. `spawn loop` logs the active `d6` backend under `<root>`, and `spawn mission show` reports `workspace_backend` (`configured`, `active`, `root`), or `error` when startup would refuse; it reads only the environment and the root's marker without creating directories.
 
-**One backend per root.** The first process that runs workspaces on a root claims it: `<root>/.spawn-workspace-backend` names the backend, written beside and linked into place, so two racing processes see one winner. Every later process (`spawn loop`, `spawn tick`, a set-aside, a merge of main) asking for an incompatible backend is refused at start with nothing written; the refusal names the marker only when there is one. A root from before the marker is read by what it holds (`.d6/` is D6's, `.sources/` or a workspace directory Git's), and `auto` follows it: an existing root with workspaces (`owner-gates/`, `.transcripts/`, or `.sources/`, no marker) stays Git's under `auto`, as `spawn mission show` reports it, and is claimed as Git's at the first start. Retired markers (`cow`, `overlay`, `d6-shadow`) and unmarked legacy `.cow/`, `.overlay/`, or `.d6-shadow/` directories fail closed in `root_backend`. To change backends between `git` and `d6`, run the D6 cutover / rollback flow (`spawn storage cutover`) or start on a new `SPAWN_WORKSPACE_ROOT`.
+**One backend per root.** The first process that runs workspaces on a root claims it: `<root>/.spawn-workspace-backend` writes `d6`, linked atomically into place beside any `.d6/` store, and opening PostgreSQL-backed stores binds and checks `<cas>/.gc-fence`. Every later process (`spawn loop`, `spawn tick`, a set-aside, a merge of main) asking for a retired backend or opening a root with retired markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`), unmarked legacy directories (`.cow/`, `.overlay/`, `.d6-shadow/`), or unmarked legacy per-agent `.git` workspace checkouts refuses fail-closed at start with nothing written. To migrate a pre-Purge-1 `git` root, start on a fresh `SPAWN_WORKSPACE_ROOT` (preserving `.sources/` and `.transcripts/`) or run the two-step bridge through `5fc1aeaa` documented in [`docs/upgrading.md`](./upgrading.md), and use `spawn storage {reconcile,gc,verify-bundle}` for CAS/ledger recovery and backup verification.
 
-The size cap (`SPAWN_MAX_FILE_MB`, "Files over the cap" below) applies to both `git` and `d6` checkpoints.
+The size cap (`SPAWN_MAX_FILE_MB`, "Files over the cap" below) applies to `d6` checkpoints.
 
 ### Shared host build caches (`SPAWN_SHARED_BUILD_CACHES`, PR #180)
 
@@ -530,23 +540,38 @@ paths.
 ## Files over the cap
 
 - **The cap.** One file in a checkpoint is at most `SPAWN_MAX_FILE_MB` MiB
-  (default 100; anything but a positive number is the default). git stores
-  every version of a file whole, so the cap bounds what one checkpoint can
-  add to the repository; under it, a large or binary file is an ordinary
-  blob, kept across remounts and forks like any other.
-- **Over it.** The checkpoint leaves the file out (excluded from `git add`
-  before it is hashed, and from the index; one that grew past the cap
-  between the size check and `add` is taken out after) and goes on with
-  everything else: it never fails because of a large file. The file stays
-  in the workspace, on no branch, and is lost when the workspace is
-  unmounted. A file over the cap that `main` (or a pending merge's `main`)
-  holds as a blob came from the source and stays a blob: leaving it out
-  would delete it from `main` when the branch lands.
-- **Special files.** A FIFO, a socket or a device in the workspace is left
-  out of every checkpoint too, without a notice (`git add` refuses one at a
-  tracked path, which would fail every checkpoint while it is there).
+  (default 100; anything but a positive number is the default,
+  `spawn_host::workspace_rules::max_file_bytes`). The cap bounds what a single
+  workspace checkpoint ingests into `.d6/cas`: at or below the cap, a large
+  or binary file is an ordinary content-addressed blob in `.d6/cas`, kept
+  across remounts and forks like any other. Separately, at the external Git
+  border, `GitBorderAdapter` and Git OID projection switch from raw Git blobs
+  to `spawn-pointer-v1` pointers at the fixed format constant
+  `spawn_cas::GIT_POINTER_THRESHOLD` (`100 MiB`: raw blobs for `<= 100 MiB`,
+  `spawn-pointer-v1` pointers for `> 100 MiB`), regardless of
+  `SPAWN_MAX_FILE_MB` — the two thresholds coincide only at the 100 MiB
+  default (so raising `SPAWN_MAX_FILE_MB` above 100 still exports `> 100 MiB`
+  CAS blobs, as well as any `> 100 MiB` file retained from `main`, as
+  `spawn-pointer-v1` pointers at the border).
+- **Over it.** During a D6 checkpoint scan
+  (`D6Workspace::filter_oversized_collecting_meta`), any regular file whose
+  `symlink_metadata` size exceeds `max_file_bytes` is filtered out before blob
+  hashing and CAS ingestion, and the checkpoint proceeds with everything else:
+  it never fails because of a large file. The file stays in the workspace, on
+  no branch, and is lost when the workspace is unmounted. A file over the cap
+  that `main` (or a pending merge's `main`) already holds in its tree came
+  from the source and is retained: leaving it out would delete it from `main`
+  when the branch lands.
+- **Special files.** A FIFO, a socket, or a device in the scanned workspace
+  tree is never opened (the scanner inspects entries with `symlink_metadata`,
+  so an unread FIFO cannot block the loop) and fails the checkpoint closed
+  immediately (`CasMerkleStore::scan_workspace_tree_with_pending` returns
+  `D6StoreError::InvalidInput`, `"unexpected non-regular filesystem object"`;
+  verified in `crates/spawn-host/src/audit.rs`). (The retired pre-Purge-1 git
+  store instead excluded special files from `git add`.)
 - **The agent is told once.** The checkpoint records the files it left out
-  in `<root>/.oversized/<agent>` (NUL-separated: told or not, size, path);
+  in `<root>/.oversized/<agent>` (NUL-separated: told or not, size and
+  optional `sha256:` digest, path);
   `WorkspaceStore::notices` returns each one not yet told, changing
   nothing. The Bridge logs each notice as a tick warning and puts it before
   the next prompt it types for the session; once that typing is recorded it
@@ -554,12 +579,14 @@ paths.
   not in the Bridge's memory, so a restart between the checkpoint and the
   prompt loses no notice (at worst one is told twice). A file that drops under the cap
   is forgotten, and told of again if it grows past it again.
-- **Old checkpoints.** An earlier version kept files over 8 MiB in a chunk
-  store and named them with a `Spawn-Large: <hash>` trailer on the
-  checkpoint commit. This version has no chunk store, so a branch whose
-  head carries that trailer is refused at mount (`FilesOutsideGit`, naming
-  the trailer): its tree is not the whole workspace. The live fleet had no
-  such commits when the store was removed.
+- **Old checkpoints.** An earlier pre-D6 version kept files over 8 MiB in a
+  separate chunk store and named them with a `Spawn-Large: <hash>` trailer on
+  the checkpoint commit. Pure-D6 has no legacy `Spawn-Large` chunk store, so a
+  branch whose head carries that trailer is refused at mount
+  (`FilesOutsideGit`, naming the trailer, checked in
+  `D6Workspace::refuse_files_outside_d6`): its tree is not the whole
+  workspace. The live fleet had no such commits when the legacy store was
+  removed.
 
 ## The engine's runtime files
 
@@ -571,8 +598,9 @@ that took them landed them in `main` (Supply PA's `main` got
 `.claude/scheduled_tasks.lock` from `spawn checkpoint exec_212`, 5a386e2).
 
 - **The list** is the engine's own (`ENGINE_RUNTIME_FILES` in
-  `spawn_host::git`): the paths Claude Code (2.1.318) writes to a
-  checkout's `.git/info/exclude` under `# claude-code-runtime`, at any
+  `spawn_host::workspace_rules`, re-exported as
+  `spawn_host::ENGINE_RUNTIME_FILES`): the paths Claude Code (2.1.318) writes
+  to a checkout's `.git/info/exclude` under `# claude-code-runtime`, at any
   depth: `.claude/scheduled_tasks.lock`, `.claude/scheduled_tasks.json`,
   `.claude/routines/.state/`, `.claude/worktrees/`, `.claude/checkpoints/`,
   `.claude/mailbox/`, `.claude/agent-registry.json`,
@@ -585,23 +613,29 @@ that took them landed them in `main` (Supply PA's `main` got
   another file means a new entry. `.claude/scheduled_tasks.json` holds the
   engine's durable schedule (`CronCreate` with `durable`), so such a
   schedule lasts only as long as the workspace stays mounted.
-- **Never added.** Every staging (`git add -A`) excludes them by pathspec,
-  so no project rule decides it: a project with no `.gitignore` entry for
-  them, or one that re-includes one, commits none. Nothing is written into
-  the mirror or the workspace for it, so a workspace mounted before this
-  rule is covered at its next checkpoint, its kept index included (the
-  index's entries for them are reset from the checkpoint's parent, never
-  trusted). The rest of `.claude/` is the project's and is committed as
-  usual: `.claude/settings.json`, agents, commands, skills, and a file
-  that only looks like one (`.claude/worktrees.md`). The files stay in
+- **Never added.** Every D6 checkpoint scan
+  (`CasMerkleStore::scan_workspace_tree_with_pending`) filters them out in
+  Rust via `matches_engine_runtime` before consulting `.gitignore` or
+  `.git/info/exclude`, so no project ignore rule decides it: a project with
+  no `.gitignore` entry for them, or one that re-includes one, commits none.
+  After applying tree mutations,
+  `CasMerkleStore::verify_no_ignored_untracked_leaks_with_pending` verifies
+  fail-closed that no untracked `ENGINE_RUNTIME_FILES` entry entered the
+  candidate Merkle tree (`D6StoreError::IgnoredLeak`). Nothing is written
+  into the mirror or the workspace for this rule, and there is no Git index
+  to reset: each checkpoint derives the next Merkle tree directly from the
+  scanned workspace against the parent snapshot (`base_tree`), `main_tree`,
+  and any `pending_main_tree`. The rest of `.claude/` is the project's and is
+  committed as usual: `.claude/settings.json`, agents, commands, skills, and
+  a file that only looks like one (`.claude/worktrees.md`). The files stay in
   the workspace (the engine holds them) and go with it at the unmount.
 - **A runtime file the project tracks**, one the branch and `main` both
-  hold, is committed like any tracked file, as git treats a tracked file
-  that an ignore rule names: the engine's edits to it, and its deletion.
+  hold, is committed like any tracked file (just as a tracked file overrides
+  an ignore rule): the engine's edits to it, and its deletion.
   Spawn never removes one from `main`: the owner does (`git rm --cached`
   and an ignore rule, as for Supply PA, 37641e9). While a merge of `main`
-  waits on its markers, the branch counts with what that `main` changed
-  since the merge base, so a runtime file `main` added in the merge stays
+  waits on its markers, `scan_workspace_tree_with_pending` counts the branch
+  with `pending_main_tree`, so a runtime file `main` added in the merge stays
   and one it removed stays out.
 - **One only the branch holds** leaves the branch at its next checkpoint:
   one a checkpoint from before this rule committed (`main` never had it),
@@ -609,14 +643,17 @@ that took them landed them in `main` (Supply PA's `main` got
   nothing in `main` for it and does not conflict on it (the owner's
   removal against the engine's edits would be a modify/delete conflict).
   The engine's file stays in the workspace.
-- **Cost.** One more git call per checkpoint: a listing
-  (`ls-files --with-tree=<parent>`) that finds neither the parent nor the
-  index holding a runtime file, after which nothing else runs (the reset
-  and the rest run only when one is held, or a merge waits on markers);
-  and 16 exclude pathspecs on the staging and the size check. Measured on
-  this repository's tree (321 files, release build, the store's own
-  `commit`): 17–18 ms per checkpoint instead of 13–15 ms with nothing
-  changed, 21–22 ms instead of 17–18 ms with one file edited.
+- **Cost.** Under pure D6, runtime-file filtering runs entirely in-process
+  with zero `git` subprocesses: `matches_engine_runtime` checks each scanned
+  relative path in memory against the 11-entry `ENGINE_RUNTIME_FILES` slice
+  alongside the already-loaded `base_tree` / `main_tree` / `pending_main_tree`
+  maps, and unchanged clean trees skip the post-mutation leak scan via
+  `D6Workspace::is_verified_clean`. *(Historical pre-Purge-1 `5fc1aeaa` Git
+  workspace baseline, retired in Purge-1: the deleted git store ran an extra
+  `git ls-files --with-tree=<parent>` subprocess plus 16 exclude pathspecs,
+  measured on a 321-file tree at 17–18 ms vs 13–15 ms unchanged and 21–22 ms
+  vs 17–18 ms with one edit; see [storage-benchmark.md](storage-benchmark.md)
+  for D6 benchmarks.)*
 
 ## The transcript archive
 
@@ -1060,9 +1097,9 @@ supervisor's login may read it; only the owner writes it).
 | What an engine did | read by the Bridge from transcript and pane into the log | Yes: in the log |
 | Full transcript text | `~/.claude/projects/...` on the compute host, copied to `<root>/.transcripts/<agent>/` on each pass of the Bridge it grew and at execution ends; the last 14 days leave the host in the daily bundle below | From the archive, on the same host (restored before a resume when missing); from `bundles/` on another host |
 | Code: mission sources | bare repos (`missions/*.git`) or remote URLs | Remote URLs: yes |
-| Code: agents' work | per-agent branches in host-local mirrors (`ws/.sources/*.git`), pushed as `spawn/<agent>` to a source that is a directory on this host (a remote source receives none) | Yes for missions with a directory source; no for remote sources, scratch missions and the default repository |
+| Code: agents' work | immutable D6 Merkle snapshots in `<root>/.d6/cas` tracked by PostgreSQL `RefLedger` (`spawn_refs` + `refs.journal`), exported via `GitBorderAdapter` to host-local mirrors (`<root>/.sources/*.git`) and pushed as `spawn/<agent>` to a source that is a directory on this host (a remote source receives none) | Yes for missions with a directory source; no for remote sources, scratch missions and the default repository |
 | Work a task lands | the source's `spawn/<agent>`, fetched by the integrator into its mirror's `refs/spawn-integrate/<agent>`; judged only when it contains the agent's latest checkpoint (its `artifact.committed` in the event log) | Yes: the source holds it; nothing on the host that ran the agent is needed |
-| Large files in workspaces | git blobs on the agent's branch, up to `SPAWN_MAX_FILE_MB`; larger ones only in the workspace | Up to the cap, as code; **no** over it |
+| Large files in workspaces | content-addressed D6 CAS blobs in `<root>/.d6/cas` up to `SPAWN_MAX_FILE_MB` (default 100 MiB); files over `SPAWN_MAX_FILE_MB` stay on disk only unless already tracked on `main`; separately, `GitBorderAdapter` exports raw Git blobs up to the fixed 100 MiB `spawn_cas::GIT_POINTER_THRESHOLD` (`<= 100 MiB`) and `spawn-pointer-v1` pointers strictly above it (`> 100 MiB`), regardless of `SPAWN_MAX_FILE_MB` | Up to `SPAWN_MAX_FILE_MB`, as code; **no** over it |
 | A mission's settings (gate, accept, budget, objectives) | `mission_missions`, the fold of its latest `mission.configured`, which holds the whole configuration: `spawn mission configure` merges what it is given into the row read under the append lock and records the result, clearing only on its `--no-<setting>` switches; clearing the gate, or moving accept away from gate, is refused while a task of the mission is `landing` (nothing would land it: GitHub issue #9) ([fleet-architecture.md](fleet-architecture.md) §10.3) | Yes: from the log |
 | Backlog, scenarios, gate | files in the controller's checkout, by absolute path | **No** on another host (versioning them with the source is not built) |
 | Secrets | `spawn.env`, `~/.config/spawn/*`, mode 600 | Deliberately not stored |

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -14,10 +15,13 @@ import {
   agentSnapshotUrl,
   agentsListUrl,
   buildQueueDispatchRequest,
+  buildQueueGuardFields,
   buildSendKeysAction,
   buildSendTextAction,
+  capabilitiesOfLatestSnapshot,
   classifyAgentHttpError,
   computeReorderTargetBeforeId,
+  createActionChain,
   DEFAULT_QUEUE_LEASE_MS,
   defaultSendPolicyMode,
   deleteAgentQueueItemWithFetch,
@@ -27,6 +31,15 @@ import {
   describeQueueMode,
   describeQueueStatus,
   describeSessionDiscovery,
+  DIRECT_KEY_QUEUE_MAX,
+  describeDirectKeyNotice,
+  directKeyboardSupport,
+  directKeyFromEvent,
+  directKeyToAction,
+  dispatchSerializedAction,
+  drainDirectKeyQueue,
+  EMPTY_DIRECT_KEY_QUEUE,
+  enqueueDirectKey,
   evaluateActionCapabilities,
   eventsDataFromState,
   fetchAgentEventsWithFetch,
@@ -37,8 +50,10 @@ import {
   formatDurationCompact,
   formatRssKib,
   formatTokenCount,
+  freshQueueKey,
   generateQueueIdempotencyKey,
   isQueueStatusOpen,
+  isStaleSnapshotFetch,
   isValidScreenGuard,
   MAX_QUEUE_KEY_BYTES,
   MAX_QUEUE_TEXT_BYTES,
@@ -64,6 +79,9 @@ import {
   postAgentQueuePromoteWithFetch,
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
+  queueAnswerTouchedTerminal,
+  queueKeyLeaving,
+  queueKeyServes,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -72,13 +90,18 @@ import {
   reduceEventsSync,
   reduceQueueMutation,
   reduceSnapshot,
+  resetDirectKeyQueue,
   snapshotFromState,
+  snapshotPredatesAction,
+  SUPPORTED_NAMED_KEYS,
+  takeDirectKeyBatch,
   validateAfterKey,
   validateQueueItemId,
   validateQueueKey,
   validateQueueText,
   validateTerminalAddress,
   visibleAgentsForRole,
+  withStaleGuard,
   type AgentDiscoveryState,
   type AgentEtagEntry,
   type AgentEventsLoadState,
@@ -89,10 +112,21 @@ import {
   type AgentQueueLoadState,
   type AgentResponseLike,
   type AgentsListResponse,
+  type ActionCapabilities,
+  type DirectKeyBatch,
+  type DirectKeyDrainStop,
+  type DirectKeyInput,
+  type DirectKeyNotice,
+  type DirectKeyQueue,
+  type LatestSnapshot,
+  type TuiAction,
+  type TuiActionOutcome,
   type DiscoveredTerminal,
   type EventsSyncState,
   type FusedAgentEvent,
   type FusedEventsReport,
+  type HeldQueueKey,
+  type QueueKeyUse,
   type QueueMutationState,
   type SessionDiscoveryStatus,
   type SnapshotLoadState,
@@ -1778,4 +1812,2961 @@ test("AR-4C state reducers, lease countdown, reorder math, and zh/en labels stay
     assert.ok(describeQueueStatus(status, "zh").label.length > 0);
     assert.ok(describeQueueStatus(status, "en").label.length > 0);
   }
+});
+
+test("directKeyFromEvent leaves IME, Alt/Meta and modifier-only events to the browser", () => {
+  for (const ev of [
+    { key: "a", isComposing: true },
+    { key: "Escape", isComposing: true },
+    { key: "k", metaKey: true },
+    { key: "x", altKey: true },
+    { key: "Shift" },
+    { key: "Control" },
+    { key: "CapsLock" },
+    { key: "Dead" },
+    { key: "Process" },
+    { key: "Unidentified" },
+    { key: "AudioVolumeUp" },
+    { key: "F13" },
+  ]) {
+    assert.equal(directKeyFromEvent(ev), null, JSON.stringify(ev));
+  }
+});
+
+test("directKeyFromEvent never forwards a shifted named key as its unshifted self", () => {
+  // Shift+Tab stays the browser's: it is the way back out of the viewport.
+  assert.equal(directKeyFromEvent({ key: "Tab", shiftKey: true }), null);
+
+  const named: Array<[string, string]> = [
+    ["Enter", "enter"],
+    ["Tab", "tab"],
+    ["Backspace", "backspace"],
+    ["Delete", "delete"],
+    ["Insert", "insert"],
+    ["Home", "home"],
+    ["End", "end"],
+    ["PageUp", "pageup"],
+    ["PageDown", "pagedown"],
+    ["ArrowUp", "up"],
+    ["ArrowDown", "down"],
+    ["ArrowLeft", "left"],
+    ["ArrowRight", "right"],
+    [" ", "space"],
+    ...Array.from({ length: 12 }, (_, i): [string, string] => [`F${i + 1}`, `f${i + 1}`]),
+  ];
+  assert.equal(named.length, 26);
+  for (const [domKey, key] of named) {
+    assert.deepEqual(directKeyFromEvent({ key: domKey }), { kind: "send_key", key }, domKey);
+    assert.equal(directKeyFromEvent({ key: domKey, shiftKey: true }), null, `Shift+${domKey}`);
+    // Every forwarded name is one the chord normalizer and the server accept.
+    assert.equal(normalizeKeyChord(key), key, key);
+  }
+
+  // A name that is no key at all is not looked up on Object.prototype.
+  assert.equal(directKeyFromEvent({ key: "constructor" }), null);
+  assert.equal(directKeyFromEvent({ key: "toString" }), null);
+});
+
+test("directKeyFromEvent: Escape leaves Direct Keyboard instead of reaching the agent", () => {
+  assert.deepEqual(directKeyFromEvent({ key: "Escape" }), { kind: "exit" });
+  assert.equal(directKeyFromEvent({ key: "Escape", shiftKey: true }), null);
+});
+
+test("directKeyFromEvent keeps browser copy, paste and Ctrl+Shift shortcuts intact", () => {
+  // Ctrl+Shift+<anything> is never captured, so Ctrl+Shift+C cannot interrupt.
+  for (const key of ["c", "C", "v", "V", "i", "I", "j", "Tab", "Enter", "ArrowUp"]) {
+    for (const hasSelection of [false, true]) {
+      assert.equal(
+        directKeyFromEvent({ key, ctrlKey: true, shiftKey: true }, hasSelection),
+        null,
+        `Ctrl+Shift+${key}`,
+      );
+    }
+  }
+
+  // Ctrl+V pastes.
+  assert.equal(directKeyFromEvent({ key: "v", ctrlKey: true }), null);
+  assert.equal(directKeyFromEvent({ key: "V", ctrlKey: true }), null);
+  assert.equal(directKeyFromEvent({ key: "v", ctrlKey: true }, true), null);
+
+  // Ctrl+C copies a selection, and interrupts only when there is none.
+  assert.equal(directKeyFromEvent({ key: "c", ctrlKey: true }, true), null);
+  assert.deepEqual(directKeyFromEvent({ key: "c", ctrlKey: true }, false), { kind: "interrupt" });
+  assert.deepEqual(directKeyFromEvent({ key: "c", ctrlKey: true }), { kind: "interrupt" });
+  assert.deepEqual(directKeyFromEvent({ key: "C", ctrlKey: true }), { kind: "interrupt" });
+
+  // Alt or Meta beside Ctrl+C / Ctrl+V is a system shortcut, not ours.
+  assert.equal(directKeyFromEvent({ key: "c", ctrlKey: true, altKey: true }), null);
+  assert.equal(directKeyFromEvent({ key: "c", ctrlKey: true, metaKey: true }), null);
+  assert.equal(directKeyFromEvent({ key: "v", ctrlKey: true, metaKey: true }), null);
+
+  // Other Ctrl chords still reach the terminal; unsupported ones are left alone.
+  for (const key of ["d", "z", "l", "[", "\\", "7"]) {
+    const chord = `ctrl+${key}`;
+    assert.deepEqual(directKeyFromEvent({ key, ctrlKey: true }), { kind: "send_key", key: chord });
+    assert.equal(normalizeKeyChord(chord), chord);
+  }
+  for (const key of ["ArrowUp", " ", "+", "!", "字"]) {
+    assert.equal(directKeyFromEvent({ key, ctrlKey: true }), null, `Ctrl+${key}`);
+  }
+});
+
+/** Every printable ASCII character, U+0020 to U+007E. */
+const PRINTABLE_ASCII = Array.from({ length: 0x7f - 0x20 }, (_, i) => String.fromCodePoint(0x20 + i));
+
+test("directKeyFromEvent turns printable keys into key chords and never into text", () => {
+  const punctuation = ["`", "\\", "[", "]", ",", "=", "-", ".", "'", ";", "/"];
+  const sent: string[] = [];
+  const unsupported: string[] = [];
+  for (const ch of PRINTABLE_ASCII) {
+    const decision = directKeyFromEvent({ key: ch });
+    assert.ok(decision !== null, JSON.stringify(ch));
+    assert.ok(
+      decision.kind === "send_key" || decision.kind === "unsupported",
+      `${JSON.stringify(ch)} is a key chord or nothing, never text`,
+    );
+    if (decision.kind === "unsupported") {
+      assert.equal(decision.key, ch);
+      unsupported.push(ch);
+      continue;
+    }
+    if (decision.kind !== "send_key") continue;
+    sent.push(ch);
+    // Every chord is one `normalizeKeyChord` and `KeyChord::parse` take as is.
+    assert.equal(normalizeKeyChord(decision.key), decision.key, JSON.stringify(ch));
+    if (ch === " ") assert.equal(decision.key, "space");
+    else if (/^[A-Z]$/.test(ch)) assert.equal(decision.key, `shift+${ch.toLowerCase()}`);
+    else assert.equal(decision.key, ch);
+  }
+  assert.equal(sent.length, 1 + 26 + 26 + 10 + punctuation.length);
+  for (const ch of punctuation) assert.ok(sent.includes(ch), JSON.stringify(ch));
+  assert.deepEqual(unsupported.sort(), Array.from("!\"#$%&()*+:<>?@^_{|}~").sort());
+
+  // A backslash is one spelling end to end: the key itself, which the server's
+  // `KeyCode::from_token` reads as the same key as `backslash`.
+  assert.deepEqual(directKeyFromEvent({ key: "\\" }), { kind: "send_key", key: "\\" });
+  assert.equal(normalizeKeyChord("backslash"), "\\");
+  assert.equal(normalizeKeyChord("\\"), "\\");
+
+  // The character decides, because it already carries Shift and CapsLock.
+  assert.deepEqual(directKeyFromEvent({ key: "A", shiftKey: true }), {
+    kind: "send_key",
+    key: "shift+a",
+  });
+  assert.deepEqual(directKeyFromEvent({ key: "A" }), { kind: "send_key", key: "shift+a" });
+  assert.deepEqual(directKeyFromEvent({ key: "a", shiftKey: true }), { kind: "send_key", key: "a" });
+  assert.deepEqual(directKeyFromEvent({ key: "1", shiftKey: true }), { kind: "send_key", key: "1" });
+
+  // Shifted punctuation and anything outside ASCII has no VT chord: captured,
+  // reported, and never sent as text (send_text would press Enter after it).
+  for (const ch of Array.from("!@#$%^&*()_+{}|:\"<>?~")) {
+    assert.deepEqual(
+      directKeyFromEvent({ key: ch, shiftKey: true }),
+      { kind: "unsupported", key: ch },
+      ch,
+    );
+  }
+  assert.equal("🚀".length, 2, "one code point, two UTF-16 units");
+  for (const ch of ["🚀", "字", "é", "ß", "Ω", "¥"]) {
+    assert.deepEqual(directKeyFromEvent({ key: ch }), { kind: "unsupported", key: ch }, ch);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Drift against spawn-core: the web's key chords are the ones `KeyChord::parse`
+// (crates/spawn-core/src/tui.rs) accepts. The Rust side is read out of its
+// source text: the match arms and character tests themselves, not a search for
+// a token somewhere in the file. Each function on the parse path is read
+// whole: every statement around its arms is one the readers below name, so an
+// early `return` or a guard put in front of the arms is an error, like any
+// line of a shape they do not know, never a silent pass.
+// ---------------------------------------------------------------------------
+
+const oneSpaced = (text: string) =>
+  text.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
+
+/** One stretch of Rust source: `opaque` for a comment, a string or a char
+ * literal, whose text is not code, and code otherwise (an identifier, a
+ * number or a lifetime whole, anything else one character). */
+interface RustToken {
+  at: number;
+  /** The index behind the token. */
+  end: number;
+  opaque: boolean;
+}
+
+const RUST_IDENT_START = /[A-Za-z_]/;
+const RUST_IDENT_REST = /[A-Za-z0-9_]/y;
+
+/** The index behind the run of identifier characters that starts at `at`. */
+function rustIdentEnd(source: string, at: number): number {
+  let end = at;
+  for (RUST_IDENT_REST.lastIndex = end; RUST_IDENT_REST.test(source); RUST_IDENT_REST.lastIndex = end) end += 1;
+  return end;
+}
+
+/** `source` from `from` on, which is a place in code, as Rust's lexer divides
+ * it into code and what is not code:
+ *
+ * - `//` comments, to the end of the line;
+ * - `/* ... *\/` comments, which nest;
+ * - strings `"..."`, `b"..."`, `c"..."`, where `\` escapes the next character;
+ * - raw strings `r"..."`, `r#"..."#`, `br##"..."##`, `cr#"..."#`: closed only
+ *   by a `"` with as many `#` behind it as stand in front of the opening one,
+ *   and with no escapes;
+ * - char literals `'x'`, `'\n'`, `'\u{7d}'`, `b'x'`. A `'` that opens no
+ *   literal is a lifetime or a label (`'a`, `'static`, `'_`): code.
+ *
+ * `r#name` is a raw identifier: code. Anything that never ends, and any other
+ * identifier that runs into a quote (Rust reserves those prefixes), throws. */
+function* rustTokens(source: string, from: number): Generator<RustToken> {
+  const fail = (what: string, at: number) =>
+    new Error(`tui.rs: ${what} at offset ${at}: ${JSON.stringify(source.slice(at, at + 32))}`);
+  /** The index behind the string whose opening `"` is at `quote`. */
+  const stringEnd = (start: number, quote: number): number => {
+    for (let at = quote + 1; at < source.length; at += 1) {
+      if (source[at] === "\\") at += 1;
+      else if (source[at] === '"') return at + 1;
+    }
+    throw fail("unterminated string", start);
+  };
+  /** The same for a raw string with `hashes` `#` in front of its `"`. */
+  const rawStringEnd = (start: number, quote: number, hashes: number): number => {
+    const closer = `"${"#".repeat(hashes)}`;
+    const close = source.indexOf(closer, quote + 1);
+    if (close < 0) throw fail("unterminated raw string", start);
+    return close + closer.length;
+  };
+  /** The index behind the char literal whose `'` is at `quote`, or -1 when
+   * that `'` opens none. */
+  const charEnd = (start: number, quote: number): number => {
+    const first = source.codePointAt(quote + 1);
+    if (first === undefined || first === 0x0a) throw fail("unterminated char literal", start);
+    if (first === 0x5c) {
+      // An escape: the escaped character, then all up to the closing quote.
+      const close = source.indexOf("'", quote + 3);
+      const line = source.indexOf("\n", quote);
+      if (close < 0 || (line >= 0 && line < close)) throw fail("unterminated char literal", start);
+      return close + 1;
+    }
+    if (first === 0x27) throw fail("empty char literal", start);
+    const behind = quote + 1 + String.fromCodePoint(first).length;
+    return source[behind] === "'" ? behind + 1 : -1;
+  };
+
+  for (let at = from; at < source.length; ) {
+    let end: number;
+    let opaque = true;
+    if (source.startsWith("//", at)) {
+      const line = source.indexOf("\n", at);
+      end = line < 0 ? source.length : line;
+    } else if (source.startsWith("/*", at)) {
+      let depth = 0;
+      end = at;
+      do {
+        if (source.startsWith("/*", end)) {
+          depth += 1;
+          end += 2;
+        } else if (source.startsWith("*/", end)) {
+          depth -= 1;
+          end += 2;
+        } else {
+          end += 1;
+        }
+        if (end > source.length) throw fail("unterminated block comment", at);
+      } while (depth > 0);
+    } else if (source[at] === '"') {
+      end = stringEnd(at, at);
+    } else if (source[at] === "'") {
+      end = charEnd(at, at);
+      if (end < 0) {
+        if (!RUST_IDENT_START.test(source[at + 1])) throw fail("unreadable quote", at);
+        end = rustIdentEnd(source, at + 1);
+        opaque = false;
+      }
+    } else if (RUST_IDENT_START.test(source[at])) {
+      const word = source.slice(at, rustIdentEnd(source, at));
+      const behind = at + word.length;
+      const hashes = /^#*/.exec(source.slice(behind))![0].length;
+      const raw = word === "r" || word === "br" || word === "cr";
+      if (raw && source[behind + hashes] === '"') {
+        end = rawStringEnd(at, behind + hashes, hashes);
+      } else if (source[behind] === '"') {
+        if (word !== "b" && word !== "c") throw fail(`unknown string prefix ${word}`, at);
+        end = stringEnd(at, behind);
+      } else if (source[behind] === "'") {
+        if (word !== "b") throw fail(`unknown literal prefix ${word}`, at);
+        end = charEnd(at, behind);
+        if (end < 0) throw fail("unreadable byte literal", at);
+      } else {
+        end = behind;
+        opaque = false;
+      }
+    } else if (/[0-9]/.test(source[at])) {
+      // A number with its suffix (`0x1b`, `1u8`): never a string prefix.
+      end = rustIdentEnd(source, at);
+      opaque = false;
+    } else {
+      end = at + 1;
+      opaque = false;
+    }
+    yield { at, end, opaque };
+    at = end;
+  }
+}
+
+/** Where the block that opens with the `{` at `open` closes: the index of its
+ * `}`, found by depth, or -1. Only a brace that is code opens or closes
+ * anything: one inside a comment, a string or a char literal, in any of the
+ * forms `rustTokens` names, does not. */
+function rustBlockEnd(source: string, open: number): number {
+  let depth = 0;
+  for (const token of rustTokens(source, open)) {
+    if (token.opaque) continue;
+    if (source[token.at] === "{") {
+      depth += 1;
+    } else if (source[token.at] === "}") {
+      depth -= 1;
+      if (depth === 0) return token.at;
+    }
+  }
+  return -1;
+}
+
+/** Every place from `from` (a place in code) to `until` where `text` stands
+ * in `source` as code: an occurrence inside a comment or a string is not one. */
+function rustCodeOccurrences(source: string, text: string, from: number, until: number): number[] {
+  const opaque = [...rustTokens(source, from)].filter((token) => token.opaque);
+  const found: number[] = [];
+  for (let at = source.indexOf(text, from); at >= 0 && at < until; at = source.indexOf(text, at + 1)) {
+    if (!opaque.some((token) => token.at <= at && at < token.end)) found.push(at);
+  }
+  return found;
+}
+
+/** The body of the `fn` whose signature is `signature`, inside the block of
+ * `owner` (an `impl X {` line; "" for a free function): everything between
+ * the `{` that follows the signature and the `}` that closes it, the rest of
+ * the opening line included. `owner` stands in the file's code once and
+ * `signature` in its block once: a second one, or one that is only the text
+ * of a comment or a string, is never the function read. */
+function rustFnBody(source: string, owner: string, signature: string): string {
+  let from = 0;
+  let until = source.length;
+  if (owner !== "") {
+    const owners = rustCodeOccurrences(source, owner, 0, source.length);
+    assert.ok(owners.length === 1, `tui.rs: ${owner} stands ${owners.length} times, not once`);
+    assert.ok(owner.endsWith("{"));
+    from = owners[0] + owner.length - 1;
+    until = rustBlockEnd(source, from);
+    assert.ok(until > from, `tui.rs: ${owner} is not closed`);
+  }
+  const signatures = rustCodeOccurrences(source, signature, from, until);
+  assert.ok(
+    signatures.length === 1,
+    `tui.rs: ${signature} stands ${signatures.length} times in ${owner || "the file"}, not once`,
+  );
+  const open = signatures[0] + signature.length + 1;
+  assert.ok(source.startsWith(" {", open - 1), `tui.rs: ${signature} has no body`);
+  const close = rustBlockEnd(source, open);
+  assert.ok(close > open, `tui.rs: ${signature} is not closed`);
+  return source.slice(open + 1, close);
+}
+
+interface RustMatch {
+  /** The arms: pattern and value, each arm from its first line to the line
+   * before the next arm. */
+  arms: Array<{ pattern: string; value: string }>;
+  /** The code of `body` in front of the `match`, and behind its closing brace. */
+  before: string;
+  after: string;
+}
+
+/** The `match` of `body` that starts with `head` (which ends in the `{` that
+ * opens it), and the rest of `body`. The block is read from that `{` to the
+ * `}` that closes it by depth: what stands behind the `{` on its own line is
+ * an arm like any other, never skipped. */
+function rustMatch(body: string, head: string): RustMatch {
+  const at = body.indexOf(head);
+  assert.ok(at >= 0 && head.endsWith("{"), `tui.rs: ${head} not found`);
+  const open = at + head.length - 1;
+  const close = rustBlockEnd(body, open);
+  assert.ok(close > open, `tui.rs: ${head} is not closed`);
+  const indent = /^ */.exec(body.slice(body.lastIndexOf("\n", at) + 1))![0];
+  const armIndent = `${indent}    `;
+  const arms: RustMatch["arms"] = [];
+  body
+    .slice(open + 1, close)
+    .split("\n")
+    .forEach((line, index) => {
+      if (line.trim() === "") return;
+      const first =
+        index === 0 || (line.startsWith(armIndent) && !/^[ }]/.test(line.slice(armIndent.length)));
+      if (first) {
+        const arrow = line.indexOf(" => ");
+        assert.ok(arrow >= 0, `tui.rs: unreadable match arm: ${line.trim()}`);
+        arms.push({ pattern: line.slice(0, arrow).trim(), value: line.slice(arrow + 4).trim() });
+      } else {
+        assert.ok(arms.length > 0, `tui.rs: unreadable match line: ${line.trim()}`);
+        arms[arms.length - 1].value += ` ${line.trim()}`;
+      }
+    });
+  return { arms, before: body.slice(0, at), after: body.slice(close + 1) };
+}
+
+/** A `format!("...")`: an error message, whatever it says. */
+const RUST_MESSAGE = String.raw`format!\("(?:[^"\\]|\\.)*"\)`;
+
+/** `code` is exactly `shape`, token for token; each `<MSG>` in `shape` stands
+ * for one `format!("...")`. Whitespace and where a method chain breaks do not
+ * count. A statement `shape` does not name fails here: that is how an early
+ * `return` or a new guard in a parser function is caught. */
+function readsExactly(what: string, code: string, shape: string): void {
+  const spaced = (text: string) => oneSpaced(text).replace(/ \./g, ".");
+  const pattern = spaced(shape)
+    .split("<MSG>")
+    .map((literal) => literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(RUST_MESSAGE);
+  assert.ok(
+    new RegExp(`^${pattern}$`).test(spaced(code)),
+    `tui.rs: ${what} is not the code this test reads: ${spaced(code)}`,
+  );
+}
+
+/** The tokens `arms` name, each with what its arm builds: `read` gives the
+ * `[token, built]` pairs of one arm. `rest` is the catch-all arm: it comes
+ * last and names no token. A token named twice is an error: Rust takes the
+ * first arm, a table would keep the last. */
+function rustTokenArms(
+  what: string,
+  arms: RustMatch["arms"],
+  rest: { pattern: string; value: string },
+  read: (pattern: string, value: string) => ReadonlyArray<readonly [token: string, built: string]>,
+): Map<string, string> {
+  const last = arms[arms.length - 1];
+  assert.ok(last !== undefined && last.pattern === rest.pattern, `tui.rs: ${what} does not end with \`${rest.pattern} =>\``);
+  readsExactly(`${what}'s \`${rest.pattern}\` arm`, last.value, rest.value);
+  const table = new Map<string, string>();
+  for (const { pattern, value } of arms.slice(0, -1)) {
+    for (const [token, built] of read(pattern, value)) {
+      assert.ok(!table.has(token), `tui.rs: ${what} names ${JSON.stringify(token)} twice`);
+      table.set(token, built);
+    }
+  }
+  return table;
+}
+
+/** `"a" | "b"` as the string literals it names; anything else is unreadable. */
+function rustStringPatterns(pattern: string): string[] {
+  assert.match(pattern, /^"[^"\\]+"(?: \| "[^"\\]+")*$/, `tui.rs: unreadable pattern: ${pattern}`);
+  return pattern.split(" | ").map((literal) => literal.slice(1, -1));
+}
+
+/** A char literal: one character, or `\` and what it escapes. Which escapes
+ * there are is `rustChar`'s to say. Every pattern built from this carries the
+ * `u` flag: "one character" is one code point, as a Rust `char` is, and not
+ * one UTF-16 unit, of which a character above U+FFFF has two. */
+const RUST_CHAR = String.raw`'(?:\\(?:'|[^'\n]+)|[^'\\\n])'`;
+
+/** True for a UTF-16 surrogate code point: no Unicode scalar value, and so no
+ * Rust `char`. */
+const isSurrogate = (codePoint: number) => codePoint >= 0xd800 && codePoint <= 0xdfff;
+
+/** The Unicode scalar value `text` is, or null when it is not exactly one:
+ * the empty string, several characters, a lone surrogate. Read by code point:
+ * `length` and `charCodeAt` count and read UTF-16 units, and say 2 and 0xD800
+ * of U+10000. */
+function scalarIn(text: string): number | null {
+  const scalar = text.codePointAt(0);
+  return scalar === undefined || String.fromCodePoint(scalar) !== text || isSurrogate(scalar) ? null : scalar;
+}
+
+const scalarName = (scalar: number) => `U+${scalar.toString(16).toUpperCase().padStart(4, "0")}`;
+
+const LAST_ASCII = 0x7f;
+
+/** A set of Rust `char`s, kept as the inclusive ranges of scalar values it is
+ * written with and never spelled out whole: one range can hold every scalar
+ * there is. */
+class RustCharSet {
+  readonly #ranges: Array<readonly [first: number, last: number]> = [];
+
+  /** Add `first..=last`, or the one char `first`. Throws for an end that is
+   * not one char, and for a range that runs backwards, which rustc rejects
+   * too (E0030): read as empty it would hide whatever it was meant to add. */
+  add(first: string, last = first): void {
+    const from = scalarIn(first);
+    const to = scalarIn(last);
+    if (from === null || to === null) {
+      throw new Error(`tui.rs: not one char: ${JSON.stringify(from === null ? first : last)}`);
+    }
+    if (to < from) {
+      throw new Error(`tui.rs: char range runs backwards: ${scalarName(from)}..=${scalarName(to)}`);
+    }
+    this.#ranges.push([from, to]);
+  }
+
+  /** True when `text` is one char, and one of the set. */
+  has(text: string): boolean {
+    const scalar = scalarIn(text);
+    return scalar !== null && this.#ranges.some(([first, last]) => scalar >= first && scalar <= last);
+  }
+
+  /** The ASCII chars of the set, each once, in code point order. */
+  ascii(): string[] {
+    return Array.from({ length: LAST_ASCII + 1 }, (_, scalar) => String.fromCodePoint(scalar)).filter((char) =>
+      this.has(char),
+    );
+  }
+
+  /** What the set holds above ASCII: of every range that reaches there, the
+   * part above U+007F. */
+  beyondAscii(): Array<readonly [first: number, last: number]> {
+    return this.#ranges
+      .filter(([, last]) => last > LAST_ASCII)
+      .map(([first, last]) => [Math.max(first, LAST_ASCII + 1), last] as const);
+  }
+}
+
+const RUST_SIMPLE_ESCAPES = new Map([
+  ["0", "\u0000"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["\\", "\\"],
+  ["'", "'"],
+  ['"', '"'],
+]);
+
+/** The character a Rust char literal names, as rustc reads it: the character
+ * itself, `\0 \n \r \t \\ \' \"`, `\x` with two hex digits up to 7f, or
+ * `\u{...}` with one to six hex digits that name a Unicode scalar value. Any
+ * other escape throws: none is ever read as the character behind the `\`. */
+function rustChar(literal: string): string {
+  const unreadable = () => new Error(`tui.rs: unreadable char literal: ${literal}`);
+  if (!new RegExp(`^${RUST_CHAR}$`, "u").test(literal)) throw unreadable();
+  const body = literal.slice(1, -1);
+  if (!body.startsWith("\\")) {
+    // One code point by the pattern above; a lone surrogate is no char.
+    if (scalarIn(body) === null) throw unreadable();
+    return body;
+  }
+  const escape = body.slice(1);
+  const simple = RUST_SIMPLE_ESCAPES.get(escape);
+  if (simple !== undefined) return simple;
+  const byte = /^x([0-7][0-9a-fA-F])$/.exec(escape);
+  if (byte) return String.fromCodePoint(Number.parseInt(byte[1], 16));
+  const unicode = /^u\{([0-9a-fA-F]{1,6})\}$/.exec(escape);
+  if (unicode) {
+    const scalar = Number.parseInt(unicode[1], 16);
+    if (scalar <= 0x10ffff && !isSurrogate(scalar)) return String.fromCodePoint(scalar);
+  }
+  throw unreadable();
+}
+
+/** The characters a Rust `bool` expression over `ch` holds for: `||` between
+ * `ch.is_ascii_lowercase()`, `ch.is_ascii_digit()` and `matches!(ch, ...)`
+ * over char literals and inclusive ranges. */
+function rustCharSet(expression: string): RustCharSet {
+  const chars = new RustCharSet();
+  let rest = oneSpaced(expression);
+  for (;;) {
+    const matches = new RegExp(
+      String.raw`^matches!\(ch, ((?:${RUST_CHAR}(?:\.\.=${RUST_CHAR})?(?: \| )?)+)\)`,
+      "u",
+    ).exec(rest);
+    let read: string;
+    if (rest.startsWith("ch.is_ascii_lowercase()")) {
+      read = "ch.is_ascii_lowercase()";
+      chars.add("a", "z");
+    } else if (rest.startsWith("ch.is_ascii_digit()")) {
+      read = "ch.is_ascii_digit()";
+      chars.add("0", "9");
+    } else if (matches) {
+      read = matches[0];
+      for (const item of matches[1].split(" | ")) {
+        const ends = item.split("..=");
+        if (ends.length > 2) throw new Error(`tui.rs: unreadable char range: ${item}`);
+        chars.add(rustChar(ends[0]), ends[1] === undefined ? undefined : rustChar(ends[1]));
+      }
+    } else {
+      assert.fail(`tui.rs: unreadable key char test: ${rest}`);
+    }
+    rest = rest.slice(read.length);
+    if (rest === "") return chars;
+    assert.ok(rest.startsWith(" || "), `tui.rs: unreadable key char test: ${rest}`);
+    rest = rest.slice(4);
+  }
+}
+
+interface RustKeyGrammar {
+  /** `is_supported_key_char`: the single characters that are keys. */
+  keyChars: RustCharSet;
+  /** `FunctionKey::from_lower_token`: token to variant. */
+  functionKeys: Map<string, string>;
+  /** `KeyCode::from_token`'s named arms: token to the key it builds. */
+  named: Map<string, string>;
+  /** `KeyChord::parse`'s modifier arms: token to the modifier it sets. */
+  modifiers: Map<string, string>;
+}
+
+const DIGIT_ARM_PATTERN = 'd if d.starts_with("digit") && d.len() == 6';
+const DIGIT_ARM_VALUE =
+  "{ let ch = d.as_bytes()[5] as char; if ch.is_ascii_digit() { Ok(Self::Char(KeyChar(ch))) } else { " +
+  'Err(format!("unsupported digit key {token:?}")) } }';
+
+function readRustKeyGrammar(tui: string): RustKeyGrammar {
+  // One expression over `ch`, read to its end: nothing stands in front of it.
+  const keyChars = rustCharSet(rustFnBody(tui, "", "fn is_supported_key_char(ch: char) -> bool"));
+  readsExactly(
+    "KeyChar::new",
+    rustFnBody(tui, "impl KeyChar {", "pub fn new(ch: char) -> Result<Self, String>"),
+    "if is_supported_key_char(ch) { Ok(Self(ch)) } else { Err(<MSG>) }",
+  );
+
+  // from_lower_token is its `match` and nothing else.
+  const functionMatch = rustMatch(
+    rustFnBody(tui, "impl FunctionKey {", "fn from_lower_token(lower: &str) -> Option<Self>"),
+    "match lower {",
+  );
+  readsExactly("FunctionKey::from_lower_token before its match", functionMatch.before, "");
+  readsExactly("FunctionKey::from_lower_token after its match", functionMatch.after, "");
+  const functionKeys = rustTokenArms(
+    "FunctionKey::from_lower_token",
+    functionMatch.arms,
+    { pattern: "_", value: "None," },
+    (pattern, value) => {
+      const built = /^Some\(Self::(F\d+)\),$/.exec(value);
+      assert.ok(built, `tui.rs: unreadable function key arm: ${pattern} => ${value}`);
+      return rustStringPatterns(pattern).map((token) => [token, `Function(${built[1]})`]);
+    },
+  );
+
+  // from_token's order: one supported character, a function key, a named arm.
+  // Those two `return`s are the only ones in front of the arms.
+  const tokenMatch = rustMatch(
+    rustFnBody(tui, "impl KeyCode {", "fn from_token(token: &str) -> Result<Self, String>"),
+    "match lower.as_str() {",
+  );
+  readsExactly(
+    "KeyCode::from_token before its match",
+    tokenMatch.before,
+    "let lower = token.to_ascii_lowercase(); " +
+      "let single_char = { let mut chars = lower.chars(); " +
+      "match (chars.next(), chars.next()) { (Some(ch), None) => Some(ch), _ => None, } }; " +
+      "if let Some(ch) = single_char && let Ok(key_char) = KeyChar::new(ch) { return Ok(Self::Char(key_char)); } " +
+      "if let Some(fkey) = FunctionKey::from_lower_token(&lower) { return Ok(Self::Function(fkey)); }",
+  );
+  readsExactly("KeyCode::from_token after its match", tokenMatch.after, "");
+  const named = rustTokenArms(
+    "KeyCode::from_token",
+    tokenMatch.arms,
+    { pattern: "_", value: "Err(<MSG>)," },
+    (pattern, value) => {
+      if (pattern === DIGIT_ARM_PATTERN) {
+        assert.equal(oneSpaced(value), DIGIT_ARM_VALUE, "tui.rs: the digitN arm changed");
+        return Array.from("0123456789", (digit) => [`digit${digit}`, `Char(${digit})`]);
+      }
+      const variant = /^Ok\(Self::([A-Za-z]+)\),$/.exec(value);
+      const char = new RegExp(String.raw`^Ok\(Self::Char\(KeyChar\((${RUST_CHAR})\)\)\),$`).exec(value);
+      assert.ok(variant || char, `tui.rs: unreadable key arm: ${pattern} => ${value}`);
+      const built = variant ? variant[1] : `Char(${rustChar(char![1])})`;
+      return rustStringPatterns(pattern).map((token) => [token, built]);
+    },
+  );
+
+  // parse: two checks of the whole chord, the modifier arms, then the key.
+  const parseMatch = rustMatch(
+    rustFnBody(tui, "impl KeyChord {", "pub fn parse(raw: &str) -> Result<Self, String>"),
+    "match token.to_ascii_lowercase().as_str() {",
+  );
+  readsExactly(
+    "KeyChord::parse before its match",
+    parseMatch.before,
+    "if raw.is_empty() || raw.chars().any(char::is_whitespace) { return Err(<MSG>); } " +
+      "let parts: Vec<&str> = raw.split('+').collect(); " +
+      "if parts.iter().any(|part| part.is_empty()) { return Err(<MSG>); } " +
+      "let (&key_token, modifier_tokens) = parts.split_last().ok_or_else(|| <MSG>)?; " +
+      "let mut modifiers = KeyModifiers::none(); " +
+      "for token in modifier_tokens {",
+  );
+  readsExactly(
+    "KeyChord::parse after its match",
+    parseMatch.after,
+    "} let code = KeyCode::from_token(key_token)?; Ok(Self { modifiers, code })",
+  );
+  const modifiers = rustTokenArms(
+    "KeyChord::parse",
+    parseMatch.arms,
+    { pattern: "other", value: "return Err(<MSG>)," },
+    (pattern, value) => {
+      const sets = /^\{ if modifiers\.(ctrl|alt|shift) \{/.exec(value);
+      assert.ok(sets, `tui.rs: unreadable modifier arm: ${pattern} => ${value}`);
+      readsExactly(
+        `KeyChord::parse's ${pattern} arm`,
+        value,
+        `{ if modifiers.${sets[1]} { return Err(<MSG>); } modifiers.${sets[1]} = true; }`,
+      );
+      return rustStringPatterns(pattern).map((token) => [token, sets[1]]);
+    },
+  );
+  return { keyChars, functionKeys, named, modifiers };
+}
+
+/** Rust's `str::to_ascii_lowercase`: `A`..`Z` in lower case, and every other
+ * character as it is. `toLowerCase` is Unicode's, and turns the Kelvin sign
+ * (U+212A) into `k`. */
+const rustAsciiLowercase = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+/** Rust's `char::is_whitespace`: the Unicode property White_Space. `\s` is
+ * not that: it takes U+FEFF and leaves U+0085. */
+const RUST_WHITESPACE = /\p{White_Space}/u;
+
+/** What `KeyChord::parse` makes of `raw` under `grammar`: its modifiers and
+ * key, or null where it returns `Err`. */
+function rustKeyChord(grammar: RustKeyGrammar, raw: string): string | null {
+  if (raw === "" || RUST_WHITESPACE.test(raw)) return null;
+  const parts = raw.split("+");
+  if (parts.some((part) => part === "")) return null;
+  const held = new Set<string>();
+  for (const token of parts.slice(0, -1)) {
+    const modifier = grammar.modifiers.get(rustAsciiLowercase(token));
+    if (modifier === undefined || held.has(modifier)) return null;
+    held.add(modifier);
+  }
+  const lower = rustAsciiLowercase(parts[parts.length - 1]);
+  // `chars.next()` once and no more: one scalar value, of whatever length.
+  const key =
+    grammar.keyChars.has(lower)
+      ? `Char(${lower})`
+      : (grammar.functionKeys.get(lower) ?? grammar.named.get(lower));
+  if (key === undefined) return null;
+  return [...["ctrl", "alt", "shift"].filter((modifier) => held.has(modifier)), key].join("+");
+}
+
+const DOM_NAMED_KEYS = [
+  "Enter",
+  "Tab",
+  "Backspace",
+  "Delete",
+  "Insert",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  " ",
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+];
+
+/** Every way the web's key chords and spawn-core's differ, given tui.rs's
+ * source; empty when they agree. An unreadable tui.rs throws. */
+function keyChordDrift(tui: string): string[] {
+  const grammar = readRustKeyGrammar(tui);
+  const drift: string[] = [];
+  const compare = (raw: string) => {
+    const web = normalizeKeyChord(raw);
+    const core = rustKeyChord(grammar, raw);
+    if ((web === null) !== (core === null)) {
+      drift.push(`${JSON.stringify(raw)}: web ${web === null ? "rejects" : "accepts"}, spawn-core ${core === null ? "rejects" : "accepts"}`);
+    } else if (web !== null && rustKeyChord(grammar, web) !== core) {
+      drift.push(`${JSON.stringify(raw)}: web sends ${JSON.stringify(web)}, a different key to spawn-core`);
+    }
+  };
+
+  // Every key token either side knows, and the near misses around them.
+  const keyTokens = new Set([
+    ...PRINTABLE_ASCII,
+    ...grammar.keyChars.ascii(),
+    ...SUPPORTED_NAMED_KEYS.keys(),
+    ...grammar.named.keys(),
+    ...grammar.functionKeys.keys(),
+    ...Array.from({ length: 15 }, (_, i) => `f${i}`),
+    ...Array.from({ length: 11 }, (_, i) => `digit${i}`),
+    ...["digit", "digita", "TAB", "Enter", "F5", "bs", "ins", "pgdown", "menu", "ab", "é", "字"],
+    // Lower case by Unicode's rules and not by ASCII's: the Kelvin sign for
+    // `k`. Above U+FFFF: one character of two UTF-16 units.
+    ...["\u212a", "bac\u212aspace", "\u{10000}", "\u{1f600}"],
+  ]);
+  for (const token of keyTokens) compare(token);
+  // A character spawn-core takes as a key is one the web sends as that key.
+  // Said of the character itself, whatever `KeyChord::parse` makes of it: a
+  // key char that is whitespace is one it refuses, and still a key char.
+  const takenByCoreOnly = (char: string, where = "") =>
+    drift.push(`${JSON.stringify(char)}: spawn-core's is_supported_key_char takes it, the web has no such key${where}`);
+  for (const char of grammar.keyChars.ascii()) {
+    if (normalizeKeyChord(char) !== char) takenByCoreOnly(char);
+  }
+  // Above ASCII a range is walked one scalar at a time, allocating nothing
+  // ahead, and only as far as the web keeps up: its first char the web has no
+  // key for is the drift, and the walk ends there. The web's keys are all
+  // ASCII, so `'\u{80}'..='\u{10ffff}'` costs one step, not a million.
+  for (const [first, last] of grammar.keyChars.beyondAscii()) {
+    for (let scalar = first; scalar <= last; scalar += 1) {
+      if (isSurrogate(scalar)) continue;
+      const char = String.fromCodePoint(scalar);
+      if (normalizeKeyChord(char) === char) continue;
+      compare(char);
+      takenByCoreOnly(
+        char,
+        first === last ? "" : ` (${scalarName(scalar)}, the first such of ${scalarName(first)}..=${scalarName(last)})`,
+      );
+      break;
+    }
+  }
+
+  // Every modifier token either side knows, alone, doubled and combined.
+  const modifierTokens = new Set([
+    ...grammar.modifiers.keys(),
+    ...["ctrl", "control", "alt", "meta", "opt", "shift", "cmd", "super", "ctl", "Ctrl", "SHIFT"],
+  ]);
+  for (const key of ["c", "9", "tab", "f12", "\\", "!"]) {
+    for (const first of modifierTokens) {
+      compare(`${first}+${key}`);
+      for (const second of modifierTokens) compare(`${first}+${second}+${key}`);
+    }
+    compare(`ctrl+alt+shift+${key}`);
+    compare(`shift+alt+ctrl+${key}`);
+  }
+  for (const raw of ["", " ", "+", "a b", "ctrl+", "+c", "ctrl++c", "ctrl+ c", "c\n"]) compare(raw);
+
+  // What Direct Keyboard emits is a chord spawn-core takes; a printable key it
+  // refuses is one spawn-core has no chord for.
+  for (const key of [...PRINTABLE_ASCII, ...DOM_NAMED_KEYS]) {
+    for (const ctrlKey of [false, true]) {
+      const decision = directKeyFromEvent({ key, ctrlKey });
+      const label = `${ctrlKey ? "Ctrl+" : ""}${JSON.stringify(key)}`;
+      if (decision?.kind === "send_key" && rustKeyChord(grammar, decision.key) === null) {
+        drift.push(`Direct Keyboard sends ${JSON.stringify(decision.key)} for ${label}; spawn-core rejects it`);
+      }
+      if (decision?.kind === "unsupported" && rustKeyChord(grammar, key) !== null) {
+        drift.push(`Direct Keyboard refuses ${label}; spawn-core accepts it`);
+      }
+    }
+  }
+  return drift;
+}
+
+test("the web's key chords are exactly the ones spawn-core's KeyChord::parse accepts", () => {
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+
+  // SendText pastes and submits; that is why Direct Keyboard has no text input.
+  assert.match(tui, /\/\/\/ Submit pasted text \+ Enter, governed strictly by \[`SendPolicy`\]\.\s+SendText \{/);
+
+  assert.deepEqual(keyChordDrift(tui), []);
+
+  // What was read is what the parser holds today, not an empty table.
+  const grammar = readRustKeyGrammar(tui);
+  assert.deepEqual(grammar.keyChars.ascii(), [..."abcdefghijklmnopqrstuvwxyz0123456789`\\[],=-.';/"].sort());
+  assert.deepEqual(grammar.keyChars.beyondAscii(), [], "no key char above ASCII");
+  assert.deepEqual([...grammar.functionKeys.keys()], Array.from({ length: 12 }, (_, i) => `f${i + 1}`));
+  assert.equal(grammar.named.get("tab"), "Tab");
+  assert.equal(grammar.named.get("pgdn"), "PageDown");
+  assert.equal(grammar.named.get("backslash"), "Char(\\)");
+  assert.equal(grammar.named.get("digit9"), "Char(9)");
+  assert.deepEqual([...grammar.modifiers], [
+    ["ctrl", "ctrl"],
+    ["control", "ctrl"],
+    ["alt", "alt"],
+    ["meta", "alt"],
+    ["opt", "alt"],
+    ["shift", "shift"],
+  ]);
+});
+
+/** tui.rs, and what the drift check makes of an edit to it. */
+function tuiUnderEdit() {
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+  /** `source` (tui.rs unless given) with one edit, as a parser change would leave it. */
+  const edited = (from: string, to: string, source = tui) => {
+    assert.equal(source.split(from).length, 2, `tui.rs holds ${JSON.stringify(from)} exactly once`);
+    return source.replace(from, to);
+  };
+  /** tui.rs with `code` put in front of the line `anchor`. */
+  const inFrontOf = (anchor: string, code: string) => edited(anchor, `${code}${anchor}`);
+  /** The drift lines of an edited tui.rs, or the reader's refusal to read it. */
+  const driftOf = (source: string): string[] => {
+    try {
+      return keyChordDrift(source);
+    } catch (cause) {
+      return [`unreadable: ${(cause as Error).message}`];
+    }
+  };
+  /** The reader refuses `source`, and says `why`. */
+  const refuses = (source: string, why: RegExp) => {
+    const drift = driftOf(source);
+    assert.equal(drift.length, 1, drift.join("\n"));
+    assert.match(drift[0], why);
+  };
+  return { tui, edited, inFrontOf, driftOf, refuses };
+}
+
+test("the key chord drift check fails when spawn-core's parser moves", () => {
+  const { tui, edited, inFrontOf, driftOf, refuses } = tuiUnderEdit();
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const DIGIT_TEST = "        || ch.is_ascii_digit()\n";
+
+  // The parser loses `tab`, by removal or by a renamed token. The word still
+  // stands elsewhere in the file (`push_herdr_name`); only the arm counts.
+  for (const source of [edited(TAB_ARM, ""), edited(TAB_ARM, '            "tabulator" => Ok(Self::Tab),\n')]) {
+    assert.ok(source.includes('"tab"'), "the token is still somewhere in the file");
+    const drift = driftOf(source);
+    assert.ok(drift.includes('"tab": web accepts, spawn-core rejects'), drift.join("\n"));
+    assert.ok(drift.includes('Direct Keyboard sends "tab" for "Tab"; spawn-core rejects it'), drift.join("\n"));
+  }
+
+  // The parser stops taking `9`: by a narrower range, or by a test of a shape
+  // the reader does not know (refused, not waved through).
+  const narrowed = driftOf(edited(DIGIT_TEST, "        || matches!(ch, '0'..='8')\n"));
+  assert.ok(narrowed.includes('"9": web accepts, spawn-core rejects'), narrowed.join("\n"));
+  assert.ok(narrowed.includes('Direct Keyboard sends "9" for "9"; spawn-core rejects it'), narrowed.join("\n"));
+  assert.ok(!narrowed.some((line) => line.startsWith('"8"')), "and 8 is still a key");
+  assert.match(
+    driftOf(edited(DIGIT_TEST, "        || (ch.is_ascii_digit() && ch != '9')\n")).join("\n"),
+    /^unreadable: tui\.rs: unreadable key char test/,
+  );
+
+  // The same for a letter range, a function key, an alias and a modifier.
+  assert.ok(
+    driftOf(edited("    ch.is_ascii_lowercase()\n", "    matches!(ch, 'a'..='y')\n")).includes(
+      '"z": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('            "f12" => Some(Self::F12),\n', "")).includes(
+      '"f12": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('"pagedown" | "pgdn" => Ok(Self::PageDown),', '"pagedown" => Ok(Self::PageDown),')).includes(
+      '"pgdn": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('"alt" | "meta" | "opt" => {', '"alt" | "meta" => {')).includes(
+      '"opt+c": web accepts, spawn-core rejects',
+    ),
+  );
+  // A key spawn-core gains is drift too: the web would refuse a key that works.
+  assert.ok(
+    driftOf(edited(TAB_ARM, `${TAB_ARM}            "menu" => Ok(Self::Menu),\n`)).includes(
+      '"menu": web rejects, spawn-core accepts',
+    ),
+  );
+  // An alias that starts naming another key.
+  assert.ok(
+    driftOf(edited('"delete" | "del" => Ok(Self::Delete),', '"delete" => Ok(Self::Delete),\n            "del" => Ok(Self::Insert),')).includes(
+      '"del": web sends "delete", a different key to spawn-core',
+    ),
+  );
+
+  // A key rejected before the arms are reached: the arms still name it, so
+  // only reading each function whole can tell. The reader refuses the edit.
+  const FROM_TOKEN = "    fn from_token(token: &str) -> Result<Self, String> {\n";
+  const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
+  const NOT_FROM_TOKEN = /^unreadable: tui\.rs: KeyCode::from_token before its match is not the code this test reads/;
+  for (const guard of [
+    'if token == "9" { return None; }',
+    'if token.eq_ignore_ascii_case("tab") { return None; }',
+    'if token == "9" {\n            return Err(format!("unsupported VT key {token:?}"));\n        }',
+    'if lower == "tab" {\n            return Err(format!("unsupported VT key {token:?}"));\n        }',
+  ]) {
+    // As the function's first statement, and as the last one before its arms.
+    for (const anchor of [FROM_TOKEN, FROM_TOKEN_MATCH]) {
+      const source =
+        anchor === FROM_TOKEN ? edited(anchor, `${anchor}        ${guard}\n`) : inFrontOf(anchor, `        ${guard}\n`);
+      refuses(source, NOT_FROM_TOKEN);
+    }
+  }
+  // Without the edit the same two keys are read as keys: the refusals above
+  // are the edit's doing.
+  assert.deepEqual(driftOf(tui), []);
+
+  // The same in the other functions a key token passes through.
+  refuses(
+    inFrontOf("        match lower {\n", '        if lower == "f12" {\n            return None;\n        }\n'),
+    /^unreadable: tui\.rs: FunctionKey::from_lower_token before its match is not the code this test reads/,
+  );
+  refuses(
+    inFrontOf("    ch.is_ascii_lowercase()\n", "    if ch == '9' {\n        return false;\n    }\n"),
+    /^unreadable: tui\.rs: unreadable key char test: if ch == '9' \{ return false; \}/,
+  );
+  refuses(
+    inFrontOf(
+      "        if is_supported_key_char(ch) {\n",
+      "        if ch == '9' {\n            return Err(format!(\"unsupported VT key char {ch:?}\"));\n        }\n",
+    ),
+    /^unreadable: tui\.rs: KeyChar::new is not the code this test reads/,
+  );
+  const PARSE_GUARD = '        if raw.eq_ignore_ascii_case("tab") {\n            return Err(format!("invalid key chord {raw:?}"));\n        }\n';
+  refuses(
+    inFrontOf("        let parts: Vec<&str> = raw.split('+').collect();\n", PARSE_GUARD),
+    /^unreadable: tui\.rs: KeyChord::parse before its match is not the code this test reads/,
+  );
+  refuses(
+    inFrontOf("        let code = KeyCode::from_token(key_token)?;\n", PARSE_GUARD),
+    /^unreadable: tui\.rs: KeyChord::parse after its match is not the code this test reads/,
+  );
+  // A guard inside an arm, on an arm, or an arm that shadows a later one.
+  refuses(
+    inFrontOf(
+      "                    modifiers.shift = true;\n",
+      '                    if key_token == "tab" {\n                        return Err(format!("no shift+tab in {raw:?}"));\n                    }\n',
+    ),
+    /^unreadable: tui\.rs: KeyChord::parse's "shift" arm is not the code this test reads/,
+  );
+  refuses(
+    edited(TAB_ARM, '            "tab" => {\n                if token != "tab" {\n                    return Err(format!("unsupported VT key {token:?}"));\n                }\n                Ok(Self::Tab)\n            }\n'),
+    /^unreadable: tui\.rs: unreadable key arm: "tab" =>/,
+  );
+  refuses(
+    edited(TAB_ARM, '            "tab" if token == "tab" => Ok(Self::Tab),\n'),
+    /^unreadable: tui\.rs: unreadable pattern: "tab" if token == "tab"/,
+  );
+  refuses(
+    inFrontOf(TAB_ARM, '            "enter" | "tab" => Ok(Self::Enter),\n'),
+    /^unreadable: tui\.rs: KeyCode::from_token names "enter" twice/,
+  );
+  refuses(
+    inFrontOf(TAB_ARM, '            _ if token == "9" => Err(format!("unsupported VT key {token:?}")),\n'),
+    /^unreadable: tui\.rs: unreadable key arm: _ if token == "9" =>/,
+  );
+});
+
+test("the key chord drift check reads the line that opens a match or a function: an arm or a guard there is not skipped", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  /** tui.rs with `code` behind the `{` that ends the line `opening`, on that
+   * same line: where Rust reads it first, and a reader that starts at the
+   * next line never looks. */
+  const onOpeningLineOf = (opening: string, code: string, source = tui) => {
+    assert.ok(opening.endsWith("{\n"));
+    return edited(opening, `${opening.slice(0, -1)} ${code}\n`, source);
+  };
+  const PARSE_MATCH = "            match token.to_ascii_lowercase().as_str() {\n";
+  const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
+  const FUNCTION_MATCH = "        match lower {\n";
+
+  // A guarded arm in front of the modifier arms: Rust now rejects `CTRL+a`,
+  // and every arm on the lines below still stands as it was (review R5).
+  refuses(
+    onOpeningLineOf(PARSE_MATCH, '"ctrl" if *token == "CTRL" => return Err("disabled".into()),'),
+    /^unreadable: tui\.rs: unreadable modifier arm: "ctrl" if \*token == "CTRL" => return Err\("disabled"\.into\(\)\),$/,
+  );
+  // The same arm without its guard, and one of a shape the arms below have:
+  // it shadows the arm that names the token later.
+  refuses(
+    onOpeningLineOf(PARSE_MATCH, '"ctrl" => return Err("disabled".into()),'),
+    /^unreadable: tui\.rs: unreadable modifier arm: "ctrl" => return Err/,
+  );
+  refuses(
+    onOpeningLineOf(
+      PARSE_MATCH,
+      '"ctrl" => { if modifiers.alt { return Err(format!("duplicate alt modifier in {raw:?}")); } modifiers.alt = true; }',
+    ),
+    /^unreadable: tui\.rs: KeyChord::parse names "ctrl" twice$/,
+  );
+
+  // The named keys and the function keys are read the same way.
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, '"tab" if token != "tab" => return Err(format!("unsupported VT key {token:?}")),'),
+    /^unreadable: tui\.rs: unreadable key arm: "tab" if token != "tab" => return Err/,
+  );
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, '"tab" => Ok(Self::Escape),'),
+    /^unreadable: tui\.rs: KeyCode::from_token names "tab" twice$/,
+  );
+  refuses(
+    onOpeningLineOf(FUNCTION_MATCH, '"f12" if lower.len() == 4 => None,'),
+    /^unreadable: tui\.rs: unreadable function key arm: "f12" if lower\.len\(\) == 4 => None,$/,
+  );
+  // An arm there is an arm: a key spawn-core gains on that line is drift.
+  const gained = driftOf(onOpeningLineOf(FROM_TOKEN_MATCH, '"menu" => Ok(Self::Menu),'));
+  assert.deepEqual(gained, ['"menu": web rejects, spawn-core accepts']);
+  // A comment there is no arm, and is not waved through either.
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, "// named keys"),
+    /^unreadable: tui\.rs: unreadable match arm: \/\/ named keys$/,
+  );
+
+  // The line that opens a function is read too. Rust takes each of these: an
+  // early return, then the old body as a block of its own.
+  const fnWrapped = (opening: string, guard: string, lastLines: string, closing: string) =>
+    edited(lastLines, `${lastLines}${closing}`, onOpeningLineOf(opening, guard));
+  refuses(
+    fnWrapped(
+      "fn is_supported_key_char(ch: char) -> bool {\n",
+      "if ch == '9' { return false; } true && {",
+      "            '`' | '\\\\' | '[' | ']' | ',' | '=' | '-' | '.' | '\\'' | ';' | '/'\n        )\n}\n",
+      "}\n",
+    ),
+    /^unreadable: tui\.rs: unreadable key char test: if ch == '9' \{ return false; \} true && \{/,
+  );
+  refuses(
+    fnWrapped(
+      "    fn from_token(token: &str) -> Result<Self, String> {\n",
+      'if token == "9" { return Err(format!("unsupported VT key {token:?}")); } {',
+      '            _ => Err(format!("unsupported VT key {token:?}")),\n        }\n    }\n',
+      "    }\n",
+    ),
+    /^unreadable: tui\.rs: KeyCode::from_token before its match is not the code this test reads/,
+  );
+  refuses(
+    fnWrapped(
+      "    fn from_lower_token(lower: &str) -> Option<Self> {\n",
+      'if lower == "f12" { return None; } {',
+      '            "f12" => Some(Self::F12),\n            _ => None,\n        }\n    }\n',
+      "    }\n",
+    ),
+    /^unreadable: tui\.rs: FunctionKey::from_lower_token before its match is not the code this test reads/,
+  );
+
+  // A brace inside a string or a comment closes nothing: the block ends where
+  // Rust ends it, and the arms behind such a line are still read as arms.
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const braceInString = driftOf(edited(TAB_ARM, '            "}" => Ok(Self::Escape),\n            "tabulator" => Ok(Self::Tab),\n'));
+  assert.ok(braceInString.includes('"tab": web accepts, spawn-core rejects'), braceInString.join("\n"));
+  assert.ok(!braceInString.some((line) => line.startsWith("unreadable")), braceInString.join("\n"));
+  refuses(
+    edited(TAB_ARM, `            // } an arm that is gone\n${TAB_ARM}`),
+    /^unreadable: tui\.rs: unreadable match arm: \/\/ \} an arm that is gone$/,
+  );
+
+  // Unedited, all of it reads clean: the refusals above are the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("the Rust reader tells code from comments, strings and char literals the way rustc does", () => {
+  /** The block that opens `source` closes with its last character. */
+  const closesAtItsEnd = (source: string) => {
+    assert.ok(source.startsWith("{") && source.endsWith("}"), source);
+    assert.equal(rustBlockEnd(source, 0), source.length - 1, source);
+  };
+  // A brace that is not code opens and closes nothing.
+  for (const notCode of [
+    "// } to the end of the line\n",
+    "/* } */",
+    "/* outer /* } */ } */",
+    "/* /* /* } */ } */ } */",
+    "/** } a doc comment */",
+    '"}"',
+    '"\\"}"',
+    '"\\\\" /* } */',
+    'b"}"',
+    'c"}"',
+    'r"}"',
+    'r"\\" /* } */',
+    'r#" " } "#',
+    'r#"}"#',
+    'r##" "# } "##',
+    'br#" " } "#',
+    'cr#" " } "#',
+    'let _ = r#" " } "#;',
+    "'}'",
+    "b'}'",
+    "'\\u{7d}'",
+    "'\\''; '}'",
+    "'\\\\'; '}'",
+    "'\"'; /* } */ '\"'",
+  ]) {
+    closesAtItsEnd(`{ ${notCode} }`);
+    closesAtItsEnd(`{ { ${notCode} } ${notCode} }`);
+    // The same text opens nothing either.
+    closesAtItsEnd(`{ ${notCode.replaceAll("}", "{")} }`);
+  }
+  // A lifetime or a label is code, not the start of a char literal: the brace
+  // behind it counts, and so does the one a quote further on.
+  closesAtItsEnd("{ fn first<'a>(x: &'a str) -> &'a str { x } }");
+  closesAtItsEnd("{ let x: &'static str = y; { } let z: Cow<'_, str> = w; }");
+  closesAtItsEnd("{ 'outer: loop { break 'outer; } }");
+  closesAtItsEnd("{ let a = ['{', '}']; if c == 'a' { } }");
+  assert.equal(rustBlockEnd("{ let x: &'a str = y; } '}'", 0), 22);
+  // A raw identifier and a number are code; neither is a string prefix.
+  closesAtItsEnd("{ let r#match = 0x1b; { } }");
+  closesAtItsEnd('{ let r = "}"; let br = r; { } }');
+  // A block that is closed ends there; one that is not has no end.
+  assert.equal(rustBlockEnd("{ { } } }", 0), 6);
+  assert.equal(rustBlockEnd("{ { }", 0), -1);
+
+  // What never ends is an error, never read to wherever a brace turns up.
+  for (const [source, why] of [
+    ["{ /* } }", /unterminated block comment/],
+    ["{ /* outer /* inner */ } }", /unterminated block comment/],
+    ['{ " } }', /unterminated string/],
+    ['{ r#" " } }', /unterminated raw string/],
+    ['{ r##" "# } }', /unterminated raw string/],
+    ["{ '\\u{7d} }\n}", /unterminated char literal/],
+    ["{ '' }", /empty char literal/],
+    ["{ ' ; }", /unreadable quote/],
+    ['{ f"}" }', /unknown string prefix f/],
+    ["{ x'}' }", /unknown literal prefix x/],
+    ["{ b'ab }", /unreadable byte literal/],
+  ] as const) {
+    assert.throws(() => rustBlockEnd(source, 0), why, source);
+  }
+
+  // Text that stands in a comment or a string is not found as code.
+  const twice = 'impl A {\n    /* fn f() { } */\n    const S: &str = "fn f() { }";\n    fn f() { }\n}\n';
+  assert.deepEqual(rustCodeOccurrences(twice, "fn f()", 0, twice.length), [twice.lastIndexOf("fn f()")]);
+  assert.equal(rustFnBody(twice, "impl A {", "fn f()"), " ");
+
+  // All of tui.rs reads to its end, and its braces are balanced.
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+  let depth = 0;
+  let opaque = 0;
+  for (const token of rustTokens(tui, 0)) {
+    if (token.opaque) opaque += 1;
+    else if (tui[token.at] === "{") depth += 1;
+    else if (tui[token.at] === "}") depth -= 1;
+    assert.ok(depth >= 0, `tui.rs: a block closes at offset ${token.at} that was never opened`);
+  }
+  assert.equal(depth, 0);
+  assert.ok(opaque > 1_000, "its comments and strings were seen as such");
+});
+
+test("a Rust char literal is read as the character rustc reads, and an unknown escape is an error", () => {
+  for (const [literal, char] of [
+    ["'a'", "a"],
+    ["'0'", "0"],
+    ["' '", " "],
+    ["'\"'", '"'],
+    ["'\\0'", "\u0000"],
+    ["'\\n'", "\n"],
+    ["'\\r'", "\r"],
+    ["'\\t'", "\t"],
+    ["'\\\\'", "\\"],
+    ["'\\''", "'"],
+    ["'\\\"'", '"'],
+    ["'\\x00'", "\u0000"],
+    ["'\\x1b'", "\u001b"],
+    ["'\\x1B'", "\u001b"],
+    ["'\\x41'", "A"],
+    ["'\\x7f'", "\u007f"],
+    ["'\\u{0}'", "\u0000"],
+    ["'\\u{0000}'", "\u0000"],
+    ["'\\u{41}'", "A"],
+    ["'\\u{e9}'", "é"],
+    ["'\\u{FEFF}'", "\ufeff"],
+    ["'\\u{1F680}'", "🚀"],
+    ["'\\u{10ffff}'", "\u{10ffff}"],
+    ["'\\u{00d7ff}'", "\ud7ff"],
+  ] as const) {
+    assert.equal(rustChar(literal), char, literal);
+  }
+  // `\0` is NUL and nothing else: never the digit behind the backslash.
+  assert.notEqual(rustChar("'\\0'"), "0");
+  for (const literal of [
+    "'\\q'",
+    "'\\a'",
+    "'\\e'",
+    "'\\1'",
+    "'\\01'",
+    "'\\00'",
+    "'\\N'",
+    "'\\x'",
+    "'\\x1'",
+    "'\\x1g'",
+    "'\\x80'",
+    "'\\xff'",
+    "'\\x001'",
+    "'\\u'",
+    "'\\u0041'",
+    "'\\u{}'",
+    "'\\u{g}'",
+    "'\\u{1234567}'",
+    "'\\u{110000}'",
+    "'\\u{d800}'",
+    "'\\u{DFFF}'",
+    "'\\u{1_F680}'",
+    "'\\u{41'",
+    "'\\'",
+    "''",
+    "'ab'",
+    "a",
+  ]) {
+    assert.throws(() => rustChar(literal), /^Error: tui\.rs: unreadable char literal: /, literal);
+  }
+});
+
+test("the key chord drift check fails for a key char spawn-core gains by an escape, whatever the escape", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  const LAST_KEY_CHARS = "'\\'' | ';' | '/'\n";
+  /** tui.rs with one more char literal in `is_supported_key_char`. */
+  const withKeyChar = (literal: string) => edited(LAST_KEY_CHARS, `'\\'' | ';' | '/' | ${literal}\n`);
+  assert.ok(withKeyChar("'\\0'").includes("| '/' | '\\0'\n        )\n}"), "the edit is in the function");
+
+  // NUL, by each of its spellings: spawn-core would take it, the web does not.
+  // Read as the digit behind the backslash it is `0`, a key both sides have,
+  // and nothing is reported (review R6).
+  for (const nul of ["'\\0'", "'\\x00'", "'\\u{0}'", "'\\u{0000}'"]) {
+    const drift = driftOf(withKeyChar(nul));
+    assert.ok(drift.includes('"\\u0000": web rejects, spawn-core accepts'), `${nul}: ${drift.join("\n")}`);
+    assert.ok(
+      drift.includes('"\\u0000": spawn-core\'s is_supported_key_char takes it, the web has no such key'),
+      `${nul}: ${drift.join("\n")}`,
+    );
+  }
+  // Escape, by both of its spellings.
+  for (const esc of ["'\\x1b'", "'\\u{1b}'"]) {
+    const drift = driftOf(withKeyChar(esc));
+    assert.ok(drift.includes('"\\u001b": web rejects, spawn-core accepts'), `${esc}: ${drift.join("\n")}`);
+  }
+  // A printable key the web refuses, spelled as an escape.
+  assert.ok(driftOf(withKeyChar("'\\x21'")).includes('"!": web rejects, spawn-core accepts'));
+  assert.ok(driftOf(withKeyChar("'\\u{21}'")).includes('"!": web rejects, spawn-core accepts'));
+  assert.ok(driftOf(withKeyChar("'\\\"'")).includes('"\\"": web rejects, spawn-core accepts'));
+  // A character `KeyChord::parse` refuses as whitespace, by Rust's test or by
+  // this file's: it is a key char all the same, and the web has none.
+  for (const [literal, char] of [
+    ["'\\n'", "\\n"],
+    ["'\\t'", "\\t"],
+    ["'\\u{feff}'", "\ufeff"],
+    ["'\\u{85}'", "\u0085"],
+  ]) {
+    const drift = driftOf(withKeyChar(literal));
+    assert.ok(
+      drift.includes(`"${char}": spawn-core's is_supported_key_char takes it, the web has no such key`),
+      `${literal}: ${drift.join("\n")}`,
+    );
+  }
+  // A range that ends in an escape is read to its end.
+  assert.ok(
+    driftOf(withKeyChar("'\\x21'..='\\x23'")).includes('"#": web rejects, spawn-core accepts'),
+  );
+
+  // An escape that is none, or one out of range: refused, not read as the
+  // character behind the backslash (`q`, `a` and `1` are keys both sides have).
+  for (const literal of ["'\\q'", "'\\a'", "'\\1'", "'\\x80'", "'\\x1'", "'\\u{110000}'", "'\\u{d800}'", "'\\u{}'"]) {
+    refuses(withKeyChar(literal), /^unreadable: tui\.rs: unreadable char literal: '\\/);
+  }
+  // The same in the arm that builds a key from an escape.
+  const BACKSLASH_ARM = "\"backslash\" => Ok(Self::Char(KeyChar('\\\\'))),";
+  assert.deepEqual(
+    driftOf(edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\x5c'))),")),
+    [],
+    "the same key by another spelling is no drift",
+  );
+  assert.ok(
+    driftOf(edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\0'))),")).includes(
+      '"backslash": web sends "\\\\", a different key to spawn-core',
+    ),
+  );
+  refuses(
+    edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\q'))),"),
+    /^unreadable: tui\.rs: unreadable char literal: '\\q'$/,
+  );
+
+  // Unedited, all of it reads clean: what is reported above is the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("a Rust char set counts Unicode scalar values, not UTF-16 units", () => {
+  // One char above U+FFFF is two UTF-16 units: `length` says 2 of it, and
+  // `charCodeAt(0)` its high surrogate, 0xD800.
+  assert.equal("\u{10000}".length, 2);
+  assert.equal(scalarIn("\u{10000}"), 0x10000);
+  assert.equal(scalarIn("\u{10ffff}"), 0x10ffff);
+  assert.equal(scalarIn("a"), 0x61);
+  for (const none of ["", "ab", "\u{10000}\u{10000}", "a\u{10000}", "\ud800", "\udfff", "\ud800a"]) {
+    assert.equal(scalarIn(none), null, JSON.stringify(none));
+  }
+
+  // From the last char of the BMP to the first above it: two chars.
+  const acrossBmp = new RustCharSet();
+  acrossBmp.add("\u{ffff}", "\u{10000}");
+  assert.deepEqual(
+    ["\u{fffe}", "\u{ffff}", "\u{10000}", "\u{10001}"].map((char) => acrossBmp.has(char)),
+    [false, true, true, false],
+  );
+  assert.equal(acrossBmp.has("\ud800"), false, "half of U+10000 is no char");
+  assert.equal(acrossBmp.has("\u{10000}\u{10000}"), false, "two chars are not one");
+  assert.deepEqual(acrossBmp.ascii(), []);
+  assert.deepEqual(acrossBmp.beyondAscii(), [[0xffff, 0x10000]]);
+
+  // A range across the surrogates holds the scalars on both sides of them.
+  const acrossSurrogates = new RustCharSet();
+  acrossSurrogates.add("\u{d7ff}", "\u{e000}");
+  assert.ok(acrossSurrogates.has("\u{d7ff}") && acrossSurrogates.has("\u{e000}"));
+  assert.equal(acrossSurrogates.has("\udbff"), false);
+
+  // A range that starts in ASCII and ends above it is told apart at U+007F.
+  const fromAscii = new RustCharSet();
+  fromAscii.add("~", "\u{a0}");
+  fromAscii.add("a");
+  assert.deepEqual(fromAscii.ascii(), ["a", "~", "\u007f"]);
+  assert.deepEqual(fromAscii.beyondAscii(), [[0x80, 0xa0]]);
+
+  // Every scalar there is: held as one range, and nothing is spelled out.
+  const all = new RustCharSet();
+  all.add("\u{0}", "\u{10ffff}");
+  assert.equal(all.ascii().length, 128);
+  assert.deepEqual(all.beyondAscii(), [[0x80, 0x10ffff]]);
+  assert.ok(all.has("\u{1f600}"));
+
+  const set = new RustCharSet();
+  assert.throws(() => set.add("b", "a"), /^Error: tui\.rs: char range runs backwards: U\+0062\.\.=U\+0061$/);
+  assert.throws(
+    () => set.add("\u{10000}", "\u{ffff}"),
+    /^Error: tui\.rs: char range runs backwards: U\+10000\.\.=U\+FFFF$/,
+  );
+  for (const [first, last] of [["ab", "c"], ["a", "bc"], ["", "a"], ["\ud800", "\udfff"], ["a", "\udc00"]]) {
+    assert.throws(() => set.add(first, last), /^Error: tui\.rs: not one char: /, JSON.stringify([first, last]));
+  }
+  assert.deepEqual(set.beyondAscii(), [], "a refused range adds nothing");
+  assert.deepEqual(set.ascii(), []);
+});
+
+test("the key chord drift check fails for a key char above U+FFFF, alone or in a range, and for a range of any size", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  const LAST_KEY_CHARS = "'\\'' | ';' | '/'\n";
+  /** tui.rs with one more item in `is_supported_key_char`'s `matches!`. */
+  const withKeyChars = (item: string) => edited(LAST_KEY_CHARS, `'\\'' | ';' | '/' | ${item}\n`);
+  const accepted = (char: string) => `${JSON.stringify(char)}: web rejects, spawn-core accepts`;
+  const coreOnly = (char: string, where = "") =>
+    `${JSON.stringify(char)}: spawn-core's is_supported_key_char takes it, the web has no such key${where}`;
+  /** The drift of tui.rs with `item` added holds every line of `lines`. */
+  const drifts = (item: string, ...lines: string[]) => {
+    const drift = driftOf(withKeyChars(item));
+    for (const line of lines) assert.ok(drift.includes(line), `${item}: ${line} is not in\n${drift.join("\n")}`);
+  };
+
+  // U+FFFF to U+10000: two chars. Counted in UTF-16 units the range ran from
+  // 0xFFFF down to 0xD800, was read as empty, and the check stayed green
+  // (review R7).
+  drifts(
+    "'\\u{ffff}'..='\\u{10000}'",
+    accepted("\u{ffff}"),
+    coreOnly("\u{ffff}", " (U+FFFF, the first such of U+FFFF..=U+10000)"),
+  );
+  // One char above the BMP is one char: a key token `KeyChord::parse` takes.
+  drifts("'\\u{10000}'", accepted("\u{10000}"), coreOnly("\u{10000}"));
+  drifts(
+    "'\\u{1f600}'..='\\u{1f601}'",
+    accepted("\u{1f600}"),
+    coreOnly("\u{1f600}", " (U+1F600, the first such of U+1F600..=U+1F601)"),
+  );
+  // The same chars written out instead of escaped.
+  drifts("'\u{1f600}'", accepted("\u{1f600}"), coreOnly("\u{1f600}"));
+  drifts(
+    "'\u{1f600}'..='\u{1f601}'",
+    coreOnly("\u{1f600}", " (U+1F600, the first such of U+1F600..=U+1F601)"),
+  );
+  // The last scalar there is, and a range that ends on it.
+  drifts("'\\u{10ffff}'", accepted("\u{10ffff}"), coreOnly("\u{10ffff}"));
+  drifts(
+    "'\\u{10fffe}'..='\\u{10ffff}'",
+    coreOnly("\u{10fffe}", " (U+10FFFE, the first such of U+10FFFE..=U+10FFFF)"),
+  );
+
+  // A range from inside ASCII to above it: its ASCII chars one by one, and
+  // the rest by its first char.
+  drifts(
+    "'\\x7e'..='\\u{a0}'",
+    accepted("~"),
+    accepted("\u007f"),
+    coreOnly("~"),
+    coreOnly("\u007f"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+00A0)"),
+  );
+  // A range across the surrogates is one rustc takes: both sides are chars.
+  drifts(
+    "'\\u{d7ff}'..='\\u{e000}'",
+    accepted("\u{d7ff}"),
+    coreOnly("\u{d7ff}", " (U+D7FF, the first such of U+D7FF..=U+E000)"),
+  );
+
+  // Every scalar above ASCII, and every scalar: over a million chars. The
+  // check says so at the first of them above ASCII and spells none of the
+  // others out: one line for the range, not one per char.
+  drifts(
+    "'\\u{80}'..='\\u{10ffff}'",
+    accepted("\u0080"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+10FFFF)"),
+  );
+  const aboveAscii = driftOf(withKeyChars("'\\u{80}'..='\\u{10ffff}'"));
+  assert.equal(
+    aboveAscii.filter((line) => line.includes("the web has no such key")).length,
+    1,
+    "one line for the range",
+  );
+  assert.ok(aboveAscii.length < 16, "and besides it only the tokens every run compares");
+  drifts(
+    "'\\0'..='\\u{10ffff}'",
+    accepted("!"),
+    coreOnly("\u0000"),
+    coreOnly("\u0080", " (U+0080, the first such of U+0080..=U+10FFFF)"),
+  );
+  const everyScalar = driftOf(withKeyChars("'\\0'..='\\u{10ffff}'"));
+  assert.equal(
+    everyScalar.filter((line) => line.includes("the web has no such key")).length,
+    128 - 47 + 1,
+    "the ASCII chars the web has no key for, one by one, and one line for all above",
+  );
+
+  // A range that runs backwards is an error to rustc, and to this reader:
+  // never an empty range that adds nothing.
+  refuses(
+    withKeyChars("'\\u{10000}'..='\\u{ffff}'"),
+    /^unreadable: tui\.rs: char range runs backwards: U\+10000\.\.=U\+FFFF$/,
+  );
+  refuses(withKeyChars("'b'..='a'"), /^unreadable: tui\.rs: char range runs backwards: U\+0062\.\.=U\+0061$/);
+  refuses(withKeyChars("'\u{1f601}'..='\u{1f600}'"), /^unreadable: tui\.rs: char range runs backwards: U\+1F601\.\.=U\+1F600$/);
+  // A surrogate is no char, as an end of a range or written out alone (which
+  // only a string in memory can hold: a file read as UTF-8 has none).
+  refuses(withKeyChars("'\\u{d800}'..='\\u{dfff}'"), /^unreadable: tui\.rs: unreadable char literal: '\\u\{d800\}'$/);
+  refuses(withKeyChars("'a'..='\\u{dfff}'"), /^unreadable: tui\.rs: unreadable char literal: '\\u\{dfff\}'$/);
+  refuses(withKeyChars("'\ud800'"), /^unreadable: tui\.rs: unreadable char literal: /);
+  // Two chars between the quotes are no char literal, above U+FFFF either.
+  refuses(withKeyChars("'\u{1f600}\u{1f601}'"), /^unreadable: /);
+  // A range has two ends.
+  refuses(withKeyChars("'a'..='b'..='c'"), /^unreadable: /);
+
+  // A range inside the keys both sides have is no drift, by any spelling.
+  assert.deepEqual(driftOf(withKeyChars("'a'..='c'")), []);
+  assert.deepEqual(driftOf(withKeyChars("'\\x61'..='\\u{63}'")), []);
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("key chord tokens are lower-cased as spawn-core does it: ASCII letters only", () => {
+  assert.equal(normalizeKeyChord("K"), "k");
+  assert.equal(normalizeKeyChord("CTRL+K"), "ctrl+k");
+  assert.equal(normalizeKeyChord("BackSpace"), "backspace");
+  // The Kelvin sign is `k` in Unicode's lower case, and no key to
+  // `to_ascii_lowercase`: spawn-core rejects the token, and so does the web.
+  assert.equal("\u212a".toLowerCase(), "k");
+  for (const raw of ["\u212a", "ctrl+\u212a", "bac\u212aspace", "bac\u212aslash", "shift+\u212a"]) {
+    assert.equal(normalizeKeyChord(raw), null, JSON.stringify(raw));
+  }
+  assert.equal(directKeyFromEvent({ key: "\u212a", ctrlKey: true }), null);
+  assert.deepEqual(directKeyFromEvent({ key: "\u212a" }), { kind: "unsupported", key: "\u212a" });
+});
+
+test("the key chord drift check reads a function to the brace Rust ends it at, past a brace in a comment or a raw string", () => {
+  const { tui, edited, inFrontOf, driftOf, refuses } = tuiUnderEdit();
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const MENU_ARM = '            "menu" => Ok(Self::Menu),\n';
+  const FROM_TOKEN = "    fn from_token(token: &str) -> Result<Self, String> {\n";
+  const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
+  const KEY_CHARS_END = "'\\'' | ';' | '/'\n        )\n";
+  const INJECTED = ["/* } */", "/* outer /* } */ } */", 'let _ = r#" " } "#;'];
+  const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+  for (const injected of INJECTED) {
+    // In the impl, in front of the function: Rust reads on, and so does the
+    // reader. The function is read whole, and a key it gains behind the brace
+    // is reported as that key.
+    const item = injected.startsWith("let") ? `fn probe() { ${injected} }` : injected;
+    const inImpl = inFrontOf(FROM_TOKEN, `    ${item}\n`);
+    assert.deepEqual(driftOf(inImpl), [], injected);
+    assert.deepEqual(
+      driftOf(edited(TAB_ARM, `${TAB_ARM}${MENU_ARM}`, inImpl)),
+      ['"menu": web rejects, spawn-core accepts'],
+      injected,
+    );
+
+    // In the function, in front of a key it gains. A reader that took the
+    // brace for code would end the function there and never see the key. It
+    // is read to its real end: the refusal names the injected line whole,
+    // because a statement or a comment there is not code this test knows.
+    if (injected.startsWith("let")) {
+      const source = edited(TAB_ARM, `${TAB_ARM}${MENU_ARM}`, inFrontOf(FROM_TOKEN_MATCH, `        ${injected}\n`));
+      refuses(
+        source,
+        new RegExp(
+          `^unreadable: tui\\.rs: KeyCode::from_token before its match is not the code this test reads: .*${literally(injected)}$`,
+        ),
+      );
+    } else {
+      const source = edited(TAB_ARM, `${TAB_ARM}            ${injected}\n${MENU_ARM}`);
+      refuses(source, new RegExp(`^unreadable: tui\\.rs: unreadable match arm: ${literally(injected)}$`));
+    }
+    // The same in the one-expression function, in front of a key char it gains.
+    refuses(
+      edited(KEY_CHARS_END, `${KEY_CHARS_END}        ${injected.startsWith("let") ? '/* r#" " } "# */' : injected}\n        || matches!(ch, '!')\n`),
+      new RegExp(
+        `^unreadable: tui\\.rs: unreadable key char test: +${literally(injected.startsWith("let") ? '/* r#" " } "# */' : injected)} \\|\\| matches!\\(ch, '!'\\)$`,
+      ),
+    );
+  }
+
+  // A raw string in an arm, where the old reader saw a string end at the
+  // first quote: the arm is not one this test knows, and is named whole.
+  refuses(
+    edited(TAB_ARM, `            "tab" => { let _ = r#" " } "#; Ok(Self::Tab) }\n${MENU_ARM}`),
+    /^unreadable: tui\.rs: unreadable key arm: "tab" => \{ let _ = r#" " \} "#; Ok\(Self::Tab\) \}$/,
+  );
+
+  // A copy of a function in a comment or a string is not the function: the
+  // one rustc compiles is read, and what it gains is reported.
+  const FROM_TOKEN_END = '            _ => Err(format!("unsupported VT key {token:?}")),\n        }\n    }\n';
+  const realFn = tui.slice(tui.indexOf(FROM_TOKEN), tui.indexOf(FROM_TOKEN_END) + FROM_TOKEN_END.length);
+  assert.ok(realFn.startsWith(FROM_TOKEN) && realFn.includes(TAB_ARM) && realFn.endsWith(FROM_TOKEN_END));
+  const gained = tui.replace(TAB_ARM, `${TAB_ARM}${MENU_ARM}`);
+  for (const decoy of [`    /*\n${realFn}    */\n`, `    const DECOY: &str = r#"\n${realFn}"#;\n`]) {
+    const source = gained.replace(FROM_TOKEN, `${decoy}${FROM_TOKEN}`);
+    assert.equal(source.split(FROM_TOKEN).length, 3, "the signature stands twice in the text");
+    assert.deepEqual(driftOf(source), ['"menu": web rejects, spawn-core accepts']);
+  }
+  // A second one in code is refused: which of the two Rust calls is not
+  // something a reader of the text can tell.
+  refuses(
+    gained.replace(FROM_TOKEN, `    #[cfg(any())]\n${realFn}${FROM_TOKEN}`),
+    /^unreadable: tui\.rs: fn from_token\(token: &str\) -> Result<Self, String> stands 2 times in impl KeyCode \{, not once$/,
+  );
+  refuses(
+    `${tui}\n#[cfg(any())]\nimpl KeyCode {\n${realFn}}\n`,
+    /^unreadable: tui\.rs: impl KeyCode \{ stands 2 times, not once$/,
+  );
+
+  // Unedited, all of it reads clean: the refusals above are the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
+});
+
+function capsFor(snapshot: TuiSnapshot, role: SessionRole = { kind: "operator" }): ActionCapabilities {
+  return evaluateActionCapabilities(
+    role,
+    false,
+    { kind: "ready", address: snapshot.address, snapshot, capturedAtMs: 1_000 },
+    snapshot.address,
+  );
+}
+
+const keys = (...chords: string[]): DirectKeyBatch => ({ kind: "send_keys", keys: chords });
+const namedKey = (key: string): DirectKeyInput => ({ kind: "send_key", key });
+const INTERRUPT = { kind: "interrupt" } as const;
+
+test("directKeyToAction sends guarded send_keys or an interrupt, and fails closed on PlainTextOnly", () => {
+  const styledCaps = capsFor(styledSnapshotFixture("t1", "0xaaaa111122223333"));
+  assert.equal(directKeyboardSupport(styledCaps), "keys");
+
+  assert.deepEqual(directKeyToAction(INTERRUPT, styledCaps), {
+    ok: true,
+    action: { action: "interrupt", timeout_ms: 5_000 },
+  });
+  assert.deepEqual(directKeyToAction(keys("enter"), styledCaps), {
+    ok: true,
+    action: { action: "send_keys", keys: ["enter"], expected_guard: "0xaaaa111122223333" },
+  });
+  // Keys typed in a row are one request against one guard.
+  assert.deepEqual(directKeyToAction(keys("l", "s", "space", "shift+a", "ctrl+d", "enter"), styledCaps), {
+    ok: true,
+    action: {
+      action: "send_keys",
+      keys: ["l", "s", "space", "shift+a", "ctrl+d", "enter"],
+      expected_guard: "0xaaaa111122223333",
+    },
+  });
+  // A chord the server would reject never leaves the browser.
+  assert.equal(directKeyToAction(keys("a", "!"), styledCaps).ok, false);
+
+  // The same batch binds to whichever guard is current when it is sent.
+  const later = capsFor(styledSnapshotFixture("t1", "0xbbbb111122223333"));
+  assert.deepEqual(directKeyToAction(keys("enter"), later), {
+    ok: true,
+    action: { action: "send_keys", keys: ["enter"], expected_guard: "0xbbbb111122223333" },
+  });
+
+  // PlainTextOnly: every key fails closed, Enter included. Nothing is turned
+  // into send_text and nothing goes out unguarded; only the interrupt works.
+  const plainCaps = capsFor(plainTextSnapshotFixture("n252/t7"));
+  assert.equal(directKeyboardSupport(plainCaps), "interrupt_only");
+  for (const batch of [keys("enter"), keys("up"), keys("a"), keys("space"), keys("a", "enter")]) {
+    const refused = directKeyToAction(batch, plainCaps);
+    assert.equal(refused.ok, false, JSON.stringify(batch));
+    if (!refused.ok) assert.ok(refused.message.includes("PlainTextOnly"));
+  }
+  assert.deepEqual(directKeyToAction(INTERRUPT, plainCaps), {
+    ok: true,
+    action: { action: "interrupt", timeout_ms: 5_000 },
+  });
+
+  // ReadOnlyViewer and an exited terminal fail closed for every kind, with a reason.
+  const exited = styledSnapshotFixture("t1");
+  exited.live_state = { state: "exited" } as TuiSnapshot["live_state"];
+  for (const caps of [
+    capsFor(styledSnapshotFixture("t1"), { kind: "viewer", expiresAtMs: 9_999_999_999_999 }),
+    capsFor(exited),
+  ]) {
+    assert.equal(directKeyboardSupport(caps), "none");
+    for (const batch of [INTERRUPT, keys("enter")]) {
+      const blocked = directKeyToAction(batch, caps);
+      assert.equal(blocked.ok, false, batch.kind);
+      if (!blocked.ok) assert.ok(blocked.message.length > 0);
+    }
+  }
+
+  // Whatever the screen, a Direct Keyboard action is never send_text.
+  for (const caps of [styledCaps, later, plainCaps]) {
+    for (const batch of [INTERRUPT, keys("enter"), keys("a", "b")]) {
+      const built = directKeyToAction(batch, caps);
+      if (built.ok) assert.ok(["send_keys", "interrupt"].includes(built.action.action));
+    }
+  }
+});
+
+/** Enqueue each input for `address`, asserting every one is accepted. */
+function enqueueAll(
+  start: DirectKeyQueue,
+  address: string,
+  inputs: readonly DirectKeyInput[],
+): DirectKeyQueue {
+  let queue = start;
+  for (const input of inputs) {
+    const res = enqueueDirectKey(queue, address, input);
+    assert.equal(res.accepted, true);
+    queue = res.queue;
+  }
+  return queue;
+}
+
+/** Drain the queue for `address` one batch at a time, as the view does. */
+function drainAll(start: DirectKeyQueue, address: string): DirectKeyBatch[] {
+  const out: DirectKeyBatch[] = [];
+  let queue = start;
+  for (;;) {
+    const taken = takeDirectKeyBatch(queue, address);
+    queue = taken.queue;
+    if (!taken.next) return out;
+    assert.equal(taken.next.address, address);
+    out.push(taken.next.batch);
+  }
+}
+
+test("direct key queue leaves in FIFO batches: keys in a row together, an interrupt alone", () => {
+  const typed: DirectKeyInput[] = [
+    namedKey("up"),
+    namedKey("up"),
+    INTERRUPT,
+    namedKey("enter"),
+    INTERRUPT,
+    INTERRUPT,
+    namedKey("tab"),
+    namedKey("shift+a"),
+    namedKey("space"),
+  ];
+  const queue = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", typed);
+  assert.equal(queue.address, "t1");
+  assert.deepEqual(queue.pending, typed, "the queue holds keystrokes, one entry each");
+
+  const first = takeDirectKeyBatch(queue, "t1");
+  assert.deepEqual(first.next, { address: "t1", batch: keys("up", "up") });
+  assert.equal(first.queue.pending.length, typed.length - 2);
+  assert.equal(first.queue.generation, queue.generation, "taking is not a reset");
+
+  assert.deepEqual(drainAll(queue, "t1"), [
+    keys("up", "up"),
+    INTERRUPT,
+    keys("enter"),
+    INTERRUPT,
+    INTERRUPT,
+    keys("tab", "shift+a", "space"),
+  ]);
+  assert.deepEqual(takeDirectKeyBatch(EMPTY_DIRECT_KEY_QUEUE, "t1"), {
+    queue: EMPTY_DIRECT_KEY_QUEUE,
+    next: null,
+  });
+
+  // A key typed after a batch was taken starts the next request: what was
+  // taken is already on the wire.
+  let live = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [namedKey("a")]);
+  const inFlight = takeDirectKeyBatch(live, "t1");
+  assert.deepEqual(inFlight.next?.batch, keys("a"));
+  live = enqueueAll(inFlight.queue, "t1", [namedKey("b"), namedKey("c")]);
+  assert.deepEqual(drainAll(live, "t1"), [keys("b", "c")]);
+});
+
+test("direct key queue holds at most 64 keystrokes and refuses the newest when full", () => {
+  assert.equal(DIRECT_KEY_QUEUE_MAX, 64);
+  const filled = enqueueAll(
+    EMPTY_DIRECT_KEY_QUEUE,
+    "t1",
+    Array.from({ length: DIRECT_KEY_QUEUE_MAX }, (_, i) => namedKey(i % 2 === 0 ? "up" : "down")),
+  );
+  assert.equal(filled.pending.length, 64);
+
+  for (const overflow of [namedKey("enter"), INTERRUPT]) {
+    const refused = enqueueDirectKey(filled, "t1", overflow);
+    assert.equal(refused.accepted, false, overflow.kind);
+    assert.deepEqual(refused.queue, filled, "a full queue keeps exactly what it held");
+  }
+
+  // A full queue of keys is one batch of 64 chords. Even with the longest
+  // chord there is, the request stays far under the server's 16 KiB body limit
+  // (`MAX_INPUT_BODY` in crates/spawn-cli/src/serve.rs).
+  const widest = enqueueAll(
+    EMPTY_DIRECT_KEY_QUEUE,
+    "t1",
+    Array.from({ length: DIRECT_KEY_QUEUE_MAX }, () => namedKey("ctrl+backspace")),
+  );
+  const batch = takeDirectKeyBatch(widest, "t1");
+  assert.equal(batch.queue.pending.length, 0);
+  assert.ok(batch.next);
+  const built = directKeyToAction(batch.next.batch, capsFor(styledSnapshotFixture("t1")));
+  assert.ok(built.ok && built.action.action === "send_keys");
+  if (built.ok && built.action.action === "send_keys") {
+    assert.equal(built.action.keys.length, 64);
+    assert.ok(new TextEncoder().encode(JSON.stringify(built.action)).length < 2 * 1024);
+  }
+
+  // Taking a batch makes room again.
+  const refilled = enqueueDirectKey(batch.queue, "t1", namedKey("enter"));
+  assert.equal(refilled.accepted, true);
+  assert.equal(refilled.queue.pending.length, 1);
+});
+
+test("direct key queue resets on agent switch and on toggle-off, and says so to a drain in flight", () => {
+  const typed = enqueueAll(EMPTY_DIRECT_KEY_QUEUE, "t1", [namedKey("d"), namedKey("enter")]);
+
+  // Toggle-off / unmount: an explicit reset drops everything and moves the generation.
+  const off = resetDirectKeyQueue(typed);
+  assert.deepEqual(off.pending, []);
+  assert.equal(off.address, null);
+  assert.equal(off.generation, typed.generation + 1);
+  assert.deepEqual(drainAll(off, "t1"), []);
+
+  // Agent switch seen by the drain: keys typed for t1 are never delivered to t2.
+  const switched = takeDirectKeyBatch(typed, "t2");
+  assert.equal(switched.next, null);
+  assert.deepEqual(switched.queue.pending, []);
+  assert.equal(switched.queue.generation, typed.generation + 1);
+  // Capture is off (or the view is gone): the target is null.
+  const gone = takeDirectKeyBatch(typed, null);
+  assert.equal(gone.next, null);
+  assert.deepEqual(gone.queue.pending, []);
+
+  // Agent switch seen by the next keydown: the old keys are dropped, not merged.
+  const retyped = enqueueDirectKey(typed, "t2", namedKey("x"));
+  assert.equal(retyped.accepted, true);
+  assert.equal(retyped.queue.address, "t2");
+  assert.equal(retyped.queue.generation, typed.generation + 1);
+  assert.deepEqual(drainAll(retyped.queue, "t2"), [keys("x")]);
+  assert.deepEqual(drainAll(retyped.queue, "t1"), []);
+
+  // A drain awaiting its request compares generations to learn it was reset,
+  // even when new keys for the same terminal arrived in the meantime.
+  const draining = takeDirectKeyBatch(typed, "t1");
+  const afterToggle = enqueueAll(resetDirectKeyQueue(draining.queue), "t1", [namedKey("y")]);
+  assert.notEqual(afterToggle.generation, draining.queue.generation);
+  assert.deepEqual(drainAll(afterToggle, "t1"), [keys("y")]);
+});
+
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+function deferred(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** A fake terminal host wired exactly as the view wires the real one: one
+ * shared action chain, composer actions through `dispatchSerializedAction`,
+ * Direct Keyboard through `drainDirectKeyQueue`, and one latest-snapshot cell
+ * that every reload writes and every key batch binds to.
+ *
+ * Each terminal has a guard that moves with every action it takes; a guarded
+ * action carrying any other guard is refused, as the server's 409 does. */
+function directKeyHarness(
+  options: {
+    selected?: string;
+    plainText?: readonly string[];
+    /** Runs while request `call` is in flight. `false` makes the server refuse
+     * it; throwing makes the request reject with no answer. */
+    onPost?: (call: number, h: ReturnType<typeof directKeyHarness>) => boolean | void | Promise<boolean | void>;
+    /** `false` makes reload `call` fail. */
+    onRefresh?: (call: number) => boolean | void;
+  } = {},
+) {
+  const turns = new Map<string, number>();
+  const guardAfter = (n: number) => `0x${n.toString(16).padStart(16, "0")}`;
+  const guardOf = (address: string) => guardAfter(turns.get(address) ?? 0);
+  const snapshotOf = (address: string): TuiSnapshot =>
+    options.plainText?.includes(address)
+      ? plainTextSnapshotFixture(address)
+      : styledSnapshotFixture(address, guardOf(address));
+  let fetchSeq = 0;
+  // As the view keeps it: per terminal, the newest fetch that had started when
+  // the newest action aimed at it got its answer.
+  const answered = new Map<string, number>();
+  const land = (address: string, seq: number, snapshot: TuiSnapshot) => {
+    if (h.selected !== address || isStaleSnapshotFetch(h.latest, address, seq)) return;
+    h.latest = { address, snapshot, seq };
+  };
+  const ports = {
+    serialized: createActionChain(),
+    async post(address: string, action: TuiAction): Promise<boolean> {
+      h.inFlight += 1;
+      h.maxInFlight = Math.max(h.maxInFlight, h.inFlight);
+      h.posts.push({ address, action });
+      h.log.push(`post ${address} ${action.action}`);
+      const call = h.posts.length;
+      try {
+        await tick();
+        const verdict = await options.onPost?.(call, h);
+        answered.set(address, fetchSeq);
+        if (verdict === false) return false;
+        const expected =
+          action.action === "send_keys"
+            ? action.expected_guard
+            : action.action === "send_text" && action.policy.kind === "only_if"
+              ? action.policy.expected_guard
+              : undefined;
+        if (expected !== undefined && expected !== guardOf(address)) {
+          h.conflicts += 1;
+          return false;
+        }
+        turns.set(address, (turns.get(address) ?? 0) + 1);
+        return true;
+      } finally {
+        h.inFlight -= 1;
+      }
+    },
+    async refresh(address: string): Promise<boolean> {
+      h.refreshes.push(address);
+      h.log.push(`refresh ${address}`);
+      const call = h.refreshes.length;
+      const seq = (fetchSeq += 1);
+      await tick();
+      if (options.onRefresh?.(call) === false) return false;
+      land(address, seq, snapshotOf(address));
+      return true;
+    },
+  };
+  const h = {
+    queue: { current: EMPTY_DIRECT_KEY_QUEUE },
+    selected: (options.selected ?? "t1") as string | null,
+    capturing: true,
+    latest: null as LatestSnapshot | null,
+    posts: [] as Array<{ address: string; action: TuiAction }>,
+    refreshes: [] as string[],
+    log: [] as string[],
+    stops: [] as Array<{ address: string; stop: DirectKeyDrainStop; dropped: number }>,
+    conflicts: 0,
+    inFlight: 0,
+    maxInFlight: 0,
+    guardAfter,
+    guardOf,
+    /** What an action sent to `address` right now would be bound to. */
+    capabilities: (address: string): ActionCapabilities =>
+      capabilitiesOfLatestSnapshot({ kind: "operator" }, false, h.latest, address, answered.get(address) ?? 0),
+    /** Select `address` and show its screen, as a poll that just landed does. */
+    select(address: string) {
+      h.selected = address;
+      land(address, (fetchSeq += 1), snapshotOf(address));
+    },
+    /** A poll: reads the screen now, and lands whenever the test says. */
+    poll(address: string): () => void {
+      const seq = (fetchSeq += 1);
+      const seen = snapshotOf(address);
+      return () => land(address, seq, seen);
+    },
+    /** The terminal moves on its own (the agent printed something). */
+    advance(address: string) {
+      turns.set(address, (turns.get(address) ?? 0) + 1);
+    },
+    type(address: string, ...inputs: DirectKeyInput[]) {
+      h.queue.current = enqueueAll(h.queue.current, address, inputs);
+    },
+    reset() {
+      h.queue.current = resetDirectKeyQueue(h.queue.current);
+    },
+    /** Block the shared chain, as a slow action ahead in the line does. */
+    hold(): () => void {
+      const gate = deferred();
+      void ports.serialized(() => gate.promise);
+      return gate.release;
+    },
+    /** A composer action that was built at the click. */
+    composer(address: string, action: TuiAction): Promise<boolean> {
+      return dispatchSerializedAction(ports, address, () => action);
+    },
+    /** A composer action as the view sends it: bound at its turn. */
+    dispatch(address: string, bind: () => TuiAction | null, taken?: () => void): Promise<boolean> {
+      return dispatchSerializedAction(ports, address, bind, taken);
+    },
+    drain(): Promise<void> {
+      return drainDirectKeyQueue({
+        ...ports,
+        queue: h.queue,
+        captureTarget: () => (h.capturing ? h.selected : null),
+        capabilities: h.capabilities,
+        stopped(address, stop, dropped) {
+          h.stops.push({ address, stop, dropped });
+        },
+      });
+    },
+  };
+  h.select(options.selected ?? "t1");
+  return h;
+}
+
+test("drainDirectKeyQueue sends one batch at a time, oldest first, each bound to the freshest guard", async () => {
+  const h = directKeyHarness({
+    onPost(call, self) {
+      // Keys pressed while request 1 is in flight wait their turn, then leave together.
+      if (call === 1) self.type("t1", namedKey("a"), namedKey("b"), namedKey("tab"));
+    },
+  });
+  h.type("t1", namedKey("up"), namedKey("up"), INTERRUPT, namedKey("enter"));
+  await h.drain();
+
+  assert.equal(h.maxInFlight, 1, "never two requests in flight");
+  assert.deepEqual(h.posts, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["up", "up"], expected_guard: h.guardAfter(0) },
+    },
+    { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 } },
+    {
+      address: "t1",
+      action: {
+        action: "send_keys",
+        keys: ["enter", "a", "b", "tab"],
+        expected_guard: h.guardAfter(2),
+      },
+    },
+  ]);
+  assert.ok(
+    h.posts.every((p) => p.action.action !== "send_text"),
+    "Direct Keyboard never sends text",
+  );
+  assert.deepEqual(h.log, [
+    "post t1 send_keys",
+    "refresh t1",
+    "post t1 interrupt",
+    "refresh t1",
+    "post t1 send_keys",
+    "refresh t1",
+  ]);
+  assert.equal(h.conflicts, 0);
+  assert.deepEqual(h.stops, []);
+  assert.deepEqual(h.queue.current.pending, []);
+});
+
+test("drainDirectKeyQueue drops what is queued behind a failed, refused or unverifiable batch", async () => {
+  // The server refuses request 2: nothing typed after it is sent.
+  const failed = directKeyHarness({ onPost: (call) => call !== 2 });
+  failed.type("t1", namedKey("up"), INTERRUPT, namedKey("enter"), namedKey("y"));
+  await failed.drain();
+  assert.equal(failed.posts.length, 2);
+  assert.deepEqual(failed.stops, [{ address: "t1", stop: { kind: "send_failed" }, dropped: 2 }]);
+  assert.deepEqual(failed.queue.current.pending, []);
+
+  // The screen moved under the operator: the server answers 409, the batch and
+  // what was typed behind it are dropped, and the reload inside the same link
+  // means the next burst binds to the screen as it is now.
+  const moved = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("y"));
+    },
+  });
+  moved.advance("t1");
+  moved.type("t1", namedKey("down"), namedKey("enter"));
+  await moved.drain();
+  assert.equal(moved.conflicts, 1);
+  assert.deepEqual(moved.stops, [{ address: "t1", stop: { kind: "send_failed" }, dropped: 1 }]);
+  assert.deepEqual(moved.log, ["post t1 send_keys", "refresh t1"]);
+  moved.type("t1", namedKey("enter"));
+  await moved.drain();
+  assert.equal(moved.conflicts, 1, "the retyped key carries the reloaded guard");
+  assert.deepEqual(moved.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: moved.guardAfter(1) },
+  });
+
+  // PlainTextOnly takes no key, Enter included: zero requests, with a reason.
+  const refused = directKeyHarness({ selected: "n252/t7", plainText: ["n252/t7"] });
+  refused.type("n252/t7", namedKey("up"), namedKey("enter"), INTERRUPT);
+  await refused.drain();
+  assert.equal(refused.posts.length, 0);
+  assert.equal(refused.stops.length, 1);
+  assert.equal(refused.stops[0].stop.kind, "refused");
+  assert.equal(refused.stops[0].dropped, 1);
+  if (refused.stops[0].stop.kind === "refused") {
+    assert.ok(refused.stops[0].stop.message.includes("PlainTextOnly"));
+  }
+  // The interrupt alone still goes through there.
+  refused.type("n252/t7", INTERRUPT);
+  await refused.drain();
+  assert.deepEqual(refused.posts, [
+    { address: "n252/t7", action: { action: "interrupt", timeout_ms: 5_000 } },
+  ]);
+
+  // No snapshot after an action means no guard for the next batch.
+  const blind = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("down"));
+    },
+    onRefresh: () => false,
+  });
+  blind.type("t1", namedKey("up"));
+  await blind.drain();
+  assert.equal(blind.posts.length, 1);
+  assert.deepEqual(blind.stops, [{ address: "t1", stop: { kind: "stale_guard" }, dropped: 1 }]);
+
+  // The last batch of a burst loses nothing when its reload fails.
+  const blindLast = directKeyHarness({ onRefresh: () => false });
+  blindLast.type("t1", namedKey("up"));
+  await blindLast.drain();
+  assert.deepEqual(blindLast.stops, [
+    { address: "t1", stop: { kind: "stale_guard" }, dropped: 0 },
+  ]);
+});
+
+test("drainDirectKeyQueue stops delivering after a reset in flight and never crosses agents", async () => {
+  // Toggle-off (or unmount) while request 1 is in flight: the rest is gone.
+  const toggled = directKeyHarness({
+    onPost(call, self) {
+      if (call !== 1) return;
+      self.type("t1", namedKey("down"), namedKey("x"));
+      self.reset();
+    },
+  });
+  toggled.type("t1", namedKey("up"));
+  await toggled.drain();
+  assert.equal(toggled.posts.length, 1);
+  assert.deepEqual(toggled.stops, [], "a reset is not a failure");
+  assert.deepEqual(toggled.queue.current.pending, []);
+
+  // Agent switch while request 1 is in flight, before any reset ran: keys typed
+  // for t1 are dropped, not delivered to t1 and not delivered to t2.
+  const switched = directKeyHarness({
+    onPost(call, self) {
+      if (call !== 1) return;
+      self.type("t1", namedKey("enter"), namedKey("y"));
+      self.select("t2");
+    },
+  });
+  switched.type("t1", namedKey("up"));
+  await switched.drain();
+  assert.deepEqual(
+    switched.posts.map((p) => p.address),
+    ["t1"],
+  );
+  assert.deepEqual(switched.stops, []);
+  assert.deepEqual(switched.queue.current.pending, []);
+
+  // Reset in flight, then new keys for the new agent: they drain as a new
+  // burst, bound to the new agent's own screen.
+  const retyped = directKeyHarness({
+    onPost(call, self) {
+      if (call !== 1) return;
+      self.type("t1", namedKey("enter"));
+      self.reset();
+      self.select("t2");
+      self.type("t2", namedKey("down"));
+    },
+  });
+  retyped.advance("t2");
+  retyped.type("t1", namedKey("up"));
+  await retyped.drain();
+  assert.deepEqual(retyped.posts, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["up"], expected_guard: retyped.guardAfter(0) },
+    },
+    {
+      address: "t2",
+      action: { action: "send_keys", keys: ["down"], expected_guard: retyped.guardAfter(1) },
+    },
+  ]);
+  assert.equal(retyped.conflicts, 0);
+  assert.deepEqual(retyped.stops, []);
+});
+
+test("a key that waited behind the shared chain is revalidated right before its POST: superseded means zero requests", async () => {
+  // The reviewer's case: the chain is busy, Ctrl+C is queued for t1, the
+  // operator resets and switches to t2, and only then does the chain free up.
+  const h = directKeyHarness();
+  const release = h.hold();
+  h.type("t1", INTERRUPT);
+  const drain = h.drain();
+  await tick();
+  assert.equal(h.posts.length, 0, "nothing is sent while the chain is held");
+  h.reset();
+  h.select("t2");
+  release();
+  await drain;
+  assert.deepEqual(h.posts, [], "zero requests to t1 (or anywhere)");
+  assert.deepEqual(h.stops, [], "being superseded is not a failure");
+  assert.deepEqual(h.queue.current.pending, []);
+
+  // The same, when only the selection moved and no reset has run yet.
+  const unswept = directKeyHarness();
+  const releaseUnswept = unswept.hold();
+  unswept.type("t1", INTERRUPT, namedKey("enter"));
+  const drainUnswept = unswept.drain();
+  await tick();
+  unswept.select("t2");
+  releaseUnswept();
+  await drainUnswept;
+  assert.deepEqual(unswept.posts, []);
+  assert.deepEqual(unswept.queue.current.pending, [], "the stale queue is swept, not kept");
+
+  // Direct Keyboard turned off (or the view unmounted) while the key waited.
+  const off = directKeyHarness();
+  const releaseOff = off.hold();
+  off.type("t1", namedKey("enter"));
+  const drainOff = off.drain();
+  await tick();
+  off.capturing = false;
+  releaseOff();
+  await drainOff;
+  assert.deepEqual(off.posts, []);
+  assert.deepEqual(off.queue.current.pending, []);
+
+  // Reset, switch and retype while waiting: only t2 hears anything, and only
+  // what was typed for t2.
+  const retyped = directKeyHarness();
+  const releaseRetyped = retyped.hold();
+  retyped.type("t1", INTERRUPT);
+  const drainRetyped = retyped.drain();
+  await tick();
+  retyped.reset();
+  retyped.select("t2");
+  retyped.type("t2", namedKey("down"));
+  releaseRetyped();
+  await drainRetyped;
+  assert.deepEqual(retyped.posts, [
+    {
+      address: "t2",
+      action: { action: "send_keys", keys: ["down"], expected_guard: retyped.guardAfter(0) },
+    },
+  ]);
+});
+
+test("keys queued behind a composer action bind to the guard that action left, inside the shared chain", async () => {
+  const gate = deferred();
+  const h = directKeyHarness({
+    async onPost(call) {
+      if (call === 1) await gate.promise;
+    },
+  });
+  const seenWhenTyped = h.guardOf("t1");
+
+  // The composer action is in flight and holds the chain.
+  const composer = h.composer("t1", {
+    action: "send_text",
+    text: "run the tests",
+    policy: { kind: "only_if", expected_guard: seenWhenTyped },
+  });
+  await tick();
+  assert.equal(h.posts.length, 1);
+
+  // Up and Enter are typed against the screen from before that action.
+  h.type("t1", namedKey("up"), namedKey("enter"));
+  const drain = h.drain();
+  await tick();
+  await tick();
+  assert.equal(h.posts.length, 1, "the keys wait their turn");
+
+  // The composer action lands and moves the terminal's guard.
+  gate.release();
+  assert.equal(await composer, true);
+  await drain;
+
+  const afterComposer = h.guardAfter(1);
+  assert.notEqual(afterComposer, seenWhenTyped);
+  assert.deepEqual(h.log, [
+    "post t1 send_text",
+    "refresh t1",
+    "post t1 send_keys",
+    "refresh t1",
+  ]);
+  assert.deepEqual(h.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["up", "enter"], expected_guard: afterComposer },
+  });
+  assert.equal(h.conflicts, 0, "no 409: the keys carried the reloaded guard");
+  assert.deepEqual(h.stops, []);
+
+  // A composer action the server refuses for a moved screen reloads too, so
+  // keys behind it are not doomed to the same 409.
+  const stale = directKeyHarness();
+  const staleGuard = stale.guardOf("t1");
+  stale.advance("t1");
+  const refused = stale.composer("t1", {
+    action: "send_keys",
+    keys: ["down"],
+    expected_guard: staleGuard,
+  });
+  stale.type("t1", namedKey("enter"));
+  const staleDrain = stale.drain();
+  assert.equal(await refused, false);
+  await staleDrain;
+  assert.equal(stale.conflicts, 1, "only the composer action conflicted");
+  assert.deepEqual(stale.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: stale.guardAfter(1) },
+  });
+
+  // A slow poll that began before the composer action must not put the old
+  // guard back after the action's own reload.
+  const polled = directKeyHarness();
+  const landSlowPoll = polled.poll("t1");
+  assert.equal(await polled.composer("t1", { action: "interrupt", timeout_ms: 5_000 }), true);
+  landSlowPoll();
+  polled.type("t1", namedKey("enter"));
+  await polled.drain();
+  assert.equal(polled.conflicts, 0);
+  assert.equal(polled.latest?.snapshot.guard, polled.guardAfter(2));
+});
+
+test("a composer action is bound when its turn on the chain comes, and releases its draft when it is taken", async () => {
+  // The reviewer's case: a Direct Keyboard key has moved the guard and its
+  // reload is still out when the composer's chord is clicked.
+  let reloads = 0;
+  const h = directKeyHarness({
+    onRefresh() {
+      reloads += 1;
+    },
+  });
+  const guardAtClick = h.guardOf("t1");
+  const boundAt: string[] = [];
+  const bindToLatest = (keys: string[]) => () => {
+    const built = buildSendKeysAction({
+      keys,
+      useGuard: true,
+      capabilities: h.capabilities("t1"),
+    });
+    assert.ok(built.ok);
+    boundAt.push(h.log.join(" | "));
+    return built.action;
+  };
+  h.type("t1", namedKey("up"));
+  const drain = h.drain();
+  const release = h.hold();
+  const chord = h.dispatch("t1", bindToLatest(["down"]));
+  await tick();
+  await tick();
+  assert.deepEqual(boundAt, [], "not bound at the click");
+  release();
+  assert.equal(await chord, true);
+  await drain;
+  assert.deepEqual(boundAt, ["post t1 send_keys | refresh t1"], "bound after the key and its reload");
+  assert.deepEqual(h.posts.map((sent) => sent.action), [
+    { action: "send_keys", keys: ["up"], expected_guard: guardAtClick },
+    { action: "send_keys", keys: ["down"], expected_guard: h.guardAfter(1) },
+  ]);
+  assert.equal(h.conflicts, 0, "no 409");
+  assert.equal(reloads, 2);
+
+  // An action that is no longer wanted when its turn comes: nothing is sent,
+  // nothing is reloaded, and the next link is not held up.
+  const dropped = directKeyHarness();
+  const releaseDropped = dropped.hold();
+  const unwanted = dropped.dispatch("t1", () => null);
+  const next = dropped.composer("t1", { action: "interrupt", timeout_ms: 5_000 });
+  releaseDropped();
+  assert.equal(await unwanted, false);
+  assert.equal(await next, true);
+  assert.deepEqual(dropped.log, ["post t1 interrupt", "refresh t1"]);
+
+  // `taken` runs once the terminal has taken the action, before its reload,
+  // and never for an action the terminal refused or that was not sent.
+  const order = directKeyHarness();
+  const events: string[] = [];
+  const taken = (name: string) => () => events.push(`${name} taken after: ${order.log.join(" | ")}`);
+  assert.equal(
+    await order.dispatch("t1", () => ({ action: "wait_settled", timeout_ms: 5_000 }), taken("first")),
+    true,
+  );
+  assert.deepEqual(events, ["first taken after: post t1 wait_settled"]);
+  assert.deepEqual(order.log, ["post t1 wait_settled", "refresh t1"]);
+  const stale = { action: "send_keys", keys: ["down"], expected_guard: order.guardAfter(7) } as const;
+  assert.equal(await order.dispatch("t1", () => stale, taken("refused")), false);
+  assert.equal(await order.dispatch("t1", () => null, taken("unsent")), false);
+  assert.equal(events.length, 1);
+});
+
+test("isStaleSnapshotFetch orders snapshot answers by when their fetch started", () => {
+  const held: LatestSnapshot = { address: "t1", snapshot: styledSnapshotFixture("t1"), seq: 5 };
+  assert.equal(isStaleSnapshotFetch(null, "t1", 1), false);
+  assert.equal(isStaleSnapshotFetch(held, "t1", 4), true, "started earlier, landed later");
+  assert.equal(isStaleSnapshotFetch(held, "t1", 6), false);
+  assert.equal(isStaleSnapshotFetch(held, "t2", 1), false, "another terminal replaces it");
+
+  // Capabilities come from the held snapshot of the asked terminal only.
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, held, "t1", 0).canMutate, true);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, held, "t2", 0).canMutate, false);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, false, null, "t1", 0).canMutate, false);
+  assert.equal(capabilitiesOfLatestSnapshot({ kind: "operator" }, true, held, "t1", 0).canMutate, false);
+
+  // A snapshot predates an action answered once its fetch had started.
+  assert.equal(snapshotPredatesAction(held, 0), false, "no action yet");
+  assert.equal(snapshotPredatesAction(held, 4), false, "fetched after the answer");
+  assert.equal(snapshotPredatesAction(held, 5), true, "its own fetch was out when the answer came");
+  assert.equal(snapshotPredatesAction(held, 6), true);
+  for (const [answeredSeq, guarded] of [
+    [4, { allowed: true, guard: held.snapshot.guard }],
+    [5, { allowed: false, reason: "stale_after_action" }],
+  ] as const) {
+    const capabilities = capabilitiesOfLatestSnapshot({ kind: "operator" }, false, held, "t1", answeredSeq);
+    assert.equal(capabilities.canMutate, true, "the terminal is still there to act on");
+    assert.equal(capabilities.selectionObservable, true);
+    assert.deepEqual({ ...capabilities.guarded, message: undefined }, { ...guarded, message: undefined });
+  }
+  // A reason that already withholds the guard is kept: it says more.
+  for (const [role, refused, snapshot, reason] of [
+    [{ kind: "viewer", expiresAtMs: 9_999_999_999_999 }, false, held.snapshot, "viewer_readonly"],
+    [{ kind: "operator" }, true, held.snapshot, "viewer_readonly"],
+    [{ kind: "operator" }, false, plainTextSnapshotFixture("t1"), "plain_text_only"],
+  ] as const) {
+    const { guarded } = capabilitiesOfLatestSnapshot(role, refused, { ...held, snapshot }, "t1", 9);
+    assert.ok(!guarded.allowed);
+    assert.equal(guarded.reason, reason);
+  }
+});
+
+test("an idempotency key serves the request it was sent as and no other, and none once the server took it", () => {
+  const request = { address: "t1", mode: "auto", text: "first prompt" } as const;
+  assert.equal(queueKeyServes(undefined, request), true, "a key never sent");
+  // Sent as this request, with no answer that says it was taken: the retry.
+  assert.equal(queueKeyServes({ kind: "sent", request: { ...request } }, request), true);
+  // Sent as any other request: the server would answer 409 for it.
+  for (const other of [
+    { ...request, text: "second prompt" },
+    { ...request, text: "" },
+    { ...request, mode: "steer" as const },
+    { ...request, address: "t2" },
+  ]) {
+    assert.equal(queueKeyServes({ kind: "sent", request: other }, request), false, JSON.stringify(other));
+    assert.equal(queueKeyServes({ kind: "sent", request }, other), false, JSON.stringify(other));
+  }
+  // Taken: spent, for the same request too. Sent again it would be a replay
+  // that delivers nothing, where the operator dispatches anew.
+  assert.equal(queueKeyServes({ kind: "taken" }, request), false);
+});
+
+test("a key the operator typed leaves as typed whatever was sent under it; the view's own key leaves only with the request it serves", () => {
+  const request = { address: "t1", mode: "auto", text: "first prompt" } as const;
+  const other = { ...request, text: "second prompt" };
+  const histories: Array<[string, QueueKeyUse | undefined]> = [
+    ["never sent", undefined],
+    ["sent as this request", { kind: "sent", request }],
+    ["sent as another request", { kind: "sent", request: other }],
+    ["taken", { kind: "taken" }],
+  ];
+  for (const [history, use] of histories) {
+    const uses = new Map<string, QueueKeyUse>(use ? [["k-1", use]] : []);
+
+    const typed: HeldQueueKey = { origin: "manual", key: "k-1" };
+    assert.equal(queueKeyLeaving(typed, uses, request), typed, `typed, ${history}`);
+    // The blanks around a typed key are no part of it.
+    assert.deepEqual(
+      queueKeyLeaving({ origin: "manual", key: "  k-1\t" }, uses, request),
+      { origin: "manual", key: "k-1" },
+      `typed with blanks, ${history}`,
+    );
+
+    const own: HeldQueueKey = { origin: "auto", key: "k-1" };
+    const leaving = queueKeyLeaving(own, uses, request);
+    if (queueKeyServes(use, request)) {
+      assert.equal(leaving, own, `the view's own, ${history}`);
+    } else {
+      assert.equal(leaving.origin, "auto", history);
+      assert.notEqual(leaving.key, "k-1", `the view's own, ${history}`);
+      assert.equal(validateQueueKey(leaving.key).ok, true);
+    }
+  }
+  // Only blanks typed: no key at all, and the request is refused for it.
+  const blank = queueKeyLeaving({ origin: "manual", key: "   " }, new Map(), request);
+  assert.deepEqual(blank, { origin: "manual", key: "" });
+  assert.equal(validateQueueKey(blank.key).ok, false);
+
+  const fresh = freshQueueKey();
+  assert.equal(fresh.origin, "auto");
+  assert.notEqual(fresh.key, freshQueueKey().key);
+});
+
+test("a queue answer outdates the guard exactly when its request may have reached the terminal", () => {
+  const item = parseAgentQueueItem({
+    id: 7,
+    terminal_address: "t1",
+    agent_id: "claude",
+    session_id: "sess-1",
+    managed_session_id: null,
+    idempotency_key: "k7",
+    mode: "auto",
+    text: "go",
+    position: 1,
+    status: "queued",
+    principal: "operator",
+    revision: 1,
+    error: null,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    claimed_at_ms: null,
+    lease_ms: 30_000,
+    delivered_at_ms: null,
+  });
+  const sent: TuiActionOutcome = parseTuiActionOutcome({ outcome_kind: "text_sent", status: "working", turn: 3 });
+  const waiting = { item, replayed: false, dispatched: false, delivery: null, interrupt: null };
+  // It merely waits in the queue: the screen is as it was.
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: waiting }), false);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, replayed: true } }), false);
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: false, reason: "busy", item, delivery: null } }),
+    false,
+  );
+  // Delivered, or interrupted on the way to a delivery that did not happen.
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, dispatched: true } }), true);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, delivery: sent } }), true);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, interrupt: sent } }), true);
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: true, reason: null, item, delivery: null } }),
+    true,
+  );
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: false, reason: "failed", item, delivery: sent } }),
+    true,
+  );
+  // A failure says nothing either way: a mismatch means the screen moved, a
+  // steer may have interrupted first. The guard is withheld until a reload.
+  for (const error of [
+    { kind: "guard_mismatch", message: "guard_mismatch", expectedGuard: null, actualGuard: null },
+    { kind: "state_conflict", message: "busy" },
+    { kind: "unavailable", message: "503" },
+    { kind: "network", message: "Failed to fetch" },
+  ] as const) {
+    assert.equal(queueAnswerTouchedTerminal({ ok: false, error }), true, error.kind);
+  }
+});
+
+test("withStaleGuard withholds a guard that is there and keeps every other reason", () => {
+  const styled = capsFor(styledSnapshotFixture("t1", "0xaaaa111122223333"));
+  const stale = withStaleGuard(styled);
+  assert.deepEqual(
+    { ...stale, guarded: { ...stale.guarded, message: undefined } },
+    { ...styled, guarded: { allowed: false, reason: "stale_after_action", message: undefined } },
+    "only the guard changes: the terminal can still be acted on",
+  );
+  for (const withheld of [
+    capsFor(plainTextSnapshotFixture("n252/t7")),
+    capsFor(styledSnapshotFixture("t1"), { kind: "viewer", expiresAtMs: 9_999_999_999_999 }),
+  ]) {
+    assert.equal(withStaleGuard(withheld), withheld);
+  }
+});
+
+test("a reload that fails after an answered action leaves no guard to bind: guarded actions fail closed until a later fetch lands", async () => {
+  // The first reload fails; a poll that started before the action is still out.
+  const h = directKeyHarness({ onRefresh: (call) => call !== 1 });
+  const guardBefore = h.guardOf("t1");
+  const startedBefore = h.poll("t1");
+  h.type("t1", namedKey("a"));
+  await h.drain();
+  assert.deepEqual(h.log, ["post t1 send_keys", "refresh t1"]);
+  assert.equal(h.guardOf("t1"), h.guardAfter(1), "the key moved the guard");
+  assert.equal(h.latest?.snapshot.guard, guardBefore, "and the console still holds the one from before");
+
+  const refusesGuard = (when: string) => {
+    const capabilities = h.capabilities("t1");
+    assert.equal(capabilities.canMutate, true, when);
+    assert.ok(!capabilities.guarded.allowed, when);
+    assert.equal(capabilities.guarded.reason, "stale_after_action", when);
+    for (const built of [
+      buildSendKeysAction({ keys: ["down"], useGuard: true, capabilities }),
+      buildSendTextAction({ text: "go", mode: "only_if_guard", capabilities }),
+      directKeyToAction({ kind: "send_keys", keys: ["b"] }, capabilities),
+    ]) {
+      assert.ok(!built.ok, when);
+      assert.match(built.message, /屏幕快照尚未刷新成功/, when);
+      assert.equal(built.staleGuard, true, "the refusal a fresh snapshot lifts");
+    }
+    // A queue request that delivers under the guard is refused the same way,
+    // and is never sent unguarded in its place.
+    const queued = buildQueueGuardFields("expected_guard", capabilities);
+    assert.deepEqual({ ok: queued.ok, staleGuard: !queued.ok && queued.staleGuard }, { ok: false, staleGuard: true }, when);
+    const dispatched = buildQueueDispatchRequest({
+      mode: "auto",
+      text: "go",
+      key: "k1",
+      guardOption: "expected_guard",
+      capabilities,
+    });
+    assert.deepEqual({ ok: dispatched.ok, staleGuard: !dispatched.ok && dispatched.staleGuard }, { ok: false, staleGuard: true }, when);
+    assert.deepEqual(buildQueueGuardFields("none", capabilities), { ok: true, fields: {} });
+    assert.deepEqual(buildQueueGuardFields("force", capabilities), { ok: true, fields: { force: true } });
+    assert.equal(directKeyboardSupport(capabilities), "stale_guard", when);
+    // What reads no screen goes out as before.
+    assert.deepEqual(buildSendKeysAction({ keys: ["down"], useGuard: false, capabilities }), {
+      ok: true,
+      action: { action: "send_keys", keys: ["down"] },
+    });
+    assert.ok(buildSendTextAction({ text: "go", mode: "when_unblocked", capabilities }).ok, when);
+    assert.ok(directKeyToAction({ kind: "interrupt" }, capabilities).ok, when);
+  };
+  refusesGuard("after the failed reload");
+
+  // The composer's guarded chord, waiting behind that reload: nothing is sent.
+  const chord = await h.dispatch("t1", () => {
+    const built = buildSendKeysAction({ keys: ["down"], useGuard: true, capabilities: h.capabilities("t1") });
+    return built.ok ? built.action : null;
+  });
+  assert.equal(chord, false);
+  // Keys typed after it stop at once and are not sent either: the batch that
+  // found the guard withheld counts among the dropped, with what waited
+  // behind it.
+  h.type("t1", namedKey("b"), namedKey("enter"), INTERRUPT);
+  await h.drain();
+  assert.equal(h.posts.length, 1, "no stale-guard POST");
+  assert.equal(h.conflicts, 0, "so no 409");
+  assert.deepEqual(h.stops.at(-1), { address: "t1", stop: { kind: "stale_guard" }, dropped: 3 });
+  assert.deepEqual(h.queue.current.pending, [], "nothing is left to go out later");
+
+  // The poll that started before the answer lands late: the screen it read may
+  // be the one from before the action, so it restores nothing.
+  startedBefore();
+  refusesGuard("after a poll that started before the action's answer");
+
+  // A fetch that started after the answer brings the guard the action left.
+  h.poll("t1")();
+  const fresh = h.capabilities("t1");
+  assert.deepEqual(fresh.guarded, { allowed: true, guard: h.guardAfter(1) });
+  h.type("t1", namedKey("b"));
+  await h.drain();
+  assert.deepEqual(h.posts.at(-1), {
+    address: "t1",
+    action: { action: "send_keys", keys: ["b"], expected_guard: h.guardAfter(1) },
+  });
+  assert.equal(h.conflicts, 0);
+});
+
+test("a rejected POST fails fast: the queue is cleared, the stop is reported, nothing escapes", async () => {
+  for (const cause of [
+    new DOMException("The operation was aborted.", "AbortError"),
+    new TypeError("Failed to fetch"),
+  ]) {
+    const h = directKeyHarness({
+      onPost(call, self) {
+        if (call !== 1) return;
+        self.type("t1", namedKey("down"), namedKey("enter"));
+        throw cause;
+      },
+    });
+    h.type("t1", namedKey("up"));
+    // The drain resolves; a rejection here would be the unhandled one.
+    await h.drain();
+    assert.equal(h.posts.length, 1, "what was typed behind the lost request is not sent");
+    assert.deepEqual(h.stops, [
+      { address: "t1", stop: { kind: "send_rejected", message: cause.message }, dropped: 2 },
+    ]);
+    assert.deepEqual(h.queue.current.pending, []);
+    assert.deepEqual(h.refreshes, [], "no reload after a request that got no answer");
+
+    // The chain is not poisoned: the next burst goes through.
+    h.type("t1", namedKey("enter"));
+    await h.drain();
+    assert.equal(h.posts.length, 2);
+    assert.equal(h.stops.length, 1);
+  }
+
+  // A rejection for a generation that was reset meanwhile is nobody's failure.
+  const superseded = directKeyHarness({
+    onPost(call, self) {
+      if (call !== 1) return;
+      self.reset();
+      self.select("t2");
+      self.type("t2", namedKey("down"));
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+  });
+  superseded.type("t1", namedKey("up"));
+  await superseded.drain();
+  assert.deepEqual(superseded.stops, []);
+  assert.deepEqual(
+    superseded.posts.map((p) => p.address),
+    ["t1", "t2"],
+    "the new burst for t2 is untouched by t1's lost request",
+  );
+
+  // A reload that throws is a failed reload, not a crash.
+  let throwRefresh = true;
+  const reloadThrows = directKeyHarness({
+    onPost(call, self) {
+      if (call === 1) self.type("t1", namedKey("down"));
+    },
+    onRefresh() {
+      if (throwRefresh) throw new TypeError("Failed to fetch");
+    },
+  });
+  reloadThrows.type("t1", namedKey("up"));
+  await reloadThrows.drain();
+  assert.deepEqual(reloadThrows.stops, [
+    { address: "t1", stop: { kind: "stale_guard" }, dropped: 1 },
+  ]);
+  throwRefresh = false;
+
+  // A composer action whose request rejects tells its caller, and the chain
+  // carries on with whatever is behind it.
+  const composer = directKeyHarness({
+    onPost(call) {
+      if (call === 1) throw new TypeError("Failed to fetch");
+    },
+  });
+  const lost = composer.composer("t1", { action: "interrupt", timeout_ms: 5_000 });
+  composer.type("t1", namedKey("enter"));
+  const drain = composer.drain();
+  await assert.rejects(lost, /Failed to fetch/);
+  await drain;
+  assert.deepEqual(composer.posts[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["enter"], expected_guard: composer.guardAfter(0) },
+  });
+});
+
+test("createActionChain runs tasks strictly one after another, through rejections", async () => {
+  const chain = createActionChain();
+  const order: string[] = [];
+  const gate = deferred();
+  const first = chain(async () => {
+    order.push("first starts");
+    await gate.promise;
+    order.push("first ends");
+    return 1;
+  });
+  const second = chain(async () => {
+    order.push("second starts");
+    throw new Error("second fails");
+  });
+  const third = chain(async () => {
+    order.push("third starts");
+    return 3;
+  });
+  await tick();
+  assert.deepEqual(order, ["first starts"]);
+  gate.release();
+  assert.equal(await first, 1);
+  await assert.rejects(second, /second fails/);
+  assert.equal(await third, 3);
+  assert.deepEqual(order, ["first starts", "first ends", "second starts", "third starts"]);
+});
+
+test("describeDirectKeyNotice words every notice in zh and en", () => {
+  const notices: DirectKeyNotice[] = [
+    { kind: "unsupported_key", key: "!" },
+    { kind: "queue_full" },
+    { kind: "stopped", stop: { kind: "refused", message: "PlainTextOnly 不能发送按键" }, dropped: 0 },
+    { kind: "stopped", stop: { kind: "send_failed" }, dropped: 3 },
+    { kind: "stopped", stop: { kind: "send_rejected", message: "Failed to fetch" }, dropped: 1 },
+    { kind: "stopped", stop: { kind: "stale_guard" }, dropped: 2 },
+  ];
+  for (const notice of notices) {
+    const zh = describeDirectKeyNotice(notice, "zh");
+    const en = describeDirectKeyNotice(notice, "en");
+    assert.ok(zh.length > 0 && en.length > 0, notice.kind);
+    if (notice.kind === "stopped" && notice.dropped > 0) {
+      assert.ok(zh.includes(`${notice.dropped}`) && en.includes(`${notice.dropped}`));
+      assert.ok(en.includes(notice.stop.kind === "stale_guard" ? "not sent" : "dropped"));
+    }
+  }
+  // A stale guard says what was lost, why, and both ways back.
+  assert.equal(
+    describeDirectKeyNotice(notices[5], "en"),
+    "The screen snapshot after the last action has not been refreshed, so the guard held is from before that action: " +
+      "2 key(s) were not sent. Wait for the next snapshot refresh or click Refresh, then type them again.",
+  );
+  assert.match(
+    describeDirectKeyNotice(notices[5], "zh"),
+    /屏幕快照尚未刷新成功.*Guard 属于动作之前的屏幕：2 个按键未发送。请等待下一次快照刷新，或点击「刷新」后重新输入。$/,
+  );
+  assert.ok(describeDirectKeyNotice(notices[0], "en").includes('"!"'));
+  assert.ok(describeDirectKeyNotice(notices[1], "en").includes("64"));
+  assert.ok(describeDirectKeyNotice(notices[2], "en").startsWith("PlainTextOnly 不能发送按键"));
+  assert.ok(!describeDirectKeyNotice(notices[2], "en").includes("dropped"));
+  assert.ok(describeDirectKeyNotice(notices[4], "en").includes("Failed to fetch"));
+});
+
+test("Direct Keyboard is opt-in and its viewport is never a keyboard trap", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const view = read("../src/components/agents/AgentsConsoleView.tsx");
+  const panel = read("../src/components/agents/AgentScreenPanel.tsx");
+
+  // Off until the operator turns it on: nothing is captured on page load.
+  assert.match(view, /\[directKeyboard, setDirectKeyboard\] = useState\(false\)/);
+
+  // The handler asks the pure mapper first and returns before preventDefault
+  // for every key the mapper leaves alone (Shift+Tab among them), so the
+  // browser still moves focus; Escape turns Direct Keyboard off.
+  const handler = view.slice(
+    view.indexOf("const handleViewportKeyDown ="),
+    view.indexOf("const handleSendText ="),
+  );
+  const asked = handler.indexOf("directKeyFromEvent(");
+  const leftAlone = handler.indexOf("if (!decision) return;");
+  const prevented = handler.indexOf("ev.preventDefault()");
+  assert.ok(asked >= 0 && leftAlone > asked && prevented > leftAlone, "mapper, then bail, then capture");
+  assert.equal(handler.split("preventDefault").length - 1, 1, "one capture point, after the bail");
+  assert.ok(handler.includes("Boolean(window.getSelection()?.toString())"), "selection decides Ctrl+C");
+  assert.match(handler, /decision\.kind === "exit"\) \{\s*switchDirectKeyboard\(false\);/);
+  assert.ok(!handler.includes("actionSubmitting"), "a request in flight does not drop the key");
+  assert.ok(handler.includes("enqueueDirectKey("), "keys are queued");
+
+  // Agent switch, toggle-off and unmount all clear what is queued; toggle-off
+  // also clears it at once, without waiting for the effect.
+  assert.match(
+    view,
+    /directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],/,
+  );
+  const toggle = view.slice(
+    view.indexOf("const switchDirectKeyboard ="),
+    view.indexOf("const drainDirectKeys ="),
+  );
+  assert.match(
+    toggle,
+    /if \(!on\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
+  );
+
+  // The viewport names its way out, to sighted and screen-reader users alike.
+  assert.ok(panel.includes("Direct Keyboard active. Press Escape or Shift+Tab to leave."));
+  assert.ok(panel.includes("id={directKeyboardHintId}"));
+  assert.match(panel, /aria-describedby=\{\s*directKeyboard && !isReadOnly \? directKeyboardHintId : undefined\s*\}/);
+  assert.ok(panel.includes("directToggleRef.current?.focus()"), "Escape hands focus to the toggle");
+});
+
+test("Direct Keyboard never builds send_text, shares the composer's chain, and keeps its notices to itself", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const runtime = read("../src/agentRuntime.ts");
+  const view = read("../src/components/agents/AgentsConsoleView.tsx");
+  const panel = read("../src/components/agents/AgentScreenPanel.tsx");
+
+  // No path from a keystroke to SendText: neither the pure mapper and drain
+  // nor the view's Direct Keyboard code can build one.
+  const directKeyRuntime = runtime.slice(
+    runtime.indexOf("// Direct Keyboard: keydown"),
+    runtime.indexOf("// Styled-VT ANSI SGR Tokenizer"),
+  );
+  assert.ok(directKeyRuntime.length > 2_000);
+  for (const forbidden of ["buildSendTextAction", 'action: "send_text"', 'kind: "send_text"', '"\\n"']) {
+    assert.ok(!directKeyRuntime.includes(forbidden), `runtime: ${forbidden}`);
+  }
+  const directKeyView = view.slice(
+    view.indexOf("// Direct Keyboard type-ahead."),
+    view.indexOf("const handleSendText ="),
+  );
+  assert.ok(directKeyView.includes("const handleViewportKeyDown ="));
+  for (const forbidden of ["buildSendTextAction", "send_text", "setActionState"]) {
+    assert.ok(!directKeyView.includes(forbidden), `view: ${forbidden}`);
+  }
+
+  // One chain for the view; composer actions and key batches are links of it,
+  // each with its reload inside the link.
+  assert.equal(view.split("createActionChain").length - 1, 2, "imported once, created once");
+  assert.match(view, /const \[serialized\] = useState\(createActionChain\);/);
+  assert.match(
+    view,
+    /\(\) => \(\{ serialized, post: postAction, refresh: refreshAfterAction \}\)/,
+  );
+  assert.match(view, /dispatchSerializedAction\(\s*actionPorts,\s*targetAddress,\s*\(\) => \{/);
+  assert.match(view, /drainDirectKeyQueue\(\{\s*\.\.\.actionPorts,/);
+  assert.ok(!view.includes("actionTailRef"), "no second, private chain");
+
+  // A batch is wanted only while the view is committed, Direct Keyboard is
+  // on, the terminal screen is in the document and its terminal is still the
+  // selected one.
+  assert.match(
+    view,
+    /captureTarget: \(\) =>\s*mountedRef\.current &&\s*directKeyboardRef\.current &&\s*viewportRef\.current\?\.isConnected\s*\? selectedRef\.current\s*: null,/,
+  );
+  // Each of those is taken back in the commit that ends it, never in a passive
+  // cleanup after it: the mounted flag and the queue in layout cleanups, the
+  // screen element by its ref (test/agentsConsoleRendered.test.ts runs it).
+  assert.match(
+    view,
+    /useLayoutEffect\(\(\) => \{\s*mountedRef\.current = true;\s*return \(\) => \{\s*mountedRef\.current = false;\s*\};\s*\}, \[\]\);/,
+  );
+  assert.match(
+    view,
+    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],\s*\);/,
+  );
+  assert.match(
+    view,
+    /const attachViewport = useCallback\(\(node: HTMLDivElement \| null\) => \{\s*viewportRef\.current = node;\s*if \(node === null\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
+  );
+  assert.match(view, /viewportRef=\{attachViewport\}/);
+  assert.match(panel, /ref=\{attachViewport\}\s*role="group"/);
+  // A selection ends in the commit that changes it: a layout cleanup counts it.
+  assert.match(
+    view,
+    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*selectionEpochRef\.current \+= 1;\s*latestSnapshotRef\.current = null;\s*\},\s*\[selectedAddress\],\s*\);/,
+  );
+  assert.match(view, /selectionEpochRef\.current !== clickedInEpoch \|\|/);
+  // It binds to the newest snapshot, written the moment a reload lands.
+  assert.match(view, /latestSnapshotRef\.current = \{ address, snapshot: res\.data, seq \};/);
+  assert.match(view, /capabilitiesOfLatestSnapshot\(\s*liveContextRef\.current\.role,/);
+
+  // A request with no answer leaves `submitting` and is rethrown to the caller.
+  const post = view.slice(view.indexOf("const postAction ="), view.indexOf("const refreshAfterAction ="));
+  assert.match(post, /\} catch \(cause\) \{[\s\S]*throw cause;\s*\}/);
+  // An answered action marks the held snapshot as older than itself, in
+  // whichever selection its answer arrives. The answer is shown only in the
+  // selection the action was sent in: the epoch read before the request, not
+  // the address, which is the same again after t1 -> t2 -> t1.
+  assert.match(post, /const epoch = selectionEpochRef\.current;[\s\S]*await postGlobalAgentAction\(targetAddress, action\);/);
+  assert.match(post, /markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current !== epoch\) \{\s*settleUnshown\(\{ kind: "idle" \}\);\s*return res\.ok;/);
+  assert.match(
+    view,
+    /const markAnswered = useCallback\(\(address: string\) => \{\s*answeredSeqRef\.current\.set\(address, snapshotFetchSeqRef\.current\);/,
+  );
+  // So does every queue request that can deliver at once, and each binds its
+  // guard the way an action does: when it leaves, not at the last render.
+  // A dispatch the server took has spent its idempotency key, and that too is
+  // true in whichever selection the answer arrives: it is said first.
+  for (const [handler, request, first] of [
+    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(leaving);"],
+    ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)", ""],
+    ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)", ""],
+  ]) {
+    const body = view.slice(view.indexOf(`const ${handler} =`));
+    const sent = body.indexOf(`await ${request};`);
+    assert.ok(sent > 0, handler);
+    const answered = body.slice(sent + `await ${request};`.length).trimStart();
+    assert.ok(answered.startsWith(first), handler);
+    assert.match(
+      answered.slice(first.length),
+      /^\s*if \(!deliveryAnswerIsShown\(targetAddress, epoch, res\)\) return;/,
+      handler,
+    );
+    assert.match(body.slice(0, sent), /const epoch = selectionEpochRef\.current;\s*const res = $/, handler);
+    assert.match(body.slice(0, sent), /capabilitiesNow\((?:selectedAddress|targetAddress)\)/, handler);
+    assert.ok(!/[^a-zA-Z]capabilities\.guarded/.test(body.slice(0, sent)), `${handler} reads no rendered guard`);
+  }
+
+  // The mark comes first, whatever the selection; only then the question
+  // whether the selection that sent the request is still the one on show.
+  assert.match(
+    view,
+    /const touched = queueAnswerTouchedTerminal\(res\);\s*if \(touched\) markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current === epoch\) return true;/,
+  );
+
+  // No answer for a selected terminal is shown by its address alone. A screen,
+  // a queue or an event list lands in the selection that fetched it; every
+  // other request reads the epoch right before it is sent, and asks for it
+  // right after its answer.
+  for (const loader of ["refreshSnapshotOnce", "refreshEventsOnce", "refreshQueueOnce"]) {
+    const body = view.slice(view.indexOf(`const ${loader} = useCallback(`));
+    assert.match(
+      body.slice(0, body.indexOf("if (res.ok)")),
+      /const epoch = selectionEpochRef\.current;\s*const res = await fetchGlobalAgent[A-Za-z]+\([\s\S]*?\);\s*(?:\/\/[^\n]*\s*)*if \(\s*signal\.aborted \|\|\s*selectionEpochRef\.current !== epoch \|\|\s*selectedRef\.current !== address/,
+      loader,
+    );
+  }
+  const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), view.indexOf("const selectedDiscoveryStatus ="));
+  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(leaving\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
+  assert.equal(answered.length, 9, "dispatch, drain, edit, cancel, reorder, promote, requeue, inspect, events sync");
+  assert.equal(handlers.split("await ").length - 1, 9, "and those are all the requests the handlers make");
+  assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");
+
+  // Notices have their own state, shown as a polite live region.
+  assert.match(view, /\[directKeyNotice, setDirectKeyNotice\] = useState</);
+  assert.ok(directKeyView.includes('notice: { kind: "queue_full" }'));
+  assert.ok(directKeyView.includes('notice: { kind: "unsupported_key", key: decision.key }'));
+  assert.ok(directKeyView.includes('notice: { kind: "stopped", stop, dropped }'));
+  assert.match(panel, /directKeyNotice !== null && \(\s*<span\s*role="status"\s*aria-live="polite"/);
+  assert.ok(panel.includes('directKeyboardSupport === "interrupt_only"'));
+  assert.ok(panel.includes('directKeyboardSupport === "stale_guard"'));
+  assert.ok(panel.includes("only Ctrl+C (interrupt) works"));
 });

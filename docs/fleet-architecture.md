@@ -147,64 +147,42 @@ reports the Review point is not built (§9).
 
 ### 1.2 Runtime layer: nodes
 
-Spawn may use machines beside the one it runs on (multi-host phase P1,
-owner decision 2026-11-23; design: sync/design-multi-host-nodes.md). The
-*primary* keeps the control plane; the others are *nodes*, at layer 1 only.
-In P1 Spawn knows which nodes it may use and whether they answer: a node
-runs no job yet, and a drain changes no scheduling.
+Spawn may use machines beside the one it runs on (owner decision
+2026-11-23). The *primary* keeps the control plane; the others are
+*nodes*, at layer 1 only. A node is a Go `spawn-node` v1 node
+([node-protocol-v1.md](./node-protocol-v1.md)): it enrolls once and then
+connects outbound-only over signed HTTPS to `spawn-node-gateway`; its own
+heartbeats keep its liveness, power and build in `spawn_node_state`, and
+the primary never reaches into it (no ssh, no inbound port).
 
-- `spawn node add <name> --ssh <[user@]host|ssh://[user@]host[:port]>
-  [--note <text>]` (the owner's login) runs a read-only inventory over ssh
-  once and records `node.joined` (arch, os, kernel, cores, the cgroup's
-  `cpu.max` and `memory.max`, memory, free disk of `$HOME`, GPUs;
-  `exit_country` null until egress is read). A joined name is refused
-  before any ssh. `spawn node drain|undrain|remove <name>` record
-  `node.drained`, `node.undrained`, `node.removed`; a removed name joins
-  again from nothing.
-- `spawn loop`'s heartbeat runs on a worker thread with a database
-  connection of its own (statements bounded at 5 s, a database error
-  paced from 15 s to 5 min), so a pass never waits on a node, its
-  records or its alerts; with no node joined it reads the membership once
-  a minute and does nothing else. Every 15 s (a monotonic clock) it runs a
-  small probe (load, available
-  memory, free disk) on each node, one at a time per node, killed with its
-  whole process group at 15 s. It records `node.heartbeat` every ten
-  minutes while the node answers, `node.lost` after `SPAWN_NODE_LOST_SECS`
-  (default 60, 30 to 86400) without an answer (counted from the worker's
-  start for a node not heard since; `last_seen_ms` is only an answer it
-  knows), and `node.back` at the next answer. Each names its `join`, the
-  current `node.joined` event: the writer refuses one of an earlier join,
-  so a probe still running when a node was removed and joined again
-  records nothing. At each read of the membership it fires `node_lost` for
-  each node's latest `node.lost` that has no alert and clears it once a
-  `node.back`, a removal or a new join followed, so a loss and its
-  recovery between two reads are both told, in order, and a failed alert
-  write is made at the next read.
+- `spawn node enroll-token <name> [--cell <cell>]` prints a one-time
+  token (the store keeps its SHA-256 and a 10-minute expiry); `spawn node
+  revoke <name>` fences every lease the node holds, and the name is never
+  enrolled again.
+- `spawn node drain|undrain <name>` holds a v1 node off new leases (an
+  undrain also clears `degraded` and its strikes); on a P1 node row the
+  store still holds from before, they and `spawn node remove <name>`
+  record `node.drained`, `node.undrained`, `node.removed`.
 - `spawn node list [--json]` and `GET /api/nodes` (the reader login; no
-  ssh destination, endpoint, note or public key, no clock) give each joined node with `state`
-  (`lost` before `drained` before `live`), `lost_since_ms` while lost and
-  its latest heartbeat sample. The Fleet details show one row per node and
-  say when the read failed.
+  ssh destination, endpoint, note or public key, no clock) give the P1
+  rows (`state`: `lost` before `drained` before `live`, their latest
+  sample) and then the v1 nodes (`"proto":"node-v1"`, lost after the
+  failover policy's `lost_ms`). The Fleet details show one row per node
+  and say when the read failed.
+- Retired (ADR-008 Purge-2B): the P1 SSH track, `spawn node add --ssh
+  [--via <hop>...]`, `spawn node probe` and `spawn loop`'s SSH heartbeat
+  worker (its inventory and beat scripts, `node.heartbeat`/`node.lost`/
+  `node.back` writes, `node_lost` alerts and `SPAWN_NODE_LOST_SECS`). The
+  verbs are refused with the way to `enroll-token`; a ratchet test
+  (`nodes/tests.rs`) keeps the track out of the sources. The P1 records
+  already in the log are read as before.
 
-#### macOS nodes, power and the low-battery soft drain (issue #91 P1a)
+#### Power and the low-battery soft drain (issue #91 P1a)
 
-- The inventory and the heartbeat probe are POSIX `sh` dispatched on
-  `uname -s`: on macOS (`Darwin`) they read `sw_vers -productName`,
-  `sysctl -n hw.ncpu`, `sysctl -n hw.memsize`, `vm_stat` (free, inactive
-  and speculative pages times its page size: the available memory),
-  `sysctl -n vm.loadavg` (`{ 1.52 1.71 1.80 }`) and `pmset -g batt`; on
-  Linux what they read before, and `/sys/class/power_supply/*` (no glob:
-  `ls`, so a zsh login shell takes it). A `darwin/arm64` node joins and
-  beats instead of failing on "the probe's output has no cores".
-- `power` (`{on_ac, battery_pct, charging, remaining_mins}`) rides on
-  `node.joined` and `node.heartbeat` when the node has a battery or an AC
-  sensor, and is left out otherwise (a desktop, a VM, every record before
-  it); `spawn_node_record` checks its shape. The heartbeat records a sample
-  early when the power moves (AC plugged or unplugged, charging started or
-  stopped, the charge moved by 5 points), so the soft drain below takes
-  effect within a probe's interval. `spawn node list`, `GET /api/nodes` and
-  the digest give each node's `power` (the latest heartbeat's, else its
-  join's, else null).
+- `power` (`{on_ac, battery_pct, charging, remaining_mins}`) rides on a
+  node's records (a P1 join or heartbeat from before, a v1 heartbeat) when
+  it has a battery or an AC sensor, and is null otherwise. `spawn node
+  list`, `GET /api/nodes` and the digest give each node's `power`.
 - The soft drain (crate `nodes/power.rs`): a node on battery at or under
   `SPAWN_NODE_LOW_BATTERY_PCT` (default 20, `0` off) is
   `low_battery_drain` and `effective_drained`, and `schedulable` (the
@@ -213,6 +191,10 @@ runs no job yet, and a drain changes no scheduling.
   and a node plugged in again is eligible at once.
 
 #### Transports and hops (issue #85)
+
+> Retired: the tcp/udp transports in Issue #113 Phase 2d, the ssh
+> transport and its jump hosts in ADR-008 Purge-2B (§1.2). Kept as the
+> record of what was built.
 
 A node is reached over ssh (as above), or over tcp or udp to its own
 `spawn node serve`, directly or through up to 8 other joined nodes, so a
@@ -324,6 +306,9 @@ clear, so run that over a network already trusted (a VPN, a LAN), as §4.2
 of the distributed research leaves the overlay to the owner.
 
 #### The end-to-end mesh (issue #87)
+
+> Retired in Issue #113 Phase 2d in favor of Go `spawn-node` v1 (§1.2).
+> Kept as the record of what was built.
 
 A node anywhere (behind any NAT, firewall or carrier-grade NAT, no inbound
 port open) joins through a *coordinator* it dials out to, and everything
@@ -1599,8 +1584,10 @@ showed an alert. `spawn loop` now raises its own, from records and readings
   `SPAWN_ALERT_UNDELIVERED_SECS`, default 300, while its agent holds no
   delivered or reported task), `mission_halted` (cleared at its
   `mission.resumed`), `node_lost` (`node <name>`, key
-  `node_lost:<name>:<its node.lost event>`, raised and cleared by the
-  nodes' heartbeat worker, §1.2, not by this step), `postgres_crash` (a `terminated by signal`, `No space
+  `node_lost:<name>:<its node.lost event>`, multi-host P1: raised and
+  cleared only by the P1 SSH heartbeat worker, retired in ADR-008
+  Purge-2B, §1.2; nothing raises one now, and this step never did; a
+  spawn-node v1 node's liveness is its `spawn_node_state`), `postgres_crash` (a `terminated by signal`, `No space
   left` or `could not resize` line in a database's log, cleared by the
   first `database system is ready to accept connections` line after it or by
   `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `memory_low`
@@ -2761,7 +2748,7 @@ Known edges, each with its rule:
 - Worker panes hold no database login. The Bridge reads what an engine does from files it writes anyway and from its screen: the Claude transcript (the Bridge names the session with `--session-id`, so it knows the path before the engine starts), the pane read every tick, and the exit file the runner writes. The supervisor's pane gets `spawn_supervisor`, which reads the fleet and submits commands through the gateway but appends no events of its own. The Bridge, the Observer and the controllers run as the owner. `spawn serve` reads as `spawn_reader`, which can write nothing, and types a person's input as `spawn_human`, which can call `spawn_human_input` and nothing else (an input, principal `human`, to the session's own agent); it binds loopback, and on any other address needs `SPAWN_SERVE_TOKEN`. Roles belong to the whole cluster, so each database has its own set, named after it (`spawn_supervisor_<db>`, `spawn_reader_<db>`, `spawn_human_<db>`, SQL `spawn_login_role`); grants, commands and records still name the principals `spawn_supervisor`, `spawn_reader` and `human` (`spawn_principal`). Two installs on one cluster thus share no privileges and set none of each other's passwords. The cluster-wide `spawn_supervisor`, `spawn_reader` and `spawn_terminal` of earlier installs lose every privilege in the schema and act as nobody; a migration warns while one can still log in, for a human to drop it. A login's password is PBKDF2-HMAC-SHA256 of the owner's password (600,000 rounds), salted with a random salt kept in the login's role comment and its name (`spawn_postgres::role_url`), and set by every migration: nothing secret is stored, only a holder of the owner's password can form it, and a login that knows its own password and salt pays the rounds for every guess at the owner's. The owner's password is percent-decoded first, so every spelling of it agrees. An owner URL without a password derives nothing: `role_url` refuses, and such a migration turns the logins off (no login, no password, with a warning) until a migration that has the owner's password.
 - No model key in Spawn: the DeepSeek key stays in the model relay's process (or `spawn-node-out.service`'s `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key`, never in Spawn's own environment), the gateway token in Claude Code's own settings (§3.3).
 - Audited core/data safety boundary: `crates/spawn-core/tests/dependency_guard.rs` (`pure_crates_forbid_unsafe_code`) permanently enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, and zero non-test `unsafe` tokens across `spawn-core`, `spawn-postgres`, `spawn-cas`, `spawn-kdf`, `spawn-codegraph`, and `spawn-jev`, alongside the Phase 2d `std::net` ratchet.
-- Workspace backend isolation (D6): opt-in `d6` runs pure-Rust `D6Workspace` (zero `git` subprocesses) and is strictly refused on `git` roots without explicit cutover (`SPAWN_D6_{CAS_DIR,TMPFS_ROOT,TMPFS_BUDGET_MB}`, see [d6-cas-v1.md](./d6-cas-v1.md)).
+- Workspace backend isolation (D6): pure-Rust `D6Workspace` (`d6`, zero per-agent `git` subprocesses) is the default and only runtime backend; retired backend names/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`), retired directories, and unmarked legacy roots fail closed at startup (`SPAWN_D6_{CAS_DIR,TMPFS_ROOT,TMPFS_BUDGET_MB}`, see [d6-cas-v1.md](./d6-cas-v1.md) and [upgrading.md](./upgrading.md)).
 - Every landing goes through the black-box gate, a host-side commit, a compare-and-swap move of the baseline, and the halt rules (§10).
 
 ## 7. The closed loop
