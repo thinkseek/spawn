@@ -49,8 +49,11 @@
 //!   live event. A floor leaves with its stream: one that connected and
 //!   dropped moves no later stream's start.
 //! - A page that stops reading ends its stream after [`WRITE_TIMEOUT`]
-//!   ([`TimedWriter`]); a page that is gone (closed, reset: `SO_LINGER=0`)
-//!   is found by the next write, and a quiet stream writes a 3-byte comment
+//!   ([`TimedWriter`]), and its connection is reset then
+//!   ([`TransportAbort::abort`]): the write that waited is not finished
+//!   later. A page that is gone (closed, reset: `SO_LINGER=0`) is found
+//!   by the next write (the front door says so,
+//!   [`TransportAbort::severed`]), and a quiet stream writes a 3-byte comment
 //!   probe `:` every [`PROBE`] (500 ms: few wakeups for a phone's PWA, and
 //!   well inside the page's `retry: 3000`), so a gone page frees its slot,
 //!   its writer and its socket within about a second, never after a whole
@@ -74,6 +77,14 @@
 //!   from its cursor and is verified again, against the store itself
 //!   ([`AuthPrincipal::stream_deadline`]). That window is measured on the
 //!   monotonic clock, so setting the system's time does not lengthen it.
+//! - The deadline is the connection's, not only the stream's. A stream
+//!   that is quiet at its deadline ends in order (the chunked end `0`, then
+//!   the close), but waits for its page no longer: what the page does not
+//!   take at once is dropped and the connection is reset
+//!   ([`TransportAbort::finish`]). A write that still waits for the page at
+//!   the deadline is not waited for either: the connection is reset at the
+//!   deadline, so no byte of that frame reaches the page afterwards,
+//!   whenever it reads again.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -88,6 +99,7 @@ use spawn_postgres::PostgresStore;
 use tiny_http::{Method, Request};
 
 use super::auth_token::{AuthPrincipal, StreamDeadline, current_epoch_ms};
+use super::transport::TransportAbort;
 use super::{AccessDenied, BAD_REQUEST, json_response, not_allowed, parameter, refuse};
 
 /// Streams served at once, beside the requests' own slots.
@@ -647,6 +659,18 @@ enum EmitOutcome {
     WriteFailed,
 }
 
+/// How a stream's live frames ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// Its deadline passed: its page is waited for no longer.
+    Expired,
+    /// It was dropped by the hub and told `resync`: what it was sent it
+    /// may still take.
+    Resynced,
+    /// A write failed, or the page is gone.
+    Failed,
+}
+
 fn encode_chunk(text: &str) -> String {
     format!("{:x}\r\n{text}\r\n", text.len())
 }
@@ -680,10 +704,18 @@ fn emit_sse_bounded(
     }
 }
 
-fn finish_chunked(writer: &mut TimedWriter, chunked: bool) {
+/// The longest the last write of a stream that ends in order may take (the
+/// chunked end, 5 bytes): it waits only for a page that takes nothing, and
+/// then the connection is reset instead ([`TimedWriter::emit_within`]).
+const END_WRITE: Duration = Duration::from_millis(100);
+
+/// End a stream in order: the chunked end, then the close. At its deadline
+/// (`Ended::Expired`) its page is not waited for ([`TimedWriter::end`]).
+fn finish_chunked(mut writer: TimedWriter, chunked: bool, ended: Ended) {
     if chunked {
-        let _ = writer.emit_within("0\r\n\r\n", Duration::from_millis(500));
+        let _ = writer.emit_within("0\r\n\r\n", END_WRITE);
     }
+    writer.end(ended == Ended::Expired);
 }
 
 fn stream_head(chunked: bool) -> String {
@@ -709,7 +741,7 @@ fn pump_live_frames(
     keepalive: Duration,
     chunked: bool,
     deadline: StreamDeadline,
-) -> bool {
+) -> Ended {
     // A quiet stream probes every PROBE (never less often than its
     // keepalive), and says `: keepalive` once `keepalive` has passed
     // since its last frame or keepalive; any active deadline bounds wait time.
@@ -717,7 +749,7 @@ fn pump_live_frames(
     let mut said = Instant::now();
     loop {
         let wait = match stream_window(deadline, Clocks::now()) {
-            StreamWindow::Expired => return true,
+            StreamWindow::Expired => return Ended::Expired,
             StreamWindow::Unbounded => probe,
             StreamWindow::Remaining(remaining) => probe.min(remaining),
         };
@@ -729,8 +761,8 @@ fn pump_live_frames(
                 sent = frame.id.unwrap_or(sent);
                 match emit_sse_bounded(writer, &frame.render(), chunked, deadline) {
                     EmitOutcome::Sent => said = Instant::now(),
-                    EmitOutcome::Expired => return true,
-                    EmitOutcome::WriteFailed => return false,
+                    EmitOutcome::Expired => return Ended::Expired,
+                    EmitOutcome::WriteFailed => return Ended::Failed,
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -738,7 +770,7 @@ fn pump_live_frames(
                     stream_window(deadline, Clocks::now()),
                     StreamWindow::Expired
                 ) {
-                    return true;
+                    return Ended::Expired;
                 }
                 let text = if said.elapsed() >= keepalive {
                     said = Instant::now();
@@ -748,21 +780,22 @@ fn pump_live_frames(
                 };
                 match emit_sse_bounded(writer, text, chunked, deadline) {
                     EmitOutcome::Sent => {}
-                    EmitOutcome::Expired => return true,
-                    EmitOutcome::WriteFailed => return false,
+                    EmitOutcome::Expired => return Ended::Expired,
+                    EmitOutcome::WriteFailed => return Ended::Failed,
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Dropped by the hub: too slow to keep up.
-                return matches!(
-                    emit_sse_bounded(
-                        writer,
-                        &resync("slow_consumer", sent, None).render(),
-                        chunked,
-                        deadline,
-                    ),
-                    EmitOutcome::Sent | EmitOutcome::Expired
-                );
+                return match emit_sse_bounded(
+                    writer,
+                    &resync("slow_consumer", sent, None).render(),
+                    chunked,
+                    deadline,
+                ) {
+                    EmitOutcome::Sent => Ended::Resynced,
+                    EmitOutcome::Expired => Ended::Expired,
+                    EmitOutcome::WriteFailed => Ended::Failed,
+                };
             }
         }
     }
@@ -778,6 +811,12 @@ pub(super) fn stream(
 ) -> Result<(), String> {
     // Fixed once, as the stream opens: a device's window starts here.
     let deadline = principal.stream_deadline(Instant::now());
+    // The connection the deadline is held on. A request with none is one
+    // whose listener has stopped: its client is closed already.
+    let Some(client) = shared.peers.client(&request) else {
+        return Ok(());
+    };
+    let abort = Some(client.abort);
     let pools = super::stream_pools(shared);
     let open_reader = || -> Result<super::PooledStore, String> {
         match &pools {
@@ -804,6 +843,7 @@ pub(super) fn stream(
             &active_pools.events_hub,
             &open_reader,
             KEEPALIVE,
+            abort,
         );
     }
     let fallback_hub = Hub::new(CLIENT_BUFFER);
@@ -814,10 +854,14 @@ pub(super) fn stream(
         &fallback_hub,
         &open_reader,
         KEEPALIVE,
+        abort,
     )
 }
 
-/// A stream on `hub`, its catch-up read through `open`, closed at `deadline`.
+/// A stream on `hub`, its catch-up read through `open`, closed at
+/// `deadline`. `abort` is the request's connection at the front door
+/// ([`super::transport`]); none only where tiny_http itself accepted the
+/// client (a test's), and then a write that waits can only be left.
 pub(super) fn serve_stream<S: StoreHandle>(
     request: Request,
     query: &str,
@@ -825,6 +869,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
     hub: &Hub,
     open: &dyn Fn() -> Result<S, String>,
     keepalive: Duration,
+    abort: Option<TransportAbort>,
 ) -> Result<(), String> {
     if *request.method() != Method::Get {
         return request
@@ -880,7 +925,7 @@ pub(super) fn serve_stream<S: StoreHandle>(
     // The listener, if it has no cursor, starts no later than this.
     live.floor(sent);
     let chunked = *request.http_version() >= tiny_http::HTTPVersion(1, 1);
-    let mut writer = TimedWriter::new(request.into_writer(), WRITE_TIMEOUT);
+    let mut writer = TimedWriter::new(request.into_writer(), WRITE_TIMEOUT, abort);
     let head = stream_head(chunked);
     if emit_raw_bounded(&mut writer, &head, deadline) != EmitOutcome::Sent {
         return Ok(());
@@ -889,32 +934,50 @@ pub(super) fn serve_stream<S: StoreHandle>(
         match emit_sse_bounded(&mut writer, &frame.render(), chunked, deadline) {
             EmitOutcome::Sent => {}
             EmitOutcome::Expired => {
-                finish_chunked(&mut writer, chunked);
+                finish_chunked(writer, chunked, Ended::Expired);
                 return Ok(());
             }
             EmitOutcome::WriteFailed => return Ok(()),
         }
     }
-    if pump_live_frames(&live, &mut writer, sent, keepalive, chunked, deadline) {
-        finish_chunked(&mut writer, chunked);
+    match pump_live_frames(&live, &mut writer, sent, keepalive, chunked, deadline) {
+        Ended::Failed => {}
+        ended @ (Ended::Expired | Ended::Resynced) => finish_chunked(writer, chunked, ended),
     }
     Ok(())
 }
 
+/// The longest a stream waits for its writing thread to end once its
+/// connection is released. That thread waits on nothing then, so this is
+/// only reached if the front door is gone.
+const WRITER_EXIT: Duration = Duration::from_secs(5);
+
 /// A stream's writer whose every write is bounded by a timeout: the raw
 /// writer tiny_http gives has no socket to set one on, so the writes run on
-/// a thread of their own and the stream waits for each at most `timeout`.
-/// A write that does not end in time ends the stream: its slot and its
-/// channel are freed at once, and the writing thread ends when the kernel
-/// fails the connection.
+/// a thread of their own (`serve-stream-write`) and the stream waits for
+/// each at most `timeout`.
+///
+/// A write that does not end in time ends the stream, and with it the
+/// connection: `abort` resets the page's socket there and then, so the
+/// write that waited goes nowhere, and the writing thread ends at once
+/// (the front door takes what it still writes and drops it). The stream
+/// ends only once that thread has: its slot is given back with the thread
+/// and the socket, not before them. Without `abort` (a test's writer, with
+/// no connection behind it) a write that waits is left to end with it.
 pub(super) struct TimedWriter {
-    chunks: SyncSender<Vec<u8>>,
+    /// None once the writer is closed: every later write fails at once.
+    chunks: Option<SyncSender<Vec<u8>>>,
     done: Receiver<std::io::Result<()>>,
     timeout: Duration,
+    abort: Option<TransportAbort>,
 }
 
 impl TimedWriter {
-    pub(super) fn new(mut writer: Box<dyn Write + Send>, timeout: Duration) -> Self {
+    pub(super) fn new(
+        mut writer: Box<dyn Write + Send>,
+        timeout: Duration,
+        abort: Option<TransportAbort>,
+    ) -> Self {
         // One chunk at a time: `emit` waits for each one's end before the
         // next, so a send never waits.
         let (chunks, take) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
@@ -931,9 +994,10 @@ impl TimedWriter {
                 }
             });
         Self {
-            chunks,
+            chunks: Some(chunks),
             done,
             timeout,
+            abort,
         }
     }
 
@@ -942,21 +1006,78 @@ impl TimedWriter {
         self.emit_within(text, self.timeout)
     }
 
-    /// Write `text` whole within `self.timeout.min(timeout)`, or fail: an error, or no end in time.
+    /// Write `text` whole within `self.timeout.min(timeout)`, or fail: an
+    /// error, a page that is gone, or no end in time. A write that does
+    /// not end in time is the writer's last: the connection is reset
+    /// before this returns.
     pub(super) fn emit_within(&mut self, text: &str, timeout: Duration) -> std::io::Result<()> {
         let gone =
             || std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the stream's writer ended");
+        // The front door takes a gone page's bytes and drops them, so the
+        // write itself would not fail: it is asked instead.
+        if self.abort.as_ref().is_some_and(TransportAbort::severed) {
+            return Err(gone());
+        }
         self.chunks
+            .as_ref()
+            .ok_or_else(gone)?
             .try_send(text.as_bytes().to_vec())
             .map_err(|_| gone())?;
         match self.done.recv_timeout(self.timeout.min(timeout)) {
             Ok(written) => written,
-            Err(RecvTimeoutError::Timeout) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the page took no write in time",
-            )),
+            Err(RecvTimeoutError::Timeout) => {
+                self.chunks = None;
+                if let Some(abort) = &self.abort {
+                    abort.abort();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the page took no write in time",
+                ))
+            }
             Err(RecvTimeoutError::Disconnected) => Err(gone()),
         }
+    }
+
+    /// End the stream in order: the writer is closed, so tiny_http ends
+    /// the answer, and the front door passes its last bytes on and closes
+    /// the connection. `at_once` (a stream at its deadline): the page is
+    /// not waited for, and is reset if it does not take them now.
+    pub(super) fn end(mut self, at_once: bool) {
+        self.close();
+        if at_once && let Some(abort) = &self.abort {
+            abort.finish();
+        }
+    }
+
+    /// Close the writer and wait for its thread to end (struct doc).
+    fn close(&mut self) {
+        // Dropped, the channel ends the thread's loop once its write has.
+        self.chunks = None;
+        if self.abort.is_none() {
+            // Nothing ends a write that waits: not waited for.
+            return;
+        }
+        let until = Instant::now() + WRITER_EXIT;
+        loop {
+            match self
+                .done
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    eprintln!("serve: a stream's writer did not end within {WRITER_EXIT:?}");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TimedWriter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

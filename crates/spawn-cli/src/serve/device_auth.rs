@@ -38,46 +38,92 @@ struct CachedDeviceLookup {
     cached_at: Instant,
 }
 
+/// The cache's entries and its generation, under one lock.
+struct CacheState {
+    entries: HashMap<String, CachedDeviceLookup>,
+    generation: u64,
+}
+
+/// The cache's generation as a verification read it before it asked the
+/// store ([`DeviceAuthCache::generation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Generation(u64);
+
 /// Short-lived positive verification cache keyed by SHA-256 token hash.
-/// Never caches failed/revoked lookups; invalidated globally on any device
-/// mutation this process makes. A device revoked by another process (the
-/// CLI, a second server) is not, so what must not outlive a revocation asks
-/// the store itself ([`DeviceLookup::Authoritative`]).
+/// Never caches failed/revoked lookups; emptied on any device mutation this
+/// process makes. A device revoked by another process (the CLI, a second
+/// server) is not, so what must not outlive a revocation asks the store
+/// itself ([`DeviceLookup::Authoritative`]).
+///
+/// A verification that began before the store spoke against a device does
+/// not put it back. The cache counts, as its generation, every time
+/// something is taken out of it on the store's word: a token the store
+/// refused ([`DeviceAuthCache::refuse`]) and every device change
+/// ([`DeviceAuthCache::invalidate_all`]). A verification reads the
+/// generation before it asks the store and caches its answer only if the
+/// generation is still that one ([`DeviceAuthCache::put_if_current`]): an
+/// answer read before a revocation and returned after it is used for its
+/// own request and kept for no other.
 pub(super) struct DeviceAuthCache {
-    entries: Mutex<HashMap<String, CachedDeviceLookup>>,
+    state: Mutex<CacheState>,
 }
 
 impl DeviceAuthCache {
     pub(super) fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(CacheState {
+                entries: HashMap::new(),
+                generation: 0,
+            }),
         }
     }
 
     pub(super) fn get(&self, token_hash: &str) -> Option<DeviceTokenRecord> {
-        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = guard.get(token_hash)?;
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entries.get(token_hash)?;
         if entry.cached_at.elapsed() >= VERIFY_CACHE_TTL {
-            guard.remove(token_hash);
+            guard.entries.remove(token_hash);
             return None;
         }
         Some(entry.record.clone())
     }
 
-    pub(super) fn put(&self, token_hash: String, record: DeviceTokenRecord) {
-        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() >= VERIFY_CACHE_MAX_ENTRIES {
-            guard.retain(|_, v| v.cached_at.elapsed() < VERIFY_CACHE_TTL);
-            if guard.len() >= VERIFY_CACHE_MAX_ENTRIES
-                && let Some(oldest_key) = guard
+    /// The generation now: read before the store is asked.
+    pub(super) fn generation(&self) -> Generation {
+        Generation(
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .generation,
+        )
+    }
+
+    /// Cache the store's answer for `token_hash`, read by a verification
+    /// that began at `started`, unless something was taken out on the
+    /// store's word since (struct doc).
+    pub(super) fn put_if_current(
+        &self,
+        token_hash: String,
+        record: DeviceTokenRecord,
+        started: Generation,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if Generation(guard.generation) != started {
+            return;
+        }
+        let entries = &mut guard.entries;
+        if entries.len() >= VERIFY_CACHE_MAX_ENTRIES {
+            entries.retain(|_, v| v.cached_at.elapsed() < VERIFY_CACHE_TTL);
+            if entries.len() >= VERIFY_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = entries
                     .iter()
                     .min_by_key(|(_, v)| v.cached_at)
                     .map(|(k, _)| k.clone())
             {
-                guard.remove(&oldest_key);
+                entries.remove(&oldest_key);
             }
         }
-        guard.insert(
+        entries.insert(
             token_hash,
             CachedDeviceLookup {
                 record,
@@ -86,14 +132,21 @@ impl DeviceAuthCache {
         );
     }
 
-    pub(super) fn remove(&self, token_hash: &str) {
-        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(token_hash);
+    /// The store refused `token_hash`: its entry goes, and no verification
+    /// already under way caches an answer.
+    pub(super) fn refuse(&self, token_hash: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entries.remove(token_hash);
+        guard.generation += 1;
     }
 
+    /// A device changed (made, renamed, revoked, seen with a new browser):
+    /// every entry goes, and no verification already under way caches an
+    /// answer.
     pub(super) fn invalidate_all(&self) {
-        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clear();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entries.clear();
+        guard.generation += 1;
     }
 }
 
@@ -124,6 +177,15 @@ pub(super) enum DeviceVerdict {
 #[cfg(test)]
 pub(super) struct TestDeviceStore {
     rows: Mutex<Vec<(String, DeviceTokenRecord)>>,
+    /// A test's hold on the next verification ([`TestDeviceStore::hold_next_verify`]).
+    held: Mutex<Option<Hold>>,
+}
+
+/// One verification held between reading its answer and returning it.
+#[cfg(test)]
+struct Hold {
+    read: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -131,7 +193,24 @@ impl TestDeviceStore {
     pub(super) fn new() -> Self {
         Self {
             rows: Mutex::new(Vec::new()),
+            held: Mutex::new(None),
         }
+    }
+
+    /// Hold the next verification after it has read its answer: the first
+    /// end receives once it has, and it returns that answer only when the
+    /// second is sent to (or dropped). As a store's answer on its way back
+    /// while something else happens to the device.
+    pub(super) fn hold_next_verify(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (read, was_read) = std::sync::mpsc::sync_channel(1);
+        let (let_go, release) = std::sync::mpsc::sync_channel(1);
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(Hold { read, release });
+        (was_read, let_go)
     }
 
     fn now_ms() -> i64 {
@@ -139,14 +218,25 @@ impl TestDeviceStore {
     }
 
     fn verify(&self, hash_hex: &str) -> Option<DeviceTokenRecord> {
-        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
-        for (h, rec) in rows.iter_mut() {
-            if h == hash_hex && rec.revoked_at_ms.is_none() {
-                rec.last_seen_at_ms = Self::now_ms();
-                return Some(rec.clone());
-            }
+        let answer = {
+            let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+            rows.iter_mut()
+                .find(|(h, rec)| h == hash_hex && rec.revoked_at_ms.is_none())
+                .map(|(_, rec)| {
+                    rec.last_seen_at_ms = Self::now_ms();
+                    rec.clone()
+                })
+        };
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hold) = held {
+            let _ = hold.read.send(());
+            let _ = hold.release.recv();
         }
-        None
+        answer
     }
 
     fn create(
@@ -261,48 +351,73 @@ pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
     None
 }
 
-/// Detects HTTPS termination via `X-Forwarded-Proto` or `Forwarded` headers
-/// (every `Forwarded` line: RFC 7239 reads several as one list).
+/// Whether a request is handled as one that came over HTTPS: its device
+/// cookie is `Secure`, and only an `https://` origin is its own page's.
+///
+/// `spawn serve` speaks plain HTTP, so only a TLS proxy in front of it knows
+/// the scheme, and says it in `X-Forwarded-Proto` or `Forwarded` (RFC 7239).
+/// A client can send those headers too. The proxy must therefore replace
+/// them, or strip the client's before it adds its own (docs/api.md,
+/// "Behind a TLS proxy"); and because one that only appends would leave the
+/// client's text in front of its own, the headers are read to fail closed:
+/// a request is plain HTTP only when nothing in them says otherwise.
+///
+/// - Neither header: plain HTTP (no proxy says anything).
+/// - `X-Forwarded-Proto`, every line and every comma-separated value: each
+///   must be exactly `http` (in any case). One that is empty or anything
+///   else (`https`, `wss`, a typo) makes the request HTTPS.
+/// - `Forwarded`, every line ([`forwarded_is_plain_http`]): each must be
+///   well formed, and each `proto` it carries exactly `http`. A
+///   quoted-string left open, a backslash at the very end, or a `proto`
+///   with no value, a malformed one or any other scheme makes the request
+///   HTTPS. A quoted-string left open would otherwise swallow what a proxy
+///   appended after it (`for="x` and then `, proto=https`).
 pub(super) fn is_https_request(request: &Request) -> bool {
-    if let Some(proto) = header(request, "X-Forwarded-Proto")
-        && proto
-            .split(',')
-            .next()
-            .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
-    {
-        return true;
-    }
-    request
-        .headers()
-        .iter()
-        .filter(|hdr| hdr.field.equiv("Forwarded"))
-        .any(|hdr| forwarded_names_https(hdr.value.as_str()))
+    request.headers().iter().any(|hdr| {
+        let value = hdr.value.as_str();
+        if hdr.field.equiv("X-Forwarded-Proto") {
+            !value
+                .split(',')
+                .all(|scheme| scheme.trim().eq_ignore_ascii_case("http"))
+        } else if hdr.field.equiv("Forwarded") {
+            !forwarded_is_plain_http(value)
+        } else {
+            false
+        }
+    })
 }
 
-/// Whether a `Forwarded` header value (RFC 7239) says some hop of the request
-/// was HTTPS: any of its comma-separated elements, one per proxy, carries
-/// `proto=https`. The parameter's name and the scheme are case-insensitive,
-/// and the scheme may be a quoted-string. A separator inside a quoted-string
-/// (`for="[2001:db8::1]:4711"`, or text made to look like a parameter)
-/// separates nothing.
-///
-/// Any hop, not the first one alone: what follows from HTTPS is the stricter
-/// handling (a `Secure` cookie, an `https://` origin for cookie-backed
-/// writes), and a chain that names HTTPS anywhere is a deployment with TLS in
-/// front of it.
-fn forwarded_names_https(value: &str) -> bool {
-    split_outside_quotes(value, ',')
-        .into_iter()
-        .flat_map(|element| split_outside_quotes(element, ';'))
-        .filter_map(|pair| pair.split_once('='))
-        .any(|(name, scheme)| {
-            name.trim().eq_ignore_ascii_case("proto") && forwarded_scheme_is_https(scheme)
+/// Whether one `Forwarded` header line (RFC 7239: comma-separated elements,
+/// one per proxy, each a semicolon-separated list of `name=value` pairs)
+/// says nothing but plain HTTP: it is well formed, and every `proto` in it,
+/// at any hop, is `http`. The parameter's name and the scheme are
+/// case-insensitive, and the scheme may be a quoted-string. A separator
+/// inside a quoted-string (`for="[2001:db8::1]:4711"`, or text made to look
+/// like a parameter) separates nothing. A line that names no `proto` at all
+/// says nothing about the scheme.
+fn forwarded_is_plain_http(value: &str) -> bool {
+    let Some(elements) = split_outside_quotes(value, ',') else {
+        return false;
+    };
+    elements.into_iter().all(|element| {
+        split_outside_quotes(element, ';').is_some_and(|pairs| {
+            pairs.into_iter().all(|pair| {
+                let (name, scheme) = match pair.split_once('=') {
+                    Some((name, scheme)) => (name, Some(scheme)),
+                    None => (pair, None),
+                };
+                !name.trim().eq_ignore_ascii_case("proto")
+                    || scheme.is_some_and(forwarded_scheme_is_http)
+            })
         })
+    })
 }
 
 /// `text` cut at each `separator` that is outside a quoted-string (`"` to
-/// `"`, a backslash inside taking the next character as it is).
-fn split_outside_quotes(text: &str, separator: char) -> Vec<&str> {
+/// `"`, a backslash inside taking the next character as it is). None when
+/// a quoted-string is left open at the end, or a backslash inside one takes
+/// nothing: what would have followed cannot be told from its contents.
+fn split_outside_quotes(text: &str, separator: char) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
     for (at, ch) in text.char_indices() {
@@ -317,33 +432,34 @@ fn split_outside_quotes(text: &str, separator: char) -> Vec<&str> {
             start = at + separator.len_utf8();
         }
     }
+    if quoted || escaped {
+        return None;
+    }
     parts.push(&text[start..]);
-    parts
+    Some(parts)
 }
 
 /// Whether a `proto` parameter's value, a token or a quoted-string, is
-/// `https`. A quoted-string that does not close is no value.
-fn forwarded_scheme_is_https(raw: &str) -> bool {
+/// exactly `http`. A quoted-string with anything outside its quotes is not.
+fn forwarded_scheme_is_http(raw: &str) -> bool {
     let value = raw.trim();
     let Some(opened) = value.strip_prefix('"') else {
-        return value.eq_ignore_ascii_case("https");
+        return value.eq_ignore_ascii_case("http");
     };
-    let Some(inner) = opened.strip_suffix('"') else {
-        return false;
-    };
-    let mut scheme = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
+    let mut scheme = String::with_capacity(opened.len());
+    let mut chars = opened.chars();
+    loop {
+        match chars.next() {
+            Some('\\') => match chars.next() {
                 Some(taken) => scheme.push(taken),
                 None => return false,
             },
-            '"' => return false,
-            plain => scheme.push(plain),
+            // The closing quote: nothing may follow it.
+            Some('"') => return chars.next().is_none() && scheme.eq_ignore_ascii_case("http"),
+            Some(plain) => scheme.push(plain),
+            None => return false,
         }
     }
-    scheme.eq_ignore_ascii_case("https")
 }
 
 /// Builds an `HttpOnly; SameSite=Lax; Path=/` cookie header persisting the device token for 10 years.
@@ -411,11 +527,11 @@ pub(super) fn cookie_request_is_same_origin(request: &Request) -> bool {
     )
 }
 
-/// Whether `Origin` is present and names `Host`. A request that came over
-/// HTTPS (`https_request`, [`is_https_request`]) is its own page's only from
-/// an `https://` origin: an `http://` origin of the same host is a page
-/// anyone on the network path can have written. A request not known to be
-/// HTTPS takes either scheme, so a TLS proxy that forwards no scheme (and a
+/// Whether `Origin` is present and names `Host`. A request handled as HTTPS
+/// (`https_request`, [`is_https_request`]) is its own page's only from an
+/// `https://` origin: an `http://` origin of the same host is a page anyone
+/// on the network path can have written. A request with no scheme forwarded
+/// at all takes either scheme, so a TLS proxy that forwards none (and a
 /// `Host` without `:443`) still serves its own page.
 pub(super) fn origin_names_host(
     host: Option<&str>,
@@ -533,7 +649,9 @@ struct StoreUnavailable;
 /// Verifies a `sd1.` device credential, from where `lookup` says. The store's
 /// answer replaces whatever the cache held for the token: a device it finds
 /// is cached, one it does not find is dropped from the cache, so a token the
-/// store has refused once is not served from the cache afterwards.
+/// store has refused once is not served from the cache afterwards, nor put
+/// back by a verification that asked the store before the refusal
+/// ([`DeviceAuthCache`]).
 pub(super) fn verify_device_credential(
     raw_token: &str,
     shared: &Shared,
@@ -548,19 +666,26 @@ pub(super) fn verify_device_credential(
         DeviceLookup::Cached => shared.device_cache.get(&token_hash),
         DeviceLookup::Authoritative => None,
     };
-    let record = match cached {
-        Some(record) => record,
-        None => match store_verify_device(shared, &token_hash) {
+    let record = if let Some(record) = cached {
+        record
+    } else {
+        // Read before the store is asked: an answer the store gave before
+        // it refused this token to another request, or before a device
+        // changed, is not cached.
+        let started = shared.device_cache.generation();
+        match store_verify_device(shared, &token_hash) {
             Ok(Some(record)) => {
-                shared.device_cache.put(token_hash, record.clone());
+                shared
+                    .device_cache
+                    .put_if_current(token_hash, record.clone(), started);
                 record
             }
             Ok(None) => {
-                shared.device_cache.remove(&token_hash);
+                shared.device_cache.refuse(&token_hash);
                 return DeviceVerdict::Rejected;
             }
             Err(StoreUnavailable) => return DeviceVerdict::Unavailable,
-        },
+        }
     };
     DeviceVerdict::Active(AuthPrincipal::from_device_record(&record, via_cookie))
 }
@@ -1235,12 +1360,18 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::auth_token::mint_device_token;
+    use super::super::transport::PeerTable;
     use super::{
-        DEVICE_COOKIE_NAME, DeviceAuthCache, build_clear_device_cookie_header,
-        build_device_cookie_header, forwarded_names_https, infer_device_label, is_https_request,
-        origin_names_host, parse_auth_route,
+        DEVICE_COOKIE_NAME, DeviceAuthCache, DeviceLookup, DeviceVerdict, Shared, TestDeviceStore,
+        build_clear_device_cookie_header, build_device_cookie_header,
+        cookie_request_is_same_origin, forwarded_is_plain_http, infer_device_label,
+        is_https_request, origin_names_host, parse_auth_route, store_revoke_device,
+        verify_device_credential,
     };
-    use spawn_postgres::{DeviceTokenRecord, DeviceTokenRole};
+    use spawn_postgres::{CreateDeviceTokenParams, DeviceTokenRecord, DeviceTokenRole};
     use tiny_http::{Header, Request};
 
     #[test]
@@ -1334,9 +1465,34 @@ mod tests {
 
     /// RFC 7239: `Forwarded` is a comma-separated list of elements, one per
     /// proxy, each a semicolon-separated list of `name=value` pairs whose
-    /// value is a token or a quoted-string.
+    /// value is a token or a quoted-string. A line is plain HTTP only when
+    /// it is well formed and every `proto` in it is `http`.
     #[test]
     fn forwarded_https_is_read_from_quoted_and_chained_forms() {
+        for plain in [
+            "",
+            "for=1.2.3.4",
+            "proto=http",
+            "Proto=HTTP",
+            r#"proto="http""#,
+            r#"PROTO="Http""#,
+            "proto=http, proto=http",
+            "for=1.2.3.4;proto=http;by=203.0.113.43",
+            " for=1.2.3.4 ; proto = http ",
+            "for=192.0.2.43, for=198.51.100.17;by=203.0.113.60;proto=http;host=example.com",
+            // Another parameter's name only looks like it.
+            "xproto=https",
+            "proto-x=https",
+            // Text inside a closed quoted-string is no parameter.
+            r#"for="a;proto=https""#,
+            r#"for="a, proto=https""#,
+            r#"for="\";proto=https""#,
+            r#"for="[2001:db8:cafe::17]:4711";proto=http"#,
+            // A quoted-pair is the character it takes.
+            r#"proto="h\ttp""#,
+        ] {
+            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
+        }
         for https in [
             "proto=https",
             "Proto=HTTPS",
@@ -1348,76 +1504,206 @@ mod tests {
             r#"proto=http, proto="HTTPS""#,
             "for=1.2.3.4;proto=https, for=10.0.0.1;proto=http",
             "for=1.2.3.4;proto=http,for=10.0.0.1;PROTO=https",
-            "for=192.0.2.43, for=198.51.100.17;by=203.0.113.60;proto=https;host=example.com",
             // A quoted-string before it holds separators and a quote.
             r#"for="[2001:db8:cafe::17]:4711";proto=https"#,
             r#"for="a;b,c";proto=https"#,
             r#"for="a\";b";proto="https""#,
-            // A quoted-pair is the character it takes.
             r#"proto="h\ttps""#,
-        ] {
-            assert!(forwarded_names_https(https), "{https:?} names HTTPS");
-        }
-        for other in [
-            "",
-            "for=1.2.3.4",
-            "proto=http",
-            r#"proto="http""#,
-            "proto=http, proto=http",
+            // Any scheme that is not `http`, known or not.
             "proto=httpsx",
+            "proto=wss",
+            "proto=ftp",
+            "proto=h2",
+            "proto=http;proto=gopher",
+            // A `proto` with no value, or a malformed one.
             "proto=",
             "proto",
-            "xproto=https",
-            "proto-x=https",
-            // Text inside a quoted-string is no parameter.
-            r#"for="a;proto=https""#,
-            r#"for="a, proto=https""#,
-            r#"for="\";proto=https""#,
-            // A quoted-string that does not close is no value.
+            "for=1.2.3.4;proto",
+            r#"proto="""#,
+            r#"proto="http"x"#,
+            r#"proto=http"x""#,
+            // A quoted-string left open: what follows it cannot be told from
+            // its contents, a proxy's `proto=https` included.
+            r#"for="unclosed, proto=https"#,
+            r#"for="unclosed, proto=http"#,
+            r#"for="unclosed"#,
+            r#"for="unclosed;proto=http, for=10.0.0.1;proto=https"#,
             r#"proto="https"#,
+            r#"proto="http"#,
             r#"proto="https\""#,
             r#"proto=https""#,
+            // A backslash at the very end takes nothing.
+            r#"for="dangling\"#,
+            r#"for="a";by="dangling\"#,
         ] {
-            assert!(!forwarded_names_https(other), "{other:?} names no HTTPS");
+            assert!(!forwarded_is_plain_http(https), "{https:?} fails closed");
         }
     }
 
-    /// Several `Forwarded` lines are one list, and `X-Forwarded-Proto` still
-    /// counts on its own.
+    fn request_with(headers: &[(&str, &str)]) -> Request {
+        headers
+            .iter()
+            .fold(tiny_http::TestRequest::new(), |request, (name, value)| {
+                request.with_header(
+                    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("a test header"),
+                )
+            })
+            .into()
+    }
+
+    /// Round 3: a request is plain HTTP with no scheme forwarded, or when
+    /// every forwarded scheme, on every line of both headers, is `http`.
+    /// Anything else, a line that cannot be read included, is HTTPS.
     #[test]
     fn https_requests_are_detected_from_every_forwarded_line() {
-        let request = |headers: &[(&str, &str)]| -> Request {
-            headers
-                .iter()
-                .fold(tiny_http::TestRequest::new(), |request, (name, value)| {
-                    request.with_header(
-                        Header::from_bytes(name.as_bytes(), value.as_bytes())
-                            .expect("a test header"),
-                    )
-                })
-                .into()
-        };
-        assert!(!is_https_request(&request(&[])));
-        assert!(!is_https_request(&request(&[(
-            "Forwarded",
-            "for=1.2.3.4;proto=http"
-        )])));
-        assert!(is_https_request(&request(&[(
-            "Forwarded",
-            r#"for=1.2.3.4;proto="https""#
-        )])));
-        assert!(is_https_request(&request(&[
-            ("Forwarded", "for=1.2.3.4;proto=http"),
-            ("Forwarded", r#"for=10.0.0.1;Proto="HTTPS""#),
-        ])));
-        assert!(is_https_request(&request(&[(
-            "X-Forwarded-Proto",
-            "https"
-        )])));
-        assert!(!is_https_request(&request(&[(
-            "X-Forwarded-Proto",
-            "http"
-        )])));
+        for plain in [
+            &[][..],
+            &[("X-Forwarded-Proto", "http")],
+            &[("X-Forwarded-Proto", "HTTP")],
+            &[("X-Forwarded-Proto", "http, http")],
+            &[("X-Forwarded-Proto", "http"), ("X-Forwarded-Proto", "Http")],
+            &[("Forwarded", "for=1.2.3.4")],
+            &[("Forwarded", "for=1.2.3.4;proto=http")],
+            &[
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+                ("Forwarded", r#"for=10.0.0.1;Proto="HTTP""#),
+            ],
+            &[
+                ("X-Forwarded-Proto", "http"),
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+            ],
+        ] {
+            assert!(
+                !is_https_request(&request_with(plain)),
+                "{plain:?} is plain HTTP"
+            );
+        }
+        for https in [
+            &[("X-Forwarded-Proto", "https")][..],
+            &[("X-Forwarded-Proto", "HTTPS")],
+            // Every value of a line, not the first alone.
+            &[("X-Forwarded-Proto", "http, https")],
+            &[("X-Forwarded-Proto", "https, http")],
+            &[("X-Forwarded-Proto", "http,http,https")],
+            // Every line, not the first alone.
+            &[
+                ("X-Forwarded-Proto", "http"),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            &[
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Proto", "http"),
+            ],
+            // An empty value, and schemes nobody knows.
+            &[("X-Forwarded-Proto", "")],
+            &[("X-Forwarded-Proto", "http,")],
+            &[("X-Forwarded-Proto", ",http")],
+            &[("X-Forwarded-Proto", "wss")],
+            &[("X-Forwarded-Proto", "httpx")],
+            &[("X-Forwarded-Proto", "on")],
+            &[("Forwarded", r#"for=1.2.3.4;proto="https""#)],
+            &[
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+                ("Forwarded", r#"for=10.0.0.1;Proto="HTTPS""#),
+            ],
+            &[("Forwarded", "proto=gopher")],
+            // What a client sends before a proxy appends its own: on the
+            // same line, and on a line of its own.
+            &[("Forwarded", r#"for="unclosed, proto=https"#)],
+            &[
+                ("Forwarded", r#"for="unclosed"#),
+                ("Forwarded", "proto=https"),
+            ],
+            &[("Forwarded", r#"for="unclosed"#)],
+            &[("Forwarded", r#"for="unclosed, proto=http"#)],
+            &[("Forwarded", r#"for="dangling\"#)],
+            &[
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+                ("Forwarded", r#"by="dangling\"#),
+            ],
+            // The two headers disagree: either one saying HTTPS is enough.
+            &[
+                ("X-Forwarded-Proto", "http"),
+                ("Forwarded", "for=1.2.3.4;proto=https"),
+            ],
+            &[
+                ("X-Forwarded-Proto", "https"),
+                ("Forwarded", "for=1.2.3.4;proto=http"),
+            ],
+            &[
+                ("X-Forwarded-Proto", "http"),
+                ("Forwarded", r#"for="unclosed"#),
+            ],
+        ] {
+            assert!(
+                is_https_request(&request_with(https)),
+                "{https:?} fails closed"
+            );
+        }
+    }
+
+    /// Round 3: what follows from it. A client's unclosed quote in front of
+    /// the proxy's `proto=https` no longer hides it: the device cookie is
+    /// `Secure`, and a cookie-backed write from an `http://` page of the
+    /// same host is not the server's own.
+    #[test]
+    fn a_hidden_https_marker_still_makes_the_cookie_secure_and_refuses_an_http_origin() {
+        let token = "sd1.dev_0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for forwarded in [
+            &[("Forwarded", r#"for="unclosed, proto=https"#)][..],
+            &[
+                ("Forwarded", r#"for="unclosed"#),
+                ("Forwarded", "proto=https"),
+            ],
+            &[
+                ("Forwarded", r#"for="dangling\"#),
+                ("Forwarded", "proto=https"),
+            ],
+            &[("X-Forwarded-Proto", "http, https")],
+            &[
+                ("X-Forwarded-Proto", "http"),
+                ("X-Forwarded-Proto", "https"),
+            ],
+            &[("X-Forwarded-Proto", "wss")],
+        ] {
+            let from = |origin: &'static str| {
+                let mut headers = vec![("Host", "spawn.example.com"), ("Origin", origin)];
+                headers.extend_from_slice(forwarded);
+                request_with(&headers)
+            };
+            let request = from("http://spawn.example.com");
+            assert!(is_https_request(&request), "{forwarded:?}");
+            let cookie = build_device_cookie_header(token, is_https_request(&request))
+                .expect("a cookie header");
+            assert!(cookie.value.as_str().ends_with("; Secure"), "{forwarded:?}");
+            let cleared = build_clear_device_cookie_header(is_https_request(&request));
+            assert!(
+                cleared.value.as_str().ends_with("; Secure"),
+                "{forwarded:?}"
+            );
+            assert!(
+                !cookie_request_is_same_origin(&request),
+                "an http:// origin over {forwarded:?}"
+            );
+            assert!(
+                cookie_request_is_same_origin(&from("https://spawn.example.com")),
+                "the https:// page over {forwarded:?}"
+            );
+            assert!(
+                !cookie_request_is_same_origin(&from("https://evil.example.com")),
+                "another site over {forwarded:?}"
+            );
+        }
+        // With nothing forwarded the request is plain HTTP, as before: no
+        // `Secure`, and the page's own http:// origin is its own.
+        let plain = request_with(&[
+            ("Host", "127.0.0.1:8787"),
+            ("Origin", "http://127.0.0.1:8787"),
+        ]);
+        assert!(!is_https_request(&plain));
+        let cookie = build_device_cookie_header(token, false).expect("a cookie header");
+        assert!(!cookie.value.as_str().contains("Secure"));
+        assert!(cookie_request_is_same_origin(&plain));
     }
 
     #[test]
@@ -1451,26 +1737,214 @@ mod tests {
         assert!(!clr.value.as_str().contains("; Secure"));
     }
 
-    #[test]
-    fn cache_eviction_invalidation_and_route_matching() {
-        let cache = DeviceAuthCache::new();
-        let rec = DeviceTokenRecord {
-            id: "dev_0123456789abcdef".to_string(),
+    fn device(id: &str) -> DeviceTokenRecord {
+        DeviceTokenRecord {
+            id: id.to_string(),
             label: "Tablet".to_string(),
             role: DeviceTokenRole::Operator,
             user_agent: None,
             created_at_ms: 100,
             last_seen_at_ms: 100,
             revoked_at_ms: None,
+        }
+    }
+
+    /// Round 3: an answer the store gave before it refused a token, or
+    /// before a device changed, is not cached when it comes back afterwards.
+    #[test]
+    fn an_answer_read_before_a_refusal_or_a_device_change_is_not_cached() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let rec = device("dev_0123456789abcdef");
+        let cache = DeviceAuthCache::new();
+        // Nothing in between: cached.
+        let started = cache.generation();
+        cache.put_if_current(a.clone(), rec.clone(), started);
+        assert_eq!(cache.get(&a), Some(rec.clone()));
+        assert_eq!(cache.generation(), started, "caching counts for nothing");
+        // The store refuses the token while a verification of it is under way.
+        let started = cache.generation();
+        cache.refuse(&a);
+        assert_eq!(cache.get(&a), None, "the refused token's entry is gone");
+        cache.put_if_current(a.clone(), rec.clone(), started);
+        assert_eq!(cache.get(&a), None, "and is not put back");
+        // Nor is any other token's read before the refusal: the answer may
+        // be the same device's under another credential.
+        cache.put_if_current(b.clone(), rec.clone(), started);
+        assert_eq!(cache.get(&b), None);
+        // A verification that begins after the refusal is cached again.
+        cache.put_if_current(b.clone(), rec.clone(), cache.generation());
+        assert_eq!(cache.get(&b), Some(rec.clone()));
+        // A device change (a revocation by its id) while one is under way.
+        let started = cache.generation();
+        cache.invalidate_all();
+        assert_eq!(cache.get(&b), None, "every entry is gone");
+        cache.put_if_current(a.clone(), rec.clone(), started);
+        cache.put_if_current(b.clone(), rec.clone(), started);
+        assert_eq!((cache.get(&a), cache.get(&b)), (None, None));
+        // One token's refusal leaves the others' entries.
+        cache.put_if_current(a.clone(), rec.clone(), cache.generation());
+        cache.put_if_current(b.clone(), rec.clone(), cache.generation());
+        cache.refuse(&a);
+        assert_eq!(cache.get(&a), None);
+        assert_eq!(cache.get(&b), Some(rec));
+    }
+
+    /// A server's shared state over `devices`, with no listener behind it.
+    fn shared_over(devices: &Arc<TestDeviceStore>) -> Shared {
+        Shared {
+            web: std::env::temp_dir(),
+            token: Some("admin-secret".to_string()),
+            port: None,
+            hosts: Vec::new(),
+            open: Vec::new(),
+            pools: Ok(None),
+            agent_socket: None,
+            local_open: false,
+            herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+            device_cache: Arc::new(DeviceAuthCache::new()),
+            test_devices: Some(Arc::clone(devices)),
+            peers: Arc::new(PeerTable::new()),
+        }
+    }
+
+    /// A device in `devices`: its token, its token's hash and its id.
+    fn bound_device(devices: &TestDeviceStore) -> (String, String, String) {
+        let (id, token, hash) = mint_device_token().expect("a token");
+        devices
+            .create(&CreateDeviceTokenParams {
+                id: &id,
+                label: "Tablet",
+                role: DeviceTokenRole::Operator,
+                token_hash: &hash,
+                user_agent: None,
+            })
+            .expect("created");
+        (token.to_string(), hash, id)
+    }
+
+    /// One verification of `token` from the cache, held by the store after
+    /// it has read its answer (the device is active): `during` runs while
+    /// the answer is on its way back. Returns what the held verification
+    /// answered in the end.
+    fn verify_around(
+        shared: &Arc<Shared>,
+        devices: &TestDeviceStore,
+        token: &str,
+        during: impl FnOnce(),
+    ) -> DeviceVerdict {
+        let (read, let_go) = devices.hold_next_verify();
+        let held = {
+            let (shared, token) = (Arc::clone(shared), token.to_string());
+            std::thread::spawn(move || {
+                verify_device_credential(&token, &shared, true, DeviceLookup::Cached)
+            })
         };
-        cache.put("a".repeat(64), rec.clone());
+        read.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the held verification read its answer");
+        during();
+        let_go.send(()).expect("let go");
+        held.join().expect("the held verification ended")
+    }
+
+    /// Round 3: a verification that asked the store while the device was
+    /// active and got its answer back only after the store had refused the
+    /// same token to a stream (the device revoked by another process
+    /// meanwhile) does not put the device back in the cache: the next
+    /// ordinary request asks the store and is refused.
+    #[test]
+    fn a_lookup_that_overlaps_a_refusal_does_not_put_the_device_back() {
+        let devices = Arc::new(TestDeviceStore::new());
+        let shared = Arc::new(shared_over(&devices));
+        let (token, hash, id) = bound_device(&devices);
+        let stale = verify_around(&shared, &devices, &token, || {
+            // Another process revokes it: this server's cache hears nothing.
+            devices.revoke(&id).expect("revoked");
+            // A stream opens: the store itself is asked, and refuses.
+            assert_eq!(
+                verify_device_credential(&token, &shared, true, DeviceLookup::Authoritative),
+                DeviceVerdict::Rejected
+            );
+            assert_eq!(shared.device_cache.get(&hash), None);
+        });
+        assert!(
+            matches!(stale, DeviceVerdict::Active(_)),
+            "the request that asked before the revocation keeps its own answer"
+        );
+        assert_eq!(
+            shared.device_cache.get(&hash),
+            None,
+            "but the cache does not hold the revoked device again"
+        );
+        for lookup in [DeviceLookup::Cached, DeviceLookup::Authoritative] {
+            assert_eq!(
+                verify_device_credential(&token, &shared, true, lookup),
+                DeviceVerdict::Rejected,
+                "{lookup:?}"
+            );
+        }
+    }
+
+    /// Round 3: the same for a revocation by the device's id that this
+    /// server makes itself while the verification's answer is on its way.
+    #[test]
+    fn a_lookup_that_overlaps_a_revocation_does_not_put_the_device_back() {
+        let devices = Arc::new(TestDeviceStore::new());
+        let shared = Arc::new(shared_over(&devices));
+        let (token, hash, id) = bound_device(&devices);
+        let stale = verify_around(&shared, &devices, &token, || {
+            store_revoke_device(&shared, &id).expect("revoked");
+        });
+        assert!(matches!(stale, DeviceVerdict::Active(_)));
+        assert_eq!(shared.device_cache.get(&hash), None);
+        assert_eq!(
+            verify_device_credential(&token, &shared, false, DeviceLookup::Cached),
+            DeviceVerdict::Rejected
+        );
+    }
+
+    /// With nothing in between, a verification is cached and the next one
+    /// does not ask the store (the control of the two tests above).
+    #[test]
+    fn a_lookup_nothing_overlaps_is_cached() {
+        let devices = Arc::new(TestDeviceStore::new());
+        let shared = Arc::new(shared_over(&devices));
+        let (token, hash, id) = bound_device(&devices);
+        let verdict = verify_around(&shared, &devices, &token, || {});
+        assert!(matches!(verdict, DeviceVerdict::Active(_)));
+        assert_eq!(
+            shared.device_cache.get(&hash).map(|record| record.id),
+            Some(id.clone())
+        );
+        // Revoked by another process: an ordinary request is still served
+        // from the cache (for at most its 5 s), a stream is not.
+        devices.revoke(&id).expect("revoked");
+        assert!(matches!(
+            verify_device_credential(&token, &shared, true, DeviceLookup::Cached),
+            DeviceVerdict::Active(_)
+        ));
+        assert_eq!(
+            verify_device_credential(&token, &shared, true, DeviceLookup::Authoritative),
+            DeviceVerdict::Rejected
+        );
+        assert_eq!(
+            verify_device_credential(&token, &shared, true, DeviceLookup::Cached),
+            DeviceVerdict::Rejected,
+            "the refusal took it out of the cache"
+        );
+    }
+
+    #[test]
+    fn cache_eviction_invalidation_and_route_matching() {
+        let cache = DeviceAuthCache::new();
+        let rec = device("dev_0123456789abcdef");
+        cache.put_if_current("a".repeat(64), rec.clone(), cache.generation());
         assert_eq!(cache.get(&"a".repeat(64)), Some(rec.clone()));
         cache.invalidate_all();
         assert_eq!(cache.get(&"a".repeat(64)), None);
         // One token's entry is dropped alone.
-        cache.put("a".repeat(64), rec.clone());
-        cache.put("b".repeat(64), rec.clone());
-        cache.remove(&"a".repeat(64));
+        cache.put_if_current("a".repeat(64), rec.clone(), cache.generation());
+        cache.put_if_current("b".repeat(64), rec.clone(), cache.generation());
+        cache.refuse(&"a".repeat(64));
         assert_eq!(cache.get(&"a".repeat(64)), None);
         assert_eq!(cache.get(&"b".repeat(64)), Some(rec));
 

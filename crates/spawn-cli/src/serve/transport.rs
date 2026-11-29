@@ -1,0 +1,1094 @@
+//! `spawn serve`'s front door: the listener its clients reach, relayed to
+//! tiny_http on loopback by one thread.
+//!
+//! tiny_http keeps every socket it accepts to itself: a handler is given a
+//! `Box<dyn Write + Send>` and nothing that ends the connection. A stream
+//! past its deadline could stop waiting for a write, but not stop the
+//! write, which went on to the page once it read again
+//! ([`super::stream`]). So `serve` does not let tiny_http accept its
+//! clients. [`BoundServer`] binds the address itself, runs tiny_http on
+//! `127.0.0.1:0`, and one thread (`serve-transport`, one `poll` loop)
+//! relays each client to a loopback connection of its own, its *bridge*,
+//! and back.
+//!
+//! - One thread, however many clients. A connection that is quiet holds
+//!   two sockets and no buffer; at most [`SCRATCH`] bytes wait for a side
+//!   that does not take them, and then the other side is not read, so a
+//!   client that stops reading still holds its handler in its write, as it
+//!   did, and a handler that stops reading holds its client. In the server
+//!   a client now costs four descriptors (its own, its bridge, and the two
+//!   tiny_http holds) where it cost two.
+//! - Whose request it is. tiny_http sees the bridge, never the client, so
+//!   a request's `remote_addr` is the bridge's loopback address. The
+//!   [`PeerTable`] maps it to the client's own address and to that
+//!   connection's [`TransportAbort`] ([`PeerTable::client`]): the address
+//!   the open networks, the per-address stream slots and the owner's
+//!   `/proc/net/tcp` check read is the one of the socket the client really
+//!   holds. A request whose address has no entry did not come through this
+//!   door (a process on this machine that reached the loopback port
+//!   itself): `handle` answers it 403 and serves nothing.
+//! - An entry names its own client only. It lives exactly as long as its
+//!   bridge's socket, whose address the kernel gives to no other
+//!   connection to tiny_http meanwhile, and the bridge is closed only once
+//!   tiny_http has ended its side of it, which it does when its last
+//!   request there is answered. So a client that goes (or is reset) does
+//!   not close its bridge: the bridge is told the client's end and then
+//!   *drained*, what the handler still writes read and dropped, until
+//!   tiny_http ends it. No request of a bridge outlives its entry. A
+//!   stream therefore cannot learn from a failed write that its page is
+//!   gone; it asks [`TransportAbort::severed`] instead.
+//! - A request left behind by a connection that never was a bridge. A
+//!   process on this machine can connect to tiny_http's port itself, send
+//!   a request and close; if a later bridge were given the address that
+//!   connection had, the request, still waiting for a worker, would be
+//!   taken for that bridge's client. Where the loopback network is all of
+//!   127.0.0.0/8 (Linux, where `serve` runs), each bridge therefore
+//!   connects from an address drawn afresh from the system's random
+//!   numbers ([`Sources`]: about 2^24 addresses, times the kernel's choice
+//!   of port), never from 127.0.0.1, so no such request can have been sent
+//!   from a later bridge's address but by chance. Where it is 127.0.0.1
+//!   alone (macOS), a bridge's port is only the kernel's choice, as a
+//!   client's own port was before this door.
+//! - Ending a client. [`TransportAbort::abort`] resets it now: the socket
+//!   is closed with `SO_LINGER=0`, so the kernel drops what it had not sent
+//!   and nothing reaches the client afterwards; it returns once that is
+//!   done. [`TransportAbort::finish`] ends an answer whose writer the
+//!   handler has dropped, without waiting for the client: what tiny_http
+//!   still holds of it is passed on only while the client takes it at
+//!   once (one that does not is reset), tiny_http is told the client's
+//!   end, and once it has ended the answer, or [`FINISH_GRACE`] has
+//!   passed, the connection is closed in order; it returns once nothing
+//!   more is handed to the client.
+//! - An answer tiny_http has ended is whole in the kernel's hands by then
+//!   (its end is read only after the last byte was taken). The write side
+//!   is closed and the client is read (and dropped) for at most
+//!   [`LINGER`], so one still sending is not reset before it has read its
+//!   answer.
+//! - A listener that fails ends [`BoundServer::recv`] with its error, as
+//!   tiny_http's did, and `keep_listening` listens again; one out of file
+//!   descriptors or memory only pauses accepting for [`ACCEPT_PAUSE`].
+//! - Stopping (the [`BoundServer`] dropped) closes the listener at once,
+//!   so its port is free, takes no more requests from any client, and
+//!   passes on the answers still under way for at most [`STOP_GRACE`];
+//!   then every client left is closed and the table is empty.
+//!
+//! The wake-up is a socket pair, not a pipe: rustix's `pipe` feature is
+//! not among the workspace's, and a pair is the same thing to `poll`.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
+use rustix::net::sockopt;
+use tiny_http::{Request, Server};
+
+/// The most one read takes, and so the most that waits for a side that
+/// does not take it.
+const SCRATCH: usize = 64 * 1024;
+/// Clients accepted in one turn of the loop, so those already relayed are
+/// not kept waiting by a burst of new ones.
+const ACCEPT_BATCH: usize = 64;
+/// Bridges still connecting at once: more clients are accepted only as
+/// tiny_http accepts these, so its listen queue never overflows.
+const CONNECTING_MAX: usize = 64;
+/// How long accepting pauses when a client could not be given a bridge
+/// (the process out of file descriptors or memory).
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// The longest a client is read after its answer's last byte.
+const LINGER: Duration = Duration::from_secs(1);
+/// The longest [`TransportAbort::finish`] waits for tiny_http to end the
+/// answer before the connection is closed in order without it.
+const FINISH_GRACE: Duration = Duration::from_millis(250);
+/// The longest a stopping door passes on the answers still under way.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+/// The longest a caller waits for the loop to do what it asked. The loop
+/// waits on nothing but `poll`, so this is only ever reached if it is gone.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether anything is still handed to one client. Set by the loop alone,
+/// once: when the client's socket is closed, or its write side is.
+struct Gate {
+    severed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            severed: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn sever(&self) {
+        *self.severed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    fn severed(&self) -> bool {
+        *self.severed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait at most `at_most` for the client to be severed; whether it is.
+    fn wait(&self, at_most: Duration) -> bool {
+        let severed = self.severed.lock().unwrap_or_else(PoisonError::into_inner);
+        let (severed, _) = self
+            .changed
+            .wait_timeout_while(severed, at_most, |severed| !*severed)
+            .unwrap_or_else(PoisonError::into_inner);
+        *severed
+    }
+}
+
+/// What a handler asks the loop to do with its client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Reset it now.
+    Abort,
+    /// End its answer in order, without waiting for it (module doc).
+    Finish,
+}
+
+/// What the loop shares with those that ask it: its wake-up, what was
+/// asked, and whether it is to stop.
+struct Door {
+    wake: UnixStream,
+    asks: Mutex<Vec<(u64, Ask)>>,
+    stop: AtomicBool,
+}
+
+impl Door {
+    fn wake(&self) {
+        // A full pair already holds a wake-up the loop has not read.
+        let _ = (&self.wake).write(&[0]);
+    }
+
+    fn ask(&self, connection: u64, ask: Ask) {
+        self.asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((connection, ask));
+        self.wake();
+    }
+}
+
+/// One client's connection, for the handler of a request on it: the way a
+/// stream ends its client at its deadline (module doc).
+#[derive(Clone)]
+pub(super) struct TransportAbort {
+    connection: u64,
+    gate: Arc<Gate>,
+    door: Arc<Door>,
+}
+
+impl TransportAbort {
+    /// Reset the client now. When this returns its socket is closed and
+    /// what the kernel had not sent is dropped: nothing reaches it later.
+    pub(super) fn abort(&self) {
+        self.ask(Ask::Abort);
+    }
+
+    /// End the answer in order without waiting for the client (module
+    /// doc). Call it once the handler has dropped its writer. When this
+    /// returns nothing more is handed to the client.
+    pub(super) fn finish(&self) {
+        self.ask(Ask::Finish);
+    }
+
+    /// Whether nothing is handed to the client any more: it is gone, was
+    /// reset, or its answer has ended.
+    pub(super) fn severed(&self) -> bool {
+        self.gate.severed()
+    }
+
+    fn ask(&self, ask: Ask) {
+        if self.gate.severed() {
+            return;
+        }
+        self.door.ask(self.connection, ask);
+        if !self.gate.wait(ASK_WAIT) {
+            eprintln!("serve: the transport did not end a client within {ASK_WAIT:?}");
+        }
+    }
+}
+
+/// Who a request came from: the client's own address, and its connection.
+#[derive(Clone)]
+pub(super) struct Client {
+    pub(super) peer: SocketAddr,
+    pub(super) abort: TransportAbort,
+}
+
+/// The clients of one [`BoundServer`], by their bridge's loopback address
+/// (module doc).
+pub(super) struct PeerTable {
+    clients: Mutex<HashMap<SocketAddr, Client>>,
+}
+
+impl PeerTable {
+    /// A table with no client yet: a door's as it is bound.
+    pub(super) fn new() -> Self {
+        Self {
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The client `request` came from; none if it did not come through
+    /// this door, or the door is closed.
+    pub(super) fn client(&self, request: &Request) -> Option<Client> {
+        let bridge = request.remote_addr()?;
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(bridge)
+            .cloned()
+    }
+
+    fn insert(&self, bridge: SocketAddr, client: Client) {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(bridge, client);
+    }
+
+    fn remove(&self, bridge: &SocketAddr) {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(bridge);
+    }
+
+    fn clear(&self) {
+        self.clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+}
+
+/// The address `spawn serve` listens on, with tiny_http behind it (module
+/// doc). Dropped, it stops listening and closes every client.
+pub(super) struct BoundServer {
+    address: SocketAddr,
+    peers: Arc<PeerTable>,
+    door: Arc<Door>,
+    failed: Arc<Mutex<Option<io::Error>>>,
+    relay: Option<std::thread::JoinHandle<()>>,
+    http: Arc<Server>,
+}
+
+/// Ends `recv` when the loop's thread ends, however it ends (a panic
+/// included): a door nobody relays for must not go on waiting for requests.
+struct Unblock(Arc<Server>);
+
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        self.0.unblock();
+    }
+}
+
+impl BoundServer {
+    /// Listen on `address`.
+    pub(super) fn bind(address: &str) -> Result<Self, String> {
+        let listener = TcpListener::bind(address).map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let bound = listener.local_addr().map_err(|error| error.to_string())?;
+        let http = Arc::new(Server::http("127.0.0.1:0").map_err(|error| error.to_string())?);
+        let backend = http
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| "tiny_http is not listening on an IP address".to_string())?;
+        let (wake, woken) = UnixStream::pair().map_err(|error| error.to_string())?;
+        for end in [&wake, &woken] {
+            end.set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+        }
+        let door = Arc::new(Door {
+            wake,
+            asks: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        });
+        let peers = Arc::new(PeerTable::new());
+        let failed = Arc::new(Mutex::new(None));
+        let relay = Relay {
+            listener: Some(listener),
+            backend,
+            sources: Sources::probe(),
+            woken,
+            door: Arc::clone(&door),
+            peers: Arc::clone(&peers),
+            connections: HashMap::new(),
+            next: 0,
+            scratch: vec![0; SCRATCH].into_boxed_slice(),
+            accept_after: None,
+            said_paused: false,
+            stopping: None,
+        };
+        let (thread_failed, unblock) = (Arc::clone(&failed), Unblock(Arc::clone(&http)));
+        let spawned = std::thread::Builder::new()
+            .name("serve-transport".to_string())
+            .spawn(move || {
+                // Dropped last, after the error is there for `recv` to say.
+                let _unblock = unblock;
+                if let Err(error) = relay.run() {
+                    *thread_failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            address: bound,
+            peers,
+            door,
+            failed,
+            relay: Some(spawned),
+            http,
+        })
+    }
+
+    /// The address listened on: with port 0 asked, the one the kernel chose.
+    pub(super) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Whose request each is.
+    pub(super) fn peers(&self) -> Arc<PeerTable> {
+        Arc::clone(&self.peers)
+    }
+
+    /// The next request; an error once the listener has failed or
+    /// [`BoundServer::unblock`] was called.
+    pub(super) fn recv(&self) -> io::Result<Request> {
+        self.http.recv().map_err(|error| {
+            self.failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .unwrap_or(error)
+        })
+    }
+
+    /// As [`BoundServer::recv`], waiting at most `timeout`.
+    #[cfg(test)]
+    pub(super) fn recv_timeout(&self, timeout: Duration) -> io::Result<Option<Request>> {
+        self.http.recv_timeout(timeout)
+    }
+
+    /// End one `recv` that waits, or the next.
+    pub(super) fn unblock(&self) {
+        self.http.unblock();
+    }
+}
+
+impl Drop for BoundServer {
+    fn drop(&mut self) {
+        self.door.stop.store(true, Ordering::Release);
+        self.door.wake();
+        if let Some(relay) = self.relay.take() {
+            let _ = relay.join();
+        }
+    }
+}
+
+/// Bytes read from one side that the other has not taken yet.
+#[derive(Default)]
+struct Pending {
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+impl Pending {
+    fn is_empty(&self) -> bool {
+        self.sent == self.bytes.len()
+    }
+
+    /// Keep `rest`, which a write did not take. Only called when empty.
+    fn keep(&mut self, rest: &[u8]) {
+        if !rest.is_empty() {
+            self.bytes.extend_from_slice(rest);
+        }
+    }
+
+    /// Write what waits to `to`. An error is the socket's, never "not
+    /// now".
+    fn flush(&mut self, to: &TcpStream) -> io::Result<()> {
+        self.sent += send(to, &self.bytes[self.sent..])?;
+        if self.is_empty() {
+            // Its memory goes back: a quiet connection holds none.
+            *self = Self::default();
+        }
+        Ok(())
+    }
+}
+
+/// One write of `bytes` to `to`: how many it took, 0 when it takes none
+/// now.
+fn send(mut to: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    match to.write(bytes) {
+        Ok(sent) => Ok(sent),
+        Err(error) if not_now(&error) => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+fn not_now(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+/// Close `client` so that nothing more reaches it: with `SO_LINGER=0` the
+/// kernel drops what it had not sent and resets the connection.
+fn reset(client: TcpStream) {
+    let _ = sockopt::set_socket_linger(&client, Some(Duration::ZERO));
+    drop(client);
+}
+
+/// A client relayed both ways.
+struct Open {
+    client: TcpStream,
+    bridge: TcpStream,
+    /// The bridge's own address: the client's key in the [`PeerTable`].
+    key: SocketAddr,
+    gate: Arc<Gate>,
+    /// Whether the bridge's connect has ended well.
+    connected: bool,
+    /// From the client, not yet taken by tiny_http.
+    up: Pending,
+    /// From tiny_http, not yet taken by the client.
+    down: Pending,
+    /// The client sent its end, or nothing more is taken from it.
+    client_ended: bool,
+    /// And tiny_http was told so.
+    bridge_told: bool,
+    /// [`TransportAbort::finish`] was asked: the client is not waited for,
+    /// and tiny_http's end only until then.
+    finishing: Option<Instant>,
+}
+
+/// What a turn made of an [`Open`] connection.
+enum Step {
+    Keep,
+    /// The client is gone, or is to be reset.
+    ClientGone,
+    /// tiny_http ended its side: every request there is answered.
+    BackendEnded,
+    /// The bridge failed.
+    BackendBroken,
+}
+
+impl Open {
+    fn interest(&self) -> (PollFlags, PollFlags) {
+        if !self.connected {
+            return (PollFlags::empty(), PollFlags::OUT);
+        }
+        let mut client = PollFlags::empty();
+        let mut bridge = PollFlags::empty();
+        if self.down.is_empty() {
+            bridge |= PollFlags::IN;
+        } else {
+            client |= PollFlags::OUT;
+        }
+        if !self.up.is_empty() {
+            bridge |= PollFlags::OUT;
+        } else if !self.client_ended {
+            client |= PollFlags::IN;
+        }
+        (client, bridge)
+    }
+
+    fn turn(&mut self, client_ready: bool, bridge_ready: bool, scratch: &mut [u8]) -> Step {
+        if !self.connected {
+            if self.finishing.is_some() {
+                // Nothing was relayed yet, so nothing is owed to it.
+                return Step::ClientGone;
+            }
+            if !bridge_ready {
+                return Step::Keep;
+            }
+            if !matches!(sockopt::socket_error(&self.bridge), Ok(Ok(()))) {
+                return Step::BackendBroken;
+            }
+            self.connected = true;
+            return Step::Keep;
+        }
+        // tiny_http's answer first: read before anything more is written
+        // to a side that may have closed.
+        if !self.down.is_empty() && self.down.flush(&self.client).is_err() {
+            return Step::ClientGone;
+        }
+        if self.down.is_empty() && bridge_ready {
+            match (&self.bridge).read(scratch) {
+                // Read only with nothing waiting: the whole answer is in
+                // the kernel's hands by now.
+                Ok(0) => return Step::BackendEnded,
+                Ok(read) => match send(&self.client, &scratch[..read]) {
+                    Ok(sent) => self.down.keep(&scratch[sent..read]),
+                    Err(_) => return Step::ClientGone,
+                },
+                Err(error) if not_now(&error) => {}
+                Err(_) => return Step::BackendBroken,
+            }
+        }
+        if self.finishing.is_some() && !self.down.is_empty() {
+            // It did not take its answer's end at once: not waited for.
+            return Step::ClientGone;
+        }
+        if !self.up.is_empty() && self.up.flush(&self.bridge).is_err() {
+            return Step::BackendBroken;
+        }
+        if self.up.is_empty() && !self.client_ended && client_ready {
+            match (&self.client).read(scratch) {
+                Ok(0) => self.client_ended = true,
+                Ok(read) => match send(&self.bridge, &scratch[..read]) {
+                    Ok(sent) => self.up.keep(&scratch[sent..read]),
+                    Err(_) => return Step::BackendBroken,
+                },
+                Err(error) if not_now(&error) => {}
+                Err(_) => return Step::ClientGone,
+            }
+        }
+        if self.client_ended && self.up.is_empty() && !self.bridge_told {
+            let _ = self.bridge.shutdown(Shutdown::Write);
+            self.bridge_told = true;
+        }
+        Step::Keep
+    }
+}
+
+/// The answer has ended and the client's write side is closed: the client
+/// is read, and what it sends dropped, until it closes too or `until`.
+struct Tail {
+    client: TcpStream,
+    until: Instant,
+}
+
+/// The client is gone: its bridge is read and dropped until tiny_http ends
+/// it (module doc).
+struct Drain {
+    bridge: TcpStream,
+    key: SocketAddr,
+}
+
+/// One connection, as far as it has got.
+enum Connection {
+    Open(Open),
+    Tail(Tail),
+    Drain(Drain),
+}
+
+/// What `poll` waited on.
+#[derive(Clone, Copy)]
+enum Source {
+    Wake,
+    Listener,
+    Client(u64),
+    Bridge(u64),
+}
+
+/// Where bridges connect from on a host whose loopback network is all of
+/// 127.0.0.0/8: an address drawn for each from the system's random numbers
+/// (module doc).
+struct Sources {
+    random: std::fs::File,
+}
+
+impl Sources {
+    /// None where such an address cannot be bound (only 127.0.0.1 is the
+    /// host's own) or there are no random numbers to draw from.
+    fn probe() -> Option<Self> {
+        let mut sources = Self {
+            random: std::fs::File::open("/dev/urandom").ok()?,
+        };
+        let address = sources.draw().ok()?;
+        rustix::net::bind(&socket().ok()?, &SocketAddrV4::new(address, 0)).ok()?;
+        Some(sources)
+    }
+
+    /// One of 127.1.0.0 to 127.254.255.255: never 127.0.0.1, which a
+    /// connection that names no source is given.
+    fn draw(&mut self) -> io::Result<Ipv4Addr> {
+        let mut drawn = [0u8; 3];
+        self.random.read_exact(&mut drawn)?;
+        Ok(Ipv4Addr::new(127, 1 + drawn[0] % 254, drawn[1], drawn[2]))
+    }
+}
+
+/// The loop (module doc).
+struct Relay {
+    /// None once stopping: closed, its port free.
+    listener: Option<TcpListener>,
+    backend: SocketAddr,
+    sources: Option<Sources>,
+    woken: UnixStream,
+    door: Arc<Door>,
+    peers: Arc<PeerTable>,
+    connections: HashMap<u64, Connection>,
+    next: u64,
+    scratch: Box<[u8]>,
+    /// Accepting is paused until then ([`ACCEPT_PAUSE`]).
+    accept_after: Option<Instant>,
+    said_paused: bool,
+    /// Stopping, and when the answers under way are given up on.
+    stopping: Option<Instant>,
+}
+
+impl Drop for Relay {
+    /// However the loop ends, a panic included: every client is closed, so
+    /// nobody waits for it, and no request finds a client here.
+    fn drop(&mut self) {
+        self.peers.clear();
+        for connection in self.connections.values() {
+            if let Connection::Open(open) = connection {
+                open.gate.sever();
+            }
+        }
+    }
+}
+
+impl Relay {
+    fn run(mut self) -> io::Result<()> {
+        loop {
+            if self.stopping.is_none() && self.door.stop.load(Ordering::Acquire) {
+                self.stop(Instant::now());
+            }
+            if let Some(until) = self.stopping
+                && (self.connections.is_empty() || until <= Instant::now())
+            {
+                return Ok(());
+            }
+            let ready = self.wait()?;
+            let now = Instant::now();
+            let mut accept = false;
+            let mut turns: Vec<(u64, bool, bool)> = Vec::new();
+            for source in ready {
+                match source {
+                    Source::Wake => {
+                        while matches!((&self.woken).read(&mut self.scratch), Ok(read) if read > 0)
+                        {
+                        }
+                    }
+                    Source::Listener => accept = true,
+                    // A connection's two sockets are waited on side by side.
+                    Source::Client(id) => turns.push((id, true, false)),
+                    Source::Bridge(id) => match turns.last_mut() {
+                        Some(turn) if turn.0 == id => turn.2 = true,
+                        _ => turns.push((id, false, true)),
+                    },
+                }
+            }
+            let asks = std::mem::take(
+                &mut *self
+                    .door
+                    .asks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            for (id, ask) in asks {
+                self.asked(id, ask, now);
+            }
+            for (id, client_ready, bridge_ready) in turns {
+                self.turn(id, client_ready, bridge_ready, now);
+            }
+            self.expire(now);
+            if accept {
+                self.accept(now)?;
+            }
+        }
+    }
+
+    /// Begin to stop (module doc): no new client, no further request of
+    /// those there are, and the answers under way for [`STOP_GRACE`] more.
+    fn stop(&mut self, now: Instant) {
+        self.listener = None;
+        self.stopping = Some(now + STOP_GRACE);
+        let ids: Vec<u64> = self.connections.keys().copied().collect();
+        for id in ids {
+            if let Some(Connection::Open(open)) = self.connections.get_mut(&id) {
+                // As if the client had sent its end: tiny_http is told so
+                // once what the client sent before has been passed on.
+                open.client_ended = true;
+            }
+            self.turn(id, false, false, now);
+        }
+    }
+
+    /// Wait for a socket that can go on, a wake-up or the next deadline.
+    fn wait(&self) -> io::Result<Vec<Source>> {
+        let now = Instant::now();
+        let mut sources = vec![Source::Wake];
+        let mut fds = vec![PollFd::new(&self.woken, PollFlags::IN)];
+        let mut connecting = 0;
+        let paused = self.accept_after.filter(|after| *after > now);
+        let mut deadline = match (paused, self.stopping) {
+            (Some(one), Some(other)) => Some(one.min(other)),
+            (one, other) => one.or(other),
+        };
+        let mut sooner = |at: Instant| {
+            deadline = Some(deadline.map_or(at, |so_far| so_far.min(at)));
+        };
+        for (&id, connection) in &self.connections {
+            match connection {
+                Connection::Open(open) => {
+                    connecting += usize::from(!open.connected);
+                    if let Some(at) = open.finishing {
+                        sooner(at);
+                    }
+                    let (client, bridge) = open.interest();
+                    if !client.is_empty() {
+                        sources.push(Source::Client(id));
+                        fds.push(PollFd::new(&open.client, client));
+                    }
+                    if !bridge.is_empty() {
+                        sources.push(Source::Bridge(id));
+                        fds.push(PollFd::new(&open.bridge, bridge));
+                    }
+                }
+                Connection::Tail(tail) => {
+                    sooner(tail.until);
+                    sources.push(Source::Client(id));
+                    fds.push(PollFd::new(&tail.client, PollFlags::IN));
+                }
+                Connection::Drain(drain) => {
+                    sources.push(Source::Bridge(id));
+                    fds.push(PollFd::new(&drain.bridge, PollFlags::IN));
+                }
+            }
+        }
+        if let Some(listener) = &self.listener
+            && paused.is_none()
+            && connecting < CONNECTING_MAX
+        {
+            sources.push(Source::Listener);
+            fds.push(PollFd::new(listener, PollFlags::IN));
+        }
+        let timeout = deadline
+            .map(|at| Timespec::try_from(at.saturating_duration_since(now)))
+            .transpose()
+            .map_err(|_| io::Error::other("a deadline too far away"))?;
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(_) => {}
+            Err(Errno::INTR) => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(fds
+            .iter()
+            .zip(sources)
+            .filter(|(fd, _)| !fd.revents().is_empty())
+            .map(|(_, source)| source)
+            .collect())
+    }
+
+    /// Take the clients that wait, at most [`ACCEPT_BATCH`].
+    fn accept(&mut self, now: Instant) -> io::Result<()> {
+        self.accept_after = None;
+        for _ in 0..ACCEPT_BATCH {
+            let Some(listener) = &self.listener else {
+                break;
+            };
+            let paused = match listener.accept() {
+                Ok((client, peer)) => match self.admit(client, peer) {
+                    Ok(()) => {
+                        self.said_paused = false;
+                        continue;
+                    }
+                    Err(error) => error,
+                },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) if exhausted(&error) => error,
+                Err(error) => return Err(error),
+            };
+            // Said once, until a client is taken again.
+            if !std::mem::replace(&mut self.said_paused, true) {
+                eprintln!("serve: accepting paused: {paused}");
+            }
+            self.accept_after = Some(now + ACCEPT_PAUSE);
+            break;
+        }
+        Ok(())
+    }
+
+    /// A new client: its bridge, and its entry before a byte of it is
+    /// relayed.
+    fn admit(&mut self, client: TcpStream, peer: SocketAddr) -> io::Result<()> {
+        client.set_nonblocking(true)?;
+        // Frames are small and each is written whole: none waits for more.
+        let _ = client.set_nodelay(true);
+        let source = self.sources.as_mut().map(Sources::draw).transpose()?;
+        let (bridge, connected) = bridge_to(self.backend, source)?;
+        let _ = bridge.set_nodelay(true);
+        let key = bridge.local_addr()?;
+        let id = self.id();
+        let gate = Arc::new(Gate::new());
+        self.peers.insert(
+            key,
+            Client {
+                peer,
+                abort: TransportAbort {
+                    connection: id,
+                    gate: Arc::clone(&gate),
+                    door: Arc::clone(&self.door),
+                },
+            },
+        );
+        self.connections.insert(
+            id,
+            Connection::Open(Open {
+                client,
+                bridge,
+                key,
+                gate,
+                connected,
+                up: Pending::default(),
+                down: Pending::default(),
+                client_ended: false,
+                bridge_told: false,
+                finishing: None,
+            }),
+        );
+        Ok(())
+    }
+
+    fn id(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+
+    fn turn(&mut self, id: u64, client_ready: bool, bridge_ready: bool, now: Instant) {
+        let Some(connection) = self.connections.remove(&id) else {
+            return;
+        };
+        let next = match connection {
+            Connection::Open(open) => self.step(open, client_ready, bridge_ready, now),
+            Connection::Tail(tail) => self.tail(tail, now),
+            Connection::Drain(drain) => self.drain(drain),
+        };
+        if let Some(next) = next {
+            self.connections.insert(id, next);
+        }
+    }
+
+    /// One turn of an open connection, and what it became.
+    fn step(
+        &mut self,
+        mut open: Open,
+        client_ready: bool,
+        bridge_ready: bool,
+        now: Instant,
+    ) -> Option<Connection> {
+        match open.turn(client_ready, bridge_ready, &mut self.scratch) {
+            Step::Keep => Some(Connection::Open(open)),
+            Step::ClientGone => self.client_gone(open),
+            Step::BackendEnded => {
+                // The bridge and its entry go, and the client's answer is
+                // whole: closed in order.
+                self.peers.remove(&open.key);
+                drop(open.bridge);
+                self.ended(open.client, &open.gate, now)
+            }
+            Step::BackendBroken => {
+                self.peers.remove(&open.key);
+                reset(open.client);
+                open.gate.sever();
+                None
+            }
+        }
+    }
+
+    /// The client is gone, or is reset here: nothing more reaches it, and
+    /// its bridge is drained until tiny_http ends it (module doc).
+    fn client_gone(&mut self, open: Open) -> Option<Connection> {
+        reset(open.client);
+        open.gate.sever();
+        if !open.connected {
+            // No byte went to tiny_http: it has no request of this client.
+            self.peers.remove(&open.key);
+            return None;
+        }
+        if !open.bridge_told {
+            let _ = open.bridge.shutdown(Shutdown::Write);
+        }
+        Some(Connection::Drain(Drain {
+            bridge: open.bridge,
+            key: open.key,
+        }))
+    }
+
+    /// Nothing more is handed to `client`: its write side is closed, and
+    /// it is read until it closes too.
+    fn ended(&mut self, client: TcpStream, gate: &Gate, now: Instant) -> Option<Connection> {
+        let _ = client.shutdown(Shutdown::Write);
+        gate.sever();
+        self.tail(
+            Tail {
+                client,
+                until: now + LINGER,
+            },
+            now,
+        )
+    }
+
+    fn tail(&mut self, tail: Tail, now: Instant) -> Option<Connection> {
+        // A stopping door does not wait for a client to close.
+        if self.stopping.is_some() || tail.until <= now {
+            return None;
+        }
+        match (&tail.client).read(&mut self.scratch) {
+            Ok(0) => None,
+            Ok(_) => Some(Connection::Tail(tail)),
+            Err(error) if not_now(&error) => Some(Connection::Tail(tail)),
+            Err(_) => None,
+        }
+    }
+
+    fn drain(&mut self, drain: Drain) -> Option<Connection> {
+        match (&drain.bridge).read(&mut self.scratch) {
+            Ok(read) if read > 0 => Some(Connection::Drain(drain)),
+            Err(error) if not_now(&error) => Some(Connection::Drain(drain)),
+            // tiny_http ended it (or it failed): its entry goes with it.
+            Ok(_) | Err(_) => {
+                self.peers.remove(&drain.key);
+                None
+            }
+        }
+    }
+
+    fn asked(&mut self, id: u64, ask: Ask, now: Instant) {
+        // One that is closed already was severed as it closed, and so is
+        // one whose answer has ended.
+        let Some(connection) = self.connections.remove(&id) else {
+            return;
+        };
+        let next = match (ask, connection) {
+            (Ask::Abort, Connection::Open(open)) => self.client_gone(open),
+            (Ask::Abort, Connection::Tail(tail)) => {
+                reset(tail.client);
+                None
+            }
+            (Ask::Finish, Connection::Open(mut open)) => {
+                open.finishing = Some(now + FINISH_GRACE);
+                // No further request of this client: tiny_http is told its
+                // end, and ends the answer once its writer is dropped.
+                open.client_ended = true;
+                self.step(open, false, true, now)
+            }
+            (Ask::Finish, connection @ Connection::Tail(_))
+            | (_, connection @ Connection::Drain(_)) => Some(connection),
+        };
+        if let Some(next) = next {
+            self.connections.insert(id, next);
+        }
+    }
+
+    /// tiny_http did not end the answer within [`FINISH_GRACE`]: the
+    /// client, which has taken all it was handed, is closed in order, and
+    /// its bridge is drained.
+    fn finished(&mut self, open: Open, now: Instant) -> Option<Connection> {
+        if !open.down.is_empty() {
+            return self.client_gone(open);
+        }
+        if !open.bridge_told {
+            let _ = open.bridge.shutdown(Shutdown::Write);
+        }
+        let drained = self.id();
+        self.connections.insert(
+            drained,
+            Connection::Drain(Drain {
+                bridge: open.bridge,
+                key: open.key,
+            }),
+        );
+        self.ended(open.client, &open.gate, now)
+    }
+
+    /// Give up on what has had its time.
+    fn expire(&mut self, now: Instant) {
+        let late: Vec<u64> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| match connection {
+                Connection::Open(open) => open.finishing.is_some_and(|at| at <= now),
+                Connection::Tail(tail) => tail.until <= now,
+                Connection::Drain(_) => false,
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in late {
+            let next = match self.connections.remove(&id) {
+                Some(Connection::Open(open)) => self.finished(open, now),
+                Some(Connection::Tail(_)) | None => None,
+                Some(drain @ Connection::Drain(_)) => Some(drain),
+            };
+            if let Some(next) = next {
+                self.connections.insert(id, next);
+            }
+        }
+    }
+}
+
+/// Whether `error` says the process is out of file descriptors or memory.
+fn exhausted(error: &io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(error),
+        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
+    )
+}
+
+/// A socket that does not wait, closed on exec as std's are.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn socket() -> io::Result<OwnedFd> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    Ok(rustix::net::socket_with(
+        AddressFamily::INET,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?)
+}
+
+/// A socket that does not wait, closed on exec as std's are (in three
+/// calls where the kernel has no flags for it, as std does there).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn socket() -> io::Result<OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType};
+    let socket = rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&socket, true)?;
+    Ok(socket)
+}
+
+/// A connection to tiny_http from `source` (the kernel's choice without
+/// one) that the loop does not wait for, and whether it is made already.
+fn bridge_to(backend: SocketAddr, source: Option<Ipv4Addr>) -> io::Result<(TcpStream, bool)> {
+    let socket = socket()?;
+    if let Some(source) = source {
+        rustix::net::bind(&socket, &SocketAddrV4::new(source, 0))?;
+    }
+    let connected = match rustix::net::connect(&socket, &backend) {
+        Ok(()) => true,
+        Err(Errno::INPROGRESS) => false,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((TcpStream::from(socket), connected))
+}
+
+#[cfg(test)]
+mod tests;
