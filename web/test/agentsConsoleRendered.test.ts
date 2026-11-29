@@ -520,6 +520,32 @@ function discoveredTerminal(address: string) {
   };
 }
 
+/** One item of a terminal's persistent queue, as the server lists it. */
+function queueItemOf(address: string, id: number, text: string) {
+  return {
+    id,
+    terminal_address: address,
+    agent_id: "claude",
+    session_id: "sess-1",
+    managed_session_id: null,
+    idempotency_key: `key-${id}`,
+    mode: "auto",
+    text,
+    position: id,
+    status: "queued" as "queued" | "delivered",
+    principal: "operator",
+    revision: 1,
+    error: null,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    claimed_at_ms: null,
+    lease_ms: 30_000,
+    delivered_at_ms: null as number | null,
+  };
+}
+
+type QueueDelivery = "dispatch" | "drain" | "promote";
+
 function answer(status: number, body: unknown, read: () => void = () => undefined) {
   return {
     ok: status >= 200 && status < 300,
@@ -568,14 +594,29 @@ function gate() {
 
 /** A terminal host with one guard per terminal. Every action a terminal takes
  * moves its guard; a guarded action carrying any other guard gets the
- * server's 409. The test can hold screen reloads and action answers back. */
+ * server's 409. A queue request that delivers (a dispatch, a drain, a
+ * promote) is an action in both respects. The test can hold screen reloads
+ * and action answers back. */
 function terminalHost(addresses: readonly string[]) {
   const turns = new Map(addresses.map((address) => [address, 0]));
+  const queues = new Map(addresses.map((address) => [address, [] as Array<ReturnType<typeof queueItemOf>>]));
+  let queueIds = 0;
   const snapshots = gate();
   const answers = gate();
   const host = {
     /** Every action POST that reached the host, in arrival order. */
     actions: [] as Array<{ address: string; action: TuiAction; status: number }>,
+    /** Every delivering queue POST that reached the host, in arrival order. */
+    deliveries: [] as Array<{
+      address: string;
+      request: QueueDelivery;
+      body: { expected_guard?: string; force?: boolean; text?: string };
+      status: number;
+    }>,
+    /** Put one item into a terminal's persistent queue, waiting to be delivered. */
+    enqueue(address: string, text: string) {
+      queues.get(address)?.push(queueItemOf(address, (queueIds += 1), text));
+    },
     /** What happened, in order: the host's own entries and the test's marks. */
     timeline: [] as string[],
     holdingSnapshots: false,
@@ -591,7 +632,7 @@ function terminalHost(addresses: readonly string[]) {
     unreadable: new Set<string>(),
     guard: (address: string) => guardOfTurn(turns.get(address) ?? 0),
     guardAfter: guardOfTurn,
-    conflicts: () => host.actions.filter((sent) => sent.status === 409).length,
+    conflicts: () => [...host.actions, ...host.deliveries].filter((sent) => sent.status === 409).length,
     /** Answer every held reload with the screen as it is now, and hold no
      * more of them. With an address: only that terminal's held reloads, and
      * the holding goes on. */
@@ -608,7 +649,8 @@ function terminalHost(addresses: readonly string[]) {
       if (pathname === "/api/agents") {
         return answer(200, { agents: addresses.map(discoveredTerminal), count: addresses.length });
       }
-      const [, address, endpoint] = /^\/api\/agents\/([^/]+)\/([a-z]+)$/.exec(pathname) ?? [];
+      const [, address, endpoint, rest = ""] =
+        /^\/api\/agents\/([^/]+)\/([a-z]+)((?:\/[a-z0-9]+)*)$/.exec(pathname) ?? [];
       const turn = turns.get(decodeURIComponent(address ?? ""));
       if (turn === undefined) return answer(404, { error: "no such terminal" });
       if (endpoint === "snapshot") {
@@ -626,7 +668,39 @@ function terminalHost(addresses: readonly string[]) {
         );
       }
       if (endpoint === "queue") {
-        return answer(200, { address, count: 0, queued_count: 0, items: [] });
+        const items = queues.get(address) ?? [];
+        const waiting = items.filter((item) => item.status === "queued");
+        if (init.method !== "POST") {
+          return answer(200, { address, count: waiting.length, queued_count: waiting.length, items: waiting });
+        }
+        const promoted = /^\/(\d+)\/promote$/.exec(rest);
+        const request: QueueDelivery | null =
+          rest === "" ? "dispatch" : rest === "/drain" ? "drain" : promoted ? "promote" : null;
+        if (request === null) return answer(404, { error: "no such queue request" });
+        const body = JSON.parse(String(init.body ?? "{}")) as (typeof host.deliveries)[number]["body"];
+        const status = body.expected_guard !== undefined && body.expected_guard !== guardOfTurn(turn) ? 409 : 200;
+        host.deliveries.push({ address, request, body, status });
+        host.timeline.push(`POST ${address} queue ${request} -> ${status}`);
+        if (status === 409) {
+          return answer(409, {
+            error: `guard_mismatch: expected ${body.expected_guard}, got ${guardOfTurn(turn)}`,
+          });
+        }
+        if (request === "dispatch") host.enqueue(address, body.text ?? "");
+        const item =
+          request === "dispatch"
+            ? items[items.length - 1]
+            : request === "drain"
+              ? waiting[0]
+              : items.find((queued) => queued.id === Number(promoted?.[1]));
+        if (item === undefined) return answer(200, { drained: false, reason: "empty", item: null, delivery: null });
+        // Delivered at once: the terminal's screen moves, as after an action.
+        turns.set(address, turn + 1);
+        item.status = "delivered";
+        item.delivered_at_ms = 2;
+        return request === "drain"
+          ? answer(200, { drained: true, reason: null, item, delivery: null })
+          : answer(200, { item, replayed: false, dispatched: true, delivery: null, interrupt: null });
       }
       if (endpoint === "action" && init.method === "POST") {
         const action = JSON.parse(String(init.body)) as TuiAction;
@@ -814,8 +888,23 @@ const TEXT_DRAFT = "发送给终端的文本";
 const SEND_CHORDS = "发送按键";
 const CHORD_DRAFT = "自定义 guarded 按键序列";
 const REFRESH = "刷新";
+const INTERRUPT = "中断";
+const QUEUE_DRAFT = "队列指令文本";
+const QUEUE_DISPATCH = "派发入队";
+const QUEUE_EXPECTED_GUARD = "绑定 ScreenGuard";
+const QUEUE_DRAIN = "排空队头";
+const QUEUE_PROMOTE = "插队直发";
 
-const STALE_AFTER_ACTION = /上一个动作之后的屏幕快照尚未刷新成功.*带 Guard 的动作未发送/;
+/** The banner, and the reason on every control it disables: why nothing
+ * guarded is sent, and both ways back. */
+const STALE_AFTER_ACTION =
+  /^上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：带 Guard 的动作未发送。请等待下一次快照刷新，或点击「刷新」后重试。$/;
+/** Direct Keyboard's notice of the same state, with the keys it cost. */
+const staleKeys = (unsent: number) =>
+  new RegExp(
+    `^上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：${unsent} 个按键未发送。请等待下一次快照刷新，或点击「刷新」后重新输入。$`,
+  );
+const STALE_KEYBOARD_HINT = /按键暂不发送，仅 Ctrl\+C（中断）可用。请等待下一次快照刷新，或点击「刷新」。/;
 
 const interrupts = (host: TerminalHost) =>
   host.actions.filter((sent) => sent.action.action === "interrupt");
@@ -824,6 +913,9 @@ const interrupts = (host: TerminalHost) =>
  * notice. */
 const said = (view: MountedConsole, role: "alert" | "status") =>
   view.container.findAll((element) => element.getAttribute("role") === role).map((element) => element.textContent);
+/** True when `control` is disabled and says the guard is stale as its reason. */
+const disabledAsStale = (control: MiniElement) =>
+  control.hasAttribute("disabled") && STALE_AFTER_ACTION.test(control.getAttribute("title") ?? "");
 /** The `send_keys` POSTs that carried exactly `keys`. */
 const chords = (host: TerminalHost, ...keys: string[]) =>
   host.actions.filter(
@@ -989,31 +1081,43 @@ test("a guarded composer chord waiting behind a reload that fails is not sent on
   assert.deepEqual(chords(host, "down"), [], "the chord is not sent on the old guard");
   assert.equal(host.conflicts(), 0, "so there is no 409");
   assert.equal(host.actions.length, 1);
-  assert.equal(view.button("down").hasAttribute("disabled"), false, "the composer is free again");
+  assert.equal(view.button(INTERRUPT).hasAttribute("disabled"), false, "the composer is free again");
   assert.equal(said(view, "alert").length, 1, "and says why nothing was sent");
   assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
 
-  // Clicked again while the screen is still unreadable: refused again. A key
-  // typed into the screen is refused as well, and says so in its own notice.
-  await view.click(view.button("down"));
+  // While the screen stays unreadable the guard is on show as what it is: the
+  // old guard is gone from the composer, and every guarded control is
+  // disabled with the reason. A key typed into the screen is refused, and
+  // says so in its own notice.
+  assert.doesNotMatch(view.container.textContent, /expected_guard=/);
+  assert.ok(disabledAsStale(view.button("down")), "the chord cannot be clicked again");
+  assert.equal(view.field(CHORD_DRAFT).hasAttribute("disabled"), true);
   await view.press("b");
   assert.equal(host.actions.length, 1, "nothing guarded leaves on the old guard");
-  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
-  assert.equal(said(view, "status").filter((text) => STALE_AFTER_ACTION.test(text)).length, 1, "the key's notice");
+  assert.deepEqual(said(view, "status").filter((text) => staleKeys(1).test(text)).length, 1, "the key's notice");
+  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
 
   // What reads no screen is not held back: Ctrl+C interrupts, and is taken.
   await view.press("c", { ctrlKey: true });
   assert.deepEqual(interrupts(host), [
     { address: "t1", action: { action: "interrupt", timeout_ms: 5_000 }, status: 200 },
   ]);
-  assert.deepEqual(said(view, "alert"), [], "the interrupt's result replaced the failure");
   assert.equal(host.guard("t1"), host.guardAfter(2));
 
-  // Its reload failed too. The screen is readable again and a refresh lands:
+  // Its reload failed too, so the guard is as stale as before and the alert
+  // stays. The screen is readable again and a refresh lands: the alert and
+  // the key's notice go with the stale guard, nobody has to dismiss them, and
   // a guarded chord goes out on the guard both actions left.
   assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 2);
+  assert.equal(said(view, "alert").length, 1);
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
   host.unreadable.delete("t1");
   await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "alert"), [], "the refresh cleared the alert");
+  assert.deepEqual(said(view, "status").filter((text) => /尚未刷新成功/.test(text)), [], "and the key's notice");
+  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(2)}`));
+  assert.equal(view.button("down").hasAttribute("title"), false);
   await view.click(view.button("down"));
   assert.deepEqual(chords(host, "down"), [
     {
@@ -1024,6 +1128,331 @@ test("a guarded composer chord waiting behind a reload that fails is not sent on
   ]);
   assert.equal(host.conflicts(), 0);
   assert.deepEqual(said(view, "alert"), []);
+  await view.unmount();
+});
+
+test("Direct Keyboard keys dropped behind their own failed reload say why, cost no request, and come back with a refresh", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // A key is out; two more are typed ahead behind its reload.
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.press("b");
+  await view.press("Enter");
+  assert.equal(host.actions.length, 1, "b and Enter wait behind a's reload");
+
+  // That reload is answered 503. The two keys were typed for a screen nobody
+  // has seen: they are dropped, not sent on the guard from before `a`.
+  host.unreadable.add("t1");
+  host.releaseSnapshots();
+  await settle();
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+  assert.equal(host.actions.length, 1, "no request for the dropped keys");
+  assert.equal(host.conflicts(), 0);
+  assert.deepEqual(
+    said(view, "status").filter((text) => staleKeys(2).test(text)).length,
+    1,
+    "the notice says how many keys, why, and how to get going again",
+  );
+  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+
+  // The next poll fails as well: nothing changes, and a key typed now costs
+  // no request either.
+  await view.click(view.button(REFRESH));
+  await view.press("c");
+  assert.equal(host.actions.length, 1);
+  assert.deepEqual(said(view, "status").filter((text) => staleKeys(1).test(text)).length, 1);
+
+  // A refresh that lands clears the notice and the hint, and keys go out on
+  // the guard `a` left.
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "status").filter((text) => /尚未刷新成功/.test(text)), []);
+  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.deepEqual(said(view, "alert"), []);
+  await view.press("d");
+  assert.deepEqual(host.actions[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["d"], expected_guard: host.guardAfter(1) },
+    status: 200,
+  });
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("the last Direct Keyboard key of a burst loses nothing when its reload fails: no notice, the stale guard still shows", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  host.unreadable.add("t1");
+  await view.press("a");
+  assert.equal(host.actions.length, 1);
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+  assert.deepEqual(said(view, "status").filter((text) => /未发送/.test(text)), [], "no key was lost");
+  assert.match(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  await view.unmount();
+});
+
+test("a guarded Persistent Queue dispatch is never sent on the guard from before an answered action", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+  await view.type(view.field(QUEUE_DRAFT), "run the tests");
+  const draft = view.field(QUEUE_DRAFT);
+  /** Ctrl+Enter in the draft: the dispatch, whatever its button says. */
+  const submitFromDraft = async () => {
+    fire(draft, "keydown", { key: "Enter", ctrlKey: true });
+    await settle();
+  };
+
+  // A key moves the guard and its reload is answered 503.
+  host.unreadable.add("t1");
+  await view.press("a");
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+
+  // "Expected Guard" cannot be chosen now, and says why.
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  assert.ok(disabledAsStale(view.button(QUEUE_EXPECTED_GUARD)));
+  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false, "an unguarded dispatch is still on offer");
+
+  // Chosen before the action instead: once the screen reads again, a refresh
+  // brings the guard back and the option with it.
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button(QUEUE_EXPECTED_GUARD));
+  assert.equal(view.button(QUEUE_EXPECTED_GUARD).getAttribute("aria-checked"), "true");
+
+  // A second key, and the same failed reload, with "Expected Guard" chosen:
+  // the dispatch is disabled with the reason, and Ctrl+Enter, which does not
+  // go through the button, sends nothing either.
+  host.unreadable.add("t1");
+  await view.press("b");
+  assert.equal(host.guard("t1"), host.guardAfter(2));
+  assert.ok(disabledAsStale(view.button(QUEUE_DISPATCH)));
+  await submitFromDraft();
+  assert.deepEqual(host.deliveries, [], "no dispatch left on the guard from before the key");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  assert.equal(draft.value, "run the tests", "the draft is kept for the retry");
+
+  // After a refresh that lands, the dispatch goes out on the current guard.
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "alert"), []);
+  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false);
+  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("title"), false);
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.deepEqual(
+    { ...host.deliveries[0], body: { ...host.deliveries[0].body, key: undefined, mode: undefined } },
+    {
+      address: "t1",
+      request: "dispatch",
+      body: { text: "run the tests", expected_guard: host.guardAfter(2), key: undefined, mode: undefined },
+      status: 200,
+    },
+  );
+  assert.equal(host.guard("t1"), host.guardAfter(3), "delivered at once");
+
+  // The reload behind a key is still on its way: the render shows the guard
+  // from before the key and the button is enabled. The dispatch binds its
+  // guard when it leaves, finds it withheld, and is not sent.
+  await view.type(draft, "and again");
+  host.holdingSnapshots = true;
+  await view.press("c");
+  assert.equal(host.heldSnapshots, 1);
+  assert.equal(view.button(QUEUE_DISPATCH).hasAttribute("disabled"), false);
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1, "no dispatch on the guard from before the key");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  // The reload lands: the alert goes, and the same click now delivers.
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(4));
+  assert.equal(host.deliveries[1].status, 200);
+  assert.equal(host.conflicts(), 0, "no request ever carried a guard the terminal had left");
+  await view.unmount();
+});
+
+test("a guarded queue drain or promote is never sent on the guard from before an answered action, nor unguarded in its place", async () => {
+  const host = terminalHost(["t1"]);
+  host.enqueue("t1", "first queued prompt");
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+  await view.click(view.button(QUEUE_EXPECTED_GUARD));
+  assert.equal(view.button(QUEUE_DRAIN).hasAttribute("disabled"), false);
+  assert.equal(view.button(QUEUE_PROMOTE).hasAttribute("disabled"), false);
+
+  // The reload behind a key is still out: both buttons are enabled, on a
+  // render that holds the guard from before the key. Neither request leaves.
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.click(view.button(QUEUE_DRAIN));
+  assert.deepEqual(host.deliveries, [], "no drain on the old guard, and none without a guard");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(said(view, "alert"), [], "the reload landed");
+
+  host.holdingSnapshots = true;
+  await view.press("b");
+  await view.click(view.button(QUEUE_PROMOTE));
+  assert.deepEqual(host.deliveries, [], "no promote on the old guard, and none without a guard");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+
+  // That reload is answered 503: both stay disabled, each with the reason.
+  host.unreadable.add("t1");
+  host.releaseSnapshots();
+  await settle();
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+  assert.ok(disabledAsStale(view.button(QUEUE_DRAIN)));
+  assert.ok(disabledAsStale(view.button(QUEUE_PROMOTE)));
+  assert.deepEqual(host.deliveries, []);
+
+  // A refresh that lands brings both back. The drain goes out on the guard
+  // the two keys left, and delivers.
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button(QUEUE_DRAIN));
+  assert.deepEqual(host.deliveries, [
+    { address: "t1", request: "drain", body: { expected_guard: host.guardAfter(2) }, status: 200 },
+  ]);
+  assert.equal(host.guard("t1"), host.guardAfter(3));
+
+  // So does a promote, on the guard the drain left.
+  host.enqueue("t1", "second queued prompt");
+  await view.click(view.button(REFRESH));
+  await view.click(view.button(QUEUE_PROMOTE));
+  assert.deepEqual(host.deliveries[1], {
+    address: "t1",
+    request: "promote",
+    body: { expected_guard: host.guardAfter(3) },
+    status: 200,
+  });
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a queue request that delivers at once outdates the guard like an action: no guarded chord on it once its reload fails", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.type(view.field(QUEUE_DRAFT), "run the tests");
+
+  // An unguarded dispatch is delivered at once and moves the screen; the
+  // reload behind it is answered 503.
+  host.unreadable.add("t1");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+
+  // The composer's guarded chord would carry the guard from before the
+  // delivery: it is disabled, with the reason.
+  await view.click(view.button(DIRECT_TUI_TAB));
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  assert.ok(disabledAsStale(view.button("down")));
+  assert.deepEqual(host.actions, []);
+
+  host.unreadable.delete("t1");
+  await view.click(view.button(REFRESH));
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      status: 200,
+    },
+  ]);
+
+  // A second delivery, its reload still on its way: the render holds the
+  // guard from before it and the chord can be clicked. It is not sent, and
+  // the console says why instead of doing nothing.
+  await view.click(view.button(`持久队列派发 (AR-4C)`));
+  await view.type(view.field(QUEUE_DRAFT), "and again");
+  host.holdingSnapshots = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.guard("t1"), host.guardAfter(3));
+  await view.click(view.button(DIRECT_TUI_TAB));
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "no chord on the guard from before the delivery");
+  assert.match(said(view, "alert")[0], STALE_AFTER_ACTION);
+  // The reload lands: the alert goes and the chord is sent on the new guard.
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(3) },
+    status: 200,
+  });
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a poll that fails with no action answered since the screen was read withholds nothing", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // The screen cannot be read for a while. Nobody acted on it from here, so
+  // the guard held is still the newest one this console can know.
+  host.unreadable.add("t1");
+  await view.click(view.button(REFRESH));
+  assert.ok(host.timeline.includes("snapshot of t1 -> 503"));
+  assert.deepEqual(said(view, "alert"), [], "no stale-guard alert");
+  assert.doesNotMatch(view.container.textContent, STALE_KEYBOARD_HINT);
+  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(0)}`));
+  assert.equal(view.button("down").hasAttribute("disabled"), false);
+
+  // A guarded chord goes out on it, and the server takes it.
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(0) },
+      status: 200,
+    },
+  ]);
+  await view.unmount();
+});
+
+test("a queue dispatch sent right after coming back to a terminal waits for its screen: the screen of the selection before binds nothing", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.type(view.field(QUEUE_DRAFT), "run the tests");
+
+  // t1 -> t2 -> t1 with every screen still on its way: the render has no
+  // screen for t1, though one was fetched in the selection that ended.
+  host.holdingSnapshots = true;
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  assert.doesNotMatch(view.container.textContent, /guard 0x/, "no screen is on show");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.deepEqual(host.deliveries, [], "nothing is delivered to a terminal whose screen is not known");
+  assert.deepEqual(said(view, "alert"), ["终端快照尚未就绪关闭"]);
+
+  // Its screen lands, and the same dispatch goes out.
+  host.releaseSnapshots();
+  await settle();
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
   await view.unmount();
 });
 

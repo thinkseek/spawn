@@ -17,6 +17,7 @@ import {
 
 import {
   buildQueueDispatchRequest,
+  buildQueueGuardFields,
   buildSendKeysAction,
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
@@ -41,6 +42,7 @@ import {
   isStaleSnapshotFetch,
   parseKeyChordList,
   parseStyledLine,
+  queueAnswerTouchedTerminal,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -51,9 +53,12 @@ import {
   reduceSnapshot,
   resetDirectKeyQueue,
   snapshotFromState,
+  snapshotPredatesAction,
   visibleAgentsForRole,
+  withStaleGuard,
   type ActionSubmissionState,
   type ActionCapabilities,
+  type BuildRefusal,
   type AgentDiscoveryState,
   type AgentEventsLoadState,
   type AgentHttpError,
@@ -125,9 +130,7 @@ import {
 import { AgentScreenPanel } from "./AgentScreenPanel";
 
 /** What a composer action builder answers: the action, or why there is none. */
-type BuiltAction =
-  | { ok: true; action: TuiAction }
-  | { ok: false; message: string };
+type BuiltAction = { ok: true; action: TuiAction } | BuildRefusal;
 
 interface AgentsConsoleViewProps {
   role: SessionRole;
@@ -200,6 +203,17 @@ export function AgentsConsoleView({
     address: string;
     notice: DirectKeyNotice;
   } | null>(null);
+  // The terminal whose guard is on show as stale: an answered action moved
+  // its screen and the snapshot held is from before it. Set when a reload
+  // fails in that state, or when a guarded request is refused for it; cleared
+  // by the first snapshot fetched after the action. While it is set the
+  // rendered capabilities withhold the guard: every guarded control is
+  // disabled with the reason, and one banner says how to recover. No reload
+  // that is merely on its way sets it, so the controls do not flicker behind
+  // every action.
+  const [staleGuardAddress, setStaleGuardAddress] = useState<string | null>(
+    null,
+  );
 
   // Action & AR-4C queue composer inputs
   const [composerTab, setComposerTab] = useState<ComposerTab>("queue");
@@ -261,15 +275,39 @@ export function AgentsConsoleView({
   // so nothing guarded binds to it (`snapshotPredatesAction`). Nothing clears
   // an entry: only a fetch that started later, and landed, outdates it.
   const answeredSeqRef = useRef(new Map<string, number>());
+  /** A request that can press keys on `address` got its answer. */
+  const markAnswered = useCallback((address: string) => {
+    answeredSeqRef.current.set(address, snapshotFetchSeqRef.current);
+  }, []);
+  /** True while the snapshot held for `address` is from before the newest
+   * answered action aimed at it. */
+  const guardIsStale = useCallback((address: string): boolean => {
+    const held = latestSnapshotRef.current;
+    return (
+      held !== null &&
+      held.address === address &&
+      snapshotPredatesAction(held, answeredSeqRef.current.get(address) ?? 0)
+    );
+  }, []);
+  /** Put the stale guard of `address` on show, if it still is stale. */
+  const showStaleGuard = useCallback(
+    (address: string) => {
+      if (guardIsStale(address)) setStaleGuardAddress(address);
+    },
+    [guardIsStale],
+  );
   // Counts the selections this view has committed. A layout cleanup, like
   // `mountedRef`: it runs in the commit that changes the selected terminal or
   // removes the view. A composer action that waited on the chain across such
   // a commit is void, also when the selection is back on its terminal by the
-  // time its turn comes.
+  // time its turn comes. The snapshot held goes with the selection it was
+  // fetched in: a request sent after coming back to a terminal waits for that
+  // terminal's screen, as the render does, and binds to nothing older.
   const selectionEpochRef = useRef(0);
   useLayoutEffect(
     () => () => {
       selectionEpochRef.current += 1;
+      latestSnapshotRef.current = null;
     },
     [selectedAddress],
   );
@@ -304,6 +342,7 @@ export function AgentsConsoleView({
         ? curr
         : { kind: "idle" },
     );
+    setStaleGuardAddress((curr) => (curr === selectedAddress ? curr : null));
     setInterruptConfirming(false);
     setRequeueConfirmItemId(null);
     setEditingItemId(null);
@@ -462,6 +501,19 @@ export function AgentsConsoleView({
       }
       if (res.ok) {
         latestSnapshotRef.current = { address, snapshot: res.data, seq };
+        if (!guardIsStale(address)) {
+          // Fetched after the newest answered action: the guard is current,
+          // and what said it was not goes with it.
+          setStaleGuardAddress((curr) => (curr === address ? null : curr));
+          setDirectKeyNotice((curr) =>
+            curr !== null &&
+            curr.address === address &&
+            curr.notice.kind === "stopped" &&
+            curr.notice.stop.kind === "stale_guard"
+              ? null
+              : curr,
+          );
+        }
         setSnapshotState((curr) =>
           reduceSnapshot(curr, {
             type: "fetch_succeeded",
@@ -495,10 +547,11 @@ export function AgentsConsoleView({
             address,
           }),
         );
+        showStaleGuard(address);
       }
       return res;
     },
-    [],
+    [guardIsStale, showStaleGuard],
   );
 
   const refreshEventsOnce = useCallback(
@@ -785,16 +838,23 @@ export function AgentsConsoleView({
     () => rawAgents.find((a) => a.address === selectedAddress) ?? null,
     [rawAgents, selectedAddress],
   );
-  const capabilities = useMemo(
-    () =>
-      evaluateActionCapabilities(
-        role,
-        serverReadOnlyRefused,
-        snapshotState,
-        selectedAddress,
-      ),
-    [role, serverReadOnlyRefused, snapshotState, selectedAddress],
-  );
+  const capabilities = useMemo(() => {
+    const evaluated = evaluateActionCapabilities(
+      role,
+      serverReadOnlyRefused,
+      snapshotState,
+      selectedAddress,
+    );
+    return staleGuardAddress !== null && staleGuardAddress === selectedAddress
+      ? withStaleGuard(evaluated)
+      : evaluated;
+  }, [
+    role,
+    serverReadOnlyRefused,
+    snapshotState,
+    selectedAddress,
+    staleGuardAddress,
+  ]);
 
   // A composer action that waits its turn on the chain behind an earlier
   // action's reload. Until that turn comes the composer takes no second one:
@@ -842,7 +902,7 @@ export function AgentsConsoleView({
       // Answered, taken or refused: the screen the held snapshot shows may be
       // gone. Its guard binds nothing until a fetch that starts from here on
       // lands, whether or not this action's own reload is the one.
-      answeredSeqRef.current.set(targetAddress, snapshotFetchSeqRef.current);
+      markAnswered(targetAddress);
       if (selectedRef.current !== targetAddress) {
         settleUnshown({ kind: "idle" });
         return res.ok;
@@ -873,7 +933,7 @@ export function AgentsConsoleView({
       );
       return false;
     },
-    [],
+    [markAnswered],
   );
 
   /** Reload the screen an answered action was aimed at; true when a snapshot
@@ -900,10 +960,11 @@ export function AgentsConsoleView({
             address: targetAddress,
           }),
         );
+        showStaleGuard(targetAddress);
         return false;
       }
     },
-    [refreshSnapshotOnce, refreshEventsOnce],
+    [refreshSnapshotOnce, refreshEventsOnce, showStaleGuard],
   );
 
   const actionPorts: SerializedActionPorts = useMemo(
@@ -931,10 +992,10 @@ export function AgentsConsoleView({
    * action's turn on the chain comes: a click made while an earlier action's
    * reload is still out is bound to the screen that reload brings. If that
    * reload failed, a guarded action is not sent at all: `build` is refused
-   * the guard and the reason is shown. An action is void once the selection
-   * it was clicked in has ended, even if its terminal is selected again by
-   * the time its turn comes. `taken` runs once the terminal has taken the
-   * action, before its reload. */
+   * the guard, and the stale guard goes on show. An action is void once the
+   * selection it was clicked in has ended, even if its terminal is selected
+   * again by the time its turn comes. `taken` runs once the terminal has
+   * taken the action, before its reload. */
   const dispatchAction = useCallback(
     (
       targetAddress: string,
@@ -958,11 +1019,15 @@ export function AgentsConsoleView({
           }
           const built = build(capabilitiesNow(targetAddress));
           if (built.ok) return built.action;
-          setActionState({
-            kind: "failed",
-            address: targetAddress,
-            message: built.message,
-          });
+          if (built.staleGuard) {
+            showStaleGuard(targetAddress);
+          } else {
+            setActionState({
+              kind: "failed",
+              address: targetAddress,
+              message: built.message,
+            });
+          }
           return null;
         },
         taken,
@@ -970,7 +1035,7 @@ export function AgentsConsoleView({
         // A request with no answer was already shown by `postAction`.
         .catch(() => false);
     },
-    [actionPorts, capabilitiesNow],
+    [actionPorts, capabilitiesNow, showStaleGuard],
   );
 
   // Direct Keyboard type-ahead. Keys pressed while a request is in flight wait
@@ -1043,8 +1108,11 @@ export function AgentsConsoleView({
             : null,
         capabilities: capabilitiesNow,
         stopped: (address, stop, dropped) => {
-          // A reload that failed behind the last key of a burst lost nothing.
-          if (stop.kind === "refresh_failed" && dropped === 0) return;
+          if (stop.kind === "stale_guard") {
+            showStaleGuard(address);
+            // A reload that failed behind the last key of a burst lost nothing.
+            if (dropped === 0) return;
+          }
           setDirectKeyNotice({
             address,
             notice: { kind: "stopped", stop, dropped },
@@ -1054,7 +1122,7 @@ export function AgentsConsoleView({
     } finally {
       directKeysDrainingRef.current = false;
     }
-  }, [actionPorts, capabilitiesNow]);
+  }, [actionPorts, capabilitiesNow, showStaleGuard]);
 
   const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!directKeyboard || !selectedAddress) return;
@@ -1093,11 +1161,13 @@ export function AgentsConsoleView({
     if (!sendable.ok) {
       setDirectKeyNotice({
         address: selectedAddress,
-        notice: {
-          kind: "stopped",
-          stop: { kind: "refused", message: sendable.message },
-          dropped: 0,
-        },
+        notice: sendable.staleGuard
+          ? { kind: "stopped", stop: { kind: "stale_guard" }, dropped: 1 }
+          : {
+              kind: "stopped",
+              stop: { kind: "refused", message: sendable.message },
+              dropped: 0,
+            },
       });
       return;
     }
@@ -1250,7 +1320,10 @@ export function AgentsConsoleView({
           error,
         }),
       );
-      if (error.kind === "guard_mismatch") {
+      // A refused delivery may still have reached the terminal (a guard
+      // mismatch says its screen moved; a steer may have interrupted before
+      // it failed): its answer marked the snapshot, and this is the reload.
+      if (op === "dispatch" || op === "drain" || op === "promote") {
         const ctrl = new AbortController();
         void refreshSnapshotOnce(targetAddress, true, ctrl.signal).catch(
           () => undefined,
@@ -1260,6 +1333,27 @@ export function AgentsConsoleView({
     [refreshSnapshotOnce],
   );
 
+  /** A queue request that was not sent. A stale guard goes on show as what it
+   * is; any other refusal is the request's own failure. */
+  const refuseQueueRequest = (
+    targetAddress: string,
+    op: "dispatch" | "drain" | "promote",
+    refusal: BuildRefusal,
+  ) => {
+    if (refusal.staleGuard) {
+      showStaleGuard(targetAddress);
+      return;
+    }
+    setQueueMutationState((curr) =>
+      reduceQueueMutation(curr, {
+        type: "failed",
+        address: targetAddress,
+        op,
+        error: { kind: "bad_request", message: refusal.message },
+      }),
+    );
+  };
+
   const handleQueueDispatch = async () => {
     if (!selectedAddress || queueSubmitting || isReadOnly) return;
     const built = buildQueueDispatchRequest({
@@ -1267,17 +1361,12 @@ export function AgentsConsoleView({
       text: textDraft,
       key: idempotencyKey,
       guardOption: queueGuardOption,
-      capabilities,
+      // Bound when the request leaves, like every guarded action: never the
+      // guard a render from before an answered action still holds.
+      capabilities: capabilitiesNow(selectedAddress),
     });
     if (!built.ok) {
-      setQueueMutationState((curr) =>
-        reduceQueueMutation(curr, {
-          type: "failed",
-          address: selectedAddress,
-          op: "dispatch",
-          error: { kind: "bad_request", message: built.message },
-        }),
-      );
+      refuseQueueRequest(selectedAddress, "dispatch", built);
       return;
     }
     const targetAddress = selectedAddress;
@@ -1289,6 +1378,9 @@ export function AgentsConsoleView({
       }),
     );
     const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
+    // A dispatch can deliver at once: its terminal's snapshot is then from
+    // before it, exactly as after a TuiAction.
+    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
     if (selectedRef.current !== targetAddress) return;
     if (res.ok) {
       const { item, dispatched, replayed } = res.data;
@@ -1339,15 +1431,19 @@ export function AgentsConsoleView({
       return;
     }
     const targetAddress = selectedAddress;
-    const req: AgentQueueDrainRequest = {};
-    if (drainConfirmForce) {
-      req.force = true;
-    } else if (
-      queueGuardOption === "expected_guard" &&
-      capabilities.guarded.allowed
-    ) {
-      req.expected_guard = capabilities.guarded.guard;
+    const guard = buildQueueGuardFields(
+      drainConfirmForce
+        ? "force"
+        : queueGuardOption === "expected_guard"
+          ? "expected_guard"
+          : "none",
+      capabilitiesNow(targetAddress),
+    );
+    if (!guard.ok) {
+      refuseQueueRequest(targetAddress, "drain", guard);
+      return;
     }
+    const req: AgentQueueDrainRequest = guard.fields;
     setQueueMutationState((curr) =>
       reduceQueueMutation(curr, {
         type: "started",
@@ -1356,6 +1452,7 @@ export function AgentsConsoleView({
       }),
     );
     const res = await postGlobalAgentQueueDrain(targetAddress, req);
+    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
     if (selectedRef.current !== targetAddress) return;
     if (res.ok) {
       const { drained, reason, item } = res.data;
@@ -1555,15 +1652,15 @@ export function AgentsConsoleView({
       return;
     }
     const targetAddress = selectedAddress;
-    const req: AgentQueuePromoteRequest = {};
-    if (queueGuardOption === "force") {
-      req.force = true;
-    } else if (
-      queueGuardOption === "expected_guard" &&
-      capabilities.guarded.allowed
-    ) {
-      req.expected_guard = capabilities.guarded.guard;
+    const guard = buildQueueGuardFields(
+      queueGuardOption,
+      capabilitiesNow(targetAddress),
+    );
+    if (!guard.ok) {
+      refuseQueueRequest(targetAddress, "promote", guard);
+      return;
     }
+    const req: AgentQueuePromoteRequest = guard.fields;
     setQueueMutationState((curr) =>
       reduceQueueMutation(curr, {
         type: "started",
@@ -1572,6 +1669,7 @@ export function AgentsConsoleView({
       }),
     );
     const res = await postGlobalAgentQueuePromote(targetAddress, id, req);
+    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
     if (selectedRef.current !== targetAddress) return;
     if (res.ok) {
       setQueueNowMs(Date.now());

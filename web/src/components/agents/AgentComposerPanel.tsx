@@ -138,6 +138,20 @@ export function AgentComposerPanel({
           </div>
         )}
 
+      {/* On show exactly while the guard is stale: the first snapshot fetched
+          after the action takes it away, no dismissal needed. */}
+      {!isReadOnly &&
+        !capabilities.guarded.allowed &&
+        capabilities.guarded.reason === "stale_after_action" && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-card border border-warning/30 bg-wait-tint px-3.5 py-2.5 text-caption text-warning"
+          >
+            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+            <p>{capabilities.guarded.message}</p>
+          </div>
+        )}
+
       {visibleActionState.kind === "conflict_guard_mismatch" && (
         <div
           role="alert"
@@ -652,6 +666,12 @@ export function AgentComposerPanel({
                       !capabilities.guarded.allowed)
                   }
                   onClick={onQueueDispatch}
+                  title={
+                    queueGuardOption === "expected_guard" &&
+                    !capabilities.guarded.allowed
+                      ? capabilities.guarded.message
+                      : undefined
+                  }
                   className={cx(
                     "inline-flex h-10 shrink-0 items-center gap-1.5 rounded-control bg-primary px-3.5 text-caption font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
                     FOCUS_RING,
@@ -717,7 +737,8 @@ export function AgentComposerPanel({
                 </div>
 
                 {isGuardedPolicyMode(policyMode) &&
-                  !capabilities.guarded.allowed && (
+                  !capabilities.guarded.allowed &&
+                  capabilities.guarded.reason !== "stale_after_action" && (
                     <p className="text-micro text-warning">
                       当前所选 guarded 策略在 PlainTextOnly 或非存活终端下禁止发送，请切换非 guarded 策略（如「非阻塞时发送」）。
                     </p>
@@ -801,7 +822,9 @@ export function AgentComposerPanel({
                     <span className="text-micro text-warning">
                       {capabilities.guarded.reason === "plain_text_only"
                         ? "PlainTextOnly 已禁止 guarded SendKeys"
-                        : capabilities.guarded.message}
+                        : capabilities.guarded.reason === "stale_after_action"
+                          ? "Guard 属于上一个动作之前的屏幕，等待快照刷新"
+                          : capabilities.guarded.message}
                     </span>
                   )}
                 </div>
@@ -815,6 +838,11 @@ export function AgentComposerPanel({
                         actionSubmitting || !capabilities.guarded.allowed
                       }
                       onClick={() => onSendQuickChords([chord])}
+                      title={
+                        capabilities.guarded.allowed
+                          ? undefined
+                          : capabilities.guarded.message
+                      }
                       className={cx(
                         "inline-flex h-8 min-w-9 items-center justify-center rounded-control border border-surface-border bg-inset px-2 font-mono text-caption font-medium text-foreground transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45 pointer-coarse:h-11",
                         FOCUS_RING,

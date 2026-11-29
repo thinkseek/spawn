@@ -100,6 +100,14 @@ export function AgentQueueInspectorCard({
   onPromote,
   onCancelItem,
 }: AgentQueueInspectorCardProps) {
+  // "Expected Guard" is chosen and there is no guard to send (PlainTextOnly,
+  // a guard from before an answered action): what would deliver under that
+  // guard is disabled and says why, never sent unguarded in its place.
+  const withheldGuardMessage =
+    queueGuardOption === "expected_guard" && !capabilities.guarded.allowed
+      ? capabilities.guarded.message
+      : null;
+  const drainWithheldMessage = drainConfirmForce ? null : withheldGuardMessage;
   return (
     <Card>
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
@@ -158,14 +166,18 @@ export function AgentQueueInspectorCard({
                   queueSubmitting ||
                   capabilities.terminalExited ||
                   !queueData ||
-                  queueData.queued_count === 0
+                  queueData.queued_count === 0 ||
+                  drainWithheldMessage !== null
                 }
                 onClick={onDrain}
-                title={tr(
-                  locale,
-                  "排空队头第一条待投递任务（POST /queue/drain）",
-                  "Attempt draining head queued item (POST /queue/drain)",
-                )}
+                title={
+                  drainWithheldMessage ??
+                  tr(
+                        locale,
+                    "排空队头第一条待投递任务（POST /queue/drain）",
+                    "Attempt draining head queued item (POST /queue/drain)",
+                  )
+                }
                 className={cx(
                   "inline-flex h-7 items-center gap-1 rounded-control bg-inset px-2.5 text-micro font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-45",
                   FOCUS_RING,
@@ -485,15 +497,17 @@ export function AgentQueueInspectorCard({
                                   disabled={
                                     queueSubmitting ||
                                     capabilities.terminalExited ||
-                                    (queueGuardOption === "expected_guard" &&
-                                      !capabilities.guarded.allowed)
+                                    withheldGuardMessage !== null
                                   }
                                   onClick={() => onPromote(item.id)}
-                                  title={tr(
-                                    locale,
-                                    "插队置顶并立即尝试直发 (POST /promote)",
-                                    "Promote to front & dispatch now (POST /promote)",
-                                  )}
+                                  title={
+                                    withheldGuardMessage ??
+                                    tr(
+                                      locale,
+                                      "插队置顶并立即尝试直发 (POST /promote)",
+                                      "Promote to front & dispatch now (POST /promote)",
+                                    )
+                                  }
                                   className={cx(
                                     "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-micro font-medium text-foreground hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40",
                                     FOCUS_RING,
