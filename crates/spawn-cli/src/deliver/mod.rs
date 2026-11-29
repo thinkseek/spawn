@@ -42,7 +42,7 @@
 //!   its `artifact.committed` before the turn's end (`turn.stopped`,
 //!   `turn.failed`), so a report is collected only once the worker's latest
 //!   turn event in the log is a turn's end, not a newer `message.received`,
-//!   and never on a ready screen alone ([`Facts::report_due`]). The
+//!   and never on a ready screen alone ([`Facts::report_due`](crate::dispatch::Facts::report_due)). The
 //!   `task.reported` record names in `commit` the agent's latest checkpoint
 //!   read with that turn's end (null only when the agent has none); a turn
 //!   that changed nothing leaves the branch head, the earlier checkpoint, as
@@ -60,7 +60,7 @@
 //!   note keyed by the content's digest, and the check is recorded
 //!   (`task.report_unfinished`, naming the markers and the note). The same
 //!   file again changes nothing; a rewritten one is read like any other
-//!   ([`refuse_unfinished`]);
+//!   ([`refuse_unfinished`](unfinished_note::refuse_unfinished));
 //! - an ephemeral worker whose task was accepted or cancelled is stopped, and
 //!   so is a retired resident. In a mission with a gate, acceptance is not
 //!   the end: the worker's workspace is the candidate, so it stays (and its
@@ -81,7 +81,7 @@
 //!   delivered tasks are, and only a report written after their own mark.
 //!
 //! - **a paused mission's workers get nothing** (`spawn mission pause`,
-//!   objective 099; [`PausedMission`]): none of its tasks is delivered (nor queued
+//!   objective 099; [`PausedMission`](pause::PausedMission)): none of its tasks is delivered (nor queued
 //!   for its turn, so no delivery stall), no restart or cancel notice
 //!   resumes its workers, and its resident and the worker of each of its
 //!   delivered tasks are stopped at once if they run, by a Stop keyed
@@ -92,7 +92,7 @@
 //!   execution started before the unpause and ended final is resumed once,
 //!   keyed `unpause-<mission>-<unpause record>-<session>`, in its own
 //!   native session, on its workspace rebuilt from its branch
-//!   ([`pause_orders`]).
+//!   ([`pause_orders`](pause::pause_orders)).
 //!
 //! Missions, reports, approvals, human commands to workers (with their
 //! outcome) and failed deliveries become digest items for the supervisor
@@ -106,7 +106,7 @@
 //! ([`attempts`], [`Waits`]). Its retries spent:
 //!
 //! - a task's first delivery (the task `assigned`, revision 0), none of
-//!   whose attempts may have typed ([`MAY_HAVE_TYPED`]), is re-issued, not
+//!   whose attempts may have typed ([`MAY_HAVE_TYPED`](spawn_core::bridge::MAY_HAVE_TYPED)), is re-issued, not
 //!   escalated: `SPAWN_REISSUE_AFTER_SECS` (300) after its last attempt
 //!   finished (the database's clock), the task is cancelled and assigned
 //!   again in one transaction (`spawn_task_reissue`, [`reissues`]), the
@@ -116,7 +116,7 @@
 //!   never delivered, so its worker is not stopped, set aside or told, and
 //!   an objective keeps a task in flight throughout;
 //! - a re-issue is never re-issued again: its spent delivery is escalated
-//!   ([`Why::DeliveryFailed`], tag `<session> deliver-<task>-<revision>`),
+//!   ([`Why::DeliveryFailed`](crate::dispatch::Why::DeliveryFailed), tag `<session> deliver-<task>-<revision>`),
 //!   naming the task, the task it re-issued and the attempts of both. A
 //!   delivery that may have typed, and a revision's, are escalated and never
 //!   re-issued;
@@ -124,7 +124,7 @@
 //!   moved` writes for every deploy) every spent delivery, spent before the
 //!   record and none of whose attempts may have typed, gets exactly one more
 //!   attempt, at once, keyed `<key>-moved-<the record's event id>`
-//!   ([`moved_attempt`]). A success delivers the task (a re-issue still due
+//!   ([`moved_attempt`](attempts::moved_attempt)). A success delivers the task (a re-issue still due
 //!   is then not made); a failure leaves it as it was, with no new
 //!   escalation and no further attempt until the next record. A re-issue
 //!   due goes before it.
@@ -142,7 +142,7 @@
 //! retries are spent is re-issued or was escalated as delivery failed, and
 //! gets no stall.
 //!
-//! [`orders`] is pure; [`collect_reports`] is the one step with side effects
+//! [`orders`](orders()) is pure; [`collect_reports`] is the one step with side effects
 //! (the report file and the task row).
 
 mod attempts;

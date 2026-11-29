@@ -27,7 +27,7 @@ pub(crate) struct Attempt {
     pub(crate) error: Option<String>,
 }
 
-/// A task to re-issue ([`reissues`]): cancelled and assigned again in one
+/// A task to re-issue ([`reissues`](super::attempts::reissues)): cancelled and assigned again in one
 /// transaction, its delivery's attempts named in the cancellation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reissue {
@@ -82,7 +82,7 @@ pub(crate) struct TaskRow {
     #[serde(default)]
     pub(crate) reissued_attempts: Option<Vec<Attempt>>,
     /// The task this one takes over (`spawn_task_reassign`): it is
-    /// delivered once that task's worker has ended ([`reassign_held`]).
+    /// delivered once that task's worker has ended ([`reassign_held`](super::orders::reassign_held)).
     #[serde(default)]
     pub(crate) reassign_of: Option<i64>,
     /// The session of that task's worker.
@@ -106,7 +106,7 @@ pub(crate) struct TaskRow {
     #[serde(default)]
     pub(crate) preset_id: Option<String>,
     /// That preset's `engine_label`: the engine its worker runs when it
-    /// names a registered driver ([`task_engine`]).
+    /// names a registered driver (`engines::task_engine`).
     #[serde(default)]
     pub(crate) preset_engine: Option<String>,
     /// That preset's `model_label`: the model an engine told its model at
@@ -128,7 +128,7 @@ pub(crate) struct Resident {
 }
 
 /// A delivered task's latest restart, as its `task.restarted` record names
-/// it ([`restart_order`]).
+/// it (`orders::restart_order`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Restart {
     /// The restart's number for its task, from 1.
@@ -171,7 +171,7 @@ pub(crate) enum Predecessor<'a> {
     /// Re-issues task `of`, whose delivery was spent with these attempts
     /// (as its `task.cancelled` keeps them; none on a record without them).
     Reissue { of: i64, attempts: &'a [Attempt] },
-    /// Takes over task `of` ([`reassign_held`]), whose worker ran in
+    /// Takes over task `of` ([`reassign_held`](super::orders::reassign_held)), whose worker ran in
     /// `from_session` (none when no such task row is left).
     Reassign {
         of: i64,

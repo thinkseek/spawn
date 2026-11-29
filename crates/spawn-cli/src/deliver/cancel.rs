@@ -155,7 +155,7 @@ nothing written for it is collected. Wait for your next task.",
 /// The next step for a resident not yet told that its latest task was
 /// cancelled (`!told`: no `cancel-notice-<task>-<n>` command is recorded).
 /// Nothing while a command of the session is in flight or a Stop is under
-/// way ([`crate::dispatch`] pursues a Stop that failed). A live one is
+/// way ([`crate::dispatch`](mod@crate::dispatch) pursues a Stop that failed). A live one is
 /// stopped once for the task: it counts as stopped when a Stop for the task
 /// did not fail, the cancel's own (`cancel-stop-<task>-<execution>`), the
 /// reassign's ([`reassign_stop_key`]), or the dispatcher's retry of a cancel
@@ -248,7 +248,7 @@ pub(super) fn cancel_order(cancelled: &Cancelled, facts: &Facts, now_ms: i64) ->
 }
 
 /// Whether `key` is the dispatcher's retry of a cancel stop for the task
-/// (`stop-<execution>-retry-<n>`, [`crate::dispatch`]'s pursuit of a Stop
+/// (`stop-<execution>-retry-<n>`, [`crate::dispatch`](mod@crate::dispatch)'s pursuit of a Stop
 /// that failed) of an execution the task's own stop
 /// (`<stop_prefix><execution>`) was sent into: a retry that reached the
 /// worker stopped it for the task as the first stop would have, so it is

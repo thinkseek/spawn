@@ -75,7 +75,7 @@ pub(super) enum Attempts {
 /// neither is a delivery any of whose attempts may have. A refusal because
 /// the pane was not ready ([`PANE_NOT_READY`]) is no failed attempt:
 /// nothing was tried on the worker, so it goes again after
-/// [`NOT_READY_RETRY_MS`], once the worker is ready by the delivery rules,
+/// [`NOT_READY_RETRY_MS`](super::waits::NOT_READY_RETRY_MS), once the worker is ready by the delivery rules,
 /// and counts only past [`NOT_READY_FREE`] of them. A deploy's extra
 /// attempt (`-moved-`) is no retry: one that succeeds delivers the task,
 /// one that fails leaves the delivery as spent as it was.

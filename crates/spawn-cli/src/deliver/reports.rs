@@ -44,7 +44,7 @@ pub(super) fn delivery_mark(key: &str) -> TreePath {
 /// (a retry's too), written once (a delivery planned or tried again keeps
 /// its first mark). Its
 /// modification time is set by the clock of the filesystem the worker writes
-/// its report on, so [`report_is_new`] compares two times of one clock and
+/// its report on, so [`inspect_report`] compares two times of one clock and
 /// never a file's time with the database's.
 ///
 /// A worker with no workspace yet gets no mark: the start or resume that
