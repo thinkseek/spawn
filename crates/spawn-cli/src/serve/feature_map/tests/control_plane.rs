@@ -95,10 +95,31 @@ fn control_plane_missing_paths_fallback_safely_only_for_spawn_missions() {
         row["mapping"]["configured_path"],
         "/nonexistent/worker/backlog/../docs/feature-map/registry.json"
     );
+    assert_eq!(row["backlog_error"], Value::Null);
+    assert_eq!(row["backlog_mode"], "control_plane_registry");
     assert_eq!(
-        row["backlog_error"],
-        "read /nonexistent/worker/backlog: No such file or directory"
+        row["backlog_configured_path"],
+        "/nonexistent/worker/backlog"
     );
+
+    // Corrupt backlog errors must STILL surface even when control-plane registry fallback is active.
+    let mut corrupt_backlog = spawn_mission.clone();
+    corrupt_backlog["backlog_error"] = json!("parse /nonexistent/001.json: expected value");
+    let corrupt_map = super::build_with_owner_landings_and_fallback(
+        std::slice::from_ref(&corrupt_backlog),
+        &json!({"landings": [], "verifications": []}),
+        &json!([]),
+        &Value::Null,
+        &json!([]),
+        &NO_OWNER_FILE_LANDINGS,
+        Some(cp),
+        123,
+    );
+    assert_eq!(
+        corrupt_map["missions"][0]["backlog_error"],
+        "parse /nonexistent/001.json: expected value"
+    );
+    assert_eq!(corrupt_map["missions"][0]["backlog_mode"], "error");
 
     // Spawn mission with features_file unset AND missing backlog still recovers cleanly.
     let mut unset_file = spawn_mission.clone();
@@ -235,5 +256,37 @@ fn control_plane_fallback_refuses_external_missions_and_corrupt_files() {
     assert_eq!(gh_specs.len(), 1);
     assert_eq!(gh_map["fallback"], true);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_mission_preserves_missing_backlog_error_even_with_cp_fallback() {
+    let (dir, reg_path) = write_cp_fallback_fixture();
+    let canonical_spawn = Path::new("/home/worker/.local/share/spawn-rsi/missions/spawn.git");
+    let cp = super::ControlPlaneFallback {
+        registry: &reg_path,
+        canonical_spawn_repo: Some(canonical_spawn),
+    };
+    let external_mission = json!({
+        "id": 9,
+        "sources": ["https://github.com/other/project.git"],
+        "backlog": "/nonexistent/acme/backlog",
+        "backlog_error": "missing",
+        "features_file": "../docs/feature-map/registry.json",
+        "objectives": [],
+        "shipped_by_deploy": false
+    });
+    let answer = super::build_with_owner_landings_and_fallback(
+        std::slice::from_ref(&external_mission),
+        &json!({"landings": [], "verifications": []}),
+        &json!([]),
+        &Value::Null,
+        &json!([]),
+        &NO_OWNER_FILE_LANDINGS,
+        Some(cp),
+        123,
+    );
+    assert_eq!(answer["missions"][0]["backlog_error"], "missing");
+    assert_eq!(answer["missions"][0]["backlog_mode"], "error");
     let _ = std::fs::remove_dir_all(&dir);
 }

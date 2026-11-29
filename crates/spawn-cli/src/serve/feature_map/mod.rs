@@ -99,6 +99,7 @@ mod sources;
 mod spawn_repo;
 mod specs;
 mod stages;
+mod translate;
 mod truth;
 mod truth_target;
 mod values;
