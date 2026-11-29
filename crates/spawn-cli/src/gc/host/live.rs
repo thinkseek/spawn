@@ -1,8 +1,11 @@
 //! Signs of life, fail-closed: a held lock, a pid that still runs, a
 //! process using a candidate. Locks and pids are read the same way on every
-//! host; the processes only where `/proc` shows them (Linux), so elsewhere
-//! (Mac24) the locks, the pids and the TTL stand alone.
+//! host; the processes, the bound sockets and every lock (`/proc/locks`)
+//! only where `/proc` shows them (Linux, where a `/proc` that cannot show
+//! all of them keeps everything), so elsewhere (Mac24) the locks, the pids
+//! and the TTL stand alone.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -42,7 +45,7 @@ pub(super) fn hold(candidate: &Candidate, walked: &Footprint, procs: &Procs) -> 
             Site::Worktree { checkout } => Some(checkout.as_path()),
             Site::MainCheckout | Site::Tmp | Site::Ram => None,
         };
-        procs.hold(&candidate.path, checkout)
+        procs.hold(&candidate.path, checkout, &walked.ids)
     })
 }
 
@@ -121,22 +124,27 @@ fn started(pid: u32) -> Option<u64> {
     spawn_host::process::start_time_of(&stat)
 }
 
-/// What `/proc` shows of the processes and the Unix sockets bound, read
-/// once per run. A process whose entries cannot be read (another user's,
-/// an undumpable one) is passed over, as scripts/maintenance.sh does: its
-/// candidates fall back on their locks, pids and TTL.
+/// What `/proc` shows of the processes, the Unix sockets bound and the
+/// locks held, read once per run. A process whose entries cannot be read
+/// (another user's, an undumpable one) is passed over, as
+/// scripts/maintenance.sh does: its candidates fall back on their locks
+/// (`/proc/locks` names every one), pids and TTL.
 #[derive(Debug)]
 pub(in crate::gc) enum Procs {
-    /// No `/proc` (macOS): the locks, the pids and the TTL stand alone.
+    /// No `/proc`, on a host that has none (macOS): the locks, the pids and
+    /// the TTL stand alone.
     Unseen,
-    /// `/proc` is there but does not show this process itself: nothing can
-    /// be told, so every candidate stays.
+    /// No `/proc` on Linux, or one that does not show this process itself,
+    /// the sockets bound or the locks held: nothing can be told, so every
+    /// candidate stays.
     Blind,
     /// What `/proc` shows.
     Seen {
         procs: Vec<Proc>,
         /// The paths of the Unix sockets bound (`/proc/net/unix`).
         sockets: Vec<PathBuf>,
+        /// The device and inode of every file locked (`/proc/locks`).
+        locks: HashSet<(u64, u64)>,
     },
 }
 
@@ -153,10 +161,24 @@ pub(in crate::gc) struct Proc {
 impl Procs {
     /// The processes now.
     pub(in crate::gc) fn read() -> Self {
-        if fs::symlink_metadata("/proc").is_err() {
-            return Self::Unseen;
+        Self::from_proc(Path::new("/proc"))
+    }
+
+    /// What the proc filesystem mounted at `root` shows.
+    pub(in crate::gc) fn from_proc(root: &Path) -> Self {
+        if fs::symlink_metadata(root).is_err() {
+            return if cfg!(target_os = "linux") {
+                Self::Blind
+            } else {
+                Self::Unseen
+            };
         }
-        let (Ok(entries), Ok(_)) = (fs::read_dir("/proc"), fs::read_link("/proc/self/cwd")) else {
+        let (Ok(entries), Ok(_), Ok(unix), Ok(locks)) = (
+            fs::read_dir(root),
+            fs::read_link(root.join("self/cwd")),
+            fs::read_to_string(root.join("net/unix")),
+            fs::read_to_string(root.join("locks")),
+        ) else {
             return Self::Blind;
         };
         let procs = entries
@@ -169,19 +191,24 @@ impl Procs {
             .collect();
         Self::Seen {
             procs,
-            sockets: bound_sockets(),
+            sockets: parse_sockets(&unix),
+            locks: parse_locks(&locks),
         }
     }
 
-    /// What keeps `path` by the processes: a cargo-family process using a
-    /// path in it, or working in `checkout` (ActiveCargoProcess); any
-    /// process working in it or using a path in it, or a socket bound in
-    /// it (ActivePidLock).
-    fn hold(&self, path: &Path, checkout: Option<&Path>) -> Option<SkipReason> {
-        let (procs, sockets) = match self {
+    /// What keeps `path` (holding the files `ids`) by the processes: a
+    /// cargo-family process using a path in it, or working in `checkout`
+    /// (ActiveCargoProcess); any process working in it or using a path in
+    /// it, a socket bound in it, or a lock on a file in it (ActivePidLock).
+    fn hold(&self, path: &Path, checkout: Option<&Path>, ids: &[(u64, u64)]) -> Option<SkipReason> {
+        let (procs, sockets, locks) = match self {
             Self::Unseen => return None,
             Self::Blind => return Some(SkipReason::ActivePidLock),
-            Self::Seen { procs, sockets } => (procs, sockets),
+            Self::Seen {
+                procs,
+                sockets,
+                locks,
+            } => (procs, sockets, locks),
         };
         let in_checkout = |cwd: &Path| checkout.is_some_and(|checkout| cwd.starts_with(checkout));
         let cargo = procs.iter().any(|proc| {
@@ -198,8 +225,9 @@ impl Procs {
                 .chain(&proc.uses)
                 .any(|used| used.starts_with(path))
         });
-        (used || sockets.iter().any(|socket| socket.starts_with(path)))
-            .then_some(SkipReason::ActivePidLock)
+        let bound = sockets.iter().any(|socket| socket.starts_with(path));
+        let locked = ids.iter().any(|id| locks.contains(id));
+        (used || bound || locked).then_some(SkipReason::ActivePidLock)
     }
 }
 
@@ -248,17 +276,45 @@ fn named_paths(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The paths of the Unix sockets bound in this network namespace: the
-/// eighth column of `/proc/net/unix` where it is a path (not abstract).
-fn bound_sockets() -> Vec<PathBuf> {
-    let Ok(table) = fs::read_to_string("/proc/net/unix") else {
-        return Vec::new();
+/// The paths of the Unix sockets bound in this network namespace, from
+/// `/proc/net/unix`: whatever follows its seventh column where that is a
+/// path (not abstract), spaces and all.
+pub(in crate::gc) fn parse_sockets(table: &str) -> Vec<PathBuf> {
+    let socket = |line: &str| {
+        let mut rest = line;
+        for _ in 0..7 {
+            rest = rest.trim_start().split_once(char::is_whitespace)?.1;
+        }
+        Some(PathBuf::from(rest.trim_start()))
     };
     table
         .lines()
         .skip(1)
-        .filter_map(|line| line.split_whitespace().nth(7))
-        .filter(|path| path.starts_with('/'))
-        .map(PathBuf::from)
+        .filter_map(socket)
+        .filter(|path| path.is_absolute())
+        .collect()
+}
+
+/// The device (as `st_dev` encodes it) and inode of every file
+/// `/proc/locks` lists locked or waited on: POSIX record locks, OFD locks,
+/// flocks and leases alike. Its `MAJOR:MINOR:INODE` field gives them, the
+/// device numbers in hex.
+pub(in crate::gc) fn parse_locks(text: &str) -> HashSet<(u64, u64)> {
+    let id = |field: &str| {
+        let mut parts = field.split(':');
+        let (major, minor, inode) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let major = u64::from_str_radix(major, 16).ok()?;
+        let minor = u64::from_str_radix(minor, 16).ok()?;
+        let device = (minor & 0xff)
+            | ((major & 0xfff) << 8)
+            | ((minor & !0xff) << 12)
+            | ((major & !0xfff) << 32);
+        Some((device, inode.parse::<u64>().ok()?))
+    };
+    text.lines()
+        .filter_map(|line| line.split_whitespace().find_map(id))
         .collect()
 }

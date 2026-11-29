@@ -1,12 +1,25 @@
 //! Path primitives every host sweep shares: a child named by one plain
 //! component, under a parent whose canonical path is checked again; one
-//! tree walk, sizes and ages read without following a symlink; removal of a
-//! verified entry. A symlink is never followed and never removed through.
+//! tree walk from descriptors ([`walk_fd`]), sizes and ages read without
+//! following a symlink; removal of a verified entry. A symlink is never
+//! followed and never removed through.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
+use rustix::io::Errno;
+
+/// A directory, opened without following a symlink or blocking.
+pub(super) const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
 
 fn is_single_normal_name(name: &OsStr) -> Option<String> {
     let mut comps = Path::new(name).components();
@@ -77,27 +90,117 @@ pub(super) fn verified_child_path(
     Ok(Some((label, child, meta)))
 }
 
-/// Every entry under `dir`, depth first, no symlink followed: `visit` gets
-/// each entry's path and own metadata and says whether to enter it, when it
-/// is a directory. An entry that vanishes or cannot be read is passed over.
-pub(super) fn walk_no_follow(dir: &Path, visit: &mut dyn FnMut(&Path, &fs::Metadata) -> bool) {
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if visit(&path, &meta) && meta.is_dir() {
-                pending.push(path);
-            }
-        }
+/// One entry a descriptor walk ([`walk_fd`]) reached.
+pub(super) struct Entry<'a> {
+    /// Its path, shown: never resolved again.
+    pub(super) path: &'a Path,
+    /// Its own stat, read through its directory's descriptor without
+    /// following a symlink.
+    pub(super) stat: &'a Stat,
+    /// Whether it is on the walked directory's filesystem: one that is not
+    /// is never entered.
+    pub(super) same_fs: bool,
+}
+
+impl Entry<'_> {
+    pub(super) fn kind(&self) -> FileType {
+        FileType::from_raw_mode(self.stat.st_mode)
+    }
+
+    /// Its apparent size.
+    pub(super) fn size(&self) -> u64 {
+        u64::try_from(self.stat.st_size).unwrap_or(0)
+    }
+
+    /// Its mtime: the epoch when it is before it or cannot be told.
+    pub(super) fn modified(&self) -> SystemTime {
+        let nanos = u32::try_from(self.stat.st_mtime_nsec).unwrap_or(0);
+        u64::try_from(self.stat.st_mtime)
+            .ok()
+            .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, nanos)))
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     }
 }
 
+/// A descriptor walk stopped short: a directory in it would not open or be
+/// read, an entry would not be stated, or a directory changed while it was
+/// walked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WalkFault;
+
+/// Every entry under the directory `dir`, depth first, from descriptors:
+/// `dir` is opened without following a symlink and must still be the
+/// directory `meta` describes; each entry is stated through its directory's
+/// descriptor (no symlink followed) and `visit` says whether to enter it. A
+/// directory is entered only through its parent's descriptor, only on
+/// `dir`'s filesystem, and only while it is the entry stated. Fail-closed:
+/// whatever cannot be opened, read or stated (but an entry that is gone)
+/// stops the walk with a [`WalkFault`], never passed over.
+pub(super) fn walk_fd(
+    dir: &Path,
+    meta: &fs::Metadata,
+    visit: &mut dyn FnMut(&Entry<'_>) -> bool,
+) -> Result<(), WalkFault> {
+    let top = File::from(rustix::fs::open(dir, DIR_FLAGS, Mode::empty()).map_err(|_| WalkFault)?);
+    let root = rustix::fs::fstat(&top).map_err(|_| WalkFault)?;
+    let found = top
+        .metadata()
+        .is_ok_and(|now| (now.dev(), now.ino()) == (meta.dev(), meta.ino()));
+    if !found {
+        return Err(WalkFault);
+    }
+    walk_at(&top, dir, &root, visit)
+}
+
+fn walk_at(
+    dir: &File,
+    shown: &Path,
+    root: &Stat,
+    visit: &mut dyn FnMut(&Entry<'_>) -> bool,
+) -> Result<(), WalkFault> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir).map_err(|_| WalkFault)? {
+        let name = entry.map_err(|_| WalkFault)?.file_name().to_owned();
+        if name.as_bytes() != b"." && name.as_bytes() != b".." {
+            names.push(name);
+        }
+    }
+    for name in names {
+        let path = shown.join(OsStr::from_bytes(name.as_bytes()));
+        let stat = match rustix::fs::statat(dir, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(WalkFault),
+        };
+        let entry = Entry {
+            path: &path,
+            stat: &stat,
+            same_fs: stat.st_dev == root.st_dev,
+        };
+        if !(visit(&entry) && entry.same_fs && entry.kind() == FileType::Directory) {
+            continue;
+        }
+        let child = match rustix::fs::openat(dir, name.as_c_str(), DIR_FLAGS, Mode::empty()) {
+            Ok(child) => File::from(child),
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(WalkFault),
+        };
+        if !same_entry(&child, &stat) {
+            return Err(WalkFault);
+        }
+        walk_at(&child, &path, root, visit)?;
+    }
+    Ok(())
+}
+
+/// Whether the open `file` is the entry `stat` describes.
+pub(super) fn same_entry(file: &File, stat: &Stat) -> bool {
+    rustix::fs::fstat(file).is_ok_and(|now| (now.st_dev, now.st_ino) == (stat.st_dev, stat.st_ino))
+}
+
+/// The apparent bytes of the regular files in `path` (its own metadata
+/// `meta`), on its filesystem only, read from descriptors ([`walk_fd`]): a
+/// size, so what a fault left unwalked is not counted.
 pub(super) fn tree_bytes_no_follow(path: &Path, meta: &fs::Metadata) -> u64 {
     if meta.file_type().is_symlink() {
         return 0;
@@ -106,9 +209,9 @@ pub(super) fn tree_bytes_no_follow(path: &Path, meta: &fs::Metadata) -> u64 {
         return meta.len();
     }
     let mut total = 0_u64;
-    walk_no_follow(path, &mut |_, entry| {
-        if !entry.is_dir() && !entry.file_type().is_symlink() {
-            total = total.saturating_add(entry.len());
+    let _ = walk_fd(path, meta, &mut |entry| {
+        if entry.same_fs && entry.kind() == FileType::RegularFile {
+            total = total.saturating_add(entry.size());
         }
         true
     });
