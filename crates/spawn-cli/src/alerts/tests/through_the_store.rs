@@ -1,3 +1,4 @@
+#![cfg(test)]
 use super::super::cli::judge_each;
 use super::super::{Event, Monitor};
 use super::{commit, decided, fires, monitor};
