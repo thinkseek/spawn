@@ -1,0 +1,235 @@
+//! A mission's capabilities ([`specs_for_with_fallback`]): its mapping file,
+//! the control-plane registry fallback, or one per backlog objective.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::ControlPlaneFallback;
+use super::mapping::parse_mapping;
+use super::model::{Native, Source, Spec};
+use super::spawn_repo::is_spawn_repo_mission_with;
+
+/// The largest mapping file read. A capability list is identities, not
+/// prose: a megabyte is already far more than any mission needs.
+const MAX_MAPPING_BYTES: u64 = 1 << 20;
+
+/// Outcome of reading a mission's mapping file from local disk: only
+/// `NotFound` is eligible for control-plane `SPAWN_FEATURE_REGISTRY` fallback;
+/// corrupt or invalid local files never fall back silently.
+enum MappingRead {
+    Loaded(Vec<Spec>),
+    NotFound(String),
+    Invalid(String),
+}
+
+fn try_spawn_registry_fallback(
+    mission: &Value,
+    cp: Option<ControlPlaneFallback<'_>>,
+    fallback: Vec<Spec>,
+    configured_path: Option<String>,
+    original_error: &str,
+) -> (Vec<Spec>, Value) {
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
+    if let Some(cp) = cp
+        && is_spawn_repo_mission_with(mission, cp.canonical_spawn_repo)
+    {
+        return match read_mapping(cp.registry, mission_id) {
+            Ok(specs) => (
+                specs,
+                json!({
+                    "kind": "file",
+                    "path": cp.registry.display().to_string(),
+                    "error": Value::Null,
+                    "fallback": true,
+                    "configured_path": configured_path,
+                }),
+            ),
+            Err(fb_err) => (
+                fallback,
+                json!({
+                    "kind": "objectives",
+                    "path": configured_path.unwrap_or_else(|| cp.registry.display().to_string()),
+                    "error": format!("{original_error}; fallback registry {}: {fb_err}", cp.registry.display()),
+                }),
+            ),
+        };
+    }
+    (
+        fallback,
+        json!({"kind": "objectives", "path": configured_path, "error": original_error}),
+    )
+}
+
+/// The mission's capabilities: a readable mapping file, read-only Spawn
+/// control-plane registry fallback when local paths are absent, or one
+/// capability per backlog objective.
+#[cfg(test)]
+pub(super) fn specs_for(mission: &Value) -> (Vec<Spec>, Value) {
+    specs_for_with_fallback(mission, None)
+}
+
+pub(super) fn specs_for_with_fallback(
+    mission: &Value,
+    cp: Option<ControlPlaneFallback<'_>>,
+) -> (Vec<Spec>, Value) {
+    let fallback = fallback_specs(mission);
+    let Some(given) = mission["features_file"].as_str() else {
+        if fallback.is_empty()
+            && let Some(backlog_err) = mission["backlog_error"].as_str()
+            && let Some(cp_cfg) = cp
+            && is_spawn_repo_mission_with(mission, cp_cfg.canonical_spawn_repo)
+        {
+            return try_spawn_registry_fallback(
+                mission,
+                Some(cp_cfg),
+                fallback,
+                None,
+                &format!("backlog unavailable: {backlog_err}"),
+            );
+        }
+        return (
+            fallback,
+            json!({"kind": "objectives", "path": null, "error": null}),
+        );
+    };
+    let path = match resolve(mission, given) {
+        Ok(path) => path,
+        Err(error) => {
+            return try_spawn_registry_fallback(
+                mission,
+                cp,
+                fallback,
+                Some(given.to_string()),
+                &error,
+            );
+        }
+    };
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
+    match read_mapping_classified(&path, mission_id) {
+        MappingRead::Loaded(specs) => (
+            specs,
+            json!({"kind": "file", "path": path.display().to_string(), "error": null}),
+        ),
+        MappingRead::Invalid(error) => (
+            fallback,
+            json!({"kind": "objectives", "path": path.display().to_string(),
+                   "error": error}),
+        ),
+        MappingRead::NotFound(error) => try_spawn_registry_fallback(
+            mission,
+            cp,
+            fallback,
+            Some(path.display().to_string()),
+            &error,
+        ),
+    }
+}
+
+/// `given` against the mission's backlog: an absolute path as it is, a
+/// relative one beside the backlog the mission names.
+pub(in crate::serve) fn resolve(mission: &Value, given: &str) -> Result<PathBuf, String> {
+    let path = Path::new(given);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let backlog = mission["backlog"]
+        .as_str()
+        .ok_or_else(|| format!("`{given}` is relative and the mission names no backlog"))?;
+    Ok(Path::new(backlog).join(path))
+}
+
+/// Check a mapping file at configure time (`spawn mission configure
+/// --features`), before the mission stores its path. `mission_id` is the
+/// mission being configured when the caller knows it, else 0: an
+/// `objective` source that names another mission is refused here too.
+pub(crate) fn validate_file(path: &Path, mission_id: i64) -> Result<(), String> {
+    read_mapping(path, mission_id).map(|_| ())
+}
+
+/// The mapping at `path`, checked. `mission_id` is the mission the file
+/// belongs to: an objective source may leave its mission out, and may not
+/// name another.
+pub(super) fn read_mapping(path: &Path, mission_id: i64) -> Result<Vec<Spec>, String> {
+    match read_mapping_classified(path, mission_id) {
+        MappingRead::Loaded(specs) => Ok(specs),
+        MappingRead::NotFound(err) | MappingRead::Invalid(err) => Err(err),
+    }
+}
+
+fn read_mapping_classified(path: &Path, mission_id: i64) -> MappingRead {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return MappingRead::NotFound(format!("read {}: {error}", path.display()));
+        }
+        Err(error) => {
+            return MappingRead::Invalid(format!("read {}: {error}", path.display()));
+        }
+    };
+    if !meta.is_file() {
+        return MappingRead::Invalid(format!("{} is not a file", path.display()));
+    }
+    if meta.len() > MAX_MAPPING_BYTES {
+        return MappingRead::Invalid(format!(
+            "{} is {} bytes; a feature map is at most {MAX_MAPPING_BYTES}",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return MappingRead::Invalid(format!("read {}: {error}", path.display()));
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            return MappingRead::Invalid(format!("parse {}: {error}", path.display()));
+        }
+    };
+    match parse_mapping(&value, mission_id) {
+        Ok(specs) => MappingRead::Loaded(specs),
+        Err(error) => MappingRead::Invalid(error),
+    }
+}
+
+/// The capability of every objective when the mission names no mapping:
+/// each backlog objective is its own capability, with its native source.
+pub(super) fn fallback_specs(mission: &Value) -> Vec<Spec> {
+    let mission_id = mission["id"].as_i64().unwrap_or_default();
+    mission["objectives"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|objective| {
+            let number = u32::try_from(objective["id"].as_u64()?).ok()?;
+            let title = objective["title"]
+                .as_str()
+                .filter(|title| !title.trim().is_empty())
+                .map_or_else(|| format!("Objective {number}"), str::to_string);
+            Some(Spec {
+                id: format!("objective-{number:03}"),
+                title: title.clone(),
+                summary: None,
+                parent: None,
+                kind: "capability".to_string(),
+                tags: Vec::new(),
+                files: Vec::new(),
+                relations: Vec::new(),
+                objectives: vec![number],
+                sources: vec![Source {
+                    kind: "objective".to_string(),
+                    reference: format!("objective:{mission_id}/{number:03}"),
+                    url: None,
+                    title: Some(title),
+                    native: Some(Native::Objective {
+                        mission: mission_id,
+                        objective: number,
+                    }),
+                }],
+            })
+        })
+        .collect()
+}
