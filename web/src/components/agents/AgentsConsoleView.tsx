@@ -303,6 +303,13 @@ export function AgentsConsoleView({
   // time its turn comes. The snapshot held goes with the selection it was
   // fetched in: a request sent after coming back to a terminal waits for that
   // terminal's screen, as the render does, and binds to nothing older.
+  //
+  // Every request for the selected terminal is made in one selection, and its
+  // answer is shown in that selection only: each reads this counter when it
+  // starts and drops its answer, taken or failed, if the counter has moved.
+  // The address alone cannot tell: after t1 -> t2 -> t1 it is t1 again, and
+  // an answer from the first t1 would land in a selection that never asked
+  // for it.
   const selectionEpochRef = useRef(0);
   useLayoutEffect(
     () => () => {
@@ -494,9 +501,16 @@ export function AgentsConsoleView({
   const refreshSnapshotOnce = useCallback(
     async (address: string, bypassEtag: boolean, signal: AbortSignal) => {
       const seq = ++snapshotFetchSeqRef.current;
+      const epoch = selectionEpochRef.current;
       const res = await fetchGlobalAgentSnapshot(address, signal, bypassEtag);
-      if (signal.aborted || selectedRef.current !== address) return res;
-      if (isStaleSnapshotFetch(latestSnapshotRef.current, address, seq)) {
+      // Neither a screen nor a failure lands outside the selection that
+      // fetched it, or behind a screen fetched later in that selection.
+      if (
+        signal.aborted ||
+        selectionEpochRef.current !== epoch ||
+        selectedRef.current !== address ||
+        isStaleSnapshotFetch(latestSnapshotRef.current, address, seq)
+      ) {
         return res;
       }
       if (res.ok) {
@@ -560,13 +574,20 @@ export function AgentsConsoleView({
         forceFull || eventsCursorRef.current.address !== address
           ? null
           : eventsCursorRef.current.key;
+      const epoch = selectionEpochRef.current;
       const res = await fetchGlobalAgentEvents(address, {
         limit: DEFAULT_AGENT_EVENTS_LIMIT,
         afterKey: requestedAfterKey,
         bypassEtag: forceFull,
         signal,
       });
-      if (signal.aborted || selectedRef.current !== address) return res;
+      if (
+        signal.aborted ||
+        selectionEpochRef.current !== epoch ||
+        selectedRef.current !== address
+      ) {
+        return res;
+      }
       if (res.ok) {
         const nextCursorKey =
           res.data.latest_key !== null
@@ -605,13 +626,20 @@ export function AgentsConsoleView({
       bypassEtag: boolean,
       signal: AbortSignal,
     ) => {
+      const epoch = selectionEpochRef.current;
       const res = await fetchGlobalAgentQueue(address, {
         all: includeClosed,
         limit: DEFAULT_QUEUE_LIST_LIMIT,
         bypassEtag,
         signal,
       });
-      if (signal.aborted || selectedRef.current !== address) return res;
+      if (
+        signal.aborted ||
+        selectionEpochRef.current !== epoch ||
+        selectedRef.current !== address
+      ) {
+        return res;
+      }
       if (res.ok) {
         setQueueNowMs(Date.now());
         setQueueState((curr) =>
@@ -884,6 +912,7 @@ export function AgentsConsoleView({
             : curr,
         );
       setActionState({ kind: "submitting", address: targetAddress, action });
+      const epoch = selectionEpochRef.current;
       let res: Awaited<ReturnType<typeof postGlobalAgentAction>>;
       try {
         res = await postGlobalAgentAction(targetAddress, action);
@@ -903,7 +932,7 @@ export function AgentsConsoleView({
       // gone. Its guard binds nothing until a fetch that starts from here on
       // lands, whether or not this action's own reload is the one.
       markAnswered(targetAddress);
-      if (selectedRef.current !== targetAddress) {
+      if (selectionEpochRef.current !== epoch) {
         settleUnshown({ kind: "idle" });
         return res.ok;
       }
@@ -942,6 +971,7 @@ export function AgentsConsoleView({
   const refreshAfterAction = useCallback(
     async (targetAddress: string): Promise<boolean> => {
       if (selectedRef.current !== targetAddress) return false;
+      const epoch = selectionEpochRef.current;
       const refreshCtrl = new AbortController();
       void refreshEventsOnce(targetAddress, false, refreshCtrl.signal).catch(
         () => undefined,
@@ -954,6 +984,7 @@ export function AgentsConsoleView({
         );
         return res.ok;
       } catch {
+        if (selectionEpochRef.current !== epoch) return false;
         setActionState((curr) =>
           reduceAction(curr, {
             type: "conflict_snapshot_refresh_failed",
@@ -1333,6 +1364,32 @@ export function AgentsConsoleView({
     [refreshSnapshotOnce],
   );
 
+  /** A queue request that can deliver (a dispatch, a drain, a promote) got its
+   * answer; true when the selection it was sent in, `epoch`, is still on show
+   * and the answer is its to report.
+   *
+   * In any selection, an answer that may have reached the terminal leaves the
+   * snapshot held from before it, exactly as after a TuiAction. A selection
+   * that has ended reports nothing of the answer and so starts no reload; if
+   * its terminal is on show again, the screen read there is reloaded here. */
+  const deliveryAnswerIsShown = (
+    targetAddress: string,
+    epoch: number,
+    res: Parameters<typeof queueAnswerTouchedTerminal>[0],
+  ): boolean => {
+    const touched = queueAnswerTouchedTerminal(res);
+    if (touched) markAnswered(targetAddress);
+    if (selectionEpochRef.current === epoch) return true;
+    if (touched && selectedRef.current === targetAddress) {
+      void refreshSnapshotOnce(
+        targetAddress,
+        true,
+        new AbortController().signal,
+      ).catch(() => undefined);
+    }
+    return false;
+  };
+
   /** A queue request that was not sent. A stale guard goes on show as what it
    * is; any other refusal is the request's own failure. */
   const refuseQueueRequest = (
@@ -1377,11 +1434,9 @@ export function AgentsConsoleView({
         op: "dispatch",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
-    // A dispatch can deliver at once: its terminal's snapshot is then from
-    // before it, exactly as after a TuiAction.
-    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
-    if (selectedRef.current !== targetAddress) return;
+    if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       const { item, dispatched, replayed } = res.data;
       setQueueNowMs(Date.now());
@@ -1451,9 +1506,9 @@ export function AgentsConsoleView({
         op: "drain",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDrain(targetAddress, req);
-    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
-    if (selectedRef.current !== targetAddress) return;
+    if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       const { drained, reason, item } = res.data;
       setQueueNowMs(Date.now());
@@ -1504,12 +1559,13 @@ export function AgentsConsoleView({
         op: "edit",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await patchGlobalAgentQueueItem(
       targetAddress,
       id,
       editingDraftText,
     );
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       setEditingItemId(null);
       setEditingDraftText("");
@@ -1551,8 +1607,9 @@ export function AgentsConsoleView({
         op: "cancel",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await deleteGlobalAgentQueueItem(targetAddress, id);
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       if (editingItemId === id) {
         setEditingItemId(null);
@@ -1608,12 +1665,13 @@ export function AgentsConsoleView({
         op: "reorder",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueReorder(
       targetAddress,
       id,
       target.beforeId,
     );
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       setQueueState((curr) =>
         reduceAgentQueue(curr, {
@@ -1668,9 +1726,9 @@ export function AgentsConsoleView({
         op: "promote",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueuePromote(targetAddress, id, req);
-    if (queueAnswerTouchedTerminal(res)) markAnswered(targetAddress);
-    if (selectedRef.current !== targetAddress) return;
+    if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       setQueueNowMs(Date.now());
       setQueueState((curr) =>
@@ -1722,8 +1780,9 @@ export function AgentsConsoleView({
         op: "requeue",
       }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueRequeue(targetAddress, id);
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       setQueueState((curr) =>
         reduceAgentQueue(curr, {
@@ -1775,10 +1834,11 @@ export function AgentsConsoleView({
       item: null,
       error: null,
     });
+    const epoch = selectionEpochRef.current;
     const res = await fetchGlobalAgentQueueItem(targetAddress, id, {
       bypassEtag: true,
     });
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       setInspectedItem({
         address: targetAddress,
@@ -1802,8 +1862,9 @@ export function AgentsConsoleView({
     setEventsSyncState((curr) =>
       reduceEventsSync(curr, { type: "started", address: targetAddress }),
     );
+    const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentEventsSync(targetAddress, {});
-    if (selectedRef.current !== targetAddress) return;
+    if (selectionEpochRef.current !== epoch) return;
     if (res.ok) {
       setEventsSyncState((curr) =>
         reduceEventsSync(curr, {

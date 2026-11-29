@@ -1980,37 +1980,188 @@ test("directKeyFromEvent turns printable keys into key chords and never into tex
 const oneSpaced = (text: string) =>
   text.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
 
+/** One stretch of Rust source: `opaque` for a comment, a string or a char
+ * literal, whose text is not code, and code otherwise (an identifier, a
+ * number or a lifetime whole, anything else one character). */
+interface RustToken {
+  at: number;
+  /** The index behind the token. */
+  end: number;
+  opaque: boolean;
+}
+
+const RUST_IDENT_START = /[A-Za-z_]/;
+const RUST_IDENT_REST = /[A-Za-z0-9_]/y;
+
+/** The index behind the run of identifier characters that starts at `at`. */
+function rustIdentEnd(source: string, at: number): number {
+  let end = at;
+  for (RUST_IDENT_REST.lastIndex = end; RUST_IDENT_REST.test(source); RUST_IDENT_REST.lastIndex = end) end += 1;
+  return end;
+}
+
+/** `source` from `from` on, which is a place in code, as Rust's lexer divides
+ * it into code and what is not code:
+ *
+ * - `//` comments, to the end of the line;
+ * - `/* ... *\/` comments, which nest;
+ * - strings `"..."`, `b"..."`, `c"..."`, where `\` escapes the next character;
+ * - raw strings `r"..."`, `r#"..."#`, `br##"..."##`, `cr#"..."#`: closed only
+ *   by a `"` with as many `#` behind it as stand in front of the opening one,
+ *   and with no escapes;
+ * - char literals `'x'`, `'\n'`, `'\u{7d}'`, `b'x'`. A `'` that opens no
+ *   literal is a lifetime or a label (`'a`, `'static`, `'_`): code.
+ *
+ * `r#name` is a raw identifier: code. Anything that never ends, and any other
+ * identifier that runs into a quote (Rust reserves those prefixes), throws. */
+function* rustTokens(source: string, from: number): Generator<RustToken> {
+  const fail = (what: string, at: number) =>
+    new Error(`tui.rs: ${what} at offset ${at}: ${JSON.stringify(source.slice(at, at + 32))}`);
+  /** The index behind the string whose opening `"` is at `quote`. */
+  const stringEnd = (start: number, quote: number): number => {
+    for (let at = quote + 1; at < source.length; at += 1) {
+      if (source[at] === "\\") at += 1;
+      else if (source[at] === '"') return at + 1;
+    }
+    throw fail("unterminated string", start);
+  };
+  /** The same for a raw string with `hashes` `#` in front of its `"`. */
+  const rawStringEnd = (start: number, quote: number, hashes: number): number => {
+    const closer = `"${"#".repeat(hashes)}`;
+    const close = source.indexOf(closer, quote + 1);
+    if (close < 0) throw fail("unterminated raw string", start);
+    return close + closer.length;
+  };
+  /** The index behind the char literal whose `'` is at `quote`, or -1 when
+   * that `'` opens none. */
+  const charEnd = (start: number, quote: number): number => {
+    const first = source.codePointAt(quote + 1);
+    if (first === undefined || first === 0x0a) throw fail("unterminated char literal", start);
+    if (first === 0x5c) {
+      // An escape: the escaped character, then all up to the closing quote.
+      const close = source.indexOf("'", quote + 3);
+      const line = source.indexOf("\n", quote);
+      if (close < 0 || (line >= 0 && line < close)) throw fail("unterminated char literal", start);
+      return close + 1;
+    }
+    if (first === 0x27) throw fail("empty char literal", start);
+    const behind = quote + 1 + String.fromCodePoint(first).length;
+    return source[behind] === "'" ? behind + 1 : -1;
+  };
+
+  for (let at = from; at < source.length; ) {
+    let end: number;
+    let opaque = true;
+    if (source.startsWith("//", at)) {
+      const line = source.indexOf("\n", at);
+      end = line < 0 ? source.length : line;
+    } else if (source.startsWith("/*", at)) {
+      let depth = 0;
+      end = at;
+      do {
+        if (source.startsWith("/*", end)) {
+          depth += 1;
+          end += 2;
+        } else if (source.startsWith("*/", end)) {
+          depth -= 1;
+          end += 2;
+        } else {
+          end += 1;
+        }
+        if (end > source.length) throw fail("unterminated block comment", at);
+      } while (depth > 0);
+    } else if (source[at] === '"') {
+      end = stringEnd(at, at);
+    } else if (source[at] === "'") {
+      end = charEnd(at, at);
+      if (end < 0) {
+        if (!RUST_IDENT_START.test(source[at + 1])) throw fail("unreadable quote", at);
+        end = rustIdentEnd(source, at + 1);
+        opaque = false;
+      }
+    } else if (RUST_IDENT_START.test(source[at])) {
+      const word = source.slice(at, rustIdentEnd(source, at));
+      const behind = at + word.length;
+      const hashes = /^#*/.exec(source.slice(behind))![0].length;
+      const raw = word === "r" || word === "br" || word === "cr";
+      if (raw && source[behind + hashes] === '"') {
+        end = rawStringEnd(at, behind + hashes, hashes);
+      } else if (source[behind] === '"') {
+        if (word !== "b" && word !== "c") throw fail(`unknown string prefix ${word}`, at);
+        end = stringEnd(at, behind);
+      } else if (source[behind] === "'") {
+        if (word !== "b") throw fail(`unknown literal prefix ${word}`, at);
+        end = charEnd(at, behind);
+        if (end < 0) throw fail("unreadable byte literal", at);
+      } else {
+        end = behind;
+        opaque = false;
+      }
+    } else if (/[0-9]/.test(source[at])) {
+      // A number with its suffix (`0x1b`, `1u8`): never a string prefix.
+      end = rustIdentEnd(source, at);
+      opaque = false;
+    } else {
+      end = at + 1;
+      opaque = false;
+    }
+    yield { at, end, opaque };
+    at = end;
+  }
+}
+
 /** Where the block that opens with the `{` at `open` closes: the index of its
- * `}`, found by depth, or -1. A string, a char literal and a `//` comment are
- * stepped over whole: a brace inside one opens and closes nothing. */
+ * `}`, found by depth, or -1. Only a brace that is code opens or closes
+ * anything: one inside a comment, a string or a char literal, in any of the
+ * forms `rustTokens` names, does not. */
 function rustBlockEnd(source: string, open: number): number {
-  const opaque = /"(?:[^"\\]|\\.)*"|'(?:\\.|[^'\\])'|\/\/[^\n]*/y;
   let depth = 0;
-  for (let at = open; at < source.length; at += 1) {
-    opaque.lastIndex = at;
-    const stepped = opaque.exec(source);
-    if (stepped) {
-      at += stepped[0].length - 1;
-    } else if (source[at] === "{") {
+  for (const token of rustTokens(source, open)) {
+    if (token.opaque) continue;
+    if (source[token.at] === "{") {
       depth += 1;
-    } else if (source[at] === "}") {
+    } else if (source[token.at] === "}") {
       depth -= 1;
-      if (depth === 0) return at;
+      if (depth === 0) return token.at;
     }
   }
   return -1;
 }
 
-/** The body of the `fn` whose signature is `signature`, first found after
+/** Every place from `from` (a place in code) to `until` where `text` stands
+ * in `source` as code: an occurrence inside a comment or a string is not one. */
+function rustCodeOccurrences(source: string, text: string, from: number, until: number): number[] {
+  const opaque = [...rustTokens(source, from)].filter((token) => token.opaque);
+  const found: number[] = [];
+  for (let at = source.indexOf(text, from); at >= 0 && at < until; at = source.indexOf(text, at + 1)) {
+    if (!opaque.some((token) => token.at <= at && at < token.end)) found.push(at);
+  }
+  return found;
+}
+
+/** The body of the `fn` whose signature is `signature`, inside the block of
  * `owner` (an `impl X {` line; "" for a free function): everything between
  * the `{` that follows the signature and the `}` that closes it, the rest of
- * the opening line included. */
+ * the opening line included. `owner` stands in the file's code once and
+ * `signature` in its block once: a second one, or one that is only the text
+ * of a comment or a string, is never the function read. */
 function rustFnBody(source: string, owner: string, signature: string): string {
-  const from = source.indexOf(owner);
-  assert.ok(from >= 0, `tui.rs: ${owner} not found`);
-  const at = source.indexOf(signature, from);
-  assert.ok(at >= 0, `tui.rs: ${signature} not found`);
-  const open = at + signature.length + 1;
+  let from = 0;
+  let until = source.length;
+  if (owner !== "") {
+    const owners = rustCodeOccurrences(source, owner, 0, source.length);
+    assert.ok(owners.length === 1, `tui.rs: ${owner} stands ${owners.length} times, not once`);
+    assert.ok(owner.endsWith("{"));
+    from = owners[0] + owner.length - 1;
+    until = rustBlockEnd(source, from);
+    assert.ok(until > from, `tui.rs: ${owner} is not closed`);
+  }
+  const signatures = rustCodeOccurrences(source, signature, from, until);
+  assert.ok(
+    signatures.length === 1,
+    `tui.rs: ${signature} stands ${signatures.length} times in ${owner || "the file"}, not once`,
+  );
+  const open = signatures[0] + signature.length + 1;
   assert.ok(source.startsWith(" {", open - 1), `tui.rs: ${signature} has no body`);
   const close = rustBlockEnd(source, open);
   assert.ok(close > open, `tui.rs: ${signature} is not closed`);
@@ -2106,8 +2257,41 @@ function rustStringPatterns(pattern: string): string[] {
   return pattern.split(" | ").map((literal) => literal.slice(1, -1));
 }
 
-const RUST_CHAR = String.raw`'(?:\\.|[^'\\])'`;
-const rustChar = (literal: string) => (literal[1] === "\\" ? literal[2] : literal[1]);
+/** A char literal: one character, or `\` and what it escapes. Which escapes
+ * there are is `rustChar`'s to say. */
+const RUST_CHAR = String.raw`'(?:\\(?:'|[^'\n]+)|[^'\\\n])'`;
+
+const RUST_SIMPLE_ESCAPES = new Map([
+  ["0", "\u0000"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["\\", "\\"],
+  ["'", "'"],
+  ['"', '"'],
+]);
+
+/** The character a Rust char literal names, as rustc reads it: the character
+ * itself, `\0 \n \r \t \\ \' \"`, `\x` with two hex digits up to 7f, or
+ * `\u{...}` with one to six hex digits that name a Unicode scalar value. Any
+ * other escape throws: none is ever read as the character behind the `\`. */
+function rustChar(literal: string): string {
+  const unreadable = () => new Error(`tui.rs: unreadable char literal: ${literal}`);
+  if (!new RegExp(`^${RUST_CHAR}$`).test(literal)) throw unreadable();
+  const body = literal.slice(1, -1);
+  if (!body.startsWith("\\")) return body;
+  const escape = body.slice(1);
+  const simple = RUST_SIMPLE_ESCAPES.get(escape);
+  if (simple !== undefined) return simple;
+  const byte = /^x([0-7][0-9a-fA-F])$/.exec(escape);
+  if (byte) return String.fromCharCode(Number.parseInt(byte[1], 16));
+  const unicode = /^u\{([0-9a-fA-F]{1,6})\}$/.exec(escape);
+  if (unicode) {
+    const scalar = Number.parseInt(unicode[1], 16);
+    if (scalar <= 0x10ffff && !(scalar >= 0xd800 && scalar <= 0xdfff)) return String.fromCodePoint(scalar);
+  }
+  throw unreadable();
+}
 const charRange = (first: string, last: string) =>
   Array.from({ length: last.charCodeAt(0) - first.charCodeAt(0) + 1 }, (_, i) =>
     String.fromCharCode(first.charCodeAt(0) + i),
@@ -2319,6 +2503,7 @@ function keyChordDrift(tui: string): string[] {
   // Every key token either side knows, and the near misses around them.
   const keyTokens = new Set([
     ...PRINTABLE_ASCII,
+    ...grammar.keyChars,
     ...SUPPORTED_NAMED_KEYS.keys(),
     ...grammar.named.keys(),
     ...grammar.functionKeys.keys(),
@@ -2327,6 +2512,14 @@ function keyChordDrift(tui: string): string[] {
     ...["digit", "digita", "TAB", "Enter", "F5", "bs", "ins", "pgdown", "menu", "ab", "é", "字"],
   ]);
   for (const token of keyTokens) compare(token);
+  // A character spawn-core takes as a key is one the web sends as that key.
+  // Said of the character itself: `rustKeyChord` stands for `KeyChord::parse`,
+  // whose whitespace test is Rust's, not this file's `\s`.
+  for (const ch of grammar.keyChars) {
+    if (normalizeKeyChord(ch) !== ch) {
+      drift.push(`${JSON.stringify(ch)}: spawn-core's is_supported_key_char takes it, the web has no such key`);
+    }
+  }
 
   // Every modifier token either side knows, alone, doubled and combined.
   const modifierTokens = new Set([
@@ -2644,6 +2837,311 @@ test("the key chord drift check reads the line that opens a match or a function:
   refuses(
     edited(TAB_ARM, `            // } an arm that is gone\n${TAB_ARM}`),
     /^unreadable: tui\.rs: unreadable match arm: \/\/ \} an arm that is gone$/,
+  );
+
+  // Unedited, all of it reads clean: the refusals above are the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("the Rust reader tells code from comments, strings and char literals the way rustc does", () => {
+  /** The block that opens `source` closes with its last character. */
+  const closesAtItsEnd = (source: string) => {
+    assert.ok(source.startsWith("{") && source.endsWith("}"), source);
+    assert.equal(rustBlockEnd(source, 0), source.length - 1, source);
+  };
+  // A brace that is not code opens and closes nothing.
+  for (const notCode of [
+    "// } to the end of the line\n",
+    "/* } */",
+    "/* outer /* } */ } */",
+    "/* /* /* } */ } */ } */",
+    "/** } a doc comment */",
+    '"}"',
+    '"\\"}"',
+    '"\\\\" /* } */',
+    'b"}"',
+    'c"}"',
+    'r"}"',
+    'r"\\" /* } */',
+    'r#" " } "#',
+    'r#"}"#',
+    'r##" "# } "##',
+    'br#" " } "#',
+    'cr#" " } "#',
+    'let _ = r#" " } "#;',
+    "'}'",
+    "b'}'",
+    "'\\u{7d}'",
+    "'\\''; '}'",
+    "'\\\\'; '}'",
+    "'\"'; /* } */ '\"'",
+  ]) {
+    closesAtItsEnd(`{ ${notCode} }`);
+    closesAtItsEnd(`{ { ${notCode} } ${notCode} }`);
+    // The same text opens nothing either.
+    closesAtItsEnd(`{ ${notCode.replaceAll("}", "{")} }`);
+  }
+  // A lifetime or a label is code, not the start of a char literal: the brace
+  // behind it counts, and so does the one a quote further on.
+  closesAtItsEnd("{ fn first<'a>(x: &'a str) -> &'a str { x } }");
+  closesAtItsEnd("{ let x: &'static str = y; { } let z: Cow<'_, str> = w; }");
+  closesAtItsEnd("{ 'outer: loop { break 'outer; } }");
+  closesAtItsEnd("{ let a = ['{', '}']; if c == 'a' { } }");
+  assert.equal(rustBlockEnd("{ let x: &'a str = y; } '}'", 0), 22);
+  // A raw identifier and a number are code; neither is a string prefix.
+  closesAtItsEnd("{ let r#match = 0x1b; { } }");
+  closesAtItsEnd('{ let r = "}"; let br = r; { } }');
+  // A block that is closed ends there; one that is not has no end.
+  assert.equal(rustBlockEnd("{ { } } }", 0), 6);
+  assert.equal(rustBlockEnd("{ { }", 0), -1);
+
+  // What never ends is an error, never read to wherever a brace turns up.
+  for (const [source, why] of [
+    ["{ /* } }", /unterminated block comment/],
+    ["{ /* outer /* inner */ } }", /unterminated block comment/],
+    ['{ " } }', /unterminated string/],
+    ['{ r#" " } }', /unterminated raw string/],
+    ['{ r##" "# } }', /unterminated raw string/],
+    ["{ '\\u{7d} }\n}", /unterminated char literal/],
+    ["{ '' }", /empty char literal/],
+    ["{ ' ; }", /unreadable quote/],
+    ['{ f"}" }', /unknown string prefix f/],
+    ["{ x'}' }", /unknown literal prefix x/],
+    ["{ b'ab }", /unreadable byte literal/],
+  ] as const) {
+    assert.throws(() => rustBlockEnd(source, 0), why, source);
+  }
+
+  // Text that stands in a comment or a string is not found as code.
+  const twice = 'impl A {\n    /* fn f() { } */\n    const S: &str = "fn f() { }";\n    fn f() { }\n}\n';
+  assert.deepEqual(rustCodeOccurrences(twice, "fn f()", 0, twice.length), [twice.lastIndexOf("fn f()")]);
+  assert.equal(rustFnBody(twice, "impl A {", "fn f()"), " ");
+
+  // All of tui.rs reads to its end, and its braces are balanced.
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+  let depth = 0;
+  let opaque = 0;
+  for (const token of rustTokens(tui, 0)) {
+    if (token.opaque) opaque += 1;
+    else if (tui[token.at] === "{") depth += 1;
+    else if (tui[token.at] === "}") depth -= 1;
+    assert.ok(depth >= 0, `tui.rs: a block closes at offset ${token.at} that was never opened`);
+  }
+  assert.equal(depth, 0);
+  assert.ok(opaque > 1_000, "its comments and strings were seen as such");
+});
+
+test("a Rust char literal is read as the character rustc reads, and an unknown escape is an error", () => {
+  for (const [literal, char] of [
+    ["'a'", "a"],
+    ["'0'", "0"],
+    ["' '", " "],
+    ["'\"'", '"'],
+    ["'\\0'", "\u0000"],
+    ["'\\n'", "\n"],
+    ["'\\r'", "\r"],
+    ["'\\t'", "\t"],
+    ["'\\\\'", "\\"],
+    ["'\\''", "'"],
+    ["'\\\"'", '"'],
+    ["'\\x00'", "\u0000"],
+    ["'\\x1b'", "\u001b"],
+    ["'\\x1B'", "\u001b"],
+    ["'\\x41'", "A"],
+    ["'\\x7f'", "\u007f"],
+    ["'\\u{0}'", "\u0000"],
+    ["'\\u{0000}'", "\u0000"],
+    ["'\\u{41}'", "A"],
+    ["'\\u{e9}'", "é"],
+    ["'\\u{FEFF}'", "\ufeff"],
+    ["'\\u{1F680}'", "🚀"],
+    ["'\\u{10ffff}'", "\u{10ffff}"],
+    ["'\\u{00d7ff}'", "\ud7ff"],
+  ] as const) {
+    assert.equal(rustChar(literal), char, literal);
+  }
+  // `\0` is NUL and nothing else: never the digit behind the backslash.
+  assert.notEqual(rustChar("'\\0'"), "0");
+  for (const literal of [
+    "'\\q'",
+    "'\\a'",
+    "'\\e'",
+    "'\\1'",
+    "'\\01'",
+    "'\\00'",
+    "'\\N'",
+    "'\\x'",
+    "'\\x1'",
+    "'\\x1g'",
+    "'\\x80'",
+    "'\\xff'",
+    "'\\x001'",
+    "'\\u'",
+    "'\\u0041'",
+    "'\\u{}'",
+    "'\\u{g}'",
+    "'\\u{1234567}'",
+    "'\\u{110000}'",
+    "'\\u{d800}'",
+    "'\\u{DFFF}'",
+    "'\\u{1_F680}'",
+    "'\\u{41'",
+    "'\\'",
+    "''",
+    "'ab'",
+    "a",
+  ]) {
+    assert.throws(() => rustChar(literal), /^Error: tui\.rs: unreadable char literal: /, literal);
+  }
+});
+
+test("the key chord drift check fails for a key char spawn-core gains by an escape, whatever the escape", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  const LAST_KEY_CHARS = "'\\'' | ';' | '/'\n";
+  /** tui.rs with one more char literal in `is_supported_key_char`. */
+  const withKeyChar = (literal: string) => edited(LAST_KEY_CHARS, `'\\'' | ';' | '/' | ${literal}\n`);
+  assert.ok(withKeyChar("'\\0'").includes("| '/' | '\\0'\n        )\n}"), "the edit is in the function");
+
+  // NUL, by each of its spellings: spawn-core would take it, the web does not.
+  // Read as the digit behind the backslash it is `0`, a key both sides have,
+  // and nothing is reported (review R6).
+  for (const nul of ["'\\0'", "'\\x00'", "'\\u{0}'", "'\\u{0000}'"]) {
+    const drift = driftOf(withKeyChar(nul));
+    assert.ok(drift.includes('"\\u0000": web rejects, spawn-core accepts'), `${nul}: ${drift.join("\n")}`);
+    assert.ok(
+      drift.includes('"\\u0000": spawn-core\'s is_supported_key_char takes it, the web has no such key'),
+      `${nul}: ${drift.join("\n")}`,
+    );
+  }
+  // Escape, by both of its spellings.
+  for (const esc of ["'\\x1b'", "'\\u{1b}'"]) {
+    const drift = driftOf(withKeyChar(esc));
+    assert.ok(drift.includes('"\\u001b": web rejects, spawn-core accepts'), `${esc}: ${drift.join("\n")}`);
+  }
+  // A printable key the web refuses, spelled as an escape.
+  assert.ok(driftOf(withKeyChar("'\\x21'")).includes('"!": web rejects, spawn-core accepts'));
+  assert.ok(driftOf(withKeyChar("'\\u{21}'")).includes('"!": web rejects, spawn-core accepts'));
+  assert.ok(driftOf(withKeyChar("'\\\"'")).includes('"\\"": web rejects, spawn-core accepts'));
+  // A character `KeyChord::parse` refuses as whitespace, by Rust's test or by
+  // this file's: it is a key char all the same, and the web has none.
+  for (const [literal, char] of [
+    ["'\\n'", "\\n"],
+    ["'\\t'", "\\t"],
+    ["'\\u{feff}'", "\ufeff"],
+    ["'\\u{85}'", "\u0085"],
+  ]) {
+    const drift = driftOf(withKeyChar(literal));
+    assert.ok(
+      drift.includes(`"${char}": spawn-core's is_supported_key_char takes it, the web has no such key`),
+      `${literal}: ${drift.join("\n")}`,
+    );
+  }
+  // A range that ends in an escape is read to its end.
+  assert.ok(
+    driftOf(withKeyChar("'\\x21'..='\\x23'")).includes('"#": web rejects, spawn-core accepts'),
+  );
+
+  // An escape that is none, or one out of range: refused, not read as the
+  // character behind the backslash (`q`, `a` and `1` are keys both sides have).
+  for (const literal of ["'\\q'", "'\\a'", "'\\1'", "'\\x80'", "'\\x1'", "'\\u{110000}'", "'\\u{d800}'", "'\\u{}'"]) {
+    refuses(withKeyChar(literal), /^unreadable: tui\.rs: unreadable char literal: '\\/);
+  }
+  // The same in the arm that builds a key from an escape.
+  const BACKSLASH_ARM = "\"backslash\" => Ok(Self::Char(KeyChar('\\\\'))),";
+  assert.deepEqual(
+    driftOf(edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\x5c'))),")),
+    [],
+    "the same key by another spelling is no drift",
+  );
+  assert.ok(
+    driftOf(edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\0'))),")).includes(
+      '"backslash": web sends "\\\\", a different key to spawn-core',
+    ),
+  );
+  refuses(
+    edited(BACKSLASH_ARM, "\"backslash\" => Ok(Self::Char(KeyChar('\\q'))),"),
+    /^unreadable: tui\.rs: unreadable char literal: '\\q'$/,
+  );
+
+  // Unedited, all of it reads clean: what is reported above is the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
+});
+
+test("the key chord drift check reads a function to the brace Rust ends it at, past a brace in a comment or a raw string", () => {
+  const { tui, edited, inFrontOf, driftOf, refuses } = tuiUnderEdit();
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const MENU_ARM = '            "menu" => Ok(Self::Menu),\n';
+  const FROM_TOKEN = "    fn from_token(token: &str) -> Result<Self, String> {\n";
+  const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
+  const KEY_CHARS_END = "'\\'' | ';' | '/'\n        )\n";
+  const INJECTED = ["/* } */", "/* outer /* } */ } */", 'let _ = r#" " } "#;'];
+  const literally = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+  for (const injected of INJECTED) {
+    // In the impl, in front of the function: Rust reads on, and so does the
+    // reader. The function is read whole, and a key it gains behind the brace
+    // is reported as that key.
+    const item = injected.startsWith("let") ? `fn probe() { ${injected} }` : injected;
+    const inImpl = inFrontOf(FROM_TOKEN, `    ${item}\n`);
+    assert.deepEqual(driftOf(inImpl), [], injected);
+    assert.deepEqual(
+      driftOf(edited(TAB_ARM, `${TAB_ARM}${MENU_ARM}`, inImpl)),
+      ['"menu": web rejects, spawn-core accepts'],
+      injected,
+    );
+
+    // In the function, in front of a key it gains. A reader that took the
+    // brace for code would end the function there and never see the key. It
+    // is read to its real end: the refusal names the injected line whole,
+    // because a statement or a comment there is not code this test knows.
+    if (injected.startsWith("let")) {
+      const source = edited(TAB_ARM, `${TAB_ARM}${MENU_ARM}`, inFrontOf(FROM_TOKEN_MATCH, `        ${injected}\n`));
+      refuses(
+        source,
+        new RegExp(
+          `^unreadable: tui\\.rs: KeyCode::from_token before its match is not the code this test reads: .*${literally(injected)}$`,
+        ),
+      );
+    } else {
+      const source = edited(TAB_ARM, `${TAB_ARM}            ${injected}\n${MENU_ARM}`);
+      refuses(source, new RegExp(`^unreadable: tui\\.rs: unreadable match arm: ${literally(injected)}$`));
+    }
+    // The same in the one-expression function, in front of a key char it gains.
+    refuses(
+      edited(KEY_CHARS_END, `${KEY_CHARS_END}        ${injected.startsWith("let") ? '/* r#" " } "# */' : injected}\n        || matches!(ch, '!')\n`),
+      new RegExp(
+        `^unreadable: tui\\.rs: unreadable key char test: +${literally(injected.startsWith("let") ? '/* r#" " } "# */' : injected)} \\|\\| matches!\\(ch, '!'\\)$`,
+      ),
+    );
+  }
+
+  // A raw string in an arm, where the old reader saw a string end at the
+  // first quote: the arm is not one this test knows, and is named whole.
+  refuses(
+    edited(TAB_ARM, `            "tab" => { let _ = r#" " } "#; Ok(Self::Tab) }\n${MENU_ARM}`),
+    /^unreadable: tui\.rs: unreadable key arm: "tab" => \{ let _ = r#" " \} "#; Ok\(Self::Tab\) \}$/,
+  );
+
+  // A copy of a function in a comment or a string is not the function: the
+  // one rustc compiles is read, and what it gains is reported.
+  const FROM_TOKEN_END = '            _ => Err(format!("unsupported VT key {token:?}")),\n        }\n    }\n';
+  const realFn = tui.slice(tui.indexOf(FROM_TOKEN), tui.indexOf(FROM_TOKEN_END) + FROM_TOKEN_END.length);
+  assert.ok(realFn.startsWith(FROM_TOKEN) && realFn.includes(TAB_ARM) && realFn.endsWith(FROM_TOKEN_END));
+  const gained = tui.replace(TAB_ARM, `${TAB_ARM}${MENU_ARM}`);
+  for (const decoy of [`    /*\n${realFn}    */\n`, `    const DECOY: &str = r#"\n${realFn}"#;\n`]) {
+    const source = gained.replace(FROM_TOKEN, `${decoy}${FROM_TOKEN}`);
+    assert.equal(source.split(FROM_TOKEN).length, 3, "the signature stands twice in the text");
+    assert.deepEqual(driftOf(source), ['"menu": web rejects, spawn-core accepts']);
+  }
+  // A second one in code is refused: which of the two Rust calls is not
+  // something a reader of the text can tell.
+  refuses(
+    gained.replace(FROM_TOKEN, `    #[cfg(any())]\n${realFn}${FROM_TOKEN}`),
+    /^unreadable: tui\.rs: fn from_token\(token: &str\) -> Result<Self, String> stands 2 times in impl KeyCode \{, not once$/,
+  );
+  refuses(
+    `${tui}\n#[cfg(any())]\nimpl KeyCode {\n${realFn}}\n`,
+    /^unreadable: tui\.rs: impl KeyCode \{ stands 2 times, not once$/,
   );
 
   // Unedited, all of it reads clean: the refusals above are the edits' doing.
@@ -3867,8 +4365,12 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   // A request with no answer leaves `submitting` and is rethrown to the caller.
   const post = view.slice(view.indexOf("const postAction ="), view.indexOf("const refreshAfterAction ="));
   assert.match(post, /\} catch \(cause\) \{[\s\S]*throw cause;\s*\}/);
-  // An answered action marks the held snapshot as older than itself.
-  assert.match(post, /markAnswered\(targetAddress\);\s*if \(selectedRef\.current !== targetAddress\)/);
+  // An answered action marks the held snapshot as older than itself, in
+  // whichever selection its answer arrives. The answer is shown only in the
+  // selection the action was sent in: the epoch read before the request, not
+  // the address, which is the same again after t1 -> t2 -> t1.
+  assert.match(post, /const epoch = selectionEpochRef\.current;[\s\S]*await postGlobalAgentAction\(targetAddress, action\);/);
+  assert.match(post, /markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current !== epoch\) \{\s*settleUnshown\(\{ kind: "idle" \}\);\s*return res\.ok;/);
   assert.match(
     view,
     /const markAnswered = useCallback\(\(address: string\) => \{\s*answeredSeqRef\.current\.set\(address, snapshotFetchSeqRef\.current\);/,
@@ -3885,12 +4387,38 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     assert.ok(sent > 0, handler);
     assert.match(
       body.slice(sent),
-      /^await [^;]+;\s*(?:\/\/[^\n]*\s*)*if \(queueAnswerTouchedTerminal\(res\)\) markAnswered\(targetAddress\);/,
+      /^await [^;]+;\s*if \(!deliveryAnswerIsShown\(targetAddress, epoch, res\)\) return;/,
       handler,
     );
+    assert.match(body.slice(0, sent), /const epoch = selectionEpochRef\.current;\s*const res = $/, handler);
     assert.match(body.slice(0, sent), /capabilitiesNow\((?:selectedAddress|targetAddress)\)/, handler);
     assert.ok(!/[^a-zA-Z]capabilities\.guarded/.test(body.slice(0, sent)), `${handler} reads no rendered guard`);
   }
+
+  // The mark comes first, whatever the selection; only then the question
+  // whether the selection that sent the request is still the one on show.
+  assert.match(
+    view,
+    /const touched = queueAnswerTouchedTerminal\(res\);\s*if \(touched\) markAnswered\(targetAddress\);\s*if \(selectionEpochRef\.current === epoch\) return true;/,
+  );
+
+  // No answer for a selected terminal is shown by its address alone. A screen,
+  // a queue or an event list lands in the selection that fetched it; every
+  // other request reads the epoch right before it is sent, and asks for it
+  // right after its answer.
+  for (const loader of ["refreshSnapshotOnce", "refreshEventsOnce", "refreshQueueOnce"]) {
+    const body = view.slice(view.indexOf(`const ${loader} = useCallback(`));
+    assert.match(
+      body.slice(0, body.indexOf("if (res.ok)")),
+      /const epoch = selectionEpochRef\.current;\s*const res = await fetchGlobalAgent[A-Za-z]+\([\s\S]*?\);\s*(?:\/\/[^\n]*\s*)*if \(\s*signal\.aborted \|\|\s*selectionEpochRef\.current !== epoch \|\|\s*selectedRef\.current !== address/,
+      loader,
+    );
+  }
+  const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), view.indexOf("const selectedDiscoveryStatus ="));
+  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
+  assert.equal(answered.length, 9, "dispatch, drain, edit, cancel, reorder, promote, requeue, inspect, events sync");
+  assert.equal(handlers.split("await ").length - 1, 9, "and those are all the requests the handlers make");
+  assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");
 
   // Notices have their own state, shown as a polite live region.
   assert.match(view, /\[directKeyNotice, setDirectKeyNotice\] = useState</);
