@@ -261,6 +261,8 @@ export function Drawer({
           width,
         )}
       >
+        {/* Only the title wrapper clips. The header bar itself must not, or it
+            would cut off the Close button's focus ring. */}
         <header className="flex min-h-14 shrink-0 items-center gap-2.5 border-b border-surface-border px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:gap-3 sm:px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden sm:gap-2.5">
             {header}
@@ -272,7 +274,10 @@ export function Drawer({
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring pointer-coarse:size-11"
+            className={cx(
+              "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+              FOCUS_RING,
+            )}
           >
             <X size={16} />
           </button>

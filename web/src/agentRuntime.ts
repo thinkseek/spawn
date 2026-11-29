@@ -4377,6 +4377,10 @@ export function buildSendKeysAction(params: {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Direct Keyboard: keydown -> guard-free input -> bounded FIFO -> TuiAction
+// ---------------------------------------------------------------------------
+
 export interface KeyboardEventLike {
   key: string;
   ctrlKey?: boolean;
@@ -4386,10 +4390,17 @@ export interface KeyboardEventLike {
   isComposing?: boolean;
 }
 
+/** One captured keystroke, not yet bound to a screen guard. Every action moves
+ * the guard, so a queued input is turned into a `TuiAction` only when it is
+ * sent, against the snapshot taken after the action before it. */
+export type DirectKeyInput =
+  | { kind: "send_text"; text: string }
+  | { kind: "send_key"; key: string }
+  | { kind: "interrupt" };
+
 const DIRECT_NAMED_KEY_MAP: Record<string, string> = {
   Enter: "enter",
   Tab: "tab",
-  Escape: "esc",
   Backspace: "backspace",
   Delete: "delete",
   Insert: "insert",
@@ -4413,14 +4424,44 @@ const MODIFIER_ONLY_KEYS = new Set([
   "ScrollLock",
 ]);
 
-/** Convert a keyboard event inside Direct Keyboard mode into a validated `TuiAction`. */
-export function keyEventToHerdrAction(
+/** Decide what one keydown inside the Direct Keyboard viewport means.
+ *
+ * `null` leaves the event to the browser, untouched: IME composition, Alt and
+ * Meta shortcuts, every Ctrl+Shift chord (DevTools, terminal-style copy and
+ * paste), Ctrl+V, Ctrl+C over a text selection, and Shift with any named key.
+ * A shifted named key is never forwarded as its unshifted self; Shift+Tab in
+ * particular stays the browser's so focus can always move back out.
+ * `exit` is Escape: it leaves Direct Keyboard instead of reaching the agent. */
+export function directKeyFromEvent(
   ev: KeyboardEventLike,
-  capabilities: ActionCapabilities,
-): { ok: true; action: TuiAction } | { ok: false; ignored?: boolean; message?: string } {
+  hasSelection = false,
+): DirectKeyInput | { kind: "exit" } | null {
   if (ev.isComposing || ev.metaKey || ev.altKey || MODIFIER_ONLY_KEYS.has(ev.key)) {
-    return { ok: false, ignored: true };
+    return null;
   }
+  if (ev.ctrlKey) {
+    if (ev.shiftKey) return null;
+    const lower = ev.key.toLowerCase();
+    if (lower === "v") return null;
+    if (lower === "c") return hasSelection ? null : { kind: "interrupt" };
+    const chord = normalizeKeyChord(`ctrl+${lower}`);
+    return chord ? { kind: "send_key", key: chord } : null;
+  }
+  if (ev.key === "Escape") return ev.shiftKey ? null : { kind: "exit" };
+  const named = DIRECT_NAMED_KEY_MAP[ev.key];
+  if (named) return ev.shiftKey ? null : { kind: "send_key", key: named };
+  // One code point, not one UTF-16 unit: "🚀" is a single key of length 2.
+  if (Array.from(ev.key).length === 1) return { kind: "send_text", text: ev.key };
+  return null;
+}
+
+/** Bind one Direct Keyboard input to the current screen: guarded when the
+ * snapshot is StyledVt, `when_unblocked` text on PlainTextOnly, where keys
+ * other than Enter fail closed. */
+export function directKeyToAction(
+  input: DirectKeyInput,
+  capabilities: ActionCapabilities,
+): { ok: true; action: TuiAction } | { ok: false; message: string } {
   if (!capabilities.canMutate) {
     return {
       ok: false,
@@ -4429,62 +4470,161 @@ export function keyEventToHerdrAction(
         (capabilities.terminalExited ? "终端已退出，不能发送按键" : "终端尚未就绪"),
     };
   }
-  if (ev.ctrlKey) {
-    const lower = ev.key.toLowerCase();
-    if (lower === "c") {
+  switch (input.kind) {
+    case "interrupt":
       return { ok: true, action: { action: "interrupt", timeout_ms: 5_000 } };
-    }
-    const chord = normalizeKeyChord(`ctrl+${lower}`);
-    if (!chord) return { ok: false, ignored: true };
-    return buildSendKeysAction({
-      keys: [chord],
-      useGuard: capabilities.guarded.allowed,
-      capabilities,
-    });
-  }
-  const named = DIRECT_NAMED_KEY_MAP[ev.key];
-  if (named) {
-    if (named === "enter" && !capabilities.selectionObservable) {
-      return {
-        ok: true,
-        action: {
-          action: "send_text",
-          text: "\n",
-          policy: { kind: "when_unblocked" },
-        },
-      };
-    }
-    return buildSendKeysAction({
-      keys: [named],
-      useGuard: capabilities.guarded.allowed,
-      capabilities,
-    });
-  }
-  if (ev.key === " ") {
-    if (capabilities.guarded.allowed) {
+    case "send_key":
+      if (input.key === "enter" && !capabilities.selectionObservable) {
+        return {
+          ok: true,
+          action: { action: "send_text", text: "\n", policy: { kind: "when_unblocked" } },
+        };
+      }
       return buildSendKeysAction({
-        keys: ["space"],
-        useGuard: true,
+        keys: [input.key],
+        useGuard: capabilities.guarded.allowed,
         capabilities,
       });
+    case "send_text":
+      return buildSendTextAction({
+        text: input.text,
+        mode: capabilities.guarded.allowed ? "only_if_guard" : "when_unblocked",
+        capabilities,
+      });
+  }
+}
+
+/** Most inputs that may wait behind the request in flight. */
+export const DIRECT_KEY_QUEUE_MAX = 64;
+
+/** Mirrors `MAX_INPUT_TEXT` in `crates/spawn-cli/src/serve.rs`: one coalesced
+ * `send_text` never grows past what the server accepts. */
+export const DIRECT_KEY_TEXT_MAX_BYTES = 8 * 1024;
+
+/** Typed-ahead inputs for one terminal, oldest first. */
+export interface DirectKeyQueue {
+  /** The terminal `pending` was typed for; no other terminal ever receives it. */
+  readonly address: string | null;
+  /** Bumped by every reset, so a drain that was awaiting a request can tell
+   * that what it was draining is gone. */
+  readonly generation: number;
+  readonly pending: readonly DirectKeyInput[];
+}
+
+export const EMPTY_DIRECT_KEY_QUEUE: DirectKeyQueue = {
+  address: null,
+  generation: 0,
+  pending: [],
+};
+
+/** Drop every pending input: the agent changed, Direct Keyboard went off, the
+ * view unmounted, or an input failed and what was typed after it is void. */
+export function resetDirectKeyQueue(queue: DirectKeyQueue): DirectKeyQueue {
+  return { address: null, generation: queue.generation + 1, pending: [] };
+}
+
+/** Append one input typed for `address`. Text joins a `send_text` at the tail,
+ * so a typed word is one request; a key or an interrupt always starts a new
+ * entry, which keeps the order between text and keys exact. A full queue
+ * refuses the newest input and keeps what it already holds. */
+export function enqueueDirectKey(
+  queue: DirectKeyQueue,
+  address: string,
+  input: DirectKeyInput,
+): { queue: DirectKeyQueue; accepted: boolean } {
+  const base = queue.address === address ? queue : { ...resetDirectKeyQueue(queue), address };
+  const tail = base.pending[base.pending.length - 1];
+  if (input.kind === "send_text" && tail?.kind === "send_text") {
+    const text = tail.text + input.text;
+    if (UTF8_ENCODER.encode(text).length <= DIRECT_KEY_TEXT_MAX_BYTES) {
+      return {
+        queue: { ...base, pending: [...base.pending.slice(0, -1), { kind: "send_text", text }] },
+        accepted: true,
+      };
     }
-    return {
-      ok: true,
-      action: {
-        action: "send_text",
-        text: " ",
-        policy: { kind: "when_unblocked" },
-      },
+  }
+  if (base.pending.length >= DIRECT_KEY_QUEUE_MAX) return { queue: base, accepted: false };
+  return { queue: { ...base, pending: [...base.pending, input] }, accepted: true };
+}
+
+/** Take the oldest input, if the queue still belongs to the selected terminal;
+ * a queue typed for another terminal is reset instead of delivered. */
+export function takeDirectKey(
+  queue: DirectKeyQueue,
+  selectedAddress: string | null,
+): { queue: DirectKeyQueue; next: { address: string; input: DirectKeyInput } | null } {
+  if (queue.pending.length === 0) return { queue, next: null };
+  if (queue.address === null || queue.address !== selectedAddress) {
+    return { queue: resetDirectKeyQueue(queue), next: null };
+  }
+  const [input, ...rest] = queue.pending;
+  return { queue: { ...queue, pending: rest }, next: { address: queue.address, input } };
+}
+
+/** Why a drain gave up on what was still queued. */
+export type DirectKeyDrainStop =
+  /** The input cannot be sent to this screen (for example an arrow key on PlainTextOnly). */
+  | { kind: "refused"; message: string }
+  /** The server refused or failed the action; `post` has already shown why. */
+  | { kind: "send_failed" }
+  /** No snapshot after the action, so no guard to bind the next input to. */
+  | { kind: "refresh_failed" };
+
+export interface DirectKeyDrainPorts {
+  /** The live queue. Keydown handlers and resets replace `current` while the drain awaits. */
+  queue: { current: DirectKeyQueue };
+  selectedAddress(): string | null;
+  /** Capabilities of the snapshot on screen: what the operator saw when a burst began. */
+  renderedCapabilities(): ActionCapabilities;
+  /** Capabilities of a snapshot fetched after an action. */
+  capabilitiesOf(address: string, snapshot: TuiSnapshot): ActionCapabilities;
+  /** Send one action; true when the terminal took it. */
+  post(address: string, action: TuiAction): Promise<boolean>;
+  /** Fetch the screen the action left behind, or null. */
+  refresh(address: string): Promise<TuiSnapshot | null>;
+  /** The drain stopped early and dropped `dropped` inputs that were still waiting. */
+  stopped(address: string, stop: DirectKeyDrainStop, dropped: number): void;
+}
+
+/** Send the queue oldest first, one request at a time, until it is empty.
+ *
+ * The first input binds to the rendered snapshot; each later one binds to the
+ * snapshot fetched after the action before it, because that action moved the
+ * guard. Any failure drops the rest: keys typed after a key that did not land
+ * were typed for a screen that never came. A reset during a request (agent
+ * switch, toggle-off, unmount) is seen as a generation change; whatever the
+ * queue holds afterwards is a new burst. Run at most one drain per queue. */
+export async function drainDirectKeyQueue(ports: DirectKeyDrainPorts): Promise<void> {
+  let fresh: ActionCapabilities | null = null;
+  for (;;) {
+    const taken = takeDirectKey(ports.queue.current, ports.selectedAddress());
+    ports.queue.current = taken.queue;
+    if (!taken.next) return;
+    const { address, input } = taken.next;
+    const { generation } = taken.queue;
+    const superseded = () => ports.queue.current.generation !== generation;
+    const stop = (why: DirectKeyDrainStop) => {
+      const dropped = ports.queue.current.pending.length;
+      ports.queue.current = resetDirectKeyQueue(ports.queue.current);
+      ports.stopped(address, why, dropped);
     };
+
+    const built = directKeyToAction(input, fresh ?? ports.renderedCapabilities());
+    if (!built.ok) return stop({ kind: "refused", message: built.message });
+    const sent = await ports.post(address, built.action);
+    if (superseded()) {
+      fresh = null;
+      continue;
+    }
+    if (!sent) return stop({ kind: "send_failed" });
+    const snapshot = await ports.refresh(address);
+    if (superseded()) {
+      fresh = null;
+      continue;
+    }
+    if (!snapshot) return stop({ kind: "refresh_failed" });
+    fresh = ports.capabilitiesOf(address, snapshot);
   }
-  if (ev.key.length === 1) {
-    return buildSendTextAction({
-      text: ev.key,
-      mode: capabilities.guarded.allowed ? "only_if_guard" : "when_unblocked",
-      capabilities,
-    });
-  }
-  return { ok: false, ignored: true };
 }
 
 // ---------------------------------------------------------------------------
