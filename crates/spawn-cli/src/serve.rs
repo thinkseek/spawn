@@ -4526,45 +4526,23 @@ fn get_snapshot_safe(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StorageBackend {
     D6,
-    Git,
 }
 
 impl StorageBackend {
     const fn as_str(self) -> &'static str {
         match self {
             Self::D6 => "d6",
-            Self::Git => "git",
         }
     }
 }
 
 fn detect_storage_backend(has_d6_data: bool) -> (StorageBackend, String) {
-    let configured = env_value("SPAWN_WORKSPACE_BACKEND")
-        .or_else(|| env_value("SPAWN_STORAGE_BACKEND"))
-        .map(|value| value.trim().to_ascii_lowercase());
-    let root_kind = env_value("SPAWN_WORKSPACE_ROOT")
-        .map(|raw| spawn_host::canonical_root(Path::new(&raw)))
-        .and_then(|root| spawn_host::root_backend(&root).ok().flatten());
-    if has_d6_data {
-        return (
-            StorageBackend::D6,
-            "D6 persistent CAS Merkle tree and PostgreSQL ref ledger active.".to_string(),
-        );
-    }
-    if matches!(configured.as_deref(), Some("d6" | "cas"))
-        || (configured.as_deref() != Some("git")
-            && root_kind == Some(spawn_host::WorkspaceBackend::D6))
-    {
-        return (
-            StorageBackend::D6,
-            "D6 storage mode configured, but no D6 snapshots or refs have been recorded yet."
-                .to_string(),
-        );
-    }
-    (
-        StorageBackend::Git,
-        "Running in git workspace mode with no D6 CAS snapshots recorded. Run `spawn storage cutover --to d6` to enable D6 snapshot tracking.".to_string(),
-    )
+    let note = if has_d6_data {
+        "D6 persistent CAS Merkle tree and PostgreSQL ref ledger active."
+    } else {
+        "D6 storage mode active; no D6 snapshots or refs have been recorded yet."
+    };
+    (StorageBackend::D6, note.to_string())
 }
 
 fn shell_token(text: &str) -> String {
@@ -4835,22 +4813,22 @@ fn storage_tree_for_store(
 fn recovery_commands_for_snapshot(snap: &spawn_postgres::SnapshotRow) -> Vec<Value> {
     let short_id = short_snapshot_id(&snap.id);
     let proj_arg = shell_token(&snap.project);
+    let bundle_arg = shell_token(&format!("/tmp/spawn-verify-{short_id}.bundle"));
     let git_arg = shell_token(&snap.git_oid);
     let branch_arg = shell_token(&format!("recover/{short_id}"));
-    let rollback_reason = shell_token(&format!("time-machine rollback to {short_id}"));
     vec![
         json!({
-            "id": "verify_status",
-            "label": "Inspect D6 cutover status",
-            "description": "Read-only inspection of current D6/Git cutover phase, CAS directory, and ref state.",
-            "command": format!("spawn storage cutover --status --project {proj_arg} --json"),
+            "id": "inspect_source",
+            "label": "Inspect mission source",
+            "description": "Read-only inspection of the mission source and mirror state.",
+            "command": format!("spawn source show {proj_arg} --json"),
             "risk": "read_only",
         }),
         json!({
-            "id": "verify_parity",
-            "label": "Verify CAS parity",
-            "description": "Read-only parity check between D6 Merkle snapshots and the projected Git border.",
-            "command": format!("spawn storage cutover --verify --project {proj_arg} --json"),
+            "id": "verify_store",
+            "label": "Verify D6 workspace store",
+            "description": "Verify D6 CAS store, ref ledger, and .gc-fence via bundle roundtrip (run 'spawn storage reconcile --json' after PG restore; 'spawn storage gc --json' for CAS GC).",
+            "command": format!("spawn storage verify-bundle --bundle {bundle_arg} --project {proj_arg} --json"),
             "risk": "read_only",
         }),
         json!({
@@ -4866,13 +4844,6 @@ fn recovery_commands_for_snapshot(snap: &spawn_postgres::SnapshotRow) -> Vec<Val
             "description": "Non-destructive branch at this point-in-time snapshot to test or cherry-pick forward.",
             "command": format!("git checkout -b {branch_arg} {git_arg}"),
             "risk": "branch",
-        }),
-        json!({
-            "id": "rollback_git",
-            "label": "Rollback project to writable Git",
-            "description": "Retires live D6 refs while preserving append-only snapshot/ref audit history.",
-            "command": format!("spawn storage cutover --rollback git --project {proj_arg} --reason {rollback_reason}"),
-            "risk": "rollback",
         }),
     ]
 }
@@ -5016,7 +4987,7 @@ fn open_storage_store() -> Result<OptionalStore, String> {
 }
 
 /// Read-only `GET|HEAD /api/storage/tree[?project=<name>&limit=<N>]` answer
-/// with weak `ETag` validation (graceful empty response in `git` mode, empty ledger,
+/// with weak `ETag` validation (graceful empty response on empty ledger
 /// or when `SPAWN_DATABASE_URL` is unset).
 pub(in crate::serve) fn storage_tree_answer(query: &str) -> answers::Answer {
     let read = (|| -> Result<Value, String> {
@@ -11803,12 +11774,20 @@ mod tests {
             created_at_ms: 1000,
         };
         let cmds = super::recovery_commands_for_snapshot(&injected_snap);
-        assert_eq!(cmds.len(), 5);
+        assert_eq!(cmds.len(), 4);
         assert!(
             cmds[0]["command"]
                 .as_str()
                 .unwrap()
                 .contains("'proj'\"'\"'; rm -rf / #'")
+        );
+        assert!(
+            cmds[1]["command"]
+                .as_str()
+                .unwrap()
+                .contains("spawn storage verify-bundle --bundle '/tmp/spawn-verify-αβ'\"'\"'$(id);abc.bundle' --project 'proj'\"'\"'; rm -rf / #' --json"),
+            "{:?}",
+            cmds[1]
         );
         assert!(
             cmds[3]["command"]
@@ -12026,7 +12005,7 @@ mod tests {
         assert!(snap_s3["snapshot"].get("is_merge").is_none());
         assert_eq!(snap_s3["ancestors"].as_array().unwrap().len(), 2);
         assert_eq!(snap_s3["refs"][0]["name"], "main");
-        assert_eq!(snap_s3["recovery_commands"].as_array().unwrap().len(), 5);
+        assert_eq!(snap_s3["recovery_commands"].as_array().unwrap().len(), 4);
 
         let o0_lookup = super::parse_snapshot_lookup(&dag.o0).expect("parse o0");
         let snap_s0_by_oid = super::storage_snapshot_for_store(reader_store, &o0_lookup)
@@ -12108,7 +12087,7 @@ mod tests {
             assert_eq!(empty["refs"].as_array().unwrap().len(), 0);
             assert_eq!(empty["history"].as_array().unwrap().len(), 0);
             assert_eq!(empty["summary"]["total_snapshots"], 0);
-            assert_eq!(empty["summary"]["backend"], "git");
+            assert_eq!(empty["summary"]["backend"], "d6");
             assert!(
                 !empty["summary"]["mode_note"]
                     .as_str()

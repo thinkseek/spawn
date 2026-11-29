@@ -372,7 +372,7 @@ pub struct StorageD6Config {
     pub tmpfs_budget_mb: Option<u64>,
 }
 
-pub use super::workspace_backend::WorkspaceBackend;
+pub use spawn_host::WorkspaceBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1376,7 +1376,7 @@ fn resolve_storage_env(cfg: &SpawnConfig, entries: &mut BTreeMap<String, String>
         "SPAWN_WORKSPACE_BACKEND".to_string(),
         cfg.storage
             .workspace_backend
-            .unwrap_or(WorkspaceBackend::Auto)
+            .unwrap_or(WorkspaceBackend::D6)
             .name()
             .to_string(),
     );
@@ -2327,7 +2327,7 @@ auth = "local-open"
 # token = {{ from_file = "/etc/spawn/serve.token" }}
 
 [storage]
-workspace_backend = "auto"
+workspace_backend = "d6"
 canonical_mount = "/workspace"
 
 [terminal]
@@ -2517,7 +2517,7 @@ listen = "127.0.0.1:8787"
 auth = "local-open"
 
 [storage]
-workspace_backend = "auto"
+workspace_backend = "d6"
 canonical_mount = "/workspace"
 
 [terminal]

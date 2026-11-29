@@ -26,7 +26,7 @@ Spawn 在隔离的工作区中运行编码 agent（Claude Code，可选 agy）�
 | --- | --- |
 | 引擎 | `claude`（默认）与 `agy`，用 `SPAWN_ENGINES=claude,agy` 启用；由 start 动作或 `spawn task assign --engine` 选择 |
 | 沙箱 | 自身没有拒绝规则的引擎（agy）只在 `bwrap` 文件系统视图中运行（`SPAWN_ENGINE_VIEW=required`，默认）；`SPAWN_CLAUDE_SANDBOX=1` 让 Claude Code 也进入该视图 |
-| 工作区 | 后端：`git`（默认）、`d6`（按需启用 / 切换）、`auto`（见[存储后端](#存储后端)） |
+| 工作区 | 纯 Rust `d6`（`D6Workspace`：CAS Merkle 树、PG `RefLedger`、可选有界 `tmpfs` L1，见[存储后端](#存储后端)） |
 | Mission 与落地 | supervisor 规划并分派任务；`spawn integrate` 用 `scripts/rsi/gate.sh` 判定每个候选，以 compare-and-swap 推送落地 |
 | 任务分级 | 三级（`l1`/`l2`/`l3`）：任务路由到按难度分级的最便宜 preset，返工屡次不过时升级（[docs/agent-grading.md](./docs/agent-grading.md)） |
 | Feature Map | `spawn features` 让 `docs/feature-map/registry.json` 与代码保持同步；`check --deps enforce` 用 Rust/TypeScript/Python/Go 代码图核对声明的功能依赖 |
@@ -39,7 +39,7 @@ Spawn 在隔离的工作区中运行编码 agent（Claude Code，可选 agy）�
 | --- | --- | --- |
 | Rust | 1.95 | 编译（`rust-toolchain.toml`） |
 | PostgreSQL | 16+ | 事件日志、命令队列、视图 |
-| git | 2.43+（启动时检查） | 分支与工作区 |
+| git | 2.43+（启动时检查） | 门禁集成与 `.sources/` 裸仓库镜像 |
 | Claude Code | 当前版本 | 默认引擎 |
 | `agy`、`bwrap` | 可选 | 第二引擎及其沙箱 |
 
@@ -78,7 +78,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_ENGINES` | `claude` | 启用的引擎：`claude`、`agy` |
 | `SPAWN_AGY_MODEL` | 不设 | agy 的模型；不设时拒绝启动 agy |
 | `SPAWN_ENGINE_VIEW` | `required` | 沙箱策略：`required`、`container` 或 `off` |
-| `SPAWN_WORKSPACE_BACKEND` | `git` | `git`、`d6` 或 `auto` |
+| `SPAWN_WORKSPACE_BACKEND` | `d6` | 仅接受 `d6`（或未设/空串）；已退役值（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）fail-closed 拒绝 |
 | `SPAWN_HERDR_MODE` | `core` | 仅支持 `core`（同级内置 `spawn-hc`；`legacy` 已退役） |
 | `SPAWN_JUDGE_URL` | 不设 | 可选判定服务；不设时只用规则判定 |
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` 绑定地址 |
@@ -90,11 +90,9 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 
 | 后端 | 说明 |
 | --- | --- |
-| `git`（默认） | 每个分支一份 Git 工作副本 |
-| `d6` | 按需启用的内容寻址存储：SHA-256 对象、大文件 FastCDC 分块、Merkle 树、ref 存于 PostgreSQL、可选有界 `tmpfs` 层（`SPAWN_D6_TMPFS_ROOT`）（[docs/d6-cas-v1.md](./docs/d6-cas-v1.md)） |
-| `auto` | 遵循 `.spawn-workspace-backend` 或已有 `.d6/`、`.sources`/工作区（`d6` 或 `git`），干净根目录选择 `git` |
+| `d6`（默认且唯一） | 内容寻址存储：SHA-256 对象、大文件 FastCDC 分块、Merkle 树、ref 存于 PostgreSQL + `.gc-fence`、可选有界 `tmpfs` 层（`SPAWN_D6_TMPFS_ROOT`）及外部 Git 边界投影（[docs/d6-cas-v1.md](./docs/d6-cas-v1.md)） |
 
-工作区根目录会记录占用它的后端；不兼容的后端会被拒绝。可选项：`SPAWN_SHARED_BUILD_CACHES=1` 让各工作区共享 npm、pip、uv、Go、ccache、sccache 与 zig 缓存。
+工作区根目录在首次启动时写入 `<root>/.spawn-workspace-backend`（`d6`）；已退役的后端取值或标记（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）以及未标记的遗留根目录会 fail-closed 拒绝（[docs/upgrading.md](./docs/upgrading.md)）。可选项：`SPAWN_SHARED_BUILD_CACHES=1` 让各工作区共享 npm、pip、uv、Go、ccache、sccache 与 zig 缓存。
 
 ## 命令
 
@@ -108,7 +106,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | 查看 | `status`、`fleet`、`tail`、`alerts`、`alert`、`scorecard` |
 | Mission | `mission`、`task`（含 `task commits`、`task diff`、`task land`）、`resident`、`objective`、`verify` |
 | 分级与代码图 | `grade`、`features`、`prov` |
-| 节点与存储 | `node`、`backup`、`store`、`source`、`scratch`、`commit-map`、`mask` |
+| 节点与存储 | `node`、`storage`、`gc`、`backup`、`store`、`source`、`scratch`、`commit-map`、`mask` |
 
 节点发布：`scripts/fleet-build-manifest.sh` 打包 `spawn-node`（或完整 Spawn）构建并写出带 checksum 的 `release.manifest`；`scripts/fleet-sync-node.sh --manifest <file|url>` 把它拉到节点上：校验 checksum、替换二进制、重启 unit，健康检查失败时回滚。`spawn node list` 显示每个节点上报的版本与构建 SHA（`--json`：`node_version`、`build_sha`）。
 

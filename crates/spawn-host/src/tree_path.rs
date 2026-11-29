@@ -53,13 +53,6 @@ impl TreePath {
         OsString::from_vec(spec)
     }
 
-    /// `<tree>:<path>`, the object at this path of a tree or commit.
-    pub(crate) fn in_tree(&self, tree: &str) -> OsString {
-        let mut name = format!("{tree}:").into_bytes();
-        name.extend_from_slice(&self.0);
-        OsString::from_vec(name)
-    }
-
     /// The path's components, split at `/`.
     pub fn components(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
         self.0.split(|byte| *byte == b'/')
@@ -139,7 +132,6 @@ mod tests {
             path.pathspec("literal").as_bytes(),
             b":(literal)dir/bad\xffname\n"
         );
-        assert_eq!(path.in_tree("HEAD").as_bytes(), b"HEAD:dir/bad\xffname\n");
         assert!(path.is_safe());
         for unsafe_path in [
             "",

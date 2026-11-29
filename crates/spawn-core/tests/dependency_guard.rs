@@ -864,17 +864,23 @@ fn workspace_safe_crate_guard_covers_all_non_exempt_members() {
     );
 }
 
-const GUARDED_HOST_D6_CAS_MODULES: [&str; 6] = [
-    "crates/spawn-host/src/d6_workspace.rs",
-    "crates/spawn-host/src/d6_layer0.rs",
+const RETIRED_PURGE1_FILES: [&str; 8] = [
+    "crates/spawn-host/src/git.rs",
     "crates/spawn-host/src/d6_cutover.rs",
-    "crates/spawn-host/src/git_border.rs",
-    "crates/spawn-host/src/cas_merkle.rs",
-    "crates/spawn-host/src/merkle_merge.rs",
+    "crates/spawn-host/tests/d6_layer0_cutover.rs",
+    "crates/spawn-cli/src/storage_cutover.rs",
+    "crates/spawn-cli/tests/storage_cutover.rs",
+    "crates/spawn-cli/src/workspace_backend.rs",
+    "crates/spawn-cas/src/legacy.rs",
+    "docs/direct-d6-cutover-and-sunset.md",
 ];
 
-const BANNED_HOST_GIT_ITEMS: [&str; 3] = ["GitWorkspace", "SetAsidePlan", "CheckpointPaths"];
-const BANNED_CLI_GIT_ITEMS: [&str; 1] = ["GitWorkspace"];
+const BANNED_PURGE1_IDENTS: [&str; 4] = [
+    "GitWorkspace",
+    "d6_cutover",
+    "storage_cutover",
+    "ProjectCutover",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RustToken<'a> {
@@ -1017,50 +1023,65 @@ fn first_banned_ident(tokens: &[RustToken<'_>], banned: &[&'static str]) -> Opti
     })
 }
 
-fn host_d6_git_boundary_violation(src: &str) -> Option<&'static str> {
-    let tokens = rust_tokens(src);
-    first_banned_ident(&tokens, &BANNED_HOST_GIT_ITEMS).or_else(|| {
-        references_module_under_roots(&tokens, &["crate", "super"], "git")
-            .then_some("crate::git / super::git")
+fn declares_mod(tokens: &[RustToken<'_>], module: &str) -> bool {
+    tokens.windows(2).any(|w| {
+        matches!(
+            w,
+            [RustToken::Ident("mod"), RustToken::Ident(name)] if *name == module
+        )
     })
 }
 
-fn cli_prod_git_boundary_violation(src: &str) -> Option<&'static str> {
-    let prod = strip_cfg_test_blocks(src);
-    let tokens = rust_tokens(&prod);
-    first_banned_ident(&tokens, &BANNED_CLI_GIT_ITEMS).or_else(|| {
-        references_module_under_roots(&tokens, &["spawn_host"], "git").then_some("spawn_host::git")
-    })
+fn purge1_deletion_ratchet_violation(rel: &str, src: &str) -> Option<&'static str> {
+    let tokens = rust_tokens(src);
+    if let Some(hit) = first_banned_ident(&tokens, &BANNED_PURGE1_IDENTS) {
+        return Some(hit);
+    }
+    if references_module_under_roots(&tokens, &["spawn_host"], "git") {
+        return Some("spawn_host::git");
+    }
+    if rel.starts_with("crates/spawn-host/src/") && declares_mod(&tokens, "git") {
+        return Some("mod git");
+    }
+    if rel.starts_with("crates/spawn-host/")
+        && references_module_under_roots(&tokens, &["crate", "super"], "git")
+    {
+        return Some("crate::git / super::git");
+    }
+    None
 }
 
 #[test]
 fn git_module_boundary_ratchet_is_enforced() {
     let root = repo_root();
-    for rel in GUARDED_HOST_D6_CAS_MODULES {
+    assert!(
+        !root.join("crates/spawn-host/src/git").exists(),
+        "crates/spawn-host/src/git directory was permanently deleted in Purge-1 and must not be reintroduced"
+    );
+    for rel in RETIRED_PURGE1_FILES {
         let path = root.join(rel);
-        let text = fs::read_to_string(&path).expect("read guarded spawn-host module");
-        assert_eq!(
-            host_d6_git_boundary_violation(&text),
-            None,
-            "{rel} must stay isolated from git.rs items and crate::git / super::git imports"
+        assert!(
+            !path.exists(),
+            "{rel} was permanently deleted in Purge-1 and must not be reintroduced"
         );
     }
 
-    let cli_src = root.join("crates/spawn-cli/src");
-    let mut cli_files = Vec::new();
-    collect_rs_files(&cli_src, &mut cli_files);
-    cli_files.sort();
-    assert!(!cli_files.is_empty(), "expected crates/spawn-cli/src files");
-    for path in cli_files {
-        if is_test_only_src_file(&cli_src, &path) {
+    let crates_dir = root.join("crates");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&crates_dir, &mut rs_files);
+    rs_files.sort();
+    assert!(!rs_files.is_empty(), "expected .rs files under crates/");
+
+    for path in rs_files {
+        let rel = rel_path_unix(&root, &path);
+        if rel == "crates/spawn-core/tests/dependency_guard.rs" {
             continue;
         }
-        let text = fs::read_to_string(&path).expect("read spawn-cli src file");
-        let rel = rel_path_unix(&root, &path);
+        let text = fs::read_to_string(&path).expect("read crate .rs file");
         assert_eq!(
-            cli_prod_git_boundary_violation(&text),
+            purge1_deletion_ratchet_violation(&rel, &text),
             None,
-            "{rel} non-test code must stay isolated from spawn_host::git and GitWorkspace"
+            "{rel} must contain zero references to permanently removed legacy git/cutover items"
         );
     }
 }
@@ -1069,8 +1090,11 @@ fn git_module_boundary_ratchet_is_enforced() {
 fn git_module_boundary_ratchet_catches_bypasses_without_false_positives() {
     let host_bypasses = [
         ("use crate::GitWorkspace;", "GitWorkspace"),
-        ("use crate::SetAsidePlan;", "SetAsidePlan"),
-        ("use crate::CheckpointPaths;", "CheckpointPaths"),
+        (
+            "use crate::d6_cutover::reconcile_refs_journal;",
+            "d6_cutover",
+        ),
+        ("use crate::ProjectCutover;", "ProjectCutover"),
         ("use crate::git;", "crate::git / super::git"),
         ("use crate::git::GitWorkspace;", "GitWorkspace"),
         ("use crate::git::helper;", "crate::git / super::git"),
@@ -1082,27 +1106,39 @@ fn git_module_boundary_ratchet_catches_bypasses_without_false_positives() {
         ("use super::{foo, git};", "crate::git / super::git"),
         ("use super::super::git;", "crate::git / super::git"),
         ("use crate::r#git;", "crate::git / super::git"),
+        ("mod git;", "mod git"),
+        ("pub mod git;", "mod git"),
+        ("pub(crate) mod git;", "mod git"),
+        ("mod git { pub struct NewName; }", "mod git"),
+        ("pub mod r#git;", "mod git"),
+        (
+            "#[cfg(test)]\nmod tests { use super::git; }",
+            "crate::git / super::git",
+        ),
     ];
     for (sample, expected) in host_bypasses {
         assert_eq!(
-            host_d6_git_boundary_violation(sample),
+            purge1_deletion_ratchet_violation("crates/spawn-host/src/lib.rs", sample),
             Some(expected),
-            "expected guarded spawn-host check to reject: {sample}"
+            "expected spawn-host deletion ratchet to reject: {sample}"
         );
     }
 
     let host_allowed = [
+        "pub mod git_border;",
+        "pub mod git_process;",
+        "// mod git;\n",
         "use crate::git_process::git_command;",
         "use crate::git_border::{BorderRefTarget, GitBorderAdapter};",
         "use crate::{git_process::git_command, git_border::ImportReport};",
         "use crate::{git_process as git};",
-        "// use crate::git;\nlet cmd = git_command(\"git\");",
+        "// use crate::git;\n// GitWorkspace\nlet cmd = git_command(\"git\");",
     ];
     for sample in host_allowed {
         assert_eq!(
-            host_d6_git_boundary_violation(sample),
+            purge1_deletion_ratchet_violation("crates/spawn-host/src/lib.rs", sample),
             None,
-            "unexpected false positive in guarded spawn-host check for: {sample}"
+            "unexpected false positive in spawn-host deletion ratchet for: {sample}"
         );
     }
 
@@ -1117,12 +1153,23 @@ fn git_module_boundary_ratchet_catches_bypasses_without_false_positives() {
         ),
         ("use spawn_host::GitWorkspace;", "GitWorkspace"),
         ("fn f(w: GitWorkspace) { let _ = w; }", "GitWorkspace"),
+        ("mod storage_cutover;", "storage_cutover"),
+        ("use spawn_host::d6_cutover;", "d6_cutover"),
+        ("let _c = ProjectCutover::new();", "ProjectCutover"),
+        (
+            "#[cfg(test)]\nmod tests { use spawn_host::GitWorkspace; }",
+            "GitWorkspace",
+        ),
+        (
+            "#[cfg(test)]\nmod tests { use spawn_host::git; }",
+            "spawn_host::git",
+        ),
     ];
     for (sample, expected) in cli_bypasses {
         assert_eq!(
-            cli_prod_git_boundary_violation(sample),
+            purge1_deletion_ratchet_violation("crates/spawn-cli/src/lib.rs", sample),
             Some(expected),
-            "expected spawn-cli non-test check to reject: {sample}"
+            "expected crates deletion ratchet to reject: {sample}"
         );
     }
 
@@ -1130,15 +1177,15 @@ fn git_module_boundary_ratchet_catches_bypasses_without_false_positives() {
         "use spawn_host::git_command;",
         "use spawn_host::{git_command, test_git_command};",
         "use spawn_host::git_border::GitBorderAdapter;",
-        "let store = spawn_host::LocalWorkspaceStore::git(repo, root);",
+        "let store = spawn_host::LocalWorkspaceStore::d6(\"p\", root, opts);",
         "use crate::sources::git;",
-        "#[cfg(test)]\nmod tests { use spawn_host::GitWorkspace; use spawn_host::git; }",
+        "// storage_cutover GitWorkspace d6_cutover ProjectCutover spawn_host::git",
     ];
     for sample in cli_allowed {
         assert_eq!(
-            cli_prod_git_boundary_violation(sample),
+            purge1_deletion_ratchet_violation("crates/spawn-cli/src/lib.rs", sample),
             None,
-            "unexpected false positive in spawn-cli non-test check for: {sample}"
+            "unexpected false positive in crates deletion ratchet for: {sample}"
         );
     }
 }

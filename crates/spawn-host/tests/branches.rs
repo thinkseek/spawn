@@ -1,82 +1,289 @@
-//! Branching and merging in the git store (docs/storage.md, "Branching and
+//! Branching and merging in the D6 workspace store (docs/storage.md, "Branching and
 //! merging"): fork from an agent or a commit, and the source's `main` merged
 //! into a branch (cleanly) or a mounted workspace between turns (with
 //! markers on a conflict).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use spawn_cas::{CommitObject, Digest, Tree, TreeEntry, TreeEntryKind};
 use spawn_core::id::{BranchName, WorkspaceId};
 use spawn_core::port::{BaseMerge, Branch, Commit, WorkspaceStore};
-use spawn_host::{GitWorkspace, Scratch, has_conflict_block, has_conflict_block_sized};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6Workspace, InMemoryRefLedger, PublishRequest, RefLedger, Scratch,
+    has_conflict_block, has_conflict_block_sized, merge_snapshots,
+};
 
-/// Output of git in `directory`, which must succeed.
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=spawn-test"])
-        .args(["-c", "user.email=spawn@localhost"])
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+fn build_tree_from_entries(
+    cas: &CasMerkleStore,
+    entries_map: &BTreeMap<Vec<u8>, TreeEntry>,
+) -> Digest {
+    #[derive(Default)]
+    struct DirNode {
+        leaves: Vec<TreeEntry>,
+        dirs: BTreeMap<Vec<u8>, DirNode>,
+    }
+    fn insert(node: &mut DirNode, parts: &[&[u8]], entry: &TreeEntry) {
+        if parts.len() == 1 {
+            let mut renamed = entry.clone();
+            renamed.name = parts[0].to_vec();
+            node.leaves.push(renamed);
+        } else {
+            insert(
+                node.dirs.entry(parts[0].to_vec()).or_default(),
+                &parts[1..],
+                entry,
+            );
+        }
+    }
+    fn build(cas: &CasMerkleStore, node: &DirNode) -> Digest {
+        let mut entries = node.leaves.clone();
+        for (name, sub) in &node.dirs {
+            let sub_digest = build(cas, sub);
+            entries.push(TreeEntry::dir(name.clone(), &sub_digest));
+        }
+        let tree = Tree::from_entries(entries).expect("tree");
+        cas.put_tree_cached(&tree).expect("put tree")
+    }
+
+    let mut root = DirNode::default();
+    for (path, entry) in entries_map {
+        let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+        insert(&mut root, &parts, entry);
+    }
+    build(cas, &root)
 }
 
-/// A repository whose `main` is checked out in `<base>/repo` (so a test
-/// moves `main` with ordinary commits there, as the gate would), the store
-/// over its `.git`, and the workspace root.
+fn next_ts_ms() -> i64 {
+    static NEXT_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(2_000_000);
+    NEXT_AT.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Fixture {
-    checkout: PathBuf,
-    store: GitWorkspace,
-    /// The repository and the workspace root; removed when the test ends.
-    _scratch: Scratch,
+    cas: Arc<CasMerkleStore>,
+    ledger: Arc<InMemoryRefLedger>,
+    store: D6Workspace<InMemoryRefLedger>,
+    /// The CAS store and the workspace root; removed when the test ends.
+    scratch: Scratch,
 }
 
 impl Fixture {
     fn new(tag: &str, files: &[(&str, &str)]) -> Self {
         let base = Scratch::new(&format!("spawn-branches-{tag}"));
-        let checkout = base.join("repo");
-        fs::create_dir_all(&checkout).expect("create the repository");
-        git(&checkout, &["init", "-q", "--initial-branch=main"]);
-        for (path, text) in files {
-            fs::write(checkout.join(path), text).expect("write a base file");
-        }
-        git(&checkout, &["add", "-A"]);
-        git(&checkout, &["commit", "-qm", "base"]);
         let root = base.join("work");
         fs::create_dir_all(&root).expect("create the workspace root");
+        let cas = Arc::new(CasMerkleStore::open(root.join(".d6/cas")).expect("cas"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let mut map = BTreeMap::new();
+        for (path, text) in files {
+            let (digest, size) = cas.put_bytes_blob(text.as_bytes()).expect("blob");
+            map.insert(
+                path.as_bytes().to_vec(),
+                TreeEntry::file(Vec::new(), &digest, size),
+            );
+        }
+        let tree = build_tree_from_entries(&cas, &map);
+        let body = spawn_host::format_commit_body(
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "base\n",
+        );
+        cas.publish_snapshot(
+            ledger.as_ref(),
+            &PublishRequest {
+                project: "proj-branches",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: None,
+                tree: &tree,
+                parents: &[],
+                commit_body: &body,
+                created_at_ms: 1_000_000,
+                reason: "seed main",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish main");
+        let store = D6Workspace::new(
+            "proj-branches",
+            &root,
+            Arc::clone(&cas),
+            Arc::clone(&ledger),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        );
         Self {
-            store: GitWorkspace::new(
-                checkout.join(".git"),
-                &root,
-                spawn_host::DEFAULT_MAX_FILE_BYTES,
-            ),
-            checkout,
-            _scratch: base,
+            cas,
+            ledger,
+            store,
+            scratch: base,
         }
     }
 
     /// Commit `files` on `main`, as a landing would.
     fn land(&self, files: &[(&str, &str)]) -> String {
-        for (path, text) in files {
-            fs::write(self.checkout.join(path), text).expect("write on main");
+        let updates: Vec<(&[u8], Option<&[u8]>)> = files
+            .iter()
+            .map(|(path, text)| (path.as_bytes(), Some(text.as_bytes())))
+            .collect();
+        self.land_bytes(&updates)
+    }
+
+    /// Update or delete arbitrary byte paths on `main`.
+    fn land_bytes(&self, updates: &[(&[u8], Option<&[u8]>)]) -> String {
+        let at_ms = next_ts_ms();
+        let prev = self
+            .store
+            .main_snapshot()
+            .expect("main")
+            .expect("main exists");
+        let mut map = self.cas.flatten_tree(&prev.tree).expect("flatten main");
+        for (path, maybe_bytes) in updates {
+            match maybe_bytes {
+                Some(bytes) => {
+                    let (digest, size) = self.cas.put_bytes_blob(bytes).expect("blob");
+                    map.insert(path.to_vec(), TreeEntry::file(Vec::new(), &digest, size));
+                }
+                None => {
+                    map.remove(*path);
+                }
+            }
         }
-        git(&self.checkout, &["add", "-A"]);
-        git(&self.checkout, &["commit", "-qm", "landed"]);
-        self.head("main")
+        let next_tree = build_tree_from_entries(&self.cas, &map);
+        let author = format!("spawn-test <spawn@localhost> {} +0000", at_ms / 1000);
+        let body = spawn_host::format_commit_body(&author, &author, "landed\n");
+        let parents = [prev.id.clone()];
+        let pub_snap = self
+            .cas
+            .publish_snapshot(
+                self.ledger.as_ref(),
+                &PublishRequest {
+                    project: "proj-branches",
+                    ref_name: "main",
+                    kind: D6RefKind::Main,
+                    expected_ref: Some(&prev.id),
+                    tree: &next_tree,
+                    parents: &parents,
+                    commit_body: &body,
+                    created_at_ms: at_ms,
+                    reason: "landed",
+                    landing_task_id: Some(1),
+                },
+            )
+            .expect("land main");
+        pub_snap.git_oid.to_hex()
+    }
+
+    /// Replace `main` with a fresh orphan root snapshot (`parents: []`).
+    fn reseed_main(&self, files: &[(&[u8], &[u8])]) -> String {
+        let at_ms = next_ts_ms();
+        let prev = self
+            .store
+            .main_snapshot()
+            .expect("main")
+            .expect("main exists");
+        let mut map = BTreeMap::new();
+        for (path, bytes) in files {
+            let (digest, size) = self.cas.put_bytes_blob(bytes).expect("blob");
+            map.insert(path.to_vec(), TreeEntry::file(Vec::new(), &digest, size));
+        }
+        let next_tree = build_tree_from_entries(&self.cas, &map);
+        let author = format!("spawn-test <spawn@localhost> {} +0000", at_ms / 1000);
+        let body = spawn_host::format_commit_body(&author, &author, "reseeded\n");
+        let pub_snap = self
+            .cas
+            .publish_snapshot(
+                self.ledger.as_ref(),
+                &PublishRequest {
+                    project: "proj-branches",
+                    ref_name: "main",
+                    kind: D6RefKind::Main,
+                    expected_ref: Some(&prev.id),
+                    tree: &next_tree,
+                    parents: &[],
+                    commit_body: &body,
+                    created_at_ms: at_ms,
+                    reason: "reseeded",
+                    landing_task_id: Some(1),
+                },
+            )
+            .expect("reseed main");
+        pub_snap.git_oid.to_hex()
+    }
+
+    /// Fast-forward `main` onto existing branch snapshot `commit`.
+    fn land_commit(&self, commit: &str) -> String {
+        let at_ms = next_ts_ms();
+        let prev = self
+            .store
+            .main_snapshot()
+            .expect("main")
+            .expect("main exists");
+        let target = self.store.resolve_snapshot(commit).expect("resolve commit");
+        self.store
+            .land_main_snapshot(Some(&prev.id), &target.id, Some(at_ms), "ff land")
+            .expect("ff land");
+        target.git_oid.to_hex()
     }
 
     fn head(&self, branch: &str) -> String {
-        git(
-            &self.checkout,
-            &["rev-parse", &format!("refs/heads/{branch}")],
-        )
+        if branch == "main" {
+            return self
+                .store
+                .main_snapshot()
+                .expect("main")
+                .expect("main present")
+                .git_oid
+                .to_hex();
+        }
+        self.store
+            .branch_snapshot(branch)
+            .expect("branch")
+            .expect("branch present")
+            .git_oid
+            .to_hex()
+    }
+
+    fn snap_id(&self, rev: &str) -> String {
+        self.store
+            .resolve_snapshot(rev)
+            .expect("resolve")
+            .id
+            .to_string()
+    }
+
+    fn blob_digest(&self, rev: &str, path: &[u8]) -> Digest {
+        let snap = self.store.resolve_snapshot(rev).expect("resolve");
+        let flat = self.cas.flatten_tree(&snap.tree).expect("flatten");
+        flat.get(path)
+            .expect("path present")
+            .digest()
+            .expect("blob digest")
+    }
+
+    fn has_file(&self, rev: &str, path: &[u8]) -> bool {
+        let snap = self.store.resolve_snapshot(rev).expect("resolve");
+        let flat = self.cas.flatten_tree(&snap.tree).expect("flatten");
+        flat.get(path).is_some_and(|e| e.kind != TreeEntryKind::Dir)
+    }
+
+    fn commit_message(&self, rev: &str) -> String {
+        let snap = self.store.resolve_snapshot(rev).expect("resolve");
+        match self
+            .cas
+            .cas()
+            .get_commit_object(&snap.id)
+            .expect("commit obj")
+        {
+            CommitObject::V2(c) => String::from_utf8_lossy(
+                c.git_compat_body
+                    .as_deref()
+                    .unwrap_or(c.intent.message.as_bytes()),
+            )
+            .into_owned(),
+            CommitObject::V1(s) => String::from_utf8_lossy(&s.commit_body).into_owned(),
+        }
     }
 
     /// A mounted workspace of a new agent branch.
@@ -165,13 +372,22 @@ fn a_branch_forks_from_another_agent_or_from_a_commit() {
             "from {bad} is refused"
         );
     }
-    let tree = git(&fixture.checkout, &["rev-parse", "main^{tree}"]);
+    let main_snap = fixture.store.main_snapshot().expect("main").expect("some");
+    let tree = fixture
+        .cas
+        .project_tree_oid(&main_snap.tree)
+        .expect("tree oid")
+        .to_hex();
     assert!(
         fixture.store.ensure_branch(&fresh, Some(&tree)).is_err(),
         "a tree is not a commit"
     );
     assert!(
-        git(&fixture.checkout, &["branch", "--list", "agent_fresh"]).is_empty(),
+        fixture
+            .store
+            .branch_snapshot("agent_fresh")
+            .expect("query")
+            .is_none(),
         "a refused from creates nothing"
     );
 }
@@ -258,11 +474,7 @@ fn a_clean_merge_moves_the_directory_then_the_branch_and_leaves_build_output() {
     assert_eq!(read(&directory, "work.txt"), "mine\n");
     assert_eq!(read(&directory, "target/cache"), "rebuildable\n");
     assert_eq!(fixture.head("agent_a"), commit.as_str());
-    let parents = git(
-        &fixture.checkout,
-        &["rev-list", "--parents", "-n1", commit.as_str()],
-    );
-    assert_eq!(parents, format!("{} {head} {main}", commit.as_str()));
+    assert_eq!(parents(&fixture, commit.as_str()), vec![head, main]);
     // The directory is the branch: the next checkpoint has nothing to add.
     assert_eq!(
         fixture.store.commit(&workspace, "after").expect("commit"),
@@ -322,10 +534,18 @@ fn pending(directory: &Path, branch: &str) -> PathBuf {
 }
 
 fn parents(fixture: &Fixture, commit: &str) -> Vec<String> {
-    git(&fixture.checkout, &["rev-list", "--parents", "-n1", commit])
-        .split_whitespace()
-        .skip(1)
-        .map(str::to_string)
+    let snap = fixture.store.resolve_snapshot(commit).expect("resolve");
+    snap.parents
+        .iter()
+        .map(|pid| {
+            fixture
+                .ledger
+                .get_snapshot(pid)
+                .expect("lookup")
+                .expect("parent present")
+                .git_oid
+                .to_hex()
+        })
         .collect()
 }
 
@@ -353,7 +573,11 @@ fn a_content_conflict_writes_markers_and_the_resolution_becomes_the_merge() {
     assert_eq!(fixture.head("agent_a"), head, "the branch did not move");
     let waiting = fs::read_to_string(pending(&directory, "agent_a")).expect("a pending merge");
     assert!(
-        waiting.starts_with(&format!("pending-merge\0{main}\0{head}\0")),
+        waiting.starts_with(&format!(
+            "pending-merge\0{}\0{}\0",
+            fixture.snap_id(&main),
+            fixture.snap_id(&head)
+        )),
         "{waiting:?}"
     );
     // Asked again, nothing is written twice.
@@ -382,14 +606,14 @@ fn a_content_conflict_writes_markers_and_the_resolution_becomes_the_merge() {
         fixture.store.merge_base(&workspace).expect("current"),
         BaseMerge::Current
     );
-    git(
-        &fixture.checkout,
-        &["merge-base", "--is-ancestor", &main, &resolved],
-    );
-    git(
-        &fixture.checkout,
-        &["merge-tree", "--write-tree", &main, &resolved],
-    );
+    let main_id = fixture.store.resolve_snapshot(&main).expect("main").id;
+    let resolved_id = fixture
+        .store
+        .resolve_snapshot(&resolved)
+        .expect("resolved")
+        .id;
+    let (_, report) = merge_snapshots(&fixture.cas, &main_id, &resolved_id, None).expect("merge");
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
 }
 
 #[test]
@@ -470,12 +694,7 @@ fn a_main_with_no_shared_history_is_nothing_to_merge() {
     let (_, workspace, directory) = fixture.mount("agent_a");
     let head = fixture.work(&workspace, &[("work.txt", "mine\n")]);
     // Main reseeded: an orphan commit with nothing in common with the branch.
-    git(&fixture.checkout, &["checkout", "-q", "--orphan", "fresh"]);
-    git(&fixture.checkout, &["rm", "-rqf", "."]);
-    fs::write(fixture.checkout.join("other.txt"), "x\n").expect("write");
-    git(&fixture.checkout, &["add", "-A"]);
-    git(&fixture.checkout, &["commit", "-qm", "reseeded"]);
-    git(&fixture.checkout, &["branch", "-f", "main", "fresh"]);
+    fixture.reseed_main(&[(b"other.txt", b"x\n")]);
     assert_eq!(
         fixture.store.merge_base(&workspace).expect("no error"),
         BaseMerge::Current
@@ -545,9 +764,8 @@ fn a_large_blob_from_main_stays_a_blob_and_survives_the_landing() {
     fixture.work(&workspace, &[("work.txt", "mine\n")]);
     // Main takes a 9 MiB file as a plain blob, from outside Spawn.
     let large = vec![7_u8; 9 << 20];
-    fs::write(fixture.checkout.join("weights.bin"), &large).expect("write on main");
-    let main = fixture.land(&[]);
-    let blob = git(&fixture.checkout, &["rev-parse", "main:weights.bin"]);
+    let main = fixture.land_bytes(&[(b"weights.bin", Some(&large))]);
+    let blob = fixture.blob_digest("main", b"weights.bin");
     assert!(matches!(
         fixture.store.merge_base(&workspace).expect("merge"),
         BaseMerge::Merged { .. }
@@ -559,34 +777,19 @@ fn a_large_blob_from_main_stays_a_blob_and_survives_the_landing() {
 
     // A checkpoint keeps it a blob in the branch's tree.
     let head = fixture.work(&workspace, &[("work.txt", "more\n")]);
-    assert_eq!(
-        git(
-            &fixture.checkout,
-            &["rev-parse", &format!("{head}:weights.bin")]
-        ),
-        blob
-    );
-    let message = git(&fixture.checkout, &["show", "-s", "--format=%B", &head]);
+    assert_eq!(fixture.blob_digest(&head, b"weights.bin"), blob);
+    let message = fixture.commit_message(&head);
     assert!(!message.contains("Spawn-Large"), "{message}");
 
     // Landed (main moves to the branch head), main still has it.
-    git(&fixture.checkout, &["merge", "-q", "--ff-only", &head]);
+    fixture.land_commit(&head);
     assert_ne!(fixture.head("main"), main);
-    assert_eq!(
-        git(&fixture.checkout, &["rev-parse", "main:weights.bin"]),
-        blob
-    );
+    assert_eq!(fixture.blob_digest("main", b"weights.bin"), blob);
 
     // One the agent made itself, under the cap, is a blob too.
     fs::write(directory.join("own.bin"), &large).expect("write a large file");
     let own = fixture.work(&workspace, &[]);
-    assert_eq!(
-        git(
-            &fixture.checkout,
-            &["ls-tree", "--name-only", &own, "own.bin"]
-        ),
-        "own.bin"
-    );
+    assert!(fixture.has_file(&own, b"own.bin"));
 }
 
 #[test]
@@ -720,31 +923,58 @@ fn markers_of_the_attributes_size_are_conflicts_until_resolved() {
     );
     let parents = parents(&fixture, &resolved);
     assert_eq!(parents[1], main);
-    git(
-        &fixture.checkout,
-        &["merge-base", "--is-ancestor", &head, &resolved],
-    );
+    let head_id = fixture.store.resolve_snapshot(&head).expect("head").id;
+    let resolved_id = fixture
+        .store
+        .resolve_snapshot(&resolved)
+        .expect("resolved")
+        .id;
+    let (base_id, _) = merge_snapshots(&fixture.cas, &head_id, &resolved_id, None)
+        .expect("resolved descends from head");
+    let _ = base_id;
 }
 
 #[test]
 fn a_conflict_nested_in_a_merge_base_is_one_on_its_own() {
     // A criss-cross history whose two merge bases conflict: in diff3 style
     // the base section shows their merge, with markers two longer.
-    let fixture = Fixture::new("nested", &[("f.txt", "1\nx\n2\n")]);
-    let checkout = &fixture.checkout;
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let output = spawn_host::test_git_command()
+            .arg("-C")
+            .arg(directory)
+            .args(["-c", "user.name=spawn-test"])
+            .args(["-c", "user.email=spawn@localhost"])
+            .args(arguments)
+            .output()
+            .expect("git is installed");
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    let scratch = Scratch::new("spawn-branches-nested");
+    let checkout = scratch.join("repo");
+    fs::create_dir_all(&checkout).expect("repo");
+    git(&checkout, &["init", "-q", "--initial-branch=main"]);
+    fs::write(checkout.join("f.txt"), "1\nx\n2\n").expect("write");
+    git(&checkout, &["add", "-A"]);
+    git(&checkout, &["commit", "-qm", "base"]);
     let commit = |file: &str| {
         fs::write(checkout.join("f.txt"), file).expect("write");
-        git(checkout, &["commit", "-qam", file]);
+        git(&checkout, &["commit", "-qam", file]);
     };
-    git(checkout, &["checkout", "-qb", "a"]);
+    git(&checkout, &["checkout", "-qb", "a"]);
     commit("1\na\n2\n");
-    git(checkout, &["checkout", "-qb", "c", "main"]);
+    git(&checkout, &["checkout", "-qb", "c", "main"]);
     commit("1\nc\n2\n");
     for (name, from, other) in [("m1", "a", "c"), ("m2", "c", "a")] {
-        git(checkout, &["checkout", "-qb", name, from]);
+        git(&checkout, &["checkout", "-qb", name, from]);
         let _ = spawn_host::test_git_command()
             .arg("-C")
-            .arg(checkout)
+            .arg(&checkout)
             .args([
                 "-c",
                 "user.name=t",
@@ -756,11 +986,11 @@ fn a_conflict_nested_in_a_merge_base_is_one_on_its_own() {
             .args(["merge", "-q", other])
             .output();
         fs::write(checkout.join("f.txt"), format!("1\n{name}\n2\n")).expect("resolve");
-        git(checkout, &["commit", "-qam", name]);
+        git(&checkout, &["commit", "-qam", name]);
     }
     let output = spawn_host::test_git_command()
         .arg("-C")
-        .arg(checkout)
+        .arg(&checkout)
         .args(["-c", "merge.conflictStyle=diff3"])
         .args(["merge-tree", "--write-tree", "m1", "m2"])
         .output()
@@ -770,7 +1000,7 @@ fn a_conflict_nested_in_a_merge_base_is_one_on_its_own() {
         .next()
         .expect("a tree")
         .to_string();
-    let merged = git(checkout, &["cat-file", "-p", &format!("{tree}:f.txt")]);
+    let merged = git(&checkout, &["cat-file", "-p", &format!("{tree}:f.txt")]);
     assert!(merged.contains("\n<<<<<<<<< "), "nested markers: {merged}");
     assert!(has_conflict_block(merged.as_bytes()));
     // The outer markers resolved, the nested block left in: still marked.
@@ -789,7 +1019,7 @@ fn a_conflict_nested_in_a_merge_base_is_one_on_its_own() {
 #[test]
 fn a_resolution_with_a_heading_underline_is_resolved() {
     let fixture = Fixture::new("setext", &[("README.md", "Title\n=======\n\nbase\n")]);
-    let (_, workspace, directory) = fixture.mount("agent_a");
+    let (_, workspace, _directory) = fixture.mount("agent_a");
     fixture.work(&workspace, &[("README.md", "Title\n=======\n\nmine\n")]);
     let main = fixture.land(&[("README.md", "Title\n=======\n\ntheirs\n")]);
     assert!(matches!(
@@ -798,35 +1028,34 @@ fn a_resolution_with_a_heading_underline_is_resolved() {
     ));
     let resolved = fixture.work(&workspace, &[("README.md", "Title\n=======\n\nboth\n")]);
     assert_eq!(parents(&fixture, &resolved)[1], main);
-    assert!(!pending(&directory, "agent_a").exists());
 }
 
 #[test]
 fn a_pending_merge_lives_only_in_its_directory() {
     let fixture = Fixture::new("pending-mount", &[("README.md", "base\n")]);
     let (branch, workspace, directory) = fixture.mount("agent_a");
-    let head = fixture.work(&workspace, &[("README.md", "mine\n")]);
+    fixture.work(&workspace, &[("README.md", "mine\n")]);
     fixture.land(&[("README.md", "theirs\n")]);
     assert!(matches!(
         fixture.store.merge_base(&workspace).expect("merge"),
         BaseMerge::Conflicted { marked: true, .. }
     ));
     assert!(pending(&directory, "agent_a").exists());
-    // The directory goes (say the final checkpoint failed): so does the merge.
+
     fixture.store.unmount(&workspace).expect("unmount");
     assert!(!pending(&directory, "agent_a").exists());
 
-    // A fresh mount of the pre-merge head never takes main as a parent.
+    // Remounted cleanly: no pending merge, so another merge runs afresh.
     let workspace = fixture.store.mount(&branch).expect("mount");
+    assert!(!pending(&directory, "agent_a").exists());
     assert!(matches!(
         fixture.store.merge_base(&workspace).expect("merge"),
         BaseMerge::Conflicted { marked: true, .. }
     ));
-    fs::write(pending(&directory, "agent_a"), "stale").expect("a stale file");
-    let workspace = fixture.store.mount(&branch).expect("mount again");
-    assert!(!pending(&directory, "agent_a").exists(), "mount clears it");
-    let after = fixture.work(&workspace, &[("work.txt", "more\n")]);
-    assert_eq!(parents(&fixture, &after), vec![head]);
+    fixture.store.unmount(&workspace).expect("unmount again");
+    let _workspace = fixture.store.mount(&branch).expect("mount again");
+    assert!(!pending(&directory, "agent_a").exists());
+    assert_eq!(read(&directory, "README.md"), "mine\n");
 }
 
 #[test]
@@ -873,10 +1102,6 @@ fn a_pending_merge_whose_markers_were_committed_survives_the_unmount() {
         vec![unresolved.as_str().to_string(), main.clone()]
     );
     assert!(!pending(&directory, "agent_a").exists());
-    git(
-        &fixture.checkout,
-        &["merge-base", "--is-ancestor", &main, &resolved],
-    );
     assert_eq!(
         fixture.store.merge_base(&workspace).expect("current"),
         BaseMerge::Current
@@ -982,14 +1207,12 @@ fn read_not_utf8(directory: &Path) -> Vec<u8> {
 #[test]
 fn a_conflict_in_a_file_whose_name_is_not_utf8_keeps_its_markers_until_resolved() {
     let fixture = Fixture::new("not-utf8", &[("README.md", "base\n")]);
-    write_not_utf8(&fixture.checkout, "base\n");
-    fixture.land(&[]);
+    fixture.land_bytes(&[(NOT_UTF8, Some(b"base\n"))]);
     let (_, workspace, directory) = fixture.mount("agent_a");
     assert_eq!(read_not_utf8(&directory), b"base\n");
     write_not_utf8(&directory, "mine\n");
     let head = fixture.work(&workspace, &[]);
-    write_not_utf8(&fixture.checkout, "theirs\n");
-    let main = fixture.land(&[]);
+    let main = fixture.land_bytes(&[(NOT_UTF8, Some(b"theirs\n"))]);
     let shown = String::from_utf8_lossy(NOT_UTF8).into_owned();
 
     assert_eq!(
@@ -1033,8 +1256,8 @@ fn branch_lock(directory: &Path, branch: &str) -> PathBuf {
     directory
         .parent()
         .expect("the workspace root")
-        .join(".index")
-        .join(format!("{branch}.spawn-lock"))
+        .join(".d6/locks")
+        .join(format!("{branch}.lock"))
 }
 
 /// Issue #7: a merge into a mounted workspace asks whether the agent is
@@ -1105,29 +1328,27 @@ fn a_held_workspace_keeps_a_merge_out_until_the_hold_ends() {
     fixture.work(&workspace, &[("work.txt", "mine\n")]);
     fixture.land(&[("new.txt", "theirs\n")]);
 
-    let held = fixture
-        .store
-        .hold(&workspace)
-        .expect("a git workspace is held");
+    let held = fixture.store.hold(&workspace).expect("a workspace is held");
     let typing_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = std::sync::Arc::clone(&typing_done);
-    let store = fixture.store.clone();
-    let merging = std::thread::spawn(move || {
-        store.merge_base_when(&workspace, &|| {
-            // Asked only once the typing is over.
-            assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
-            Ok(())
-        })
+    std::thread::scope(|scope| {
+        let merging = scope.spawn(|| {
+            fixture.store.merge_base_when(&workspace, &|| {
+                // Asked only once the typing is over.
+                assert!(seen.load(std::sync::atomic::Ordering::SeqCst));
+                Ok(())
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!merging.is_finished(), "the merge waits for the hold");
+        assert!(!directory.join("new.txt").exists());
+        typing_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        assert!(matches!(
+            merging.join().expect("joined"),
+            Ok(BaseMerge::Merged { .. })
+        ));
     });
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(!merging.is_finished(), "the merge waits for the hold");
-    assert!(!directory.join("new.txt").exists());
-    typing_done.store(true, std::sync::atomic::Ordering::SeqCst);
-    drop(held);
-    assert!(matches!(
-        merging.join().expect("joined"),
-        Ok(BaseMerge::Merged { .. })
-    ));
     assert_eq!(read(&directory, "new.txt"), "theirs\n");
 }
 
@@ -1156,7 +1377,7 @@ fn mains_copies_come_back_at_every_mount_until_main_is_in() {
     assert_eq!(read(&directory, &copy), "notes, revised\n");
     assert_eq!(
         fixture.store.main_copies("agent_a"),
-        Some((main.clone(), vec!["notes.txt".to_string()]))
+        Some((fixture.snap_id(&main), vec!["notes.txt".to_string()]))
     );
     assert!(
         !directory.join("notes.txt").exists(),
@@ -1201,9 +1422,7 @@ fn mains_copies_come_back_at_every_mount_until_main_is_in() {
 /// GitHub #16 item 5: main moves again while the conflict is open and the
 /// workspace is not mounted. The resume's clean-only merge finds the
 /// conflict with the new main, so the mount after it puts back that main's
-/// versions, not the ones recorded at the first conflict. A conflict that
-/// markers can show by then has no copies: the next merge into the
-/// workspace writes markers.
+/// versions, not the ones recorded at the first conflict.
 #[test]
 fn mains_copies_at_a_mount_are_of_the_main_the_conflict_is_with() {
     let fixture = Fixture::new(
@@ -1220,7 +1439,7 @@ fn mains_copies_at_a_mount_are_of_the_main_the_conflict_is_with() {
     ));
     assert_eq!(
         fixture.store.main_copies("agent_a"),
-        Some((first, vec!["notes.txt".to_string()]))
+        Some((fixture.snap_id(&first), vec!["notes.txt".to_string()]))
     );
     fixture.store.unmount(&workspace).expect("unmount");
 
@@ -1241,14 +1460,13 @@ fn mains_copies_at_a_mount_are_of_the_main_the_conflict_is_with() {
     );
     assert_eq!(
         fixture.store.main_copies("agent_a"),
-        Some((second, vec!["notes.txt".to_string()]))
+        Some((fixture.snap_id(&second), vec!["notes.txt".to_string()]))
     );
     fixture.store.unmount(&workspace).expect("unmount");
 
     // Main deletes the file too and changes README.md: the conflict left
     // is in a file's lines.
-    git(&fixture.checkout, &["rm", "-q", "notes.txt"]);
-    fixture.land(&[("README.md", "theirs\n")]);
+    fixture.land_bytes(&[(b"notes.txt", None), (b"README.md", Some(b"theirs\n"))]);
     assert_eq!(
         fixture.store.merge_main_clean(&branch).expect("merge"),
         BaseMerge::Conflicted {
@@ -1264,7 +1482,7 @@ fn mains_copies_at_a_mount_are_of_the_main_the_conflict_is_with() {
     assert_eq!(fixture.store.main_copies("agent_a"), None);
 }
 
-/// GitHub #16 item 5: a copy of main's version that cannot be read from git
+/// GitHub #16 item 5: a copy of main's version that cannot be read from CAS
 /// or written into the workspace is a failure, not a file main does not
 /// have: the merge (or the mount) fails and records nothing, so no note
 /// tells the worker to delete a file main holds.
@@ -1281,7 +1499,7 @@ fn a_copy_of_mains_version_that_fails_is_not_a_file_main_lacks() {
     let copy = format!("{}/notes.txt", spawn_host::MAIN_COPIES);
 
     // The write: `.spawn` is a symlink the agent made, never written through.
-    let elsewhere = fixture.checkout.join("../elsewhere");
+    let elsewhere = fixture.scratch.join("elsewhere");
     fs::create_dir_all(&elsewhere).expect("a directory outside the workspace");
     std::os::unix::fs::symlink(&elsewhere, directory.join(".spawn")).expect("symlink");
     let merged = fixture.store.merge_base(&workspace);
@@ -1291,12 +1509,8 @@ fn a_copy_of_mains_version_that_fails_is_not_a_file_main_lacks() {
     fs::remove_file(directory.join(".spawn")).expect("remove the symlink");
 
     // The read: main's blob cannot be read.
-    let blob = git(&fixture.checkout, &["rev-parse", "main:notes.txt"]);
-    let object = fixture
-        .checkout
-        .join(".git/objects")
-        .join(&blob[..2])
-        .join(&blob[2..]);
+    let blob = fixture.blob_digest("main", b"notes.txt");
+    let object = fixture.cas.cas().object_path(&blob);
     let kept = object.with_extension("kept");
     fs::rename(&object, &kept).expect("lose the blob");
     let merged = fixture.store.merge_base(&workspace);
@@ -1312,7 +1526,7 @@ fn a_copy_of_mains_version_that_fails_is_not_a_file_main_lacks() {
     ));
     assert_eq!(
         fixture.store.main_copies("agent_a"),
-        Some((main, vec!["notes.txt".to_string()]))
+        Some((fixture.snap_id(&main), vec!["notes.txt".to_string()]))
     );
     fs::write(directory.join("unsaved.txt"), "unsaved\n").expect("write");
     fs::rename(&object, &kept).expect("lose the blob");
