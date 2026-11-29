@@ -701,13 +701,15 @@ fn ingest_tree_into_cas(repo_root: &Path, ls_tree: &[u8], store: &Store) -> Dige
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn cat-file");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(&batch_input)
-        .expect("write batch");
+    // `cat-file --batch` answers each request as it reads it, so writing the
+    // whole request list before reading deadlocks once the answers fill the
+    // stdout pipe. Feed stdin from its own thread while we drain stdout.
+    let mut stdin = child.stdin.take().expect("stdin");
+    let writer = std::thread::spawn(move || {
+        stdin.write_all(&batch_input).expect("write batch");
+    });
     let output = child.wait_with_output().expect("cat-file output");
+    writer.join().expect("write batch thread");
     assert!(output.status.success());
 
     let raw = &output.stdout;

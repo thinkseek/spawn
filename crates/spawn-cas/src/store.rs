@@ -139,6 +139,19 @@ pub struct GcSharedLock {
     _file: fs::File,
 }
 
+/// What a verified read does with an object whose bytes do not hash to
+/// its address. Either way the read is refused ([`CasError::Mismatch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDamage {
+    /// Remove the object, so the next use is a miss and fetches it again:
+    /// what every ordinary read does.
+    Remove,
+    /// Leave the store as it is: for queries that promise to write nothing
+    /// (a conflict prediction, a diff), which must not delete evidence
+    /// either.
+    Keep,
+}
+
 /// One spawn-cas root.
 pub struct Store {
     root: PathBuf,
@@ -286,12 +299,18 @@ impl Store {
     /// ([`CasError::Mismatch`]) and the object removed: the next use is a
     /// miss and fetches it again.
     pub fn read(&self, digest: &Digest) -> Result<Vec<u8>, CasError> {
+        self.read_with(digest, OnDamage::Remove)
+    }
+
+    /// The object's bytes, verified; damaged bytes are refused
+    /// ([`CasError::Mismatch`]) and then removed or kept as `on_damage` says.
+    pub fn read_with(&self, digest: &Digest, on_damage: OnDamage) -> Result<Vec<u8>, CasError> {
         let mut bytes = Vec::new();
         self.open_object(digest)?.read_to_end(&mut bytes)?;
         match verify_reader(&mut bytes.as_slice(), digest) {
             Ok(_) => Ok(bytes),
             Err(error) => {
-                if error.is_mismatch() {
+                if error.is_mismatch() && on_damage == OnDamage::Remove {
                     remove_missing_ok(&self.object_path(digest))?;
                 }
                 Err(error)

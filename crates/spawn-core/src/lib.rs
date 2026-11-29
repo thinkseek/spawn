@@ -14,6 +14,7 @@ pub mod command;
 #[cfg(feature = "testing")]
 pub mod contract;
 pub mod control;
+pub mod coord;
 pub mod driver;
 pub mod driver_codex;
 pub mod event;
