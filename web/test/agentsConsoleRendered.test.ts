@@ -576,16 +576,27 @@ function gate() {
     get waiting(): number {
       return waiting.length;
     },
-    /** Resolves on release; rejects as `fetch` does if the request is aborted. */
+    /** Resolves on release; rejects as `fetch` does if the request is aborted,
+     * and then waits no longer. */
     wait(address: string, signal: AbortSignal | null | undefined): Promise<void> {
       return new Promise<void>((resolve, reject) => {
-        waiting.push({ address, resolve });
-        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        const held = { address, resolve };
+        waiting.push(held);
+        signal?.addEventListener("abort", () => {
+          waiting = waiting.filter((other) => other !== held);
+          reject(new DOMException("aborted", "AbortError"));
+        });
       });
     },
-    /** Let go of the answers for `address`, or of all of them. */
-    release(address?: string) {
-      const released = waiting.filter((held) => address === undefined || held.address === address);
+    /** Let go of the answers for `address`, or of all of them. With `one`:
+     * of exactly one, the request for `address` that arrived first or last. */
+    release(address?: string, one?: "oldest" | "newest") {
+      const matching = waiting.filter((held) => address === undefined || held.address === address);
+      const released =
+        one === undefined ? matching : matching.slice(...(one === "oldest" ? [0, 1] : [-1]));
+      if (one !== undefined && released.length !== 1) {
+        throw new Error(`release: no answer for ${address} is waiting`);
+      }
       waiting = waiting.filter((held) => !released.includes(held));
       for (const held of released) held.resolve();
     },
@@ -602,6 +613,7 @@ function terminalHost(addresses: readonly string[]) {
   const queues = new Map(addresses.map((address) => [address, [] as Array<ReturnType<typeof queueItemOf>>]));
   let queueIds = 0;
   const snapshots = gate();
+  const lists = gate();
   const answers = gate();
   const host = {
     /** Every action POST that reached the host, in arrival order. */
@@ -620,11 +632,28 @@ function terminalHost(addresses: readonly string[]) {
     /** What happened, in order: the host's own entries and the test's marks. */
     timeline: [] as string[],
     holdingSnapshots: false,
+    /** While true, a held reload carries the screen as it was when the
+     * request arrived: the host read it then, and the answer is late on its
+     * way back. While false it is read on release. */
+    answeringOnArrival: false,
     /** Screen reloads waiting for `releaseSnapshots`. */
     get heldSnapshots(): number {
       return snapshots.waiting;
     },
-    /** While true, an action is taken at once and its answer is held. */
+    /** While true, a read of a terminal's queue is answered on arrival and
+     * its answer is held. */
+    holdingQueueLists: false,
+    get heldQueueLists(): number {
+      return lists.waiting;
+    },
+    /** Let every held queue list go, and hold no more of them; with `one`,
+     * only the one of `address` that arrived first, and the holding goes on. */
+    releaseQueueLists(address?: string, one?: "oldest") {
+      if (one === undefined) host.holdingQueueLists = false;
+      lists.release(address, one);
+    },
+    /** While true, an action or a delivering queue request is taken at once
+     * and its answer is held. */
     holdingActions: false,
     /** Terminals whose screen answers 404 for now. */
     gone: new Set<string>(),
@@ -640,6 +669,15 @@ function terminalHost(addresses: readonly string[]) {
       if (address === undefined) host.holdingSnapshots = false;
       snapshots.release(address);
     },
+    /** Answer one held reload of `address`, the one whose request arrived
+     * first or last; the others stay held. */
+    releaseSnapshot(address: string, one: "oldest" | "newest") {
+      snapshots.release(address, one);
+    },
+    /** Somebody else acts on `address`: its screen moves, and its guard. */
+    actElsewhere(address: string) {
+      turns.set(address, (turns.get(address) ?? 0) + 1);
+    },
     releaseActions() {
       host.holdingActions = false;
       answers.release();
@@ -654,24 +692,30 @@ function terminalHost(addresses: readonly string[]) {
       const turn = turns.get(decodeURIComponent(address ?? ""));
       if (turn === undefined) return answer(404, { error: "no such terminal" });
       if (endpoint === "snapshot") {
+        const read = () => {
+          if (host.gone.has(address)) return answer(404, { error: "terminal not found" });
+          if (host.unreadable.has(address)) {
+            host.timeline.push(`snapshot of ${address} -> 503`);
+            return answer(503, { error: "terminal host unavailable" });
+          }
+          return answer(200, snapshotOf(address, turns.get(address) ?? 0), () =>
+            host.timeline.push(`snapshot of ${address} read`),
+          );
+        };
+        const readOnArrival = host.answeringOnArrival ? read() : null;
         if (host.holdingSnapshots) {
           await snapshots.wait(address, init.signal);
           host.timeline.push(`reload of ${address} released`);
         }
-        if (host.gone.has(address)) return answer(404, { error: "terminal not found" });
-        if (host.unreadable.has(address)) {
-          host.timeline.push(`snapshot of ${address} -> 503`);
-          return answer(503, { error: "terminal host unavailable" });
-        }
-        return answer(200, snapshotOf(address, turns.get(address) ?? 0), () =>
-          host.timeline.push(`snapshot of ${address} read`),
-        );
+        return readOnArrival ?? read();
       }
       if (endpoint === "queue") {
         const items = queues.get(address) ?? [];
         const waiting = items.filter((item) => item.status === "queued");
         if (init.method !== "POST") {
-          return answer(200, { address, count: waiting.length, queued_count: waiting.length, items: waiting });
+          const listed = answer(200, { address, count: waiting.length, queued_count: waiting.length, items: waiting });
+          if (host.holdingQueueLists) await lists.wait(address, init.signal);
+          return listed;
         }
         const promoted = /^\/(\d+)\/promote$/.exec(rest);
         const request: QueueDelivery | null =
@@ -698,6 +742,7 @@ function terminalHost(addresses: readonly string[]) {
         turns.set(address, turn + 1);
         item.status = "delivered";
         item.delivered_at_ms = 2;
+        if (host.holdingActions) await answers.wait(address, init.signal);
         return request === "drain"
           ? answer(200, { drained: true, reason: null, item, delivery: null })
           : answer(200, { item, replayed: false, dispatched: true, delivery: null, interrupt: null });
@@ -889,6 +934,7 @@ const SEND_CHORDS = "发送按键";
 const CHORD_DRAFT = "自定义 guarded 按键序列";
 const REFRESH = "刷新";
 const INTERRUPT = "中断";
+const QUEUE_TAB = "持久队列派发 (AR-4C)";
 const QUEUE_DRAFT = "队列指令文本";
 const QUEUE_DISPATCH = "派发入队";
 const QUEUE_EXPECTED_GUARD = "绑定 ScreenGuard";
@@ -1379,7 +1425,7 @@ test("a queue request that delivers at once outdates the guard like an action: n
   // A second delivery, its reload still on its way: the render holds the
   // guard from before it and the chord can be clicked. It is not sent, and
   // the console says why instead of doing nothing.
-  await view.click(view.button(`持久队列派发 (AR-4C)`));
+  await view.click(view.button(QUEUE_TAB));
   await view.type(view.field(QUEUE_DRAFT), "and again");
   host.holdingSnapshots = true;
   await view.click(view.button(QUEUE_DISPATCH));
@@ -1453,6 +1499,254 @@ test("a queue dispatch sent right after coming back to a terminal waits for its 
   await view.click(view.button(QUEUE_DISPATCH));
   assert.equal(host.deliveries.length, 1);
   assert.equal(host.deliveries[0].status, 200);
+  await view.unmount();
+});
+
+test("a screen answered late, after its terminal was left and selected again, lands nowhere: nothing guarded leaves on its guard", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(QUEUE_EXPECTED_GUARD));
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+
+  // A guarded dispatch is delivered at once: guard 0 -> 1. The reload behind
+  // it reads the screen the delivery left, and its answer is late.
+  host.holdingSnapshots = true;
+  host.answeringOnArrival = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.deliveries[0].status, 200);
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  assert.equal(host.heldSnapshots, 1, "the reload behind the dispatch, holding guard 1");
+
+  // t1 -> t2 -> t1. Meanwhile somebody else acts on t1: guard 1 -> 2. The
+  // first screen of the new selection reads guard 2, and is on its way too.
+  await view.click(view.terminal("t2"));
+  host.actElsewhere("t1");
+  await view.click(view.terminal("t1"));
+  assert.equal(host.guard("t1"), host.guardAfter(2));
+  assert.equal(host.heldSnapshots, 2, "the late reload, and this selection's first screen");
+  await view.type(view.field(QUEUE_DRAFT), "second prompt");
+
+  // The late answer arrives first, with t1 selected: same address, another
+  // selection. Its screen is not shown and its guard binds nothing.
+  host.releaseSnapshot("t1", "oldest");
+  await settle();
+  assert.equal(host.heldSnapshots, 1, "this selection's screen is still out");
+  assert.doesNotMatch(view.container.textContent, /guard 0x/, "no screen is on show");
+  assert.ok(!view.container.textContent.includes(host.guardAfter(1)), "the late guard is nowhere on the page");
+  // Ctrl+Enter in the draft is the dispatch, whatever its button says.
+  fire(view.field(QUEUE_DRAFT), "keydown", { key: "Enter", ctrlKey: true });
+  await settle();
+  assert.equal(host.deliveries.length, 1, "no dispatch leaves on the late guard");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  assert.equal(view.button("down").hasAttribute("disabled"), true, "nor can a guarded chord be clicked");
+  assert.deepEqual(host.actions, []);
+  assert.equal(host.conflicts(), 0);
+
+  // The screen of this selection lands: guard 2 is on show, a guarded chord
+  // goes out on it, and the dispatch on the guard the chord left.
+  host.releaseSnapshots();
+  await settle();
+  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(2)}`));
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(2) },
+      status: 200,
+    },
+  ]);
+  await view.click(view.button(QUEUE_TAB));
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 2);
+  assert.equal(host.deliveries[1].body.text, "second prompt");
+  assert.equal(host.deliveries[1].body.expected_guard, host.guardAfter(3));
+  assert.equal(host.deliveries[1].status, 200);
+  assert.equal(host.conflicts(), 0, "no request ever carried a guard the terminal had left");
+  await view.unmount();
+});
+
+test("a failed reload answered late, after its terminal was left and selected again, says nothing in the new selection", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+
+  // A dispatch is delivered at once. The reload behind it finds the screen
+  // unreadable, and its 503 is late; the screen reads again right after.
+  host.holdingSnapshots = true;
+  host.answeringOnArrival = true;
+  host.unreadable.add("t1");
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.timeline.filter((entry) => entry === "snapshot of t1 -> 503").length, 1);
+  host.unreadable.delete("t1");
+
+  // t1 -> t2 -> t1: the new selection waits for its own first screen.
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  assert.equal(host.heldSnapshots, 2, "the late 503, and this selection's first screen");
+  assert.match(view.container.textContent, /加载中…/);
+
+  // The late 503 arrives first. The new selection is still loading, as it
+  // was: no failure of a reload it never asked for, and no alert.
+  host.releaseSnapshot("t1", "oldest");
+  await settle();
+  assert.equal(host.timeline.filter((entry) => entry === "reload of t1 released").length, 1, "the 503 was answered");
+  assert.match(view.container.textContent, /加载中…/, "still loading");
+  assert.doesNotMatch(view.container.textContent, /terminal host unavailable/, "the late failure is not on show");
+  assert.deepEqual(said(view, "alert"), []);
+
+  // Its own screen lands and is shown, and a guarded chord goes out on it.
+  host.releaseSnapshots();
+  await settle();
+  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+  assert.doesNotMatch(view.container.textContent, /加载中…|terminal host unavailable/);
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+      status: 200,
+    },
+  ]);
+  await view.unmount();
+});
+
+test("a poll answered after a later reload has landed does not put its older screen and guard back", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+
+  // A poll reads the screen at guard 0, and its answer is late.
+  host.holdingSnapshots = true;
+  host.answeringOnArrival = true;
+  await view.click(view.button(REFRESH));
+  assert.equal(host.heldSnapshots, 1, "the poll, holding guard 0");
+
+  // A chord moves the guard to 1. Its reload starts after the poll and reads
+  // guard 1; it is answered first, and that is the screen on show.
+  await view.click(view.button("down"));
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  assert.equal(host.heldSnapshots, 2, "the poll, and the chord's reload");
+  host.releaseSnapshot("t1", "newest");
+  await settle();
+  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+
+  // The poll's answer arrives now, in the same selection: an older screen.
+  // It replaces nothing, and withholds nothing.
+  host.releaseSnapshot("t1", "oldest");
+  await settle();
+  assert.equal(host.heldSnapshots, 0);
+  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`), "guard 1 is still on show");
+  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(1)}`));
+  assert.deepEqual(said(view, "alert"), []);
+
+  // The next chord goes out on guard 1, and the terminal takes it.
+  host.releaseSnapshots();
+  await view.click(view.button("down"));
+  assert.deepEqual(
+    host.actions.map((sent) => [guardOfAction(sent.action), sent.status]),
+    [
+      [host.guardAfter(0), 200],
+      [host.guardAfter(1), 200],
+    ],
+  );
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("an action or a queue dispatch answered after its terminal was left and selected again reports nothing in the new selection", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+
+  // A chord is taken (guard 0 -> 1) and its answer is late: t1 -> t2 -> t1
+  // meanwhile. The new selection reads the screen the chord left.
+  host.holdingActions = true;
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1);
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  assert.match(view.container.textContent, new RegExp(`guard ${host.guardAfter(1)}`));
+
+  // The answer arrives with t1 selected again. It is the result of a click
+  // made in a selection that has ended: it is not reported here, the composer
+  // is free, and the next chord goes out on the guard the first one left.
+  host.releaseActions();
+  await settle();
+  assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's chord");
+  assert.deepEqual(said(view, "alert"), []);
+  await view.click(view.button("down"));
+  assert.deepEqual(
+    host.actions.map((sent) => [guardOfAction(sent.action), sent.status]),
+    [
+      [host.guardAfter(0), 200],
+      [host.guardAfter(1), 200],
+    ],
+  );
+  assert.deepEqual(said(view, "status"), ["已发送按键序列：turn=2 · status=idle"], "this selection's own chord is reported");
+
+  // The same for a queue dispatch that is delivered at once (guard 2 -> 3).
+  await view.click(view.button(QUEUE_TAB));
+  await view.type(view.field(QUEUE_DRAFT), "first prompt");
+  host.holdingActions = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  await view.click(view.terminal("t2"));
+  await view.click(view.terminal("t1"));
+  assert.deepEqual(said(view, "status"), [], "a new selection starts with nothing to report");
+  host.releaseActions();
+  await settle();
+  assert.deepEqual(said(view, "status"), [], "no result of the earlier selection's dispatch");
+  assert.deepEqual(said(view, "alert"), []);
+
+  // The delivery it tells of is later than the screen this selection read:
+  // that screen is reloaded, and a guarded chord goes out on guard 3.
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button("down"));
+  assert.deepEqual(host.actions[2], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(3) },
+    status: 200,
+  });
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a queue list answered late, after its terminal was left and selected again, is not the new selection's queue", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  host.enqueue("t1", "prompt-alpha");
+  const view = await mountConsole(host, "t1");
+  const shows = (text: string) => view.container.textContent.includes(text);
+  assert.ok(shows("prompt-alpha"));
+
+  // A dispatch is answered; the queue reload behind it reads the queue as it
+  // is then, one item waiting, and its answer is late.
+  await view.type(view.field(QUEUE_DRAFT), "delivered at once");
+  host.holdingQueueLists = true;
+  await view.click(view.button(QUEUE_DISPATCH));
+  assert.equal(host.deliveries.length, 1);
+  assert.equal(host.heldQueueLists, 1, "the reload behind the dispatch");
+
+  // t1 -> t2 -> t1, and a second item is queued meanwhile. The new
+  // selection's own read of the queue holds both, and is on its way too.
+  await view.click(view.terminal("t2"));
+  host.enqueue("t1", "prompt-beta");
+  await view.click(view.terminal("t1"));
+  assert.equal(host.heldQueueLists, 2, "the late reload, and this selection's first read");
+  assert.ok(!shows("prompt-alpha"), "the new selection has no queue yet");
+
+  // The late list arrives first: it is the queue of a selection that ended.
+  host.releaseQueueLists("t1", "oldest");
+  await settle();
+  assert.equal(host.heldQueueLists, 1);
+  assert.ok(!shows("prompt-alpha"), "the late list is not shown as this selection's queue");
+
+  host.releaseQueueLists();
+  await settle();
+  assert.ok(shows("prompt-alpha") && shows("prompt-beta"), "its own read is: both items");
   await view.unmount();
 });
 
