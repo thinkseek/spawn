@@ -24,7 +24,7 @@ use spawn_postgres::{
 };
 
 mod common;
-use common::{as_login, schema_url, store};
+use common::{admin, as_login, schema_url, store};
 
 fn login_store(schema: &str, base: &str) -> PostgresStore {
     let url = role_url_with_passfile(&schema_url(schema), base, None).expect("role url");
@@ -47,6 +47,7 @@ fn enqueue_params<'a>(
         text,
         claim_now,
         is_live: true,
+        lease_ms: None,
     }
 }
 
@@ -230,29 +231,7 @@ fn promote_claim_head_requeue_complete_and_redacted_audit() {
     assert!(dumped.contains(REDACTED));
 }
 
-#[test]
-fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
-    let (owner, schema) = store("ar4c_events_ingest");
-    let human = login_store(&schema, "spawn_human");
-
-    owner
-        .append(NewEvent {
-            agent_id: AgentId::new("agent_worker_9").expect("agent"),
-            session_id: SessionId::new("session_worker_9").expect("session"),
-            execution_id: None,
-            source: Source::Claude,
-            source_event_id: Some("seed-1".to_string()),
-            kind: EventKind::MessageReceived,
-        })
-        .expect("seed session");
-
-    let addr = TerminalAddress::parse("t4").expect("addr");
-    let origin = TerminalOrigin::SpawnManaged {
-        owner_session: "session_worker_9".to_string(),
-        terminal_name: "spawn-w9".to_string(),
-        workspace: None,
-    };
-    let identity = resolve_terminal_ledger_identity(&addr, &origin);
+fn sample_observed_report() -> FusedEventsReport {
     let events = vec![FusedAgentEvent {
         canonical_key: "tool:t1:started".to_string(),
         timestamp_ms: Some(1_700_000_000_000),
@@ -276,7 +255,7 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
         discovery_status: SessionDiscoveryStatus::NoLivePid,
         now_ms: Some(1_700_000_000_100),
     });
-    let report = FusedEventsReport {
+    FusedEventsReport {
         address: "t4".to_string(),
         engine: Some(ENGINE.to_string()),
         session: None,
@@ -288,7 +267,32 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
         count: 1,
         truncated: false,
         events,
+    }
+}
+
+#[test]
+fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
+    let (owner, schema) = store("ar4c_events_ingest");
+    let human = login_store(&schema, "spawn_human");
+    owner
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_worker_9").expect("agent"),
+            session_id: SessionId::new("session_worker_9").expect("session"),
+            execution_id: None,
+            source: Source::Claude,
+            source_event_id: Some("seed-1".to_string()),
+            kind: EventKind::MessageReceived,
+        })
+        .expect("seed session");
+
+    let addr = TerminalAddress::parse("t4").expect("addr");
+    let origin = TerminalOrigin::SpawnManaged {
+        owner_session: "session_worker_9".to_string(),
+        terminal_name: "spawn-w9".to_string(),
+        workspace: None,
     };
+    let identity = resolve_terminal_ledger_identity(&addr, &origin);
+    let report = sample_observed_report();
     let batch = build_ledger_batch(&report, &addr, 50);
     let first = human
         .agent_events_ingest(
@@ -299,16 +303,14 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
             &batch,
         )
         .expect("ingest batch");
-    assert_eq!(first.agent_id, "agent_worker_9");
-    assert_eq!(first.session_id, "session_worker_9");
-    assert_eq!(first.inserted, 1);
-    assert_eq!(first.deduplicated, 0);
+    assert_eq!(first.agent_id, identity.fallback_agent.as_str());
+    assert_eq!(first.session_id, identity.fallback_session.as_str());
+    assert_eq!((first.inserted, first.deduplicated), (1, 0));
 
     let second = human
         .agent_events_ingest(&addr, &identity, report.fidelity, report.latest_key, &batch)
         .expect("re-ingest idempotent");
-    assert_eq!(second.inserted, 0);
-    assert_eq!(second.deduplicated, 1);
+    assert_eq!((second.inserted, second.deduplicated), (0, 1));
 
     let bad = vec![AgentLedgerEventInput {
         source_event_id: "bad-1".to_string(),
@@ -326,9 +328,280 @@ fn events_ingest_is_idempotent_honors_managed_sessions_and_rejects_bad_kinds() {
         .iter()
         .find(|e| matches!(e.event.kind, EventKind::AgentObserved { .. }))
         .expect("persisted agent.observed");
+    match &obs.event.kind {
+        EventKind::AgentObserved {
+            managed_session_id, ..
+        } => assert_eq!(managed_session_id.as_deref(), Some("session_worker_9")),
+        other => panic!("unexpected kind: {other:?}"),
+    }
+    let worker_events = log
+        .iter()
+        .filter(|e| e.event.session_id.as_str() == "session_worker_9")
+        .count();
+    assert_eq!(worker_events, 1);
     let wire = serde_json::to_string(&obs.event.kind).expect("serialize");
-    assert!(!wire.contains("my_secret_bearer_token"));
-    assert!(wire.contains(REDACTED));
+    assert!(!wire.contains("my_secret_bearer_token") && wire.contains(REDACTED));
+}
+
+#[test]
+fn managed_session_metadata_and_observer_session_isolation() {
+    let (owner, schema) = store("ar4c_managed_meta");
+    let human = login_store(&schema, "spawn_human");
+    owner
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_w11").expect("agent"),
+            session_id: SessionId::new("session_w11").expect("session"),
+            execution_id: None,
+            source: Source::Claude,
+            source_event_id: Some("seed-w11".to_string()),
+            kind: EventKind::MessageReceived,
+        })
+        .expect("seed worker");
+
+    let addr = TerminalAddress::parse("t-managed").expect("addr");
+    let valid_origin = TerminalOrigin::SpawnManaged {
+        owner_session: "session_w11".to_string(),
+        terminal_name: "w11".to_string(),
+        workspace: None,
+    };
+    let valid_id = resolve_terminal_ledger_identity(&addr, &valid_origin);
+    let (queued, _) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &valid_id,
+            "meta-valid",
+            AgentQueueMode::Queue,
+            "hello managed",
+            false,
+        ))
+        .expect("enqueue valid");
+    assert_eq!(queued.agent_id, valid_id.fallback_agent.as_str());
+    assert_eq!(queued.session_id, valid_id.fallback_session.as_str());
+    assert_eq!(queued.managed_session_id.as_deref(), Some("session_w11"));
+
+    let forged_addr = TerminalAddress::parse("t-forged").expect("addr");
+    let forged_origin = TerminalOrigin::SpawnManaged {
+        owner_session: "session_nonexistent".to_string(),
+        terminal_name: "forged".to_string(),
+        workspace: None,
+    };
+    let forged_id = resolve_terminal_ledger_identity(&forged_addr, &forged_origin);
+    let (forged, _) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &forged_addr,
+            &forged_id,
+            "meta-forged",
+            AgentQueueMode::Queue,
+            "hello forged",
+            false,
+        ))
+        .expect("enqueue forged");
+    assert_eq!(forged.session_id, forged_id.fallback_session.as_str());
+    assert_eq!(forged.managed_session_id, None);
+    let worker_events = owner
+        .read_global(spawn_core::event::GlobalPosition::default(), 50)
+        .expect("read global")
+        .into_iter()
+        .filter(|e| e.event.session_id.as_str() == "session_w11")
+        .count();
+    assert_eq!(worker_events, 1);
+}
+
+#[test]
+fn stale_delivering_lease_expires_and_allows_auto_and_requeue() {
+    let (owner, schema) = store("ar4c_lease_expiry");
+    let human = login_store(&schema, "spawn_human");
+    let reader = login_store(&schema, "spawn_reader");
+    let addr = TerminalAddress::parse("t-lease").expect("addr");
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+
+    let mut p1 = enqueue_params(
+        &addr,
+        &identity,
+        "lease-1",
+        AgentQueueMode::Auto,
+        "first slow message",
+        true,
+    );
+    p1.lease_ms = Some(1_000);
+    let (first, _) = human.agent_queue_enqueue(&p1).expect("claim first");
+    assert_eq!(first.status, AgentQueueStatus::Delivering);
+    assert_eq!(first.lease_ms, 1_000);
+    assert!(first.claimed_at_ms.is_some());
+    assert_eq!(reader.count_open_agent_queue(&addr).expect("open 1"), 1);
+
+    let mut admin_client = admin(&schema);
+    admin_client
+        .execute(
+            "update spawn_agent_queue set claimed_at_ms = claimed_at_ms - 5000 where id = $1",
+            &[&first.id],
+        )
+        .expect("expire claimed lease");
+    assert_eq!(reader.count_open_agent_queue(&addr).expect("open 0"), 0);
+
+    let (second, _) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "lease-2",
+            AgentQueueMode::Auto,
+            "second claimed immediately",
+            true,
+        ))
+        .expect("auto after expired lease");
+    assert_eq!(second.status, AgentQueueStatus::Delivering);
+
+    let expired = reader
+        .get_agent_queue_item(&addr, first.id)
+        .expect("get first")
+        .expect("exists");
+    assert_eq!(expired.status, AgentQueueStatus::Failed);
+    assert_eq!(expired.error.as_deref(), Some("delivery_lease_expired"));
+    assert_eq!(expired.claimed_at_ms, None);
+
+    let all_events = owner
+        .read_global(spawn_core::event::GlobalPosition::default(), 50)
+        .expect("read global");
+    assert!(all_events.iter().any(|e| matches!(
+        &e.event.kind,
+        EventKind::AgentQueueUpdated { queue_id, action, .. }
+            if *queue_id == first.id && action == "lease_expired"
+    )));
+
+    let requeued = human
+        .agent_queue_requeue(&addr, first.id)
+        .expect("requeue failed item");
+    assert_eq!(requeued.status, AgentQueueStatus::Queued);
+    assert_eq!(requeued.error, None);
+    assert_eq!(requeued.claimed_at_ms, None);
+}
+
+#[test]
+fn idempotent_replay_checks_immutable_initial_fingerprint() {
+    let (_owner, schema) = store("ar4c_replay_immutable");
+    let human = login_store(&schema, "spawn_human");
+    let addr = TerminalAddress::parse("t-replay").expect("addr");
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+
+    let (orig, replayed) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "k-mut",
+            AgentQueueMode::Queue,
+            "orig",
+            false,
+        ))
+        .expect("enqueue orig");
+    assert!(!replayed);
+
+    let edited = human
+        .agent_queue_edit(&addr, orig.id, "edited")
+        .expect("edit");
+    assert_eq!(edited.text, "edited");
+
+    let (r1, replayed1) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "k-mut",
+            AgentQueueMode::Queue,
+            "orig",
+            false,
+        ))
+        .expect("replay after edit");
+    assert!(replayed1);
+    assert_eq!(r1.id, orig.id);
+    assert_eq!(r1.text, "edited");
+
+    let promoted = human.agent_queue_promote(&addr, orig.id).expect("promote");
+    assert_eq!(promoted.mode, AgentQueueMode::Steer);
+    assert_eq!(promoted.status, AgentQueueStatus::Delivering);
+
+    let (r2, replayed2) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "k-mut",
+            AgentQueueMode::Queue,
+            "orig",
+            false,
+        ))
+        .expect("replay after promote");
+    assert!(replayed2);
+    assert_eq!(r2.mode, AgentQueueMode::Steer);
+    assert_eq!(r2.status, AgentQueueStatus::Delivering);
+
+    assert!(matches!(
+        human.agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "k-mut",
+            AgentQueueMode::Steer,
+            "orig",
+            false,
+        )),
+        Err(AgentQueueError::Conflict(_))
+    ));
+    assert!(matches!(
+        human.agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "k-mut",
+            AgentQueueMode::Queue,
+            "other",
+            false,
+        )),
+        Err(AgentQueueError::Conflict(_))
+    ));
+}
+
+#[test]
+fn complete_requires_delivering_and_enforces_closed_audit_actions() {
+    let (_owner, schema) = store("ar4c_complete_guards");
+    let human = login_store(&schema, "spawn_human");
+    let mut human_client = as_login(&schema, "spawn_human");
+    let addr = TerminalAddress::parse("t-complete").expect("addr");
+    let identity = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+
+    let (queued, _) = human
+        .agent_queue_enqueue(&enqueue_params(
+            &addr,
+            &identity,
+            "c-1",
+            AgentQueueMode::Queue,
+            "wait",
+            false,
+        ))
+        .expect("enqueue");
+    assert!(matches!(
+        human.agent_queue_complete(&addr, queued.id, true, Some("delivered"), None),
+        Err(AgentQueueError::Conflict(_))
+    ));
+
+    let claimed = human
+        .agent_queue_claim_head(&addr, &identity)
+        .expect("claim")
+        .expect("head");
+    for (delivered, bad_action) in [(true, "bogus"), (true, "failed"), (false, "steered")] {
+        assert!(matches!(
+            human.agent_queue_complete(&addr, claimed.id, delivered, Some(bad_action), None),
+            Err(AgentQueueError::InvalidInput(_))
+        ));
+        let sql_err = human_client
+            .query_one(
+                "select spawn_human_agent_queue('complete', 't-complete', $1)",
+                &[&json!({"id": claimed.id, "delivered": delivered, "audit_action": bad_action})],
+            )
+            .expect_err("sql rejects bad audit_action");
+        assert_eq!(sql_err.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+    }
+
+    let done = human
+        .agent_queue_complete(&addr, claimed.id, true, Some("steered"), None)
+        .expect("complete delivered");
+    assert_eq!(done.status, AgentQueueStatus::Delivered);
+    assert_eq!(done.claimed_at_ms, None);
 }
 
 #[test]

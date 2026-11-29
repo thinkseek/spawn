@@ -473,14 +473,14 @@ fn handle_agent_ipc_route(
                 &discovery_env,
             ))
         }
-        queue_route => {
+        serve::AgentRoute::Queue(queue_route) => {
             handle_agent_ipc_queue_route(queue_route, req, state, access, &discovery_env)
         }
     }
 }
 
 fn handle_agent_ipc_queue_route(
-    route: serve::AgentRoute,
+    route: serve::AgentQueueRoute,
     req: &IpcRequest,
     state: &IpcState,
     access: serve::auth_token::AuthPrincipal,
@@ -490,7 +490,7 @@ fn handle_agent_ipc_queue_route(
         return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
     }
     match route {
-        serve::AgentRoute::Queue { address } => match req.method.as_str() {
+        serve::AgentQueueRoute::Collection { address } => match req.method.as_str() {
             "GET" | "HEAD" => ipc_agent_answer_response(
                 req,
                 serve::agent_queue::list_queue_answer(
@@ -510,7 +510,7 @@ fn handle_agent_ipc_queue_route(
             })),
             _ => ipc_not_allowed("GET, HEAD, POST"),
         },
-        serve::AgentRoute::QueueDrain { address } => {
+        serve::AgentQueueRoute::Drain { address } => {
             if req.method != "POST" {
                 return ipc_not_allowed("POST");
             }
@@ -522,10 +522,14 @@ fn handle_agent_ipc_queue_route(
                 )
             }))
         }
-        serve::AgentRoute::QueueItem { address, id } => {
+        serve::AgentQueueRoute::Item { address, id } => {
             handle_agent_ipc_queue_item(&address, id, req, state, access, discovery_env)
         }
-        other => handle_agent_ipc_queue_item_post(other, req, state, discovery_env),
+        serve::AgentQueueRoute::ItemPost {
+            address,
+            id,
+            action,
+        } => handle_agent_ipc_queue_item_post(&address, id, action, req, state, discovery_env),
     }
 }
 
@@ -559,7 +563,9 @@ fn handle_agent_ipc_queue_item(
 }
 
 fn handle_agent_ipc_queue_item_post(
-    route: serve::AgentRoute,
+    address: &spawn_core::tui::TerminalAddress,
+    id: i64,
+    action: serve::AgentQueueItemPostAction,
     req: &IpcRequest,
     state: &IpcState,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
@@ -567,31 +573,17 @@ fn handle_agent_ipc_queue_item_post(
     if req.method != "POST" {
         return ipc_not_allowed("POST");
     }
-    ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| match route {
-        serve::AgentRoute::QueueReorder { address, id } => {
-            serve::agent_queue::reorder_queue_item_bytes(
-                pools.human,
-                ipc_queue_target(&address, state, discovery_env),
-                id,
-                &req.body,
-            )
+    let target = ipc_queue_target(address, state, discovery_env);
+    ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| match action {
+        serve::AgentQueueItemPostAction::Reorder => {
+            serve::agent_queue::reorder_queue_item_bytes(pools.human, target, id, &req.body)
         }
-        serve::AgentRoute::QueuePromote { address, id } => {
-            serve::agent_queue::promote_queue_item_bytes(
-                pools.human,
-                ipc_queue_target(&address, state, discovery_env),
-                id,
-                &req.body,
-            )
+        serve::AgentQueueItemPostAction::Promote => {
+            serve::agent_queue::promote_queue_item_bytes(pools.human, target, id, &req.body)
         }
-        serve::AgentRoute::QueueCancel { address, id } => {
-            serve::agent_queue::cancel_queue_item_bytes(
-                pools.human,
-                ipc_queue_target(&address, state, discovery_env),
-                id,
-            )
+        serve::AgentQueueItemPostAction::Requeue => {
+            serve::agent_queue::requeue_queue_item_bytes(pools.human, target, id)
         }
-        _ => Ok((500, json!({ "error": "unreachable non-queue route" }))),
     }))
 }
 
@@ -1646,6 +1638,7 @@ mod truth_tests {
                 ),
                 ("PATCH", "/api/agents/t1/queue/1", br#"{"text":"edit"}"#),
                 ("DELETE", "/api/agents/t1/queue/1", b""),
+                ("POST", "/api/agents/t1/queue/1/requeue", b""),
                 ("POST", "/api/agents/t1/queue/drain", b"{}"),
                 ("POST", "/api/agents/t1/events/sync", b"{}"),
             ] {
@@ -1761,6 +1754,14 @@ mod truth_tests {
 
         assert_eq!(
             dispatch_buffered(
+                &ipc_queue_req("DELETE", &format!("/api/agents/t2/queue/{id1}"), b"", None),
+                state
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_buffered(
                 &ipc_queue_req(
                     "POST",
                     &format!("/api/agents/t2/queue/{id1}/cancel"),
@@ -1770,7 +1771,7 @@ mod truth_tests {
                 state
             )
             .status,
-            200
+            404
         );
         let r4 = dispatch_buffered(
             &ipc_queue_req(
@@ -1841,6 +1842,81 @@ mod truth_tests {
         assert_eq!(sync2["deduplicated"], rec);
     }
 
+    fn assert_ipc_queue_requeue_and_immutable_replay(state: &IpcState) {
+        use spawn_core::agent_queue::resolve_terminal_ledger_identity;
+        use spawn_core::tui::{TerminalAddress, TerminalOrigin};
+
+        let post_orig = ipc_queue_req(
+            "POST",
+            "/api/agents/t2/queue",
+            br#"{"mode":"queue","text":"ipc orig n1"}"#,
+            Some("ipc-n1-k"),
+        );
+        let r = dispatch_buffered(&post_orig, state);
+        assert_eq!(r.status, 202);
+        let id = serde_json::from_slice::<Value>(&r.body).unwrap()["item"]["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req(
+                    "PATCH",
+                    &format!("/api/agents/t2/queue/{id}"),
+                    br#"{"text":"ipc edited n1"}"#,
+                    None
+                ),
+                state
+            )
+            .status,
+            200
+        );
+        let rep = dispatch_buffered(&post_orig, state);
+        assert_eq!(rep.status, 200);
+        let rep_val: Value = serde_json::from_slice(&rep.body).unwrap();
+        assert_eq!(rep_val["replayed"], true);
+        assert_eq!(rep_val["item"]["text"], "ipc edited n1");
+
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req(
+                    "POST",
+                    &format!("/api/agents/t2/queue/{id}/requeue"),
+                    b"",
+                    None
+                ),
+                state
+            )
+            .status,
+            409
+        );
+        let addr = TerminalAddress::parse("t2").unwrap();
+        let ident = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+        let pools = ipc_agent_queue_pools(state).unwrap();
+        serve::agent_queue::with_pool(pools.human, |s| {
+            let claimed = s
+                .agent_queue_claim_head(&addr, &ident)
+                .map_err(serve::agent_queue::queue_error_tuple)?
+                .expect("claimed head");
+            assert_eq!(claimed.id, id);
+            s.agent_queue_complete(&addr, id, false, Some("failed"), Some("ipc boom"))
+                .map(|_| ())
+                .map_err(serve::agent_queue::queue_error_tuple)
+        })
+        .unwrap();
+        let requeued = dispatch_buffered(
+            &ipc_queue_req(
+                "POST",
+                &format!("/api/agents/t2/queue/{id}/requeue"),
+                b"",
+                None,
+            ),
+            state,
+        );
+        assert_eq!(requeued.status, 200);
+        let rval: Value = serde_json::from_slice(&requeued.body).unwrap();
+        assert_eq!(rval["item"]["status"], "queued");
+    }
+
     #[test]
     fn ipc_agent_queue_and_events_sync_parity_and_viewer_rbac() {
         use std::sync::atomic::AtomicUsize;
@@ -1878,6 +1954,7 @@ mod truth_tests {
 
         assert_ipc_queue_viewer_rbac(&state, &ext_reads, &mutations);
         assert_ipc_queue_lifecycle_and_sync(&state, &mutations);
+        assert_ipc_queue_requeue_and_immutable_replay(&state);
 
         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&mock_sock) {
             use std::io::Write as _;

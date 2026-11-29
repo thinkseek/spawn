@@ -16,7 +16,8 @@ use spawn_core::agent_events::EventFidelity;
 use spawn_core::agent_queue::{
     AgentLedgerEventInput, AgentLedgerIdentity, AgentLedgerSyncSummary, AgentQueueItem,
     AgentQueueList, AgentQueueMode, AgentQueueStatus, MAX_LEDGER_BATCH_EVENTS,
-    MAX_QUEUE_LIST_LIMIT, redacted_queue_summary, validate_queue_key, validate_queue_text,
+    MAX_QUEUE_LIST_LIMIT, redacted_queue_summary, validate_complete_audit_action,
+    validate_queue_key, validate_queue_text,
 };
 use spawn_core::event::EventKind;
 use spawn_core::port::StoreError;
@@ -26,9 +27,10 @@ use spawn_core::tui::TerminalAddress;
 use crate::PostgresStore;
 use crate::row::{bigint, corrupt};
 
-const QUEUE_COLS: &str = "id, terminal_address, agent_id, session_id, idempotency_key, \
-                          mode, body, position, status, principal, revision, error, \
-                          created_at_ms, updated_at_ms, delivered_at_ms";
+const QUEUE_COLS: &str = "id, terminal_address, agent_id, session_id, managed_session_id, \
+                          idempotency_key, mode, body, position, status, principal, revision, \
+                          error, created_at_ms, updated_at_ms, claimed_at_ms, lease_ms, \
+                          delivered_at_ms";
 
 const HUMAN_AGENT_QUEUE_SQL: &str = "select spawn_human_agent_queue($1, $2, $3)";
 const HUMAN_AGENT_EVENTS_SQL: &str = "select spawn_human_agent_events_ingest($1, $2)";
@@ -90,6 +92,19 @@ pub struct AgentQueueEnqueueParams<'a> {
     pub claim_now: bool,
     /// Live status of the backing terminal (rejected for new rows when false).
     pub is_live: bool,
+    /// Optional delivery lease duration in milliseconds (`1_000..=3_600_000`; default `60_000`).
+    pub lease_ms: Option<i64>,
+}
+
+/// Persisted queue row together with immutable initial request fingerprint fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentQueueKeyMatch {
+    /// Current state of the persisted queue item (may reflect later edits/promotions).
+    pub item: AgentQueueItem,
+    /// Immutable delivery mode from the original enqueue request.
+    pub initial_mode: AgentQueueMode,
+    /// Immutable lowercase hex SHA-256 of the original request text.
+    pub initial_body_sha256: String,
 }
 
 fn map_queue_db_error(error: &postgres::Error) -> AgentQueueError {
@@ -121,6 +136,7 @@ fn decode_queue_row(row: &Row) -> Result<AgentQueueItem, StoreError> {
         terminal_address: row.get("terminal_address"),
         agent_id: row.get("agent_id"),
         session_id: row.get("session_id"),
+        managed_session_id: row.get("managed_session_id"),
         idempotency_key: row.get("idempotency_key"),
         mode,
         text: row.get("body"),
@@ -131,6 +147,8 @@ fn decode_queue_row(row: &Row) -> Result<AgentQueueItem, StoreError> {
         error: row.get("error"),
         created_at_ms: row.get("created_at_ms"),
         updated_at_ms: row.get("updated_at_ms"),
+        claimed_at_ms: row.get("claimed_at_ms"),
+        lease_ms: row.get("lease_ms"),
         delivered_at_ms: row.get("delivered_at_ms"),
     })
 }
@@ -224,26 +242,42 @@ impl PostgresStore {
         }
     }
 
-    /// Looks up an existing queue item by `(principal, idempotency_key)` (owner and `spawn_reader`).
+    /// Looks up an existing queue item and its immutable request fingerprint by
+    /// `(principal, idempotency_key)` (owner and `spawn_reader`).
     pub fn find_agent_queue_by_key(
         &self,
         principal: &str,
         key: &str,
-    ) -> Result<Option<AgentQueueItem>, StoreError> {
+    ) -> Result<Option<AgentQueueKeyMatch>, StoreError> {
         let sql = format!(
-            "select {QUEUE_COLS} from spawn_agent_queue where principal = $1 and idempotency_key = $2"
+            "select {QUEUE_COLS}, initial_mode, initial_body_sha256 \
+             from spawn_agent_queue where principal = $1 and idempotency_key = $2"
         );
         match self.query_opt(&sql, &[&principal, &key])? {
-            Some(row) => decode_queue_row(&row).map(Some),
+            Some(row) => {
+                let item = decode_queue_row(&row)?;
+                let initial_mode_raw: String = row.get("initial_mode");
+                let initial_mode = AgentQueueMode::parse(&initial_mode_raw).map_err(corrupt)?;
+                let initial_body_sha256: String = row.get("initial_body_sha256");
+                Ok(Some(AgentQueueKeyMatch {
+                    item,
+                    initial_mode,
+                    initial_body_sha256,
+                }))
+            }
             None => Ok(None),
         }
     }
 
-    /// Counts open (`queued` or `delivering`) items currently buffered for `terminal`.
+    /// Counts open (`queued` or non-expired `delivering`) items currently buffered for `terminal`.
     pub fn count_open_agent_queue(&self, terminal: &TerminalAddress) -> Result<usize, StoreError> {
         let row = self.query_one(
             "select count(*)::bigint from spawn_agent_queue \
-             where terminal_address = $1 and status in ('queued', 'delivering')",
+             where terminal_address = $1 \
+               and (status = 'queued' \
+                    or (status = 'delivering' \
+                        and coalesce(claimed_at_ms, updated_at_ms) + lease_ms \
+                            > (extract(epoch from clock_timestamp()) * 1000)::bigint))",
             &[&terminal.as_str()],
         )?;
         Ok(usize::try_from(row.get::<_, i64>(0).max(0)).unwrap_or(0))
@@ -266,6 +300,9 @@ impl PostgresStore {
         obj.insert("body".to_string(), json!(params.text));
         obj.insert("claim_now".to_string(), json!(params.claim_now));
         obj.insert("is_live".to_string(), json!(params.is_live));
+        if let Some(lease_ms) = params.lease_ms {
+            obj.insert("lease_ms".to_string(), json!(lease_ms));
+        }
         obj.insert(
             "summary".to_string(),
             json!(redacted_queue_summary(params.text)),
@@ -350,7 +387,7 @@ impl PostgresStore {
         }
     }
 
-    /// Returns an unclaimed/busy `delivering` item back to `queued` preserving position.
+    /// Returns a `delivering` or `failed` item back to `queued` preserving position.
     pub fn agent_queue_requeue(
         &self,
         terminal: &TerminalAddress,
@@ -365,7 +402,7 @@ impl PostgresStore {
         parse_item_value(&res["item"])
     }
 
-    /// Completes a claimed/queued item as `delivered` or `failed` with redacted error.
+    /// Completes a claimed `delivering` item as `delivered` or `failed` with redacted error.
     pub fn agent_queue_complete(
         &self,
         terminal: &TerminalAddress,
@@ -378,6 +415,10 @@ impl PostgresStore {
             return Err(AgentQueueError::InvalidInput(
                 "queue item id must be positive".to_string(),
             ));
+        }
+        if let Some(action) = audit_action {
+            validate_complete_audit_action(delivered, action)
+                .map_err(AgentQueueError::InvalidInput)?;
         }
         let clean_error = error.map(redact);
         let payload = json!({

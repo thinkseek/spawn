@@ -45,7 +45,7 @@ macro_rules! agent_usage_body {
             "       spawn agent keys <addr> <chord...> [--if-guard <hash>] [--socket <path>] [--json]\n",
             "       spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]\n",
             "       spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]\n",
-            "       spawn agent queue <list|get|add|edit|reorder|promote|cancel|drain> <addr> [...] [--socket <path>] [--json]",
+            "       spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
         )
     };
 }
@@ -89,7 +89,7 @@ impl SocketArg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum QueueAction {
+enum QueueReadAction {
     List {
         addr: TerminalAddress,
         all: bool,
@@ -99,14 +99,10 @@ enum QueueAction {
         addr: TerminalAddress,
         id: i64,
     },
-    Add {
-        addr: TerminalAddress,
-        mode: AgentQueueMode,
-        text: String,
-        key: Option<String>,
-        expected_guard: Option<ScreenGuard>,
-        force: bool,
-    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueDbAction {
     Edit {
         addr: TerminalAddress,
         id: i64,
@@ -117,21 +113,44 @@ enum QueueAction {
         id: i64,
         before_id: Option<i64>,
     },
+    Requeue {
+        addr: TerminalAddress,
+        id: i64,
+    },
+    Cancel {
+        addr: TerminalAddress,
+        id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueLiveAction {
+    Add {
+        addr: TerminalAddress,
+        mode: AgentQueueMode,
+        text: String,
+        key: Option<String>,
+        expected_guard: Option<ScreenGuard>,
+        force: bool,
+    },
     Promote {
         addr: TerminalAddress,
         id: i64,
         expected_guard: Option<ScreenGuard>,
         force: bool,
     },
-    Cancel {
-        addr: TerminalAddress,
-        id: i64,
-    },
     Drain {
         addr: TerminalAddress,
         expected_guard: Option<ScreenGuard>,
         force: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueAction {
+    Read(QueueReadAction),
+    Db(QueueDbAction),
+    Live(QueueLiveAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,7 +407,19 @@ fn run_queue_command(
 ) -> Result<i32, String> {
     let store = crate::config::open_store()?;
     match action {
-        QueueAction::List { addr, all, limit } => {
+        QueueAction::Read(read) => run_queue_read(&store, format, read),
+        QueueAction::Db(db) => run_queue_db_mutation(&store, format, db),
+        QueueAction::Live(live) => run_queue_live_mutation(&store, socket, format, live),
+    }
+}
+
+fn run_queue_read(
+    store: &PostgresStore,
+    format: OutputFormat,
+    action: QueueReadAction,
+) -> Result<i32, String> {
+    match action {
+        QueueReadAction::List { addr, all, limit } => {
             let list = store
                 .list_agent_queue(&addr, all, limit)
                 .map_err(|err| err.to_string())?;
@@ -398,7 +429,7 @@ fn run_queue_command(
             }
             Ok(0)
         }
-        QueueAction::Get { addr, id } => {
+        QueueReadAction::Get { addr, id } => {
             let item = store
                 .get_agent_queue_item(&addr, id)
                 .map_err(|err| err.to_string())?
@@ -409,18 +440,16 @@ fn run_queue_command(
             }
             Ok(0)
         }
-        other => run_queue_mutation(&store, socket, format, other),
     }
 }
 
-fn run_queue_mutation(
+fn run_queue_db_mutation(
     store: &PostgresStore,
-    socket: &SocketArg,
     format: OutputFormat,
-    action: QueueAction,
+    action: QueueDbAction,
 ) -> Result<i32, String> {
     match action {
-        QueueAction::Edit { addr, id, text } => {
+        QueueDbAction::Edit { addr, id, text } => {
             let item = store
                 .agent_queue_edit(&addr, id, &text)
                 .map_err(|err| err.to_string())?;
@@ -430,7 +459,7 @@ fn run_queue_mutation(
             }
             Ok(0)
         }
-        QueueAction::Reorder {
+        QueueDbAction::Reorder {
             addr,
             id,
             before_id,
@@ -451,7 +480,17 @@ fn run_queue_mutation(
             }
             Ok(0)
         }
-        QueueAction::Cancel { addr, id } => {
+        QueueDbAction::Requeue { addr, id } => {
+            let item = store
+                .agent_queue_requeue(&addr, id)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&json!({ "item": item }))?,
+                OutputFormat::Human => println!("{}", format_queue_item_human(&item)),
+            }
+            Ok(0)
+        }
+        QueueDbAction::Cancel { addr, id } => {
             let item = store
                 .agent_queue_cancel(&addr, id)
                 .map_err(|err| err.to_string())?;
@@ -461,7 +500,6 @@ fn run_queue_mutation(
             }
             Ok(0)
         }
-        other => run_queue_live_mutation(store, socket, format, other),
     }
 }
 
@@ -469,7 +507,7 @@ fn run_queue_live_mutation(
     store: &PostgresStore,
     socket: &SocketArg,
     format: OutputFormat,
-    action: QueueAction,
+    action: QueueLiveAction,
 ) -> Result<i32, String> {
     let env = crate::config::herdr_discovery_env();
     let target_for = |addr| QueueHerdrTarget {
@@ -478,7 +516,7 @@ fn run_queue_live_mutation(
         discovery_env: &env,
     };
     match action {
-        QueueAction::Add {
+        QueueLiveAction::Add {
             addr,
             mode,
             text,
@@ -501,7 +539,7 @@ fn run_queue_live_mutation(
             };
             run_dispatch_with_store(store, socket, &addr, &req, &resolved_key, format)
         }
-        QueueAction::Promote {
+        QueueLiveAction::Promote {
             addr,
             id,
             expected_guard,
@@ -519,7 +557,7 @@ fn run_queue_live_mutation(
             .map_err(|(_, msg)| msg)?;
             print_dispatch_outcome(format, &outcome)
         }
-        QueueAction::Drain {
+        QueueLiveAction::Drain {
             addr,
             expected_guard,
             force,
@@ -539,11 +577,6 @@ fn run_queue_live_mutation(
             }
             Ok(0)
         }
-        QueueAction::List { .. }
-        | QueueAction::Get { .. }
-        | QueueAction::Edit { .. }
-        | QueueAction::Reorder { .. }
-        | QueueAction::Cancel { .. } => Ok(0),
     }
 }
 
@@ -1305,7 +1338,7 @@ fn parse_wait(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     })
 }
 
-const QUEUE_USAGE: &str = "usage: spawn agent queue <list|get|add|edit|reorder|promote|cancel|drain> <addr> [...] [--socket <path>] [--json]";
+const QUEUE_USAGE: &str = "usage: spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]";
 
 fn parse_queue(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     let Some((verb, rest)) = tail.split_first() else {
@@ -1313,14 +1346,19 @@ fn parse_queue(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     };
     match verb.as_str() {
         "list" => parse_queue_list(rest),
-        "get" => parse_queue_item_only("get", rest, |addr, id| QueueAction::Get { addr, id }),
+        "get" => parse_queue_item_only("get", rest, |addr, id| {
+            QueueAction::Read(QueueReadAction::Get { addr, id })
+        }),
         "add" => parse_queue_add(rest),
         "edit" => parse_queue_edit(rest),
         "reorder" => parse_queue_reorder(rest),
         "promote" => parse_queue_promote(rest),
-        "cancel" => {
-            parse_queue_item_only("cancel", rest, |addr, id| QueueAction::Cancel { addr, id })
-        }
+        "requeue" => parse_queue_item_only("requeue", rest, |addr, id| {
+            QueueAction::Db(QueueDbAction::Requeue { addr, id })
+        }),
+        "cancel" => parse_queue_item_only("cancel", rest, |addr, id| {
+            QueueAction::Db(QueueDbAction::Cancel { addr, id })
+        }),
         "drain" => parse_queue_drain(rest),
         other => Err(format!("unknown queue subcommand {other:?}\n{QUEUE_USAGE}")),
     }
@@ -1387,7 +1425,11 @@ fn parse_queue_list(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::List { addr, all, limit }),
+        action: AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
+            addr,
+            all,
+            limit,
+        })),
     })
 }
 
@@ -1497,14 +1539,14 @@ fn parse_queue_add(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::Add {
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
             addr,
             mode,
             text,
             key,
             expected_guard,
             force,
-        }),
+        })),
     })
 }
 
@@ -1539,7 +1581,7 @@ fn parse_queue_edit(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::Edit { addr, id, text }),
+        action: AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit { addr, id, text })),
     })
 }
 
@@ -1599,11 +1641,11 @@ fn parse_queue_reorder(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::Reorder {
+        action: AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
             addr,
             id,
             before_id,
-        }),
+        })),
     })
 }
 
@@ -1621,12 +1663,12 @@ fn parse_queue_promote(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::Promote {
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
             addr,
             id,
             expected_guard,
             force,
-        }),
+        })),
     })
 }
 
@@ -1642,11 +1684,11 @@ fn parse_queue_drain(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
-        action: AgentAction::Queue(QueueAction::Drain {
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
             addr,
             expected_guard,
             force,
-        }),
+        })),
     })
 }
 
@@ -2548,81 +2590,81 @@ mod tests {
             ]))
             .expect("queue list")
             .action,
-            AgentAction::Queue(QueueAction::List {
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
                 addr: addr("t1"),
                 all: true,
                 limit: 50,
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "get", "t1", "42"]))
                 .expect("queue get")
                 .action,
-            AgentAction::Queue(QueueAction::Get {
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::Get {
                 addr: addr("t1"),
                 id: 42,
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "add", "t1", "next", "--key", "q-1"]))
                 .expect("queue add")
                 .action,
-            AgentAction::Queue(QueueAction::Add {
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
                 addr: addr("t1"),
                 mode: AgentQueueMode::Queue,
                 text: "next".to_string(),
                 key: Some("q-1".to_string()),
                 expected_guard: None,
                 force: false,
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "add", "t1", "--mode", "interrupt"]))
                 .expect("queue add interrupt")
                 .action,
-            AgentAction::Queue(QueueAction::Add {
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
                 addr: addr("t1"),
                 mode: AgentQueueMode::Interrupt,
                 text: String::new(),
                 key: None,
                 expected_guard: None,
                 force: false,
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "edit", "t1", "42", "updated"]))
                 .expect("queue edit")
                 .action,
-            AgentAction::Queue(QueueAction::Edit {
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit {
                 addr: addr("t1"),
                 id: 42,
                 text: "updated".to_string(),
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "reorder", "t1", "42", "--before", "10"]))
                 .expect("queue reorder before")
                 .action,
-            AgentAction::Queue(QueueAction::Reorder {
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
                 addr: addr("t1"),
                 id: 42,
                 before_id: Some(10),
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "reorder", "t1", "42", "--end"]))
                 .expect("queue reorder end")
                 .action,
-            AgentAction::Queue(QueueAction::Reorder {
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
                 addr: addr("t1"),
                 id: 42,
                 before_id: None,
-            })
+            }))
         );
     }
 
     #[test]
-    fn parses_queue_promote_cancel_drain_and_rejects_invalid_flags() {
+    fn parses_queue_promote_requeue_cancel_drain_and_rejects_invalid_flags() {
         assert_eq!(
             parse_args(&vecs(&[
                 "queue",
@@ -2634,37 +2676,48 @@ mod tests {
             ]))
             .expect("queue promote")
             .action,
-            AgentAction::Queue(QueueAction::Promote {
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
                 addr: addr("t1"),
                 id: 42,
                 expected_guard: Some(ScreenGuard::from_raw(0x5)),
                 force: false,
-            })
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "requeue", "t1", "42"]))
+                .expect("queue requeue")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Requeue {
+                addr: addr("t1"),
+                id: 42,
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "cancel", "t1", "42"]))
                 .expect("queue cancel")
                 .action,
-            AgentAction::Queue(QueueAction::Cancel {
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Cancel {
                 addr: addr("t1"),
                 id: 42,
-            })
+            }))
         );
         assert_eq!(
             parse_args(&vecs(&["queue", "drain", "t1", "--force"]))
                 .expect("queue drain")
                 .action,
-            AgentAction::Queue(QueueAction::Drain {
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
                 addr: addr("t1"),
                 expected_guard: None,
                 force: true,
-            })
+            }))
         );
         for bad in [
             &["queue"][..],
             &["queue", "unknown"],
             &["queue", "list", "t1", "--limit", "501"],
             &["queue", "get", "t1", "0"],
+            &["queue", "requeue", "t1", "0"],
+            &["queue", "requeue", "t1", "42", "extra"],
             &["queue", "reorder", "t1", "5"],
             &["queue", "reorder", "t1", "5", "--before", "5"],
             &["queue", "reorder", "t1", "5", "--before", "2", "--end"],
@@ -2692,6 +2745,7 @@ mod tests {
             terminal_address: "t1".to_string(),
             agent_id: "agent_1".to_string(),
             session_id: "session_1".to_string(),
+            managed_session_id: None,
             idempotency_key: "k-7".to_string(),
             mode: AgentQueueMode::Queue,
             text: "check status".to_string(),
@@ -2702,6 +2756,8 @@ mod tests {
             error: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
+            claimed_at_ms: None,
+            lease_ms: 60_000,
             delivered_at_ms: None,
         };
         let list = AgentQueueList {
