@@ -42,7 +42,28 @@ fn check_digest_syntax(text: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// What a job is.
+/// Variables a `JobKind::Agent` grant's `env` may name, and no others
+/// (Go `spawn-node` `proto.AllowedAgentGrantEnv` at `94e5bc16`). A name
+/// outside this list makes the node refuse the grant.
+pub const AGENT_GRANT_ENV: [&str; 11] = [
+    "LANG",
+    "TERM",
+    "NO_COLOR",
+    "SPAWN_AGENT_MODEL",
+    "SPAWN_EXECUTION_ID",
+    "SPAWN_SESSION_ID",
+    "SPAWN_TASK_ID",
+    "SPAWN_MISSION_ID",
+    "CLAUDE_MODEL",
+    "ANTHROPIC_MODEL",
+    "OPENAI_MODEL",
+];
+
+/// What a job is. The wire tags are the Go node's `proto.JobKind*`
+/// constants. A node older than `spawn-node@94e5bc16` refuses a grant
+/// whose kind it does not know (`grant: kind "agent"`) and never takes the
+/// lease, so the control plane grants `agent` only to a node that
+/// advertises agent support (`node_proto::agent::eligible`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
@@ -52,11 +73,119 @@ pub enum JobKind {
     Build,
     /// De-batch job.
     DeBatch,
+    /// An agent session the node runs through `spawn-hc`
+    /// ([`AgentInputs`]).
+    Agent,
+}
+
+/// A grant's `inputs`: a gate's commits, or an agent's session. Which one a
+/// grant carries is fixed by its [`JobKind`] ([`Grant::validate`]). The two
+/// shapes share no required field, so the wire needs no tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GrantInputs {
+    /// The inputs of a `gate` job.
+    Gate(GateInputs),
+    /// The inputs of an `agent` job.
+    Agent(AgentInputs),
+}
+
+/// How an agent session starts (Go `AgentGrantInputs.PromptMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// A long-lived interactive session.
+    Interactive,
+    /// One prompt, one answer, then the engine exits.
+    Oneshot,
+    /// Continue the native session `resume_native_session_id`.
+    Resume,
+}
+
+/// The inputs of an agent job (Go `proto.AgentGrantInputs` at
+/// `94e5bc16`, field for field). Every field but `engine` is written only
+/// when set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInputs {
+    /// Engine name, `^[a-z0-9][a-z0-9_-]{0,31}$` (`claude`, `codex`, ...).
+    pub engine: String,
+    /// Node-local terminal name; the node picks one from the job id when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// The workspace the session works in, as the node names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ref: Option<String>,
+    /// The workspace snapshot the session starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_digest: Option<String>,
+    /// Working directory under the node's agent work root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// How the session starts (interactive when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_mode: Option<PromptMode>,
+    /// First prompt sent to the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+    /// Native session to continue: non-empty when `prompt_mode` is
+    /// `resume`, absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_native_session_id: Option<String>,
+    /// Model the engine is started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-turn timeout in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_timeout_s: Option<u64>,
+    /// `spawn-hc` session the terminal joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_session: Option<String>,
+}
+
+/// `^[a-z0-9][a-z0-9_-]{0,31}$` (Go `proto.ValidEngine`).
+pub fn is_engine(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+impl AgentInputs {
+    /// The checks the Go node makes (`ParseAgentGrantInputs`), and one it
+    /// leaves to the engine: a resumed session names its native session (a
+    /// non-empty one), and any other session names none, not even an empty
+    /// one (the member is absent).
+    pub fn validate(&self) -> Result<(), Error> {
+        if !is_engine(&self.engine) {
+            return Err(Error::Grant("agent engine"));
+        }
+        if let Some(terminal) = self.terminal.as_deref() {
+            super::agent_events::validate_node_local_terminal(terminal)
+                .map_err(|_| Error::Grant("agent terminal"))?;
+        }
+        let resumes = self.prompt_mode == Some(PromptMode::Resume);
+        match (resumes, self.resume_native_session_id.as_deref()) {
+            (true, Some(id)) if !id.is_empty() => Ok(()),
+            (false, None) => Ok(()),
+            _ => Err(Error::Grant("agent resume_native_session_id")),
+        }
+    }
+}
+
+/// True when `name` is a database credential the node must never receive
+/// (Go `CheckGrantEnvForKind`): any `*DATABASE_URL*`, `PGPASSWORD`,
+/// `PGPASSFILE`, in any case.
+fn names_database(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE"
 }
 
 /// The immutable inputs of a gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GrantInputs {
+pub struct GateInputs {
     /// Repository slug.
     pub repo: String,
     /// Base commit.
@@ -130,7 +259,7 @@ pub struct Grant {
     /// Hard wall timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_s: Option<u64>,
-    /// Gate inputs.
+    /// The job's inputs, of the shape its `kind` fixes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<GrantInputs>,
     /// Extra environment variables.
@@ -163,6 +292,25 @@ impl Grant {
             .find(|name| NODE_OWNED_ENV.contains(name))
         {
             return Err(Error::ForbiddenEnv(name.to_string()));
+        }
+        match (self.kind, &self.inputs) {
+            (JobKind::Agent, Some(GrantInputs::Agent(inputs))) => {
+                inputs.validate()?;
+                if let Some(name) = self
+                    .env
+                    .iter()
+                    .flat_map(OrderedMap::keys)
+                    .find(|name| names_database(name) || !AGENT_GRANT_ENV.contains(name))
+                {
+                    return Err(Error::AgentEnv(name.to_string()));
+                }
+            }
+            (JobKind::Agent, _) => return Err(Error::Grant("agent inputs")),
+            (_, Some(GrantInputs::Agent(_))) => return Err(Error::Grant("inputs")),
+            (
+                JobKind::Gate | JobKind::Build | JobKind::DeBatch,
+                Some(GrantInputs::Gate(_)) | None,
+            ) => {}
         }
         for artifact in self.artifact_urls.iter().flatten() {
             check_digest_syntax(&artifact.digest).map_err(|_| Error::Grant("artifact digest"))?;
