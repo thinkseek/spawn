@@ -17,11 +17,15 @@
 //!   `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`,
 //!   `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`). A node never receives a
 //!   database URL: a value that names one is dropped too.
-//! - **Queue and fallback** ([`step`], `wait_for_lease`): a job is queued
-//!   with `spawn_remote_job_enqueue`; a job no node leased within
+//! - **Queue and fallback** ([`look`], [`Primary::follow`]): a job is
+//!   queued with `spawn_remote_job_enqueue`; a job no node leased within
 //!   `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s) is taken back with
 //!   `spawn_remote_job_take_local`, the fenced compare-and-set a node's
-//!   result also goes through: exactly one of the two wins.
+//!   result also goes through: exactly one of the two wins. What happens to
+//!   a gate no node gave a verdict on is the [`Fallback`]: judged on this
+//!   host (`SPAWN_GATE_REMOTE=node`, fallback_local), or never
+//!   (`node-required`, [`Fallback::RemoteRequired`]: a thin control plane
+//!   compiles nothing, so the judging is refused and the task waits).
 //! - **A stored result** ([`read_stored`], [`judge_stored`]): the gateway's
 //!   `SPAWN_NODE_RESULTS/<job>.<epoch>/{meta.json,log}` is read back into a
 //!   [`gate::Run`] (the log split at `stdout_bytes`, so stderr's lines are
@@ -1581,8 +1585,40 @@ pub(super) fn settle(
 
 /// Where a task's candidate gate is judged (design §12.2 S5): unset, empty
 /// or `local`, on this host as ever; `node`, on spawn-node v1 first
-/// ([`Primary`]). Any other value is refused, and the gates stay local.
+/// ([`Primary`]), on this host when no node gives a verdict; `node-required`,
+/// on spawn-node v1 only ([`Fallback::RemoteRequired`]). Any other value is
+/// refused, and the gates stay local.
 pub(super) const GATE_REMOTE_ENV: &str = "SPAWN_GATE_REMOTE";
+
+/// What a gate no node gave a verdict to believe becomes (owner decision
+/// 3A: a thin control plane never compiles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fallback {
+    /// `SPAWN_GATE_REMOTE=node`: judged on this host instead
+    /// ([`PrimaryOutcome::Local`]).
+    FallbackLocal,
+    /// `SPAWN_GATE_REMOTE=node-required`: never judged on this host; the
+    /// judging is refused ([`PrimaryOutcome::Refused`]), fail closed.
+    RemoteRequired,
+}
+
+impl Fallback {
+    /// `outcome` under this fallback: a [`PrimaryOutcome::Local`] stays one
+    /// for [`Self::FallbackLocal`] and is refused for
+    /// [`Self::RemoteRequired`]; any other outcome is left as it is.
+    pub(super) fn apply(self, outcome: PrimaryOutcome) -> PrimaryOutcome {
+        match (self, outcome) {
+            (Self::RemoteRequired, PrimaryOutcome::Local { why }) => {
+                PrimaryOutcome::Refused { why }
+            }
+            (_, outcome) => outcome,
+        }
+    }
+}
+
+/// The reason a judging refused under [`Fallback::RemoteRequired`] records.
+pub(super) const REMOTE_REQUIRED: &str =
+    "no node's verdict, and this control plane judges no gate itself (remote_required)";
 
 /// `1` beside `SPAWN_GATE_REMOTE=node`: a node's rejection on the job's own
 /// inputs is believed too (M3b). Unset, empty or `0`: only an acceptance is
@@ -1611,6 +1647,7 @@ const PRIMARY_REGISTRY_EVERY: Duration = Duration::from_hours(1);
 /// at, and how long a leased job may take in all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PrimarySettings {
+    pub(super) fallback: Fallback,
     pub(super) believe_reject: bool,
     pub(super) artifacts: PathBuf,
     pub(super) results: PathBuf,
@@ -1621,20 +1658,23 @@ pub(super) struct PrimarySettings {
 }
 
 /// The primary path's settings from the environment (`lookup`): None
-/// unless [`GATE_REMOTE_ENV`] is `node` (unset, empty and `local` are this
-/// host's gate, unchanged); an error, and no remote judging, for another
-/// value of it or of [`BELIEVE_REJECT_ENV`], or without an artifact or
-/// results directory.
+/// unless [`GATE_REMOTE_ENV`] is `node` or `node-required` (unset, empty and
+/// `local` are this host's gate, unchanged); an error, and no remote
+/// judging, for another value of it or of [`BELIEVE_REJECT_ENV`], or
+/// without an artifact or results directory.
 pub(super) fn primary_settings(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<PrimarySettings>, String> {
-    match lookup(GATE_REMOTE_ENV).as_deref().map(str::trim) {
+    let fallback = match lookup(GATE_REMOTE_ENV).as_deref().map(str::trim) {
         None | Some("" | "local") => return Ok(None),
-        Some("node") => {}
+        Some("node") => Fallback::FallbackLocal,
+        Some("node-required") => Fallback::RemoteRequired,
         Some(other) => {
-            return Err(format!("{GATE_REMOTE_ENV} is local or node, not {other:?}"));
+            return Err(format!(
+                "{GATE_REMOTE_ENV} is local, node or node-required, not {other:?}"
+            ));
         }
-    }
+    };
     let believe_reject = match lookup(BELIEVE_REJECT_ENV).as_deref().map(str::trim) {
         None | Some("" | "0") => false,
         Some("1") => true,
@@ -1646,7 +1686,9 @@ pub(super) fn primary_settings(
         lookup(name)
             .map(|text| PathBuf::from(text.trim()))
             .filter(|path| path.is_absolute())
-            .ok_or_else(|| format!("{GATE_REMOTE_ENV}=node needs {name}, an absolute directory"))
+            .ok_or_else(|| {
+                format!("{GATE_REMOTE_ENV}=node(-required) needs {name}, an absolute directory")
+            })
     };
     let artifacts = directory(ARTIFACTS_ENV)?;
     let results = directory(RESULTS_ENV)?;
@@ -1654,8 +1696,9 @@ pub(super) fn primary_settings(
         .filter(|text| !text.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| lookup("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-        .ok_or_else(|| format!("{GATE_REMOTE_ENV}=node needs CARGO_HOME or HOME"))?;
+        .ok_or_else(|| format!("{GATE_REMOTE_ENV}=node(-required) needs CARGO_HOME or HOME"))?;
     Ok(Some(PrimarySettings {
+        fallback,
         believe_reject,
         artifacts,
         results,
@@ -1703,6 +1746,10 @@ pub(super) enum PrimaryOutcome {
     /// waited: a job still queued is taken back, a leased one's result is
     /// never read.
     Stopped,
+    /// No node gave a verdict to believe, for `why`, and this control
+    /// plane judges no gate itself ([`Fallback::RemoteRequired`]): nothing
+    /// is judged here; the judging ends without a verdict.
+    Refused { why: String },
 }
 
 /// A node's verdict the primary path believed: `given` is what the node
@@ -2033,8 +2080,21 @@ impl Primary {
     }
 
     /// Judge `request` on a node: publish and queue its job, then follow it
-    /// ([`Self::follow`]). `stopped` says whether the judging was stopped.
+    /// ([`Self::follow`]); what no node gave a verdict on goes by the
+    /// [`Fallback`]. `stopped` says whether the judging was stopped.
     pub(super) fn judge(
+        &self,
+        store: &PostgresStore,
+        request: &PrimaryRequest<'_>,
+        stopped: &dyn Fn() -> bool,
+    ) -> PrimaryOutcome {
+        self.settings
+            .fallback
+            .apply(self.judge_on_node(store, request, stopped))
+    }
+
+    /// [`Self::judge`] before its [`Fallback`].
+    fn judge_on_node(
         &self,
         store: &PostgresStore,
         request: &PrimaryRequest<'_>,
@@ -2217,6 +2277,13 @@ impl Primary {
                     "integrate: task {task}: node {node}'s rejection on {job_id} names no \
                      failure of the work's: its strikes are not reset"
                 );
+                // Believed or not, the integrator judges such a rejection
+                // here; a control plane that judges nothing says so now.
+                if self.settings.fallback == Fallback::RemoteRequired {
+                    return Settled::Local(format!(
+                        "node {node}'s rejection on {job_id} names no failure of the work's"
+                    ));
+                }
             } else if let Err(error) = settle(store, row, &judged) {
                 eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
             }
@@ -4114,5 +4181,137 @@ pub(super) mod tests {
                 path.display()
             );
         }
+    }
+
+    fn settings_of(pairs: &[(&str, &str)]) -> Result<Option<PrimarySettings>, String> {
+        primary_settings(|name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        })
+    }
+
+    /// `node-required` is the fail-closed placement of a thin control
+    /// plane; `node` keeps its local fallback; a near miss is refused.
+    #[test]
+    fn node_required_selects_remote_required_and_node_keeps_fallback_local() {
+        let dirs = [
+            ("SPAWN_NODE_ARTIFACTS", "/a"),
+            ("SPAWN_NODE_RESULTS", "/r"),
+            ("CARGO_HOME", "/c"),
+        ];
+        let with = |mode: &str| {
+            let mut pairs = dirs.to_vec();
+            pairs.push((GATE_REMOTE_ENV, mode));
+            settings_of(&pairs)
+        };
+        let required = with(" node-required ").unwrap().expect("on");
+        assert_eq!(required.fallback, Fallback::RemoteRequired);
+        assert_eq!(
+            with("node").unwrap().expect("on").fallback,
+            Fallback::FallbackLocal
+        );
+        assert_eq!(with("local").unwrap(), None);
+        for near in [
+            "node_required",
+            "required",
+            "remote-required",
+            "NODE-REQUIRED",
+        ] {
+            let refused = with(near).expect_err(near);
+            assert!(refused.contains("node-required"), "{refused}");
+        }
+        // Its directories are required as `node`'s are.
+        assert!(settings_of(&[(GATE_REMOTE_ENV, "node-required")]).is_err());
+    }
+
+    /// Under RemoteRequired a would-be local judging is refused; nothing
+    /// else changes, and `node` keeps judging here.
+    #[test]
+    fn remote_required_refuses_exactly_what_fallback_local_judges_here() {
+        let local = || PrimaryOutcome::Local {
+            why: "no node leased it".to_string(),
+        };
+        assert!(matches!(
+            Fallback::RemoteRequired.apply(local()),
+            PrimaryOutcome::Refused { why } if why == "no node leased it"
+        ));
+        assert!(matches!(
+            Fallback::FallbackLocal.apply(local()),
+            PrimaryOutcome::Local { why } if why == "no node leased it"
+        ));
+        for fallback in [Fallback::FallbackLocal, Fallback::RemoteRequired] {
+            assert!(matches!(
+                fallback.apply(PrimaryOutcome::Stopped),
+                PrimaryOutcome::Stopped
+            ));
+            assert!(matches!(
+                fallback.apply(PrimaryOutcome::Refused { why: "x".into() }),
+                PrimaryOutcome::Refused { .. }
+            ));
+        }
+    }
+
+    /// A thin control plane's judging that no node took, or that could not
+    /// even be queued, ends refused, never judged here (owner decision 3A).
+    #[test]
+    fn a_remote_required_judging_no_node_takes_is_refused_never_local() {
+        let ledger = Ledger::new("remote_required");
+        let dir = Scratch::new("remote-required");
+        let primary = |fallback: Fallback| {
+            Primary::new(
+                PrimarySettings {
+                    fallback,
+                    believe_reject: false,
+                    artifacts: dir.0.join("artifacts"),
+                    results: dir.0.join("results"),
+                    cargo_home: dir.0.join("cargo"),
+                    queue_wait: Duration::from_millis(200),
+                    every: Duration::from_millis(20),
+                    limit: Duration::from_secs(60),
+                },
+                dir.0.join("work"),
+            )
+        };
+        // Not even queued: a gate directory with no controller above it.
+        let scenarios = dir.0.join("scenarios");
+        std::fs::create_dir_all(&scenarios).unwrap();
+        let request = PrimaryRequest {
+            task: 7,
+            judging_id: Some(JUDGING.to_string()),
+            repo: &dir.0,
+            base: BASE,
+            candidate: CANDIDATE,
+            scenarios: &scenarios,
+            scenario: None,
+            gate_env: &[],
+            test_database: false,
+            d6_border: None,
+        };
+        let never = || false;
+        match primary(Fallback::RemoteRequired).judge(&ledger.store, &request, &never) {
+            PrimaryOutcome::Refused { why } => assert!(why.contains("not queued"), "{why}"),
+            other => panic!("judged here under RemoteRequired: {other:?}"),
+        }
+        assert!(matches!(
+            primary(Fallback::FallbackLocal).judge(&ledger.store, &request, &never),
+            PrimaryOutcome::Local { .. }
+        ));
+        // Queued, but no node leases it within the wait: taken back, and
+        // refused rather than judged here.
+        let remote_required = primary(Fallback::RemoteRequired);
+        let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
+        let followed = remote_required.follow(&ledger.store, 7, &job, &job_inputs(), false, &never);
+        match remote_required.settings.fallback.apply(followed) {
+            PrimaryOutcome::Refused { why } => assert!(why.contains("taken back"), "{why}"),
+            other => panic!("judged here under RemoteRequired: {other:?}"),
+        }
+        let row = ledger.store.remote_job(&job).unwrap().unwrap();
+        assert_eq!(
+            row.state(),
+            RemoteJobState::FallbackLocal,
+            "the ledger's take-back"
+        );
     }
 }

@@ -1,0 +1,596 @@
+//! `JobKind::Agent` on spawn-node v1 (AR-5B stage 1; the contract is
+//! `docs/ar-5b-remote-agent-contract.md`).
+//!
+//! Three pure pieces, so the gateway, the integrator and their tests share
+//! one copy:
+//!
+//! - **Who may run it** ([`eligible`]): a node that advertises agent
+//!   support (`versions["spawn-hc"]`, which only `spawn-node@94e5bc16` and
+//!   later write, so an older node that would refuse `kind: "agent"` is
+//!   never granted one), a free pool for the engine (`agent_<engine>`), and,
+//!   for an unattended run, the Linux namespace (`bwrap`) sandbox
+//!   ([`Isolation`]). A node without it, such as a Mac, runs only attended
+//!   sessions an operator watches (owner decision 5A).
+//! - **The grant** ([`agent_grant`]): an `agent` grant's exact fields,
+//!   validated as the Go node checks them, within 8 KiB.
+//! - **What a session cost** ([`model_usage`]): an `agent.observed` entry
+//!   of event kind [`MODEL_USAGE`] read as the [`EventKind::ModelUsage`]
+//!   the cost step folds.
+
+use serde::Deserialize;
+
+use crate::event::EventKind;
+
+use super::agent_events::NodeAgentEventsPush;
+use super::grant::{AgentInputs, Grant, GrantInputs, JobKind};
+use super::json::{self, OrderedMap};
+use super::spec::NodeSpec;
+use super::{Error, Limit, VERSION};
+
+/// The capacity pool the Go node zeroes when it has no namespace sandbox
+/// (a non-Linux host on its default launcher).
+pub const SANDBOX_POOL: &str = "gate_sandbox";
+
+/// The label an operator gives a node whose sandbox is the namespace one
+/// (`"sandbox": "namespace"` in its config, never `direct-unsafe`).
+pub const SANDBOX_LABEL: &str = "sandbox:namespace";
+
+/// The `versions` key a node writes once its `spawn-hc` probe passed.
+pub const HERDR_VERSION: &str = "spawn-hc";
+
+/// The `agent.observed` event kind that carries one model call's usage.
+pub const MODEL_USAGE: &str = "model_usage";
+
+/// The capacity pool of `engine` (`agent_claude`), which every agent grant
+/// for it costs one slot of.
+pub fn engine_pool(engine: &str) -> String {
+    format!("agent_{engine}")
+}
+
+/// Who watches an agent session (owner decision 5A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attendance {
+    /// Nobody: the session runs on its own, so it needs the sandbox.
+    Unattended,
+    /// An operator watches and controls it (a Mac, or a node being tried).
+    Attended,
+}
+
+/// How a node isolates what it runs, read from its spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// The Linux namespace (`bwrap`) sandbox: the node's
+    /// [`SANDBOX_POOL`] has slots (the node's own probe) and its operator
+    /// labelled it [`SANDBOX_LABEL`] (it is not `direct-unsafe`, which
+    /// keeps the pool on any host).
+    Namespace,
+    /// No sandbox this side can rely on.
+    Unisolated,
+}
+
+impl Isolation {
+    /// What `spec` says.
+    pub fn of(spec: &NodeSpec) -> Self {
+        let pool = spec
+            .capacities_total
+            .get(SANDBOX_POOL)
+            .copied()
+            .unwrap_or(0);
+        if pool > 0 && spec.labels.iter().any(|label| label == SANDBOX_LABEL) {
+            Self::Namespace
+        } else {
+            Self::Unisolated
+        }
+    }
+}
+
+/// Why a node may not run an agent job.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Ineligible {
+    /// The node advertises no `spawn-hc`: it is older than
+    /// `spawn-node@94e5bc16` (and would refuse the kind) or its probe failed.
+    #[error("the node runs no agent (no {HERDR_VERSION} in its versions)")]
+    NoAgentSupport,
+    /// The engine's pool is absent or empty on the node.
+    #[error("the node has no free pool for engine {0}")]
+    NoEngine(String),
+    /// An unattended session on a node without the namespace sandbox.
+    #[error("an unattended agent needs the namespace sandbox; this node runs attended ones only")]
+    Unisolated,
+}
+
+/// Whether the node `spec` describes may run `engine` with `attendance`.
+pub fn eligible(spec: &NodeSpec, engine: &str, attendance: Attendance) -> Result<(), Ineligible> {
+    let herdr = spec
+        .versions
+        .as_ref()
+        .and_then(|versions| versions.get(HERDR_VERSION))
+        .is_some_and(|version| !version.is_empty());
+    if !herdr {
+        return Err(Ineligible::NoAgentSupport);
+    }
+    let slots = spec
+        .capacities_total
+        .get(&engine_pool(engine))
+        .copied()
+        .unwrap_or(0);
+    if slots == 0 {
+        return Err(Ineligible::NoEngine(engine.to_string()));
+    }
+    match (attendance, Isolation::of(spec)) {
+        (Attendance::Unattended, Isolation::Unisolated) => Err(Ineligible::Unisolated),
+        (Attendance::Unattended, Isolation::Namespace) | (Attendance::Attended, _) => Ok(()),
+    }
+}
+
+/// The lease an agent grant is for, as the ledger gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentLease<'a> {
+    /// Job identifier.
+    pub job_id: &'a str,
+    /// Lease epoch.
+    pub lease_epoch: u64,
+    /// Attempt counter.
+    pub attempt: u64,
+    /// The node it is for (64 lowercase hex).
+    pub node_id: &'a str,
+    /// When the grant lapses (Unix ms).
+    pub expires_ms: u64,
+}
+
+/// An agent grant for `lease`: `inputs`, `env` (only names of
+/// [`super::grant::AGENT_GRANT_ENV`]), a wall clock of `timeout_s`, and one
+/// slot of the engine's pool. Refused when the Go node would refuse it, or
+/// when its bytes pass 8 KiB.
+pub fn agent_grant(
+    lease: AgentLease<'_>,
+    inputs: AgentInputs,
+    env: OrderedMap<String>,
+    timeout_s: u64,
+) -> Result<Grant, Error> {
+    let cost: OrderedMap<u64> = [(engine_pool(&inputs.engine), 1)].into_iter().collect();
+    let grant = Grant {
+        v: VERSION,
+        job_id: lease.job_id.to_string(),
+        lease_epoch: lease.lease_epoch,
+        node_id: lease.node_id.to_string(),
+        kind: JobKind::Agent,
+        expires_ms: lease.expires_ms,
+        attempt: Some(lease.attempt),
+        cost: Some(cost),
+        timeout_s: Some(timeout_s),
+        inputs: Some(GrantInputs::Agent(inputs)),
+        env: (!env.is_empty()).then_some(env),
+        requires: None,
+        artifact_urls: None,
+    };
+    grant.validate()?;
+    let size = grant.to_bytes().len();
+    if size > Limit::Grant.bytes() {
+        return Err(Error::TooLarge {
+            limit: Limit::Grant,
+            size,
+        });
+    }
+    Ok(grant)
+}
+
+/// The metadata of a [`MODEL_USAGE`] entry: the members `spawn_cost_record`
+/// reads from a `model.usage` event.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage {
+    message_id: String,
+    model: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_write_tokens: u64,
+    cache_read_tokens: u64,
+}
+
+/// The [`EventKind::ModelUsage`] an `agent.observed` entry of event kind
+/// [`MODEL_USAGE`] stands for, at its `observed_at_ms`; None for any other
+/// entry. A usage entry without its time, a message id or a model, or
+/// with metadata of another shape, is refused.
+pub fn model_usage(kind: &EventKind) -> Result<Option<EventKind>, Error> {
+    let EventKind::AgentObserved {
+        event_kind,
+        observed_at_ms,
+        metadata,
+        ..
+    } = kind
+    else {
+        return Ok(None);
+    };
+    if event_kind != MODEL_USAGE {
+        return Ok(None);
+    }
+    let usage: Usage =
+        serde_json::from_value(metadata.clone()).map_err(|_| Error::Body("model_usage"))?;
+    let at_ms = observed_at_ms.ok_or(Error::Body("model_usage observed_at_ms"))?;
+    if usage.message_id.is_empty() || usage.model.is_empty() {
+        return Err(Error::Body("model_usage"));
+    }
+    Ok(Some(EventKind::ModelUsage {
+        message_id: usage.message_id,
+        model: usage.model,
+        at_ms,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+    }))
+}
+
+/// Every model call a pushed batch records ([`model_usage`]), in order.
+pub fn usage_of(push: &NodeAgentEventsPush) -> Result<Vec<EventKind>, Error> {
+    let mut usage = Vec::new();
+    for entry in &push.events {
+        usage.extend(model_usage(&entry.kind)?);
+    }
+    Ok(usage)
+}
+
+/// A grant's bytes read back, as a node that knows every [`JobKind`] does:
+/// strict JSON, then [`Grant::validate`]. A kind this side does not know
+/// (`gate_shadow`, which only the ledger names, or any newer one) is
+/// refused here, as an older Go node refuses `agent`.
+pub fn read_grant(bytes: &[u8]) -> Result<Grant, Error> {
+    if bytes.len() > Limit::Grant.bytes() {
+        return Err(Error::TooLarge {
+            limit: Limit::Grant,
+            size: bytes.len(),
+        });
+    }
+    let grant: Grant = json::parse(bytes)?;
+    grant.validate()?;
+    Ok(grant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::grant::{GateInputs, PromptMode};
+    use super::super::result::{AGENT_DRAINED, AgentHandoff, ResultMeta, RunOutcome};
+    use super::super::spec::{Holds, Resources};
+    use super::*;
+
+    /// `proto.AgentEventsPush.Marshal()` of `spawn-node@94e5bc16`, verbatim.
+    const GO_PUSH: &str = r#"{"v":1,"cell_id":"c0","terminal":"t7","fidelity":"session_enriched","latest_key":"k-2","events":[{"source_event_id":"n252:t7:k-1","kind":{"name":"agent.observed","detail":{"terminal_address":"t7","engine":"claude","native_session_id":"nat-1","fidelity":"session_enriched","origins":["herdr_pty","native_session"],"event_kind":"tool_started","summary":"Bash: cargo test","observed_at_ms":1764400000000,"metadata":{"tool_name":"Bash"}}}},{"source_event_id":"n252:t7:k-2","kind":{"name":"agent.observed","detail":{"terminal_address":"t7","engine":"claude","native_session_id":"nat-1","fidelity":"session_enriched","origins":["native_session"],"event_kind":"model_usage","observed_at_ms":1764400000000,"metadata":{"message_id":"msg_01","model":"claude-opus-5-5","input_tokens":1200,"output_tokens":340,"cache_write_tokens":5000,"cache_read_tokens":80000}}}}]}"#;
+
+    /// `result.Meta.Marshal()` of `spawn-node@94e5bc16` for a drained agent
+    /// session, verbatim.
+    const GO_DRAINED: &str = r#"{"v":1,"job_id":"agent-0123456789ab-k3x9q2ma","lease_epoch":3,"exit_code":null,"signal":null,"timed_out":false,"self_fenced":false,"seconds":42,"verdict_raw":null,"stdout_bytes":0,"log_bytes":0,"log_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","wrapper_error":"agent_drained","agent_handoff":{"handoff_reason":"drain","terminal":"t7","engine":"claude","native_session_id":"nat-1","workspace_snapshot_digest":"sha256:ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd","latest_key":"k-2"}}"#;
+
+    /// The agent grant this side writes for [`lease`] and [`inputs`]: the
+    /// bytes `spawn-node@94e5bc16`'s `VerifyGrant` accepts and its parent
+    /// refuses (`grant: kind "agent"`), checked on N252 (PR body).
+    const AGENT_GRANT: &str = r#"{"v":1,"job_id":"agent-0123456789ab-k3x9q2ma","lease_epoch":1,"node_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","kind":"agent","expires_ms":1764400090000,"attempt":1,"cost":{"agent_claude":1},"timeout_s":3600,"inputs":{"engine":"claude","terminal":"t7","working_dir":"spawn","prompt_mode":"oneshot","initial_prompt":"Fix the failing test","model":"claude-opus-5-5","turn_timeout_s":900},"env":{"LANG":"C.UTF-8","SPAWN_TASK_ID":"42"}}"#;
+
+    const NODE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn lease() -> AgentLease<'static> {
+        AgentLease {
+            job_id: "agent-0123456789ab-k3x9q2ma",
+            lease_epoch: 1,
+            attempt: 1,
+            node_id: NODE,
+            expires_ms: 1_764_400_090_000,
+        }
+    }
+
+    fn inputs() -> AgentInputs {
+        AgentInputs {
+            engine: "claude".into(),
+            terminal: Some("t7".into()),
+            workspace_ref: None,
+            snapshot_digest: None,
+            working_dir: Some("spawn".into()),
+            prompt_mode: Some(PromptMode::Oneshot),
+            initial_prompt: Some("Fix the failing test".into()),
+            resume_native_session_id: None,
+            model: Some("claude-opus-5-5".into()),
+            turn_timeout_s: Some(900),
+            herdr_session: None,
+        }
+    }
+
+    fn env() -> OrderedMap<String> {
+        [
+            ("LANG", "C.UTF-8".to_string()),
+            ("SPAWN_TASK_ID", "42".to_string()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// A node as `spawn-node@94e5bc16` describes itself after its probes.
+    fn spec(name: &str, sandbox_slots: u64, labels: &[&str], herdr: bool) -> NodeSpec {
+        NodeSpec {
+            v: VERSION,
+            name: name.into(),
+            cell_id: "c0".into(),
+            labels: labels.iter().map(ToString::to_string).collect(),
+            resources_total: Resources {
+                cores: 192,
+                mem_mb: 1_048_576,
+                disk_mb: 4_000_000,
+            },
+            capacities_total: [(SANDBOX_POOL, sandbox_slots), ("agent_claude", 2)]
+                .into_iter()
+                .collect(),
+            tmpfs_budget_mb: 262_144,
+            holds: Holds::default(),
+            versions: herdr.then(|| [(HERDR_VERSION, "0.4.1".to_string())].into_iter().collect()),
+        }
+    }
+
+    #[test]
+    fn the_agent_grant_is_byte_for_byte_the_one_the_go_node_verifies() {
+        let grant = agent_grant(lease(), inputs(), env(), 3600).expect("a valid agent grant");
+        assert_eq!(String::from_utf8(grant.to_bytes()).unwrap(), AGENT_GRANT);
+        assert_eq!(read_grant(AGENT_GRANT.as_bytes()), Ok(grant));
+    }
+
+    #[test]
+    fn an_unknown_job_kind_is_refused_as_an_older_node_refuses_agent() {
+        for kind in ["\"gate_shadow\"", "\"quantum\"", "\"Agent\"", "null", "7"] {
+            let bytes = AGENT_GRANT.replace(
+                "\"agent\",\"expires_ms\"",
+                &format!("{kind},\"expires_ms\""),
+            );
+            assert!(
+                matches!(read_grant(bytes.as_bytes()), Err(Error::Shape(_))),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn kind_and_inputs_agree_or_the_grant_is_refused() {
+        let mut gate = agent_grant(lease(), inputs(), env(), 3600).unwrap();
+        gate.kind = JobKind::Gate;
+        gate.env = None;
+        assert_eq!(gate.validate(), Err(Error::Grant("inputs")));
+
+        let mut no_inputs = agent_grant(lease(), inputs(), env(), 3600).unwrap();
+        no_inputs.inputs = None;
+        assert_eq!(no_inputs.validate(), Err(Error::Grant("agent inputs")));
+
+        let mut gate_inputs = no_inputs.clone();
+        gate_inputs.inputs = Some(GrantInputs::Gate(GateInputs {
+            repo: "spawn".into(),
+            base: "a".repeat(40),
+            candidate: "b".repeat(40),
+            controller: "c".repeat(40),
+            scenarios_sha256: "d".repeat(64),
+            scenario: None,
+        }));
+        assert_eq!(gate_inputs.validate(), Err(Error::Grant("agent inputs")));
+        // Read back from the wire, gate-shaped inputs under `agent` stay refused.
+        assert_eq!(
+            read_grant(&gate_inputs.to_bytes()),
+            Err(Error::Grant("agent inputs"))
+        );
+    }
+
+    #[test]
+    fn an_agent_grant_names_only_agent_env_and_never_a_database() {
+        for name in [
+            "SPAWN_TEST_DATABASE_URL",
+            "DATABASE_URL",
+            "spawn_database_url",
+            "PGPASSWORD",
+            "PGPASSFILE",
+            "SPAWN_GATE_JOBS",
+            "ANTHROPIC_API_KEY",
+        ] {
+            let env: OrderedMap<String> = [(name, "x".to_string())].into_iter().collect();
+            assert!(
+                matches!(
+                    agent_grant(lease(), inputs(), env, 3600),
+                    Err(Error::AgentEnv(_) | Error::ForbiddenEnv(_))
+                ),
+                "{name}"
+            );
+        }
+        for name in ["HOME", "PATH"] {
+            let env: OrderedMap<String> = [(name, "x".to_string())].into_iter().collect();
+            assert_eq!(
+                agent_grant(lease(), inputs(), env, 3600),
+                Err(Error::ForbiddenEnv(name.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn agent_inputs_follow_the_go_node_rules() {
+        let bad = |change: fn(&mut AgentInputs)| {
+            let mut inputs = inputs();
+            change(&mut inputs);
+            agent_grant(lease(), inputs, env(), 3600)
+        };
+        assert_eq!(
+            bad(|i| i.engine = "Claude".into()),
+            Err(Error::Grant("agent engine"))
+        );
+        assert_eq!(
+            bad(|i| i.engine = String::new()),
+            Err(Error::Grant("agent engine"))
+        );
+        assert_eq!(
+            bad(|i| i.engine = "a".repeat(33)),
+            Err(Error::Grant("agent engine"))
+        );
+        assert_eq!(
+            bad(|i| i.terminal = Some("n252/t7".into())),
+            Err(Error::Grant("agent terminal"))
+        );
+        assert_eq!(
+            bad(|i| i.prompt_mode = Some(PromptMode::Resume)),
+            Err(Error::Grant("agent resume_native_session_id"))
+        );
+        assert_eq!(
+            bad(|i| i.resume_native_session_id = Some("nat-1".into())),
+            Err(Error::Grant("agent resume_native_session_id"))
+        );
+        assert!(
+            bad(|i| {
+                i.prompt_mode = Some(PromptMode::Resume);
+                i.resume_native_session_id = Some("nat-1".into());
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            bad(|i| i.initial_prompt = Some("x".repeat(9000))),
+            Err(Error::TooLarge {
+                limit: Limit::Grant,
+                ..
+            })
+        ));
+        // A prompt mode the Go node does not know is refused on the wire.
+        let bytes = AGENT_GRANT.replace("\"oneshot\"", "\"batch\"");
+        assert!(matches!(read_grant(bytes.as_bytes()), Err(Error::Shape(_))));
+    }
+
+    #[test]
+    fn unattended_agents_run_only_on_namespace_sandboxed_nodes() {
+        let n252 = spec("n252", 4, &[SANDBOX_LABEL], true);
+        assert_eq!(Isolation::of(&n252), Isolation::Namespace);
+        assert_eq!(eligible(&n252, "claude", Attendance::Unattended), Ok(()));
+        assert_eq!(eligible(&n252, "claude", Attendance::Attended), Ok(()));
+
+        // Mac24 on its default launcher: the Go node zeroes gate_sandbox.
+        let mac24 = spec("mac24", 0, &[], true);
+        assert_eq!(Isolation::of(&mac24), Isolation::Unisolated);
+        assert_eq!(
+            eligible(&mac24, "claude", Attendance::Unattended),
+            Err(Ineligible::Unisolated)
+        );
+        assert_eq!(eligible(&mac24, "claude", Attendance::Attended), Ok(()));
+
+        // A Mac on `direct-unsafe` keeps the pool, but nobody labels it
+        // namespace-sandboxed; a label without the pool is not believed either.
+        for unproven in [
+            spec("mac-direct", 4, &[], true),
+            spec("liar", 0, &[SANDBOX_LABEL], true),
+        ] {
+            assert_eq!(
+                eligible(&unproven, "claude", Attendance::Unattended),
+                Err(Ineligible::Unisolated),
+                "{}",
+                unproven.name
+            );
+        }
+    }
+
+    #[test]
+    fn an_older_or_unprobed_node_and_a_missing_engine_are_never_granted_agent() {
+        let older = spec("n252-old", 4, &[SANDBOX_LABEL], false);
+        for attendance in [Attendance::Unattended, Attendance::Attended] {
+            assert_eq!(
+                eligible(&older, "claude", attendance),
+                Err(Ineligible::NoAgentSupport)
+            );
+        }
+        let n252 = spec("n252", 4, &[SANDBOX_LABEL], true);
+        assert_eq!(
+            eligible(&n252, "codex", Attendance::Attended),
+            Err(Ineligible::NoEngine("codex".into()))
+        );
+        let mut zeroed = n252;
+        zeroed.capacities_total = [(SANDBOX_POOL, 4), ("agent_claude", 0)]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            eligible(&zeroed, "claude", Attendance::Unattended),
+            Err(Ineligible::NoEngine("claude".into()))
+        );
+    }
+
+    #[test]
+    fn a_go_push_parses_and_its_usage_is_the_model_usage_the_cost_step_folds() {
+        let push = NodeAgentEventsPush::parse(GO_PUSH.as_bytes()).expect("the Go node's push");
+        assert_eq!(push.events.len(), 2);
+        let usage = usage_of(&push).expect("well-formed usage");
+        assert_eq!(
+            usage,
+            [EventKind::ModelUsage {
+                message_id: "msg_01".into(),
+                model: "claude-opus-5-5".into(),
+                at_ms: 1_764_400_000_000,
+                input_tokens: 1200,
+                output_tokens: 340,
+                cache_write_tokens: 5000,
+                cache_read_tokens: 80000,
+            }]
+        );
+        // The members `spawn_cost_record` reads from `kind -> 'detail'`.
+        let detail = serde_json::to_value(&usage[0]).unwrap()["detail"].clone();
+        let mut keys: Vec<&str> = detail
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "at_ms",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "input_tokens",
+                "message_id",
+                "model",
+                "output_tokens"
+            ]
+        );
+        assert_eq!(usage[0].name(), "model.usage");
+    }
+
+    #[test]
+    fn malformed_usage_is_refused_not_dropped() {
+        let push = NodeAgentEventsPush::parse(GO_PUSH.as_bytes()).unwrap();
+        for broken in [
+            GO_PUSH.replace("\"message_id\":\"msg_01\"", "\"message_id\":\"\""),
+            GO_PUSH.replace("\"input_tokens\":1200", "\"input_tokens\":-1"),
+            GO_PUSH.replace(",\"cache_read_tokens\":80000", ""),
+            GO_PUSH.replace(
+                "\"cache_read_tokens\":80000",
+                "\"cache_read_tokens\":80000,\"usd\":3",
+            ),
+            GO_PUSH.replacen(
+                "\"event_kind\":\"model_usage\",\"observed_at_ms\":1764400000000",
+                "\"event_kind\":\"model_usage\"",
+                1,
+            ),
+        ] {
+            let broken = NodeAgentEventsPush::parse(broken.as_bytes()).expect("a valid push");
+            assert!(usage_of(&broken).is_err(), "{broken:?}");
+        }
+        assert_eq!(model_usage(&push.events[0].kind), Ok(None));
+        assert_eq!(model_usage(&EventKind::MessageReceived), Ok(None));
+    }
+
+    #[test]
+    fn a_drained_agent_result_carries_its_handoff() {
+        let meta = ResultMeta::parse(GO_DRAINED.as_bytes()).expect("the Go node's result line");
+        assert_eq!(meta.outcome(), Ok(RunOutcome::WrapperError(AGENT_DRAINED)));
+        let handoff = AgentHandoff::of_line(GO_DRAINED.as_bytes())
+            .unwrap()
+            .expect("a handoff");
+        assert_eq!(handoff.engine.as_deref(), Some("claude"));
+        assert_eq!(handoff.native_session_id.as_deref(), Some("nat-1"));
+        assert_eq!(
+            handoff.workspace_snapshot_digest.as_deref(),
+            Some("sha256:ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd")
+        );
+        // A gate's line carries none; a malformed line is refused first.
+        let gate = GO_DRAINED.replace(
+            &GO_DRAINED[GO_DRAINED.find(",\"agent_handoff\"").unwrap()..GO_DRAINED.len() - 1],
+            "",
+        );
+        assert_eq!(AgentHandoff::of_line(gate.as_bytes()), Ok(None));
+        assert!(AgentHandoff::of_line(b"{\"v\":2}").is_err());
+    }
+}
