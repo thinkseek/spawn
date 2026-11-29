@@ -35,14 +35,7 @@ pub(crate) fn warn_bytes_for_total(total_bytes: Option<u64>) -> u64 {
 /// `MemAvailable` and `MemTotal` of `/proc/meminfo` text, in bytes; each
 /// `None` when the text does not carry it in kB.
 fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
-    let field = |name: &str| {
-        text.lines().find_map(|line| {
-            let rest = line.strip_prefix(name)?.strip_prefix(':')?;
-            let mut words = rest.split_whitespace();
-            let kib: u64 = words.next()?.parse().ok()?;
-            (words.next()? == "kB").then(|| kib.saturating_mul(1024))
-        })
-    };
+    let field = |name: &str| crate::disk::meminfo_bytes(text, name);
     (field("MemAvailable"), field("MemTotal"))
 }
 

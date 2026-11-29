@@ -14,11 +14,16 @@ import {
   defaultExpandedIds,
   getSharedCoOwners,
   layoutMindMap,
+  mindMapEscapeAction,
   mindMapGraphIdentity,
+  mindMapNodeTitle,
   reconcileExpandedIds,
   searchMindMap,
   shouldAutoFitOnInspectorToggle,
   shouldAutoFitOnRefresh,
+  spineEdgeLabel,
+  spineLinkText,
+  spineWorkSignalText,
   validateFeatureGraph,
 } from "../src/featuresGraph.ts";
 
@@ -977,4 +982,195 @@ test("Blocker 2: Active Spine outer scroll, 3-column grid, and inspector align o
     assert.equal(desktop.columnListOverflowY, "auto");
   }
   assert.equal(evaluateCascadeAtWidth(1280).spineAvailableWidthPx, 808);
+});
+
+test("mind map search matches the Chinese title and summary as well as the English ones", () => {
+  const mission = makeMission([
+    {
+      id: "cap-serve-http-api",
+      title: "Observer HTTP API",
+      title_zh: "Observer HTTP 服务",
+      summary: "Read-only JSON endpoints.",
+      summary_zh: "只读 JSON 接口，供看板轮询。",
+    },
+    { id: "cap-other", title: "Other", title_zh: "其他能力" },
+  ]);
+  const tree = buildFeatureMindMapTree(mission);
+  assert.deepEqual([...searchMindMap(tree, "HTTP 服务").matchedIds], ["cap-serve-http-api"]);
+  assert.deepEqual([...searchMindMap(tree, "看板轮询").matchedIds], ["cap-serve-http-api"]);
+  assert.deepEqual([...searchMindMap(tree, "observer").matchedIds], ["cap-serve-http-api"]);
+  assert.deepEqual([...searchMindMap(tree, "其他").matchedIds], ["cap-other"]);
+  assert.equal(searchMindMap(tree, "不存在的词").matchedIds.size, 0);
+
+  const layout = layoutMindMap(tree, { expandedIds: new Set([tree.rootId]), searchQuery: "服务" });
+  assert.equal(layout.nodeMap["cap-serve-http-api"].isMatch, true);
+  assert.equal(layout.nodeMap["cap-other"].isDimmed, true);
+});
+
+test("mind map node titles read in Chinese: capability, mission, state cluster, range and general groups", () => {
+  const mission = makeMission([{ id: "a", title: "Alpha", title_zh: "阿尔法" }]);
+  const tree = buildFeatureMindMapTree(mission);
+  assert.equal(mindMapNodeTitle(tree.nodes.a, "zh"), "阿尔法");
+  assert.equal(mindMapNodeTitle(tree.nodes.a, "en"), "Alpha");
+  assert.equal(mindMapNodeTitle(tree.nodes[tree.rootId], "zh", "Spawn 自主演进\n详情"), "Spawn 自主演进");
+  assert.equal(mindMapNodeTitle(tree.nodes[tree.rootId], "zh"), tree.nodes[tree.rootId].title);
+  const cluster = { nodeKind: "cluster" as const, title: "Live", feature: null, clusterState: "live" as const };
+  assert.equal(mindMapNodeTitle(cluster, "zh"), "已上线");
+  assert.equal(mindMapNodeTitle(cluster, "en"), "Live");
+  const range = { nodeKind: "cluster" as const, title: "Objectives 4/001–4/012", feature: null };
+  assert.equal(mindMapNodeTitle(range, "zh"), "目标 4/001–4/012");
+  assert.equal(mindMapNodeTitle(range, "en"), "Objectives 4/001–4/012");
+  const general = { nodeKind: "cluster" as const, title: "General Capabilities", feature: null };
+  assert.equal(mindMapNodeTitle(general, "zh"), "通用能力");
+  const topic = { nodeKind: "cluster" as const, title: "Serve", feature: null };
+  assert.equal(mindMapNodeTitle(topic, "zh"), "Serve");
+});
+
+test("Active Spine dependency chips name the via capability in words, keeping the raw id in the tooltip", () => {
+  const byId = new Map([
+    ["cap-serve-http-api", { title: "Observer HTTP API", title_zh: "Observer HTTP 服务" }],
+    ["cap-en-only", { title: "English Only", title_zh: null }],
+  ]);
+  const zh = spineLinkText(
+    { viaFeatureId: "cap-serve-http-api", edgeKind: "depends_on", label: null },
+    byId,
+    "zh",
+  );
+  assert.equal(zh.text, "前置依赖 · Observer HTTP 服务");
+  assert.equal(zh.relation, "前置依赖");
+  assert.match(zh.title, /cap-serve-http-api/);
+  assert.match(zh.title, /Observer HTTP API/);
+  assert.doesNotMatch(zh.text, /cap-/);
+
+  const en = spineLinkText(
+    { viaFeatureId: "cap-serve-http-api", edgeKind: "required_by", label: "needs JSON" },
+    byId,
+    "en",
+  );
+  assert.equal(en.text, "unlocked by · Observer HTTP API");
+  assert.match(en.title, /needs JSON/);
+
+  const fallback = spineLinkText({ viaFeatureId: "cap-en-only", edgeKind: "blocks", label: null }, byId, "zh");
+  assert.equal(fallback.text, "被其阻塞 · English Only");
+  const dangling = spineLinkText({ viaFeatureId: "cap-gone", edgeKind: "blocked_by", label: null }, byId, "zh");
+  assert.equal(dangling.text, "阻塞 · cap-gone");
+
+  for (const kind of ["depends_on", "blocked_by", "blocks", "required_by"] as const) {
+    assert.ok(spineEdgeLabel(kind, "zh"));
+    assert.ok(spineEdgeLabel(kind, "en"));
+  }
+});
+
+test("Active Spine work signals read as localized words", () => {
+  assert.equal(spineWorkSignalText({ kind: "unowned" }, "zh"), "待认领 · 暂无在途任务");
+  assert.equal(spineWorkSignalText({ kind: "unowned" }, "en"), "unowned · no task in flight");
+  assert.equal(spineWorkSignalText({ kind: "idle" }, "zh"), "空闲");
+  assert.match(
+    spineWorkSignalText(
+      { kind: "blocked", blockerKind: "sent_back", reason: "tests red", taskId: 3, agentId: null, sessionId: null },
+      "zh",
+    ),
+    /^已阻塞（sent_back）：tests red$/,
+  );
+  assert.match(
+    spineWorkSignalText(
+      { kind: "active_owner", taskId: 7, agentId: "codex-1", sessionId: null, taskState: "running", activeTaskCount: 1 },
+      "zh",
+    ),
+    /^推进中 · codex-1 · 任务 #7（running）$/,
+  );
+  assert.match(
+    spineWorkSignalText(
+      { kind: "active_tasks", taskId: 9, agentId: null, sessionId: null, taskState: "queued", activeTaskCount: 2 },
+      "zh",
+    ),
+    /^在途任务 2 个/,
+  );
+  assert.match(
+    spineWorkSignalText(
+      { kind: "recent_owner", taskId: null, agentId: "claude", sessionId: null, taskState: "done" },
+      "zh",
+    ),
+    /^最近负责人：claude（done）$/,
+  );
+});
+
+test("Esc on the fullscreen mind map closes the inspector first, then leaves fullscreen, and yields to other layers", () => {
+  assert.equal(
+    mindMapEscapeAction({ fullscreen: true, inspectorOpen: true, handledElsewhere: false }),
+    "close_inspector",
+  );
+  assert.equal(
+    mindMapEscapeAction({ fullscreen: true, inspectorOpen: false, handledElsewhere: false }),
+    "exit_fullscreen",
+  );
+  assert.equal(
+    mindMapEscapeAction({ fullscreen: true, inspectorOpen: true, handledElsewhere: true }),
+    "none",
+  );
+  assert.equal(
+    mindMapEscapeAction({ fullscreen: false, inspectorOpen: true, handledElsewhere: false }),
+    "none",
+  );
+});
+
+test("mind map fullscreen shell, compact summary bar, folded details and canvas height are wired in source", () => {
+  const read = (name: string) =>
+    readFileSync(new URL(`../src/components/features/${name}`, import.meta.url), "utf8");
+  const mapView = read("FeatureMapView.tsx");
+  const mindMap = read("FeatureMindMap.tsx");
+  const spine = read("ActiveSpineView.tsx");
+  const inspector = read("FeatureInspector.tsx");
+
+  // Fullscreen covers the whole viewport (sidebar and page header included).
+  assert.match(mapView, /"fixed inset-0 z-50 flex flex-col bg-page-canvas"/);
+  assert.match(mapView, /data-mindmap-shell="true"/);
+  // The fullscreen inspector floats over the canvas instead of shrinking it.
+  assert.match(
+    mapView,
+    /data-mindmap-overlay-drawer="true"[\s\S]*absolute inset-y-0 right-0 z-30 flex w-\[400px\] max-w-\[92vw\]/,
+  );
+  assert.match(mapView, /window\.addEventListener\("keydown"/);
+  assert.match(mapView, /mindMapEscapeAction\(/);
+
+  // Mind map mode swaps the tall header stack for a one-line summary bar whose
+  // details stay folded until asked for.
+  assert.match(mapView, /data-mindmap-summary="true"/);
+  assert.match(mapView, /useState\(false\);\s*const panelId = useId\(\)/);
+  assert.match(mapView, /aria-expanded=\{open\}/);
+  assert.match(mapView, /"详情 \/ 监控"/);
+  assert.match(mapView, /\{open && \(\s*<div id=\{panelId\}[\s\S]*<MissionHeaderStack/);
+  assert.match(mapView, /missionAlertCount\(mission, graphIssues\.length\)/);
+  assert.match(mapView, /"控制面只读快照"/);
+  const mindmapBranch = mapView.slice(
+    mapView.indexOf('viewMode === "mindmap" ? ('),
+    mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">'),
+  );
+  assert.doesNotMatch(mindmapBranch, /<MissionHeaderStack/);
+  assert.match(mindmapBranch, /overflow-x-hidden overflow-y-auto/);
+
+  // The canvas keeps a real height outside fullscreen and refits on resize.
+  assert.match(mindMap, /min-h-\[max\(520px,62dvh\)\]/);
+  assert.match(mindMap, /new ResizeObserver\(/);
+  assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
+  assert.match(mindMap, /Minimize2/);
+  assert.match(mindMap, /"退出全屏"/);
+  assert.match(mindMap, /"拖拽平移 · 滚轮缩放 · 点击节点查看详情"/);
+  assert.match(mindMap, /relationLabel\(kind, locale\)/);
+  assert.match(mindMap, /stateLabel\(state, locale\)/);
+  assert.doesNotMatch(mindMap, /placeholder="Filter nodes/);
+
+  // Active Spine: reading guide, localized columns, and readable link chips.
+  assert.match(spine, /data-spine-reading-guide="true"/);
+  for (const words of ["上游前置依赖", "核心主心骨", "解锁的下游能力", "返回全局主心骨", "直接依赖", "导图查看"]) {
+    assert.ok(spine.includes(words), `ActiveSpineView names ${words}`);
+  }
+  assert.match(spine, /spineLinkText\(link, featuresById, locale\)/);
+  assert.doesNotMatch(spine, /·\s*\{link\.viaFeatureId\}/);
+  assert.doesNotMatch(spine, /role="button"/);
+
+  // The inspector localizes its sections and fills the overlay when floating.
+  assert.match(inspector, /overlay\s*\?\s*"min-h-0"/);
+  assert.match(inspector, /"状态证据"/);
+  assert.match(inspector, /relationLabel\(rel\.kind, locale, true\)/);
 });
