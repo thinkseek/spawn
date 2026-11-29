@@ -579,7 +579,7 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
     }
 
     let core_found = collect_prod_std_net_files(&root, "spawn-core");
-    let core_allowed: BTreeSet<String> = ["crates/spawn-core/src/bridge.rs"]
+    let core_allowed: BTreeSet<String> = ["crates/spawn-core/src/bridge/config.rs"]
         .into_iter()
         .map(str::to_string)
         .collect();
