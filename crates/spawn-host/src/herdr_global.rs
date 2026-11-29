@@ -507,9 +507,45 @@ impl HerdrGlobalClient {
         visibility: DiscoveryScope,
     ) -> Result<TuiSnapshot, GlobalHerdrError> {
         let procs = ProcSnapshot::capture();
-        let (snap, _, _, _) =
+        let (snap, _, _, _, _) =
             self.capture_snapshot_meta_in(&procs, address, visibility, "snapshot")?;
         Ok(snap)
+    }
+
+    /// Resolves a terminal's [`TerminalOrigin`] while enforcing `visibility` before
+    /// reading any screen buffer or PG state (`ForbiddenExternal` for external
+    /// terminals under [`DiscoveryScope::SpawnManagedOnly`]).
+    pub fn terminal_origin_scoped(
+        &self,
+        address: &str,
+        visibility: DiscoveryScope,
+    ) -> Result<TerminalOrigin, GlobalHerdrError> {
+        TerminalAddress::parse(address)
+            .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
+        let info = self.call_rpc("terminal.get", &json!({ "terminal": address }), CALL_LIMIT)?;
+        let origin = TerminalOrigin::from_labels(&parse_labels(&info["labels"]));
+        if visibility == DiscoveryScope::SpawnManagedOnly
+            && !matches!(origin, TerminalOrigin::SpawnManaged { .. })
+        {
+            return Err(GlobalHerdrError::new(
+                GlobalErrorKind::ForbiddenExternal,
+                format!("forbidden: read-only viewer cannot inspect external terminal {address}"),
+            ));
+        }
+        Ok(origin)
+    }
+
+    /// Captures a structured [`TuiSnapshot`] alongside the terminal's [`TerminalOrigin`]
+    /// in a single pass while enforcing `visibility`.
+    pub fn inspect_terminal_scoped(
+        &self,
+        address: &str,
+        visibility: DiscoveryScope,
+    ) -> Result<(TuiSnapshot, TerminalOrigin), GlobalHerdrError> {
+        let procs = ProcSnapshot::capture();
+        let (snap, origin, _, _, _) =
+            self.capture_snapshot_meta_in(&procs, address, visibility, "inspect")?;
+        Ok((snap, origin))
     }
 
     /// Returns incremental fused events strictly newer than `after_key` (or newest
@@ -523,7 +559,7 @@ impl HerdrGlobalClient {
         after_key: Option<&str>,
     ) -> Result<FusedEventsReport, GlobalHerdrError> {
         let procs = ProcSnapshot::capture();
-        let (snap, pid, is_live, has_osc) =
+        let (snap, _origin, pid, is_live, has_osc) =
             self.capture_snapshot_meta_in(&procs, address, visibility, "inspect")?;
         let herdr_events = herdr_events_from_snapshot(&snap, is_live);
         let engine = snap.agent().map(str::to_string);
@@ -591,7 +627,7 @@ impl HerdrGlobalClient {
         address: &str,
         visibility: DiscoveryScope,
         action_verb: &str,
-    ) -> Result<(TuiSnapshot, Option<u32>, bool, bool), GlobalHerdrError> {
+    ) -> Result<(TuiSnapshot, TerminalOrigin, Option<u32>, bool, bool), GlobalHerdrError> {
         TerminalAddress::parse(address)
             .map_err(|msg| GlobalHerdrError::new(GlobalErrorKind::InvalidParams, msg))?;
         let info = self.call_rpc("terminal.get", &json!({ "terminal": address }), CALL_LIMIT)?;
@@ -638,7 +674,7 @@ impl HerdrGlobalClient {
                     }
                 },
             );
-            return Ok((snap, pid, is_live, has_osc));
+            return Ok((snap, origin, pid, is_live, has_osc));
         }
 
         let read = self.call_rpc(
@@ -663,7 +699,7 @@ impl HerdrGlobalClient {
             rule: reading.rule.as_deref(),
             blocker_visible: reading.blocker_visible,
         });
-        Ok((snap, pid, is_live, has_osc))
+        Ok((snap, origin, pid, is_live, has_osc))
     }
 
     /// Executes a single [`TuiAction`] against a live terminal.

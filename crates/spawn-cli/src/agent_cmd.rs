@@ -15,12 +15,24 @@ use spawn_core::agent_events::{
     AgentHealth, DEFAULT_FUSED_EVENT_LIMIT, EventOrigin, FusedAgentEvent, FusedEventKind,
     FusedEventsReport, ObservabilitySource, UsageTotals,
 };
+use spawn_core::agent_queue::{
+    AgentQueueDispatchOutcome, AgentQueueDispatchRequest, AgentQueueDrainOutcome,
+    AgentQueueDrainRequest, AgentQueueItem, AgentQueueList, AgentQueueMode,
+    AgentQueuePromoteRequest, DEFAULT_QUEUE_LIST_LIMIT, MAX_LEDGER_BATCH_EVENTS,
+    MAX_QUEUE_LIST_LIMIT, build_ledger_batch, resolve_terminal_ledger_identity, validate_queue_key,
+    validate_queue_text,
+};
 use spawn_core::tui::{
     DiscoveredTerminal, KeyChord, KeyChordSequence, ScreenGuard, SendPolicy, SnapshotFidelity,
     TerminalAddress, TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot,
     WaitReason,
 };
 use spawn_host::herdr_global::{DiscoveryScope, HerdrGlobalClient, SocketScope};
+use spawn_postgres::PostgresStore;
+
+use crate::serve::agent_queue::{
+    QueueHerdrTarget, QueueStoreAccess, dispatch_queue, drain_queue, promote_queue_item,
+};
 
 macro_rules! agent_usage_body {
     ($first_prefix:literal) => {
@@ -28,11 +40,12 @@ macro_rules! agent_usage_body {
             $first_prefix,
             "spawn agent ls [--all] [--socket <path>] [--json]\n",
             "       spawn agent snapshot <addr> [--socket <path>] [--json]\n",
-            "       spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--socket <path>] [--json]\n",
-            "       spawn agent send <addr> <text> [--if-guard <hash> | --force] [--socket <path>] [--json]\n",
+            "       spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--persist] [--socket <path>] [--json]\n",
+            "       spawn agent send <addr> [<text>] [--if-guard <hash> | --force] [--mode auto|steer|queue|interrupt] [--key <idempotency-key>] [--socket <path>] [--json]\n",
             "       spawn agent keys <addr> <chord...> [--if-guard <hash>] [--socket <path>] [--json]\n",
             "       spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]\n",
-            "       spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]",
+            "       spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]\n",
+            "       spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
         )
     };
 }
@@ -62,14 +75,82 @@ enum SocketArg {
 }
 
 impl SocketArg {
-    fn resolve(&self) -> Result<SocketScope, String> {
-        let explicit = match self {
+    fn explicit_path(&self) -> Option<&std::path::Path> {
+        match self {
             Self::Auto => None,
             Self::Explicit(path) => Some(path.as_path()),
-        };
-        SocketScope::resolve(explicit, &crate::config::herdr_discovery_env())
+        }
+    }
+
+    fn resolve(&self) -> Result<SocketScope, String> {
+        SocketScope::resolve(self.explicit_path(), &crate::config::herdr_discovery_env())
             .map_err(|err| err.to_string())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueReadAction {
+    List {
+        addr: TerminalAddress,
+        all: bool,
+        limit: usize,
+    },
+    Get {
+        addr: TerminalAddress,
+        id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueDbAction {
+    Edit {
+        addr: TerminalAddress,
+        id: i64,
+        text: String,
+    },
+    Reorder {
+        addr: TerminalAddress,
+        id: i64,
+        before_id: Option<i64>,
+    },
+    Requeue {
+        addr: TerminalAddress,
+        id: i64,
+    },
+    Cancel {
+        addr: TerminalAddress,
+        id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueLiveAction {
+    Add {
+        addr: TerminalAddress,
+        mode: AgentQueueMode,
+        text: String,
+        key: Option<String>,
+        expected_guard: Option<ScreenGuard>,
+        force: bool,
+    },
+    Promote {
+        addr: TerminalAddress,
+        id: i64,
+        expected_guard: Option<ScreenGuard>,
+        force: bool,
+    },
+    Drain {
+        addr: TerminalAddress,
+        expected_guard: Option<ScreenGuard>,
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueueAction {
+    Read(QueueReadAction),
+    Db(QueueDbAction),
+    Live(QueueLiveAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,11 +167,16 @@ enum AgentAction {
         after_key: Option<String>,
         follow: bool,
         interval_ms: u64,
+        persist: bool,
     },
     Send {
         addr: TerminalAddress,
         text: String,
         policy: SendPolicy,
+        queue_mode: Option<AgentQueueMode>,
+        key: Option<String>,
+        expected_guard: Option<ScreenGuard>,
+        force: bool,
     },
     Keys {
         addr: TerminalAddress,
@@ -107,6 +193,7 @@ enum AgentAction {
         after_turn: Option<u64>,
         output_contains: Option<String>,
     },
+    Queue(QueueAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,42 +206,10 @@ struct ParsedAgentCommand {
 /// Entrypoint for `spawn agent ...`.
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let parsed = parse_args(rest)?;
-    let scope = parsed.socket.resolve()?;
     match parsed.action {
-        AgentAction::Ls { all } => {
-            let terminals = HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All)
-                .map_err(|err| err.to_string())?;
-            match parsed.format {
-                OutputFormat::Json => {
-                    let payload = json!({
-                        "agents": terminals,
-                        "count": terminals.len(),
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?
-                    );
-                }
-                OutputFormat::Human => print!("{}", format_ls_human(&terminals)),
-            }
-            Ok(0)
-        }
+        AgentAction::Ls { all } => run_ls_command(&parsed.socket, all, parsed.format),
         AgentAction::Snapshot { addr } => {
-            let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
-                .map_err(|err| err.to_string())?;
-            let snap = client
-                .snapshot(addr.as_str())
-                .map_err(|err| err.to_string())?;
-            match parsed.format {
-                OutputFormat::Json => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&snap).map_err(|err| err.to_string())?
-                    );
-                }
-                OutputFormat::Human => print!("{}", format_snapshot_human(&snap)),
-            }
-            Ok(0)
+            run_snapshot_command(&parsed.socket, &addr, parsed.format)
         }
         AgentAction::Events {
             addr,
@@ -162,30 +217,49 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             after_key,
             follow,
             interval_ms,
-        } => run_events_command(
-            &scope,
+            persist,
+        } => {
+            let scope = parsed.socket.resolve()?;
+            run_events_command(
+                &scope,
+                parsed.format,
+                &EventsRequest {
+                    addr: &addr,
+                    limit,
+                    after_key: after_key.as_deref(),
+                    follow,
+                    interval_ms,
+                    persist,
+                },
+            )
+        }
+        AgentAction::Send {
+            addr,
+            text,
+            policy,
+            queue_mode,
+            key,
+            expected_guard,
+            force,
+        } => run_send_command(
+            &parsed.socket,
             parsed.format,
-            &EventsRequest {
-                addr: &addr,
-                limit,
-                after_key: after_key.as_deref(),
-                follow,
-                interval_ms,
-            },
-        ),
-        AgentAction::Send { addr, text, policy } => {
-            let action = TuiAction::SendText {
+            SendArgs {
+                addr,
                 text,
                 policy,
-                wait_timeout_ms: None,
-            };
-            execute_and_print(&scope, addr.as_str(), &action, parsed.format)
-        }
+                queue_mode,
+                key,
+                expected_guard,
+                force,
+            },
+        ),
         AgentAction::Keys {
             addr,
             keys,
             expected_guard,
         } => {
+            let scope = parsed.socket.resolve()?;
             let action = TuiAction::SendKeys {
                 keys,
                 expected_guard,
@@ -193,6 +267,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             execute_and_print(&scope, addr.as_str(), &action, parsed.format)
         }
         AgentAction::Interrupt { addr, timeout_ms } => {
+            let scope = parsed.socket.resolve()?;
             let action = TuiAction::Interrupt { timeout_ms };
             execute_and_print(&scope, addr.as_str(), &action, parsed.format)
         }
@@ -202,12 +277,305 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
             after_turn,
             output_contains,
         } => {
+            let scope = parsed.socket.resolve()?;
             let action = TuiAction::WaitSettled {
                 after_turn,
                 output_contains,
                 timeout_ms,
             };
             execute_and_print(&scope, addr.as_str(), &action, parsed.format)
+        }
+        AgentAction::Queue(action) => run_queue_command(&parsed.socket, parsed.format, action),
+    }
+}
+
+fn run_ls_command(socket: &SocketArg, all: bool, format: OutputFormat) -> Result<i32, String> {
+    let scope = socket.resolve()?;
+    let terminals = HerdrGlobalClient::discover_in_scope(&scope, all, DiscoveryScope::All)
+        .map_err(|err| err.to_string())?;
+    match format {
+        OutputFormat::Json => {
+            let payload = json!({ "agents": terminals, "count": terminals.len() });
+            print_pretty_json(&payload)?;
+        }
+        OutputFormat::Human => print!("{}", format_ls_human(&terminals)),
+    }
+    Ok(0)
+}
+
+fn run_snapshot_command(
+    socket: &SocketArg,
+    addr: &TerminalAddress,
+    format: OutputFormat,
+) -> Result<i32, String> {
+    let scope = socket.resolve()?;
+    let client = HerdrGlobalClient::client_for_address(&scope, addr.as_str())
+        .map_err(|err| err.to_string())?;
+    let snap = client
+        .snapshot(addr.as_str())
+        .map_err(|err| err.to_string())?;
+    match format {
+        OutputFormat::Json => print_pretty_json(&snap)?,
+        OutputFormat::Human => print!("{}", format_snapshot_human(&snap)),
+    }
+    Ok(0)
+}
+
+struct SendArgs {
+    addr: TerminalAddress,
+    text: String,
+    policy: SendPolicy,
+    queue_mode: Option<AgentQueueMode>,
+    key: Option<String>,
+    expected_guard: Option<ScreenGuard>,
+    force: bool,
+}
+
+fn run_send_command(
+    socket: &SocketArg,
+    format: OutputFormat,
+    args: SendArgs,
+) -> Result<i32, String> {
+    if args.queue_mode.is_none() && args.key.is_none() {
+        let scope = socket.resolve()?;
+        let action = TuiAction::SendText {
+            text: args.text,
+            policy: args.policy,
+            wait_timeout_ms: None,
+        };
+        return execute_and_print(&scope, args.addr.as_str(), &action, format);
+    }
+    let store = crate::config::open_store()?;
+    let key = match args.key {
+        Some(key) => key,
+        None => crate::commands::queue::generate_idempotency_key("agent")?
+            .as_str()
+            .to_string(),
+    };
+    let req = AgentQueueDispatchRequest {
+        mode: args.queue_mode.unwrap_or(AgentQueueMode::Auto),
+        text: (!args.text.is_empty()).then_some(args.text),
+        key: Some(key.clone()),
+        expected_guard: args.expected_guard,
+        force: args.force,
+    };
+    run_dispatch_with_store(&store, socket, &args.addr, &req, &key, format)
+}
+
+fn run_dispatch_with_store(
+    store: &PostgresStore,
+    socket: &SocketArg,
+    addr: &TerminalAddress,
+    req: &AgentQueueDispatchRequest,
+    key: &str,
+    format: OutputFormat,
+) -> Result<i32, String> {
+    let env = crate::config::herdr_discovery_env();
+    let target = QueueHerdrTarget {
+        address: addr,
+        agent_socket: socket.explicit_path(),
+        discovery_env: &env,
+    };
+    let (_, outcome) = dispatch_queue(QueueStoreAccess::Direct(store), target, req, key, "owner")
+        .map_err(|(_, msg)| msg)?;
+    print_dispatch_outcome(format, &outcome)
+}
+
+fn print_pretty_json(value: &impl serde::Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|err| err.to_string())?
+    );
+    Ok(())
+}
+
+fn print_dispatch_outcome(
+    format: OutputFormat,
+    outcome: &AgentQueueDispatchOutcome,
+) -> Result<i32, String> {
+    match format {
+        OutputFormat::Json => print_pretty_json(outcome)?,
+        OutputFormat::Human => println!("{}", format_dispatch_outcome_human(outcome)),
+    }
+    Ok(0)
+}
+
+fn run_queue_command(
+    socket: &SocketArg,
+    format: OutputFormat,
+    action: QueueAction,
+) -> Result<i32, String> {
+    let store = crate::config::open_store()?;
+    match action {
+        QueueAction::Read(read) => run_queue_read(&store, format, read),
+        QueueAction::Db(db) => run_queue_db_mutation(&store, format, db),
+        QueueAction::Live(live) => run_queue_live_mutation(&store, socket, format, live),
+    }
+}
+
+fn run_queue_read(
+    store: &PostgresStore,
+    format: OutputFormat,
+    action: QueueReadAction,
+) -> Result<i32, String> {
+    match action {
+        QueueReadAction::List { addr, all, limit } => {
+            let list = store
+                .list_agent_queue(&addr, all, limit)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&list)?,
+                OutputFormat::Human => print!("{}", format_queue_list_human(&list)),
+            }
+            Ok(0)
+        }
+        QueueReadAction::Get { addr, id } => {
+            let item = store
+                .get_agent_queue_item(&addr, id)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("queue item {id} not found on terminal {addr}"))?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&item)?,
+                OutputFormat::Human => println!("{}", format_queue_item_human(&item)),
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn run_queue_db_mutation(
+    store: &PostgresStore,
+    format: OutputFormat,
+    action: QueueDbAction,
+) -> Result<i32, String> {
+    match action {
+        QueueDbAction::Edit { addr, id, text } => {
+            let item = store
+                .agent_queue_edit(&addr, id, &text)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&json!({ "item": item }))?,
+                OutputFormat::Human => println!("{}", format_queue_item_human(&item)),
+            }
+            Ok(0)
+        }
+        QueueDbAction::Reorder {
+            addr,
+            id,
+            before_id,
+        } => {
+            let (item, items) = store
+                .agent_queue_reorder(&addr, id, before_id)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => {
+                    print_pretty_json(&json!({ "item": item, "items": items }))?;
+                }
+                OutputFormat::Human => {
+                    println!("reordered item #{} ({} queued):", item.id, items.len());
+                    for entry in &items {
+                        println!("  {}", format_queue_item_human(entry));
+                    }
+                }
+            }
+            Ok(0)
+        }
+        QueueDbAction::Requeue { addr, id } => {
+            let item = store
+                .agent_queue_requeue(&addr, id)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&json!({ "item": item }))?,
+                OutputFormat::Human => println!("{}", format_queue_item_human(&item)),
+            }
+            Ok(0)
+        }
+        QueueDbAction::Cancel { addr, id } => {
+            let item = store
+                .agent_queue_cancel(&addr, id)
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&json!({ "item": item }))?,
+                OutputFormat::Human => println!("{}", format_queue_item_human(&item)),
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn run_queue_live_mutation(
+    store: &PostgresStore,
+    socket: &SocketArg,
+    format: OutputFormat,
+    action: QueueLiveAction,
+) -> Result<i32, String> {
+    let env = crate::config::herdr_discovery_env();
+    let target_for = |addr| QueueHerdrTarget {
+        address: addr,
+        agent_socket: socket.explicit_path(),
+        discovery_env: &env,
+    };
+    match action {
+        QueueLiveAction::Add {
+            addr,
+            mode,
+            text,
+            key,
+            expected_guard,
+            force,
+        } => {
+            let resolved_key = match key {
+                Some(key) => key,
+                None => crate::commands::queue::generate_idempotency_key("agent")?
+                    .as_str()
+                    .to_string(),
+            };
+            let req = AgentQueueDispatchRequest {
+                mode,
+                text: (!text.is_empty()).then_some(text),
+                key: Some(resolved_key.clone()),
+                expected_guard,
+                force,
+            };
+            run_dispatch_with_store(store, socket, &addr, &req, &resolved_key, format)
+        }
+        QueueLiveAction::Promote {
+            addr,
+            id,
+            expected_guard,
+            force,
+        } => {
+            let outcome = promote_queue_item(
+                QueueStoreAccess::Direct(store),
+                target_for(&addr),
+                id,
+                &AgentQueuePromoteRequest {
+                    expected_guard,
+                    force,
+                },
+            )
+            .map_err(|(_, msg)| msg)?;
+            print_dispatch_outcome(format, &outcome)
+        }
+        QueueLiveAction::Drain {
+            addr,
+            expected_guard,
+            force,
+        } => {
+            let outcome = drain_queue(
+                QueueStoreAccess::Direct(store),
+                target_for(&addr),
+                &AgentQueueDrainRequest {
+                    expected_guard,
+                    force,
+                },
+            )
+            .map_err(|(_, msg)| msg)?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&outcome)?,
+                OutputFormat::Human => println!("{}", format_drain_outcome_human(&outcome)),
+            }
+            Ok(0)
         }
     }
 }
@@ -247,6 +615,7 @@ fn parse_args(rest: &[String]) -> Result<ParsedAgentCommand, String> {
         "keys" => parse_keys(tail),
         "interrupt" => parse_interrupt(tail),
         "wait" => parse_wait(tail),
+        "queue" => parse_queue(tail),
         other => Err(format!("unknown agent subcommand {other:?}\n{USAGE}")),
     }
 }
@@ -391,6 +760,7 @@ struct EventsRequest<'a> {
     after_key: Option<&'a str>,
     follow: bool,
     interval_ms: u64,
+    persist: bool,
 }
 
 fn run_events_command(
@@ -398,10 +768,19 @@ fn run_events_command(
     format: OutputFormat,
     req: &EventsRequest<'_>,
 ) -> Result<i32, String> {
-    use std::io::Write as _;
-
     let client = HerdrGlobalClient::client_for_address(scope, req.addr.as_str())
         .map_err(|err| err.to_string())?;
+    let ledger = if req.persist {
+        let store = crate::config::open_store()?;
+        let origin = client
+            .terminal_origin_scoped(req.addr.as_str(), DiscoveryScope::All)
+            .map_err(|err| err.to_string())?;
+        let identity = resolve_terminal_ledger_identity(req.addr, &origin);
+        Some((store, identity))
+    } else {
+        None
+    };
+
     if !req.follow {
         let report = client
             .events_scoped_since(
@@ -411,17 +790,49 @@ fn run_events_command(
                 req.after_key,
             )
             .map_err(|err| err.to_string())?;
-        match format {
-            OutputFormat::Json => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
-                );
+        if let Some((store, identity)) = ledger {
+            let batch = build_ledger_batch(&report, req.addr, req.limit);
+            let summary = store
+                .agent_events_ingest(
+                    req.addr,
+                    &identity,
+                    report.fidelity,
+                    report.latest_key.clone(),
+                    &batch,
+                )
+                .map_err(|err| err.to_string())?;
+            match format {
+                OutputFormat::Json => print_pretty_json(&json!({
+                    "report": report,
+                    "ledger": summary,
+                }))?,
+                OutputFormat::Human => {
+                    print!("{}", format_events_human(&report));
+                    println!(
+                        "ledger: session={} inserted={} deduplicated={}",
+                        summary.session_id, summary.inserted, summary.deduplicated
+                    );
+                }
             }
+            return Ok(0);
+        }
+        match format {
+            OutputFormat::Json => print_pretty_json(&report)?,
             OutputFormat::Human => print!("{}", format_events_human(&report)),
         }
         return Ok(0);
     }
+
+    run_events_follow(&client, format, req, ledger.as_ref())
+}
+
+fn run_events_follow(
+    client: &HerdrGlobalClient,
+    format: OutputFormat,
+    req: &EventsRequest<'_>,
+    ledger: Option<&(PostgresStore, spawn_core::agent_queue::AgentLedgerIdentity)>,
+) -> Result<i32, String> {
+    use std::io::Write as _;
 
     let mut cursor: Option<String> = req.after_key.map(str::to_string);
     let mut last_screen_keys: Option<Vec<String>> = None;
@@ -435,6 +846,24 @@ fn run_events_command(
                 cursor.as_deref(),
             )
             .map_err(|err| err.to_string())?;
+        let ingested = if let Some((store, identity)) = ledger
+            && (first_batch || !raw_report.events.is_empty())
+        {
+            let batch = build_ledger_batch(&raw_report, req.addr, req.limit);
+            Some(
+                store
+                    .agent_events_ingest(
+                        req.addr,
+                        identity,
+                        raw_report.fidelity,
+                        raw_report.latest_key.clone(),
+                        &batch,
+                    )
+                    .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
         let cursor_was_none = cursor.is_none();
         if let Some(latest) = &raw_report.latest_key {
             cursor = Some(latest.clone());
@@ -447,6 +876,15 @@ fn run_events_command(
         );
         let exited = matches!(report.summary.health, AgentHealth::Exited);
         emit_follow_batch(format, &report, first_batch, exited)?;
+        if first_batch
+            && format == OutputFormat::Human
+            && let Some(summary) = ingested
+        {
+            println!(
+                "ledger: session={} inserted={} deduplicated={}",
+                summary.session_id, summary.inserted, summary.deduplicated
+            );
+        }
         let _ = std::io::stdout().flush();
         first_batch = false;
         if exited {
@@ -521,6 +959,7 @@ fn parse_events(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     let mut limit = DEFAULT_FUSED_EVENT_LIMIT;
     let mut after_key: Option<String> = None;
     let mut follow = false;
+    let mut persist = false;
     let mut interval_ms = DEFAULT_FOLLOW_INTERVAL_MS;
     let mut interval_set = false;
     let mut literal_only = false;
@@ -535,6 +974,7 @@ fn parse_events(tail: &[String]) -> Result<ParsedAgentCommand, String> {
             match flag {
                 "--json" if inline.is_none() => common.set_json(),
                 "--follow" if inline.is_none() => follow = true,
+                "--persist" if inline.is_none() => persist = true,
                 "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
                 "--limit" => {
                     limit = parse_events_limit(&take_flag_value("--limit", inline, &mut iter)?)?;
@@ -567,6 +1007,11 @@ fn parse_events(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     if interval_set && !follow {
         return Err("`--interval` requires `--follow` for `spawn agent events`".to_string());
     }
+    if persist && limit > MAX_LEDGER_BATCH_EVENTS {
+        return Err(format!(
+            "invalid --limit {limit}: `--persist` allows at most {MAX_LEDGER_BATCH_EVENTS} events per batch"
+        ));
+    }
     let addr = addr.ok_or_else(|| "usage: spawn agent events <addr>".to_string())?;
     Ok(ParsedAgentCommand {
         socket: common.socket,
@@ -577,6 +1022,7 @@ fn parse_events(tail: &[String]) -> Result<ParsedAgentCommand, String> {
             after_key,
             follow,
             interval_ms,
+            persist,
         },
     })
 }
@@ -643,11 +1089,21 @@ impl SendGuardMode {
             },
         }
     }
+
+    fn into_guard_and_force(self) -> (Option<ScreenGuard>, bool) {
+        match self {
+            Self::Default => (None, false),
+            Self::Force => (None, true),
+            Self::IfGuard(guard) => (Some(guard), false),
+        }
+    }
 }
 
 fn parse_send(tail: &[String]) -> Result<ParsedAgentCommand, String> {
     let mut common = CommonState::new();
     let mut mode = SendGuardMode::Default;
+    let mut queue_mode: Option<AgentQueueMode> = None;
+    let mut key: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut literal_only = false;
     let mut iter = tail.iter().peekable();
@@ -664,8 +1120,22 @@ fn parse_send(tail: &[String]) -> Result<ParsedAgentCommand, String> {
                 "--force" if inline.is_none() => mode = mode.set_force()?,
                 "--if-guard" => {
                     let raw = take_flag_value("--if-guard", inline, &mut iter)?;
-                    let guard = ScreenGuard::parse(&raw)?;
-                    mode = mode.set_if_guard(guard)?;
+                    mode = mode.set_if_guard(ScreenGuard::parse(&raw)?)?;
+                }
+                "--mode" => {
+                    if queue_mode.is_some() {
+                        return Err("duplicate --mode flag".to_string());
+                    }
+                    let raw = take_flag_value("--mode", inline, &mut iter)?;
+                    queue_mode = Some(AgentQueueMode::parse(&raw)?);
+                }
+                "--key" => {
+                    if key.is_some() {
+                        return Err("duplicate --key flag".to_string());
+                    }
+                    let raw = take_flag_value("--key", inline, &mut iter)?;
+                    validate_queue_key(&raw)?;
+                    key = Some(raw);
                 }
                 _ => return Err(format!("unknown flag {arg:?} for `spawn agent send`")),
             }
@@ -673,19 +1143,28 @@ fn parse_send(tail: &[String]) -> Result<ParsedAgentCommand, String> {
         }
         positionals.push(arg.clone());
     }
-    if positionals.len() != 2 {
-        return Err(
-            "usage: spawn agent send <addr> <text> [--if-guard <hash> | --force]".to_string(),
-        );
-    }
+    let interrupt_only = queue_mode == Some(AgentQueueMode::Interrupt);
+    let text = match positionals.len() {
+        1 if interrupt_only => String::new(),
+        2 => {
+            let text = positionals.swap_remove(1);
+            if text.is_empty() && !interrupt_only {
+                return Err(
+                    "send text must not be empty (use `spawn agent keys <addr> enter` to press Enter)"
+                        .to_string(),
+                );
+            }
+            text
+        }
+        _ => {
+            return Err(
+                "usage: spawn agent send <addr> [<text>] [--if-guard <hash> | --force] [--mode auto|steer|queue|interrupt] [--key <idempotency-key>]"
+                    .to_string(),
+            );
+        }
+    };
     let addr = TerminalAddress::parse(&positionals[0])?;
-    let text = positionals.swap_remove(1);
-    if text.is_empty() {
-        return Err(
-            "send text must not be empty (use `spawn agent keys <addr> enter` to press Enter)"
-                .to_string(),
-        );
-    }
+    let (expected_guard, force) = mode.into_guard_and_force();
     Ok(ParsedAgentCommand {
         socket: common.socket,
         format: common.format,
@@ -693,6 +1172,10 @@ fn parse_send(tail: &[String]) -> Result<ParsedAgentCommand, String> {
             addr,
             text,
             policy: mode.into_policy(),
+            queue_mode,
+            key,
+            expected_guard,
+            force,
         },
     })
 }
@@ -853,6 +1336,397 @@ fn parse_wait(tail: &[String]) -> Result<ParsedAgentCommand, String> {
             output_contains,
         },
     })
+}
+
+const QUEUE_USAGE: &str = "usage: spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]";
+
+fn parse_queue(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let Some((verb, rest)) = tail.split_first() else {
+        return Err(format!("queue subcommand required\n{QUEUE_USAGE}"));
+    };
+    match verb.as_str() {
+        "list" => parse_queue_list(rest),
+        "get" => parse_queue_item_only("get", rest, |addr, id| {
+            QueueAction::Read(QueueReadAction::Get { addr, id })
+        }),
+        "add" => parse_queue_add(rest),
+        "edit" => parse_queue_edit(rest),
+        "reorder" => parse_queue_reorder(rest),
+        "promote" => parse_queue_promote(rest),
+        "requeue" => parse_queue_item_only("requeue", rest, |addr, id| {
+            QueueAction::Db(QueueDbAction::Requeue { addr, id })
+        }),
+        "cancel" => parse_queue_item_only("cancel", rest, |addr, id| {
+            QueueAction::Db(QueueDbAction::Cancel { addr, id })
+        }),
+        "drain" => parse_queue_drain(rest),
+        other => Err(format!("unknown queue subcommand {other:?}\n{QUEUE_USAGE}")),
+    }
+}
+
+fn parse_queue_id_arg(raw: &str, what: &str) -> Result<i64, String> {
+    let id = raw
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid {what} {raw:?}: expected positive integer"))?;
+    if id <= 0 {
+        return Err(format!("invalid {what} {raw:?}: expected positive integer"));
+    }
+    Ok(id)
+}
+
+fn parse_queue_list_limit(raw: &str) -> Result<usize, String> {
+    let n = raw.trim().parse::<usize>().map_err(|_| {
+        format!("invalid --limit {raw:?}: expected integer between 1 and {MAX_QUEUE_LIST_LIMIT}")
+    })?;
+    if !(1..=MAX_QUEUE_LIST_LIMIT).contains(&n) {
+        return Err(format!(
+            "--limit {n} out of range (expected 1..={MAX_QUEUE_LIST_LIMIT})"
+        ));
+    }
+    Ok(n)
+}
+
+fn parse_queue_list(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let mut common = CommonState::new();
+    let mut addr: Option<TerminalAddress> = None;
+    let mut all = false;
+    let mut limit = DEFAULT_QUEUE_LIST_LIMIT;
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--all" if inline.is_none() => all = true,
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                "--limit" => {
+                    limit =
+                        parse_queue_list_limit(&take_flag_value("--limit", inline, &mut iter)?)?;
+                }
+                _ => return Err(format!("unknown flag {arg:?} for `spawn agent queue list`")),
+            }
+            continue;
+        }
+        if addr.is_some() {
+            return Err(format!(
+                "unexpected extra argument {arg:?} for `spawn agent queue list`"
+            ));
+        }
+        addr = Some(TerminalAddress::parse(arg)?);
+    }
+    let addr = addr
+        .ok_or_else(|| "usage: spawn agent queue list <addr> [--all] [--limit <n>]".to_string())?;
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
+            addr,
+            all,
+            limit,
+        })),
+    })
+}
+
+fn parse_queue_item_only(
+    verb: &str,
+    tail: &[String],
+    build: fn(TerminalAddress, i64) -> QueueAction,
+) -> Result<ParsedAgentCommand, String> {
+    let mut common = CommonState::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                _ => {
+                    return Err(format!(
+                        "unknown flag {arg:?} for `spawn agent queue {verb}`"
+                    ));
+                }
+            }
+            continue;
+        }
+        positionals.push(arg.clone());
+    }
+    if positionals.len() != 2 {
+        return Err(format!("usage: spawn agent queue {verb} <addr> <id>"));
+    }
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let id = parse_queue_id_arg(&positionals[1], "queue item id")?;
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(build(addr, id)),
+    })
+}
+
+fn parse_queue_add(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let mut common = CommonState::new();
+    let mut guard_mode = SendGuardMode::Default;
+    let mut mode = AgentQueueMode::Queue;
+    let mut mode_set = false;
+    let mut key: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                "--force" if inline.is_none() => guard_mode = guard_mode.set_force()?,
+                "--if-guard" => {
+                    let raw = take_flag_value("--if-guard", inline, &mut iter)?;
+                    guard_mode = guard_mode.set_if_guard(ScreenGuard::parse(&raw)?)?;
+                }
+                "--mode" => {
+                    if mode_set {
+                        return Err("duplicate --mode flag".to_string());
+                    }
+                    mode = AgentQueueMode::parse(&take_flag_value("--mode", inline, &mut iter)?)?;
+                    mode_set = true;
+                }
+                "--key" => {
+                    if key.is_some() {
+                        return Err("duplicate --key flag".to_string());
+                    }
+                    let raw = take_flag_value("--key", inline, &mut iter)?;
+                    validate_queue_key(&raw)?;
+                    key = Some(raw);
+                }
+                _ => return Err(format!("unknown flag {arg:?} for `spawn agent queue add`")),
+            }
+            continue;
+        }
+        positionals.push(arg.clone());
+    }
+    let interrupt_only = mode == AgentQueueMode::Interrupt;
+    let text = match positionals.len() {
+        1 if interrupt_only => String::new(),
+        2 => {
+            let text = positionals.swap_remove(1);
+            validate_queue_text(&text, interrupt_only)?;
+            text
+        }
+        _ => {
+            return Err(
+                "usage: spawn agent queue add <addr> [<text>] [--mode auto|steer|queue|interrupt] [--key <key>] [--if-guard <hash> | --force]"
+                    .to_string(),
+            );
+        }
+    };
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let (expected_guard, force) = guard_mode.into_guard_and_force();
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
+            addr,
+            mode,
+            text,
+            key,
+            expected_guard,
+            force,
+        })),
+    })
+}
+
+fn parse_queue_edit(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let mut common = CommonState::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                _ => return Err(format!("unknown flag {arg:?} for `spawn agent queue edit`")),
+            }
+            continue;
+        }
+        positionals.push(arg.clone());
+    }
+    if positionals.len() != 3 {
+        return Err("usage: spawn agent queue edit <addr> <id> <text>".to_string());
+    }
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let id = parse_queue_id_arg(&positionals[1], "queue item id")?;
+    validate_queue_text(&positionals[2], false)?;
+    let text = positionals.swap_remove(2);
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit { addr, id, text })),
+    })
+}
+
+fn parse_queue_reorder(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let mut common = CommonState::new();
+    let mut before_target: Option<Option<i64>> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                "--end" if inline.is_none() => {
+                    if before_target.is_some() {
+                        return Err("cannot combine or duplicate --before / --end".to_string());
+                    }
+                    before_target = Some(None);
+                }
+                "--before" => {
+                    if before_target.is_some() {
+                        return Err("cannot combine or duplicate --before / --end".to_string());
+                    }
+                    let raw = take_flag_value("--before", inline, &mut iter)?;
+                    before_target = Some(Some(parse_queue_id_arg(&raw, "--before item id")?));
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown flag {arg:?} for `spawn agent queue reorder`"
+                    ));
+                }
+            }
+            continue;
+        }
+        positionals.push(arg.clone());
+    }
+    if positionals.len() != 2 {
+        return Err(
+            "usage: spawn agent queue reorder <addr> <id> [--before <target-id> | --end]"
+                .to_string(),
+        );
+    }
+    let before_id = before_target.ok_or_else(|| {
+        "specify --before <id> or --end for `spawn agent queue reorder`".to_string()
+    })?;
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let id = parse_queue_id_arg(&positionals[1], "queue item id")?;
+    if before_id == Some(id) {
+        return Err("cannot reorder queue item before itself".to_string());
+    }
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
+            addr,
+            id,
+            before_id,
+        })),
+    })
+}
+
+fn parse_queue_promote(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let (common, mode, positionals) = parse_guarded_positionals("promote", tail)?;
+    if positionals.len() != 2 {
+        return Err(
+            "usage: spawn agent queue promote <addr> <id> [--if-guard <hash> | --force]"
+                .to_string(),
+        );
+    }
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let id = parse_queue_id_arg(&positionals[1], "queue item id")?;
+    let (expected_guard, force) = mode.into_guard_and_force();
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
+            addr,
+            id,
+            expected_guard,
+            force,
+        })),
+    })
+}
+
+fn parse_queue_drain(tail: &[String]) -> Result<ParsedAgentCommand, String> {
+    let (common, mode, positionals) = parse_guarded_positionals("drain", tail)?;
+    if positionals.len() != 1 {
+        return Err(
+            "usage: spawn agent queue drain <addr> [--if-guard <hash> | --force]".to_string(),
+        );
+    }
+    let addr = TerminalAddress::parse(&positionals[0])?;
+    let (expected_guard, force) = mode.into_guard_and_force();
+    Ok(ParsedAgentCommand {
+        socket: common.socket,
+        format: common.format,
+        action: AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
+            addr,
+            expected_guard,
+            force,
+        })),
+    })
+}
+
+fn parse_guarded_positionals(
+    verb: &str,
+    tail: &[String],
+) -> Result<(CommonState, SendGuardMode, Vec<String>), String> {
+    let mut common = CommonState::new();
+    let mut mode = SendGuardMode::Default;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut literal_only = false;
+    let mut iter = tail.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--json" if inline.is_none() => common.set_json(),
+                "--socket" => common.set_socket(take_flag_value("--socket", inline, &mut iter)?)?,
+                "--force" if inline.is_none() => mode = mode.set_force()?,
+                "--if-guard" => {
+                    let raw = take_flag_value("--if-guard", inline, &mut iter)?;
+                    mode = mode.set_if_guard(ScreenGuard::parse(&raw)?)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown flag {arg:?} for `spawn agent queue {verb}`"
+                    ));
+                }
+            }
+            continue;
+        }
+        positionals.push(arg.clone());
+    }
+    Ok((common, mode, positionals))
 }
 
 /// Parses compact duration strings (`500ms`, `5s`, `2m`, `1m30s`, `1h`, `1d`) into
@@ -1228,6 +2102,57 @@ fn format_outcome_human(addr: &str, outcome: &TuiActionOutcome) -> String {
     }
 }
 
+fn format_queue_item_human(item: &AgentQueueItem) -> String {
+    let err = item
+        .error
+        .as_deref()
+        .map_or_else(String::new, |msg| format!(" error={msg:?}"));
+    format!(
+        "#{} [{}] mode={} pos={} rev={} key={}{err} text={:?}",
+        item.id,
+        item.status,
+        item.mode,
+        item.position,
+        item.revision,
+        item.idempotency_key,
+        item.text
+    )
+}
+
+fn format_queue_list_human(list: &AgentQueueList) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "terminal={} count={} queued={}",
+        list.address, list.count, list.queued_count
+    );
+    for item in &list.items {
+        let _ = writeln!(out, "  {}", format_queue_item_human(item));
+    }
+    out
+}
+
+fn format_dispatch_outcome_human(outcome: &AgentQueueDispatchOutcome) -> String {
+    format!(
+        "dispatched={} replayed={} {}",
+        outcome.dispatched,
+        outcome.replayed,
+        format_queue_item_human(&outcome.item)
+    )
+}
+
+fn format_drain_outcome_human(outcome: &AgentQueueDrainOutcome) -> String {
+    let reason = outcome.reason.as_deref().unwrap_or("-");
+    match &outcome.item {
+        Some(item) => format!(
+            "drained={} reason={reason} {}",
+            outcome.drained,
+            format_queue_item_human(item)
+        ),
+        None => format!("drained={} reason={reason}", outcome.drained),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,6 +2202,10 @@ mod tests {
                     expected_guard: g,
                     status: None,
                 },
+                queue_mode: None,
+                key: None,
+                expected_guard: Some(g),
+                force: false,
             }
         );
 
@@ -1288,6 +2217,10 @@ mod tests {
                 addr: addr("t1"),
                 text: "-dash-msg".to_string(),
                 policy: SendPolicy::ForceEvenIfBlocked,
+                queue_mode: None,
+                key: None,
+                expected_guard: None,
+                force: true,
             }
         );
 
@@ -1320,7 +2253,10 @@ mod tests {
 
         let snapshot = parse_args(&vecs(&["snapshot", "t1", "--json"])).expect("parse snapshot");
         assert_eq!(snapshot.action, AgentAction::Snapshot { addr: addr("t1") });
+    }
 
+    #[test]
+    fn parses_agent_wait_subcommand_and_flags() {
         let wait = parse_args(&vecs(&[
             "wait",
             "t1",
@@ -1357,6 +2293,7 @@ mod tests {
                 after_key: None,
                 follow: false,
                 interval_ms: DEFAULT_FOLLOW_INTERVAL_MS,
+                persist: false,
             }
         );
 
@@ -1369,6 +2306,7 @@ mod tests {
                 after_key: None,
                 follow: false,
                 interval_ms: DEFAULT_FOLLOW_INTERVAL_MS,
+                persist: false,
             }
         );
 
@@ -1380,6 +2318,7 @@ mod tests {
             "--follow",
             "--interval",
             "500ms",
+            "--persist",
         ]))
         .expect("parse events follow");
         assert_eq!(
@@ -1390,6 +2329,7 @@ mod tests {
                 after_key: Some("tool:call_1:started".to_string()),
                 follow: true,
                 interval_ms: 500,
+                persist: true,
             }
         );
     }
@@ -1572,5 +2512,286 @@ mod tests {
         let resumed = filter_follow_report(with_session, &mut screen_keys, false, true);
         assert_eq!(resumed.events.len(), 1);
         assert!(screen_keys.is_none());
+    }
+
+    #[test]
+    fn parses_send_mode_and_key_and_rejects_invalid_events_persist_limits() {
+        let steer = parse_args(&vecs(&[
+            "send",
+            "t1",
+            "follow up",
+            "--mode",
+            "steer",
+            "--key",
+            "k-1",
+        ]))
+        .expect("parse steer");
+        assert_eq!(
+            steer.action,
+            AgentAction::Send {
+                addr: addr("t1"),
+                text: "follow up".to_string(),
+                policy: SendPolicy::WhenUnblocked,
+                queue_mode: Some(AgentQueueMode::Steer),
+                key: Some("k-1".to_string()),
+                expected_guard: None,
+                force: false,
+            }
+        );
+
+        let interrupt = parse_args(&vecs(&[
+            "send",
+            "t1",
+            "--mode=interrupt",
+            "--key",
+            "k-int",
+            "--force",
+        ]))
+        .expect("parse interrupt without text");
+        assert_eq!(
+            interrupt.action,
+            AgentAction::Send {
+                addr: addr("t1"),
+                text: String::new(),
+                policy: SendPolicy::ForceEvenIfBlocked,
+                queue_mode: Some(AgentQueueMode::Interrupt),
+                key: Some("k-int".to_string()),
+                expected_guard: None,
+                force: true,
+            }
+        );
+
+        for bad in [
+            &["events", "t1", "--persist", "--limit", "201"][..],
+            &["send", "t1", "hi", "--mode", "bogus"],
+            &["send", "t1", "hi", "--mode", "steer", "--mode", "queue"],
+            &["send", "t1", "hi", "--key", "k1", "--key", "k2"],
+            &["send", "t1", "hi", "--key", "bad\nkey"],
+            &["send", "t1", "--mode", "queue"],
+            &[
+                "send",
+                "t1",
+                "--mode",
+                "steer",
+                "--if-guard",
+                "0x1",
+                "--force",
+            ],
+        ] {
+            assert!(parse_args(&vecs(bad)).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_agent_queue_subcommands_and_rejects_bad_flags() {
+        assert_eq!(
+            parse_args(&vecs(&[
+                "queue", "list", "t1", "--all", "--limit", "50", "--json"
+            ]))
+            .expect("queue list")
+            .action,
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::List {
+                addr: addr("t1"),
+                all: true,
+                limit: 50,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "get", "t1", "42"]))
+                .expect("queue get")
+                .action,
+            AgentAction::Queue(QueueAction::Read(QueueReadAction::Get {
+                addr: addr("t1"),
+                id: 42,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "add", "t1", "next", "--key", "q-1"]))
+                .expect("queue add")
+                .action,
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
+                addr: addr("t1"),
+                mode: AgentQueueMode::Queue,
+                text: "next".to_string(),
+                key: Some("q-1".to_string()),
+                expected_guard: None,
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "add", "t1", "--mode", "interrupt"]))
+                .expect("queue add interrupt")
+                .action,
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Add {
+                addr: addr("t1"),
+                mode: AgentQueueMode::Interrupt,
+                text: String::new(),
+                key: None,
+                expected_guard: None,
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "edit", "t1", "42", "updated"]))
+                .expect("queue edit")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Edit {
+                addr: addr("t1"),
+                id: 42,
+                text: "updated".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "reorder", "t1", "42", "--before", "10"]))
+                .expect("queue reorder before")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
+                addr: addr("t1"),
+                id: 42,
+                before_id: Some(10),
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "reorder", "t1", "42", "--end"]))
+                .expect("queue reorder end")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Reorder {
+                addr: addr("t1"),
+                id: 42,
+                before_id: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_queue_promote_requeue_cancel_drain_and_rejects_invalid_flags() {
+        assert_eq!(
+            parse_args(&vecs(&[
+                "queue",
+                "promote",
+                "t1",
+                "42",
+                "--if-guard",
+                "0x5"
+            ]))
+            .expect("queue promote")
+            .action,
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Promote {
+                addr: addr("t1"),
+                id: 42,
+                expected_guard: Some(ScreenGuard::from_raw(0x5)),
+                force: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "requeue", "t1", "42"]))
+                .expect("queue requeue")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Requeue {
+                addr: addr("t1"),
+                id: 42,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "cancel", "t1", "42"]))
+                .expect("queue cancel")
+                .action,
+            AgentAction::Queue(QueueAction::Db(QueueDbAction::Cancel {
+                addr: addr("t1"),
+                id: 42,
+            }))
+        );
+        assert_eq!(
+            parse_args(&vecs(&["queue", "drain", "t1", "--force"]))
+                .expect("queue drain")
+                .action,
+            AgentAction::Queue(QueueAction::Live(QueueLiveAction::Drain {
+                addr: addr("t1"),
+                expected_guard: None,
+                force: true,
+            }))
+        );
+        for bad in [
+            &["queue"][..],
+            &["queue", "unknown"],
+            &["queue", "list", "t1", "--limit", "501"],
+            &["queue", "get", "t1", "0"],
+            &["queue", "requeue", "t1", "0"],
+            &["queue", "requeue", "t1", "42", "extra"],
+            &["queue", "reorder", "t1", "5"],
+            &["queue", "reorder", "t1", "5", "--before", "5"],
+            &["queue", "reorder", "t1", "5", "--before", "2", "--end"],
+            &["queue", "edit", "t1", "5", "   "],
+            &[
+                "queue",
+                "promote",
+                "t1",
+                "5",
+                "--if-guard",
+                "0x1",
+                "--force",
+            ],
+        ] {
+            assert!(parse_args(&vecs(bad)).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn formats_agent_queue_outputs_human() {
+        use spawn_core::agent_queue::AgentQueueStatus;
+
+        let item = AgentQueueItem {
+            id: 7,
+            terminal_address: "t1".to_string(),
+            agent_id: "agent_1".to_string(),
+            session_id: "session_1".to_string(),
+            managed_session_id: None,
+            idempotency_key: "k-7".to_string(),
+            mode: AgentQueueMode::Queue,
+            text: "check status".to_string(),
+            position: 1024,
+            status: AgentQueueStatus::Queued,
+            principal: "owner".to_string(),
+            revision: 1,
+            error: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            claimed_at_ms: None,
+            lease_ms: 60_000,
+            delivered_at_ms: None,
+        };
+        let list = AgentQueueList {
+            address: "t1".to_string(),
+            count: 1,
+            queued_count: 1,
+            items: vec![item.clone()],
+        };
+        let rendered_list = format_queue_list_human(&list);
+        assert!(
+            rendered_list.contains("terminal=t1 count=1 queued=1"),
+            "{rendered_list}"
+        );
+        assert!(
+            rendered_list.contains("#7 [queued] mode=queue"),
+            "{rendered_list}"
+        );
+        let busy_drain = format_drain_outcome_human(&AgentQueueDrainOutcome {
+            drained: false,
+            reason: Some("agent_busy".to_string()),
+            item: None,
+            delivery: None,
+        });
+        assert_eq!(busy_drain, "drained=false reason=agent_busy");
+        let dispatch_str = format_dispatch_outcome_human(&AgentQueueDispatchOutcome {
+            item,
+            replayed: true,
+            dispatched: false,
+            delivery: None,
+            interrupt: None,
+        });
+        assert!(
+            dispatch_str.contains("dispatched=false replayed=true #7"),
+            "{dispatch_str}"
+        );
     }
 }
