@@ -224,7 +224,7 @@ scripts/rsi/test-gate.sh                                          # 门禁自身
 
 检查项都是 `rsi/scenarios/check-*.sh` 场景（包括 `check-features.sh` 校验 `docs/feature-map/registry.json` 与 `spawn features check --deps` / `--purity` 代码边界），见 [fleet-architecture.md](./fleet-architecture.md) §10.2。此外，Keep 凭据治理脚本 `scripts/keep/credential-health.sh` 支持 `unix://<socket>|<path>` UDS 健康探针，并通过 `go_unit_pg_isolation` 检查强制要求 `spawn-node-{edge,gw,out}.service` 及其 drop-in 零 `spawn.env` 与 `*DATABASE_URL*`；`spawn-core` 测试 `crates/spawn-core/tests/dependency_guard.rs` 永久校验 8 个已审计核心/数据/宿主/协议 crate（`spawn-core`、`spawn-postgres`、`spawn-host`、`spawn-node-proto`、`spawn-cas`、`spawn-kdf`、`spawn-codegraph`、`spawn-jev`）的 `#![forbid(unsafe_code)]`、`#![warn(missing_docs)]` 与 Phase 2d `std::net` 棘轮。
 
-门禁一次运行自包含、无状态，所以可以离开本机：`deploy/gate-runner.sh <runner> <source.git> <base> <candidate> <scenarios> <out>` 把门禁所需（基线与候选的 git bundle、控制器的脚本与场景、本次作业的运行脚本）打包，经 SSH 送到远端 runner，在那里用 runner 自己的私有 PostgreSQL 和临时目录跑同一个 `scripts/rsi/gate.sh`，再把判定和完整日志带回（`<out>/<job>/{verdict.json,gate.log,record.json}`）。runner 拿不到主库地址；重试只针对传输，从不针对判定；判定环境与本机不一致的 runner（能看到主机文件、内存低于下限）被拒绝。`--check` 只验证 runner 是否会和本机判得一样。
+门禁一次运行自包含、无状态，所以可以离开本机：当设置 `SPAWN_GATE_REMOTE=node` 时，集成器通过 `spawn-node v1` 远端门禁路径（`crates/spawn-cli/src/integrate/remote.rs`、`spawn-node-gateway` 与 [node-protocol-v1.md](./node-protocol-v1.md)）将基线与候选 git bundle、控制器包及制品清单经签名租约派发至远端节点，在节点私有 PostgreSQL 与 tmpfs 沙箱内运行同一 `scripts/rsi/gate.sh` 并回传流式结果（节点不持有主库登录，任何远端故障均按租约策略回退本机）；旧版 SSH 分发脚本 `deploy/gate-runner.sh` 与 Shadow Gate 轨道已在 ADR-008 `Purge-2A` 中退役。
 
 ## 9. 多主机
 

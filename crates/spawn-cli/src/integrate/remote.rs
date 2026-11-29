@@ -39,9 +39,9 @@
 //! task: those count toward halts and back-offs, and a node's trouble must
 //! not spend a mission's budget. Only a local gate's outcome does. What a
 //! remote run leaves on the record is the ledger's own `remote_job.*`
-//! records and, for a shadow, `task.shadow_gated`; a remote job names the
-//! judging it serves `judging_id`, never `judging` (the unique index
-//! `spawn_events_control_judging_outcome` keys on `record.judging`, F11).
+//! records; a remote job names the judging it serves `judging_id`, never
+//! `judging` (the unique index `spawn_events_control_judging_outcome` keys
+//! on `record.judging`, F11).
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -94,8 +94,8 @@ pub(super) const ARTIFACTS_ENV: &str = "SPAWN_NODE_ARTIFACTS";
 /// The results directory the gateway writes (shared with it).
 pub(super) const RESULTS_ENV: &str = "SPAWN_NODE_RESULTS";
 
-/// A remote gate's wall clock, as `deploy/gate-runner.sh`'s (the daemon
-/// enforces it and reports `timed_out`).
+/// A remote gate's wall clock (the daemon enforces it and reports
+/// `timed_out`).
 pub(super) const GATE_TIMEOUT_S: u64 = 7200;
 
 /// What a gate takes of a node: one gate sandbox and its tmpfs, the 16 GiB
@@ -351,8 +351,8 @@ impl Artifacts {
     }
 
     /// A bare repository of refs alone, its objects borrowed from `repo`
-    /// (`deploy/gate-runner.sh`'s recipe: `git bundle` wants refs, not bare
-    /// ids), with `refs` set; removed by the caller.
+    /// (`git bundle` wants refs, not bare ids), with `refs` set; removed by
+    /// the caller.
     fn refs_repo(&self, repo: &Path, refs: &[(&str, &str)]) -> Result<PathBuf, String> {
         let objects = ran(
             crate::sources::controller_git()
@@ -573,7 +573,7 @@ impl Artifacts {
         }
         let stage = self.scratch("pack")?;
         let result = self.stage_and_pack(controller, scenarios, scenarios_at, &stage);
-        super::shadow::remove_tree(&stage);
+        remove_tree(&stage);
         let published = result?;
         if let Some(key) = key {
             self.remember("controller", key, &published);
@@ -1093,7 +1093,23 @@ pub(super) fn sweep(store: &PostgresStore) -> Result<SweepOutcome, String> {
     store.node_sweep().map_err(|error| error.to_string())
 }
 
+/// A tree removed whole, read-only directories included (a deployed
+/// controller is read-only, and the snapshot keeps its modes).
+pub(super) fn remove_tree(path: &Path) {
+    if std::fs::remove_dir_all(path).is_ok() || !path.exists() {
+        return;
+    }
+    let _ = Command::new("chmod")
+        .args(["-R", "u+rwX", "--"])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_dir_all(path);
+}
+
 /// Where a queued job is, read once ([`step`]).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Waited {
     /// Still queued, within its wait.
@@ -1113,6 +1129,7 @@ pub(super) enum Waited {
 /// a lease: past the wait a job still queued is taken back
 /// (`spawn_remote_job_take_local` at the epoch read; a node that won the
 /// race keeps it).
+#[cfg(test)]
 pub(super) fn step(
     store: &PostgresStore,
     job_id: &str,
@@ -1148,7 +1165,7 @@ pub(super) fn step(
 /// `every`; past it, take it back ([`step`]). Returns the first state that
 /// is not `Queued`. The primary path (`SPAWN_GATE_REMOTE=node`, PR S5)
 /// follows its job with [`Primary::follow`] instead, which also sees a stop
-/// and a completion; the shadows look once a pass ([`step`]), never waiting.
+/// and a completion.
 #[cfg(test)]
 pub(super) fn wait_for_lease(
     store: &PostgresStore,
@@ -1518,8 +1535,8 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
     judged.with_failure(failure)
 }
 
-/// Where a job of `kind` goes when the judging asked `next`: a shadow is
-/// never run locally (it would decide nothing), so its row is kept.
+/// Where a job of `kind` goes when the judging asked `next`: a historical
+/// `GateShadow` job is never run locally, so its row is kept.
 pub(super) fn next_for(kind: RemoteJobKind, next: FaultNext) -> FaultNext {
     match (kind, next) {
         (RemoteJobKind::GateShadow, FaultNext::FallbackLocal | FaultNext::DeadLetter) => {
@@ -1954,7 +1971,7 @@ impl Primary {
             "cp",
         );
         if let Err(error) = copied {
-            super::shadow::remove_tree(&snapshot);
+            remove_tree(&snapshot);
             return Err(format!("cannot copy {}: {error}", scenarios.display()));
         }
         let scenarios_sha256 = super::inputs::scenarios_sha256(&snapshot);
@@ -1976,7 +1993,7 @@ impl Primary {
                 })
                 .as_deref(),
         );
-        super::shadow::remove_tree(&snapshot);
+        remove_tree(&snapshot);
         let pack = pack?;
         let scenarios_sha256 = scenarios_sha256
             .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
@@ -2324,7 +2341,7 @@ pub(super) mod tests {
     }
     impl Drop for Scratch {
         fn drop(&mut self) {
-            super::super::shadow::remove_tree(&self.0);
+            super::remove_tree(&self.0);
         }
     }
 
@@ -3068,8 +3085,8 @@ pub(super) mod tests {
         assert_eq!(web_lock(&dir.0), None);
     }
 
-    /// Pack `ctl` keyed as `Primary::publish` and `NodeShadows::enqueue`
-    /// key it; the key and what was served.
+    /// Pack `ctl` keyed as `Primary::publish` keys it; the key and what was
+    /// served.
     fn keyed_pack(artifacts: &Artifacts, ctl: &Path, at: &Path) -> (String, Published) {
         let scenarios = ctl.join("rsi/scenarios");
         let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
