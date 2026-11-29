@@ -1,0 +1,266 @@
+#![cfg(test)]
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::{derive, facts_of, mission, parse_mapping, read_mapping};
+
+/// A `schema_version: 1` registry: nodes carry `provenance`, a parent and
+/// its child may share an objective, and every provenance list becomes a
+/// source (native when it names this mission's record, a link otherwise).
+#[test]
+#[allow(clippy::too_many_lines)] // one registry, then each refusal
+fn a_registry_maps_provenance_into_sources_and_shares_objectives() {
+    let registry = json!({
+        "schema_version": 1,
+        "initiative_id": "t559u",
+        "boundary": {"project_name": "Spawn", "exclusions": []},
+        "features": [
+            {"id": "domain-a", "title": "Domain A", "kind": "domain", "parent": null,
+             "summary": "a domain", "files": [],
+             "relations": [{"kind": "contains", "target": "cap-a"}],
+             "provenance": {"objectives": ["4/001", "4/002"], "tasks": [],
+                            "agents": [], "commits": [], "tests": [], "deploys": [],
+                            "artifacts": ["docs/a.md"], "discussions": []}},
+            {"id": "cap-a", "title": "Cap A", "kind": "capability", "parent": "domain-a",
+             "summary": "a capability", "status_note": "half done",
+             "files": ["crates/a/src/lib.rs"],
+             "relations": [{"kind": "depends_on", "target": "domain-a"}],
+             "provenance": {
+                "objectives": ["4/001", "4/1", "t559u", "5/003"],
+                "tasks": ["488", "slice-a"],
+                "agents": ["lead-mac"],
+                "commits": ["6544fe424"],
+                "tests": ["crates/a/tests/a.rs"],
+                "deploys": ["2026-11-22-pr82", "77"],
+                "artifacts": ["docs/a.md"],
+                "discussions": ["owner-t559u"]}}
+        ]
+    });
+    let specs = parse_mapping(&registry, 4).expect("a registry");
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].kind, "domain");
+    assert_eq!(specs[0].objectives, vec![1, 2]);
+    assert_eq!(specs[1].parent.as_deref(), Some("domain-a"));
+    assert_eq!(specs[1].files, vec!["crates/a/src/lib.rs".to_string()]);
+    // `4/001` and `4/1` are one objective, shared with the parent.
+    assert_eq!(specs[1].objectives, vec![1]);
+    let refs: Vec<(&str, &str, bool)> = specs[1]
+        .sources
+        .iter()
+        .map(|source| {
+            (
+                source.kind.as_str(),
+                source.reference.as_str(),
+                source.native.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refs,
+        vec![
+            ("objective", "objective:4/001", true),
+            ("external-objective", "external-objective:t559u", false),
+            ("external-objective", "external-objective:5/003", false),
+            ("task", "task:488", true),
+            ("external-task", "external-task:slice-a", false),
+            ("agent", "agent:lead-mac", false),
+            ("commit", "commit:6544fe424", false),
+            ("test", "test:crates/a/tests/a.rs", false),
+            ("external-deploy", "external-deploy:2026-11-22-pr82", false),
+            ("deploy", "deploy:77", true),
+            ("artifact", "artifact:docs/a.md", false),
+            ("discussion", "discussion:owner-t559u", false),
+        ]
+    );
+    // The Inspector receives every provenance link.
+    let facts = facts_of(&[], &[], &[], &[]);
+    let row = derive(&specs[1], &mission(), &facts);
+    let shown: Vec<&str> = row["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["ref"].as_str().unwrap())
+        .collect();
+    for wanted in [
+        "objective:4/001",
+        "external-objective:t559u",
+        "commit:6544fe424",
+        "test:crates/a/tests/a.rs",
+        "external-deploy:2026-11-22-pr82",
+        "artifact:docs/a.md",
+        "discussion:owner-t559u",
+    ] {
+        assert!(shown.contains(&wanted), "{wanted} in {shown:?}");
+    }
+    // While the mission is unknown (0) any mission's objective is native.
+    let unknown = parse_mapping(&registry, 0).expect("mission add's unknown mission");
+    assert!(unknown[1].objectives.contains(&3));
+
+    // The legacy format still refuses one objective in two capabilities.
+    let shared_legacy = json!({"features": [
+        {"id": "a", "title": "A", "sources": [{"kind": "objective", "objective": 1}]},
+        {"id": "b", "title": "B", "parent": "a",
+         "sources": [{"kind": "objective", "objective": 1}]}
+    ]});
+    assert!(parse_mapping(&shared_legacy, 4).is_err());
+
+    let node = |extra: serde_json::Value| {
+        let mut node = json!({"id": "a", "title": "A"});
+        for (key, value) in extra.as_object().unwrap() {
+            node[key] = value.clone();
+        }
+        node
+    };
+    for bad in [
+        // Registry fields without `schema_version` are a legacy typo.
+        json!({"features": [node(json!({"provenance": {}}))]}),
+        json!({"features": [node(json!({"status_note": "x"}))]}),
+        json!({"initiative_id": "t559u", "features": []}),
+        // Only version 1 is known.
+        json!({"schema_version": 2, "features": []}),
+        json!({"schema_version": "1", "features": []}),
+        json!({"schema_version": 1, "features": [], "extra": true}),
+        json!({"schema_version": 1, "features": [node(json!({"status": "live"}))]}),
+        json!({"schema_version": 1, "features": [node(json!({"sources": []}))]}),
+        json!({"schema_version": 1, "features": [
+            node(json!({"provenance": {"objective": ["4/001"]}}))]}),
+        json!({"schema_version": 1, "features": [
+            node(json!({"provenance": {"objectives": "4/001"}}))]}),
+        json!({"schema_version": 1, "features": [
+            node(json!({"provenance": {"commits": [1]}}))]}),
+        json!({"schema_version": 1, "features": [
+            node(json!({"provenance": {"tests": [" "]}}))]}),
+        json!({"schema_version": 1, "features": [node(json!({"status_note": 3}))]}),
+    ] {
+        assert!(parse_mapping(&bad, 4).is_err(), "refused: {bad}");
+    }
+}
+
+/// The repository's own curated registry reads directly as mission 4's
+/// map: every node, with its hierarchy, files, relations and native
+/// objectives, instead of the flat objective fallback.
+#[test]
+fn the_repository_registry_reads_as_a_feature_map() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/feature-map/registry.json");
+    let specs = read_mapping(&path, 4).expect("docs/feature-map/registry.json reads");
+    let raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("the registry")).expect("JSON");
+    let nodes = raw["features"].as_array().expect("features");
+    assert_eq!(specs.len(), nodes.len());
+    assert!(specs.len() >= 40, "the curated hierarchy, not a stub");
+    let mut shared = std::collections::BTreeMap::<u32, usize>::new();
+    for (spec, node) in specs.iter().zip(nodes) {
+        assert_eq!(spec.id, node["id"].as_str().unwrap());
+        assert_eq!(spec.kind, node["kind"].as_str().unwrap(), "{}", spec.id);
+        assert_eq!(
+            spec.parent.as_deref(),
+            node["parent"].as_str(),
+            "{}",
+            spec.id
+        );
+        let files: Vec<&str> = node["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file.as_str().unwrap())
+            .collect();
+        assert_eq!(spec.files, files, "{}", spec.id);
+        let relations: Vec<(&str, &str)> = node["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|relation| {
+                (
+                    relation["kind"].as_str().unwrap(),
+                    relation["target"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let parsed: Vec<(&str, &str)> = spec
+            .relations
+            .iter()
+            .map(|relation| (relation.kind.as_str(), relation.target.as_str()))
+            .collect();
+        assert_eq!(parsed, relations, "{}", spec.id);
+        let mut native: Vec<u32> = node["provenance"]["objectives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry.as_str()?.strip_prefix("4/")?.parse().ok())
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        native.retain(|objective| seen.insert(*objective));
+        assert_eq!(spec.objectives, native, "{}", spec.id);
+        for objective in &spec.objectives {
+            *shared.entry(*objective).or_default() += 1;
+        }
+        // Every provenance entry is a source; nothing is dropped.
+        let entries: usize = node["provenance"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|list| list.as_array().map_or(0, Vec::len))
+            .sum();
+        assert!(spec.sources.len() <= entries, "{}", spec.id);
+        assert_eq!(spec.sources.is_empty(), entries == 0, "{}", spec.id);
+    }
+    assert!(
+        shared.values().any(|count| *count > 1),
+        "parent and child nodes share objectives"
+    );
+    assert!(
+        specs
+            .iter()
+            .flat_map(|spec| &spec.sources)
+            .any(|source| source.reference == "external-objective:t559u"),
+        "the initiative id is an external link, not a parse failure"
+    );
+    let summary = super::graph_summary(&specs);
+    assert!(
+        summary["hierarchy_roots"]
+            .as_array()
+            .is_some_and(|roots| !roots.is_empty())
+    );
+}
+
+/// Every backlog objective is a native source of a non-domain capability
+/// of the repository registry, nothing names one the backlog lacks, and
+/// the owner-judged, unlanded 4/029 has a planned node of its own.
+#[test]
+fn the_repository_registry_maps_every_backlog_objective() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let specs = read_mapping(&root.join("docs/feature-map/registry.json"), 4)
+        .expect("docs/feature-map/registry.json reads");
+    let backlog: std::collections::BTreeSet<u32> = std::fs::read_dir(root.join("rsi/backlog"))
+        .expect("rsi/backlog")
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".json")?.parse().ok()
+        })
+        .collect();
+    let capabilities: std::collections::BTreeSet<u32> = specs
+        .iter()
+        .filter(|spec| spec.kind != "domain")
+        .flat_map(|spec| spec.objectives.iter().copied())
+        .collect();
+    assert_eq!(capabilities, backlog, "every backlog objective is mapped");
+    assert!(
+        specs
+            .iter()
+            .flat_map(|spec| spec.objectives.iter())
+            .all(|objective| backlog.contains(objective)),
+        "no registry objective is missing from rsi/backlog"
+    );
+    let envelopes: Vec<&str> = specs
+        .iter()
+        .filter(|spec| spec.objectives.contains(&29))
+        .map(|spec| spec.id.as_str())
+        .collect();
+    assert_eq!(
+        envelopes,
+        ["cap-resource-envelopes"],
+        "4/029 is its own node"
+    );
+}
