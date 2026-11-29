@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleDollarSign,
+  Cpu,
   FolderSearch,
   Gauge,
   GitBranch,
@@ -85,6 +86,7 @@ interface SidebarProps {
   onShowAlerts: () => void;
   onShowScorecard: () => void;
   onShowCost: () => void;
+  onShowHardware: () => void;
   onShowStorage: () => void;
   onShowShow: () => void;
   onShowSessions: () => void;
@@ -124,6 +126,7 @@ function viewHandlersOf(props: Pick<
   | "onShowAlerts"
   | "onShowScorecard"
   | "onShowCost"
+  | "onShowHardware"
   | "onShowStorage"
   | "onShowShow"
   | "onShowSessions"
@@ -139,6 +142,7 @@ function viewHandlersOf(props: Pick<
     alerts: props.onShowAlerts,
     scorecard: props.onShowScorecard,
     cost: props.onShowCost,
+    hardware: props.onShowHardware,
     storage: props.onShowStorage,
     show: props.onShowShow,
     sessions: props.onShowSessions,
@@ -157,6 +161,8 @@ function navIcon(id: NavView): ReactNode {
       return <Boxes size={15} />;
     case "cost":
       return <CircleDollarSign size={15} />;
+    case "hardware":
+      return <Cpu size={15} />;
     case "grading":
       return <Layers size={15} />;
     case "scorecard":
@@ -264,7 +270,7 @@ function SideTabList({
         ))}
       </div>
 
-      {!compact && <NavSectionLabel label={tr(locale, "费用与分析", "Spend")} />}
+      {!compact && <NavSectionLabel label={tr(locale, "资源与费用", "Resources & Spend")} />}
       {compact && <div aria-hidden="true" className="my-2 border-t border-sidebar-border" />}
       <div className="space-y-px">
         {SECONDARY_VIEWS.map((id) => (
@@ -1063,6 +1069,7 @@ export const MobileNav = memo(function MobileNav(
     | "onShowAlerts"
     | "onShowScorecard"
     | "onShowCost"
+    | "onShowHardware"
     | "onShowStorage"
     | "onShowShow"
     | "onShowSessions"

@@ -187,6 +187,31 @@ select coalesce(jsonb_agg(jsonb_build_object(
               where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
               group by 1) b on b.i = s.i";
 
+/// Total token volume + dollar cost timed in `[$1, $2)` in steps of `$3` ms,
+/// oldest first, for `/api/hardware` aligned token curves.
+const TOKEN_TREND: &str = r"
+select coalesce(jsonb_agg(jsonb_build_object(
+         'since_ms', $1::bigint + s.i * $3::bigint,
+         'tokens', coalesce(b.tokens, 0),
+         'input_tokens', coalesce(b.input_tokens, 0),
+         'output_tokens', coalesce(b.output_tokens, 0),
+         'cache_write_tokens', coalesce(b.cache_write_tokens, 0),
+         'cache_read_tokens', coalesce(b.cache_read_tokens, 0),
+         'usd', coalesce(b.usd, 0))
+         order by s.i), '[]'::jsonb)
+  from generate_series(0::bigint, ($2::bigint - $1::bigint - 1) / $3::bigint) as s(i)
+  left join (select (c.at_ms - $1::bigint) / $3::bigint as i,
+                    coalesce(sum(c.input_tokens), 0) as input_tokens,
+                    coalesce(sum(c.output_tokens), 0) as output_tokens,
+                    coalesce(sum(c.cache_write_tokens), 0) as cache_write_tokens,
+                    coalesce(sum(c.cache_read_tokens), 0) as cache_read_tokens,
+                    coalesce(sum(c.input_tokens + c.output_tokens + c.cache_write_tokens
+                                 + c.cache_read_tokens), 0) as tokens,
+                    coalesce(sum(c.usd), 0) as usd
+               from spawn_cost_messages c
+              where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
+              group by 1) b on b.i = s.i";
+
 /// The other Claude Code sessions' messages timed in `[$1, $2)` (cost
 /// coverage; `spawn_cost_session_messages`, apart from the engines'
 /// record): `total` (`usd`, `tokens`, `unpriced_tokens`, as [`WINDOW`]'s),
@@ -276,6 +301,22 @@ impl PostgresStore {
             return Ok(Value::Array(Vec::new()));
         }
         self.query_json(TREND, &[&since_ms, &until_ms, &step_ms])
+    }
+
+    /// Token volume and spend timed in `[since_ms, until_ms)` in steps of
+    /// `step_ms` (`TOKEN_TREND`): `[{since_ms, tokens, input_tokens,
+    /// output_tokens, cache_write_tokens, cache_read_tokens, usd}]`, oldest
+    /// first. An empty window or a step under 1 ms is `[]`.
+    pub fn token_trend(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        step_ms: i64,
+    ) -> Result<Value, StoreError> {
+        if step_ms < 1 || until_ms <= since_ms {
+            return Ok(Value::Array(Vec::new()));
+        }
+        self.query_json(TOKEN_TREND, &[&since_ms, &until_ms, &step_ms])
     }
 
     /// Each mission with a daily budget and its spend in `[since_ms,

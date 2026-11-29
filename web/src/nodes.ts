@@ -15,13 +15,23 @@ export interface NodeRow {
   name: string;
   state: NodeState;
   arch: string | null;
+  os: string | null;
+  labels: string[];
   cores: number | null;
   /** The cgroup's CPU limit in cores (`cpu.max` quota / period); null when none. */
   cpu_limit: number | null;
   /** MemTotal, or the cgroup's memory.max when it is lower. */
   mem_bytes: number | null;
+  mem_available_bytes: number | null;
+  mem_used_bytes: number | null;
+  mem_used_pct: number | null;
+  disk_total_bytes: number | null;
   /** Free disk of the node user's $HOME: the latest heartbeat's, else the join's. */
   disk_free_bytes: number | null;
+  load1: number | null;
+  cpu_pct: number | null;
+  tmpfs_free_mb: number | null;
+  tmpfs_total_mb: number | null;
   /** The first GPU's name and memory, e.g. "RTX 4070 Ti SUPER 16G"; null without one. */
   gpu: string | null;
   /** When the latest heartbeat was sampled (every ten minutes while it answers). */
@@ -133,14 +143,44 @@ export function normalizeNodeList(raw: unknown): NodeRow[] {
     const beat = object(node.heartbeat);
     const total = number(node.mem_total);
     const max = number(node.mem_max);
+    const memBytes = total !== null && max !== null ? Math.min(total, max) : total;
+    const cores = number(node.cores);
+    const memAvailableBytes = number(beat?.mem_available) ?? number(node.mem_available);
+    const load1 = number(beat?.load1) ?? number(node.load1);
+    const memUsedBytes =
+      number(node.mem_used_bytes) ??
+      (memBytes !== null && memAvailableBytes !== null ? Math.max(0, memBytes - memAvailableBytes) : null);
+    const memUsedPct =
+      number(node.mem_used_pct) ??
+      (memBytes !== null && memBytes > 0 && memUsedBytes !== null
+        ? Math.round((memUsedBytes / memBytes) * 1000) / 10
+        : null);
+    const cpuPct =
+      number(node.cpu_pct) ??
+      (load1 !== null && cores !== null && cores > 0
+        ? Math.round((load1 / cores) * 1000) / 10
+        : null);
+    const labels = Array.isArray(node.labels)
+      ? node.labels.filter((l): l is string => text(l) !== null)
+      : [];
     rows.push({
       name,
       state,
       arch: text(node.arch),
-      cores: number(node.cores),
+      os: text(node.os),
+      labels,
+      cores,
       cpu_limit: cpuLimit(node.cpu_max),
-      mem_bytes: total !== null && max !== null ? Math.min(total, max) : total,
+      mem_bytes: memBytes,
+      mem_available_bytes: memAvailableBytes,
+      mem_used_bytes: memUsedBytes,
+      mem_used_pct: memUsedPct,
+      disk_total_bytes: number(node.disk_total),
       disk_free_bytes: number(beat?.disk_free) ?? number(node.disk_free),
+      load1,
+      cpu_pct: cpuPct,
+      tmpfs_free_mb: number(beat?.tmpfs_free_mb) ?? number(node.tmpfs_free_mb),
+      tmpfs_total_mb: number(beat?.tmpfs_total_mb) ?? number(node.tmpfs_total_mb),
       gpu: gpuText(node.gpu),
       sampled_ms: number(beat?.at_ms) ?? number(node.last_beat_ms),
       lost_since_ms: number(node.lost_since_ms),
@@ -182,6 +222,20 @@ export function mergeNodeRows(
     byName.delete(row.name);
     return {
       ...row,
+      arch: row.arch ?? peer.arch,
+      os: row.os ?? peer.os,
+      labels: row.labels.length > 0 ? row.labels : peer.labels,
+      cores: row.cores ?? peer.cores,
+      mem_bytes: row.mem_bytes ?? peer.mem_bytes,
+      mem_available_bytes: row.mem_available_bytes ?? peer.mem_available_bytes,
+      mem_used_bytes: row.mem_used_bytes ?? peer.mem_used_bytes,
+      mem_used_pct: row.mem_used_pct ?? peer.mem_used_pct,
+      disk_total_bytes: row.disk_total_bytes ?? peer.disk_total_bytes,
+      disk_free_bytes: row.disk_free_bytes ?? peer.disk_free_bytes,
+      load1: row.load1 ?? peer.load1,
+      cpu_pct: row.cpu_pct ?? peer.cpu_pct,
+      tmpfs_free_mb: row.tmpfs_free_mb ?? peer.tmpfs_free_mb,
+      tmpfs_total_mb: row.tmpfs_total_mb ?? peer.tmpfs_total_mb,
       build_sha: row.build_sha ?? peer.build_sha,
       node_version: row.node_version ?? peer.node_version,
     };
@@ -246,13 +300,6 @@ export function reachText(row: Pick<NodeRow, "transport" | "mode">): string {
 /** The hops as a row says them, "via relay-hk → edge-gw"; null without. */
 export function viaText(row: Pick<NodeRow, "via">): string | null {
   return row.via.length ? `via ${row.via.join(" → ")}` : null;
-}
-
-/** Bytes as GiB, one decimal under 10 G: "12G", "7.5G"; "—" unread. */
-export function gibText(bytes: number | null): string {
-  if (bytes === null) return "—";
-  const gib = bytes / 1024 ** 3;
-  return gib < 10 ? `${gib.toFixed(1)}G` : `${Math.round(gib)}G`;
 }
 
 /** The cores as a row says them: "16", or "16 (10 allowed)" under a cgroup limit. */

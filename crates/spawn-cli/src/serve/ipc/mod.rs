@@ -930,6 +930,7 @@ pub(crate) fn run(flags: &Flags) -> Result<i32, String> {
         pool_config.events
     );
     let state = Arc::new(IpcState::with_config(urls, cas_root, None, pool_config));
+    crate::serve::hardware::start_sampler(Some(Arc::clone(&state.pools.reader)));
     let shutdown = Arc::new(AtomicBool::new(false));
     accept_loop(&listener, &state, &shutdown);
     Ok(0)

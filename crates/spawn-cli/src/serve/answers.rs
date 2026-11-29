@@ -116,7 +116,7 @@ fn fits(pattern: &str, path: &str) -> bool {
 }
 
 /// [`clocks`]' table: a canonical path (`*` for one segment) and its clocks.
-const CLOCKS: [(&str, &[&str]); 9] = [
+const CLOCKS: [(&str, &[&str]); 10] = [
     ("/api/overview", &["generated_at_ms"]),
     ("/api/fleet", &["generated_at_ms"]),
     ("/api/missions", &["generated_at_ms"]),
@@ -125,6 +125,7 @@ const CLOCKS: [(&str, &[&str]); 9] = [
     ("/api/context/digest", &["generated_at_ms"]),
     ("/api/attention", &["generated_at_ms"]),
     ("/api/features", &["generated_at_ms"]),
+    ("/api/hardware", &["generated_at_ms"]),
     ("/api/objectives/pane", &["captured_at_ms"]),
 ];
 

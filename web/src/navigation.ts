@@ -17,6 +17,7 @@ export type NavView =
   | "alerts"
   | "scorecard"
   | "cost"
+  | "hardware"
   | "storage"
   | "show"
   | "sessions";
@@ -37,8 +38,8 @@ export const PRIMARY_VIEWS: readonly NavView[] = [
   "features",
 ];
 
-/** Secondary operational views (Cost sits below primary views). */
-export const SECONDARY_VIEWS: readonly NavView[] = ["cost"];
+/** Secondary operational views (Cost and Hardware sit below primary views). */
+export const SECONDARY_VIEWS: readonly NavView[] = ["cost", "hardware"];
 
 /** Engineering & diagnostic views tucked under the collapsible Diagnostics group. */
 export const DIAGNOSTIC_VIEWS: readonly NavView[] = [
@@ -79,6 +80,11 @@ export const NAV_ENTRIES: readonly NavEntry[] = [
     id: "cost",
     group: "secondary",
     description: { zh: "模型费用与 Token 消耗分布", en: "Model spend and token usage breakdown" },
+  },
+  {
+    id: "hardware",
+    group: "secondary",
+    description: { zh: "节点硬件规格与 CPU/内存/Token 统一趋势", en: "Node hardware specs & unified CPU/Memory/Token telemetry" },
   },
   {
     id: "grading",

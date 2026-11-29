@@ -3,7 +3,6 @@ import type { NodeRow } from "../../nodes";
 import {
   buildShaBadge,
   coresText,
-  gibText,
   mergeNodeRows,
   nodeVersionText,
   normalizeNodes,
@@ -13,7 +12,8 @@ import {
   viaText,
 } from "../../nodes";
 import { absoluteTitle, relativeTime } from "../../format";
-import { cx } from "../ui";
+import { diskSpace, formatMemBytes, formatPct, usedOfTotalText } from "../../hardware";
+import { cx, tr, useLocale } from "../ui";
 
 const STATE_TONE: Record<NodeRow["state"], string> = {
   live: "text-success",
@@ -29,6 +29,22 @@ const POWER_TONE = {
 
 const fetchNodes = (signal: AbortSignal) => readApi("/api/nodes", signal, normalizeNodes);
 
+/** Memory as a row says it: "604G/1.9T (31.6%) mem", "1.9T mem", or null unread. */
+function memText(node: NodeRow): string | null {
+  if (node.mem_bytes === null) return null;
+  if (node.mem_used_bytes === null) return `${formatMemBytes(node.mem_bytes)} mem`;
+  const pct = node.mem_used_pct !== null ? ` (${formatPct(node.mem_used_pct)})` : "";
+  return `${usedOfTotalText(node.mem_used_bytes, node.mem_bytes).replace(" / ", "/")}${pct} mem`;
+}
+
+/** Disk as a row says it: "120G free" (heartbeat), "3.4T disk" (v1 nodes
+ * report capacity only), or null when neither is known. */
+function diskText(node: NodeRow): string | null {
+  const space = diskSpace(node.disk_free_bytes, node.disk_total_bytes);
+  if (space === null) return null;
+  return space.kind === "free" ? `${formatMemBytes(space.free_bytes)} free` : `${formatMemBytes(space.total_bytes)} disk`;
+}
+
 /**
  * The nodes Spawn may use (multi-host P1, `/api/nodes`): one compact row
  * per node, with its power (AC or battery, its charge, charging or not)
@@ -39,6 +55,7 @@ const fetchNodes = (signal: AbortSignal) => readApi("/api/nodes", signal, normal
  * last rows read.
  */
 export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {}) {
+  const { locale } = useLocale();
   const { data, error } = usePoll("nodes", fetchNodes, 30_000, { live: ["nodes"] });
   const rows = mergeNodeRows(data, fleetNodes);
   if (!error && rows.length === 0) return null;
@@ -51,11 +68,20 @@ export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {
             {rows.length > 0 ? `not updated: ${error}` : `could not be read: ${error}`}
           </span>
         )}
+        <a
+          href="#/hardware"
+          className="ml-auto rounded-chip px-1 text-caption font-medium normal-case tracking-normal text-accent-ink hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          title={tr(locale, "各节点 CPU / 内存 / Token 曲线与硬件规格", "Per-node CPU / memory / token curves and hardware specs")}
+        >
+          {tr(locale, "查看硬件曲线 →", "Hardware →")}
+        </a>
       </div>
       <ul className="flex flex-col gap-1.5">
         {rows.map((node) => {
           const sha = buildShaBadge(node);
           const version = nodeVersionText(node);
+          const mem = memText(node);
+          const disk = diskText(node);
           return (
             <li
               key={node.name}
@@ -100,10 +126,33 @@ export function NodeRows({ fleetNodes }: { fleetNodes?: readonly NodeRow[] } = {
                   {viaText(node)}
                 </span>
               )}
-              <span>{node.arch ?? "—"}</span>
+              <span title={node.os ?? undefined}>{node.arch ?? node.os ?? "—"}</span>
               <span title="cores (the cgroup's limit)">{coresText(node)} cores</span>
-              <span title="memory">{gibText(node.mem_bytes)} mem</span>
-              <span title="free disk of the node user's home">{gibText(node.disk_free_bytes)} free</span>
+              {node.cpu_pct !== null && (
+                <span title={node.load1 !== null ? `load1 ${node.load1.toFixed(2)}` : "CPU use"}>
+                  {formatPct(node.cpu_pct)} cpu
+                </span>
+              )}
+              <span title="memory: used/total (used %), or the total alone">{mem ?? "— mem"}</span>
+              {disk && (
+                <span
+                  title={
+                    node.disk_free_bytes !== null
+                      ? "free disk of the node user's home"
+                      : "disk capacity (this node reports no free space)"
+                  }
+                >
+                  {disk}
+                </span>
+              )}
+              {node.tmpfs_total_mb !== null && (
+                <span title="tmpfs: free / total">
+                  tmpfs{" "}
+                  {node.tmpfs_free_mb !== null
+                    ? `${formatMemBytes(node.tmpfs_free_mb * 1024 ** 2)}/${formatMemBytes(node.tmpfs_total_mb * 1024 ** 2)}`
+                    : formatMemBytes(node.tmpfs_total_mb * 1024 ** 2)}
+                </span>
+              )}
               <span className="truncate">{node.gpu ?? "no GPU"}</span>
               {node.power && (
                 <span
