@@ -26,7 +26,7 @@ for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
 | Facts | events, commands, missions, tasks, gate verdicts, landings | small rows, append-only | no branches: one truth, folded | PostgreSQL (`spawn_events` and folds) | yes |
 | Source text | code, docs, configs, scenarios, backlog | small text files | branch per agent; three-way merge with the source's `.gitattributes` rules (read from `main`) | git: the mission's source repository | yes |
 | Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | immutable D6 Merkle snapshot tracked by CAS ref; fork is O(1) | `.d6/cas` + PostgreSQL `spawn_refs` (`RefLedger`); exported at the Git border via `GitBorderAdapter` | yes |
-| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | content-addressed chunked CAS; binary merge across borders | D6 CAS chunks in `.d6/cas`; Git border export streams blobs up to `SPAWN_MAX_FILE_MB` (default 100) and `spawn-pointer-v1` above the cap | yes |
+| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | content-addressed chunked CAS; binary merge across borders | D6 CAS chunks in `.d6/cas` (workspace capture capped at `SPAWN_MAX_FILE_MB`, default 100 MiB); Git border export streams raw blobs up to the fixed 100 MiB `spawn_cas::GIT_POINTER_THRESHOLD` (`<= 100 MiB`) and `spawn-pointer-v1` pointers strictly above it (`> 100 MiB`), regardless of `SPAWN_MAX_FILE_MB` | yes |
 | Streams | transcripts, engine output, gate logs | append-only, read in order | none | the transcript archive beside the workspaces (below); gate logs in `task.gated` records | yes, host-local |
 | Derived caches | `target/`, `node_modules/`, the kache store | rebuildable, large, hot | none; never authoritative | local to each host (kache may share a remote) | yes |
 | Secrets | `spawn.env`, test URLs, keys | tiny | none | never stored centrally | yes |
@@ -542,11 +542,17 @@ paths.
 - **The cap.** One file in a checkpoint is at most `SPAWN_MAX_FILE_MB` MiB
   (default 100; anything but a positive number is the default,
   `spawn_host::workspace_rules::max_file_bytes`). The cap bounds what a single
-  workspace checkpoint can ingest into `.d6/cas` and export as a regular blob
-  at the external Git border (`GitBorderAdapter` streams blobs up to the cap
-  and `spawn-pointer-v1` pointers above it); under the cap, a large or binary
-  file is an ordinary content-addressed blob in `.d6/cas`, kept across
-  remounts and forks like any other.
+  workspace checkpoint ingests into `.d6/cas`: at or below the cap, a large
+  or binary file is an ordinary content-addressed blob in `.d6/cas`, kept
+  across remounts and forks like any other. Separately, at the external Git
+  border, `GitBorderAdapter` and Git OID projection switch from raw Git blobs
+  to `spawn-pointer-v1` pointers at the fixed format constant
+  `spawn_cas::GIT_POINTER_THRESHOLD` (`100 MiB`: raw blobs for `<= 100 MiB`,
+  `spawn-pointer-v1` pointers for `> 100 MiB`), regardless of
+  `SPAWN_MAX_FILE_MB` — the two thresholds coincide only at the 100 MiB
+  default (so raising `SPAWN_MAX_FILE_MB` above 100 still exports `> 100 MiB`
+  CAS blobs, as well as any `> 100 MiB` file retained from `main`, as
+  `spawn-pointer-v1` pointers at the border).
 - **Over it.** During a D6 checkpoint scan
   (`D6Workspace::filter_oversized_collecting_meta`), any regular file whose
   `symlink_metadata` size exceeds `max_file_bytes` is filtered out before blob
@@ -1093,7 +1099,7 @@ supervisor's login may read it; only the owner writes it).
 | Code: mission sources | bare repos (`missions/*.git`) or remote URLs | Remote URLs: yes |
 | Code: agents' work | immutable D6 Merkle snapshots in `<root>/.d6/cas` tracked by PostgreSQL `RefLedger` (`spawn_refs` + `refs.journal`), exported via `GitBorderAdapter` to host-local mirrors (`<root>/.sources/*.git`) and pushed as `spawn/<agent>` to a source that is a directory on this host (a remote source receives none) | Yes for missions with a directory source; no for remote sources, scratch missions and the default repository |
 | Work a task lands | the source's `spawn/<agent>`, fetched by the integrator into its mirror's `refs/spawn-integrate/<agent>`; judged only when it contains the agent's latest checkpoint (its `artifact.committed` in the event log) | Yes: the source holds it; nothing on the host that ran the agent is needed |
-| Large files in workspaces | content-addressed D6 CAS blobs in `<root>/.d6/cas` up to `SPAWN_MAX_FILE_MB` (exported as Git blobs up to the cap and `spawn-pointer-v1` pointers above it); larger workspace files stay on disk only unless already tracked on `main` | Up to the cap, as code; **no** over it |
+| Large files in workspaces | content-addressed D6 CAS blobs in `<root>/.d6/cas` up to `SPAWN_MAX_FILE_MB` (default 100 MiB); files over `SPAWN_MAX_FILE_MB` stay on disk only unless already tracked on `main`; separately, `GitBorderAdapter` exports raw Git blobs up to the fixed 100 MiB `spawn_cas::GIT_POINTER_THRESHOLD` (`<= 100 MiB`) and `spawn-pointer-v1` pointers strictly above it (`> 100 MiB`), regardless of `SPAWN_MAX_FILE_MB` | Up to `SPAWN_MAX_FILE_MB`, as code; **no** over it |
 | A mission's settings (gate, accept, budget, objectives) | `mission_missions`, the fold of its latest `mission.configured`, which holds the whole configuration: `spawn mission configure` merges what it is given into the row read under the append lock and records the result, clearing only on its `--no-<setting>` switches; clearing the gate, or moving accept away from gate, is refused while a task of the mission is `landing` (nothing would land it: GitHub issue #9) ([fleet-architecture.md](fleet-architecture.md) §10.3) | Yes: from the log |
 | Backlog, scenarios, gate | files in the controller's checkout, by absolute path | **No** on another host (versioning them with the source is not built) |
 | Secrets | `spawn.env`, `~/.config/spawn/*`, mode 600 | Deliberately not stored |
