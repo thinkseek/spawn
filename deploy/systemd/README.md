@@ -682,14 +682,9 @@ installs the new lockfile's deps tree first when it has none (it needs
 network and `pnpm`), so a push that changes the lockfile is complete only
 once that has run.
 
-The move to controllers, once per host: `deploy/cutover-controller.sh
---dry-run` shows what it would do (nothing changes), then
-`deploy/cutover-controller.sh` builds both controllers at the live commits,
-installs these units, reconfigures missions 4 and 6 to the controller paths
-(every other setting as it is) and restarts `spawn-integrate` once no gate
-runs. Deploy this change first (so the integrator pins the controller and
-reads tasks' scenarios from the mission's directory), then run the cutover;
-it is safe to run again.
+The move to controllers was made once per host by a cutover script, retired
+(ADR-008 Purge-3) once every host ran on the controllers: a new host starts on
+them through `deploy/controller.sh` and `deploy/deploy.sh`.
 
 ## Which objectives the gate cannot judge
 
