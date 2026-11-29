@@ -36,8 +36,7 @@ import { ownerRunsTileNote, tileNote } from "../../scorecardFormat";
 import type { GateSpending } from "../../scorecardFormat";
 import { Fact, SectionLabel } from "../fleet/bits";
 import { Collapsible } from "../missions/parts";
-import { useNow } from "../rsi/Phase";
-import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx } from "../ui";
+import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, useNow } from "../ui";
 import { ViewToggle, useStoredChoice } from "../ViewToggle";
 import type { ViewOption } from "../ViewToggle";
 import { keptAnswer } from "../../keptAnswer.ts";
@@ -151,6 +150,7 @@ export function ScorecardView({
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
+        repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             Scorecard

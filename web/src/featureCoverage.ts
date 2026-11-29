@@ -558,41 +558,6 @@ export function featureAssociatedFiles(report: ScanReport, featureId: string): s
   return report.bidirectional_index.feature_to_files[featureId] ?? [];
 }
 
-export function isResearchInitiative(feature: CoverageFeatureSummary): boolean {
-  return feature.kind === "research-initiative";
-}
-
-export function initiativesAndSlices(
-  features: CoverageFeatureSummary[],
-): CoverageFeatureSummary[] {
-  return features.filter(
-    (feature) =>
-      feature.kind === "initiative" ||
-      feature.kind === "slice" ||
-      feature.kind === "research-initiative" ||
-      feature.id.startsWith("t559u") ||
-      feature.id.startsWith("t565u") ||
-      feature.id.startsWith("t567u"),
-  );
-}
-
-export function kindLabel(kind: FeatureKind): string {
-  switch (kind) {
-    case "domain":
-      return "Domain";
-    case "capability":
-      return "Capability";
-    case "initiative":
-      return "Initiative";
-    case "slice":
-      return "Slice";
-    case "research-initiative":
-      return "Research / design";
-    case "subsystem":
-      return "Subsystem";
-  }
-}
-
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;

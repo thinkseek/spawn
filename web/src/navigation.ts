@@ -1,26 +1,23 @@
 /** Side-tab navigation taxonomy for the Spawn web console.
  *
- * Keeps primary views (System Overview, Missions, Agents, Feature Map) up front,
- * Cost in a secondary slot, and engineering diagnostics (Coverage, Scorecard,
- * Grading, RSI, Alerts, Storage, Show) collapsed by default. */
+ * Primary views (Overview, Missions, Agents, Feature Map) lead, Cost and
+ * Hardware follow, and the two engineering diagnostics (Scorecard, Grading)
+ * fold away. Sessions has its own entry below them; Show is an unlisted
+ * wall-screen route (`#/show?present`). */
 
 import type { Locale } from "./i18n.ts";
 
 export type NavView =
   | "fleet"
-  | "agents"
   | "missions"
-  | "grading"
+  | "agents"
   | "features"
-  | "coverage"
-  | "rsi"
-  | "alerts"
-  | "scorecard"
   | "cost"
   | "hardware"
-  | "storage"
-  | "show"
-  | "sessions";
+  | "scorecard"
+  | "grading"
+  | "sessions"
+  | "show";
 
 export type NavGroupId = "primary" | "secondary" | "diagnostics";
 
@@ -31,30 +28,17 @@ export interface NavEntry {
 }
 
 /** Primary views always visible in the top section of the side navigation. */
-export const PRIMARY_VIEWS: readonly NavView[] = [
-  "fleet",
-  "missions",
-  "agents",
-  "features",
-];
+export const PRIMARY_VIEWS: readonly NavView[] = ["fleet", "missions", "agents", "features"];
 
 /** Secondary operational views (Cost and Hardware sit below primary views). */
 export const SECONDARY_VIEWS: readonly NavView[] = ["cost", "hardware"];
 
-/** Engineering & diagnostic views tucked under the collapsible Diagnostics group. */
-export const DIAGNOSTIC_VIEWS: readonly NavView[] = [
-  "grading",
-  "scorecard",
-  "coverage",
-  "rsi",
-  "alerts",
-  "storage",
-  "show",
-];
+/** Engineering diagnostics tucked under the collapsible Diagnostics group. */
+export const DIAGNOSTIC_VIEWS: readonly NavView[] = ["scorecard", "grading"];
 
 const DIAGNOSTIC_SET = new Set<NavView>(DIAGNOSTIC_VIEWS);
 
-/** Complete ordered navigation taxonomy. */
+/** Complete ordered navigation taxonomy (every listed view, nothing unlisted). */
 export const NAV_ENTRIES: readonly NavEntry[] = [
   {
     id: "fleet",
@@ -64,7 +48,7 @@ export const NAV_ENTRIES: readonly NavEntry[] = [
   {
     id: "missions",
     group: "primary",
-    description: { zh: "活跃任务进展、交付与时间轴", en: "Mission deliverables, progress, and timeline" },
+    description: { zh: "任务时间轴、目标进展与门禁结果", en: "Mission timeline, objective progress and gate results" },
   },
   {
     id: "agents",
@@ -74,7 +58,7 @@ export const NAV_ENTRIES: readonly NavEntry[] = [
   {
     id: "features",
     group: "primary",
-    description: { zh: "能力拓扑、主心骨与依赖关系图", en: "Capability spine, mind map, and dependencies" },
+    description: { zh: "能力拓扑、依赖关系与文件覆盖", en: "Capability spine, dependencies and file coverage" },
   },
   {
     id: "cost",
@@ -87,41 +71,34 @@ export const NAV_ENTRIES: readonly NavEntry[] = [
     description: { zh: "节点硬件规格与 CPU/内存/Token 统一趋势", en: "Node hardware specs & unified CPU/Memory/Token telemetry" },
   },
   {
-    id: "grading",
-    group: "diagnostics",
-    description: { zh: "任务难度评级与预设路由统计", en: "Task difficulty grading and preset routing" },
-  },
-  {
     id: "scorecard",
     group: "diagnostics",
     description: { zh: "工程质量评分卡与自治指标", en: "Multi-day engineering scorecard and metrics" },
   },
   {
-    id: "coverage",
+    id: "grading",
     group: "diagnostics",
-    description: { zh: "代码库文件映射覆盖率扫描", en: "Repository feature-map file coverage scan" },
-  },
-  {
-    id: "rsi",
-    group: "diagnostics",
-    description: { zh: "自举改进门禁运行详情", en: "Recursive improvement gate runs and logs" },
-  },
-  {
-    id: "alerts",
-    group: "diagnostics",
-    description: { zh: "系统告警与事件通知历史记录", en: "Quiet diagnostic log of system alerts and notices" },
-  },
-  {
-    id: "storage",
-    group: "diagnostics",
-    description: { zh: "存储提交 DAG 与工作区快照", en: "Storage commit DAG and workspace snapshots" },
-  },
-  {
-    id: "show",
-    group: "diagnostics",
-    description: { zh: "全屏大屏监控视图", en: "Wallboard fleet topology display" },
+    description: { zh: "任务难度评级与预设路由统计", en: "Task difficulty grading and preset routing" },
   },
 ];
+
+/** A retired route's hash and the live view (and sub-path) that answers it
+ * now; `#/rsi` lives on in Missions, `#/coverage` in the Feature Map's
+ * Coverage tab, `#/alerts` on Home, `#/storage` in Hardware. */
+export const RETIRED_ROUTES: ReadonlyArray<{ hash: string; view: NavView; detail: string | null }> = [
+  { hash: "#/rsi", view: "missions", detail: null },
+  { hash: "#/coverage", view: "features", detail: "coverage" },
+  { hash: "#/alerts", view: "fleet", detail: null },
+  { hash: "#/storage", view: "hardware", detail: null },
+];
+
+/** The live route a retired hash answers to, or null for any other hash. */
+export function retiredRoute(hash: string): { view: NavView; detail: string | null } | null {
+  const hit = RETIRED_ROUTES.find(
+    (entry) => hash === entry.hash || hash.startsWith(`${entry.hash}/`) || hash.startsWith(`${entry.hash}?`),
+  );
+  return hit ? { view: hit.view, detail: hit.detail } : null;
+}
 
 /** Returns true when `view` belongs to the collapsible Diagnostics group. */
 export function isDiagnosticView(view: NavView): boolean {
@@ -136,4 +113,44 @@ export function shouldExpandDiagnostics(
 ): boolean {
   if (manualOverride !== null) return manualOverride === "open";
   return stored === "open" || isDiagnosticView(activeView);
+}
+
+/** Where the page is: a view and its sub-path (the agent open on Overview,
+ * the terminal address on Agents, `coverage` on the Feature Map). */
+export interface Route {
+  view: NavView;
+  detail: string | null;
+}
+
+const PLAIN_VIEWS: readonly NavView[] = ["missions", "features", "cost", "hardware", "scorecard", "grading", "sessions", "show"];
+
+function decoded(part: string): string | null {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return null;
+  }
+}
+
+/** The route a location hash names; a retired route lands on its successor,
+ * anything unknown on Overview. */
+export function routeFromHash(hash: string): Route {
+  const retired = retiredRoute(hash);
+  if (retired) return retired;
+  const [, head = "", rest = ""] = /^#\/([a-z]+)(?:\/([^?]*))?/.exec(hash) ?? [];
+  if (head === "fleet" || head === "agents") {
+    return { view: head, detail: rest ? decoded(rest) : null };
+  }
+  if (head === "features") return { view: "features", detail: rest === "coverage" ? "coverage" : null };
+  const view = PLAIN_VIEWS.find((entry) => entry === head);
+  return view ? { view, detail: null } : { view: "fleet", detail: null };
+}
+
+/** The hash a route is written as; `current` keeps the Show view's options
+ * (`?present`, `?replay`). */
+export function hashFor(route: Route, current = ""): string {
+  if (route.view === "show") return current.startsWith("#/show") ? current : "#/show";
+  if (route.detail === null) return `#/${route.view}`;
+  if (route.view === "features") return "#/features/coverage";
+  return `#/${route.view}/${encodeURIComponent(route.detail)}`;
 }

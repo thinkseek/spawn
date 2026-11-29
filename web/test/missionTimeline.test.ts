@@ -567,9 +567,9 @@ test("a mission's header says its day: in flight, landed today, the last send-ba
   assert.deepEqual([today.inFlight, today.landed], [2, 2], "T5 landed yesterday");
   assert.equal(today.lastBack?.task, "T2", "T5's conflict is yesterday's");
   assert.equal(laneTodayText(today, now), "2 in flight · 2 landed in 24 h · last rejected 2 h ago (T2): 051.sh fails on the candidate");
-  assert.equal(laneTodayText(laneToday({ bars: [dayBar("T5", "landed", now - 25 * 60 * MIN)] }, now), now), "nothing landed in 24 h");
+  assert.equal(laneTodayText(laneToday({ bars: [dayBar("T5", "landed", now - 25 * 60 * MIN)] }, now), now), "", "a quiet day says nothing (no \"nothing landed\" filler)");
   const long = laneToday({ bars: [dayBar("T7", "open", null, [{ at: now - 5 * MIN, verdict: "incompatible", sentBack: true, reason: `${"x".repeat(150)}\nthe log` }])] }, now);
-  assert.equal(laneTodayText(long, now), `1 in flight · nothing landed in 24 h · last incompatible 5 min ago (T7): ${"x".repeat(99)}…`, "a long reason: its first line, clipped");
+  assert.equal(laneTodayText(long, now), `1 in flight · last incompatible 5 min ago (T7): ${"x".repeat(99)}…`, "a long reason: its first line, clipped");
   const old = laneToday({ bars: [dayBar("T5", "landed", now - 25 * 60 * MIN, [{ at: now - 26 * 60 * MIN, verdict: "conflict", sentBack: true }])] }, now);
   assert.equal(old.lastBack, null, "a send-back from yesterday is not today's");
   const two = laneToday({ bars: [
@@ -578,7 +578,7 @@ test("a mission's header says its day: in flight, landed today, the last send-ba
   ] }, now);
   assert.equal(two.lastBack?.task, "T9", "the latest send-back, wherever its bar sits");
   const lines = laneToday({ bars: [dayBar("T10", "open", null, [{ at: now - MIN, verdict: "rejected", sentBack: true, reason: "  short line \nsecond line" }])] }, now);
-  assert.equal(laneTodayText(lines, now), "1 in flight · nothing landed in 24 h · last rejected 1 min ago (T10): short line", "only the reason's first line");
+  assert.equal(laneTodayText(lines, now), "1 in flight · last rejected 1 min ago (T10): short line", "only the reason's first line");
 });
 
 test("the lifetime totals and a held source read as words", () => {

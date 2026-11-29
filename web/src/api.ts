@@ -702,10 +702,6 @@ export function peekAttention(): Attention | null {
   return peekApi("/api/attention", normalizeAttention);
 }
 
-export function peekAlerts(): Alert[] | null {
-  return peekApi("/api/alerts", normalizeAlerts);
-}
-
 export function peekActiveAlerts(): Alert[] | null {
   return peekApi("/api/alerts?active=1", normalizeAlerts);
 }
@@ -924,20 +920,8 @@ export const LIVE_STRETCH = 4;
 /** The soonest a live signal reads a poll again after its last read. */
 export const LIVE_MIN_GAP_MS = 750;
 
-/** The alerts Spawn raised: open ones and the window's transitions, the
- * array `spawn alerts --once --json` answers. */
-export async function fetchAlerts(signal: AbortSignal): Promise<Alert[]> {
-  return readApi("/api/alerts", signal, normalizeAlerts);
-}
-
 export async function fetchActiveAlerts(signal: AbortSignal): Promise<Alert[]> {
   return readApi("/api/alerts?active=1", signal, normalizeAlerts);
-}
-
-/** The same, over the last `spanMs` (the server's window is 24 h unless
- * asked): home's digest reads as far back as the reader was away. */
-export async function fetchAlertsSince(spanMs: number, signal: AbortSignal): Promise<Alert[]> {
-  return readApi(`/api/alerts?since=${Math.max(1, Math.round(spanMs))}`, signal, normalizeAlerts);
 }
 
 export async function fetchSession(

@@ -7,7 +7,6 @@ import type { Attention } from "../src/attention.ts";
 import type { FleetAgent, FleetHealth } from "../src/fleet.ts";
 import {
   currentToolText,
-  actionableAlerts,
   agentMatches,
   agentName,
   agentNameText,
@@ -745,7 +744,6 @@ test("a stuck alert not scored since it fired is stale: to know, not to act, and
     });
   const unscored = [judged(null, NOW - 52 * MIN)];
   assert.notEqual(alertStale(stuck, unscored), null);
-  assert.deepEqual(actionableAlerts([stuck], unscored), [], "not in the band");
   const items = needsYou({ ...base, agents: unscored, alerts: [stuck] });
   assert.equal(items[0].tone, "know");
   assert.equal(

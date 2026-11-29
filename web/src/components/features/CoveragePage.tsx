@@ -1,3 +1,4 @@
+import { FileSearch, GitBranch, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -17,16 +18,21 @@ import {
   runWildFileScan,
 } from "../../featureCoverageApi";
 import { relativeTime } from "../../format";
-import { LiveStatus, PageHeader } from "../ui";
+import { FOCUS_RING, chip, cx, tr, useLocale } from "../ui";
 import { DependencyTruthPanel } from "./DependencyTruthPanel";
 import { WildFileScanPanel } from "./WildFileScanPanel";
 
-/** Feature file coverage & one-click unassociated-file ("野文件") scan view
- * (`#/coverage`): the server's default project, or any mission with a
- * configured `--features` coverage registry (`?mission=<id>`). Every result
- * is scoped to the selection it was asked for: one that completes after the
- * project changed is discarded. */
+type CoverageTab = "files" | "dependencies";
+
+/** The Feature map's Coverage tab (`#/features/coverage`): which files no
+ * capability names (with a one-click scan and linking), and whether the
+ * code's dependencies match the declared relations. The server's default
+ * project, or any mission with a configured `--features` registry. Every
+ * result is scoped to the selection it was asked for: one that completes
+ * after the project changed is discarded. */
 export function CoveragePage() {
+  const { locale } = useLocale();
+  const [tab, setTab] = useState<CoverageTab>("files");
   // mission null: the server's default project (SPAWN_FEATURE_ROOT).
   const [scope, setScope] = useState<CoverageScope>(INITIAL_COVERAGE_SCOPE);
   const scopeRef = useRef<CoverageScope>(INITIAL_COVERAGE_SCOPE);
@@ -118,10 +124,8 @@ export function CoveragePage() {
       const next = await runWildFileScan(undefined, started.mission);
       if (!isCurrentCoverageScope(started, scopeRef.current)) return;
       setShown({ scope: started, data: next });
+      // The refreshed counts and "Scanned just now" are the confirmation.
       setLoadError(null);
-      setActionNotice(
-        `Scan complete: ${next.report.counts.in_scope} in-scope, ${next.report.counts.covered} covered, ${next.report.counts.unassociated_wild} wild, ${next.report.counts.stale_references} stale.`,
-      );
       loadTruthForScope(started);
     } catch (cause) {
       if (!isCurrentCoverageScope(started, scopeRef.current)) return;
@@ -141,7 +145,7 @@ export function CoveragePage() {
         if (!isCurrentCoverageScope(started, scopeRef.current)) return;
         setShown({ scope: started, data: next });
         setActionNotice(
-          `Associated ${path} with ${featureIds.join(", ")} (remaining wild files: ${next.report.counts.unassociated_wild}).`,
+          tr(locale, `已将 ${path} 关联到 ${featureIds.join(", ")}`, `Linked ${path} to ${featureIds.join(", ")}`),
         );
         loadTruthForScope(started);
       } catch (cause) {
@@ -149,30 +153,54 @@ export function CoveragePage() {
         setActionError(cause instanceof Error ? cause.message : "Association failed");
       }
     },
-    [loadTruthForScope],
+    [loadTruthForScope, locale],
   );
 
+  const wild = data?.report.counts.unassociated_wild ?? null;
+  const truthOpen = truthData ? truthData.counts.enforced_violations + truthData.counts.warn : null;
+
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-      <PageHeader
-        title={
-          <h1 className="truncate text-body font-semibold text-foreground">
-            File coverage · Wild-file scan (野文件)
-          </h1>
-        }
-      >
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 px-4 pt-3 pb-2 sm:px-5">
+        <div className="flex items-center gap-1" role="tablist" aria-label={tr(locale, "覆盖视图", "Coverage view")}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "files"}
+            onClick={() => setTab("files")}
+            className={cx(chip(tab === "files"), FOCUS_RING)}
+          >
+            <FileSearch size={13} aria-hidden="true" />
+            {tr(locale, "文件覆盖", "File coverage")}
+            {wild !== null && wild > 0 && <span className="tnum text-warning">{wild}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "dependencies"}
+            onClick={() => setTab("dependencies")}
+            className={cx(chip(tab === "dependencies"), FOCUS_RING)}
+          >
+            <GitBranch size={13} aria-hidden="true" />
+            {tr(locale, "依赖真值校验", "Dependency checks")}
+            {truthOpen !== null && truthOpen > 0 && <span className="tnum text-warning">{truthOpen}</span>}
+          </button>
+        </div>
         {projects.length > 0 ? (
           <select
-            aria-label="Project"
+            aria-label={tr(locale, "项目", "Project")}
             data-testid="coverage-project-select"
             value={mission === null ? "" : String(mission)}
             onChange={(event) => {
               const next = event.target.value;
               selectMission(next === "" ? null : Number(next));
             }}
-            className="max-w-xs truncate rounded-md border border-surface-border bg-surface px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            className={cx(
+              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
+              FOCUS_RING,
+            )}
           >
-            <option value="">Default project (this server)</option>
+            <option value="">{tr(locale, "默认项目（本服务器）", "Default project (this server)")}</option>
             {projects.map((project) => (
               <option key={project.mission} value={String(project.mission)} title={project.registry}>
                 {project.label}
@@ -180,45 +208,59 @@ export function CoveragePage() {
             ))}
           </select>
         ) : null}
-        <LiveStatus
-          error={loadError}
-          label={
-            data
-              ? `Scanned ${relativeTime(data.report.scanned_at_ms)}`
-              : "Loading"
-          }
-        />
-      </PageHeader>
+        <div className="ml-auto flex items-center gap-2">
+          {data && (
+            <span className="tnum text-caption text-faint-foreground">
+              {tr(locale, `扫描于 ${relativeTime(data.report.scanned_at_ms)}`, `Scanned ${relativeTime(data.report.scanned_at_ms)}`)}
+            </span>
+          )}
+          {data && tab === "files" && (
+            <button
+              type="button"
+              onClick={() => void handleScan()}
+              disabled={scanning}
+              className={cx(
+                "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-foreground px-2.5 text-caption font-medium text-background transition-opacity hover:opacity-90 disabled:opacity-50",
+                FOCUS_RING,
+              )}
+            >
+              <RefreshCw size={12} aria-hidden="true" className={cx(scanning && "animate-spin")} />
+              {scanning ? tr(locale, "扫描中…", "Scanning…") : tr(locale, "重新扫描", "Scan")}
+            </button>
+          )}
+        </div>
+      </div>
 
       {!data ? (
         <div className="grid flex-1 place-items-center px-6 text-label text-muted-foreground">
           {loadError
-            ? `File coverage could not be loaded: ${loadError}`
-            : "Loading feature-map file coverage…"}
+            ? tr(locale, `无法读取文件覆盖：${loadError}`, `File coverage could not be loaded: ${loadError}`)
+            : tr(locale, "正在读取文件覆盖…", "Loading file coverage…")}
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {/* A new scope remounts the panel: no selection from another project survives. */}
-          <WildFileScanPanel
-            key={scope.epoch}
-            data={data}
-            scanning={scanning}
-            actionError={actionError}
-            actionNotice={actionNotice}
-            onScan={() => void handleScan()}
-            onAssociate={handleAssociate}
-          />
           <div className="mx-auto max-w-[1600px] px-4 pb-6 sm:px-5">
-            <DependencyTruthPanel
-              key={`truth-${scope.epoch}`}
-              data={truthData}
-              loading={truthLoading}
-              error={truthError}
-              onRetry={() => loadTruthForScope(scopeRef.current)}
-            />
+            {tab === "files" ? (
+              /* A new scope remounts the panel: no selection from another project survives. */
+              <WildFileScanPanel
+                key={scope.epoch}
+                data={data}
+                actionError={actionError}
+                actionNotice={actionNotice}
+                onAssociate={handleAssociate}
+              />
+            ) : (
+              <DependencyTruthPanel
+                key={`truth-${scope.epoch}`}
+                data={truthData}
+                loading={truthLoading}
+                error={truthError}
+                onRetry={() => loadTruthForScope(scopeRef.current)}
+              />
+            )}
           </div>
         </div>
       )}
-    </main>
+    </div>
   );
 }

@@ -1,8 +1,8 @@
 import { Activity } from "lucide-react";
 
-import { activityLine } from "../../taskActivity";
+import { activityLine, livenessLabel } from "../../taskActivity";
 import type { TaskActivity as Activity_, TaskLivenessView } from "../../taskActivity";
-import { cx } from "../ui";
+import { cx, useLocale } from "../ui";
 
 function livenessBadgeClass(tone: TaskLivenessView["tone"]): string {
   switch (tone) {
@@ -44,8 +44,9 @@ export function TaskActivityLine({
   liveness?: TaskLivenessView | null;
   now: number;
 }) {
+  const { locale } = useLocale();
   if (!activity && !liveness) return null;
-  const line = activity ? activityLine(activity, now) : null;
+  const line = activity ? activityLine(activity, now, locale) : null;
   const isWarning = liveness?.state === "stalled" || (line?.warning ?? false);
   const textTone =
     liveness?.state === "stalled"
@@ -72,7 +73,7 @@ export function TaskActivityLine({
             aria-hidden="true"
             className={cx("size-1.5 rounded-full", livenessDotClass(liveness.tone, liveness.pulse))}
           />
-          {liveness.label}
+          {livenessLabel(liveness, locale)}
         </span>
       )}
       {line && (

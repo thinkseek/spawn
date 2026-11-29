@@ -21,9 +21,8 @@ import { tr } from "../../i18n";
 import type { Missions } from "../../missions";
 import type { FleetContext } from "../../ordering";
 import { effectiveSnapshotFreshness, groupAgents, missingAlwaysOn } from "../../ordering";
-import { useNow } from "../rsi/Phase";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
-import { LiveStatus, PageHeader, useLocale } from "../ui";
+import { LiveStatus, PageHeader, useLocale, useNow } from "../ui";
 import { HomeView } from "../home/HomeView";
 import { ActionRequired } from "../home/ActionRequired";
 import { SupervisorNotes } from "../home/Home";
@@ -155,6 +154,7 @@ export function FleetView({
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
+        repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "系统总览", "Overview")}

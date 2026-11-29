@@ -167,7 +167,6 @@ export interface MetricPoint {
   at_ms: number;
   baseline: number | null;
   candidate: number | null;
-  accepted: boolean;
 }
 
 /** Halt limit of both counters (docs/fleet-architecture.md §10.3). */
@@ -463,7 +462,6 @@ export function metricPoints(objective: RsiObjective | null): MetricPoint[] {
     at_ms: landing.at_ms,
     baseline: landing.baseline,
     candidate: landing.candidate,
-    accepted: true,
   }));
 }
 

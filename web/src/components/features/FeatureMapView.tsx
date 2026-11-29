@@ -1,5 +1,7 @@
 import { ArrowUpRight, FileSearch, GitBranch, LayoutGrid, Network, OctagonAlert, UserRoundX } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 
 import { usePoll } from "../../api";
 import { relativeTime } from "../../format";
@@ -41,13 +43,19 @@ import { ActiveSpineView } from "./ActiveSpineView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
 
+// Coverage reads its own APIs and is the less visited tab: its own chunk.
+const CoveragePage = retryableLazy(() =>
+  import("./CoveragePage").then((module) => ({ default: module.CoveragePage })),
+);
+
 export type ViewMode = "spine" | "mindmap" | "columns";
 
 interface FeatureMapViewProps {
   /** Open a task's session timeline: the evidence behind a capability. */
   onOpenSession: (sessionId: string) => void;
-  /** Jump to the File coverage & one-click unassociated-file (wild file) scan page. */
-  onOpenCoverage?: () => void;
+  /** The Coverage tab is open (`#/features/coverage`), instead of the map. */
+  coverage: boolean;
+  onCoverageChange: (open: boolean) => void;
 }
 
 /** The Feature map: a mission's capabilities, planned, implemented,
@@ -55,7 +63,7 @@ interface FeatureMapViewProps {
  * map (dependencies, mind map, state columns); a click on any capability
  * opens its inspector. States remain strictly server-derived from Spawn's
  * event log. */
-export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapViewProps) {
+export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: FeatureMapViewProps) {
   const { locale } = useLocale();
   const poll = usePoll("features", fetchFeatureMap, 4_000, { checked: true });
   const [chosen, setChosen] = useState<number | null>(null);
@@ -65,6 +73,14 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
   const [focusTrigger, setFocusTrigger] = useState(0);
   const [truthData, setTruthData] = useState<FeatureTruthResponse | null>(null);
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
+  const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
+  const showMap = useCallback(
+    (mode: ViewMode) => {
+      setViewMode(mode);
+      onCoverageChange(false);
+    },
+    [onCoverageChange],
+  );
 
   const data = poll.data;
   const mission =
@@ -115,7 +131,7 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
   }, []);
 
   const selectedNode = selectedNodeId && tree ? (tree.nodes[selectedNodeId] ?? null) : null;
-  const fullscreen = mindMapFullscreen && viewMode === "mindmap";
+  const fullscreen = mindMapFullscreen && viewMode === "mindmap" && !coverage;
   const inspectorOpen = selectedNode !== null;
 
   // Fullscreen belongs to the mind map only: any other view leaves it.
@@ -153,6 +169,7 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
       <PageHeader
+        repeatsNav
         title={
           <h1 className="truncate text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}
@@ -161,40 +178,49 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
       >
         {/* View mode toggle: Active Spine (default) vs Mind Map vs State Columns */}
         <div
-          className="flex items-center gap-1"
+          className="flex flex-wrap items-center gap-1"
           role="group"
           aria-label={tr(locale, "能力地图视图模式", "Feature map view mode")}
         >
           <button
             type="button"
-            onClick={() => setViewMode("spine")}
-            aria-pressed={viewMode === "spine"}
-            className={cx(chip(viewMode === "spine"), FOCUS_RING)}
+            onClick={() => showMap("spine")}
+            aria-pressed={!coverage && viewMode === "spine"}
+            className={cx(chip(!coverage && viewMode === "spine"), FOCUS_RING)}
           >
             <GitBranch size={13} />
             {tr(locale, "依赖", "Dependencies")}
           </button>
           <button
             type="button"
-            onClick={() => setViewMode("mindmap")}
-            aria-pressed={viewMode === "mindmap"}
-            className={cx(chip(viewMode === "mindmap"), FOCUS_RING)}
+            onClick={() => showMap("mindmap")}
+            aria-pressed={!coverage && viewMode === "mindmap"}
+            className={cx(chip(!coverage && viewMode === "mindmap"), FOCUS_RING)}
           >
             <Network size={13} />
             {tr(locale, "导图", "Mind map")}
           </button>
           <button
             type="button"
-            onClick={() => setViewMode("columns")}
-            aria-pressed={viewMode === "columns"}
-            className={cx(chip(viewMode === "columns"), FOCUS_RING)}
+            onClick={() => showMap("columns")}
+            aria-pressed={!coverage && viewMode === "columns"}
+            className={cx(chip(!coverage && viewMode === "columns"), FOCUS_RING)}
           >
             <LayoutGrid size={13} />
             {tr(locale, "状态", "States")}
           </button>
+          <button
+            type="button"
+            onClick={onOpenCoverage}
+            aria-pressed={coverage}
+            className={cx(chip(coverage), FOCUS_RING)}
+          >
+            <FileSearch size={13} />
+            {tr(locale, "覆盖", "Coverage")}
+          </button>
         </div>
 
-        {data && data.missions.length > 1 && (
+        {!coverage && data && data.missions.length > 1 && (
           <select
             aria-label={tr(locale, "选择任务", "Choose mission")}
             value={mission?.id ?? ""}
@@ -214,6 +240,7 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
             ))}
           </select>
         )}
+        {!coverage && (
         <LiveStatus
           error={poll.error}
           label={
@@ -226,24 +253,16 @@ export function FeatureMapView({ onOpenSession, onOpenCoverage }: FeatureMapView
               : tr(locale, "连接中", "Connecting")
           }
         />
-        {onOpenCoverage && (
-          <button
-            type="button"
-            onClick={onOpenCoverage}
-            title={tr(locale, "文件覆盖率与未关联文件扫描", "File coverage and unassociated-file scan")}
-            className={cx(
-              "hidden shrink-0 items-center gap-1 rounded-control px-1.5 py-0.5 text-caption text-muted-foreground hover:bg-surface-hover hover:text-foreground sm:inline-flex",
-              FOCUS_RING,
-            )}
-          >
-            <FileSearch size={13} aria-hidden="true" />
-            {tr(locale, "文件覆盖", "Coverage")}
-            <ArrowUpRight size={11} aria-hidden="true" />
-          </button>
         )}
       </PageHeader>
 
-      {!data ? (
+      {coverage ? (
+        <RouteErrorBoundary resetKey="features-coverage" compact>
+          <Suspense fallback={<div className="min-h-0 flex-1" />}>
+            <CoveragePage />
+          </Suspense>
+        </RouteErrorBoundary>
+      ) : !data ? (
         <div className="grid flex-1 place-items-center text-label text-muted-foreground">
           {poll.error
             ? tr(locale, `无法读取能力地图：${poll.error}`, `The feature map could not be read: ${poll.error}`)
@@ -429,7 +448,7 @@ function MissionHeaderStack({
 }: {
   mission: FeatureMission;
   graphIssues: GraphValidationIssue[];
-  onOpenCoverage?: () => void;
+  onOpenCoverage: () => void;
 }) {
   return (
     <>
@@ -569,7 +588,7 @@ function MissionHead({
 }: {
   mission: FeatureMission;
   graphIssues: GraphValidationIssue[];
-  onOpenCoverage?: () => void;
+  onOpenCoverage: () => void;
 }) {
   const { locale } = useLocale();
   const counts = mission.counts;
@@ -606,10 +625,9 @@ function MissionHead({
             <button
               type="button"
               onClick={onOpenCoverage}
-              disabled={!onOpenCoverage}
               title={graphIssues[0].message}
               className={cx(
-                "tnum inline-flex items-center gap-1 rounded-chip bg-wait-tint px-1.5 py-px text-warning enabled:hover:underline",
+                "tnum inline-flex items-center gap-1 rounded-chip bg-wait-tint px-1.5 py-px text-warning hover:underline",
                 FOCUS_RING,
               )}
             >
