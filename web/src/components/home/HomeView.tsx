@@ -1,9 +1,6 @@
 import type { ReactNode } from "react";
 
-import type { PollResult } from "../../api";
-import type { Approvals } from "../../approvals";
-import type { AgentsNow, MissionProgressSummary, NeedItem, SystemStatusModel } from "../../home";
-import { ActionRequired } from "./ActionRequired";
+import type { AgentsNow, MissionProgressSummary, SystemStatusModel } from "../../home";
 import { AgentsNowCard, MissionCompletionCard, SystemStatusHero } from "./Home";
 
 /**
@@ -14,8 +11,7 @@ import { AgentsNowCard, MissionCompletionCard, SystemStatusHero } from "./Home";
 export interface HomeData {
   systemStatus: SystemStatusModel;
   missionProgress: MissionProgressSummary;
-  actionableNeeds: NeedItem[];
-  approvals: PollResult<Approvals>;
+  actionRequired?: ReactNode;
   notes?: ReactNode;
   agents: AgentsNow;
   onOpenAgent: (session: string) => void;
@@ -32,7 +28,7 @@ export function HomeView(props: HomeData) {
         onShowMissions={props.onShowMissions}
         onShowAgents={props.onShowAgents}
       />
-      <ActionRequired needs={props.actionableNeeds} approvals={props.approvals} onOpenAgent={props.onOpenAgent} />
+      {props.actionRequired}
       {props.notes}
       <MissionCompletionCard model={props.missionProgress} onShowMissions={props.onShowMissions} />
       <AgentsNowCard model={props.agents} onOpenAgent={props.onOpenAgent} />
