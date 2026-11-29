@@ -5,11 +5,110 @@
 // DecisionWindow (fleetDecisions.ts) over the page's window, from
 // /api/scorecard/fleet; each card names its own window.
 import { ChevronRight, Scale } from "lucide-react";
+import type { ReactNode } from "react";
 
+import type { LadderStep } from "../../fleet";
 import type { DecisionWindow, MissionIdle } from "../../fleetDecisions";
 import { formatDuration } from "../../format";
-import { Cell, HUMAN_RATE_HINT, LADDER, LIVENESS, Stat, formatRate } from "../fleet/HealthStrip";
 import { cx } from "../ui";
+
+const LADDER: Array<{
+  step: LadderStep | "liveness";
+  label: string;
+  bar: string;
+  hint: string;
+}> = [
+  {
+    step: "rules",
+    label: "Rules",
+    bar: "bg-muted-foreground",
+    hint: "Settled by deterministic rules",
+  },
+  {
+    step: "model",
+    label: "Jev",
+    bar: "bg-jev",
+    hint: "Ambiguous cases settled by the model judge",
+  },
+  {
+    step: "dispatcher",
+    label: "Dispatcher",
+    bar: "bg-info",
+    hint: "Routine cases the dispatcher handled",
+  },
+  {
+    step: "supervisor",
+    label: "Supervisor",
+    bar: "bg-chart-line",
+    hint: "Decisions escalated to the supervisor agent",
+  },
+  {
+    step: "human",
+    label: "Human",
+    bar: "bg-warning",
+    hint: "Decisions that needed a person",
+  },
+];
+
+const LIVENESS = {
+  label: "Liveness",
+  bar: "bg-faint-foreground",
+  hint: "Engines restarted automatically by the liveness check",
+};
+
+function Cell({
+  label,
+  trailing,
+  children,
+  className,
+}: {
+  label: ReactNode;
+  trailing?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cx("min-w-0 rounded-card bg-surface px-4 py-3 shadow-card", className)}>
+      <div className="mb-1.5 flex items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
+        <span className="truncate">{label}</span>
+        {trailing && <span className="ml-auto shrink-0 normal-case tracking-normal">{trailing}</span>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Stat({
+  label,
+  value,
+  tone,
+  title,
+}: {
+  label: string;
+  value: ReactNode;
+  tone?: string;
+  title?: string;
+}) {
+  return (
+    <span className="inline-flex items-baseline gap-1" title={title}>
+      <span className={cx("tnum font-medium text-foreground", tone)}>
+        {value}
+      </span>
+      <span className="text-faint-foreground">{label}</span>
+    </span>
+  );
+}
+
+function formatRate(value: number | null): string {
+  if (value == null) return "—";
+  if (value === 0) return "0";
+  if (value < 0.01) return value.toFixed(3);
+  if (value < 10) return value.toFixed(2);
+  return value.toFixed(1);
+}
+
+const HUMAN_RATE_HINT =
+  "Human per agent-hour: each time a person stepped in (a command, a pause, a resume, a task they assigned, a cancel and reassign) in the last 24 h, divided by the hours agents ran in that time; the Home card's figure. Lower is better; 0 means the fleet ran without anyone.";
 
 export function FleetDecisions({ decisions }: { decisions: DecisionWindow | null }) {
   return (

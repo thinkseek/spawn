@@ -2,8 +2,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
-  Check,
-  Circle,
+  ChevronRight,
   ExternalLink,
   FileCode,
   GitBranch,
@@ -12,6 +11,7 @@ import {
   UserRoundX,
   X,
 } from "lucide-react";
+import type { ReactNode } from "react";
 
 import { clockTime, relativeTime } from "../../format";
 import type {
@@ -69,10 +69,11 @@ export interface FeatureInspectorProps {
   onClose: () => void;
 }
 
-/** Detail side-panel for the selected Mind Map node (feature, branch cluster,
- * or mission root). Surfaces all 4 independent state booleans, typed outgoing &
- * incoming links, many-to-many shared files, owner session link, evidence,
- * provenance sources, gaps, and blockers. */
+/** Detail side-panel for the selected node (feature, branch cluster, or
+ * mission root). What decides the next step comes first: blocker, owner and
+ * session, delivery status, gaps; then links, hierarchy, objectives, files
+ * (folded past five), sources, and the dependency truth (folded). Empty
+ * sections are not drawn. */
 export function FeatureInspector({
   mission,
   node,
@@ -116,46 +117,31 @@ export function FeatureInspector({
                   <span className={cx("size-1.5 rounded-full", STATE_INFO[node.feature.state].dot)} />
                   {stateLabel(node.feature.state, locale)}
                 </span>
-                <span
-                  title={node.feature.kind}
-                  className="rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
-                >
-                  {featureKindLabel(node.feature.kind, locale)}
-                </span>
-                {node.feature.complete && (
-                  <span className="rounded-chip bg-ok-tint px-1.5 py-px text-micro font-medium text-success">
-                    {tr(locale, "已完成", "complete")}
+                {node.feature.kind !== "capability" && (
+                  <span
+                    title={node.feature.kind}
+                    className="rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
+                  >
+                    {featureKindLabel(node.feature.kind, locale)}
                   </span>
                 )}
                 {node.feature.live && !node.feature.verified && (
                   <span className="rounded-chip bg-wait-tint px-1.5 py-px text-micro text-warning">
-                    {tr(locale, "已上线但未验证", "unverified live")}
+                    {tr(locale, "已上线但未验证", "Live, not verified")}
                   </span>
                 )}
-                {truthSummary && (
+                {truthSummary && truthSummary.status !== "clean" && (
                   <span
                     className={cx(
                       "rounded-chip px-1.5 py-px text-micro font-medium",
-                      truthSummary.status === "error"
-                        ? "bg-fail-tint text-destructive"
-                        : truthSummary.status === "warn"
-                          ? "bg-wait-tint text-warning"
-                          : "bg-ok-tint text-success",
+                      truthSummary.status === "error" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
                     )}
                   >
-                    {truthSummary.status === "error"
-                      ? tr(
-                          locale,
-                          `依赖真相/纯度：${truthSummary.truthErrors + truthSummary.purityErrors} 个错误`,
-                          `truth/purity: ${truthSummary.truthErrors + truthSummary.purityErrors} err`,
-                        )
-                      : truthSummary.status === "warn"
-                        ? tr(
-                            locale,
-                            `依赖真相：${truthSummary.truthWarnings + truthSummary.purityWarnings} 个警告`,
-                            `truth: ${truthSummary.truthWarnings + truthSummary.purityWarnings} warn`,
-                          )
-                        : tr(locale, "依赖真相无异常", "truth clean")}
+                    {tr(
+                      locale,
+                      `${truthIssueCount(truthSummary)} 个依赖问题`,
+                      `${truthIssueCount(truthSummary)} dependency issue${truthIssueCount(truthSummary) === 1 ? "" : "s"}`,
+                    )}
                   </span>
                 )}
               </>
@@ -176,9 +162,6 @@ export function FeatureInspector({
           {node.feature && title !== node.feature.title && (
             <p className="mt-0.5 text-caption text-muted-foreground">{node.feature.title}</p>
           )}
-          <p className="mt-0.5 truncate font-mono text-micro text-faint-foreground" title={node.id}>
-            {node.id}
-          </p>
         </div>
         <button
           type="button"
@@ -208,15 +191,7 @@ export function FeatureInspector({
             onOpenSession={onOpenSession}
           />
         ) : (
-          <GroupDetailBody
-            node={node}
-            mission={mission}
-            tree={tree}
-            fileIndex={fileIndex}
-            relationIndex={relationIndex}
-            locale={locale}
-            onSelectNode={onSelectNode}
-          />
+          <GroupDetailBody node={node} tree={tree} locale={locale} onSelectNode={onSelectNode} />
         )}
       </div>
     </aside>
@@ -252,6 +227,8 @@ function FeatureDetailBody({
   const summary = featureSummary(feature, locale);
   const nameOf = (node: { title: string; feature: Feature | null } | undefined, fallback: string) =>
     node?.feature ? featureTitle(node.feature, locale) : (node?.title ?? fallback);
+  const verifiedAt = newestVerification(feature)?.at_ms ?? null;
+  const truthCount = truthSummary ? truthSummary.truthFindings.length + truthSummary.purityFindings.length : 0;
 
   return (
     <div className="flex flex-col gap-4">
@@ -264,46 +241,103 @@ function FeatureDetailBody({
         </div>
       )}
 
-      {/* Planned is "not implemented"; implemented, verified and live are
-          independent evidence (live does not imply verified). */}
-      <InspectorSection title={tr(locale, "状态证据", "State evidence")}>
-        <div className="grid grid-cols-2 gap-1.5">
-          {(
-            [
-              ["planned", stateLabel("planned", locale), !feature.implemented],
-              ["implemented", stateLabel("implemented", locale), feature.implemented],
-              ["verified", stateLabel("verified", locale), feature.verified],
-              ["live", stateLabel("live", locale), feature.live],
-            ] as const
-          ).map(([key, label, value]) => (
-            <div
-              key={key}
-              className={cx(
-                "flex items-center justify-between rounded-control border px-2.5 py-1.5 text-caption",
-                value
-                  ? "border-surface-border bg-surface-selected text-foreground"
-                  : "border-surface-border/70 bg-page-canvas text-faint-foreground",
-              )}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <span
-                  className={cx(
-                    "size-1.5 rounded-full",
-                    value ? STATE_INFO[key].dot : "bg-surface-border",
-                  )}
-                />
-                {label}
-              </span>
-              <span className="inline-flex items-center gap-0.5 font-mono text-micro">
-                {value ? <Check size={11} className="text-success" /> : <Circle size={9} />}
-                {value ? tr(locale, "是", "yes") : tr(locale, "否", "no")}
-              </span>
-            </div>
-          ))}
+      <InspectorSection title={tr(locale, "负责人", "Owner")}>
+        <div className="flex flex-col gap-1.5">
+          {feature.unowned && (
+            <span className="inline-flex w-fit items-center gap-1 rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground">
+              <UserRoundX size={11} /> {tr(locale, "待认领（暂无在途任务）", "Unowned (no task in flight)")}
+            </span>
+          )}
+          <OwnerRow feature={feature} locale={locale} onOpenSession={onOpenSession} />
         </div>
       </InspectorSection>
 
-      {/* Hierarchy & Tags */}
+      {/* One delivery story: implemented (landed), verified and live are
+          independent evidence (live does not imply verified). */}
+      <InspectorSection
+        title={tr(
+          locale,
+          `交付状态 · ${feature.evidence.tasks_total} 个任务`,
+          `Delivery status · ${feature.evidence.tasks_total} task${feature.evidence.tasks_total === 1 ? "" : "s"}`,
+        )}
+      >
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-caption">
+          <DeliveryRow on={feature.implemented} state="implemented" label={tr(locale, "落地", "Landed")}>
+            {landingText(feature, locale)}
+          </DeliveryRow>
+          <DeliveryRow on={feature.verified} state="verified" label={tr(locale, "验证", "Verified")}>
+            {verificationNote(feature, locale)}
+            {verifiedAt ? <span className="text-faint-foreground"> · {relativeTime(verifiedAt)}</span> : null}
+          </DeliveryRow>
+          <DeliveryRow
+            on={feature.live}
+            state="live"
+            label={tr(locale, "上线", "Live")}
+            title={deployTitle(feature.evidence.deploy)}
+          >
+            {deployNote(feature, locale)}
+          </DeliveryRow>
+          {newest && (
+            <>
+              <dt className="pl-3.5 text-faint-foreground">{tr(locale, "评审", "Review")}</dt>
+              <dd className="min-w-0 text-foreground">{reviewText(newest, locale)}</dd>
+            </>
+          )}
+        </dl>
+      </InspectorSection>
+
+      {feature.gaps.length > 0 && (
+        <InspectorSection title={tr(locale, `待补缺口（${feature.gaps.length}）`, `Gaps (${feature.gaps.length})`)}>
+          <div className="flex flex-wrap gap-1.5">
+            {feature.gaps.map((gap) => (
+              <span
+                key={gap.kind + gap.objectives.join(",")}
+                title={gap.detail ?? undefined}
+                className="rounded-chip bg-wait-tint px-2 py-0.5 text-micro text-warning"
+              >
+                {gapText(gap, mission.id, locale)}
+              </span>
+            ))}
+          </div>
+        </InspectorSection>
+      )}
+
+      {(outgoing.length > 0 || incoming.length > 0) && (
+        <InspectorSection
+          title={tr(locale, `能力关联（${outgoing.length + incoming.length}）`, `Links (${outgoing.length + incoming.length})`)}
+          icon={<Link2 size={12} />}
+        >
+          <div className="flex flex-col gap-1">
+            {outgoing.map((rel) => (
+              <RelationRow
+                key={`out:${rel.kind}:${rel.target}`}
+                direction="out"
+                badgeClass={RELATION_META[rel.kind].badgeClass}
+                label={relationLabel(rel.kind, locale)}
+                target={rel.targetFeature}
+                fallback={rel.target}
+                note={rel.label}
+                locale={locale}
+                onSelect={() => onSelectNode(rel.target)}
+              />
+            ))}
+            {incoming.map((rel) => (
+              <RelationRow
+                key={`in:${rel.kind}:${rel.source}`}
+                direction="in"
+                badgeClass={RELATION_META[rel.kind].badgeClass}
+                label={relationLabel(rel.kind, locale, true)}
+                target={rel.sourceFeature}
+                fallback={rel.source}
+                note={null}
+                locale={locale}
+                onSelect={() => onSelectNode(rel.source)}
+              />
+            ))}
+          </div>
+        </InspectorSection>
+      )}
+
       {(parentNode || childIds.length > 0 || feature.tags.length > 0) && (
         <InspectorSection title={tr(locale, "层级与标签", "Hierarchy & tags")} icon={<GitBranch size={12} />}>
           <div className="flex flex-col gap-2">
@@ -342,9 +376,7 @@ function FeatureDetailBody({
                       )}
                     >
                       {child.feature && (
-                        <span
-                          className={cx("size-1.5 rounded-full", STATE_INFO[child.feature.state].dot)}
-                        />
+                        <span className={cx("size-1.5 rounded-full", STATE_INFO[child.feature.state].dot)} />
                       )}
                       <span className="truncate">{nameOf(child, childId)}</span>
                     </button>
@@ -360,10 +392,7 @@ function FeatureDetailBody({
             {feature.tags.length > 0 && (
               <div className="flex flex-wrap gap-1">
                 {feature.tags.map((tag) => (
-                  <span
-                    key={tag}
-                    className="rounded-chip bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground"
-                  >
+                  <span key={tag} className="rounded-chip bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground">
                     #{tag}
                   </span>
                 ))}
@@ -373,214 +402,13 @@ function FeatureDetailBody({
         </InspectorSection>
       )}
 
-      {/* Typed Feature Links */}
-      <InspectorSection
-        title={tr(
-          locale,
-          `能力关联（${outgoing.length + incoming.length}）`,
-          `Typed feature links (${outgoing.length + incoming.length})`,
-        )}
-        icon={<Link2 size={12} />}
-      >
-        {outgoing.length === 0 && incoming.length === 0 ? (
-          <p className="text-caption text-faint-foreground">
-            {tr(locale, "未声明任何能力关联。", "No typed links declared.")}
-          </p>
-        ) : (
-          <div className="flex flex-col gap-2">
-            {outgoing.length > 0 && (
-              <div className="flex flex-col gap-1">
-                <p className="text-micro font-medium text-faint-foreground">
-                  {tr(locale, "本能力 → 其他能力", "Outgoing")}
-                </p>
-                {outgoing.map((rel) => {
-                  const meta = RELATION_META[rel.kind];
-                  const targetFeature = rel.targetFeature;
-                  return (
-                    <button
-                      key={`out:${rel.kind}:${rel.target}`}
-                      type="button"
-                      onClick={() => onSelectNode(rel.target)}
-                      className={cx(
-                        "flex w-full items-center gap-2 rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5 text-left transition-colors hover:bg-surface-hover",
-                        FOCUS_RING,
-                      )}
-                    >
-                      <ArrowRight size={11} className="shrink-0 text-faint-foreground" />
-                      <span
-                        className={cx(
-                          "shrink-0 rounded-chip px-1.5 py-px text-micro font-medium",
-                          meta.badgeClass,
-                        )}
-                      >
-                        {relationLabel(rel.kind, locale)}
-                      </span>
-                      <span
-                        className="min-w-0 flex-1 truncate text-caption text-foreground"
-                        title={rel.target}
-                      >
-                        {targetFeature ? featureTitle(targetFeature, locale) : rel.target}
-                      </span>
-                      {targetFeature && (
-                        <span
-                          title={stateLabel(targetFeature.state, locale)}
-                          className={cx(
-                            "size-2 shrink-0 rounded-full",
-                            STATE_INFO[targetFeature.state].dot,
-                          )}
-                        />
-                      )}
-                      {rel.label && (
-                        <span className="hidden max-w-[110px] truncate text-micro text-faint-foreground sm:inline">
-                          {rel.label}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {incoming.length > 0 && (
-              <div className="flex flex-col gap-1">
-                <p className="text-micro font-medium text-faint-foreground">
-                  {tr(locale, "其他能力 → 本能力", "Incoming")}
-                </p>
-                {incoming.map((rel) => {
-                  const meta = RELATION_META[rel.kind];
-                  const sourceFeature = rel.sourceFeature;
-                  return (
-                    <button
-                      key={`in:${rel.kind}:${rel.source}`}
-                      type="button"
-                      onClick={() => onSelectNode(rel.source)}
-                      className={cx(
-                        "flex w-full items-center gap-2 rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5 text-left transition-colors hover:bg-surface-hover",
-                        FOCUS_RING,
-                      )}
-                    >
-                      <ArrowLeft size={11} className="shrink-0 text-faint-foreground" />
-                      <span
-                        className={cx(
-                          "shrink-0 rounded-chip px-1.5 py-px text-micro font-medium",
-                          meta.badgeClass,
-                        )}
-                      >
-                        {relationLabel(rel.kind, locale, true)}
-                      </span>
-                      <span
-                        className="min-w-0 flex-1 truncate text-caption text-foreground"
-                        title={rel.source}
-                      >
-                        {sourceFeature ? featureTitle(sourceFeature, locale) : rel.source}
-                      </span>
-                      {sourceFeature && (
-                        <span
-                          title={stateLabel(sourceFeature.state, locale)}
-                          className={cx(
-                            "size-2 shrink-0 rounded-full",
-                            STATE_INFO[sourceFeature.state].dot,
-                          )}
-                        />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </InspectorSection>
-
-      {/* Linked Files (with multi-feature shared file co-owners) */}
-      <InspectorSection
-        title={tr(locale, `关联文件（${feature.files.length}）`, `Linked files (${feature.files.length})`)}
-        icon={<FileCode size={12} />}
-      >
-        {feature.files.length === 0 ? (
-          <p className="text-caption text-faint-foreground">
-            {tr(locale, "尚未映射任何仓库文件。", "No repo files mapped.")}
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-1.5">
-            {feature.files.map((filePath) => {
-              const coOwners = getSharedCoOwners(fileIndex, filePath, feature.id);
-              const isShared = coOwners.length > 0;
-              return (
-                <li
-                  key={filePath}
-                  className={cx(
-                    "rounded-control border px-2.5 py-1.5",
-                    isShared
-                      ? "border-info/30 bg-info-tint/35"
-                      : "border-surface-border bg-page-canvas",
-                  )}
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-micro text-foreground"
-                      title={filePath}
-                    >
-                      {filePath}
-                    </span>
-                    {isShared && (
-                      <span className="shrink-0 rounded-chip bg-info-tint px-1.5 py-px text-micro font-medium text-info">
-                        {tr(locale, `共享（${coOwners.length + 1}）`, `shared (${coOwners.length + 1})`)}
-                      </span>
-                    )}
-                  </div>
-                  {isShared && (
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                      <span className="text-micro text-faint-foreground">
-                        {tr(locale, "同时属于：", "Also in:")}
-                      </span>
-                      {coOwners.map((coOwner) => (
-                        <button
-                          key={coOwner.id}
-                          type="button"
-                          onClick={() => onSelectNode(coOwner.id)}
-                          className={cx(
-                            "inline-flex max-w-full items-center gap-1 rounded-chip bg-surface px-1.5 py-px text-micro text-info shadow-hairline hover:bg-surface-hover hover:underline",
-                            FOCUS_RING,
-                          )}
-                        >
-                          <span
-                            className={cx(
-                              "size-1.5 shrink-0 rounded-full",
-                              STATE_INFO[coOwner.state].dot,
-                            )}
-                          />
-                          <span className="truncate">{nameOf(tree.nodes[coOwner.id], coOwner.title)}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </InspectorSection>
-
-      {/* Objectives */}
-      <InspectorSection
-        title={tr(
-          locale,
-          `目标（${feature.objective_rows.length}）`,
-          `Objectives (${feature.objective_rows.length})`,
-        )}
-      >
-        {feature.objective_rows.length === 0 ? (
-          <p className="text-caption text-faint-foreground">
-            {tr(locale, "未关联任何 backlog 目标。", "No backlog objectives linked.")}
-          </p>
-        ) : (
+      {feature.objective_rows.length > 0 && (
+        <InspectorSection
+          title={tr(locale, `目标（${feature.objective_rows.length}）`, `Objectives (${feature.objective_rows.length})`)}
+        >
           <ul className="flex flex-col gap-1">
             {feature.objective_rows.map((objective) => (
-              <li
-                key={objective.id ?? objective.title ?? "obj"}
-                className="flex min-w-0 items-baseline gap-2 text-caption"
-              >
+              <li key={objective.id ?? objective.title ?? "obj"} className="flex min-w-0 items-baseline gap-2 text-caption">
                 <span className="shrink-0 font-mono text-micro text-faint-foreground">
                   {objectiveName(mission.id, objective.id)}
                 </span>
@@ -595,178 +423,208 @@ function FeatureDetailBody({
               </li>
             ))}
           </ul>
-        )}
-      </InspectorSection>
+        </InspectorSection>
+      )}
 
-      {/* Owner & Session */}
-      <InspectorSection title={tr(locale, "负责人", "Ownership")}>
-        <div className="flex flex-col gap-1.5">
-          {feature.unowned && (
-            <span className="inline-flex w-fit items-center gap-1 rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground">
-              <UserRoundX size={11} /> {tr(locale, "待认领（暂无在途任务）", "unowned (no task in flight)")}
-            </span>
-          )}
-          <OwnerRow feature={feature} locale={locale} onOpenSession={onOpenSession} />
-        </div>
-      </InspectorSection>
-
-      {/* Delivery & Verification Evidence */}
-      <InspectorSection
-        title={tr(
-          locale,
-          `交付证据（${feature.evidence.tasks_total} 个任务）`,
-          `Evidence (${feature.evidence.tasks_total} tasks)`,
-        )}
-      >
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-caption">
-          <dt className="text-faint-foreground">{tr(locale, "落地", "Landed")}</dt>
-          <dd className="min-w-0 text-foreground">{landingText(feature, locale)}</dd>
-          <dt className="text-faint-foreground">{tr(locale, "验证", "Verified")}</dt>
-          <dd className="min-w-0 text-foreground">
-            {verificationNote(feature, locale)}
-            {newestVerification(feature)?.at_ms ? (
-              <span className="text-faint-foreground">
-                {" "}
-                · {relativeTime(newestVerification(feature)?.at_ms)}
-              </span>
-            ) : null}
-          </dd>
-          <dt className="text-faint-foreground">{tr(locale, "部署", "Deployed")}</dt>
-          <dd
-            className="min-w-0 text-foreground"
-            title={deployTitle(feature.evidence.deploy)}
-          >
-            {deployNote(feature, locale)}
-          </dd>
-          {newest && (
-            <>
-              <dt className="text-faint-foreground">{tr(locale, "评审", "Review")}</dt>
-              <dd className="min-w-0 text-foreground">{reviewText(newest)}</dd>
-            </>
-          )}
-        </dl>
-      </InspectorSection>
-
-      {/* Provenance Sources */}
-      {feature.sources.length > 0 && (
-        <InspectorSection
-          title={tr(locale, `来源（${feature.sources.length}）`, `Provenance sources (${feature.sources.length})`)}
+      {feature.files.length > 0 && (
+        <FoldSection
+          title={tr(locale, `关联文件（${feature.files.length}）`, `Files (${feature.files.length})`)}
+          icon={<FileCode size={12} />}
+          defaultOpen={feature.files.length <= 5}
         >
+          <ul className="flex flex-col gap-1.5">
+            {feature.files.map((filePath) => {
+              const coOwners = getSharedCoOwners(fileIndex, filePath, feature.id);
+              const isShared = coOwners.length > 0;
+              return (
+                <li
+                  key={filePath}
+                  className={cx(
+                    "rounded-control border px-2.5 py-1.5",
+                    isShared ? "border-info/30 bg-info-tint/35" : "border-surface-border bg-page-canvas",
+                  )}
+                >
+                  <p className="truncate font-mono text-micro text-foreground" title={filePath}>
+                    {filePath}
+                  </p>
+                  {isShared && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                      <span className="text-micro text-faint-foreground">{tr(locale, "同时属于：", "Also in:")}</span>
+                      {coOwners.map((coOwner) => (
+                        <button
+                          key={coOwner.id}
+                          type="button"
+                          onClick={() => onSelectNode(coOwner.id)}
+                          className={cx(
+                            "inline-flex max-w-full items-center gap-1 rounded-chip bg-surface px-1.5 py-px text-micro text-info shadow-hairline hover:bg-surface-hover hover:underline",
+                            FOCUS_RING,
+                          )}
+                        >
+                          <span className={cx("size-1.5 shrink-0 rounded-full", STATE_INFO[coOwner.state].dot)} />
+                          <span className="truncate">{nameOf(tree.nodes[coOwner.id], coOwner.title)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </FoldSection>
+      )}
+
+      {feature.sources.length > 0 && (
+        <InspectorSection title={tr(locale, `来源（${feature.sources.length}）`, `Sources (${feature.sources.length})`)}>
           <div className="flex flex-wrap gap-1.5">
             {feature.sources.map((source) => (
-              <SourcePill key={source.ref} source={source} />
+              <SourcePill key={source.ref} source={source} locale={locale} />
             ))}
           </div>
         </InspectorSection>
       )}
 
-      {/* Gaps */}
-      {feature.gaps.length > 0 && (
-        <InspectorSection title={tr(locale, `缺口（${feature.gaps.length}）`, `Gaps (${feature.gaps.length})`)}>
-          <div className="flex flex-wrap gap-1.5">
-            {feature.gaps.map((gap) => (
-              <span
-                key={gap.kind + gap.objectives.join(",")}
-                title={gap.detail ?? undefined}
-                className="rounded-chip bg-wait-tint px-2 py-0.5 text-micro text-warning"
-              >
-                {gapText(gap, mission.id, locale)}
-              </span>
-            ))}
-          </div>
-        </InspectorSection>
-      )}
-
-      {/* Read-only Dependency Truth & Purity */}
-      {truthSummary &&
-        (truthSummary.truthFindings.length > 0 || truthSummary.purityFindings.length > 0) && (
-          <InspectorSection
-            title={tr(
-              locale,
-              `依赖真相与纯度（${truthSummary.truthFindings.length + truthSummary.purityFindings.length}）`,
-              `Dependency truth & purity (${truthSummary.truthFindings.length + truthSummary.purityFindings.length})`,
-            )}
-          >
-            <ul className="flex flex-col gap-1.5 text-micro">
-              {truthSummary.truthFindings.map((finding, idx) => (
-                <li
-                  key={`${finding.code}:${idx}`}
-                  className="rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={cx(
-                        "rounded-chip px-1.5 py-px font-medium",
-                        finding.severity === "error"
-                          ? "bg-fail-tint text-destructive"
-                          : finding.severity === "warn"
-                            ? "bg-wait-tint text-warning"
-                            : "bg-info-tint text-info",
-                      )}
-                    >
-                      {finding.severity}
-                    </span>
-                    <span className="font-mono text-foreground">{finding.code}</span>
-                    {finding.waived && (
-                      <span className="text-faint-foreground">{tr(locale, "（已豁免）", "(waived)")}</span>
+      {truthSummary && truthCount > 0 && (
+        <FoldSection
+          title={tr(locale, `依赖真相与纯度（${truthCount}）`, `Dependency truth & purity (${truthCount})`)}
+          defaultOpen={false}
+          trailing={
+            <a href="#/coverage" className={cx("rounded-chip text-micro normal-case tracking-normal text-info hover:underline", FOCUS_RING)}>
+              {tr(locale, "文件覆盖 ↗", "Coverage ↗")}
+            </a>
+          }
+        >
+          <ul className="flex flex-col gap-1.5 text-micro">
+            {truthSummary.truthFindings.map((finding, idx) => (
+              <li key={`${finding.code}:${idx}`} className="rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={cx(
+                      "rounded-chip px-1.5 py-px font-medium",
+                      finding.severity === "error"
+                        ? "bg-fail-tint text-destructive"
+                        : finding.severity === "warn"
+                          ? "bg-wait-tint text-warning"
+                          : "bg-info-tint text-info",
                     )}
-                  </div>
-                  {finding.fix && <p className="mt-1 text-muted-foreground">{finding.fix}</p>}
-                  {finding.evidence.slice(0, 2).map((edge, edgeIdx) => (
-                    <p key={edgeIdx} className="mt-0.5 truncate font-mono text-faint-foreground">
-                      {edge.from}:{edge.line} → {edge.to}
-                    </p>
-                  ))}
-                </li>
-              ))}
-              {truthSummary.purityFindings.map((finding, idx) => (
-                <li
-                  key={`${finding.code}:purity:${idx}`}
-                  className="rounded-control border border-destructive/30 bg-fail-tint/40 px-2.5 py-1.5"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span className="rounded-chip bg-fail-tint px-1.5 py-px font-medium text-destructive">
-                      {finding.severity}
-                    </span>
-                    <span className="font-mono text-foreground">
-                      {purityCodeLabel(finding.code)}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-muted-foreground">{finding.detail}</p>
-                </li>
-              ))}
-            </ul>
-          </InspectorSection>
-        )}
+                  >
+                    {finding.severity}
+                  </span>
+                  <span className="font-mono text-foreground">{finding.code}</span>
+                  {finding.waived && <span className="text-faint-foreground">{tr(locale, "（已豁免）", "(waived)")}</span>}
+                </div>
+                {finding.fix && <p className="mt-1 text-muted-foreground">{finding.fix}</p>}
+                {finding.evidence.slice(0, 2).map((edge, edgeIdx) => (
+                  <p key={edgeIdx} className="mt-0.5 truncate font-mono text-faint-foreground">
+                    {edge.from}:{edge.line} → {edge.to}
+                  </p>
+                ))}
+              </li>
+            ))}
+            {truthSummary.purityFindings.map((finding, idx) => (
+              <li key={`${finding.code}:purity:${idx}`} className="rounded-control border border-destructive/30 bg-fail-tint/40 px-2.5 py-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-chip bg-fail-tint px-1.5 py-px font-medium text-destructive">{finding.severity}</span>
+                  <span className="font-mono text-foreground">{purityCodeLabel(finding.code)}</span>
+                </div>
+                <p className="mt-1 text-muted-foreground">{finding.detail}</p>
+              </li>
+            ))}
+          </ul>
+        </FoldSection>
+      )}
     </div>
+  );
+}
+
+/** A delivery fact: its state's dot lit when the evidence holds. */
+function DeliveryRow({
+  on,
+  state,
+  label,
+  title,
+  children,
+}: {
+  on: boolean;
+  state: "implemented" | "verified" | "live";
+  label: string;
+  title?: string;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <dt className="inline-flex items-center gap-1.5 text-faint-foreground">
+        <span className={cx("size-1.5 rounded-full", on ? STATE_INFO[state].dot : "bg-surface-border")} />
+        {label}
+      </dt>
+      <dd className={cx("min-w-0", on ? "text-foreground" : "text-muted-foreground")} title={title}>
+        {children}
+      </dd>
+    </>
+  );
+}
+
+function RelationRow({
+  direction,
+  badgeClass,
+  label,
+  target,
+  fallback,
+  note,
+  locale,
+  onSelect,
+}: {
+  direction: "in" | "out";
+  badgeClass: string;
+  label: string;
+  target: Feature | null | undefined;
+  fallback: string;
+  note: string | null | undefined;
+  locale: FeatureLocale;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={cx(
+        "flex w-full items-center gap-2 rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5 text-left transition-colors hover:bg-surface-hover",
+        FOCUS_RING,
+      )}
+    >
+      {direction === "out" ? (
+        <ArrowRight size={11} className="shrink-0 text-faint-foreground" />
+      ) : (
+        <ArrowLeft size={11} className="shrink-0 text-faint-foreground" />
+      )}
+      <span className={cx("shrink-0 rounded-chip px-1.5 py-px text-micro font-medium", badgeClass)}>{label}</span>
+      <span className="min-w-0 flex-1 truncate text-caption text-foreground">
+        {target ? featureTitle(target, locale) : fallback}
+      </span>
+      {target && (
+        <span
+          title={stateLabel(target.state, locale)}
+          className={cx("size-2 shrink-0 rounded-full", STATE_INFO[target.state].dot)}
+        />
+      )}
+      {note && <span className="hidden max-w-[110px] truncate text-micro text-faint-foreground sm:inline">{note}</span>}
+    </button>
   );
 }
 
 function GroupDetailBody({
   node,
-  mission,
   tree,
-  fileIndex,
-  relationIndex,
   locale,
   onSelectNode,
 }: {
   node: MindMapTreeNode;
-  mission: FeatureMission;
   tree: FeatureMindMapTree;
-  fileIndex: FileIndex;
-  relationIndex: RelationIndex;
   locale: FeatureLocale;
   onSelectNode: (nodeId: string) => void;
 }) {
-  const sharedEntries = Object.entries(fileIndex.sharedFiles);
-  const nameOf = (id: string, fallback: string) => {
-    const target = tree.nodes[id];
-    return target ? nodeTitle(target, locale) : fallback;
-  };
   return (
     <div className="flex flex-col gap-4">
-      <InspectorSection title={tr(locale, "子树状态分布", "Subtree state breakdown")}>
+      <InspectorSection title={tr(locale, "状态分布", "By state")}>
         <div className="grid grid-cols-2 gap-1.5">
           {STATES.map((state) => (
             <div
@@ -783,61 +641,8 @@ function GroupDetailBody({
         </div>
       </InspectorSection>
 
-      {node.nodeKind === "mission" && (
-        <InspectorSection title={tr(locale, "图谱概览", "Graph summary")}>
-          <dl className="grid grid-cols-[1fr_auto] gap-y-1 text-caption">
-            <dt className="text-muted-foreground">{tr(locale, "能力", "Capabilities")}</dt>
-            <dd className="tnum font-medium text-foreground">{mission.features.length}</dd>
-            <dt className="text-muted-foreground">{tr(locale, "能力关联", "Typed feature links")}</dt>
-            <dd className="tnum font-medium text-foreground">{relationIndex.total}</dd>
-            <dt className="text-muted-foreground">{tr(locale, "已索引文件", "Indexed files")}</dt>
-            <dd className="tnum font-medium text-foreground">{fileIndex.allFiles.length}</dd>
-            <dt className="text-muted-foreground">
-              {tr(locale, "多能力共享文件", "Shared multi-feature files")}
-            </dt>
-            <dd className="tnum font-medium text-foreground">{sharedEntries.length}</dd>
-          </dl>
-        </InspectorSection>
-      )}
-
-      {node.nodeKind === "mission" && sharedEntries.length > 0 && (
-        <InspectorSection
-          title={tr(locale, `共享文件（${sharedEntries.length}）`, `Shared files (${sharedEntries.length})`)}
-          icon={<FileCode size={12} />}
-        >
-          <ul className="flex flex-col gap-1.5">
-            {sharedEntries.slice(0, 12).map(([filePath, owners]) => (
-              <li
-                key={filePath}
-                className="rounded-control border border-surface-border bg-page-canvas px-2.5 py-1.5"
-              >
-                <p className="truncate font-mono text-micro text-foreground" title={filePath}>
-                  {filePath}
-                </p>
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {owners.map((owner) => (
-                    <button
-                      key={owner.id}
-                      type="button"
-                      onClick={() => onSelectNode(owner.id)}
-                      className={cx(
-                        "inline-flex items-center gap-1 rounded-chip bg-surface px-1.5 py-px text-micro text-info shadow-hairline hover:bg-surface-hover",
-                        FOCUS_RING,
-                      )}
-                    >
-                      <span className={cx("size-1.5 rounded-full", STATE_INFO[owner.state].dot)} />
-                      {nameOf(owner.id, owner.title)}
-                    </button>
-                  ))}
-                </div>
-              </li>
-            ))}
-          </ul>
-        </InspectorSection>
-      )}
-
       <InspectorSection
-        title={tr(locale, `直接分支（${node.children.length}）`, `Direct branches (${node.children.length})`)}
+        title={tr(locale, `分支（${node.children.length}）`, `Branches (${node.children.length})`)}
       >
         <div className="flex flex-col gap-1">
           {node.children.map((childId) => {
@@ -875,14 +680,41 @@ function GroupDetailBody({
   );
 }
 
+/** A section folded behind its title (long or secondary content). */
+function FoldSection({
+  title,
+  icon,
+  trailing,
+  defaultOpen,
+  children,
+}: {
+  title: string;
+  icon?: ReactNode;
+  trailing?: ReactNode;
+  defaultOpen: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details open={defaultOpen} className="group flex flex-col gap-1.5">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-micro font-medium uppercase tracking-[0.06em] text-faint-foreground select-none hover:text-muted-foreground [&::-webkit-details-marker]:hidden">
+        <ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />
+        {icon}
+        <span>{title}</span>
+        {trailing && <span className="ml-auto">{trailing}</span>}
+      </summary>
+      <div className="mt-1.5">{children}</div>
+    </details>
+  );
+}
+
 function InspectorSection({
   title,
   icon,
   children,
 }: {
   title: string;
-  icon?: React.ReactNode;
-  children: React.ReactNode;
+  icon?: ReactNode;
+  children: ReactNode;
 }) {
   return (
     <section className="flex flex-col gap-1.5">
@@ -909,7 +741,7 @@ function OwnerRow({
   const session = owner?.session_id ?? last?.session_id ?? null;
   const label =
     ownerText(owner) ??
-    (last ? `${tr(locale, "最近负责人：", "last: ")}${ownerText(last) ?? ""}` : null);
+    (last ? `${tr(locale, "最近负责人：", "Last: ")}${ownerText(last) ?? ""}` : null);
   if (label === null) {
     return (
       <p className="text-caption text-faint-foreground">
@@ -936,7 +768,7 @@ function OwnerRow({
   );
 }
 
-function SourcePill({ source }: { source: FeatureSource }) {
+function SourcePill({ source, locale }: { source: FeatureSource; locale: FeatureLocale }) {
   const label = sourceLabel(source);
   const title = source.title ?? source.ref;
   if (isExternal(source) && source.url) {
@@ -963,7 +795,7 @@ function SourcePill({ source }: { source: FeatureSource }) {
       )}
     >
       {label}
-      {source.native && !source.linked ? " (missing)" : ""}
+      {source.native && !source.linked ? tr(locale, "（缺失）", " (missing)") : ""}
     </span>
   );
 }
@@ -994,11 +826,13 @@ function landingText(feature: Feature, locale: FeatureLocale): string {
   return landingLabel(landing, landing.at_ms ? relativeTime(landing.at_ms) : "", locale);
 }
 
-function reviewText(task: FeatureTask): string {
+function reviewText(task: FeatureTask, locale: FeatureLocale): string {
   const gate = task.review.last_gate;
-  if (task.review.sent_back) return "sent back";
+  if (task.review.sent_back) return tr(locale, "已打回", "sent back");
   if (task.review.accepted) {
-    return gate ? `gate ${gate.verdict}` : `accepted at revision ${task.revisions}`;
+    return gate
+      ? tr(locale, `门禁 ${gate.verdict}`, `gate ${gate.verdict}`)
+      : tr(locale, `第 ${task.revisions} 版通过`, `accepted at revision ${task.revisions}`);
   }
   if (gate) return `${gate.verdict}${gate.reason ? `: ${gate.reason}` : ""}`;
   return task.state;
@@ -1019,4 +853,9 @@ function deployTitle(deploy: FeatureDeploy | null): string | undefined {
 /** A tree node's display title (localized capability, state or range label). */
 function nodeTitle(node: MindMapTreeNode, locale: FeatureLocale): string {
   return mindMapNodeTitle(node, locale);
+}
+
+/** Errors and warnings the dependency truth found for one capability. */
+function truthIssueCount(summary: NonNullable<ReturnType<typeof featureTruthSummaryFor>>): number {
+  return summary.truthErrors + summary.purityErrors + summary.truthWarnings + summary.purityWarnings;
 }
