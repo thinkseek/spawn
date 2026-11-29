@@ -431,6 +431,16 @@ export function AgentScreenPanel({
                   )}
                 </span>
               )}
+              {directKeyboardSupport === "stale_guard" && (
+                <span className="text-warning">
+                  {" "}
+                  {tr(
+                    locale,
+                    "上一个动作之后的屏幕快照尚未刷新成功：按键暂不发送，仅 Ctrl+C（中断）可用。请等待下一次快照刷新，或点击「刷新」。",
+                    "The screen snapshot after the last action has not been refreshed: no key is sent for now, only Ctrl+C (interrupt) works. Wait for the next snapshot refresh or click Refresh.",
+                  )}
+                </span>
+              )}
               {directKeyboardSupport === "none" && (
                 <span className="text-warning">
                   {" "}

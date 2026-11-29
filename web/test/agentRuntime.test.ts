@@ -15,6 +15,7 @@ import {
   agentSnapshotUrl,
   agentsListUrl,
   buildQueueDispatchRequest,
+  buildQueueGuardFields,
   buildSendKeysAction,
   buildSendTextAction,
   capabilitiesOfLatestSnapshot,
@@ -77,6 +78,7 @@ import {
   postAgentQueuePromoteWithFetch,
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
+  queueAnswerTouchedTerminal,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -96,6 +98,7 @@ import {
   validateQueueText,
   validateTerminalAddress,
   visibleAgentsForRole,
+  withStaleGuard,
   type AgentDiscoveryState,
   type AgentEtagEntry,
   type AgentEventsLoadState,
@@ -114,6 +117,7 @@ import {
   type DirectKeyQueue,
   type LatestSnapshot,
   type TuiAction,
+  type TuiActionOutcome,
   type DiscoveredTerminal,
   type EventsSyncState,
   type FusedAgentEvent,
@@ -1976,17 +1980,40 @@ test("directKeyFromEvent turns printable keys into key chords and never into tex
 const oneSpaced = (text: string) =>
   text.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
 
+/** Where the block that opens with the `{` at `open` closes: the index of its
+ * `}`, found by depth, or -1. A string, a char literal and a `//` comment are
+ * stepped over whole: a brace inside one opens and closes nothing. */
+function rustBlockEnd(source: string, open: number): number {
+  const opaque = /"(?:[^"\\]|\\.)*"|'(?:\\.|[^'\\])'|\/\/[^\n]*/y;
+  let depth = 0;
+  for (let at = open; at < source.length; at += 1) {
+    opaque.lastIndex = at;
+    const stepped = opaque.exec(source);
+    if (stepped) {
+      at += stepped[0].length - 1;
+    } else if (source[at] === "{") {
+      depth += 1;
+    } else if (source[at] === "}") {
+      depth -= 1;
+      if (depth === 0) return at;
+    }
+  }
+  return -1;
+}
+
 /** The body of the `fn` whose signature is `signature`, first found after
- * `owner` (an `impl X {` line; "" for a free function). */
+ * `owner` (an `impl X {` line; "" for a free function): everything between
+ * the `{` that follows the signature and the `}` that closes it, the rest of
+ * the opening line included. */
 function rustFnBody(source: string, owner: string, signature: string): string {
   const from = source.indexOf(owner);
   assert.ok(from >= 0, `tui.rs: ${owner} not found`);
   const at = source.indexOf(signature, from);
   assert.ok(at >= 0, `tui.rs: ${signature} not found`);
-  const indent = source.slice(source.lastIndexOf("\n", at) + 1, at).replace(/\S.*$/, "");
-  const open = source.indexOf("{\n", at);
-  const close = source.indexOf(`\n${indent}}`, open);
-  assert.ok(open >= 0 && close > open, `tui.rs: ${signature} has no body`);
+  const open = at + signature.length + 1;
+  assert.ok(source.startsWith(" {", open - 1), `tui.rs: ${signature} has no body`);
+  const close = rustBlockEnd(source, open);
+  assert.ok(close > open, `tui.rs: ${signature} is not closed`);
   return source.slice(open + 1, close);
 }
 
@@ -1999,28 +2026,36 @@ interface RustMatch {
   after: string;
 }
 
-/** The `match` of `body` that starts with `head`, and the rest of `body`. */
+/** The `match` of `body` that starts with `head` (which ends in the `{` that
+ * opens it), and the rest of `body`. The block is read from that `{` to the
+ * `}` that closes it by depth: what stands behind the `{` on its own line is
+ * an arm like any other, never skipped. */
 function rustMatch(body: string, head: string): RustMatch {
   const at = body.indexOf(head);
-  assert.ok(at >= 0, `tui.rs: ${head} not found`);
+  assert.ok(at >= 0 && head.endsWith("{"), `tui.rs: ${head} not found`);
+  const open = at + head.length - 1;
+  const close = rustBlockEnd(body, open);
+  assert.ok(close > open, `tui.rs: ${head} is not closed`);
   const indent = /^ */.exec(body.slice(body.lastIndexOf("\n", at) + 1))![0];
-  const closing = `\n${indent}}`;
-  const close = body.indexOf(closing, at);
-  assert.ok(close > at, `tui.rs: ${head} is not closed`);
   const armIndent = `${indent}    `;
   const arms: RustMatch["arms"] = [];
-  for (const line of body.slice(body.indexOf("\n", at) + 1, close).split("\n")) {
-    const first = line.startsWith(armIndent) && !/^[ }]/.test(line.slice(armIndent.length));
-    if (first) {
-      const arrow = line.indexOf(" => ");
-      assert.ok(arrow >= 0, `tui.rs: unreadable match arm: ${line.trim()}`);
-      arms.push({ pattern: line.slice(0, arrow).trim(), value: line.slice(arrow + 4).trim() });
-    } else {
-      assert.ok(arms.length > 0, `tui.rs: unreadable match line: ${line.trim()}`);
-      arms[arms.length - 1].value += ` ${line.trim()}`;
-    }
-  }
-  return { arms, before: body.slice(0, at), after: body.slice(close + closing.length) };
+  body
+    .slice(open + 1, close)
+    .split("\n")
+    .forEach((line, index) => {
+      if (line.trim() === "") return;
+      const first =
+        index === 0 || (line.startsWith(armIndent) && !/^[ }]/.test(line.slice(armIndent.length)));
+      if (first) {
+        const arrow = line.indexOf(" => ");
+        assert.ok(arrow >= 0, `tui.rs: unreadable match arm: ${line.trim()}`);
+        arms.push({ pattern: line.slice(0, arrow).trim(), value: line.slice(arrow + 4).trim() });
+      } else {
+        assert.ok(arms.length > 0, `tui.rs: unreadable match line: ${line.trim()}`);
+        arms[arms.length - 1].value += ` ${line.trim()}`;
+      }
+    });
+  return { arms, before: body.slice(0, at), after: body.slice(close + 1) };
 }
 
 /** A `format!("...")`: an error message, whatever it says. */
@@ -2354,13 +2389,16 @@ test("the web's key chords are exactly the ones spawn-core's KeyChord::parse acc
   ]);
 });
 
-test("the key chord drift check fails when spawn-core's parser moves", () => {
+/** tui.rs, and what the drift check makes of an edit to it. */
+function tuiUnderEdit() {
   const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
-  /** tui.rs with one edit, as a parser change would leave it. */
-  const edited = (from: string, to: string) => {
-    assert.equal(tui.split(from).length, 2, `tui.rs holds ${JSON.stringify(from)} exactly once`);
-    return tui.replace(from, to);
+  /** `source` (tui.rs unless given) with one edit, as a parser change would leave it. */
+  const edited = (from: string, to: string, source = tui) => {
+    assert.equal(source.split(from).length, 2, `tui.rs holds ${JSON.stringify(from)} exactly once`);
+    return source.replace(from, to);
   };
+  /** tui.rs with `code` put in front of the line `anchor`. */
+  const inFrontOf = (anchor: string, code: string) => edited(anchor, `${code}${anchor}`);
   /** The drift lines of an edited tui.rs, or the reader's refusal to read it. */
   const driftOf = (source: string): string[] => {
     try {
@@ -2369,6 +2407,17 @@ test("the key chord drift check fails when spawn-core's parser moves", () => {
       return [`unreadable: ${(cause as Error).message}`];
     }
   };
+  /** The reader refuses `source`, and says `why`. */
+  const refuses = (source: string, why: RegExp) => {
+    const drift = driftOf(source);
+    assert.equal(drift.length, 1, drift.join("\n"));
+    assert.match(drift[0], why);
+  };
+  return { tui, edited, inFrontOf, driftOf, refuses };
+}
+
+test("the key chord drift check fails when spawn-core's parser moves", () => {
+  const { tui, edited, inFrontOf, driftOf, refuses } = tuiUnderEdit();
   const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
   const DIGIT_TEST = "        || ch.is_ascii_digit()\n";
 
@@ -2428,13 +2477,6 @@ test("the key chord drift check fails when spawn-core's parser moves", () => {
 
   // A key rejected before the arms are reached: the arms still name it, so
   // only reading each function whole can tell. The reader refuses the edit.
-  /** tui.rs with `code` put in front of the line `anchor`. */
-  const inFrontOf = (anchor: string, code: string) => edited(anchor, `${code}${anchor}`);
-  const refuses = (source: string, why: RegExp) => {
-    const drift = driftOf(source);
-    assert.equal(drift.length, 1, drift.join("\n"));
-    assert.match(drift[0], why);
-  };
   const FROM_TOKEN = "    fn from_token(token: &str) -> Result<Self, String> {\n";
   const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
   const NOT_FROM_TOKEN = /^unreadable: tui\.rs: KeyCode::from_token before its match is not the code this test reads/;
@@ -2504,6 +2546,108 @@ test("the key chord drift check fails when spawn-core's parser moves", () => {
     inFrontOf(TAB_ARM, '            _ if token == "9" => Err(format!("unsupported VT key {token:?}")),\n'),
     /^unreadable: tui\.rs: unreadable key arm: _ if token == "9" =>/,
   );
+});
+
+test("the key chord drift check reads the line that opens a match or a function: an arm or a guard there is not skipped", () => {
+  const { tui, edited, driftOf, refuses } = tuiUnderEdit();
+  /** tui.rs with `code` behind the `{` that ends the line `opening`, on that
+   * same line: where Rust reads it first, and a reader that starts at the
+   * next line never looks. */
+  const onOpeningLineOf = (opening: string, code: string, source = tui) => {
+    assert.ok(opening.endsWith("{\n"));
+    return edited(opening, `${opening.slice(0, -1)} ${code}\n`, source);
+  };
+  const PARSE_MATCH = "            match token.to_ascii_lowercase().as_str() {\n";
+  const FROM_TOKEN_MATCH = "        match lower.as_str() {\n";
+  const FUNCTION_MATCH = "        match lower {\n";
+
+  // A guarded arm in front of the modifier arms: Rust now rejects `CTRL+a`,
+  // and every arm on the lines below still stands as it was (review R5).
+  refuses(
+    onOpeningLineOf(PARSE_MATCH, '"ctrl" if *token == "CTRL" => return Err("disabled".into()),'),
+    /^unreadable: tui\.rs: unreadable modifier arm: "ctrl" if \*token == "CTRL" => return Err\("disabled"\.into\(\)\),$/,
+  );
+  // The same arm without its guard, and one of a shape the arms below have:
+  // it shadows the arm that names the token later.
+  refuses(
+    onOpeningLineOf(PARSE_MATCH, '"ctrl" => return Err("disabled".into()),'),
+    /^unreadable: tui\.rs: unreadable modifier arm: "ctrl" => return Err/,
+  );
+  refuses(
+    onOpeningLineOf(
+      PARSE_MATCH,
+      '"ctrl" => { if modifiers.alt { return Err(format!("duplicate alt modifier in {raw:?}")); } modifiers.alt = true; }',
+    ),
+    /^unreadable: tui\.rs: KeyChord::parse names "ctrl" twice$/,
+  );
+
+  // The named keys and the function keys are read the same way.
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, '"tab" if token != "tab" => return Err(format!("unsupported VT key {token:?}")),'),
+    /^unreadable: tui\.rs: unreadable key arm: "tab" if token != "tab" => return Err/,
+  );
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, '"tab" => Ok(Self::Escape),'),
+    /^unreadable: tui\.rs: KeyCode::from_token names "tab" twice$/,
+  );
+  refuses(
+    onOpeningLineOf(FUNCTION_MATCH, '"f12" if lower.len() == 4 => None,'),
+    /^unreadable: tui\.rs: unreadable function key arm: "f12" if lower\.len\(\) == 4 => None,$/,
+  );
+  // An arm there is an arm: a key spawn-core gains on that line is drift.
+  const gained = driftOf(onOpeningLineOf(FROM_TOKEN_MATCH, '"menu" => Ok(Self::Menu),'));
+  assert.deepEqual(gained, ['"menu": web rejects, spawn-core accepts']);
+  // A comment there is no arm, and is not waved through either.
+  refuses(
+    onOpeningLineOf(FROM_TOKEN_MATCH, "// named keys"),
+    /^unreadable: tui\.rs: unreadable match arm: \/\/ named keys$/,
+  );
+
+  // The line that opens a function is read too. Rust takes each of these: an
+  // early return, then the old body as a block of its own.
+  const fnWrapped = (opening: string, guard: string, lastLines: string, closing: string) =>
+    edited(lastLines, `${lastLines}${closing}`, onOpeningLineOf(opening, guard));
+  refuses(
+    fnWrapped(
+      "fn is_supported_key_char(ch: char) -> bool {\n",
+      "if ch == '9' { return false; } true && {",
+      "            '`' | '\\\\' | '[' | ']' | ',' | '=' | '-' | '.' | '\\'' | ';' | '/'\n        )\n}\n",
+      "}\n",
+    ),
+    /^unreadable: tui\.rs: unreadable key char test: if ch == '9' \{ return false; \} true && \{/,
+  );
+  refuses(
+    fnWrapped(
+      "    fn from_token(token: &str) -> Result<Self, String> {\n",
+      'if token == "9" { return Err(format!("unsupported VT key {token:?}")); } {',
+      '            _ => Err(format!("unsupported VT key {token:?}")),\n        }\n    }\n',
+      "    }\n",
+    ),
+    /^unreadable: tui\.rs: KeyCode::from_token before its match is not the code this test reads/,
+  );
+  refuses(
+    fnWrapped(
+      "    fn from_lower_token(lower: &str) -> Option<Self> {\n",
+      'if lower == "f12" { return None; } {',
+      '            "f12" => Some(Self::F12),\n            _ => None,\n        }\n    }\n',
+      "    }\n",
+    ),
+    /^unreadable: tui\.rs: FunctionKey::from_lower_token before its match is not the code this test reads/,
+  );
+
+  // A brace inside a string or a comment closes nothing: the block ends where
+  // Rust ends it, and the arms behind such a line are still read as arms.
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const braceInString = driftOf(edited(TAB_ARM, '            "}" => Ok(Self::Escape),\n            "tabulator" => Ok(Self::Tab),\n'));
+  assert.ok(braceInString.includes('"tab": web accepts, spawn-core rejects'), braceInString.join("\n"));
+  assert.ok(!braceInString.some((line) => line.startsWith("unreadable")), braceInString.join("\n"));
+  refuses(
+    edited(TAB_ARM, `            // } an arm that is gone\n${TAB_ARM}`),
+    /^unreadable: tui\.rs: unreadable match arm: \/\/ \} an arm that is gone$/,
+  );
+
+  // Unedited, all of it reads clean: the refusals above are the edits' doing.
+  assert.deepEqual(driftOf(tui), []);
 });
 
 function capsFor(snapshot: TuiSnapshot, role: SessionRole = { kind: "operator" }): ActionCapabilities {
@@ -2987,14 +3131,14 @@ test("drainDirectKeyQueue drops what is queued behind a failed, refused or unver
   blind.type("t1", namedKey("up"));
   await blind.drain();
   assert.equal(blind.posts.length, 1);
-  assert.deepEqual(blind.stops, [{ address: "t1", stop: { kind: "refresh_failed" }, dropped: 1 }]);
+  assert.deepEqual(blind.stops, [{ address: "t1", stop: { kind: "stale_guard" }, dropped: 1 }]);
 
   // The last batch of a burst loses nothing when its reload fails.
   const blindLast = directKeyHarness({ onRefresh: () => false });
   blindLast.type("t1", namedKey("up"));
   await blindLast.drain();
   assert.deepEqual(blindLast.stops, [
-    { address: "t1", stop: { kind: "refresh_failed" }, dropped: 0 },
+    { address: "t1", stop: { kind: "stale_guard" }, dropped: 0 },
   ]);
 });
 
@@ -3303,6 +3447,76 @@ test("isStaleSnapshotFetch orders snapshot answers by when their fetch started",
   }
 });
 
+test("a queue answer outdates the guard exactly when its request may have reached the terminal", () => {
+  const item = parseAgentQueueItem({
+    id: 7,
+    terminal_address: "t1",
+    agent_id: "claude",
+    session_id: "sess-1",
+    managed_session_id: null,
+    idempotency_key: "k7",
+    mode: "auto",
+    text: "go",
+    position: 1,
+    status: "queued",
+    principal: "operator",
+    revision: 1,
+    error: null,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    claimed_at_ms: null,
+    lease_ms: 30_000,
+    delivered_at_ms: null,
+  });
+  const sent: TuiActionOutcome = parseTuiActionOutcome({ outcome_kind: "text_sent", status: "working", turn: 3 });
+  const waiting = { item, replayed: false, dispatched: false, delivery: null, interrupt: null };
+  // It merely waits in the queue: the screen is as it was.
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: waiting }), false);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, replayed: true } }), false);
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: false, reason: "busy", item, delivery: null } }),
+    false,
+  );
+  // Delivered, or interrupted on the way to a delivery that did not happen.
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, dispatched: true } }), true);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, delivery: sent } }), true);
+  assert.equal(queueAnswerTouchedTerminal({ ok: true, data: { ...waiting, interrupt: sent } }), true);
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: true, reason: null, item, delivery: null } }),
+    true,
+  );
+  assert.equal(
+    queueAnswerTouchedTerminal({ ok: true, data: { drained: false, reason: "failed", item, delivery: sent } }),
+    true,
+  );
+  // A failure says nothing either way: a mismatch means the screen moved, a
+  // steer may have interrupted first. The guard is withheld until a reload.
+  for (const error of [
+    { kind: "guard_mismatch", message: "guard_mismatch", expectedGuard: null, actualGuard: null },
+    { kind: "state_conflict", message: "busy" },
+    { kind: "unavailable", message: "503" },
+    { kind: "network", message: "Failed to fetch" },
+  ] as const) {
+    assert.equal(queueAnswerTouchedTerminal({ ok: false, error }), true, error.kind);
+  }
+});
+
+test("withStaleGuard withholds a guard that is there and keeps every other reason", () => {
+  const styled = capsFor(styledSnapshotFixture("t1", "0xaaaa111122223333"));
+  const stale = withStaleGuard(styled);
+  assert.deepEqual(
+    { ...stale, guarded: { ...stale.guarded, message: undefined } },
+    { ...styled, guarded: { allowed: false, reason: "stale_after_action", message: undefined } },
+    "only the guard changes: the terminal can still be acted on",
+  );
+  for (const withheld of [
+    capsFor(plainTextSnapshotFixture("n252/t7")),
+    capsFor(styledSnapshotFixture("t1"), { kind: "viewer", expiresAtMs: 9_999_999_999_999 }),
+  ]) {
+    assert.equal(withStaleGuard(withheld), withheld);
+  }
+});
+
 test("a reload that fails after an answered action leaves no guard to bind: guarded actions fail closed until a later fetch lands", async () => {
   // The first reload fails; a poll that started before the action is still out.
   const h = directKeyHarness({ onRefresh: (call) => call !== 1 });
@@ -3326,7 +3540,23 @@ test("a reload that fails after an answered action leaves no guard to bind: guar
     ]) {
       assert.ok(!built.ok, when);
       assert.match(built.message, /屏幕快照尚未刷新成功/, when);
+      assert.equal(built.staleGuard, true, "the refusal a fresh snapshot lifts");
     }
+    // A queue request that delivers under the guard is refused the same way,
+    // and is never sent unguarded in its place.
+    const queued = buildQueueGuardFields("expected_guard", capabilities);
+    assert.deepEqual({ ok: queued.ok, staleGuard: !queued.ok && queued.staleGuard }, { ok: false, staleGuard: true }, when);
+    const dispatched = buildQueueDispatchRequest({
+      mode: "auto",
+      text: "go",
+      key: "k1",
+      guardOption: "expected_guard",
+      capabilities,
+    });
+    assert.deepEqual({ ok: dispatched.ok, staleGuard: !dispatched.ok && dispatched.staleGuard }, { ok: false, staleGuard: true }, when);
+    assert.deepEqual(buildQueueGuardFields("none", capabilities), { ok: true, fields: {} });
+    assert.deepEqual(buildQueueGuardFields("force", capabilities), { ok: true, fields: { force: true } });
+    assert.equal(directKeyboardSupport(capabilities), "stale_guard", when);
     // What reads no screen goes out as before.
     assert.deepEqual(buildSendKeysAction({ keys: ["down"], useGuard: false, capabilities }), {
       ok: true,
@@ -3343,12 +3573,15 @@ test("a reload that fails after an answered action leaves no guard to bind: guar
     return built.ok ? built.action : null;
   });
   assert.equal(chord, false);
-  // A key typed after it stops at once, refused, and is not sent either.
-  h.type("t1", namedKey("b"));
+  // Keys typed after it stop at once and are not sent either: the batch that
+  // found the guard withheld counts among the dropped, with what waited
+  // behind it.
+  h.type("t1", namedKey("b"), namedKey("enter"), INTERRUPT);
   await h.drain();
   assert.equal(h.posts.length, 1, "no stale-guard POST");
   assert.equal(h.conflicts, 0, "so no 409");
-  assert.equal(h.stops.at(-1)?.stop.kind, "refused");
+  assert.deepEqual(h.stops.at(-1), { address: "t1", stop: { kind: "stale_guard" }, dropped: 3 });
+  assert.deepEqual(h.queue.current.pending, [], "nothing is left to go out later");
 
   // The poll that started before the answer lands late: the screen it read may
   // be the one from before the action, so it restores nothing.
@@ -3429,7 +3662,7 @@ test("a rejected POST fails fast: the queue is cleared, the stop is reported, no
   reloadThrows.type("t1", namedKey("up"));
   await reloadThrows.drain();
   assert.deepEqual(reloadThrows.stops, [
-    { address: "t1", stop: { kind: "refresh_failed" }, dropped: 1 },
+    { address: "t1", stop: { kind: "stale_guard" }, dropped: 1 },
   ]);
   throwRefresh = false;
 
@@ -3485,7 +3718,7 @@ test("describeDirectKeyNotice words every notice in zh and en", () => {
     { kind: "stopped", stop: { kind: "refused", message: "PlainTextOnly 不能发送按键" }, dropped: 0 },
     { kind: "stopped", stop: { kind: "send_failed" }, dropped: 3 },
     { kind: "stopped", stop: { kind: "send_rejected", message: "Failed to fetch" }, dropped: 1 },
-    { kind: "stopped", stop: { kind: "refresh_failed" }, dropped: 2 },
+    { kind: "stopped", stop: { kind: "stale_guard" }, dropped: 2 },
   ];
   for (const notice of notices) {
     const zh = describeDirectKeyNotice(notice, "zh");
@@ -3493,9 +3726,19 @@ test("describeDirectKeyNotice words every notice in zh and en", () => {
     assert.ok(zh.length > 0 && en.length > 0, notice.kind);
     if (notice.kind === "stopped" && notice.dropped > 0) {
       assert.ok(zh.includes(`${notice.dropped}`) && en.includes(`${notice.dropped}`));
-      assert.ok(en.includes("dropped"));
+      assert.ok(en.includes(notice.stop.kind === "stale_guard" ? "not sent" : "dropped"));
     }
   }
+  // A stale guard says what was lost, why, and both ways back.
+  assert.equal(
+    describeDirectKeyNotice(notices[5], "en"),
+    "The screen snapshot after the last action has not been refreshed, so the guard held is from before that action: " +
+      "2 key(s) were not sent. Wait for the next snapshot refresh or click Refresh, then type them again.",
+  );
+  assert.match(
+    describeDirectKeyNotice(notices[5], "zh"),
+    /屏幕快照尚未刷新成功.*Guard 属于动作之前的屏幕：2 个按键未发送。请等待下一次快照刷新，或点击「刷新」后重新输入。$/,
+  );
   assert.ok(describeDirectKeyNotice(notices[0], "en").includes('"!"'));
   assert.ok(describeDirectKeyNotice(notices[1], "en").includes("64"));
   assert.ok(describeDirectKeyNotice(notices[2], "en").startsWith("PlainTextOnly 不能发送按键"));
@@ -3614,7 +3857,7 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   // A selection ends in the commit that changes it: a layout cleanup counts it.
   assert.match(
     view,
-    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*selectionEpochRef\.current \+= 1;\s*\},\s*\[selectedAddress\],\s*\);/,
+    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*selectionEpochRef\.current \+= 1;\s*latestSnapshotRef\.current = null;\s*\},\s*\[selectedAddress\],\s*\);/,
   );
   assert.match(view, /selectionEpochRef\.current !== clickedInEpoch \|\|/);
   // It binds to the newest snapshot, written the moment a reload lands.
@@ -3625,7 +3868,29 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   const post = view.slice(view.indexOf("const postAction ="), view.indexOf("const refreshAfterAction ="));
   assert.match(post, /\} catch \(cause\) \{[\s\S]*throw cause;\s*\}/);
   // An answered action marks the held snapshot as older than itself.
-  assert.match(post, /answeredSeqRef\.current\.set\(targetAddress, snapshotFetchSeqRef\.current\);/);
+  assert.match(post, /markAnswered\(targetAddress\);\s*if \(selectedRef\.current !== targetAddress\)/);
+  assert.match(
+    view,
+    /const markAnswered = useCallback\(\(address: string\) => \{\s*answeredSeqRef\.current\.set\(address, snapshotFetchSeqRef\.current\);/,
+  );
+  // So does every queue request that can deliver at once, and each binds its
+  // guard the way an action does: when it leaves, not at the last render.
+  for (const [handler, request] of [
+    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)"],
+    ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)"],
+    ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)"],
+  ]) {
+    const body = view.slice(view.indexOf(`const ${handler} =`));
+    const sent = body.indexOf(`await ${request};`);
+    assert.ok(sent > 0, handler);
+    assert.match(
+      body.slice(sent),
+      /^await [^;]+;\s*(?:\/\/[^\n]*\s*)*if \(queueAnswerTouchedTerminal\(res\)\) markAnswered\(targetAddress\);/,
+      handler,
+    );
+    assert.match(body.slice(0, sent), /capabilitiesNow\((?:selectedAddress|targetAddress)\)/, handler);
+    assert.ok(!/[^a-zA-Z]capabilities\.guarded/.test(body.slice(0, sent)), `${handler} reads no rendered guard`);
+  }
 
   // Notices have their own state, shown as a polite live region.
   assert.match(view, /\[directKeyNotice, setDirectKeyNotice\] = useState</);
@@ -3634,5 +3899,6 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   assert.ok(directKeyView.includes('notice: { kind: "stopped", stop, dropped }'));
   assert.match(panel, /directKeyNotice !== null && \(\s*<span\s*role="status"\s*aria-live="polite"/);
   assert.ok(panel.includes('directKeyboardSupport === "interrupt_only"'));
+  assert.ok(panel.includes('directKeyboardSupport === "stale_guard"'));
   assert.ok(panel.includes("only Ctrl+C (interrupt) works"));
 });

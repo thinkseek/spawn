@@ -3016,6 +3016,29 @@ const PLAIN_TEXT_GUARDED_MSG =
 const STALE_AFTER_ACTION_MSG =
   "上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：带 Guard 的动作未发送。请等待下一次快照刷新，或点击「刷新」后重试。";
 
+/** `capabilities` with its guard withheld as stale: the snapshot still says
+ * what the terminal is, so what reads no screen goes out as before, and
+ * nothing guarded is bound to a guard from before an answered action. */
+export function withStaleGuard(capabilities: ActionCapabilities): ActionCapabilities {
+  if (!capabilities.guarded.allowed) return capabilities;
+  return {
+    ...capabilities,
+    guarded: { allowed: false, reason: "stale_after_action", message: STALE_AFTER_ACTION_MSG },
+  };
+}
+
+/** Why a builder made no request. `staleGuard` marks the one refusal a fresh
+ * snapshot lifts by itself: the request needs the screen guard, and the guard
+ * held is from before an answered action (`stale_after_action`). */
+export type BuildRefusal = { ok: false; message: string; staleGuard?: true };
+
+/** The refusal of a request that needs the guard `guarded` withholds. */
+function guardRefusal(guarded: Extract<GuardedCapability, { allowed: false }>): BuildRefusal {
+  return guarded.reason === "stale_after_action"
+    ? { ok: false, message: guarded.message, staleGuard: true }
+    : { ok: false, message: guarded.message };
+}
+
 /** Compute exact action permissions for the currently selected snapshot & role. */
 export function evaluateActionCapabilities(
   role: SessionRole,
@@ -4046,6 +4069,39 @@ export function reduceEventsSync(
 
 export type QueueGuardOption = "none" | "expected_guard" | "force";
 
+/** The guard fields of a queue request that delivers to the terminal now
+ * (dispatch, drain, promote). `expected_guard` fails closed where
+ * `capabilities` withholds the guard: the request is never sent unguarded in
+ * its place, and never on a guard from before an answered action. */
+export function buildQueueGuardFields(
+  guardOption: QueueGuardOption,
+  capabilities: ActionCapabilities,
+): { ok: true; fields: { expected_guard?: string; force?: boolean } } | BuildRefusal {
+  switch (guardOption) {
+    case "none":
+      return { ok: true, fields: {} };
+    case "force":
+      return { ok: true, fields: { force: true } };
+    case "expected_guard":
+      return capabilities.guarded.allowed
+        ? { ok: true, fields: { expected_guard: capabilities.guarded.guard } }
+        : guardRefusal(capabilities.guarded);
+  }
+}
+
+/** True when an answered queue request that can deliver (dispatch, drain,
+ * promote) may have reached its terminal: it delivered or interrupted, or it
+ * failed and nothing says it did not. Only an answer that says the item merely
+ * waits in the queue leaves the screen, and so the guard held, as it was. */
+export function queueAnswerTouchedTerminal(
+  res: AgentResult<AgentQueueDispatchOutcome | AgentQueueDrainOutcome>,
+): boolean {
+  if (!res.ok) return true;
+  const outcome = res.data;
+  if (outcome.delivery !== null) return true;
+  return "drained" in outcome ? outcome.drained : outcome.dispatched || outcome.interrupt !== null;
+}
+
 /** Build fail-closed `POST /api/agents/<addr>/queue` payload honoring RBAC and mode rules. */
 export function buildQueueDispatchRequest(params: {
   mode: AgentQueueMode;
@@ -4053,7 +4109,7 @@ export function buildQueueDispatchRequest(params: {
   key: string;
   guardOption: QueueGuardOption;
   capabilities: ActionCapabilities;
-}): { ok: true; request: AgentQueueDispatchRequest } | { ok: false; message: string } {
+}): { ok: true; request: AgentQueueDispatchRequest } | BuildRefusal {
   if (params.capabilities.readOnlyReason !== null) {
     return { ok: false, message: params.capabilities.readOnlyReason };
   }
@@ -4091,15 +4147,9 @@ export function buildQueueDispatchRequest(params: {
   if (params.text.length > 0 || !allowEmpty) {
     request.text = params.text;
   }
-  if (params.guardOption === "expected_guard") {
-    if (!params.capabilities.guarded.allowed) {
-      return { ok: false, message: params.capabilities.guarded.message };
-    }
-    request.expected_guard = params.capabilities.guarded.guard;
-  } else if (params.guardOption === "force") {
-    request.force = true;
-  }
-  return { ok: true, request };
+  const guard = buildQueueGuardFields(params.guardOption, params.capabilities);
+  if (!guard.ok) return guard;
+  return { ok: true, request: { ...request, ...guard.fields } };
 }
 
 export function describeQueueMode(
@@ -4269,7 +4319,7 @@ export function buildSendTextAction(params: {
   mode: SendPolicyMode;
   waitTimeoutMs?: number;
   capabilities: ActionCapabilities;
-}): { ok: true; action: TuiAction } | { ok: false; message: string } {
+}): { ok: true; action: TuiAction } | BuildRefusal {
   if (!params.capabilities.canMutate) {
     return {
       ok: false,
@@ -4295,7 +4345,7 @@ export function buildSendTextAction(params: {
   let policy: SendPolicy;
   if (isGuardedPolicyMode(params.mode)) {
     if (!params.capabilities.guarded.allowed) {
-      return { ok: false, message: params.capabilities.guarded.message };
+      return guardRefusal(params.capabilities.guarded);
     }
     const guard = params.capabilities.guarded.guard;
     if (params.mode === "only_if_guard") {
@@ -4335,7 +4385,7 @@ export function buildSendKeysAction(params: {
   keys: string[];
   useGuard: boolean;
   capabilities: ActionCapabilities;
-}): { ok: true; action: TuiAction } | { ok: false; message: string } {
+}): { ok: true; action: TuiAction } | BuildRefusal {
   if (!params.capabilities.canMutate) {
     return {
       ok: false,
@@ -4359,7 +4409,7 @@ export function buildSendKeysAction(params: {
   }
   if (params.useGuard) {
     if (!params.capabilities.guarded.allowed) {
-      return { ok: false, message: params.capabilities.guarded.message };
+      return guardRefusal(params.capabilities.guarded);
     }
     return {
       ok: true,
@@ -4496,13 +4546,9 @@ export function capabilitiesOfLatestSnapshot(
       : { kind: "idle" },
     address,
   );
-  if (held === null || !capabilities.guarded.allowed || !snapshotPredatesAction(held, answeredSeq)) {
-    return capabilities;
-  }
-  return {
-    ...capabilities,
-    guarded: { allowed: false, reason: "stale_after_action", message: STALE_AFTER_ACTION_MSG },
-  };
+  return held !== null && snapshotPredatesAction(held, answeredSeq)
+    ? withStaleGuard(capabilities)
+    : capabilities;
 }
 
 // ---------------------------------------------------------------------------
@@ -4619,12 +4665,16 @@ export type DirectKeyBatch =
  * `interrupt_only`: PlainTextOnly. Keys depend on a selection the snapshot
  * cannot show, so every key fails closed, Enter included; only Ctrl+C
  * (`interrupt`, which reads no screen) is delivered.
+ * `stale_guard`: the guard held is from before an answered action. Keys fail
+ * closed until a snapshot fetched after that action lands; Ctrl+C is
+ * delivered meanwhile.
  * `none`: read-only session, exited terminal, or no snapshot yet. */
-export type DirectKeyboardSupport = "keys" | "interrupt_only" | "none";
+export type DirectKeyboardSupport = "keys" | "interrupt_only" | "stale_guard" | "none";
 
 export function directKeyboardSupport(capabilities: ActionCapabilities): DirectKeyboardSupport {
   if (!capabilities.canMutate) return "none";
-  return capabilities.guarded.allowed ? "keys" : "interrupt_only";
+  if (capabilities.guarded.allowed) return "keys";
+  return capabilities.guarded.reason === "stale_after_action" ? "stale_guard" : "interrupt_only";
 }
 
 /** Bind one Direct Keyboard batch to the current screen. Keys always carry the
@@ -4633,7 +4683,7 @@ export function directKeyboardSupport(capabilities: ActionCapabilities): DirectK
 export function directKeyToAction(
   batch: DirectKeyBatch,
   capabilities: ActionCapabilities,
-): { ok: true; action: TuiAction } | { ok: false; message: string } {
+): { ok: true; action: TuiAction } | BuildRefusal {
   if (!capabilities.canMutate) {
     return {
       ok: false,
@@ -4720,8 +4770,11 @@ export type DirectKeyDrainStop =
   | { kind: "send_failed" }
   /** The request got no answer: it was aborted or the network call threw. */
   | { kind: "send_rejected"; message: string }
-  /** No snapshot after the action, so no guard to bind the next batch to. */
-  | { kind: "refresh_failed" };
+  /** The guard held is from before an answered action: the reload behind the
+   * batch just sent failed, or a batch found the guard already withheld when
+   * its turn came. `dropped` then counts every keystroke that was not sent,
+   * that batch's own included. A fresh snapshot ends this state by itself. */
+  | { kind: "stale_guard" };
 
 export interface DirectKeyDrainPorts extends SerializedActionPorts {
   /** The live queue. Keydown handlers and resets replace `current` while the drain awaits. */
@@ -4750,15 +4803,19 @@ async function sendNextDirectKeyBatch(ports: DirectKeyDrainPorts): Promise<boole
   const { generation } = taken.queue;
   const current = () =>
     ports.queue.current.generation === generation && ports.captureTarget() === address;
-  const stop = (why: DirectKeyDrainStop) => {
-    const dropped = ports.queue.current.pending.length;
+  const stop = (why: DirectKeyDrainStop, unsent = 0) => {
+    const dropped = unsent + ports.queue.current.pending.length;
     ports.queue.current = resetDirectKeyQueue(ports.queue.current);
     ports.stopped(address, why, dropped);
   };
 
   const built = directKeyToAction(batch, ports.capabilities(address));
   if (!built.ok) {
-    stop({ kind: "refused", message: built.message });
+    if (built.staleGuard && batch.kind === "send_keys") {
+      stop({ kind: "stale_guard" }, batch.keys.length);
+    } else {
+      stop({ kind: "refused", message: built.message });
+    }
     return true;
   }
   let sent: boolean;
@@ -4775,7 +4832,7 @@ async function sendNextDirectKeyBatch(ports: DirectKeyDrainPorts): Promise<boole
   }
   if (!sent && current()) stop({ kind: "send_failed" });
   const refreshed = await ports.refresh(address).catch(() => false);
-  if (sent && !refreshed && current()) stop({ kind: "refresh_failed" });
+  if (sent && !refreshed && current()) stop({ kind: "stale_guard" });
   return true;
 }
 
@@ -4835,8 +4892,12 @@ export function describeDirectKeyNotice(notice: DirectKeyNotice, locale: Locale)
           return `${tr(locale, "按键未送达终端", "The key did not reach the terminal")}${dropped}`;
         case "send_rejected":
           return `${tr(locale, "按键请求未完成", "The key request did not complete")}: ${notice.stop.message}${dropped}`;
-        case "refresh_failed":
-          return `${tr(locale, "屏幕快照刷新失败", "Screen refresh failed")}${dropped}`;
+        case "stale_guard":
+          return tr(
+            locale,
+            `上一个动作之后的屏幕快照尚未刷新成功，现有 Guard 属于动作之前的屏幕：${notice.dropped} 个按键未发送。请等待下一次快照刷新，或点击「刷新」后重新输入。`,
+            `The screen snapshot after the last action has not been refreshed, so the guard held is from before that action: ${notice.dropped} key(s) were not sent. Wait for the next snapshot refresh or click Refresh, then type them again.`,
+          );
       }
     }
   }
