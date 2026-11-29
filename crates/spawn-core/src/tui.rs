@@ -588,32 +588,46 @@ impl<'de> Deserialize<'de> for KeyChordSequence {
     }
 }
 
+/// Maximum UTF-8 byte length of a [`TerminalAddress`], matching the database
+/// `spawn_agent_queue` schema bound (`octet_length(terminal_address) <= 256`).
+pub const MAX_TERMINAL_ADDRESS_BYTES: usize = 256;
+
 /// Validated terminal address (`"<terminal>"` or `"<machine>/<terminal>"`).
 ///
-/// Rejects empty strings, whitespace or control characters, path traversal
-/// segments (`"."`, `".."`), leading/trailing/double slashes, and addresses with
-/// more than two `'/'`-separated segments.
+/// Rejects empty strings, lengths above [`MAX_TERMINAL_ADDRESS_BYTES`], whitespace
+/// or control characters, URL delimiter or path-confusion characters (`?`, `#`,
+/// `%`, `\`), path traversal segments (`"."`, `".."`), leading/trailing/double
+/// slashes, and addresses with more than two `'/'`-separated segments.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct TerminalAddress(String);
+
+fn has_valid_terminal_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '%' | '\\'))
+}
 
 impl TerminalAddress {
     /// Parses and validates a terminal address fail-closed.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty()
+            || raw.len() > MAX_TERMINAL_ADDRESS_BYTES
             || raw.starts_with('/')
             || raw.ends_with('/')
             || raw.contains("//")
-            || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         {
             return Err(format!("invalid terminal address {raw:?}"));
         }
         let mut segments = raw.split('/');
         let first = segments
             .next()
-            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+            .filter(|seg| has_valid_terminal_segment(seg))
             .ok_or_else(|| format!("invalid terminal address {raw:?}"))?;
         if let Some(second) = segments.next() {
-            if second.is_empty() || second == "." || second == ".." || segments.next().is_some() {
+            if !has_valid_terminal_segment(second) || segments.next().is_some() {
                 return Err(format!("invalid terminal address {raw:?}"));
             }
             let _ = first;
@@ -621,9 +635,24 @@ impl TerminalAddress {
         Ok(Self(raw.to_string()))
     }
 
+    /// Constructs a validated federated `<machine>/<terminal>` address from single-segment inputs.
+    pub fn federated(machine: &str, terminal: &str) -> Result<Self, String> {
+        if machine.contains('/') || terminal.contains('/') {
+            return Err(format!(
+                "invalid federated terminal segments ({machine:?}, {terminal:?})"
+            ));
+        }
+        Self::parse(&format!("{machine}/{terminal}"))
+    }
+
     /// Full validated address string (`"t1"` or `"n252/t1"`).
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Returns `true` when this address includes a federated machine prefix (`n252/t1`).
+    pub fn is_federated(&self) -> bool {
+        self.0.contains('/')
     }
 
     /// Optional federated peer machine prefix (`"n252"` in `"n252/t1"`).
@@ -636,6 +665,23 @@ impl TerminalAddress {
         self.0
             .split_once('/')
             .map_or(self.0.as_str(), |(_, term)| term)
+    }
+
+    /// Encodes the address as a single RFC 3986 path segment (`n252/t1` -> `n252%2Ft1`).
+    #[must_use]
+    pub fn encoded_path_segment(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(self.0.len() + 4);
+        for byte in self.0.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
+            } else {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+        out
     }
 }
 
@@ -2894,19 +2940,46 @@ mod tests {
     fn terminal_address_validates_local_and_federated_and_rejects_traversal_and_junk() {
         let local = TerminalAddress::parse("t1").expect("local addr");
         assert_eq!(local.as_str(), "t1");
+        assert!(!local.is_federated());
         assert_eq!(local.machine(), None);
         assert_eq!(local.terminal(), "t1");
+        assert_eq!(local.encoded_path_segment(), "t1");
 
         let remote = TerminalAddress::parse("n252/t3").expect("remote addr");
         assert_eq!(remote.as_str(), "n252/t3");
+        assert!(remote.is_federated());
         assert_eq!(remote.machine(), Some("n252"));
         assert_eq!(remote.terminal(), "t3");
+        assert_eq!(remote.encoded_path_segment(), "n252%2Ft3");
+        assert_eq!(
+            TerminalAddress::federated("n252", "t3").expect("federated"),
+            remote
+        );
+        assert!(TerminalAddress::federated("a/b", "t3").is_err());
+        assert!(TerminalAddress::federated("n252", "a/b").is_err());
         let rt: TerminalAddress =
             serde_json::from_str(&serde_json::to_string(&remote).expect("ser")).expect("roundtrip");
         assert_eq!(rt, remote);
 
+        let too_long = "a".repeat(super::MAX_TERMINAL_ADDRESS_BYTES + 1);
         for bad in [
-            "", " ", "t 1", "/t1", "t1/", "a//b", "a/b/c", ".", "..", "n252/..", "../t1", "t1\n",
+            "",
+            " ",
+            "t 1",
+            "/t1",
+            "t1/",
+            "a//b",
+            "a/b/c",
+            ".",
+            "..",
+            "n252/..",
+            "../t1",
+            "t1\n",
+            "t1?foo=1",
+            "t1#frag",
+            "n252%2Ft3",
+            "n252\\t3",
+            too_long.as_str(),
         ] {
             assert!(TerminalAddress::parse(bad).is_err(), "parse {bad:?}");
             assert!(

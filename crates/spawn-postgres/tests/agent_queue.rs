@@ -189,14 +189,14 @@ fn promote_claim_head_requeue_complete_and_redacted_audit() {
     assert_eq!(done.status, AgentQueueStatus::Delivered);
 
     let head = human
-        .agent_queue_claim_head(&addr, &identity)
+        .agent_queue_claim_head(&addr)
         .expect("claim head")
         .expect("first head");
     assert_eq!(head.id, first.id);
     let requeued = human.agent_queue_requeue(&addr, first.id).expect("requeue");
     assert_eq!(requeued.status, AgentQueueStatus::Queued);
     let head2 = human
-        .agent_queue_claim_head(&addr, &identity)
+        .agent_queue_claim_head(&addr)
         .expect("claim head again")
         .expect("first head");
     let failed = human
@@ -580,14 +580,19 @@ fn complete_requires_delivering_and_enforces_closed_audit_actions() {
     ));
 
     let claimed = human
-        .agent_queue_claim_head(&addr, &identity)
+        .agent_queue_claim_head(&addr)
         .expect("claim")
         .expect("head");
-    for (delivered, bad_action) in [(true, "bogus"), (true, "failed"), (false, "steered")] {
-        assert!(matches!(
-            human.agent_queue_complete(&addr, claimed.id, delivered, Some(bad_action), None),
-            Err(AgentQueueError::InvalidInput(_))
-        ));
+    for (delivered, bad_action) in [
+        (true, "bogus_sk-ant-secret01"),
+        (true, "failed"),
+        (false, "steered"),
+    ] {
+        let rust_err = human
+            .agent_queue_complete(&addr, claimed.id, delivered, Some(bad_action), None)
+            .expect_err("rust rejects bad audit_action");
+        assert!(matches!(rust_err, AgentQueueError::InvalidInput(_)));
+        assert!(!format!("{rust_err:?}").contains(bad_action));
         let sql_err = human_client
             .query_one(
                 "select spawn_human_agent_queue('complete', 't-complete', $1)",
@@ -595,6 +600,7 @@ fn complete_requires_delivering_and_enforces_closed_audit_actions() {
             )
             .expect_err("sql rejects bad audit_action");
         assert_eq!(sql_err.code(), Some(&SqlState::INVALID_PARAMETER_VALUE));
+        assert!(!sql_err.to_string().contains(bad_action));
     }
 
     let done = human

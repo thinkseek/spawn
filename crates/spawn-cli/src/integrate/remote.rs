@@ -51,6 +51,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -63,11 +64,21 @@ use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{CasMerkleStore, RefLedger};
 use spawn_postgres::{
-    FaultNext, FaultOutcome, PostgresStore, RemoteJob, RemoteJobKind, RemoteJobSpec,
+    FaultNext, FaultOutcome, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS,
+    MIN_NODE_LOST_MS, NodeFailoverPolicy, PostgresStore, RemoteJob, RemoteJobKind, RemoteJobSpec,
     RemoteJobState, SweepOutcome,
 };
 
 use crate::gate::{self, GateFailure, Shortfall};
+
+/// Environment override for `spawn_node_failover_policy.lost_ms` (in whole seconds).
+pub(super) const NODE_LOST_SECS_ENV: &str = "SPAWN_NODE_LOST_SECS";
+
+/// Environment override for `spawn_node_failover_policy.lease_ttl_ms` (in whole seconds).
+pub(super) const NODE_LEASE_TTL_SECS_ENV: &str = "SPAWN_NODE_LEASE_TTL_SECS";
+
+/// Environment override for `spawn_node_failover_policy.grace_ms` (in whole seconds).
+pub(super) const NODE_LEASE_GRACE_SECS_ENV: &str = "SPAWN_NODE_LEASE_GRACE_SECS";
 
 /// How long a queued job waits for a lease before the primary takes it
 /// back, in whole seconds (default [`DEFAULT_QUEUE_WAIT`]).
@@ -935,6 +946,124 @@ pub(super) fn enqueue(store: &PostgresStore, job: &GateJob) -> Result<String, St
     store
         .remote_job_enqueue(&job.spec())
         .map_err(|error| error.to_string())
+}
+
+static FAILOVER_POLICY_SYNCED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct FailoverPolicyOverrides {
+    /// Silent-node threshold override in milliseconds.
+    pub(super) lost: Option<i64>,
+    /// Remote-job lease duration override in milliseconds.
+    pub(super) lease_ttl: Option<i64>,
+    /// Post-expiry `result_pending` grace override in milliseconds.
+    pub(super) grace: Option<i64>,
+}
+
+impl FailoverPolicyOverrides {
+    pub(super) fn is_empty(self) -> bool {
+        self.lost.is_none() && self.lease_ttl.is_none() && self.grace.is_none()
+    }
+
+    pub(super) fn apply_to(self, base: NodeFailoverPolicy) -> (i64, i64, i64) {
+        (
+            self.lost.unwrap_or(base.lost_ms),
+            self.lease_ttl.unwrap_or(base.lease_ttl_ms),
+            self.grace.unwrap_or(base.grace_ms),
+        )
+    }
+}
+
+fn parse_policy_bound_ms(
+    env_name: &str,
+    raw: Option<&str>,
+    min_ms: i64,
+    max_ms: i64,
+    warnings: &mut Vec<String>,
+) -> Option<i64> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.parse::<i64>().ok().and_then(|s| s.checked_mul(1000)) {
+        Some(ms) if (min_ms..=max_ms).contains(&ms) => Some(ms),
+        _ => {
+            warnings.push(format!(
+                "{env_name}: {text:?} is not whole seconds from {} to {}; ignoring override",
+                min_ms / 1000,
+                max_ms / 1000
+            ));
+            None
+        }
+    }
+}
+
+pub(super) fn parse_failover_policy_overrides(
+    lost: Option<&str>,
+    lease_ttl: Option<&str>,
+    grace: Option<&str>,
+) -> (FailoverPolicyOverrides, Vec<String>) {
+    let mut warnings = Vec::new();
+    let overrides = FailoverPolicyOverrides {
+        lost: parse_policy_bound_ms(
+            NODE_LOST_SECS_ENV,
+            lost,
+            MIN_NODE_LOST_MS,
+            MAX_NODE_FAILOVER_MS,
+            &mut warnings,
+        ),
+        lease_ttl: parse_policy_bound_ms(
+            NODE_LEASE_TTL_SECS_ENV,
+            lease_ttl,
+            MIN_NODE_LEASE_TTL_MS,
+            MAX_NODE_FAILOVER_MS,
+            &mut warnings,
+        ),
+        grace: parse_policy_bound_ms(
+            NODE_LEASE_GRACE_SECS_ENV,
+            grace,
+            MIN_NODE_GRACE_MS,
+            MAX_NODE_FAILOVER_MS,
+            &mut warnings,
+        ),
+    };
+    (overrides, warnings)
+}
+
+/// Syncs `SPAWN_NODE_{LOST,LEASE_TTL,LEASE_GRACE}_SECS` into `spawn_node_failover_policy`
+/// once per process when overrides are configured (retrying on transient store errors).
+pub(super) fn sync_failover_policy_from_env(store: &PostgresStore) {
+    if FAILOVER_POLICY_SYNCED.load(Ordering::Acquire) {
+        return;
+    }
+    let lost = crate::config::env_value(NODE_LOST_SECS_ENV);
+    let lease_ttl = crate::config::env_value(NODE_LEASE_TTL_SECS_ENV);
+    let grace = crate::config::env_value(NODE_LEASE_GRACE_SECS_ENV);
+    let (overrides, warnings) =
+        parse_failover_policy_overrides(lost.as_deref(), lease_ttl.as_deref(), grace.as_deref());
+    for warning in warnings {
+        eprintln!("integrate: {warning}");
+    }
+    if overrides.is_empty() {
+        FAILOVER_POLICY_SYNCED.store(true, Ordering::Release);
+        return;
+    }
+    let current = match store.node_failover_policy() {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("integrate: read failover policy failed: {error}");
+            return;
+        }
+    };
+    let (lost_ms, lease_ttl_ms, grace_ms) = overrides.apply_to(current);
+    if (lost_ms, lease_ttl_ms, grace_ms)
+        != (current.lost_ms, current.lease_ttl_ms, current.grace_ms)
+        && let Err(error) = store.set_node_failover_policy(lost_ms, lease_ttl_ms, grace_ms)
+    {
+        eprintln!("integrate: sync failover policy failed: {error}");
+        return;
+    }
+    FAILOVER_POLICY_SYNCED.store(true, Ordering::Release);
 }
 
 /// The level-triggered sweep (`spawn_node_sweep`), once per integrator
@@ -3860,5 +3989,38 @@ pub(super) mod tests {
             "verify delta bundle",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn failover_policy_overrides_parse_validate_bounds_and_merge_with_current() {
+        let (empty, warnings) = parse_failover_policy_overrides(None, Some("  "), None);
+        assert!(empty.is_empty());
+        assert!(warnings.is_empty());
+
+        let (valid, warnings) = parse_failover_policy_overrides(Some("15"), Some("25"), Some("10"));
+        assert!(warnings.is_empty());
+        assert_eq!(
+            valid.apply_to(NodeFailoverPolicy::default()),
+            (15_000, 25_000, 10_000)
+        );
+
+        let (partial, warnings) = parse_failover_policy_overrides(Some("18"), None, Some("7"));
+        assert!(warnings.is_empty());
+        assert_eq!(
+            partial.apply_to(NodeFailoverPolicy {
+                lost_ms: 30_000,
+                lease_ttl_ms: 45_000,
+                grace_ms: 30_000,
+                updated_at_ms: 1,
+            }),
+            (18_000, 45_000, 7_000)
+        );
+
+        let (bad, warnings) = parse_failover_policy_overrides(Some("9"), Some("14"), Some("301"));
+        assert!(bad.is_empty());
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].contains(NODE_LOST_SECS_ENV));
+        assert!(warnings[1].contains(NODE_LEASE_TTL_SECS_ENV));
+        assert!(warnings[2].contains(NODE_LEASE_GRACE_SECS_ENV));
     }
 }

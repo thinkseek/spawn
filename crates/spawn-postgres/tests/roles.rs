@@ -703,8 +703,9 @@ const SUPERVISOR_FUNCTIONS: [&str; 14] = [
 ];
 
 /// The functions granted to a database's spawn-node v1 gateway login
-/// (schema.sql, "spawn-node v1 ledger"): its four verbs, nothing else.
-const GATEWAY_FUNCTIONS: [&str; 4] = [
+/// (schema.sql, "spawn-node v1 ledger"): its five verbs, nothing else.
+const GATEWAY_FUNCTIONS: [&str; 5] = [
+    "spawn_node_gw_agent_events(text,text,text,jsonb) EXECUTE",
     "spawn_node_gw_beat(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb) EXECUTE",
     "spawn_node_gw_result(text,text,bigint,jsonb) EXECUTE",

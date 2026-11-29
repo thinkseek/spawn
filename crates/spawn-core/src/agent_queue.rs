@@ -427,7 +427,8 @@ pub fn queue_body_sha256(text: &str) -> String {
     sha256_prefix(text, 64)
 }
 
-/// Validates that `action` belongs to the closed audit action allowlist for `delivered`.
+/// Validates that `action` belongs to the closed audit action allowlist for `delivered`
+/// without echoing the rejected caller input in the error message.
 pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(), String> {
     let allowed = if delivered {
         COMPLETE_DELIVERED_ACTIONS.as_slice()
@@ -438,7 +439,7 @@ pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(
         return Ok(());
     }
     Err(format!(
-        "invalid completion audit action {action:?} for delivered={delivered} (expected one of {})",
+        "invalid completion audit action for delivered={delivered} (expected one of {})",
         allowed.join(", ")
     ))
 }
@@ -532,11 +533,15 @@ fn build_one_ledger_event(
 ) -> AgentLedgerEventInput {
     let (event_kind, raw_summary, metadata) = fused_kind_parts(&ev.kind);
     let summary = raw_summary.and_then(|s| bound_redacted_summary(&s));
-    let mut kind = EventKind::AgentObserved {
-        terminal_address: ev
-            .terminal_address
+    let terminal_address = if address.is_federated() {
+        address.as_str().to_string()
+    } else {
+        ev.terminal_address
             .clone()
-            .unwrap_or_else(|| address.as_str().to_string()),
+            .unwrap_or_else(|| address.as_str().to_string())
+    };
+    let mut kind = EventKind::AgentObserved {
+        terminal_address,
         managed_session_id: None,
         engine: report.engine.clone(),
         native_session_id: ev.session_id.clone().or_else(|| {
@@ -789,10 +794,18 @@ mod tests {
     fn ledger_identity_avoids_collisions_and_honors_spawn_managed() {
         let a = TerminalAddress::parse("a/b").unwrap();
         let b = TerminalAddress::parse("a_b").unwrap();
+        let local = TerminalAddress::parse("t7").unwrap();
+        let m1 = TerminalAddress::federated("n252", "t7").unwrap();
+        let m2 = TerminalAddress::federated("n253", "t7").unwrap();
         let id_a = resolve_terminal_ledger_identity(&a, &TerminalOrigin::External);
         let id_b = resolve_terminal_ledger_identity(&b, &TerminalOrigin::External);
+        let id_local = resolve_terminal_ledger_identity(&local, &TerminalOrigin::External);
+        let id_m1 = resolve_terminal_ledger_identity(&m1, &TerminalOrigin::External);
+        let id_m2 = resolve_terminal_ledger_identity(&m2, &TerminalOrigin::External);
         assert_ne!(id_a.fallback_agent, id_b.fallback_agent);
         assert_ne!(id_a.fallback_session, id_b.fallback_session);
+        assert_ne!(id_local.fallback_session, id_m1.fallback_session);
+        assert_ne!(id_m1.fallback_session, id_m2.fallback_session);
         assert!(id_a.preferred_session.is_none());
 
         let managed = TerminalOrigin::SpawnManaged {
@@ -855,11 +868,27 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].source_event_id, "ar4c:obs:native:1");
         match &batch[0].kind {
-            EventKind::AgentObserved { summary, .. } => {
+            EventKind::AgentObserved {
+                terminal_address,
+                summary,
+                ..
+            } => {
+                assert_eq!(terminal_address, "n2/t1");
                 let s = summary.as_deref().unwrap();
                 assert!(!s.contains("sk-ant-secret"));
                 assert!(s.contains(REDACTED));
             }
+            other => panic!("unexpected event kind: {other:?}"),
+        }
+
+        // Federated target address always overrides an unqualified inner event terminal_address.
+        let mut unqualified = report;
+        unqualified.events[0].terminal_address = Some("t1".to_string());
+        let fed_batch = build_ledger_batch(&unqualified, &addr, 50);
+        match &fed_batch[0].kind {
+            EventKind::AgentObserved {
+                terminal_address, ..
+            } => assert_eq!(terminal_address, "n2/t1"),
             other => panic!("unexpected event kind: {other:?}"),
         }
     }
@@ -882,7 +911,9 @@ mod tests {
             assert!(validate_complete_audit_action(false, ok).is_ok());
             assert!(validate_complete_audit_action(true, ok).is_err());
         }
-        assert!(validate_complete_audit_action(false, "anything ghp_secret").is_err());
+        let secret_err = validate_complete_audit_action(false, "anything ghp_secret")
+            .expect_err("secret action rejected");
+        assert!(!secret_err.contains("ghp_secret"));
         assert!(validate_complete_audit_action(true, "queued").is_err());
     }
 }

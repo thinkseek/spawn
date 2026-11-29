@@ -7840,12 +7840,62 @@ end $$;
 -- the gateway verifies the request's signature against it and commits, or
 -- rolls the whole call back. No append lock and no event unless a state
 -- changes (a new boot, a node back, a lease granted or fenced).
+-- Runtime-configurable node failover policy (owner-only updates, gateway &
+-- sweep read row id = 1). Compressed defaults keep MTTR within ~60 s total
+-- (30 s heartbeat silent -> node.lost / lease expiry + 30 s result_pending grace).
+create table if not exists spawn_node_failover_policy (
+    id integer primary key check (id = 1),
+    lost_ms bigint not null default 30000 check (lost_ms between 10000 and 300000),
+    lease_ttl_ms bigint not null default 30000 check (lease_ttl_ms between 15000 and 300000),
+    grace_ms bigint not null default 30000 check (grace_ms between 5000 and 300000),
+    updated_at_ms bigint not null default 0
+);
+insert into spawn_node_failover_policy (id, lost_ms, lease_ttl_ms, grace_ms, updated_at_ms)
+values (1, 30000, 30000, 30000, 0)
+on conflict (id) do nothing;
+
+-- Owner side (never granted to the gateway): tune node failover policy bounds.
+create or replace function spawn_node_set_failover_policy(
+    p_lost_ms bigint, p_lease_ttl_ms bigint, p_grace_ms bigint
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner sets node failover policy; % may not', session_user
+            using errcode = '42501';
+    end if;
+    if p_lost_ms is null or p_lost_ms < 10000 or p_lost_ms > 300000 then
+        raise exception 'lost_ms must be within 10000..=300000' using errcode = '22023';
+    end if;
+    if p_lease_ttl_ms is null or p_lease_ttl_ms < 15000 or p_lease_ttl_ms > 300000 then
+        raise exception 'lease_ttl_ms must be within 15000..=300000' using errcode = '22023';
+    end if;
+    if p_grace_ms is null or p_grace_ms < 5000 or p_grace_ms > 300000 then
+        raise exception 'grace_ms must be within 5000..=300000' using errcode = '22023';
+    end if;
+    insert into spawn_node_failover_policy (id, lost_ms, lease_ttl_ms, grace_ms, updated_at_ms)
+    values (1, p_lost_ms, p_lease_ttl_ms, p_grace_ms, v_now)
+    on conflict (id) do update
+       set lost_ms = excluded.lost_ms,
+           lease_ttl_ms = excluded.lease_ttl_ms,
+           grace_ms = excluded.grace_ms,
+           updated_at_ms = excluded.updated_at_ms;
+    return jsonb_build_object(
+        'lost_ms', p_lost_ms,
+        'lease_ttl_ms', p_lease_ttl_ms,
+        'grace_ms', p_grace_ms,
+        'updated_at_ms', v_now
+    );
+end $$;
+
 create or replace function spawn_node_gw_beat(
     p_node_id text, p_boot_id text, p_seq bigint, p_beat jsonb
 ) returns jsonb language plpgsql security definer as $$
 declare
-    c_ttl_ms constant bigint := 90000;
-    c_grace_ms constant bigint := 180000;
+    v_ttl_ms bigint := 30000;
+    v_grace_ms bigint := 30000;
     c_max_grants constant integer := 2;
     v_now bigint := spawn_now_ms();
     v_n spawn_node_state;
@@ -7867,6 +7917,10 @@ declare
     v_facts jsonb := '[]'::jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000)
+      into v_ttl_ms, v_grace_ms
+      from (values (1)) as d(id)
+      left join spawn_node_failover_policy p on p.id = d.id;
     select * into v_n from spawn_node_state where node_id = p_node_id for update;
     if not found or v_n.status = 'pending' then
         return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
@@ -7899,7 +7953,7 @@ begin
 
     -- A finished job whose result waits here: no longer fenced by its lease.
     update spawn_remote_jobs j
-       set state = 'result_pending', grace_until_ms = v_now + c_grace_ms
+       set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
      where j.node_id = p_node_id and j.state = 'leased'
        and exists (select 1 from jsonb_array_elements(v_pending) r
                     where r ->> 'job_id' = j.job_id
@@ -7932,7 +7986,7 @@ begin
 
     with renewed as (
         update spawn_remote_jobs j
-           set lease_expires_ms = v_now + c_ttl_ms
+           set lease_expires_ms = v_now + v_ttl_ms
          where j.node_id = p_node_id and j.state = 'leased'
            and exists (select 1 from jsonb_array_elements(v_held) r
                         where r ->> 'job_id' = j.job_id
@@ -7996,7 +8050,7 @@ begin
               into v_avail from jsonb_each_text(v_avail) a;
             update spawn_remote_jobs j
                set state = 'leased', node_id = p_node_id, boot_id = p_boot_id,
-                   lease_epoch = j.lease_epoch + 1, lease_expires_ms = v_now + c_ttl_ms,
+                   lease_epoch = j.lease_epoch + 1, lease_expires_ms = v_now + v_ttl_ms,
                    leased_at_ms = v_now, grant_seq = p_seq, attempts = j.attempts + 1,
                    grace_until_ms = null
              where j.job_id = v_job.job_id
@@ -8043,7 +8097,7 @@ begin
         -- 5 s busy or idle: an idle node must lease newly queued work well
         -- inside the 30 s default queue wait, even with ±20% node jitter.
         'next_beat_ms', 5000,
-        'lease_ttl_s', c_ttl_ms / 1000, 'need_spec', v_need_spec, 'need_sync', v_need_sync,
+        'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', v_need_spec, 'need_sync', v_need_sync,
         'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', v_acked,
         'grants', v_grants, 'drain', v_n.drained);
 end $$;
@@ -8145,16 +8199,167 @@ begin
                       and j.result_sha256 = p_result ->> 'result_sha256');
 end $$;
 
+-- 5 of 5. POST /node/v1/agent-events: local-fusion incremental agent.observed
+-- ingest pushed by an active enrolled spawn-node host. Authoritatively binds
+-- the terminal address prefix `<node_name>/<p_terminal>` and strips any
+-- forged `managed_session_id`, guaranteeing node isolation on `spawn_events`.
+create or replace function spawn_node_gw_agent_events(
+    p_node_id text, p_boot_id text, p_terminal text, p_payload jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_pub text;
+    v_address text;
+    v_slug text;
+    v_hash16 text;
+    v_agent text;
+    v_session text;
+    v_events jsonb;
+    v_ev jsonb;
+    v_key text;
+    v_kind jsonb;
+    v_detail jsonb;
+    v_ev_kind jsonb;
+    v_received integer;
+    v_inserted_count integer := 0;
+    v_dedup_count integer := 0;
+    v_ev_id bigint;
+    v_inserted boolean;
+    v_latest_id bigint := null;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    if coalesce(p_terminal, '') = '' or octet_length(p_terminal) > 128
+       or p_terminal in ('.', '..')
+       or p_terminal ~ '[/\\\x01-\x20\x7f-\x9f?#%]' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_address := v_n.name || '/' || p_terminal;
+    if coalesce(v_n.name, '') = ''
+       or v_n.name ~ '[/\\\x01-\x20\x7f-\x9f?#%]'
+       or octet_length(v_address) > 256 then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_payload is null or jsonb_typeof(p_payload) is distinct from 'object' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_events := p_payload -> 'events';
+    if v_events is null or jsonb_typeof(v_events) is distinct from 'array' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_received := jsonb_array_length(v_events);
+    if v_received > 200 then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    for v_ev in select value from jsonb_array_elements(v_events) loop
+        if jsonb_typeof(v_ev) is distinct from 'object' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        v_key := v_ev ->> 'source_event_id';
+        v_kind := v_ev -> 'kind';
+        if coalesce(v_key, '') = '' or octet_length(v_key) > 256
+           or v_key ~ '[\x01-\x1f\x7f-\x9f]' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        if v_kind is null
+           or jsonb_typeof(v_kind) is distinct from 'object'
+           or coalesce(v_kind ->> 'name', '') <> 'agent.observed'
+           or jsonb_typeof(v_kind -> 'detail') is distinct from 'object' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+    end loop;
+
+    v_slug := coalesce(
+        nullif(lower(regexp_replace(left(v_address, 16), '[^A-Za-z0-9_-]', '_', 'g')), ''),
+        'term'
+    );
+    v_hash16 := left(encode(sha256(convert_to(v_address, 'UTF8')), 'hex'), 16);
+    v_agent := 'agent_term_' || v_slug || '_' || v_hash16;
+    v_session := 'session_term_' || v_slug || '_' || v_hash16;
+
+    perform pg_advisory_xact_lock(1399957401, hashtext(v_session));
+
+    for v_ev in select value from jsonb_array_elements(v_events) loop
+        v_detail := ((v_ev -> 'kind' -> 'detail') - 'managed_session_id')
+            || jsonb_build_object('terminal_address', v_address);
+        v_ev_kind := jsonb_set(v_ev -> 'kind', '{detail}', v_detail, true);
+
+        select a.out_id, a.out_inserted
+          into v_ev_id, v_inserted
+          from spawn_append_trusted(
+              v_agent,
+              v_session,
+              null,
+              'observer',
+              v_ev ->> 'source_event_id',
+              v_ev_kind
+          ) a;
+        if v_inserted then
+            v_inserted_count := v_inserted_count + 1;
+        else
+            v_dedup_count := v_dedup_count + 1;
+        end if;
+        if v_latest_id is null or v_ev_id > v_latest_id then
+            v_latest_id := v_ev_id;
+        end if;
+    end loop;
+
+    return jsonb_build_object(
+        'ok', true,
+        'pubkey', v_pub,
+        'server_time_ms', v_now,
+        'terminal_address', v_address,
+        'agent_id', v_agent,
+        'session_id', v_session,
+        'received', v_received,
+        'inserted', v_inserted_count,
+        'deduplicated', v_dedup_count,
+        'latest_event_id', v_latest_id
+    );
+end $$;
+
 -- Owner side (never granted to the gateway). The level-triggered sweep, run
 -- from the integrator's pass: a lease past its time waits `result_pending`
--- for 180 s, then is fenced; a node silent for a lease's time is recorded
--- lost, once. The nodes it acts on are locked first, in name order, as a
--- beat locks its own node before its jobs; their jobs after; the events last.
+-- for the configured grace window (default 30 s), then is fenced; a node
+-- silent for the configured lost window (default 30 s) is recorded lost,
+-- once. The nodes it acts on are locked first, in name order, as a beat
+-- locks its own node before its jobs; their jobs after; the events last.
 create or replace function spawn_node_sweep() returns jsonb
 language plpgsql security definer as $$
 declare
-    c_ttl_ms constant bigint := 90000;
-    c_grace_ms constant bigint := 180000;
+    v_lost_ms bigint := 30000;
+    v_grace_ms bigint := 30000;
     v_now bigint := spawn_now_ms();
     v_nodes text[];
     v_n record;
@@ -8169,6 +8374,10 @@ begin
             using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    select coalesce(p.lost_ms, 30000), coalesce(p.grace_ms, 30000)
+      into v_lost_ms, v_grace_ms
+      from (values (1)) as d(id)
+      left join spawn_node_failover_policy p on p.id = d.id;
     select coalesce(array_agg(x.node_id order by x.name), '{}') into v_nodes
       from (select n.name, n.node_id from spawn_node_state n
              where n.node_id is not null
@@ -8177,11 +8386,11 @@ begin
                                and ((j.state = 'leased' and j.lease_expires_ms < v_now)
                                     or (j.state = 'result_pending' and j.grace_until_ms < v_now)))
                     or (n.status = 'active' and not n.lost_recorded
-                        and n.last_beat_ms < v_now - c_ttl_ms))
+                        and n.last_beat_ms < v_now - v_lost_ms))
              order by n.name
                for update of n) x;
     update spawn_remote_jobs
-       set state = 'result_pending', grace_until_ms = v_now + c_grace_ms
+       set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
      where state = 'leased' and lease_expires_ms < v_now and node_id = any(v_nodes);
     get diagnostics v_waiting = row_count;
     for v_n in
@@ -8202,7 +8411,7 @@ begin
     with lost as (
         update spawn_node_state n set lost_recorded = true
          where n.node_id = any(v_nodes) and n.status = 'active' and not n.lost_recorded
-           and n.last_beat_ms < v_now - c_ttl_ms
+           and n.last_beat_ms < v_now - v_lost_ms
         returning n.name, n.node_id, n.last_beat_ms)
     select coalesce(jsonb_agg(jsonb_build_object(
                'name', l.name, 'type', 'node.lost',
@@ -8512,6 +8721,8 @@ begin
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)',
         'spawn_remote_job_take_local(text, bigint)',
@@ -8524,11 +8735,13 @@ begin
         'spawn_node_gw_enroll(bytea, bytea, text, text, jsonb)',
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
-        'spawn_node_gw_result(text, text, bigint, jsonb)'] loop
+        'spawn_node_gw_result(text, text, bigint, jsonb)',
+        'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs from %I', v_role);
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from %I', v_role);
+    execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
 end
 $$;
 -- spawn-node v1 ledger: end (PR S1).
@@ -10919,6 +11132,12 @@ create index if not exists spawn_agent_queue_delivering
 create index if not exists spawn_agent_queue_terminal_recent
     on spawn_agent_queue (terminal_address, id desc);
 
+-- Atomically mutates a terminal's persistent queue and appends a redacted
+-- `agent.queue_updated` ledger event under `L0 -> L3(terminal session)` locking.
+--
+-- Delivery semantics are at-least-once: if a downstream send succeeds just before
+-- `complete` fails or times out, or if an operator calls `requeue` while an item
+-- is still in-lease `delivering`, the item can be claimed and delivered again.
 create or replace function spawn_human_agent_queue(
     p_op text,
     p_terminal text,
@@ -10992,11 +11211,6 @@ begin
     v_session := 'session_term_' || v_slug || '_' || v_hash16;
 
     if p_op in ('enqueue', 'claim_head') then
-        v_preferred_session := nullif(p_payload ->> 'preferred_session', '');
-        if v_preferred_session is not null
-           and v_preferred_session !~ '^session_[A-Za-z0-9_-]+$' then
-            raise exception 'invalid preferred_session' using errcode = '22023';
-        end if;
         if (p_payload -> 'lease_ms') is not null
            and jsonb_typeof(p_payload -> 'lease_ms') <> 'null' then
             if coalesce(p_payload ->> 'lease_ms', '') !~ '^[0-9]+$' then
@@ -11023,6 +11237,11 @@ begin
     end if;
 
     if p_op = 'enqueue' then
+        v_preferred_session := nullif(p_payload ->> 'preferred_session', '');
+        if v_preferred_session is not null
+           and v_preferred_session !~ '^session_[A-Za-z0-9_-]+$' then
+            raise exception 'invalid preferred_session' using errcode = '22023';
+        end if;
         v_key := p_payload ->> 'key';
         v_mode := p_payload ->> 'mode';
         v_body := coalesce(p_payload ->> 'body', '');
@@ -11082,15 +11301,15 @@ begin
             v_target_status := 'delivered';
             v_audit_action := coalesce(v_audit_action, 'delivered');
             if v_audit_action not in ('delivered', 'steered', 'interrupted') then
-                raise exception 'invalid complete audit_action % for delivered item',
-                    quote_literal(v_audit_action) using errcode = '22023';
+                raise exception 'invalid complete audit_action for delivered item (expected delivered, steered, or interrupted)'
+                    using errcode = '22023';
             end if;
         else
             v_target_status := 'failed';
             v_audit_action := coalesce(v_audit_action, 'failed');
             if v_audit_action not in ('failed', 'lease_expired') then
-                raise exception 'invalid complete audit_action % for failed item',
-                    quote_literal(v_audit_action) using errcode = '22023';
+                raise exception 'invalid complete audit_action for failed item (expected failed or lease_expired)'
+                    using errcode = '22023';
             end if;
         end if;
     end if;
@@ -11377,6 +11596,9 @@ begin
         returning * into v_row;
         v_audit_action := 'delivering';
     elsif p_op = 'requeue' then
+        -- At-least-once delivery: returning an in-lease `delivering` (or `failed`
+        -- after an interrupted `complete` write) item to `queued` allows a later
+        -- drain/dispatch pass to re-deliver the payload.
         select * into v_row
           from spawn_agent_queue q
          where q.id = v_id and q.terminal_address = p_terminal

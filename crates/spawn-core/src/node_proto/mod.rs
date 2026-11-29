@@ -6,6 +6,7 @@
 //! specs, results, refusals and targets without pulling TLS or key libraries
 //! into their dependency closure.
 
+pub mod agent_events;
 pub mod codec;
 pub mod grant;
 pub mod json;
@@ -27,6 +28,8 @@ pub enum Limit {
     Beat,
     /// A spec body: 64 KB.
     Spec,
+    /// A batch of locally fused `agent.observed` events: 256 KiB.
+    AgentEvents,
     /// An enroll body: a spec plus the token and the key.
     Enroll,
     /// A GET carries no body.
@@ -47,10 +50,10 @@ impl Limit {
         match self {
             Self::Beat => 4096,
             Self::Spec | Self::Verdict => 64 * 1024,
+            Self::AgentEvents | Self::ResultMeta => 256 * 1024,
             Self::Enroll => 64 * 1024 + 1024,
             Self::GetBody => 0,
             Self::Grant => 8 * 1024,
-            Self::ResultMeta => 256 * 1024,
             Self::ResultLog => 32 * 1024 * 1024,
         }
     }

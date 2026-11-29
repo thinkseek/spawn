@@ -468,6 +468,74 @@ fn verify_e2e_nodes_and_episodes(sock_path: &std::path::Path) {
     assert_eq!(ep_ans["parity_ok"], true);
     assert_eq!(ep_ans["warnings"], 0);
     assert_eq!(ep_ans["drift_count"], 0);
+
+    verify_ipc_node_agent_events(sock_path);
+}
+
+fn verify_ipc_node_agent_events(sock_path: &std::path::Path) {
+    let vectors: Value = serde_json::from_slice(
+        &std::fs::read(ipc_fixture_dir().join("node.beat.req.json")).unwrap(),
+    )
+    .unwrap();
+    let push = json!({
+        "node_id": vectors["node_id"],
+        "boot_id": vectors["boot_id"],
+        "terminal": "t7",
+        "events": [{
+            "source_event_id": "ipc-obs-1",
+            "kind": {
+                "name": "agent.observed",
+                "detail": {
+                    "terminal_address": "other/t7",
+                    "managed_session_id": "session_evil",
+                    "engine": "claude",
+                    "fidelity": "session_enriched",
+                    "origins": ["native_session"],
+                    "event_kind": "tool_started",
+                    "summary": "export TOKEN=ghp_0123456789abcdefghij012345",
+                    "metadata": {}
+                }
+            }
+        }]
+    })
+    .to_string();
+    let req1 = format!(
+        "POST /ipc/v1/node/agent-events HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nIdempotency-Key: ev-1\r\n\r\n{}",
+        push.len(),
+        push
+    );
+    let (st1, _, body1) = exchange_raw(sock_path, req1.as_bytes());
+    assert_eq!(st1, 200);
+    let ans1: Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(ans1["ok"], true, "{ans1}");
+    assert_eq!(ans1["terminal_address"], "n252/t7");
+    assert_eq!(
+        (ans1["inserted"].as_u64(), ans1["deduplicated"].as_u64()),
+        (Some(1), Some(0))
+    );
+
+    let (st2, _, body2) = exchange_raw(sock_path, req1.as_bytes());
+    assert_eq!(st2, 200);
+    let ans2: Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(
+        (ans2["inserted"].as_u64(), ans2["deduplicated"].as_u64()),
+        (Some(0), Some(1))
+    );
+
+    let spoof = json!({
+        "node_id": vectors["node_id"],
+        "boot_id": vectors["boot_id"],
+        "terminal": "other/t7",
+        "events": []
+    })
+    .to_string();
+    let req_bad = format!(
+        "POST /ipc/v1/node/agent-events HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nIdempotency-Key: ev-bad\r\n\r\n{}",
+        spoof.len(),
+        spoof
+    );
+    let (st_bad, _, _) = exchange_raw(sock_path, req_bad.as_bytes());
+    assert_eq!(st_bad, 400);
 }
 
 #[test]

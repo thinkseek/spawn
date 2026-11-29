@@ -537,6 +537,15 @@ pub struct AdvancedConfig {
     pub screen_quiet_ms: Option<u64>,
     #[serde(default)]
     pub message_taken_secs: Option<u64>,
+    /// Fleet node silence window before `node.lost` is recorded (`10..=300` s).
+    #[serde(default)]
+    pub node_lost_secs: Option<u64>,
+    /// Remote-job lease duration granted on node heartbeat (`15..=300` s).
+    #[serde(default)]
+    pub node_lease_ttl_secs: Option<u64>,
+    /// Post-expiry `result_pending` grace window before fencing (`5..=300` s).
+    #[serde(default)]
+    pub node_lease_grace_secs: Option<u64>,
 }
 
 /// Directories derived from `[instance].data_dir`.
@@ -983,10 +992,42 @@ impl SpawnConfig {
         Ok(())
     }
 
+    fn check_optional_range(
+        value: Option<u64>,
+        field: &str,
+        range: std::ops::RangeInclusive<u64>,
+    ) -> Result<(), String> {
+        if let Some(val) = value
+            && !range.contains(&val)
+        {
+            return Err(format!(
+                "{field} ({val}) must be within {}..={}",
+                range.start(),
+                range.end()
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_advanced(&self) -> Result<(), String> {
         if self.advanced.loop_interval_ms == Some(0) {
             return Err("[advanced].loop_interval_ms must be > 0".to_string());
         }
+        Self::check_optional_range(
+            self.advanced.node_lost_secs,
+            "[advanced].node_lost_secs",
+            10..=300,
+        )?;
+        Self::check_optional_range(
+            self.advanced.node_lease_ttl_secs,
+            "[advanced].node_lease_ttl_secs",
+            15..=300,
+        )?;
+        Self::check_optional_range(
+            self.advanced.node_lease_grace_secs,
+            "[advanced].node_lease_grace_secs",
+            5..=300,
+        )?;
         Ok(())
     }
 
@@ -1534,6 +1575,15 @@ fn resolve_sandbox_and_network_env(
     }
     if let Some(secs) = cfg.advanced.message_taken_secs {
         entries.insert("SPAWN_MESSAGE_TAKEN_SECS".to_string(), secs.to_string());
+    }
+    if let Some(secs) = cfg.advanced.node_lost_secs {
+        entries.insert("SPAWN_NODE_LOST_SECS".to_string(), secs.to_string());
+    }
+    if let Some(secs) = cfg.advanced.node_lease_ttl_secs {
+        entries.insert("SPAWN_NODE_LEASE_TTL_SECS".to_string(), secs.to_string());
+    }
+    if let Some(secs) = cfg.advanced.node_lease_grace_secs {
+        entries.insert("SPAWN_NODE_LEASE_GRACE_SECS".to_string(), secs.to_string());
     }
 
     entries.insert("TMPDIR".to_string(), derived.tmp.display().to_string());
