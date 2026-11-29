@@ -276,6 +276,17 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
         return handle_api_get("/api/episodes", req, state);
     }
 
+    if req.path == "/api/hardware" {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            return IpcResponse::json(
+                405,
+                &json!({ "error": "method not allowed: this path takes GET only" }),
+            )
+            .with_header("Allow", "GET");
+        }
+        return handle_api_get("/api/hardware", req, state);
+    }
+
     if let Some(agent_route) = serve::parse_agent_route(&req.path) {
         return handle_agent_ipc_route(agent_route, req, state);
     }
@@ -645,6 +656,8 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
                 serve::feature_map::feature_truth_answer(&req.query)
             } else if req.path == "/api/episodes" {
                 serve::episodes_answer(&req.query)
+            } else if req.path == "/api/hardware" {
+                serve::hardware::hardware_answer(&req.query)
             } else {
                 let Some(read) = serve::reader(&req.path, &req.query) else {
                     return answers::Answer {
@@ -1232,6 +1245,20 @@ mod truth_tests {
             assert_eq!(bad_head.status, 400, "{bad}");
             assert!(bad_head.body.is_empty(), "{bad}");
         }
+
+        let hw_post = dispatch_buffered(&ipc_request("POST", "/api/hardware", "", vec![]), &state);
+        assert_eq!(hw_post.status, 405);
+        let hw_bad = dispatch_buffered(
+            &ipc_request("GET", "/api/hardware", "window=bogus", vec![]),
+            &state,
+        );
+        assert_eq!(hw_bad.status, 400);
+        let hw_head_bad = dispatch_buffered(
+            &ipc_request("HEAD", "/api/hardware", "window=bogus", vec![]),
+            &state,
+        );
+        assert_eq!(hw_head_bad.status, 400);
+        assert!(hw_head_bad.body.is_empty());
     }
 
     #[test]

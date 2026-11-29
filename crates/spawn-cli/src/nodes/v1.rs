@@ -528,6 +528,11 @@ mod tests {
             power: None,
             build_sha: None,
             node_version: None,
+            load1_milli: None,
+            mem_available_mb: None,
+            tmpfs_free_mb: None,
+            tmpfs_total_mb: None,
+            capacities: None,
         }
     }
 

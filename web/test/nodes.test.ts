@@ -6,7 +6,6 @@ import {
   buildShaBadge,
   coresText,
   cpuLimit,
-  gibText,
   mergeNodeRows,
   nodeVersionText,
   normalizeNodeList,
@@ -62,10 +61,20 @@ test("the server's nodes become rows by name, each with its state and sample as 
       name: "desktop",
       state: "live",
       arch: "x86_64",
+      os: null,
+      labels: [],
       cores: 16,
       cpu_limit: null,
       mem_bytes: 31 * GIB,
+      mem_available_bytes: null,
+      mem_used_bytes: null,
+      mem_used_pct: null,
+      disk_total_bytes: null,
       disk_free_bytes: 74 * GIB,
+      load1: null,
+      cpu_pct: null,
+      tmpfs_free_mb: null,
+      tmpfs_total_mb: null,
       gpu: "RTX 4070 Ti SUPER 16G",
       sampled_ms: null,
       lost_since_ms: null,
@@ -83,10 +92,20 @@ test("the server's nodes become rows by name, each with its state and sample as 
       name: "runner",
       state: "lost",
       arch: "aarch64",
+      os: null,
+      labels: [],
       cores: 10,
       cpu_limit: 6,
       mem_bytes: 12 * GIB,
+      mem_available_bytes: 7 * GIB,
+      mem_used_bytes: 5 * GIB,
+      mem_used_pct: 41.7,
+      disk_total_bytes: null,
       disk_free_bytes: 200 * GIB,
+      load1: 7.6,
+      cpu_pct: 76,
+      tmpfs_free_mb: null,
+      tmpfs_total_mb: null,
       gpu: null,
       sampled_ms: 800_000,
       lost_since_ms: 900_000,
@@ -110,15 +129,12 @@ test("an answer that is no list of nodes is a failed read, not an empty one", ()
   }
 });
 
-test("cores, limits and sizes read as the row says them", () => {
+test("cores and limits read as the row says them", () => {
   assert.equal(cpuLimit("max 100000"), null);
   assert.equal(cpuLimit("250000 100000"), 2.5);
   assert.equal(cpuLimit(""), null);
   assert.equal(coresText({ cores: 10, cpu_limit: 6 }), "10 (6 allowed)");
   assert.equal(coresText({ cores: 16, cpu_limit: null }), "16");
-  assert.equal(gibText(7.5 * GIB), "7.5G");
-  assert.equal(gibText(200 * GIB), "200G");
-  assert.equal(gibText(null), "—");
 });
 
 /** Issue #85: nodes reached over tcp or udp, directly or through hops, as
@@ -342,6 +358,21 @@ test("NodeRows and FleetDetailsSection wire build_sha monospace badge tooltip an
   assert.ok(fleetDetails.includes("<NodeRows fleetNodes={data.nodes} />"), "FleetDetailsSection passes /api/fleet nodes to NodeRows");
 });
 
+test("NodeRows renders v1 telemetry (cpu, used/total mem, disk capacity, tmpfs) and links to #/hardware", () => {
+  const nodeRows = readFileSync(new URL("../src/components/fleet/NodeRows.tsx", import.meta.url), "utf8");
+  for (const needle of [
+    'href="#/hardware"',
+    "diskSpace(node.disk_free_bytes, node.disk_total_bytes)",
+    "usedOfTotalText(node.mem_used_bytes, node.mem_bytes)",
+    "node.arch ?? node.os",
+    "node.cpu_pct !== null",
+    "node.tmpfs_total_mb !== null",
+  ]) {
+    assert.ok(nodeRows.includes(needle), `NodeRows.tsx includes ${needle}`);
+  }
+  assert.ok(!nodeRows.includes("gibText(node.disk_free_bytes)} free"), "no unconditional '— free' disk cell");
+});
+
 test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, drained, and telemetry", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const rows = Object.fromEntries(
@@ -359,6 +390,21 @@ test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, d
           node_version: "0.1.0",
           effective_drained: false,
           schedulable: true,
+          arch: "x86_64",
+          os: "linux",
+          labels: ["linux", "x86_64"],
+          cores: 192,
+          mem_total: 2000 * GIB,
+          disk_total: 3460 * GIB,
+          heartbeat: {
+            at_ms: 1_000_000,
+            load1: 19.2,
+            mem_available: 1000 * GIB,
+            tmpfs_free_mb: 250_000,
+            tmpfs_total_mb: 262_144,
+          },
+          cpu_pct: 10.0,
+          mem_used_pct: 50.0,
         },
         {
           name: "n-drained",
@@ -413,6 +459,14 @@ test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, d
   assert.equal(rows.n252?.node_version, "0.1.0");
   assert.equal(rows.n252?.effective_drained, false);
   assert.equal(rows.n252?.schedulable, true);
+  assert.equal(rows.n252?.arch, "x86_64");
+  assert.equal(rows.n252?.os, "linux");
+  assert.equal(rows.n252?.cores, 192);
+  assert.equal(rows.n252?.mem_bytes, 2000 * GIB);
+  assert.equal(rows.n252?.disk_total_bytes, 3460 * GIB);
+  assert.equal(rows.n252?.cpu_pct, 10.0);
+  assert.equal(rows.n252?.mem_used_pct, 50.0);
+  assert.equal(rows.n252?.tmpfs_free_mb, 250_000);
 
   assert.equal(rows["n-drained"]?.state, "drained");
   assert.equal(rows["n-drained"]?.effective_drained, true);

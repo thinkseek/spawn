@@ -100,6 +100,7 @@ const NAV_LABELS: Record<string, { zh: string; en: string }> = {
   agents: { zh: "Agents", en: "Agents" },
   features: { zh: "能力地图", en: "Feature Map" },
   cost: { zh: "费用", en: "Cost" },
+  hardware: { zh: "硬件监控", en: "Hardware" },
   sessions: { zh: "会话", en: "Sessions" },
   grading: { zh: "评级", en: "Grading" },
   scorecard: { zh: "评分卡", en: "Scorecard" },

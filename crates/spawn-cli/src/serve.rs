@@ -168,6 +168,7 @@ mod device_auth;
 mod digest;
 pub(crate) mod feature_map;
 mod gzip;
+mod hardware;
 mod ipc;
 mod labels;
 mod prov;
@@ -362,6 +363,7 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     let bound = server.address().to_string();
     let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
     let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
+    hardware::start_sampler(warm_pools.as_ref().map(|pools| Arc::clone(&pools.reader)));
     std::thread::spawn(move || {
         let text = match warm_pools {
             Some(pools) => run_with_reader_pool_status(
@@ -1916,6 +1918,22 @@ fn handle_api_request(
     }
     if is_storage_read_route(path) {
         return respond_storage_read(request, path, query, shared).map(|()| None);
+    }
+    if path == "/api/hardware" {
+        if !matches!(request.method(), Method::Get | Method::Head) {
+            return request
+                .respond(not_allowed("GET"))
+                .map(|()| None)
+                .map_err(|error| error.to_string());
+        }
+        let answer = with_shared_reader(
+            shared,
+            || hardware::hardware_answer(query),
+            |a| a.status == 500,
+            busy_answer,
+        );
+        let if_none_match = header(&request, "If-None-Match").map(str::to_string);
+        return answers::respond(request, &answer, if_none_match.as_deref()).map(|()| None);
     }
     if let Some(agent_route) = parse_agent_route(path) {
         return respond_agent_route(request, agent_route, query, &access, shared).map(|()| None);
@@ -4295,6 +4313,18 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) ->
 }
 
 fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
+    let hw = hardware::project_v1_hardware(node);
+    let heartbeat = node.last_beat_ms.map(|at_ms| {
+        json!({
+            "at_ms": at_ms,
+            "load1": hw.load1,
+            "mem_available": hw.mem_available_bytes,
+            "tmpfs_free_mb": hw.tmpfs_free_mb,
+            "tmpfs_total_mb": hw.tmpfs_total_mb,
+            "capacities": hw.capacities,
+            "power": node.power,
+        })
+    });
     json!({
         "name": node.name,
         "proto": "node-v1",
@@ -4312,6 +4342,17 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
         "power": node.power,
         "build_sha": node.build_sha,
         "node_version": node.node_version,
+        "arch": hw.arch,
+        "os": hw.os,
+        "labels": hw.labels,
+        "cores": hw.cores,
+        "mem_total": hw.mem_total_bytes,
+        "disk_total": hw.disk_total_bytes,
+        "gpu": hw.gpu,
+        "heartbeat": heartbeat,
+        "cpu_pct": hw.cpu_pct,
+        "mem_used_bytes": hw.mem_used_bytes,
+        "mem_used_pct": hw.mem_used_pct,
     })
 }
 
@@ -5267,6 +5308,13 @@ fn storage_snapshot_for_store(
 enum OptionalStore {
     Unconfigured,
     Connected(PooledStore),
+}
+
+pub(in crate::serve) fn open_optional_store() -> Result<Option<PooledStore>, String> {
+    match open_storage_store()? {
+        OptionalStore::Unconfigured => Ok(None),
+        OptionalStore::Connected(store) => Ok(Some(store)),
+    }
 }
 
 fn open_storage_store() -> Result<OptionalStore, String> {
@@ -12159,6 +12207,11 @@ mod tests {
             power: None,
             build_sha: None,
             node_version: None,
+            load1_milli: None,
+            mem_available_mb: None,
+            tmpfs_free_mb: None,
+            tmpfs_total_mb: None,
+            capacities: None,
         }
     }
 
@@ -12264,6 +12317,47 @@ mod tests {
         assert_eq!(r_degraded["state"], "active,degraded");
         assert_eq!(r_degraded["host_fault_strikes"], 3);
         assert_eq!(r_degraded["schedulable"], false);
+    }
+
+    #[test]
+    fn merge_nodes_with_v1_projects_hardware_specs_and_beat_telemetry() {
+        let now = 1_000_000;
+        let mut n252 = sample_v1_node("n252");
+        n252.spec = Some(json!({
+            "v": 1,
+            "name": "n252",
+            "cell_id": "c0",
+            "labels": ["linux", "x86_64"],
+            "resources_total": { "cores": 192, "mem_mb": 2_000_000, "disk_mb": 3_460_000 },
+            "tmpfs_budget_mb": 262_144
+        }));
+        n252.load1_milli = Some(19_200);
+        n252.mem_available_mb = Some(1_000_000);
+        n252.tmpfs_free_mb = Some(250_000);
+        n252.tmpfs_total_mb = Some(262_144);
+
+        let merged = super::merge_nodes_with_v1(
+            json!([]),
+            &[n252],
+            now,
+            20,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+        );
+        let row = &merged.as_array().expect("merged array")[0];
+        assert_eq!(row["arch"], "x86_64");
+        assert_eq!(row["os"], "linux");
+        assert_eq!(row["cores"], 192);
+        assert_eq!(row["mem_total"], 2_000_000_u64 * 1024 * 1024);
+        assert_eq!(row["disk_total"], 3_460_000_u64 * 1024 * 1024);
+        assert_eq!(row["heartbeat"]["load1"], 19.2);
+        assert_eq!(
+            row["heartbeat"]["mem_available"],
+            1_000_000_u64 * 1024 * 1024
+        );
+        assert_eq!(row["cpu_pct"], 10.0);
+        assert_eq!(row["mem_used_pct"], 50.0);
+        assert_eq!(row["heartbeat"]["tmpfs_free_mb"], 250_000);
+        assert_eq!(row["heartbeat"]["tmpfs_total_mb"], 262_144);
     }
 
     #[test]

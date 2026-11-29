@@ -190,6 +190,26 @@ create index concurrently if not exists spawn_events_node
                      (kind -> 'detail' -> 'record' ->> 'name'), session_seq)
     where session_id = 'session_control' and event_name = 'node.recorded'";
 
+/// Historical P1 `node.heartbeat` samples in `[since_ms, until_ms)`, oldest first.
+const NODE_HEARTBEAT_HISTORY: &str = r"
+select coalesce(jsonb_agg(row_json order by at_ms), '[]'::jsonb)
+  from (select e.recorded_at_ms as at_ms,
+               jsonb_build_object(
+                   'at_ms', e.recorded_at_ms,
+                   'name', e.kind -> 'detail' -> 'record' ->> 'name',
+                   'load1', e.kind -> 'detail' -> 'record' -> 'load1',
+                   'mem_available', e.kind -> 'detail' -> 'record' -> 'mem_available',
+                   'disk_free', e.kind -> 'detail' -> 'record' -> 'disk_free'
+               ) as row_json
+          from spawn_events e
+         where e.session_id = 'session_control'
+           and e.event_name = 'node.recorded'
+           and e.kind -> 'detail' -> 'record' ->> 'type' = 'node.heartbeat'
+           and e.recorded_at_ms >= $1::bigint
+           and e.recorded_at_ms < $2::bigint
+         order by e.recorded_at_ms desc
+         limit $3::bigint) recent";
+
 impl PostgresStore {
     /// A [`StoreConnector`] to this store's database and schema; no I/O.
     pub fn connector(&self, timeout: Duration) -> StoreConnector {
@@ -226,6 +246,20 @@ impl PostgresStore {
     /// The open `node_lost` alerts (`NODE_ALERTS`), `{key: subject}`.
     pub fn node_alerts(&self) -> Result<Value, StoreError> {
         self.query_json(NODE_ALERTS, &[])
+    }
+
+    /// Recorded P1 `node.heartbeat` events in `[since_ms, until_ms)`, oldest first,
+    /// capped at `limit` newest events.
+    pub fn node_heartbeat_history(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        limit: i64,
+    ) -> Result<Value, StoreError> {
+        if until_ms <= since_ms || limit < 1 {
+            return Ok(Value::Array(Vec::new()));
+        }
+        self.query_json(NODE_HEARTBEAT_HISTORY, &[&since_ms, &until_ms, &limit])
     }
 
     /// Build the node index when it is not there, or not valid (a build
