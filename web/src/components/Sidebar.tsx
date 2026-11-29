@@ -9,9 +9,11 @@ import {
   Gauge,
   GitBranch,
   House,
+  KeyRound,
   Layers,
   LogOut,
   Menu,
+  MessageSquareText,
   Monitor,
   Moon,
   Orbit,
@@ -87,6 +89,9 @@ interface SidebarProps {
   onShowShow: () => void;
   onShowSessions: () => void;
   onSelect: (sessionId: string) => void;
+  onOpenMaster?: () => void;
+  onOpenDevices?: () => void;
+  deviceLabel?: string | null;
   onSignOut?: () => void;
 }
 
@@ -360,6 +365,9 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
     error,
     attention,
     onSelect,
+    onOpenMaster,
+    onOpenDevices,
+    deviceLabel,
     onSignOut,
   } = props;
   const { locale } = useLocale();
@@ -433,6 +441,26 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {onOpenMaster && (
+          <div className={cx("shrink-0 px-2 pt-2.5", compact && "flex justify-center")}>
+            <button
+              type="button"
+              onClick={onOpenMaster}
+              onMouseEnter={() => void import("./MasterDrawer")}
+              onFocus={() => void import("./MasterDrawer")}
+              title={tr(locale, "发消息给主控 (Master Control)", "Message Master Control")}
+              aria-label={tr(locale, "发消息给主控", "Message Master Control")}
+              className={cx(
+                "inline-flex items-center justify-center gap-2 rounded-control bg-primary font-semibold text-primary-foreground shadow-btn transition-opacity hover:opacity-90 pointer-coarse:min-h-10",
+                compact ? "size-9" : "h-9 w-full px-3 text-label",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <MessageSquareText size={15} strokeWidth={2} aria-hidden="true" />
+              {!compact && <span className="truncate">{tr(locale, "发消息给主控", "Message Master")}</span>}
+            </button>
+          </div>
+        )}
         <SideTabList
           view={view}
           locale={locale}
@@ -599,12 +627,55 @@ export const Sidebar = memo(function Sidebar(props: SidebarProps) {
               )}
               title={`${window.location.host} · ${error ? tr(locale, "离线", "offline") : tr(locale, "在线", "online")}`}
             />
+            {onOpenDevices && (
+              <button
+                type="button"
+                onClick={onOpenDevices}
+                onMouseEnter={() => void import("./DeviceAuthModal")}
+                title={
+                  deviceLabel
+                    ? tr(locale, `设备管理：${deviceLabel}`, `Devices: ${deviceLabel}`)
+                    : tr(locale, "设备与免登管理", "Devices & auth")
+                }
+                aria-label={tr(locale, "设备与免登管理", "Devices & auth")}
+                className={cx(
+                  "grid size-7 place-items-center rounded-control text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  FOCUS_RING_INSET,
+                )}
+              >
+                <KeyRound size={13} strokeWidth={2} />
+              </button>
+            )}
             <LocaleSwitch compact />
             <ThemeSwitch compact />
             {onSignOut && <SignOutButton onSignOut={onSignOut} compact iconOnly />}
           </>
         ) : (
           <>
+            {onOpenDevices && (
+              <button
+                type="button"
+                onClick={onOpenDevices}
+                onMouseEnter={() => void import("./DeviceAuthModal")}
+                title={
+                  deviceLabel
+                    ? tr(locale, `已绑定设备：${deviceLabel}`, `Bound device: ${deviceLabel}`)
+                    : tr(locale, "管理已授权设备、配对链接与会话权限", "Manage devices, pairing links & session auth")
+                }
+                className={cx(
+                  "flex h-7 w-full items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-9",
+                  FOCUS_RING_INSET,
+                )}
+              >
+                <KeyRound size={12} strokeWidth={2} className="shrink-0" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate text-left">
+                  {deviceLabel
+                    ? tr(locale, `设备：${deviceLabel}`, `Device: ${deviceLabel}`)
+                    : tr(locale, "设备与免登授权", "Devices & Auth")}
+                </span>
+                <ChevronRight size={12} className="shrink-0 opacity-60" aria-hidden="true" />
+              </button>
+            )}
             <div className="flex items-center gap-1.5">
               <span
                 className={cx(
@@ -995,10 +1066,22 @@ export const MobileNav = memo(function MobileNav(
     | "onShowStorage"
     | "onShowShow"
     | "onShowSessions"
+    | "onOpenMaster"
+    | "onOpenDevices"
+    | "deviceLabel"
     | "onSignOut"
   >,
 ) {
-  const { view, rsi = null, error = null, attention, onSignOut } = props;
+  const {
+    view,
+    rsi = null,
+    error = null,
+    attention,
+    onOpenMaster,
+    onOpenDevices,
+    deviceLabel,
+    onSignOut,
+  } = props;
   const { locale } = useLocale();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const { diagnosticsOpen, toggleDiagnostics } = useDiagnosticsToggle(view);
@@ -1069,10 +1152,26 @@ export const MobileNav = memo(function MobileNav(
           <Menu size={18} />
         </button>
         <Brand compact />
-        <span className="truncate text-body font-semibold text-foreground">
+        <span className="min-w-0 truncate text-body font-semibold text-foreground">
           {navLabel(view, locale)}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          {onOpenMaster && (
+            <button
+              type="button"
+              onClick={onOpenMaster}
+              onMouseEnter={() => void import("./MasterDrawer")}
+              title={tr(locale, "发消息给主控", "Message Master Control")}
+              aria-label={tr(locale, "发消息给主控", "Message Master Control")}
+              className={cx(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-primary px-2 text-caption font-semibold text-primary-foreground shadow-btn hover:opacity-90 pointer-coarse:h-9 pointer-coarse:px-2.5",
+                FOCUS_RING_INSET,
+              )}
+            >
+              <MessageSquareText size={13} aria-hidden="true" />
+              <span>{tr(locale, "主控", "Master")}</span>
+            </button>
+          )}
           <LocaleSwitch compact />
           {onSignOut && <SignOutButton onSignOut={onSignOut} compact />}
           <ThemeSwitch />
@@ -1111,6 +1210,46 @@ export const MobileNav = memo(function MobileNav(
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              {(onOpenMaster || onOpenDevices) && (
+                <div className="space-y-1.5 px-2.5 pt-2.5 pb-1">
+                  {onOpenMaster && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        onOpenMaster();
+                      }}
+                      className={cx(
+                        "flex h-10 w-full items-center gap-2 rounded-control bg-primary px-3 text-label font-semibold text-primary-foreground shadow-btn hover:opacity-90",
+                        FOCUS_RING_INSET,
+                      )}
+                    >
+                      <MessageSquareText size={15} aria-hidden="true" />
+                      <span>{tr(locale, "发消息给主控", "Message Master")}</span>
+                    </button>
+                  )}
+                  {onOpenDevices && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerOpen(false);
+                        onOpenDevices();
+                      }}
+                      className={cx(
+                        "flex h-9 w-full items-center gap-2 rounded-control bg-inset px-3 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover",
+                        FOCUS_RING_INSET,
+                      )}
+                    >
+                      <KeyRound size={14} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="min-w-0 flex-1 truncate text-left">
+                        {deviceLabel
+                          ? tr(locale, `设备管理 · ${deviceLabel}`, `Devices · ${deviceLabel}`)
+                          : tr(locale, "设备与免登管理", "Devices & Auth")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
               <SideTabList
                 view={view}
                 locale={locale}
