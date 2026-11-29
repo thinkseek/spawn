@@ -200,7 +200,7 @@ fn words(unit: &str, value: &Value) -> String {
                 // A non-negative size within u64 converts as whole bytes.
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let bytes = number as u64;
-                super::size_text(bytes)
+                super::databases::size_text(bytes)
             } else {
                 format!("{number} bytes")
             };
@@ -719,7 +719,8 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Event, Monitor, Row, Settings};
+    use super::super::state::Row;
+    use super::super::{Event, Monitor, Settings};
     use super::{
         KIND, POLL_MS, Parts, Pending, READ_LIMIT_MS, STALE_KIND, out_since, range_words,
         read_line, words,
