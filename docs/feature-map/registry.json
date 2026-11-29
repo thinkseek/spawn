@@ -3214,6 +3214,7 @@
         "web/src/stream.ts",
         "web/src/validated.ts",
         "web/test/agentRuntime.test.ts",
+        "web/test/agentsConsoleRendered.test.ts",
         "web/test/approvals.test.ts",
         "web/test/digest.test.ts",
         "web/test/master.test.ts",

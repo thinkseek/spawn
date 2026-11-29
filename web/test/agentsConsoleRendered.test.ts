@@ -1,0 +1,1110 @@
+// The Agents console as react-dom renders it under `node --test`, against a
+// terminal host that holds an answer back for as long as a test says. Each
+// test is one way an action went wrong, or could, in exactly that wait
+// (PR #297, review R3). What a pure test of the action chain cannot see is
+// here: the commit phase a ref or a cleanup runs in, and what a click does
+// while an earlier request is still out.
+//
+// Nothing is added to web/package.json for it (the dependency set check-web
+// guards): `react`, `react-dom` and `typescript` are in web/node_modules
+// already, the DOM is the stand-in below, and two module hooks let node load
+// the view's `.tsx` files. One file, because node runs every `.ts` under
+// test/ as a test file of its own.
+
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type { TuiAction, TuiSnapshot } from "../src/agentRuntime.ts";
+
+// ---------------------------------------------------------------------------
+// A DOM small enough to read, and just large enough for react-dom to render
+// the console into: a tree of nodes, attributes, listeners, and events that
+// travel capture-then-bubble. No layout, no CSS, no parser.
+// ---------------------------------------------------------------------------
+
+type Listener = (event: MiniEvent) => void;
+
+interface MiniEvent {
+  type: string;
+  target: MiniElement;
+  bubbles: boolean;
+  cancelable: boolean;
+  defaultPrevented: boolean;
+  timeStamp: number;
+  preventDefault(): void;
+  stopPropagation(): void;
+  [field: string]: unknown;
+}
+
+class MiniEventTarget {
+  #listeners = new Map<string, Set<Listener>>();
+
+  addEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }): void {
+    const key = listenerKey(type, options);
+    const set = this.#listeners.get(key) ?? new Set<Listener>();
+    set.add(listener);
+    this.#listeners.set(key, set);
+  }
+
+  removeEventListener(type: string, listener: Listener, options?: boolean | { capture?: boolean }): void {
+    this.#listeners.get(listenerKey(type, options))?.delete(listener);
+  }
+
+  /** Call the listeners of one phase. */
+  deliver(event: MiniEvent, capture: boolean): void {
+    for (const listener of [...(this.#listeners.get(`${event.type}:${capture}`) ?? [])]) {
+      listener(event);
+    }
+  }
+}
+
+function listenerKey(type: string, options?: boolean | { capture?: boolean }): string {
+  const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+  return `${type}:${capture}`;
+}
+
+class MiniNode extends MiniEventTarget {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: MiniDocument | null;
+  parentNode: MiniNode | null = null;
+  childNodes: MiniNode[] = [];
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDocument | null) {
+    super();
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+  }
+
+  get firstChild(): MiniNode | null {
+    return this.childNodes[0] ?? null;
+  }
+
+  get lastChild(): MiniNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+
+  get nextSibling(): MiniNode | null {
+    const siblings = this.parentNode?.childNodes ?? [];
+    return siblings[siblings.indexOf(this) + 1] ?? null;
+  }
+
+  /** True while this node hangs off the document, as in a browser. */
+  get isConnected(): boolean {
+    let node: MiniNode = this;
+    while (node.parentNode) node = node.parentNode;
+    return node.nodeType === 9;
+  }
+
+  contains(other: MiniNode | null): boolean {
+    for (let node = other; node; node = node.parentNode) {
+      if (node === this) return true;
+    }
+    return false;
+  }
+
+  appendChild<T extends MiniNode>(child: T): T {
+    return this.insertBefore(child, null);
+  }
+
+  insertBefore<T extends MiniNode>(child: T, before: MiniNode | null): T {
+    child.parentNode?.removeChild(child);
+    const at = before === null ? this.childNodes.length : this.childNodes.indexOf(before);
+    if (at < 0) throw new Error("insertBefore: the reference node is not a child");
+    this.childNodes.splice(at, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+
+  removeChild<T extends MiniNode>(child: T): T {
+    const at = this.childNodes.indexOf(child);
+    if (at < 0) throw new Error("removeChild: not a child");
+    this.childNodes.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+
+  set textContent(text: string) {
+    for (const child of [...this.childNodes]) this.removeChild(child);
+    if (text && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(text));
+  }
+}
+
+class MiniText extends MiniNode {
+  nodeValue: string;
+
+  constructor(text: string, ownerDocument: MiniDocument) {
+    super(3, "#text", ownerDocument);
+    this.nodeValue = text;
+  }
+
+  override get textContent(): string {
+    return this.nodeValue;
+  }
+
+  override set textContent(text: string) {
+    this.nodeValue = text;
+  }
+}
+
+const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+/** Elements whose `value` react-dom reads and writes as a property. */
+const VALUE_TAGS = new Set(["input", "textarea", "select", "option"]);
+
+class MiniElement extends MiniNode {
+  tagName: string;
+  namespaceURI: string;
+  style: Record<string, unknown> = {
+    setProperty(this: Record<string, unknown>, name: string, value: string) {
+      this[name] = value;
+    },
+  };
+  #attributes = new Map<string, string>();
+  // Declared for react-dom's `parentNode.onclick === null` check.
+  onclick: unknown = null;
+  // An own data property on purpose: react-dom then installs no value
+  // tracker, so a test that assigns `value` and fires `input` reaches
+  // `onChange` exactly as typing does.
+  value?: string;
+
+  constructor(tag: string, namespaceURI: string, ownerDocument: MiniDocument) {
+    super(1, namespaceURI === HTML_NAMESPACE ? tag.toUpperCase() : tag, ownerDocument);
+    this.tagName = this.nodeName;
+    this.namespaceURI = namespaceURI;
+    if (VALUE_TAGS.has(tag)) this.value = "";
+  }
+
+  setAttribute(name: string, value: unknown): void {
+    this.#attributes.set(name, String(value));
+    // An <option>'s value is its attribute; <select> reads it as a property.
+    if (name === "value" && this.nodeName === "OPTION") this.value = String(value);
+  }
+
+  setAttributeNS(_namespace: string | null, name: string, value: unknown): void {
+    this.setAttribute(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.#attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.#attributes.has(name);
+  }
+
+  removeAttribute(name: string): void {
+    this.#attributes.delete(name);
+  }
+
+  removeAttributeNS(_namespace: string | null, name: string): void {
+    this.removeAttribute(name);
+  }
+
+  /** The `data-*` attributes by their camelCase names, as in a browser. */
+  get dataset(): Record<string, string> {
+    const data: Record<string, string> = {};
+    for (const [name, value] of this.#attributes) {
+      if (!name.startsWith("data-")) continue;
+      data[name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = value;
+    }
+    return data;
+  }
+
+  /** What a <select> offers react-dom: its <option> descendants, in order. */
+  get options(): MiniElement[] {
+    return this.findAll((element) => element.nodeName === "OPTION");
+  }
+
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument?.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  /** Every descendant element `accept` takes, in document order. */
+  findAll(accept: (element: MiniElement) => boolean): MiniElement[] {
+    return descendantElements(this).filter(accept);
+  }
+
+  /** The one descendant element `accept` takes; throws on none or several. */
+  find(what: string, accept: (element: MiniElement) => boolean): MiniElement {
+    const found = this.findAll(accept);
+    if (found.length !== 1) throw new Error(`expected one ${what}, found ${found.length}`);
+    return found[0];
+  }
+}
+
+function descendantElements(root: MiniNode): MiniElement[] {
+  const found: MiniElement[] = [];
+  const walk = (node: MiniNode) => {
+    for (const child of node.childNodes) {
+      if (child instanceof MiniElement) {
+        found.push(child);
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return found;
+}
+
+/** The selectors react-dom looks its hoisted `<style>` elements up with, and
+ * no others: `tag[name]`, `tag[name="value"]`, `tag[name~="value"]`, joined by
+ * commas. Anything else throws instead of matching wrongly. */
+function selectorMatcher(selector: string): (element: MiniElement) => boolean {
+  const alternatives = selector.split(",").map((part) => {
+    const shape = /^([a-z]+)((?:\[[a-z-]+(?:~?="[^"]*")?\])*)$/.exec(part.trim());
+    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
+    const tests = [...shape[2].matchAll(/\[([a-z-]+)(?:(~?=)"([^"]*)")?\]/g)].map(
+      ([, name, operator, wanted]) =>
+        (element: MiniElement) => {
+          const value = element.getAttribute(name);
+          if (value === null) return false;
+          if (operator === undefined) return true;
+          return operator === "=" ? value === wanted : value.split(/\s+/).includes(wanted);
+        },
+    );
+    return (element: MiniElement) =>
+      element.nodeName === shape[1].toUpperCase() && tests.every((test) => test(element));
+  });
+  return (element) => alternatives.some((matches) => matches(element));
+}
+
+class MiniDocument extends MiniNode {
+  documentElement: MiniElement;
+  head: MiniElement;
+  body: MiniElement;
+  activeElement: MiniElement;
+  defaultView: MiniWindow | null = null;
+  visibilityState = "visible";
+  hidden = false;
+  // react-dom probes `"oninput" in document` to choose the native input event.
+  oninput: unknown = null;
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = this.appendChild(this.createElement("html"));
+    this.head = this.documentElement.appendChild(this.createElement("head"));
+    this.body = this.documentElement.appendChild(this.createElement("body"));
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): MiniElement {
+    return new MiniElement(tag, HTML_NAMESPACE, this);
+  }
+
+  createElementNS(namespaceURI: string, tag: string): MiniElement {
+    return new MiniElement(tag, namespaceURI, this);
+  }
+
+  createTextNode(text: string): MiniText {
+    return new MiniText(text, this);
+  }
+
+  querySelectorAll(selector: string): MiniElement[] {
+    return descendantElements(this).filter(selectorMatcher(selector));
+  }
+
+  querySelector(selector: string): MiniElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+}
+
+class MiniStorage {
+  #items = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.#items.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.#items.set(key, String(value));
+  }
+
+  removeItem(key: string): void {
+    this.#items.delete(key);
+  }
+}
+
+/** Timers that never keep the test process alive: the console polls on
+ * intervals, and a test that ends must not wait for them. */
+function unrefTimer<A extends unknown[]>(start: (...args: A) => NodeJS.Timeout) {
+  return (...args: A) => start(...args).unref();
+}
+
+class MiniWindow extends MiniEventTarget {
+  document: MiniDocument;
+  /** The event being dispatched; react-dom reads its type to rank the update. */
+  event: MiniEvent | undefined = undefined;
+  // react-dom walks into iframes with `instanceof win.HTMLIFrameElement`.
+  HTMLIFrameElement = class HTMLIFrameElement {};
+  location = { href: "http://console.test/", search: "", hash: "" };
+  history = { replaceState() {} };
+  localStorage = new MiniStorage();
+  sessionStorage = new MiniStorage();
+  setTimeout = unrefTimer(setTimeout);
+  setInterval = unrefTimer(setInterval);
+  clearTimeout = clearTimeout;
+  clearInterval = clearInterval;
+
+  constructor(document: MiniDocument) {
+    super();
+    this.document = document;
+    document.defaultView = this;
+  }
+
+  getSelection(): { toString(): string } {
+    return { toString: () => "" };
+  }
+}
+
+/** Put a fresh window and document where browser code looks for them. */
+function installMiniDom(): MiniWindow {
+  const window = new MiniWindow(new MiniDocument());
+  for (const [name, value] of Object.entries({
+    window,
+    document: window.document,
+    localStorage: window.localStorage,
+    sessionStorage: window.sessionStorage,
+  })) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  return window;
+}
+
+/** Dispatch `type` at `target` the way a browser does: down the ancestors
+ * (capture), then back up (bubble), with `window.event` set meanwhile. */
+function fire(target: MiniElement, type: string, init: Record<string, unknown> = {}): MiniEvent {
+  const window = target.ownerDocument?.defaultView;
+  if (!window) throw new Error("fire: the target has no window");
+  if (!target.isConnected) throw new Error(`fire: the ${type} target is not in the document`);
+  let stopped = false;
+  const event: MiniEvent = {
+    type,
+    target,
+    bubbles: true,
+    cancelable: true,
+    defaultPrevented: false,
+    timeStamp: performance.now(),
+    preventDefault() {
+      event.defaultPrevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+    ...init,
+  };
+  const path: MiniEventTarget[] = [];
+  for (let node: MiniNode | null = target; node; node = node.parentNode) path.push(node);
+  path.push(window);
+  window.event = event;
+  try {
+    for (const node of [...path].reverse()) {
+      if (!stopped) node.deliver(event, true);
+    }
+    for (const node of path) {
+      if (!stopped) node.deliver(event, false);
+    }
+  } finally {
+    window.event = undefined;
+  }
+  return event;
+}
+
+// ---------------------------------------------------------------------------
+// Loading the view: its `.tsx` files, and react's shipped build
+// ---------------------------------------------------------------------------
+
+// The build that ships. Set before react is first imported, below.
+process.env.NODE_ENV = "production";
+
+const ts = (await import("typescript")).default;
+const SRC = new URL("../src/", import.meta.url).href;
+
+registerHooks({
+  // The bundler's rule for `import "./x"`: the file may be x.ts or x.tsx.
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier.startsWith(".") &&
+      context.parentURL?.startsWith(SRC) &&
+      !/\.[cm]?[jt]sx?$/.test(specifier)
+    ) {
+      for (const suffix of [".ts", ".tsx"]) {
+        const url = new URL(specifier + suffix, context.parentURL);
+        if (existsSync(url)) return { url: url.href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  // node strips types by itself, but knows no JSX.
+  load(url, context, nextLoad) {
+    if (!url.startsWith(SRC) || !url.endsWith(".tsx")) return nextLoad(url, context);
+    const { outputText } = ts.transpileModule(readFileSync(new URL(url), "utf8"), {
+      fileName: fileURLToPath(url),
+      compilerOptions: {
+        jsx: ts.JsxEmit.ReactJSX,
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+      },
+    });
+    return { format: "module", source: outputText, shortCircuit: true };
+  },
+});
+
+const window = installMiniDom();
+const document = window.document;
+
+// ---------------------------------------------------------------------------
+// The terminal host: `fetch`, answered from here
+// ---------------------------------------------------------------------------
+
+const guardOfTurn = (turn: number) => `0x${turn.toString(16).padStart(16, "0")}`;
+
+function snapshotOf(address: string, turn: number): TuiSnapshot {
+  return {
+    address,
+    cols: 80,
+    rows: 24,
+    live_state: { state: "live", pid: 4242 },
+    title: "shell",
+    fidelity: {
+      fidelity: "styled_vt",
+      cursor: { row: 0, col: 0 },
+      alt_screen: false,
+      styled_lines: [`screen after ${turn} action(s)`],
+    },
+    plain_lines: [`screen after ${turn} action(s)`],
+    agent: "claude",
+    agent_status: "idle",
+    rule: null,
+    blocker_visible: false,
+    choices: [],
+    guard: guardOfTurn(turn),
+  };
+}
+
+function discoveredTerminal(address: string) {
+  return {
+    address,
+    machine: null,
+    name: `worker-${address}`,
+    origin: {
+      kind: "spawn_managed",
+      owner_session: "sess-1",
+      terminal_name: `spawn-${address}`,
+      workspace: "/repo",
+    },
+    state: { state: "live", pid: 4242 },
+    cwd: "/repo",
+    title: "shell",
+    argv: ["claude"],
+    labels: {},
+    cols: 80,
+    rows: 24,
+    agent: "claude",
+    agent_status: "idle",
+    turn: 0,
+    keep: false,
+  };
+}
+
+function answer(status: number, body: unknown, read: () => void = () => undefined) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    async json() {
+      read();
+      return body;
+    },
+    async arrayBuffer() {
+      return new ArrayBuffer(0);
+    },
+  };
+}
+
+function guardOfAction(action: TuiAction): string | undefined {
+  if (action.action === "send_keys") return action.expected_guard;
+  if (action.action === "send_text" && action.policy.kind === "only_if") {
+    return action.policy.expected_guard;
+  }
+  return undefined;
+}
+
+/** Answers that wait until the test lets them go, each for one terminal. */
+function gate() {
+  let waiting: Array<{ address: string; resolve: () => void }> = [];
+  return {
+    get waiting(): number {
+      return waiting.length;
+    },
+    /** Resolves on release; rejects as `fetch` does if the request is aborted. */
+    wait(address: string, signal: AbortSignal | null | undefined): Promise<void> {
+      return new Promise<void>((resolve, reject) => {
+        waiting.push({ address, resolve });
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    },
+    /** Let go of the answers for `address`, or of all of them. */
+    release(address?: string) {
+      const released = waiting.filter((held) => address === undefined || held.address === address);
+      waiting = waiting.filter((held) => !released.includes(held));
+      for (const held of released) held.resolve();
+    },
+  };
+}
+
+/** A terminal host with one guard per terminal. Every action a terminal takes
+ * moves its guard; a guarded action carrying any other guard gets the
+ * server's 409. The test can hold screen reloads and action answers back. */
+function terminalHost(addresses: readonly string[]) {
+  const turns = new Map(addresses.map((address) => [address, 0]));
+  const snapshots = gate();
+  const answers = gate();
+  const host = {
+    /** Every action POST that reached the host, in arrival order. */
+    actions: [] as Array<{ address: string; action: TuiAction; status: number }>,
+    /** What happened, in order: the host's own entries and the test's marks. */
+    timeline: [] as string[],
+    holdingSnapshots: false,
+    /** Screen reloads waiting for `releaseSnapshots`. */
+    get heldSnapshots(): number {
+      return snapshots.waiting;
+    },
+    /** While true, an action is taken at once and its answer is held. */
+    holdingActions: false,
+    /** Terminals whose screen answers 404 for now. */
+    gone: new Set<string>(),
+    guard: (address: string) => guardOfTurn(turns.get(address) ?? 0),
+    guardAfter: guardOfTurn,
+    conflicts: () => host.actions.filter((sent) => sent.status === 409).length,
+    /** Answer every held reload with the screen as it is now, and hold no
+     * more of them. With an address: only that terminal's held reloads, and
+     * the holding goes on. */
+    releaseSnapshots(address?: string) {
+      if (address === undefined) host.holdingSnapshots = false;
+      snapshots.release(address);
+    },
+    releaseActions() {
+      host.holdingActions = false;
+      answers.release();
+    },
+    async fetch(url: string, init: RequestInit = {}) {
+      const { pathname } = new URL(url, "http://console.test");
+      if (pathname === "/api/agents") {
+        return answer(200, { agents: addresses.map(discoveredTerminal), count: addresses.length });
+      }
+      const [, address, endpoint] = /^\/api\/agents\/([^/]+)\/([a-z]+)$/.exec(pathname) ?? [];
+      const turn = turns.get(decodeURIComponent(address ?? ""));
+      if (turn === undefined) return answer(404, { error: "no such terminal" });
+      if (endpoint === "snapshot") {
+        if (host.holdingSnapshots) {
+          await snapshots.wait(address, init.signal);
+          host.timeline.push(`reload of ${address} released`);
+        }
+        if (host.gone.has(address)) return answer(404, { error: "terminal not found" });
+        return answer(200, snapshotOf(address, turns.get(address) ?? 0), () =>
+          host.timeline.push(`snapshot of ${address} read`),
+        );
+      }
+      if (endpoint === "queue") {
+        return answer(200, { address, count: 0, queued_count: 0, items: [] });
+      }
+      if (endpoint === "action" && init.method === "POST") {
+        const action = JSON.parse(String(init.body)) as TuiAction;
+        const expected = guardOfAction(action);
+        const status = expected !== undefined && expected !== guardOfTurn(turn) ? 409 : 200;
+        host.actions.push({ address, action, status });
+        host.timeline.push(`POST ${address} ${action.action} -> ${status}`);
+        if (status === 200) turns.set(address, turn + 1);
+        if (host.holdingActions) await answers.wait(address, init.signal);
+        if (status === 409) {
+          return answer(409, {
+            error: `guard_mismatch: expected ${expected}, got ${guardOfTurn(turn)}`,
+          });
+        }
+        if (action.action === "send_text") {
+          return answer(200, { outcome_kind: "text_sent", status: "working", turn: turn + 1 });
+        }
+        if (action.action === "interrupt") {
+          return answer(200, { outcome_kind: "interrupted", outcome: "idle", key_sent: "ctrl+c" });
+        }
+        return answer(200, { outcome_kind: "keys_sent", status: "idle", turn: turn + 1 });
+      }
+      // The events stream and everything else: not part of these tests.
+      return answer(503, { error: "not served by the test host" });
+    },
+  };
+  return host;
+}
+
+type TerminalHost = ReturnType<typeof terminalHost>;
+
+// ---------------------------------------------------------------------------
+// Mounting and driving the view
+// ---------------------------------------------------------------------------
+
+const React = await import("react");
+const { createRoot } = await import("react-dom/client");
+const { AgentsConsoleView } = await import("../src/components/agents/AgentsConsoleView.tsx");
+
+/** Let React and every answered request run to a standstill. React's
+ * scheduler works in `setImmediate` turns here; promises settle in between. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 8; turn += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+/** React's scheduler gives one task 5 ms before it hands the thread back. */
+const SCHEDULER_FRAME_MS = 5;
+
+function spendSchedulerFrame(): void {
+  const until = performance.now() + 2 * SCHEDULER_FRAME_MS;
+  while (performance.now() < until) {
+    // Busy on purpose: the time has to pass inside the running task.
+  }
+}
+
+interface MountedConsole {
+  container: MiniElement;
+  /** The terminal screen Direct Keyboard captures in. */
+  viewport(): MiniElement;
+  button(label: string): MiniElement;
+  /** The sidebar's entry for one terminal; a click selects it. */
+  terminal(address: string): MiniElement;
+  field(ariaLabel: string): MiniElement;
+  click(element: MiniElement): Promise<void>;
+  /** A keydown inside the viewport. */
+  press(key: string, modifiers?: { ctrlKey?: boolean; shiftKey?: boolean }): Promise<MiniEvent>;
+  /** Replace a field's text, as typing does. */
+  type(element: MiniElement, text: string): Promise<void>;
+  /** Navigate away from the console, as a route change that is no click does
+   * (a request that came back, a timer). `inCommit` runs in the layout phase
+   * of the commit that removes the console: its DOM is gone and its layout
+   * cleanups have run, its passive cleanups have not. The commit then outlasts
+   * the scheduler's frame, as rendering the next page does, so React hands the
+   * thread back before the passive cleanups: whatever `inCommit` let loose
+   * runs in exactly that gap. */
+  leave(inCommit: () => void): Promise<void>;
+  unmount(): Promise<void>;
+}
+
+/** Render the console for `address` and wait for its first screen. */
+async function mountConsole(host: TerminalHost, address: string): Promise<MountedConsole> {
+  Object.defineProperty(globalThis, "fetch", { value: host.fetch, configurable: true, writable: true });
+  const container = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(container as unknown as Element);
+
+  // The console's passive cleanups stop its polling; the first of them marks
+  // the moment they ran.
+  const removeListener = document.removeEventListener.bind(document);
+  let cleanupMarked = false;
+  document.removeEventListener = (type, listener, options) => {
+    if (type === "visibilitychange" && !cleanupMarked) {
+      cleanupMarked = true;
+      host.timeline.push("passive cleanup");
+    }
+    removeListener(type, listener, options);
+  };
+
+  let hide: (inCommit: () => void) => void = () => undefined;
+  function Shell() {
+    const [selected, setSelected] = React.useState<string | null>(address);
+    const [leaving, setLeaving] = React.useState<{ inCommit: () => void } | null>(null);
+    hide = (inCommit) => setLeaving({ inCommit });
+    React.useLayoutEffect(() => {
+      if (!leaving) return;
+      leaving.inCommit();
+      spendSchedulerFrame();
+    }, [leaving]);
+    return leaving
+      ? null
+      : React.createElement(AgentsConsoleView, {
+          role: { kind: "operator" },
+          selectedAddress: selected,
+          onSelectAddress: setSelected,
+        });
+  }
+
+  root.render(React.createElement(Shell));
+  await settle();
+
+  const mounted: MountedConsole = {
+    container,
+    viewport: () =>
+      container.find("terminal screen", (element) => element.getAttribute("role") === "group"),
+    button: (label) =>
+      container.find(
+        `button "${label}"`,
+        (element) => element.nodeName === "BUTTON" && element.textContent.trim() === label,
+      ),
+    terminal: (name) =>
+      container.find(
+        `terminal "${name}" in the sidebar`,
+        (element) =>
+          element.nodeName === "BUTTON" &&
+          element.parentNode?.nodeName === "LI" &&
+          element.textContent.includes(`worker-${name}`),
+      ),
+    field: (ariaLabel) =>
+      container.find(
+        `field "${ariaLabel}"`,
+        (element) => element.getAttribute("aria-label") === ariaLabel,
+      ),
+    async click(element) {
+      if (element.hasAttribute("disabled")) throw new Error("click: the control is disabled");
+      fire(element, "click", { button: 0, relatedTarget: null, movementX: 0, movementY: 0 });
+      await settle();
+    },
+    async press(key, modifiers = {}) {
+      const event = fire(mounted.viewport(), "keydown", { key, ...modifiers });
+      await settle();
+      return event;
+    },
+    async type(element, text) {
+      element.value = text;
+      fire(element, "input");
+      await settle();
+    },
+    async leave(inCommit) {
+      hide(inCommit);
+      await settle();
+    },
+    async unmount() {
+      root.unmount();
+      await settle();
+      document.body.removeChild(container);
+      document.removeEventListener = removeListener;
+    },
+  };
+  return mounted;
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+const DIRECT_KEYBOARD_OFF = "直接键盘已关闭";
+const DIRECT_TUI_TAB = "直连 TUI 控制";
+const SEND_TEXT = "发送文本";
+const TEXT_DRAFT = "发送给终端的文本";
+const SEND_CHORDS = "发送按键";
+const CHORD_DRAFT = "自定义 guarded 按键序列";
+const REFRESH = "刷新";
+
+const interrupts = (host: TerminalHost) =>
+  host.actions.filter((sent) => sent.action.action === "interrupt");
+
+test("a Ctrl+C queued behind a reload reaches nobody once the console's unmount has committed", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // A key goes out; the reload of the screen it left is still on its way.
+  host.holdingSnapshots = true;
+  await view.press("a");
+  assert.deepEqual(
+    host.actions.map((sent) => sent.action),
+    [{ action: "send_keys", keys: ["a"], expected_guard: host.guardAfter(0) }],
+  );
+  assert.equal(host.heldSnapshots, 1, "the key's reload is held");
+
+  // Ctrl+C is typed ahead: it waits for that reload.
+  const ctrlC = await view.press("c", { ctrlKey: true });
+  assert.equal(ctrlC.defaultPrevented, true, "Direct Keyboard took the Ctrl+C");
+  assert.equal(host.actions.length, 1, "and holds it back until the reload lands");
+
+  // The operator leaves. The reload lands after the commit that removed the
+  // viewport and before the console's passive cleanups.
+  const viewport = view.viewport();
+  await view.leave(() => {
+    assert.equal(viewport.isConnected, false, "the commit has removed the viewport");
+    host.timeline.push("unmount committed");
+    host.releaseSnapshots();
+  });
+
+  assert.deepEqual(
+    host.timeline.slice(host.timeline.indexOf("unmount committed")),
+    ["unmount committed", "reload of t1 released", "snapshot of t1 read", "passive cleanup"],
+    "the reload was answered and read inside the window, and nothing was sent in it",
+  );
+  assert.deepEqual(interrupts(host), [], "no interrupt reaches the terminal the operator left");
+  assert.equal(host.actions.length, 1);
+  await view.unmount();
+});
+
+test("a composer chord waiting behind a reload is not sent once the console's unmount has committed", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+
+  await view.leave(() => {
+    host.timeline.push("unmount committed");
+    host.releaseSnapshots();
+  });
+
+  assert.deepEqual(
+    host.timeline.slice(host.timeline.indexOf("unmount committed")),
+    ["unmount committed", "reload of t1 released", "snapshot of t1 read", "passive cleanup"],
+    "the chord's turn came inside the window, and it was not sent",
+  );
+  assert.equal(host.actions.length, 1);
+  await view.unmount();
+});
+
+test("a composer chord waiting behind a reload is not sent once the operator has selected another terminal", async () => {
+  const host = terminalHost(["t1", "t2"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "the chord waits behind the key's reload");
+
+  // The operator selects t2, whose first screen is still on its way when
+  // t1's reload lands and the chord's turn comes: the newest screen the
+  // console holds is still t1's.
+  await view.click(view.terminal("t2"));
+  assert.equal(host.heldSnapshots, 2, "t1's reload and t2's first screen");
+  host.releaseSnapshots("t1");
+  await settle();
+  assert.equal(host.heldSnapshots, 1, "t2's screen is still held");
+  assert.deepEqual(
+    host.actions.map((sent) => sent.address),
+    ["t1"],
+    "the chord clicked for t1 reaches neither terminal",
+  );
+
+  host.releaseSnapshots();
+  await settle();
+  assert.match(view.container.textContent, /guard 0x0000000000000000/, "t2's screen is on show");
+  assert.equal(host.actions.length, 1);
+  await view.unmount();
+});
+
+test("the composer takes one action at a time while it waits behind a reload: two clicks are one send", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+  await view.type(view.field(TEXT_DRAFT), "run the tests");
+
+  host.holdingSnapshots = true;
+  await view.press("a");
+  assert.equal(view.button(SEND_TEXT).hasAttribute("disabled"), false);
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
+
+  // A second click, and a chord, while the first send still waits.
+  for (const label of [SEND_TEXT, "down"]) {
+    assert.equal(view.button(label).hasAttribute("disabled"), true, `${label} is disabled meanwhile`);
+    fire(view.button(label), "click", { button: 0 });
+  }
+  await settle();
+
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(
+    host.actions.map((sent) => [sent.action.action, sent.status]),
+    [
+      ["send_keys", 200],
+      ["send_text", 200],
+    ],
+    "the draft was submitted once, and nothing else was sent",
+  );
+  assert.equal(view.button("down").hasAttribute("disabled"), false, "the composer is free again");
+  await view.unmount();
+});
+
+test("keys typed ahead go with the terminal screen when it leaves the document under a mounted console", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // A key is out and unanswered; Ctrl+C is typed ahead behind it.
+  host.holdingActions = true;
+  await view.press("a");
+  await view.press("c", { ctrlKey: true });
+  assert.equal(host.actions.length, 1);
+
+  // A poll finds the terminal gone: the screen gives way to the notice. The
+  // console, its selection and Direct Keyboard all stay as they were.
+  const viewport = view.viewport();
+  host.gone.add("t1");
+  await view.click(view.button(REFRESH));
+  assert.equal(viewport.isConnected, false, "the terminal screen left the document");
+  assert.match(view.container.textContent, /终端 t1 已不存在或已释放/);
+
+  // The terminal is back by the time the key is answered and its reload lands.
+  host.gone.delete("t1");
+  host.releaseActions();
+  await settle();
+  assert.equal(view.viewport().isConnected, true, "the screen is shown again");
+  assert.deepEqual(interrupts(host), [], "what was typed into the screen that left is not sent");
+  assert.equal(host.actions.length, 1);
+
+  // Direct Keyboard still works on the screen that came back.
+  await view.press("b");
+  assert.deepEqual(host.actions[1], {
+    address: "t1",
+    action: { action: "send_keys", keys: ["b"], expected_guard: host.guardAfter(1) },
+    status: 200,
+  });
+  await view.unmount();
+});
+
+test("keys typed ahead survive the console re-rendering and leave as one batch on the reloaded guard", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.press("b");
+  // The console renders again while the keys wait (a draft is typed, the
+  // list is filtered): the terminal screen stays in the document throughout.
+  await view.type(view.field(TEXT_DRAFT), "a draft");
+  await view.press("Enter");
+  await view.type(view.field("筛选发现的全局终端"), "t1");
+  assert.equal(host.actions.length, 1, "b and Enter wait behind a's reload");
+
+  host.releaseSnapshots();
+  await settle();
+  assert.deepEqual(
+    host.actions.map((sent) => sent.action),
+    [
+      { action: "send_keys", keys: ["a"], expected_guard: host.guardAfter(0) },
+      { action: "send_keys", keys: ["b", "enter"], expected_guard: host.guardAfter(1) },
+    ],
+  );
+  assert.equal(host.conflicts(), 0);
+  await view.unmount();
+});
+
+test("a guarded composer chord clicked during a Direct Keyboard key's reload carries the reloaded guard", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+
+  // ArrowUp moves the terminal's guard; its reload is held, so the composer
+  // still shows the guard from before.
+  host.holdingSnapshots = true;
+  await view.press("ArrowUp");
+  assert.equal(host.guard("t1"), host.guardAfter(1));
+  assert.equal(host.heldSnapshots, 1);
+  assert.match(view.container.textContent, new RegExp(`expected_guard=${host.guardAfter(0)}`));
+
+  // The composer's Down chord is clicked meanwhile and waits its turn.
+  await view.click(view.button("down"));
+  assert.equal(host.actions.length, 1, "the chord waits behind the reload");
+
+  host.releaseSnapshots();
+  await settle();
+
+  assert.deepEqual(
+    host.actions.map((sent) => sent.action),
+    [
+      { action: "send_keys", keys: ["up"], expected_guard: host.guardAfter(0) },
+      { action: "send_keys", keys: ["down"], expected_guard: host.guardAfter(1) },
+    ],
+    "the chord is bound to the guard the reload brought",
+  );
+  assert.equal(host.conflicts(), 0, "no 409");
+  assert.equal(host.guard("t1"), host.guardAfter(2), "both keys landed");
+  await view.unmount();
+});
+
+test("a sent text clears its own draft at once and never a draft typed during the reload", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  const draft = view.field(TEXT_DRAFT);
+
+  await view.type(draft, "first prompt");
+  host.holdingSnapshots = true;
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 1);
+  assert.equal(host.actions[0].action.action, "send_text");
+  assert.equal(host.actions[0].status, 200);
+  assert.equal(host.heldSnapshots, 1, "the reload behind the send is held");
+  assert.equal(draft.value, "", "the sent draft is cleared when the terminal took it, before the reload");
+
+  await view.type(draft, "new unsent draft");
+  host.releaseSnapshots();
+  await settle();
+  assert.equal(draft.value, "new unsent draft", "the reload leaves the new draft alone");
+  assert.equal(host.actions.length, 1, "and the new draft was not sent");
+  await view.unmount();
+});
+
+test("a text edited while its send is in flight keeps the edit", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  const draft = view.field(TEXT_DRAFT);
+
+  await view.type(draft, "first prompt");
+  // The send waits on the chain behind a Direct Keyboard key's held reload.
+  await view.click(view.button(DIRECT_KEYBOARD_OFF));
+  host.holdingSnapshots = true;
+  await view.press("a");
+  await view.click(view.button(SEND_TEXT));
+  assert.equal(host.actions.length, 1, "the text waits behind the key's reload");
+  await view.type(draft, "first prompt, and more");
+
+  host.releaseSnapshots();
+  await settle();
+  assert.equal(host.actions.length, 2);
+  assert.equal(host.actions[1].status, 200);
+  assert.equal(draft.value, "first prompt, and more", "what was typed after the click is kept");
+  await view.unmount();
+});
+
+test("sent custom chords clear their own input at once and never chords typed during the reload", async () => {
+  const host = terminalHost(["t1"]);
+  const view = await mountConsole(host, "t1");
+  await view.click(view.button(DIRECT_TUI_TAB));
+  const chords = view.field(CHORD_DRAFT);
+
+  await view.type(chords, "down enter");
+  host.holdingSnapshots = true;
+  await view.click(view.button(SEND_CHORDS));
+  assert.deepEqual(host.actions, [
+    {
+      address: "t1",
+      action: { action: "send_keys", keys: ["down", "enter"], expected_guard: host.guardAfter(0) },
+      status: 200,
+    },
+  ]);
+  assert.equal(chords.value, "", "the sent chords are cleared when the terminal took them");
+
+  await view.type(chords, "up");
+  host.releaseSnapshots();
+  await settle();
+  assert.equal(chords.value, "up", "the reload leaves the new chords alone");
+  assert.equal(host.actions.length, 1);
+  await view.unmount();
+});

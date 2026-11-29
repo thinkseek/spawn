@@ -87,6 +87,7 @@ import {
   reduceSnapshot,
   resetDirectKeyQueue,
   snapshotFromState,
+  SUPPORTED_NAMED_KEYS,
   takeDirectKeyBatch,
   validateAfterKey,
   validateQueueItemId,
@@ -1961,47 +1962,378 @@ test("directKeyFromEvent turns printable keys into key chords and never into tex
   }
 });
 
-test("Direct Keyboard chords are exactly the keys spawn-core's KeyChord accepts", () => {
+// ---------------------------------------------------------------------------
+// Drift against spawn-core: the web's key chords are the ones `KeyChord::parse`
+// (crates/spawn-core/src/tui.rs) accepts. The Rust side is read out of its
+// source text: the match arms and character tests themselves, not a search for
+// a token somewhere in the file. A line the readers below do not know the
+// shape of is an error, never a silent pass.
+// ---------------------------------------------------------------------------
+
+const oneSpaced = (text: string) =>
+  text.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
+
+/** The body of the `fn` whose signature is `signature`, first found after
+ * `owner` (an `impl X {` line; "" for a free function). */
+function rustFnBody(source: string, owner: string, signature: string): string {
+  const from = source.indexOf(owner);
+  assert.ok(from >= 0, `tui.rs: ${owner} not found`);
+  const at = source.indexOf(signature, from);
+  assert.ok(at >= 0, `tui.rs: ${signature} not found`);
+  const indent = source.slice(source.lastIndexOf("\n", at) + 1, at).replace(/\S.*$/, "");
+  const open = source.indexOf("{\n", at);
+  const close = source.indexOf(`\n${indent}}`, open);
+  assert.ok(open >= 0 && close > open, `tui.rs: ${signature} has no body`);
+  return source.slice(open + 1, close);
+}
+
+/** The arms of the `match` that starts with `head`: pattern and value, each
+ * arm from its first line to the line before the next arm. */
+function rustMatchArms(body: string, head: string): Array<{ pattern: string; value: string }> {
+  const at = body.indexOf(head);
+  assert.ok(at >= 0, `tui.rs: ${head} not found`);
+  const indent = /^ */.exec(body.slice(body.lastIndexOf("\n", at) + 1))![0];
+  const close = body.indexOf(`\n${indent}}`, at);
+  assert.ok(close > at, `tui.rs: ${head} is not closed`);
+  const armIndent = `${indent}    `;
+  const arms: Array<{ pattern: string; value: string }> = [];
+  for (const line of body.slice(body.indexOf("\n", at) + 1, close).split("\n")) {
+    const first = line.startsWith(armIndent) && !/^[ }]/.test(line.slice(armIndent.length));
+    if (first) {
+      const arrow = line.indexOf(" => ");
+      assert.ok(arrow >= 0, `tui.rs: unreadable match arm: ${line.trim()}`);
+      arms.push({ pattern: line.slice(0, arrow).trim(), value: line.slice(arrow + 4).trim() });
+    } else {
+      assert.ok(arms.length > 0, `tui.rs: unreadable match line: ${line.trim()}`);
+      arms[arms.length - 1].value += ` ${line.trim()}`;
+    }
+  }
+  return arms;
+}
+
+/** `"a" | "b"` as the string literals it names; anything else is unreadable. */
+function rustStringPatterns(pattern: string): string[] {
+  assert.match(pattern, /^"[^"\\]+"(?: \| "[^"\\]+")*$/, `tui.rs: unreadable pattern: ${pattern}`);
+  return pattern.split(" | ").map((literal) => literal.slice(1, -1));
+}
+
+const RUST_CHAR = String.raw`'(?:\\.|[^'\\])'`;
+const rustChar = (literal: string) => (literal[1] === "\\" ? literal[2] : literal[1]);
+const charRange = (first: string, last: string) =>
+  Array.from({ length: last.charCodeAt(0) - first.charCodeAt(0) + 1 }, (_, i) =>
+    String.fromCharCode(first.charCodeAt(0) + i),
+  );
+
+/** The characters a Rust `bool` expression over `ch` holds for: `||` between
+ * `ch.is_ascii_lowercase()`, `ch.is_ascii_digit()` and `matches!(ch, ...)`
+ * over char literals and inclusive ranges. */
+function rustCharSet(expression: string): Set<string> {
+  const chars = new Set<string>();
+  let rest = oneSpaced(expression);
+  for (;;) {
+    const matches = new RegExp(
+      String.raw`^matches!\(ch, ((?:${RUST_CHAR}(?:\.\.=${RUST_CHAR})?(?: \| )?)+)\)`,
+    ).exec(rest);
+    let read: string;
+    if (rest.startsWith("ch.is_ascii_lowercase()")) {
+      read = "ch.is_ascii_lowercase()";
+      for (const ch of charRange("a", "z")) chars.add(ch);
+    } else if (rest.startsWith("ch.is_ascii_digit()")) {
+      read = "ch.is_ascii_digit()";
+      for (const ch of charRange("0", "9")) chars.add(ch);
+    } else if (matches) {
+      read = matches[0];
+      for (const item of matches[1].split(" | ")) {
+        const [first, last] = item.split("..=");
+        for (const ch of last ? charRange(rustChar(first), rustChar(last)) : [rustChar(first)]) {
+          chars.add(ch);
+        }
+      }
+    } else {
+      assert.fail(`tui.rs: unreadable key char test: ${rest}`);
+    }
+    rest = rest.slice(read.length);
+    if (rest === "") return chars;
+    assert.ok(rest.startsWith(" || "), `tui.rs: unreadable key char test: ${rest}`);
+    rest = rest.slice(4);
+  }
+}
+
+interface RustKeyGrammar {
+  /** `is_supported_key_char`: the single characters that are keys. */
+  keyChars: Set<string>;
+  /** `FunctionKey::from_lower_token`: token to variant. */
+  functionKeys: Map<string, string>;
+  /** `KeyCode::from_token`'s named arms: token to the key it builds. */
+  named: Map<string, string>;
+  /** `KeyChord::parse`'s modifier arms: token to the modifier it sets. */
+  modifiers: Map<string, string>;
+}
+
+const DIGIT_ARM_PATTERN = 'd if d.starts_with("digit") && d.len() == 6';
+const DIGIT_ARM_VALUE =
+  "{ let ch = d.as_bytes()[5] as char; if ch.is_ascii_digit() { Ok(Self::Char(KeyChar(ch))) } else { " +
+  'Err(format!("unsupported digit key {token:?}")) } }';
+
+function readRustKeyGrammar(tui: string): RustKeyGrammar {
+  const reads = (body: string, snippet: string) =>
+    assert.ok(oneSpaced(body).includes(snippet), `tui.rs: expected \`${snippet}\``);
+
+  const keyChars = rustCharSet(rustFnBody(tui, "", "fn is_supported_key_char(ch: char) -> bool"));
+  reads(rustFnBody(tui, "impl KeyChar {", "pub fn new(ch: char) -> Result<Self, String>"), "if is_supported_key_char(ch) { Ok(Self(ch)) }");
+
+  const functionKeys = new Map<string, string>();
+  const functionArms = rustMatchArms(
+    rustFnBody(tui, "impl FunctionKey {", "fn from_lower_token(lower: &str) -> Option<Self>"),
+    "match lower {",
+  );
+  for (const { pattern, value } of functionArms) {
+    if (pattern === "_") {
+      assert.equal(value, "None,");
+      continue;
+    }
+    const built = /^Some\(Self::(F\d+)\),$/.exec(value);
+    assert.ok(built, `tui.rs: unreadable function key arm: ${pattern} => ${value}`);
+    for (const token of rustStringPatterns(pattern)) functionKeys.set(token, `Function(${built[1]})`);
+  }
+
+  // from_token's order: one supported character, a function key, a named arm.
+  const fromToken = rustFnBody(tui, "impl KeyCode {", "fn from_token(token: &str) -> Result<Self, String>");
+  reads(fromToken, "let lower = token.to_ascii_lowercase();");
+  reads(fromToken, "if let Some(ch) = single_char && let Ok(key_char) = KeyChar::new(ch) { return Ok(Self::Char(key_char)); }");
+  reads(fromToken, "if let Some(fkey) = FunctionKey::from_lower_token(&lower) { return Ok(Self::Function(fkey)); }");
+  const named = new Map<string, string>();
+  for (const { pattern, value } of rustMatchArms(fromToken, "match lower.as_str() {")) {
+    if (pattern === "_") {
+      assert.match(value, /^Err\(/);
+    } else if (pattern === DIGIT_ARM_PATTERN) {
+      assert.equal(oneSpaced(value), DIGIT_ARM_VALUE, "tui.rs: the digitN arm changed");
+      for (const digit of charRange("0", "9")) named.set(`digit${digit}`, `Char(${digit})`);
+    } else {
+      const variant = /^Ok\(Self::([A-Za-z]+)\),$/.exec(value);
+      const char = new RegExp(String.raw`^Ok\(Self::Char\(KeyChar\((${RUST_CHAR})\)\)\),$`).exec(value);
+      assert.ok(variant || char, `tui.rs: unreadable key arm: ${pattern} => ${value}`);
+      const built = variant ? variant[1] : `Char(${rustChar(char![1])})`;
+      for (const token of rustStringPatterns(pattern)) named.set(token, built);
+    }
+  }
+
+  const parse = rustFnBody(tui, "impl KeyChord {", "pub fn parse(raw: &str) -> Result<Self, String>");
+  reads(parse, "if raw.is_empty() || raw.chars().any(char::is_whitespace) { return Err(");
+  reads(parse, "let parts: Vec<&str> = raw.split('+').collect();");
+  reads(parse, "if parts.iter().any(|part| part.is_empty()) { return Err(");
+  reads(parse, "let code = KeyCode::from_token(key_token)?;");
+  const modifiers = new Map<string, string>();
+  for (const { pattern, value } of rustMatchArms(parse, "match token.to_ascii_lowercase().as_str() {")) {
+    if (pattern === "other") {
+      assert.match(value, /^return Err\(/);
+      continue;
+    }
+    const sets = /^\{ if modifiers\.(ctrl|alt|shift) \{ return Err\(.*\); \} modifiers\.(ctrl|alt|shift) = true; \}$/.exec(value);
+    assert.ok(sets && sets[1] === sets[2], `tui.rs: unreadable modifier arm: ${pattern} => ${value}`);
+    for (const token of rustStringPatterns(pattern)) modifiers.set(token, sets[1]);
+  }
+  return { keyChars, functionKeys, named, modifiers };
+}
+
+/** What `KeyChord::parse` makes of `raw` under `grammar`: its modifiers and
+ * key, or null where it returns `Err`. */
+function rustKeyChord(grammar: RustKeyGrammar, raw: string): string | null {
+  if (raw === "" || /\s/.test(raw)) return null;
+  const parts = raw.split("+");
+  if (parts.some((part) => part === "")) return null;
+  const held = new Set<string>();
+  for (const token of parts.slice(0, -1)) {
+    const modifier = grammar.modifiers.get(token.toLowerCase());
+    if (modifier === undefined || held.has(modifier)) return null;
+    held.add(modifier);
+  }
+  const lower = parts[parts.length - 1].toLowerCase();
+  const key =
+    lower.length === 1 && grammar.keyChars.has(lower)
+      ? `Char(${lower})`
+      : (grammar.functionKeys.get(lower) ?? grammar.named.get(lower));
+  if (key === undefined) return null;
+  return [...["ctrl", "alt", "shift"].filter((modifier) => held.has(modifier)), key].join("+");
+}
+
+const DOM_NAMED_KEYS = [
+  "Enter",
+  "Tab",
+  "Backspace",
+  "Delete",
+  "Insert",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  " ",
+  ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`),
+];
+
+/** Every way the web's key chords and spawn-core's differ, given tui.rs's
+ * source; empty when they agree. An unreadable tui.rs throws. */
+function keyChordDrift(tui: string): string[] {
+  const grammar = readRustKeyGrammar(tui);
+  const drift: string[] = [];
+  const compare = (raw: string) => {
+    const web = normalizeKeyChord(raw);
+    const core = rustKeyChord(grammar, raw);
+    if ((web === null) !== (core === null)) {
+      drift.push(`${JSON.stringify(raw)}: web ${web === null ? "rejects" : "accepts"}, spawn-core ${core === null ? "rejects" : "accepts"}`);
+    } else if (web !== null && rustKeyChord(grammar, web) !== core) {
+      drift.push(`${JSON.stringify(raw)}: web sends ${JSON.stringify(web)}, a different key to spawn-core`);
+    }
+  };
+
+  // Every key token either side knows, and the near misses around them.
+  const keyTokens = new Set([
+    ...PRINTABLE_ASCII,
+    ...SUPPORTED_NAMED_KEYS.keys(),
+    ...grammar.named.keys(),
+    ...grammar.functionKeys.keys(),
+    ...Array.from({ length: 15 }, (_, i) => `f${i}`),
+    ...Array.from({ length: 11 }, (_, i) => `digit${i}`),
+    ...["digit", "digita", "TAB", "Enter", "F5", "bs", "ins", "pgdown", "menu", "ab", "é", "字"],
+  ]);
+  for (const token of keyTokens) compare(token);
+
+  // Every modifier token either side knows, alone, doubled and combined.
+  const modifierTokens = new Set([
+    ...grammar.modifiers.keys(),
+    ...["ctrl", "control", "alt", "meta", "opt", "shift", "cmd", "super", "ctl", "Ctrl", "SHIFT"],
+  ]);
+  for (const key of ["c", "9", "tab", "f12", "\\", "!"]) {
+    for (const first of modifierTokens) {
+      compare(`${first}+${key}`);
+      for (const second of modifierTokens) compare(`${first}+${second}+${key}`);
+    }
+    compare(`ctrl+alt+shift+${key}`);
+    compare(`shift+alt+ctrl+${key}`);
+  }
+  for (const raw of ["", " ", "+", "a b", "ctrl+", "+c", "ctrl++c", "ctrl+ c", "c\n"]) compare(raw);
+
+  // What Direct Keyboard emits is a chord spawn-core takes; a printable key it
+  // refuses is one spawn-core has no chord for.
+  for (const key of [...PRINTABLE_ASCII, ...DOM_NAMED_KEYS]) {
+    for (const ctrlKey of [false, true]) {
+      const decision = directKeyFromEvent({ key, ctrlKey });
+      const label = `${ctrlKey ? "Ctrl+" : ""}${JSON.stringify(key)}`;
+      if (decision?.kind === "send_key" && rustKeyChord(grammar, decision.key) === null) {
+        drift.push(`Direct Keyboard sends ${JSON.stringify(decision.key)} for ${label}; spawn-core rejects it`);
+      }
+      if (decision?.kind === "unsupported" && rustKeyChord(grammar, key) !== null) {
+        drift.push(`Direct Keyboard refuses ${label}; spawn-core accepts it`);
+      }
+    }
+  }
+  return drift;
+}
+
+test("the web's key chords are exactly the ones spawn-core's KeyChord::parse accepts", () => {
   const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
 
   // SendText pastes and submits; that is why Direct Keyboard has no text input.
   assert.match(tui, /\/\/\/ Submit pasted text \+ Enter, governed strictly by \[`SendPolicy`\]\.\s+SendText \{/);
 
-  const body = /fn is_supported_key_char\(ch: char\) -> bool \{([\s\S]*?)\n\}/.exec(tui);
-  assert.ok(body, "is_supported_key_char located");
-  assert.ok(body[1].includes("ch.is_ascii_lowercase()") && body[1].includes("ch.is_ascii_digit()"));
-  const rustPunctuation = Array.from(body[1].matchAll(/'(\\.|[^'\\])'/g), (m) =>
-    m[1].startsWith("\\") ? m[1].slice(1) : m[1],
-  ).sort();
-  const webPunctuation = PRINTABLE_ASCII.filter((ch) => {
-    const decision = directKeyFromEvent({ key: ch });
-    return decision?.kind === "send_key" && !/^[A-Za-z0-9 ]$/.test(ch);
-  }).sort();
-  assert.deepEqual(webPunctuation, rustPunctuation);
+  assert.deepEqual(keyChordDrift(tui), []);
 
-  // Every named token Direct Keyboard emits is a `KeyCode::from_token` arm.
-  for (const token of [
-    "enter",
-    "tab",
-    "backspace",
-    "space",
-    "delete",
-    "insert",
-    "home",
-    "end",
-    "pageup",
-    "pagedown",
-    "up",
-    "down",
-    "left",
-    "right",
-    "backslash",
-  ]) {
-    assert.ok(tui.includes(`"${token}"`), token);
+  // What was read is what the parser holds today, not an empty table.
+  const grammar = readRustKeyGrammar(tui);
+  assert.deepEqual(
+    [...grammar.keyChars].sort(),
+    [...charRange("a", "z"), ...charRange("0", "9"), ..."`\\[],=-.';/"].sort(),
+  );
+  assert.deepEqual([...grammar.functionKeys.keys()], Array.from({ length: 12 }, (_, i) => `f${i + 1}`));
+  assert.equal(grammar.named.get("tab"), "Tab");
+  assert.equal(grammar.named.get("pgdn"), "PageDown");
+  assert.equal(grammar.named.get("backslash"), "Char(\\)");
+  assert.equal(grammar.named.get("digit9"), "Char(9)");
+  assert.deepEqual([...grammar.modifiers], [
+    ["ctrl", "ctrl"],
+    ["control", "ctrl"],
+    ["alt", "alt"],
+    ["meta", "alt"],
+    ["opt", "alt"],
+    ["shift", "shift"],
+  ]);
+});
+
+test("the key chord drift check fails when spawn-core's parser moves", () => {
+  const tui = readFileSync(new URL("../../crates/spawn-core/src/tui.rs", import.meta.url), "utf8");
+  /** tui.rs with one edit, as a parser change would leave it. */
+  const edited = (from: string, to: string) => {
+    assert.equal(tui.split(from).length, 2, `tui.rs holds ${JSON.stringify(from)} exactly once`);
+    return tui.replace(from, to);
+  };
+  /** The drift lines of an edited tui.rs, or the reader's refusal to read it. */
+  const driftOf = (source: string): string[] => {
+    try {
+      return keyChordDrift(source);
+    } catch (cause) {
+      return [`unreadable: ${(cause as Error).message}`];
+    }
+  };
+  const TAB_ARM = '            "tab" => Ok(Self::Tab),\n';
+  const DIGIT_TEST = "        || ch.is_ascii_digit()\n";
+
+  // The parser loses `tab`, by removal or by a renamed token. The word still
+  // stands elsewhere in the file (`push_herdr_name`); only the arm counts.
+  for (const source of [edited(TAB_ARM, ""), edited(TAB_ARM, '            "tabulator" => Ok(Self::Tab),\n')]) {
+    assert.ok(source.includes('"tab"'), "the token is still somewhere in the file");
+    const drift = driftOf(source);
+    assert.ok(drift.includes('"tab": web accepts, spawn-core rejects'), drift.join("\n"));
+    assert.ok(drift.includes('Direct Keyboard sends "tab" for "Tab"; spawn-core rejects it'), drift.join("\n"));
   }
-  for (let n = 1; n <= 12; n += 1) {
-    assert.ok(tui.includes(`"f${n}" => Some(Self::F${n})`), `f${n}`);
-  }
+
+  // The parser stops taking `9`: by a narrower range, or by a test of a shape
+  // the reader does not know (refused, not waved through).
+  const narrowed = driftOf(edited(DIGIT_TEST, "        || matches!(ch, '0'..='8')\n"));
+  assert.ok(narrowed.includes('"9": web accepts, spawn-core rejects'), narrowed.join("\n"));
+  assert.ok(narrowed.includes('Direct Keyboard sends "9" for "9"; spawn-core rejects it'), narrowed.join("\n"));
+  assert.ok(!narrowed.some((line) => line.startsWith('"8"')), "and 8 is still a key");
+  assert.match(
+    driftOf(edited(DIGIT_TEST, "        || (ch.is_ascii_digit() && ch != '9')\n")).join("\n"),
+    /^unreadable: tui\.rs: unreadable key char test/,
+  );
+
+  // The same for a letter range, a function key, an alias and a modifier.
+  assert.ok(
+    driftOf(edited("    ch.is_ascii_lowercase()\n", "    matches!(ch, 'a'..='y')\n")).includes(
+      '"z": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('            "f12" => Some(Self::F12),\n', "")).includes(
+      '"f12": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('"pagedown" | "pgdn" => Ok(Self::PageDown),', '"pagedown" => Ok(Self::PageDown),')).includes(
+      '"pgdn": web accepts, spawn-core rejects',
+    ),
+  );
+  assert.ok(
+    driftOf(edited('"alt" | "meta" | "opt" => {', '"alt" | "meta" => {')).includes(
+      '"opt+c": web accepts, spawn-core rejects',
+    ),
+  );
+  // A key spawn-core gains is drift too: the web would refuse a key that works.
+  assert.ok(
+    driftOf(edited(TAB_ARM, `${TAB_ARM}            "menu" => Ok(Self::Menu),\n`)).includes(
+      '"menu": web rejects, spawn-core accepts',
+    ),
+  );
+  // An alias that starts naming another key.
+  assert.ok(
+    driftOf(edited('"delete" | "del" => Ok(Self::Delete),', '"delete" => Ok(Self::Delete),\n            "del" => Ok(Self::Insert),')).includes(
+      '"del": web sends "delete", a different key to spawn-core',
+    ),
+  );
 });
 
 function capsFor(snapshot: TuiSnapshot, role: SessionRole = { kind: "operator" }): ActionCapabilities {
@@ -2352,8 +2684,13 @@ function directKeyHarness(
       void ports.serialized(() => gate.promise);
       return gate.release;
     },
+    /** A composer action that was built at the click. */
     composer(address: string, action: TuiAction): Promise<boolean> {
-      return dispatchSerializedAction(ports, address, action);
+      return dispatchSerializedAction(ports, address, () => action);
+    },
+    /** A composer action as the view sends it: bound at its turn. */
+    dispatch(address: string, bind: () => TuiAction | null, taken?: () => void): Promise<boolean> {
+      return dispatchSerializedAction(ports, address, bind, taken);
     },
     drain(): Promise<void> {
       return drainDirectKeyQueue({
@@ -2684,6 +3021,73 @@ test("keys queued behind a composer action bind to the guard that action left, i
   assert.equal(polled.latest?.snapshot.guard, polled.guardAfter(2));
 });
 
+test("a composer action is bound when its turn on the chain comes, and releases its draft when it is taken", async () => {
+  // The reviewer's case: a Direct Keyboard key has moved the guard and its
+  // reload is still out when the composer's chord is clicked.
+  let reloads = 0;
+  const h = directKeyHarness({
+    onRefresh() {
+      reloads += 1;
+    },
+  });
+  const guardAtClick = h.guardOf("t1");
+  const boundAt: string[] = [];
+  const bindToLatest = (keys: string[]) => () => {
+    const built = buildSendKeysAction({
+      keys,
+      useGuard: true,
+      capabilities: capabilitiesOfLatestSnapshot({ kind: "operator" }, false, h.latest, "t1"),
+    });
+    assert.ok(built.ok);
+    boundAt.push(h.log.join(" | "));
+    return built.action;
+  };
+  h.type("t1", namedKey("up"));
+  const drain = h.drain();
+  const release = h.hold();
+  const chord = h.dispatch("t1", bindToLatest(["down"]));
+  await tick();
+  await tick();
+  assert.deepEqual(boundAt, [], "not bound at the click");
+  release();
+  assert.equal(await chord, true);
+  await drain;
+  assert.deepEqual(boundAt, ["post t1 send_keys | refresh t1"], "bound after the key and its reload");
+  assert.deepEqual(h.posts.map((sent) => sent.action), [
+    { action: "send_keys", keys: ["up"], expected_guard: guardAtClick },
+    { action: "send_keys", keys: ["down"], expected_guard: h.guardAfter(1) },
+  ]);
+  assert.equal(h.conflicts, 0, "no 409");
+  assert.equal(reloads, 2);
+
+  // An action that is no longer wanted when its turn comes: nothing is sent,
+  // nothing is reloaded, and the next link is not held up.
+  const dropped = directKeyHarness();
+  const releaseDropped = dropped.hold();
+  const unwanted = dropped.dispatch("t1", () => null);
+  const next = dropped.composer("t1", { action: "interrupt", timeout_ms: 5_000 });
+  releaseDropped();
+  assert.equal(await unwanted, false);
+  assert.equal(await next, true);
+  assert.deepEqual(dropped.log, ["post t1 interrupt", "refresh t1"]);
+
+  // `taken` runs once the terminal has taken the action, before its reload,
+  // and never for an action the terminal refused or that was not sent.
+  const order = directKeyHarness();
+  const events: string[] = [];
+  const taken = (name: string) => () => events.push(`${name} taken after: ${order.log.join(" | ")}`);
+  assert.equal(
+    await order.dispatch("t1", () => ({ action: "wait_settled", timeout_ms: 5_000 }), taken("first")),
+    true,
+  );
+  assert.deepEqual(events, ["first taken after: post t1 wait_settled"]);
+  assert.deepEqual(order.log, ["post t1 wait_settled", "refresh t1"]);
+  const stale = { action: "send_keys", keys: ["down"], expected_guard: order.guardAfter(7) } as const;
+  assert.equal(await order.dispatch("t1", () => stale, taken("refused")), false);
+  assert.equal(await order.dispatch("t1", () => null, taken("unsent")), false);
+  assert.equal(events.length, 1);
+});
+
 test("isStaleSnapshotFetch orders snapshot answers by when their fetch started", () => {
   const held: LatestSnapshot = { address: "t1", snapshot: styledSnapshotFixture("t1"), seq: 5 };
   assert.equal(isStaleSnapshotFetch(null, "t1", 1), false);
@@ -2913,16 +3317,34 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     view,
     /\(\) => \(\{ serialized, post: postAction, refresh: refreshAfterAction \}\)/,
   );
-  assert.match(view, /dispatchSerializedAction\(actionPorts, targetAddress, action\)\.catch\(/);
+  assert.match(view, /dispatchSerializedAction\(\s*actionPorts,\s*targetAddress,\s*\(\) => \{/);
   assert.match(view, /drainDirectKeyQueue\(\{\s*\.\.\.actionPorts,/);
   assert.ok(!view.includes("actionTailRef"), "no second, private chain");
 
-  // A batch is wanted only while the view is mounted, Direct Keyboard is on
-  // and its terminal is still the selected one.
+  // A batch is wanted only while the view is committed, Direct Keyboard is
+  // on, the terminal screen is in the document and its terminal is still the
+  // selected one.
   assert.match(
     view,
-    /captureTarget: \(\) =>\s*mountedRef\.current && directKeyboardRef\.current\s*\? selectedRef\.current\s*: null,/,
+    /captureTarget: \(\) =>\s*mountedRef\.current &&\s*directKeyboardRef\.current &&\s*viewportRef\.current\?\.isConnected\s*\? selectedRef\.current\s*: null,/,
   );
+  // Each of those is taken back in the commit that ends it, never in a passive
+  // cleanup after it: the mounted flag and the queue in layout cleanups, the
+  // screen element by its ref (test/agentsConsoleRendered.test.ts runs it).
+  assert.match(
+    view,
+    /useLayoutEffect\(\(\) => \{\s*mountedRef\.current = true;\s*return \(\) => \{\s*mountedRef\.current = false;\s*\};\s*\}, \[\]\);/,
+  );
+  assert.match(
+    view,
+    /useLayoutEffect\(\s*\(\) => \(\) => \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);\s*\},\s*\[selectedAddress, directKeyboard\],\s*\);/,
+  );
+  assert.match(
+    view,
+    /const attachViewport = useCallback\(\(node: HTMLDivElement \| null\) => \{\s*viewportRef\.current = node;\s*if \(node === null\) \{\s*directKeysRef\.current = resetDirectKeyQueue\(directKeysRef\.current\);/,
+  );
+  assert.match(view, /viewportRef=\{attachViewport\}/);
+  assert.match(panel, /ref=\{attachViewport\}\s*role="group"/);
   // It binds to the newest snapshot, written the moment a reload lands.
   assert.match(view, /latestSnapshotRef\.current = \{ address, snapshot: res\.data, seq \};/);
   assert.match(view, /capabilitiesOfLatestSnapshot\(\s*liveContextRef\.current\.role,/);
