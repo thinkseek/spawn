@@ -51,7 +51,6 @@ mod gc;
 mod gc_fence;
 mod git_oid;
 mod journal;
-mod legacy;
 mod manifest;
 mod merkle;
 mod store;
@@ -84,7 +83,6 @@ pub use git_oid::{
     project_blob_oid, project_snapshot_oid, project_tree_oid,
 };
 pub use journal::{JournalEntry, RefJournal};
-pub use legacy::AdoptReport;
 pub use manifest::{KEEP_SNAPSHOTS, KeepReport, Manifest, ManifestEntry, PROV_PIN_OWNER};
 pub use merkle::{
     Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,

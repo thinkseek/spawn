@@ -589,13 +589,12 @@ test("HealthStrip renders WorkspaceBreakdownSection and SharedBuildCacheRow from
 });
 
 test("workspace_backend normalizes string or object payloads and omits absent/invalid values cleanly", () => {
-  assert.equal(normalizeWorkspaceBackend("d6-shadow"), "d6-shadow");
+  assert.equal(normalizeWorkspaceBackend("d6"), "d6");
   assert.equal(normalizeWorkspaceBackend(" d6 "), "d6");
-  assert.equal(normalizeWorkspaceBackend("git"), "git");
-  assert.equal(normalizeWorkspaceBackend({ active: "d6-shadow", configured: "auto", root: "git" }), "d6-shadow");
-  assert.equal(normalizeWorkspaceBackend({ active: null, root: "git", configured: "auto" }), "git");
+  assert.equal(normalizeWorkspaceBackend({ active: "d6", configured: "d6", root: "d6" }), "d6");
+  assert.equal(normalizeWorkspaceBackend({ active: null, root: "d6", configured: "d6" }), "d6");
   assert.equal(normalizeWorkspaceBackend({ active: null, root: null, configured: "d6" }), "d6");
-  assert.equal(normalizeWorkspaceBackend({ name: "cow" }), "cow");
+  assert.equal(normalizeWorkspaceBackend({ name: "d6" }), "d6");
 
   for (const missing of [null, undefined, "", "   ", 42, false, [], {}, { active: null }, { error: "mismatch" }]) {
     assert.equal(normalizeWorkspaceBackend(missing), null);
@@ -603,36 +602,24 @@ test("workspace_backend normalizes string or object payloads and omits absent/in
   }
 });
 
-test("workspaceBackendView formats known and custom backends and accepts health-shaped objects", () => {
-  assert.deepEqual(workspaceBackendView("d6-shadow"), {
-    backend: "d6-shadow",
-    label: "d6-shadow",
-    title: "Workspace backend: d6-shadow (D6 shadow mode)",
-    tone: "accent",
-  });
+test("workspaceBackendView formats d6 and custom backends and accepts health-shaped objects", () => {
   assert.deepEqual(workspaceBackendView("d6"), {
     backend: "d6",
     label: "d6",
     title: "Workspace backend: d6",
     tone: "accent",
   });
-  assert.deepEqual(workspaceBackendView("git"), {
-    backend: "git",
-    label: "git",
-    title: "Workspace backend: git",
-    tone: "neutral",
+  assert.deepEqual(workspaceBackendView({ workspace_backend: "d6" }), {
+    backend: "d6",
+    label: "d6",
+    title: "Workspace backend: d6",
+    tone: "accent",
   });
-  assert.deepEqual(workspaceBackendView("overlay"), {
-    backend: "overlay",
-    label: "overlay",
-    title: "Workspace backend: overlay (experimental)",
-    tone: "warning",
-  });
-  assert.deepEqual(workspaceBackendView({ workspace_backend: "cow" }), {
-    backend: "cow",
-    label: "cow",
-    title: "Workspace backend: cow (copy-on-write)",
-    tone: "neutral",
+  assert.deepEqual(workspaceBackendView({ workspace_backend: { active: "d6", configured: "d6", root: "d6" } }), {
+    backend: "d6",
+    label: "d6",
+    title: "Workspace backend: d6",
+    tone: "accent",
   });
   assert.deepEqual(workspaceBackendView("custom-fs"), {
     backend: "custom-fs",

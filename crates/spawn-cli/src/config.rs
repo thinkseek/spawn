@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use spawn_postgres::{ConnectOptions, LibpqDefaults, PostgresStore};
 
 pub(crate) use crate::config_file::SecretString;
-pub(crate) use crate::workspace_backend::WorkspaceBackend;
+pub(crate) use spawn_host::WorkspaceBackend;
 
 /// Process exit status (`EX_CONFIG` in `<sysexits.h>`) when a Keep-delivered
 /// `$CREDENTIALS_DIRECTORY/<id>` credential file is unreadable, empty, malformed,
@@ -553,22 +553,22 @@ pub(crate) fn loop_interval() -> std::time::Duration {
     )
 }
 
-/// The backend `value` (`SPAWN_WORKSPACE_BACKEND`) names: git when it is
-/// unset or empty; anything else unrecognized (including retired `cow`,
-/// `overlay`, `d6-shadow`) is refused, never read as git.
+/// The backend `value` (`SPAWN_WORKSPACE_BACKEND`) names: `d6` when unset or empty;
+/// any retired or unknown value fails closed via [`spawn_host::WorkspaceBackend::parse_strict`].
 pub(crate) fn workspace_backend(value: Option<&str>) -> Result<WorkspaceBackend, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(WorkspaceBackend::Named(spawn_host::WorkspaceBackend::Git)),
-        Some(retired @ ("cow" | "overlay" | "d6-shadow")) => Err(format!(
+    let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(WorkspaceBackend::D6);
+    };
+    match spawn_host::WorkspaceBackend::parse_strict(trimmed) {
+        Ok(spawn_host::WorkspaceBackend::D6) => Ok(WorkspaceBackend::D6),
+        Err(spawn_host::BackendNameError::Retired(retired)) => Err(format!(
             "SPAWN_WORKSPACE_BACKEND={retired:?} names retired workspace backend \
-             {retired} (removed in S3a; see docs/upgrading.md): use git (the default), d6 or auto"
+             {retired}: only d6 (the default) is supported"
         )),
-        Some(name) => WorkspaceBackend::parse(name).ok_or_else(|| {
-            format!(
-                "SPAWN_WORKSPACE_BACKEND={name:?} names no workspace backend: use git (the \
-                 default), d6 or auto"
-            )
-        }),
+        Err(spawn_host::BackendNameError::Unsupported(name)) => Err(format!(
+            "SPAWN_WORKSPACE_BACKEND={name:?} names no workspace backend: only d6 (the \
+             default) is supported"
+        )),
     }
 }
 
@@ -657,9 +657,8 @@ impl D6RuntimeConfig {
 /// How existing-root markers are inspected (in production via [`spawn_host::root_backend`],
 /// or stubbed in unit tests).
 pub(crate) struct Probes<'a> {
-    /// The backend the root already is ([`spawn_host::root_backend`]: its
-    /// marker, else what it holds), read and never written. Asked only for
-    /// `auto`, which follows it.
+    /// Read the root marker/directory state ([`spawn_host::root_backend`])
+    /// fail-closed before accepting a pure-D6 root.
     pub(crate) marked:
         &'a dyn Fn(&std::path::Path) -> Result<Option<spawn_host::WorkspaceBackend>, String>,
 }
@@ -674,16 +673,14 @@ impl Probes<'static> {
     }
 }
 
-/// The backend the workspaces under one root run on, chosen once: every
-/// store of the process (the default repository's, every mission's, the
-/// one-shot stores of a merge or a set-aside) is that backend, and the root
-/// is claimed for it ([`spawn_host::claim_root`]), so no two backends ever
-/// share a root, whatever process asks.
+/// The backend the workspaces under one root run on ([`WorkspaceBackend::D6`]):
+/// every store of the process is pure D6, and the root is claimed for D6
+/// ([`spawn_host::claim_root`]), refusing legacy markers/directories fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceSettings {
-    /// `SPAWN_WORKSPACE_BACKEND` as given (`git` when unset).
+    /// `SPAWN_WORKSPACE_BACKEND` as given (`d6` when unset or `"d6"`).
     pub(crate) configured: WorkspaceBackend,
-    /// The active concrete host workspace backend (`Git` or `D6`).
+    /// The active concrete host workspace backend (`D6`).
     pub(crate) active: spawn_host::WorkspaceBackend,
     /// D6 runtime configuration (`SPAWN_D6_*`).
     pub(crate) d6: D6RuntimeConfig,
@@ -692,26 +689,17 @@ pub(crate) struct WorkspaceSettings {
 }
 
 impl WorkspaceSettings {
-    /// Resolve `configured` under `root`. `auto` follows the backend the
-    /// root already holds ([`spawn_host::root_backend`]: its marker, else an
-    /// unclaimed root with workspaces stays `git`); on a clean root with no
-    /// backend marker yet, [`spawn_host::WorkspaceBackend::auto`] selects `Git`.
+    /// Resolve `configured` under `root`, probing `root` fail-closed for retired backends.
     pub(crate) fn resolve(
         configured: WorkspaceBackend,
         root: &std::path::Path,
         probes: &Probes<'_>,
         max_file_bytes: u64,
     ) -> Result<Self, String> {
-        let active = match configured {
-            WorkspaceBackend::Named(host) => host,
-            WorkspaceBackend::Auto => match (probes.marked)(root)? {
-                Some(there) => there,
-                None => spawn_host::WorkspaceBackend::auto(root),
-            },
-        };
+        let _ = (probes.marked)(root)?;
         Ok(Self {
             configured,
-            active,
+            active: configured,
             d6: D6RuntimeConfig::default(),
             max_file_bytes,
         })
@@ -726,9 +714,8 @@ impl WorkspaceSettings {
 
     /// The settings the environment gives for `root`
     /// (`SPAWN_WORKSPACE_BACKEND`, `SPAWN_D6_*`), resolved on the host and
-    /// the root claimed for the backend ([`spawn_host::claim_root`]: a root
-    /// another incompatible backend runs on is refused), once per root and
-    /// process. For a process that runs workspaces only: it writes under the root.
+    /// the root claimed for `d6` ([`spawn_host::claim_root`]), once per root and
+    /// process.
     pub(crate) fn from_env(root: &std::path::Path) -> Result<Self, String> {
         static RESOLVED: std::sync::OnceLock<
             std::sync::Mutex<HashMap<PathBuf, Result<WorkspaceSettings, String>>>,
@@ -745,38 +732,23 @@ impl WorkspaceSettings {
             .or_insert_with(|| {
                 let settings =
                     Self::resolve(configured, root, &Probes::host(), max_file_bytes)?.with_d6(d6);
-                if let Some(existing) = spawn_host::root_backend(root).map_err(|error| {
-                    format!("read workspace backend under {}: {error}", root.display())
-                })? && !spawn_host::workspace::backends_compatible(existing, settings.active)
-                {
-                    return Err(format!(
-                        "workspace root {} is claimed by {} backend, refusing {}",
-                        root.display(),
-                        existing.name(),
-                        settings.active.name()
-                    ));
-                }
-                if settings.active == spawn_host::WorkspaceBackend::D6 {
-                    let cas_dir = settings.d6.effective_cas_dir(root);
-                    spawn_host::CasMerkleStore::open(cas_dir.clone()).map_err(|error| {
-                        format!("open D6 CAS store at {}: {error}", cas_dir.display())
-                    })?;
-                }
+                let cas_dir = settings.d6.effective_cas_dir(root);
+                spawn_host::CasMerkleStore::open(cas_dir.clone()).map_err(|error| {
+                    format!("open D6 CAS store at {}: {error}", cas_dir.display())
+                })?;
                 settings.claim(root)?;
                 Ok(settings)
             })
             .clone()
     }
 
-    /// Claim `root` for this backend ([`spawn_host::claim_root`]).
+    /// Claim `root` for `d6` ([`spawn_host::claim_root`]).
     pub(crate) fn claim(&self, root: &std::path::Path) -> Result<(), String> {
         spawn_host::claim_root(root, self.active)
     }
 
     /// What `spawn mission show` says of the backend of `root`, read and
-    /// never written: no root is made. The backend is the one the root's
-    /// marker names ([`spawn_host::root_backend`]) or the one asked for by
-    /// name; `auto` on a root no loop claimed yet is undecided (`active: null`).
+    /// never written: no root is made.
     pub(crate) fn peek(root: &std::path::Path) -> serde_json::Value {
         if let Err(error) = D6RuntimeConfig::from_env() {
             return serde_json::json!({ "error": error });
@@ -798,89 +770,65 @@ impl WorkspaceSettings {
                 return serde_json::json!({ "error": error });
             }
         };
-        let named = configured.to_host();
-        if let (Some(named), Some(marked)) = (named, marked)
-            && !spawn_host::workspace::backends_compatible(marked, named)
-        {
-            return serde_json::json!({
-                "error": format!(
-                    "SPAWN_WORKSPACE_BACKEND={} but the root is the {} backend's: spawn loop \
-                     refuses to start",
-                    named.name(),
-                    marked.name()
-                ),
-                "root": marked.name(),
-            });
-        }
-        let active = named.or(marked);
         serde_json::json!({
             "configured": configured.name(),
-            "active": active.map(spawn_host::WorkspaceBackend::name),
+            "active": spawn_host::WorkspaceBackend::D6.name(),
             "root": marked.map(spawn_host::WorkspaceBackend::name),
         })
+    }
+
+    fn open_cas_store(
+        &self,
+        root: &std::path::Path,
+    ) -> Result<std::sync::Arc<spawn_host::CasMerkleStore>, String> {
+        let cas_dir = self.d6.effective_cas_dir(root);
+        let cas = spawn_host::CasMerkleStore::open(&cas_dir)
+            .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?;
+        Ok(std::sync::Arc::new(cas))
     }
 
     fn build_d6_store(
         &self,
         repo: &std::path::Path,
         root: &std::path::Path,
+        cas: std::sync::Arc<spawn_host::CasMerkleStore>,
         ledger: spawn_host::workspace::DynRefLedger,
-    ) -> Result<spawn_host::LocalWorkspaceStore, String> {
-        let cas_dir = self.d6.effective_cas_dir(root);
-        let cas = std::sync::Arc::new(
-            spawn_host::CasMerkleStore::open(&cas_dir)
-                .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?,
-        );
+    ) -> spawn_host::LocalWorkspaceStore {
         let mut opts = spawn_host::workspace::D6StoreOptions::new(cas, ledger, self.max_file_bytes);
         if let Some(policy) = self.d6.l1_policy() {
             opts = opts.with_l1_policy(policy);
         }
-        Ok(spawn_host::LocalWorkspaceStore::d6(
-            repo.to_string_lossy().into_owned(),
-            root,
-            opts,
-        ))
+        spawn_host::LocalWorkspaceStore::d6(repo.to_string_lossy().into_owned(), root, opts)
     }
 
-    /// Construct a store bound directly to `pg` for the D6 backend.
+    /// Construct a store bound directly to `pg` for the D6 backend, automatically
+    /// binding `<cas_root>/.gc-fence` on fresh roots and checking sequence alignment.
     pub(crate) fn store_with_pg(
         &self,
         repo: &std::path::Path,
         root: &std::path::Path,
         pg: std::sync::Arc<PostgresStore>,
     ) -> Result<spawn_host::LocalWorkspaceStore, String> {
-        match self.active {
-            spawn_host::WorkspaceBackend::D6 => {
-                let ledger: spawn_host::workspace::DynRefLedger =
-                    std::sync::Arc::new(crate::sources::PostgresRefLedger::new(pg));
-                self.build_d6_store(repo, root, ledger)
-            }
-            spawn_host::WorkspaceBackend::Git => Ok(spawn_host::LocalWorkspaceStore::git(
-                repo,
-                root,
-                self.max_file_bytes,
-            )),
-        }
+        let cas = self.open_cas_store(root)?;
+        crate::storage::ensure_store_gc_fence_bound(&cas, &pg)?;
+        let ledger: spawn_host::workspace::DynRefLedger =
+            std::sync::Arc::new(crate::sources::PostgresRefLedger::new(pg));
+        Ok(self.build_d6_store(repo, root, cas, ledger))
     }
 
-    /// The store of this backend over the bare repository `repo`,
-    /// workspaces under `root`.
+    /// The D6 store for `repo`, workspaces under `root`.
     pub(crate) fn store(
         &self,
         repo: &std::path::Path,
         root: &std::path::Path,
     ) -> spawn_host::LocalWorkspaceStore {
-        match self.active {
-            spawn_host::WorkspaceBackend::D6 => {
-                let ledger: spawn_host::workspace::DynRefLedger =
-                    std::sync::Arc::new(crate::sources::LazyPgRefLedger::new());
-                self.build_d6_store(repo, root, ledger)
-                    .unwrap_or_else(|error| panic!("{error}"))
-            }
-            spawn_host::WorkspaceBackend::Git => {
-                spawn_host::LocalWorkspaceStore::git(repo, root, self.max_file_bytes)
-            }
-        }
+        let cas = self
+            .open_cas_store(root)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let ledger: spawn_host::workspace::DynRefLedger = std::sync::Arc::new(
+            crate::sources::LazyPgRefLedger::new_for_cas(std::sync::Arc::clone(&cas)),
+        );
+        self.build_d6_store(repo, root, cas, ledger)
     }
 
     /// Builds this backend's store for any repository, workspaces under
@@ -891,7 +839,7 @@ impl WorkspaceSettings {
         std::sync::Arc::new(move |repo: &std::path::Path| settings.store(repo, &root))
     }
 
-    /// The mission store over `repo` and `root` with this backend, for a
+    /// The D6 mission store over `repo` and `root`, for a
     /// one-shot change (a merge of main, a set-aside:
     /// [`crate::sources::MissionWorkspaces::one_shot`]).
     pub(crate) fn one_shot(
@@ -900,13 +848,10 @@ impl WorkspaceSettings {
         root: &std::path::Path,
         store: std::sync::Arc<PostgresStore>,
     ) -> crate::sources::MissionWorkspaces {
-        let default = match self.active {
-            spawn_host::WorkspaceBackend::D6 => self
-                .store_with_pg(repo, root, std::sync::Arc::clone(&store))
-                .unwrap_or_else(|error| panic!("{error}")),
-            spawn_host::WorkspaceBackend::Git => self.store(repo, root),
-        };
-        crate::sources::MissionWorkspaces::one_shot(default, root, store, self.factory(root))
+        let default = self
+            .store_with_pg(repo, root, std::sync::Arc::clone(&store))
+            .unwrap_or_else(|error| panic!("{error}"));
+        crate::sources::MissionWorkspaces::one_shot(&default, root, store, self.factory(root))
     }
 
     /// The line `spawn loop` says at start.
@@ -917,11 +862,6 @@ impl WorkspaceSettings {
             root.display(),
             self.configured.name(),
         )
-    }
-
-    /// Whether this workspace backend is pure-Rust D6 (no bare Git mirror or Git push).
-    pub(crate) fn is_d6(&self) -> bool {
-        self.active == spawn_host::WorkspaceBackend::D6
     }
 }
 
@@ -1396,94 +1336,35 @@ mod workspace_tests {
     }
 
     #[test]
-    fn the_workspace_backend_defaults_to_git() {
-        use spawn_host::WorkspaceBackend as HostBackend;
-
-        assert_eq!(
-            workspace_backend(None),
-            Ok(WorkspaceBackend::Named(HostBackend::Git))
-        );
-        assert_eq!(
-            workspace_backend(Some("")),
-            Ok(WorkspaceBackend::Named(HostBackend::Git))
-        );
-        assert_eq!(
-            workspace_backend(Some("git")),
-            Ok(WorkspaceBackend::Named(HostBackend::Git))
-        );
-        assert_eq!(
-            workspace_backend(Some(" d6 ")),
-            Ok(WorkspaceBackend::Named(HostBackend::D6))
-        );
-        assert_eq!(workspace_backend(Some("auto")), Ok(WorkspaceBackend::Auto));
-        for retired in ["cow", "overlay", "d6-shadow"] {
+    fn the_workspace_backend_defaults_to_d6_and_refuses_retired() {
+        assert_eq!(workspace_backend(None), Ok(WorkspaceBackend::D6));
+        assert_eq!(workspace_backend(Some("")), Ok(WorkspaceBackend::D6));
+        assert_eq!(workspace_backend(Some(" d6 ")), Ok(WorkspaceBackend::D6));
+        for retired in ["git", "auto", "cow", "overlay", "d6-shadow", "d6_shadow"] {
             let error = workspace_backend(Some(retired)).expect_err(retired);
             assert!(error.contains("SPAWN_WORKSPACE_BACKEND"), "{error}");
             assert!(error.contains("retired"), "{error}");
-            assert!(error.contains("git (the default), d6 or auto"), "{error}");
+            assert!(error.contains("only d6"), "{error}");
         }
-        for unknown in ["Git", "COW", "btrfs", "zfs", "overlayfs", "d6_shadow", "1"] {
+        for unknown in ["Git", "COW", "btrfs", "zfs", "overlayfs", "1"] {
             let error = workspace_backend(Some(unknown)).expect_err(unknown);
             assert!(error.contains("SPAWN_WORKSPACE_BACKEND"), "{error}");
-            assert!(error.contains("git (the default), d6 or auto"), "{error}");
-        }
-    }
-
-    /// `auto` is spawn-host's rule: Git on clean roots, or existing root marker when present.
-    #[test]
-    fn auto_selects_git_on_clean_roots() {
-        let root = Path::new("/srv/work");
-        let cap = spawn_host::DEFAULT_MAX_FILE_BYTES;
-        let auto =
-            WorkspaceSettings::resolve(WorkspaceBackend::Auto, root, &probes(), cap).unwrap();
-        assert_eq!(auto.active, spawn_host::WorkspaceBackend::Git);
-        assert_eq!(auto.active, spawn_host::WorkspaceBackend::auto(root));
-
-        for (configured, backend) in [
-            (
-                WorkspaceBackend::Named(spawn_host::WorkspaceBackend::Git),
-                spawn_host::WorkspaceBackend::Git,
-            ),
-            (
-                WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
-                spawn_host::WorkspaceBackend::D6,
-            ),
-        ] {
-            let settings = WorkspaceSettings::resolve(configured, root, &probes(), cap).unwrap();
-            assert_eq!(settings.active, backend);
+            assert!(error.contains("only d6"), "{error}");
         }
     }
 
     #[test]
-    fn the_settings_are_said_and_build_matching_stores() {
+    fn pure_d6_settings_resolve_clean_roots_and_fail_closed_on_retired_roots() {
         let root = Path::new("/srv/work");
         let cap = spawn_host::DEFAULT_MAX_FILE_BYTES;
-        let auto =
-            WorkspaceSettings::resolve(WorkspaceBackend::Auto, root, &probes(), cap).unwrap();
+        let settings = WorkspaceSettings::resolve(WorkspaceBackend::D6, root, &probes(), cap)
+            .expect("resolve clean root");
+        assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
         assert_eq!(
-            auto.said(root),
-            "workspace backend git under /srv/work (SPAWN_WORKSPACE_BACKEND=auto)"
-        );
-        let git = WorkspaceSettings::resolve(
-            WorkspaceBackend::Named(spawn_host::WorkspaceBackend::Git),
-            root,
-            &probes(),
-            cap,
-        )
-        .unwrap();
-        let d6 = WorkspaceSettings::resolve(
-            WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
-            root,
-            &probes(),
-            cap,
-        )
-        .unwrap();
-        assert_eq!(
-            d6.said(root),
+            settings.said(root),
             "workspace backend d6 under /srv/work (SPAWN_WORKSPACE_BACKEND=d6)"
         );
-        assert_eq!(git.store(Path::new("/r.git"), root).backend_name(), "git");
-        assert_eq!(auto.store(Path::new("/r.git"), root).backend_name(), "git");
+
         let store_root = std::env::temp_dir().join(format!(
             "spawn-settings-store-{}-{:?}",
             std::process::id(),
@@ -1492,41 +1373,39 @@ mod workspace_tests {
         let _ = std::fs::remove_dir_all(&store_root);
         std::fs::create_dir_all(&store_root).expect("create temp store root");
         assert_eq!(
-            d6.store(Path::new("/r.git"), &store_root).backend_name(),
+            settings
+                .store(Path::new("/r.git"), &store_root)
+                .backend_name(),
             "d6"
         );
         let _ = std::fs::remove_dir_all(&store_root);
     }
 
     /// A read of the settings: from the environment and the root's marker
-    /// alone, a conflict said as the loop would refuse it.
+    /// alone, a retired marker error is surfaced fail-closed.
     #[test]
-    fn a_peek_reads_the_marker_and_names_a_conflict() {
+    fn a_peek_reads_the_marker_and_surfaces_errors() {
         use spawn_host::WorkspaceBackend as HostBackend;
 
         let peek = WorkspaceSettings::peek_with;
         assert_eq!(
-            peek(Ok(WorkspaceBackend::Named(HostBackend::Git)), Ok(None)),
-            json!({"configured": "git", "active": "git", "root": null})
+            peek(Ok(WorkspaceBackend::D6), Ok(None)),
+            json!({"configured": "d6", "active": "d6", "root": null})
         );
         assert_eq!(
-            peek(Ok(WorkspaceBackend::Auto), Ok(None)),
-            json!({"configured": "auto", "active": null, "root": null})
+            peek(Ok(WorkspaceBackend::D6), Ok(Some(HostBackend::D6))),
+            json!({"configured": "d6", "active": "d6", "root": "d6"})
         );
-        assert_eq!(
-            peek(Ok(WorkspaceBackend::Auto), Ok(Some(HostBackend::D6))),
-            json!({"configured": "auto", "active": "d6", "root": "d6"})
-        );
-        let conflict = peek(
-            Ok(WorkspaceBackend::Named(HostBackend::D6)),
-            Ok(Some(HostBackend::Git)),
+        let retired = peek(
+            Ok(WorkspaceBackend::D6),
+            Err("retired workspace backend \"git\"".to_string()),
         );
         assert!(
-            conflict["error"]
+            retired["error"]
                 .as_str()
                 .unwrap()
-                .contains("git backend's"),
-            "{conflict}"
+                .contains("retired workspace backend"),
+            "{retired}"
         );
         let bad = peek(
             Err("SPAWN_WORKSPACE_BACKEND=\"x\" ...".to_string()),
@@ -1535,40 +1414,39 @@ mod workspace_tests {
         assert_eq!(bad.as_object().map(serde_json::Map::len), Some(1));
     }
 
-    /// `auto` on a root that already is a backend's follows it: a Git-shaped
-    /// root with no marker (its workspaces, `.transcripts/`) stays Git's, as
-    /// `spawn mission show` says.
     #[test]
-    fn auto_follows_an_existing_roots_engine() {
+    fn resolve_and_peek_refuse_legacy_unmarked_and_git_marked_roots() {
         let base = std::env::temp_dir().join(format!(
-            "spawn-auto-existing-{}-{:?}",
+            "spawn-d6-existing-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("owner-gates")).expect("a workspace");
+        std::fs::create_dir_all(base.join("legacy-agent")).expect("a workspace");
+        std::fs::write(base.join("legacy-agent/.git"), "gitdir: /nowhere\n").expect("gitfile");
         std::fs::create_dir_all(base.join(".transcripts")).expect("transcripts");
         let host = Probes::host();
-        let settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Auto,
-            &base,
-            &host,
-            spawn_host::DEFAULT_MAX_FILE_BYTES,
-        )
-        .unwrap();
-        assert_eq!(settings.active, spawn_host::WorkspaceBackend::Git);
-        settings.claim(&base).expect("Git's root claimed for Git");
+        assert!(
+            WorkspaceSettings::resolve(
+                WorkspaceBackend::D6,
+                &base,
+                &host,
+                spawn_host::DEFAULT_MAX_FILE_BYTES,
+            )
+            .is_err(),
+            "unmarked non-D6 root must fail closed"
+        );
         let peek = WorkspaceSettings::peek_with(
-            Ok(WorkspaceBackend::Auto),
+            Ok(WorkspaceBackend::D6),
             spawn_host::root_backend(&base).map_err(|error| error.to_string()),
         );
-        assert_eq!(peek["active"], "git", "{peek}");
+        assert!(peek["error"].is_string(), "{peek}");
 
-        // A claimed D6 root: auto follows the marker.
+        // A claimed D6 root succeeds.
         let d6_root = base.join("d6-root");
         spawn_host::claim_root(&d6_root, spawn_host::WorkspaceBackend::D6).unwrap();
         let settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Auto,
+            WorkspaceBackend::D6,
             &d6_root,
             &host,
             spawn_host::DEFAULT_MAX_FILE_BYTES,
@@ -1576,17 +1454,17 @@ mod workspace_tests {
         .unwrap();
         assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
 
-        // An empty clean root: auto selects Git until explicit D6 cutover/opt-in.
+        // An empty clean root resolves to D6.
         let clean_root = base.join("clean-root");
         std::fs::create_dir_all(&clean_root).expect("empty clean root");
         let clean_settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Auto,
+            WorkspaceBackend::D6,
             &clean_root,
             &host,
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         )
         .unwrap();
-        assert_eq!(clean_settings.active, spawn_host::WorkspaceBackend::Git);
+        assert_eq!(clean_settings.active, spawn_host::WorkspaceBackend::D6);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1682,39 +1560,21 @@ mod workspace_tests {
         use spawn_host::WorkspaceBackend as HostBackend;
 
         let peek = WorkspaceSettings::peek_with;
-        let refused_d6 = peek(
-            Ok(WorkspaceBackend::Named(HostBackend::D6)),
-            Ok(Some(HostBackend::Git)),
+        let resolved_d6 = peek(Ok(WorkspaceBackend::D6), Ok(Some(HostBackend::D6)));
+        assert_eq!(resolved_d6["active"], "d6");
+        let refused_retired = peek(
+            Ok(WorkspaceBackend::D6),
+            Err("retired workspace backend \"git\"".to_string()),
         );
-        assert!(
-            refused_d6["error"]
-                .as_str()
-                .unwrap()
-                .contains("git backend's"),
-            "{refused_d6}"
-        );
-        // pure d6 root refuses git
-        assert!(
-            peek(
-                Ok(WorkspaceBackend::Named(HostBackend::Git)),
-                Ok(Some(HostBackend::D6))
-            )["error"]
-                .is_string()
-        );
-        // resolve d6 / git succeed
-        for (cfg, eng) in [
-            (WorkspaceBackend::Named(HostBackend::D6), HostBackend::D6),
-            (WorkspaceBackend::Named(HostBackend::Git), HostBackend::Git),
-        ] {
-            let s = WorkspaceSettings::resolve(
-                cfg,
-                Path::new("/srv/w"),
-                &probes(),
-                spawn_host::DEFAULT_MAX_FILE_BYTES,
-            )
-            .expect("resolve");
-            assert_eq!(s.active, eng);
-        }
+        assert!(refused_retired["error"].is_string(), "{refused_retired}");
+        let s = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            Path::new("/srv/w"),
+            &probes(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve");
+        assert_eq!(s.active, HostBackend::D6);
     }
 
     #[test]
@@ -2008,5 +1868,50 @@ mod workspace_tests {
             ))
         );
         assert_eq!(canonical_spawn_mission_repo_with(env(&[])), None);
+    }
+
+    #[test]
+    fn pure_d6_settings_claim_and_store_with_pg_bind_gc_fence() {
+        let schema_a = spawn_postgres::testing::TestSchema::new("cfg_bind_fence_a");
+        let pg_a = std::sync::Arc::new(schema_a.store());
+        let schema_b = spawn_postgres::testing::TestSchema::new("cfg_bind_fence_b");
+        let pg_b = std::sync::Arc::new(schema_b.store());
+
+        let root = std::env::temp_dir().join(format!(
+            "spawn-cfg-bind-fence-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        let cap = spawn_host::DEFAULT_MAX_FILE_BYTES;
+        let settings = WorkspaceSettings::resolve(WorkspaceBackend::D6, &root, &probes(), cap)
+            .expect("resolve fresh root");
+        settings.claim(&root).expect("claim fresh root");
+        assert_eq!(
+            std::fs::read_to_string(root.join(spawn_host::BACKEND_MARKER)).expect("read marker"),
+            "d6\n"
+        );
+        assert!(
+            !root.join(".d6/cas/.gc-fence").exists(),
+            ".gc-fence is bound once store opens with PG"
+        );
+
+        let local = settings
+            .store_with_pg(std::path::Path::new("proj-a"), &root, pg_a)
+            .expect("store_with_pg binds .gc-fence on fresh root");
+        assert_eq!(local.backend_name(), "d6");
+        assert!(root.join(".d6/cas/.gc-fence").is_file());
+
+        let err = settings
+            .store_with_pg(std::path::Path::new("proj-a"), &root, pg_b)
+            .expect_err("different schema must fail closed against bound .gc-fence");
+        assert!(
+            err.contains("GC fence") || err.contains("mismatch"),
+            "{err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

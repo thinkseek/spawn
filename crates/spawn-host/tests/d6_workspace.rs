@@ -1197,7 +1197,7 @@ fn local_workspace_store_d6_native_lifecycle_and_l1_tmpfs() {
     let ws = store.mount(&branch).expect("mount");
     assert!(store.is_mounted(&ws));
     assert!(Path::new(ws.path()).starts_with(spawn_host::canonical_root(&tmpfs_root)));
-    assert!(store.d6_l1_reserved_bytes().is_some());
+    assert!(store.d6_workspace().l1_policy().is_some());
 
     let dir = PathBuf::from(ws.path());
     fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write");
@@ -1205,13 +1205,14 @@ fn local_workspace_store_d6_native_lifecycle_and_l1_tmpfs() {
         store.checkpoint(&ws, "first d6 commit").expect("ckpt"),
         Commit::Created(_)
     ));
+    assert!(store.d6_l1_reserved_bytes() > 0);
     assert_eq!(
         store.checkpoint(&ws, "noop").expect("noop"),
         Commit::Unchanged
     );
 
-    // Advance PG main independently and test merge_base through LocalWorkspaceStore::D6
-    let d6 = store.d6_workspace().expect("d6_workspace");
+    // Advance PG main independently and test merge_base through LocalWorkspaceStore
+    let d6 = store.d6_workspace();
     let main_now = d6.main_snapshot().expect("main").expect("seeded");
     let (bd, blen) = cas.put_bytes_blob(b"upstream change\n").expect("blob");
     let next_tree = cas
@@ -1272,7 +1273,7 @@ fn local_workspace_store_d6_native_lifecycle_and_l1_tmpfs() {
     ));
     store.unmount(&ws).expect("unmount");
     assert!(!store.is_mounted(&ws));
-    assert_eq!(store.d6_l1_reserved_bytes(), Some(0));
+    assert_eq!(store.d6_l1_reserved_bytes(), 0);
     let refs = ledger_pg
         .list_refs(Some("proj-local-d6"))
         .expect("list_refs");
@@ -1325,7 +1326,7 @@ fn d6_workspace_pg_host_and_pg_restart_recovery_with_gc_fence_and_journal() {
         scratch.join("disk-work"),
         D6StoreOptions::new(cas.clone(), live_dyn, spawn_host::DEFAULT_MAX_FILE_BYTES),
     );
-    let d6 = store.d6_workspace().expect("d6 inner");
+    let d6 = store.d6_workspace();
 
     // Seed initial main (seq=1) deterministically so backup restore drill can match seq=1.
     let (base_id, base_sz) = cas.put_bytes_blob(b"base v0\n").expect("base blob");
@@ -1609,7 +1610,7 @@ fn seed_bootstrap_main_and_agent(
         scratch.join("work"),
         D6StoreOptions::new(cas.clone(), dyn_ledger, spawn_host::DEFAULT_MAX_FILE_BYTES),
     );
-    let d6 = store.d6_workspace().expect("d6 inner");
+    let d6 = store.d6_workspace();
 
     let (base_id, base_sz) = cas.put_bytes_blob(b"base v0\n").expect("base blob");
     let main0_tree = cas
@@ -1742,7 +1743,7 @@ fn pg_d6_pin_worker_head_unmount_remount_roundtrip() {
         "agent_worker_rt",
     );
     let binding = binding_from_pg(&fx.ledger_pg.pg);
-    let d6 = fx.store.d6_workspace().expect("d6 inner");
+    let d6 = fx.store.d6_workspace();
 
     let branch_before = fx
         .store
@@ -1889,7 +1890,7 @@ fn pg_d6_pin_worker_head_local_git_boundary() {
         scratch.join("work"),
         D6StoreOptions::new(cas.clone(), dyn_ledger, spawn_host::DEFAULT_MAX_FILE_BYTES),
     );
-    let d6 = store.d6_workspace().expect("d6 inner");
+    let d6 = store.d6_workspace();
 
     let branch = BranchName::new("agent_git_bound").expect("branch");
     store.ensure_branch(&branch, None).expect("ensure_branch");
@@ -1977,7 +1978,7 @@ fn pg_d6_pin_worker_head_discard_does_not_leak_previous_task_into_new_task() {
         "proj-pin-discard",
         "agent_reuse",
     );
-    let d6 = fx.store.d6_workspace().expect("d6 inner");
+    let d6 = fx.store.d6_workspace();
     let main_snap = d6.main_snapshot().expect("main").expect("main seeded");
     assert_eq!(main_snap.id, fx.main0_digest);
 
@@ -2092,7 +2093,7 @@ fn pg_d6_pin_worker_head_retries_heal_missing_refs_journal_entry() {
         "agent_heal",
     );
     let binding = binding_from_pg(&fx.ledger_pg.pg);
-    let d6 = fx.store.d6_workspace().expect("d6 inner");
+    let d6 = fx.store.d6_workspace();
     let journal_path = fx.cas.cas().refs_journal_path();
     let journal_backup = fx.scratch.join("refs.journal.bak");
 
@@ -2193,7 +2194,7 @@ fn pg_d6_pin_worker_head_half_write_then_branch_move_keeps_journal_chain_valid()
         "proj-pin-move",
         "agent_move",
     );
-    let d6 = fx.store.d6_workspace().expect("d6 inner");
+    let d6 = fx.store.d6_workspace();
     let ws = fx.store.mount(&fx.branch).expect("mount agent_move");
     let ws_dir = PathBuf::from(ws.path());
     let worker_ref = spawn_host::workspace_rules::worker_head_ref(fx.branch.as_str());

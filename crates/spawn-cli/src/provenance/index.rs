@@ -1482,34 +1482,13 @@ fn resolve_d6_cas_dir_for_index(
     root: Option<&Path>,
     d6_cfg: &crate::config::D6RuntimeConfig,
     configured: crate::config::WorkspaceBackend,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Option<std::path::PathBuf> {
     if let Some(dir) = &d6_cfg.cas_dir {
-        return Ok(Some(dir.clone()));
+        return Some(dir.clone());
     }
-    let Some(root) = root else {
-        return Ok(None);
-    };
+    let root = root?;
     match configured {
-        crate::config::WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6) => {
-            Ok(Some(d6_cfg.effective_cas_dir(root)))
-        }
-        crate::config::WorkspaceBackend::Auto | crate::config::WorkspaceBackend::Named(_) => {
-            if let Some(active) = spawn_host::root_backend(root)
-                .map_err(|err| format!("read workspace backend under {}: {err}", root.display()))?
-                && active == spawn_host::WorkspaceBackend::D6
-            {
-                return Ok(Some(d6_cfg.effective_cas_dir(root)));
-            }
-            let candidate = d6_cfg.effective_cas_dir(root);
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(_) => return Ok(Some(candidate)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(format!("inspect D6 CAS at {}: {err}", candidate.display()));
-                }
-            }
-            Ok(None)
-        }
+        crate::config::WorkspaceBackend::D6 => Some(d6_cfg.effective_cas_dir(root)),
     }
 }
 
@@ -1518,7 +1497,7 @@ fn open_d6_cas_with_config(
     d6_cfg: &crate::config::D6RuntimeConfig,
     configured: crate::config::WorkspaceBackend,
 ) -> Result<Option<CasStore>, String> {
-    let Some(cas_dir) = resolve_d6_cas_dir_for_index(root, d6_cfg, configured)? else {
+    let Some(cas_dir) = resolve_d6_cas_dir_for_index(root, d6_cfg, configured) else {
         return Ok(None);
     };
     open_existing_d6_cas(&cas_dir)
@@ -2840,7 +2819,7 @@ mod commit_v2_tests {
             &fx_custom.domain,
             Some(&fx_custom.root),
             &cfg,
-            crate::config::WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
+            crate::config::WorkspaceBackend::D6,
         )
         .expect("index with explicit cas_dir override");
         assert_eq!(summary.lands, 2);
