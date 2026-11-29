@@ -778,6 +778,14 @@ fn serve_requests_with_queue(
                 return error;
             }
         };
+        // Whose request it is comes before any admission: one that did not
+        // come through the listener takes no worker, no place in the queue
+        // and no stream slot, and is told so (403) even with every one of
+        // those taken.
+        if shared.peers.client(&request).is_none() {
+            refuse_past_the_listener(request);
+            continue;
+        }
         if stream::is_stream(&request) {
             let taken = Slots::take_from(streams, shared.peer(&request).map(|peer| peer.ip()));
             let Ok(slot) = taken else {
@@ -819,6 +827,36 @@ fn serve_requests_with_queue(
         }
         guard.queue.push_back(request);
         rq.cond.notify_one();
+    }
+}
+
+/// The answer to a request that did not come through this server's
+/// listener (a process on this machine that reached tiny_http's loopback
+/// port itself, [`transport`]): 403, and nothing is served to it.
+fn forbid_past_the_listener(request: Request) -> Result<(), String> {
+    request
+        .respond(json_response(
+            403,
+            &json!({ "error": "forbidden: not through this server's listener" }),
+        ))
+        .map_err(|error| error.to_string())
+}
+
+/// [`forbid_past_the_listener`] from the receive loop, on a thread of its
+/// own. Answering takes the request, and tiny_http then reads out the rest
+/// of a body its sender still owes: a sender that never sends it would
+/// hold whoever answered. The loop waits for nobody, and such a request is
+/// given no worker to hold either.
+fn refuse_past_the_listener(request: Request) {
+    let spawned = std::thread::Builder::new()
+        .name("serve-forbid".to_string())
+        .spawn(move || {
+            if let Err(error) = forbid_past_the_listener(request) {
+                eprintln!("serve: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("serve: no thread to refuse a request past the listener: {error}");
     }
 }
 
@@ -1835,16 +1873,12 @@ fn handle_api_request(
 }
 
 fn handle(request: Request, shared: &Shared) -> Result<(), String> {
-    // A request with no client did not come through this server's listener
-    // (a process on this machine that reached tiny_http's loopback port
-    // itself, [`transport`]): nothing is served to it.
+    // The receive loop refuses a request with no client before it admits
+    // any (`serve_requests_with_queue`). One found here had a client then
+    // and has none now: its listener stopped while it waited, and its
+    // client was closed with it. Nothing is served to it either.
     if shared.peers.client(&request).is_none() {
-        return request
-            .respond(json_response(
-                403,
-                &json!({ "error": "forbidden: not through this server's listener" }),
-            ))
-            .map_err(|error| error.to_string());
+        return forbid_past_the_listener(request);
     }
     let url = request.url().to_string();
     let (path, query) = match url.split_once('?') {
@@ -10429,8 +10463,19 @@ mod tests {
 
     /// A server with the read guard of `token` on these slots: its port.
     fn serving_on(token: Option<&'static str>, slots: Arc<Slots>, streams: Arc<Slots>) -> u16 {
+        serving_past(token, slots, streams).0
+    }
+
+    /// As [`serving_on`], with tiny_http's own loopback address too: the
+    /// one a process that goes past the listener connects to.
+    fn serving_past(
+        token: Option<&'static str>,
+        slots: Arc<Slots>,
+        streams: Arc<Slots>,
+    ) -> (u16, std::net::SocketAddr) {
         let server = BoundServer::bind("127.0.0.1:0").expect("listen");
         let port = server.address().port();
+        let past = server.past_the_door().expect("tiny_http's own address");
         let shared = Arc::new(Shared {
             web: std::env::temp_dir(),
             token: token.map(str::to_string),
@@ -10446,7 +10491,94 @@ mod tests {
             peers: server.peers(),
         });
         std::thread::spawn(move || serve_requests(&server, &shared, &slots, &streams));
-        port
+        (port, past)
+    }
+
+    /// One request sent to `to` as `head` (its request line and headers),
+    /// with no body: the connection, kept open, and the answer's status
+    /// and text as far as its head and `wanted` go.
+    fn sent_past(
+        to: std::net::SocketAddr,
+        head: &str,
+        wanted: &str,
+    ) -> (std::net::TcpStream, u16, String) {
+        use std::io::{Read, Write};
+        let mut client = std::net::TcpStream::connect(to).expect("connect");
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        client
+            .write_all(format!("{head}\r\n\r\n").as_bytes())
+            .expect("send");
+        let mut answer = String::new();
+        let mut buffer = [0u8; 1024];
+        while !answer.contains(wanted) {
+            let read = client.read(&mut buffer).expect("an answer");
+            assert!(read > 0, "ended before {wanted:?}: {answer}");
+            answer.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        }
+        let status = answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (client, status, answer)
+    }
+
+    const NOT_THROUGH: &str = "forbidden: not through this server's listener";
+
+    /// Round 4: whose request it is comes before any admission. With no
+    /// worker and no stream slot to give, every request through the
+    /// listener is 503; one sent to tiny_http's own port is still 403,
+    /// never 503, a stream's as any other.
+    #[test]
+    fn a_request_past_the_listener_is_403_even_with_every_slot_taken() {
+        let streams = Slots::new(0);
+        let (port, past) = serving_past(Some("secret"), Slots::new(0), Arc::clone(&streams));
+        let (status, body) = raw_status(port, "/api/overview", "");
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("too many requests"), "{body}");
+        let (status, body) = raw_status(port, "/api/stream", "");
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("too many streams"), "{body}");
+        for path in ["/api/overview", "/api/stream", "/"] {
+            let head = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close");
+            let (_kept, status, answer) = sent_past(past, &head, NOT_THROUGH);
+            assert_eq!(status, 403, "{path}: {answer}");
+            assert!(!answer.contains("busy"), "{path}: {answer}");
+        }
+        assert_eq!(streams.taken.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// Round 4: a request past the listener takes no worker and no stream
+    /// slot, and does not hold the receive loop. Two such requests each
+    /// owe a body they never send (tiny_http reads a request's body out
+    /// when it is answered, so whoever answers waits for it): both are 403
+    /// at once, the one stream slot is never taken, and the one worker and
+    /// the one stream slot still serve the requests that come through the
+    /// listener.
+    #[test]
+    fn a_request_past_the_listener_takes_no_worker_and_no_stream_slot() {
+        let streams = Slots::new(1);
+        let (port, past) = serving_past(Some("secret"), Slots::new(1), Arc::clone(&streams));
+        let owing = |path: &str| {
+            let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 65536");
+            sent_past(past, &head, NOT_THROUGH)
+        };
+        let (regular, status, answer) = owing("/api/overview");
+        assert_eq!(status, 403, "{answer}");
+        let (stream, status, answer) = owing("/api/stream");
+        assert_eq!(status, 403, "{answer}");
+        // Both still owe their bodies, and hold nothing but their own
+        // connections.
+        assert_eq!(streams.taken.load(std::sync::atomic::Ordering::Acquire), 0);
+        for _ in 0..3 {
+            let (status, body) = raw_status(port, "/api/overview", "");
+            assert_eq!(status, 401, "the one worker is free: {body}");
+            let (status, body) = raw_status(port, "/api/stream", "");
+            assert_eq!(status, 401, "the one stream slot is free: {body}");
+        }
+        drop((regular, stream));
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

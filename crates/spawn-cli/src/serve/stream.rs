@@ -77,14 +77,19 @@
 //!   from its cursor and is verified again, against the store itself
 //!   ([`AuthPrincipal::stream_deadline`]). That window is measured on the
 //!   monotonic clock, so setting the system's time does not lengthen it.
-//! - The deadline is the connection's, not only the stream's. A stream
-//!   that is quiet at its deadline ends in order (the chunked end `0`, then
-//!   the close), but waits for its page no longer: what the page does not
-//!   take at once is dropped and the connection is reset
-//!   ([`TransportAbort::finish`]). A write that still waits for the page at
-//!   the deadline is not waited for either: the connection is reset at the
-//!   deadline, so no byte of that frame reaches the page afterwards,
-//!   whenever it reads again.
+//! - The deadline is the connection's, not only the stream's: the front
+//!   door holds it too ([`TransportAbort::bound`], before the stream's
+//!   first byte), and passes nothing on past it. A stream ends in order at
+//!   its deadline (the chunked end `0`, then the close) only when nothing
+//!   of it is still on its way to the page: the end is the front door's to
+//!   give ([`TransportAbort::finish`]), and it gives it only then. A frame
+//!   written in time that the page had not been handed by the deadline (it
+//!   waits at the front door, or on the way there) is dropped and the
+//!   connection reset, with no end in order; so is a write that still
+//!   waits for the page at the deadline. No byte of such a frame reaches
+//!   the page afterwards, whenever it reads again. A quiet stream writes
+//!   its last probe at least [`PROBE`] before its deadline, so none is on
+//!   its way to the page when the deadline comes.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -98,7 +103,7 @@ use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 use tiny_http::{Method, Request};
 
-use super::auth_token::{AuthPrincipal, StreamDeadline, current_epoch_ms};
+use super::auth_token::{AuthPrincipal, Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::transport::TransportAbort;
 use super::{AccessDenied, BAD_REQUEST, json_response, not_allowed, parameter, refuse};
 
@@ -603,56 +608,6 @@ pub(crate) fn cursor(last_event_id: Option<&str>, query: &str) -> Result<Option<
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamWindow {
-    Unbounded,
-    Remaining(Duration),
-    Expired,
-}
-
-/// One reading of both clocks a [`StreamDeadline`] is measured on. The time
-/// of day is `None` when the system's clock cannot be read.
-#[derive(Debug, Clone, Copy)]
-struct Clocks {
-    monotonic: Instant,
-    wall_ms: Option<i64>,
-}
-
-impl Clocks {
-    fn now() -> Self {
-        Self {
-            monotonic: Instant::now(),
-            wall_ms: current_epoch_ms(),
-        }
-    }
-}
-
-/// What is left of `deadline` at `now`. Each deadline is read on its own
-/// clock alone: the time of day says nothing about a device's window.
-fn stream_window(deadline: StreamDeadline, now: Clocks) -> StreamWindow {
-    match deadline {
-        StreamDeadline::Unbounded => StreamWindow::Unbounded,
-        StreamDeadline::WallClock { expires_at_ms } => {
-            let Some(now_ms) = now.wall_ms else {
-                return StreamWindow::Expired;
-            };
-            match expires_at_ms.checked_sub(now_ms) {
-                Some(remaining_ms) if remaining_ms > 0 => u64::try_from(remaining_ms)
-                    .map_or(StreamWindow::Expired, |ms| {
-                        StreamWindow::Remaining(Duration::from_millis(ms))
-                    }),
-                _ => StreamWindow::Expired,
-            }
-        }
-        StreamDeadline::Monotonic { closes_at } => {
-            match closes_at.checked_duration_since(now.monotonic) {
-                Some(remaining) if !remaining.is_zero() => StreamWindow::Remaining(remaining),
-                _ => StreamWindow::Expired,
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmitOutcome {
     Sent,
     Expired,
@@ -709,13 +664,20 @@ fn emit_sse_bounded(
 /// then the connection is reset instead ([`TimedWriter::emit_within`]).
 const END_WRITE: Duration = Duration::from_millis(100);
 
+/// The end of a chunked answer.
+const CHUNKED_END: &str = "0\r\n\r\n";
+
 /// End a stream in order: the chunked end, then the close. At its deadline
-/// (`Ended::Expired`) its page is not waited for ([`TimedWriter::end`]).
+/// (`Ended::Expired`) that end is the front door's to give, and the page
+/// gets it only if nothing of the stream is still on its way to it
+/// ([`TimedWriter::end_at_deadline`]).
 fn finish_chunked(mut writer: TimedWriter, chunked: bool, ended: Ended) {
-    if chunked {
-        let _ = writer.emit_within("0\r\n\r\n", END_WRITE);
+    let end = if chunked { CHUNKED_END } else { "" };
+    if ended == Ended::Expired {
+        writer.end_at_deadline(end);
+    } else if chunked {
+        let _ = writer.emit_within(end, END_WRITE);
     }
-    writer.end(ended == Ended::Expired);
 }
 
 fn stream_head(chunked: bool) -> String {
@@ -766,11 +728,14 @@ fn pump_live_frames(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if matches!(
-                    stream_window(deadline, Clocks::now()),
-                    StreamWindow::Expired
-                ) {
-                    return Ended::Expired;
+                match stream_window(deadline, Clocks::now()) {
+                    StreamWindow::Expired => return Ended::Expired,
+                    // The deadline comes before the next probe would. The
+                    // stream ends there whether its page is gone or not,
+                    // and a probe still on its way to the page then would
+                    // cost a quiet stream its end in order (module doc).
+                    StreamWindow::Remaining(left) if left <= probe => continue,
+                    StreamWindow::Remaining(_) | StreamWindow::Unbounded => {}
                 }
                 let text = if said.elapsed() >= keepalive {
                     said = Instant::now();
@@ -924,6 +889,11 @@ pub(super) fn serve_stream<S: StoreHandle>(
     }
     // The listener, if it has no cursor, starts no later than this.
     live.floor(sent);
+    // The deadline is the connection's from here on: the front door holds
+    // it before a byte of the stream is written.
+    if let Some(abort) = &abort {
+        abort.bound(deadline);
+    }
     let chunked = *request.http_version() >= tiny_http::HTTPVersion(1, 1);
     let mut writer = TimedWriter::new(request.into_writer(), WRITE_TIMEOUT, abort);
     let head = stream_head(chunked);
@@ -1039,14 +1009,20 @@ impl TimedWriter {
         }
     }
 
-    /// End the stream in order: the writer is closed, so tiny_http ends
-    /// the answer, and the front door passes its last bytes on and closes
-    /// the connection. `at_once` (a stream at its deadline): the page is
-    /// not waited for, and is reset if it does not take them now.
-    pub(super) fn end(mut self, at_once: bool) {
-        self.close();
-        if at_once && let Some(abort) = &self.abort {
-            abort.finish();
+    /// End the stream at its deadline, in order if that can still be.
+    /// `last` (the answer's end) is not written here: the front door
+    /// hands it to the page, and closes in order, only with nothing of the
+    /// stream still on its way to the page; otherwise the page is reset
+    /// and gets neither ([`TransportAbort::finish`]). No write is under
+    /// way (each `emit` ended before the next), and none follows. Without
+    /// a connection (a test's writer) `last` is written as any chunk is.
+    pub(super) fn end_at_deadline(mut self, last: &'static str) {
+        match &self.abort {
+            Some(abort) => abort.finish(last.as_bytes()),
+            None if last.is_empty() => {}
+            None => {
+                let _ = self.emit_within(last, END_WRITE);
+            }
         }
     }
 

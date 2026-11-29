@@ -50,6 +50,58 @@ pub(super) enum StreamDeadline {
 /// Error body message returned when a `ReadOnlyViewer` attempts any mutation.
 pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
 
+/// What is left of a [`StreamDeadline`] at one reading of the clocks
+/// ([`stream_window`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamWindow {
+    Unbounded,
+    Remaining(Duration),
+    Expired,
+}
+
+/// One reading of both clocks a [`StreamDeadline`] is measured on. The time
+/// of day is `None` when the system's clock cannot be read.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Clocks {
+    pub(super) monotonic: Instant,
+    pub(super) wall_ms: Option<i64>,
+}
+
+impl Clocks {
+    pub(super) fn now() -> Self {
+        Self {
+            monotonic: Instant::now(),
+            wall_ms: current_epoch_ms(),
+        }
+    }
+}
+
+/// What is left of `deadline` at `now`. Each deadline is read on its own
+/// clock alone: the time of day says nothing about a device's window.
+pub(super) fn stream_window(deadline: StreamDeadline, now: Clocks) -> StreamWindow {
+    match deadline {
+        StreamDeadline::Unbounded => StreamWindow::Unbounded,
+        StreamDeadline::WallClock { expires_at_ms } => {
+            let Some(now_ms) = now.wall_ms else {
+                return StreamWindow::Expired;
+            };
+            match expires_at_ms.checked_sub(now_ms) {
+                Some(remaining_ms) if remaining_ms > 0 => u64::try_from(remaining_ms)
+                    .map_or(StreamWindow::Expired, |ms| {
+                        StreamWindow::Remaining(Duration::from_millis(ms))
+                    }),
+                _ => StreamWindow::Expired,
+            }
+        }
+        StreamDeadline::Monotonic { closes_at } => {
+            match closes_at.checked_duration_since(now.monotonic) {
+                Some(remaining) if !remaining.is_zero() => StreamWindow::Remaining(remaining),
+                _ => StreamWindow::Expired,
+            }
+        }
+    }
+}
+
 /// Closed authorization principal resolved for every HTTP/SSE request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AuthPrincipal {
