@@ -38,12 +38,12 @@ import {
   enqueueDirectKey,
   evaluateActionCapabilities,
   eventsDataFromState,
-  generateQueueIdempotencyKey,
+  freshQueueKey,
   isStaleSnapshotFetch,
   parseKeyChordList,
   parseStyledLine,
   queueAnswerTouchedTerminal,
-  queueKeyServes,
+  queueKeyLeaving,
   queueListFromState,
   reduceAction,
   reduceAgentEvents,
@@ -70,6 +70,7 @@ import {
   type DirectKeyNotice,
   type DiscoveredTerminal,
   type EventsSyncState,
+  type HeldQueueKey,
   type LatestSnapshot,
   type QueueGuardOption,
   type QueueKeyUse,
@@ -256,9 +257,7 @@ export function AgentsConsoleView({
   const [queueMode, setQueueMode] = useState<AgentQueueMode>("auto");
   const [queueGuardOption, setQueueGuardOption] =
     useState<QueueGuardOption>("none");
-  const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
-    generateQueueIdempotencyKey(),
-  );
+  const [heldQueueKey, setHeldQueueKey] = useState<HeldQueueKey>(freshQueueKey);
   // Every idempotency key this view has sent a queue dispatch with, and what
   // became of it. A ref, read when a dispatch leaves: the key it carries is
   // judged against what has been sent by then, not against a render.
@@ -1459,13 +1458,15 @@ export function AgentsConsoleView({
     );
   };
 
-  /** The server took the dispatch sent under `key`: the key is spent, in
-   * whatever selection its answer lands. A composer that still holds it gets a
-   * fresh one; a key put there since stays. */
-  const retireQueueKey = (key: string) => {
-    queueKeyUsesRef.current.set(key, { kind: "taken" });
-    const fresh = generateQueueIdempotencyKey();
-    setIdempotencyKey((curr) => (curr === key ? fresh : curr));
+  /** The server took the dispatch that left with `sent`: its key is spent, in
+   * whatever selection the answer lands, whoever put the key there. A composer
+   * that still holds it gets a fresh key of the view's own, so no later click
+   * carries the spent one by accident; a key put there since stays, and so
+   * does the same key typed in again. */
+  const retireQueueKey = (sent: HeldQueueKey) => {
+    queueKeyUsesRef.current.set(sent.key, { kind: "taken" });
+    const fresh = freshQueueKey();
+    setHeldQueueKey((curr) => (curr === sent ? fresh : curr));
   };
 
   const handleQueueDispatch = async () => {
@@ -1476,21 +1477,20 @@ export function AgentsConsoleView({
       mode: queueMode,
       text: textDraft.text,
     };
-    // The key held leaves with this request only if it serves it: a key sent
-    // as another request, or one the server took, is replaced here, where the
-    // request leaves. A key sent as this very request stays: that is a retry,
-    // and the server replays it.
-    const key = queueKeyServes(
-      queueKeyUsesRef.current.get(idempotencyKey),
+    // A key the operator typed leaves as typed. A key of the view's own leaves
+    // with this request only if it serves it: one sent as another request, or
+    // one the server took, is replaced here, where the request leaves. One sent
+    // as this very request stays: that is a retry, and the server replays it.
+    const leaving = queueKeyLeaving(
+      heldQueueKey,
+      queueKeyUsesRef.current,
       identity,
-    )
-      ? idempotencyKey
-      : generateQueueIdempotencyKey();
-    if (key !== idempotencyKey) setIdempotencyKey(key);
+    );
+    if (leaving !== heldQueueKey) setHeldQueueKey(leaving);
     const built = buildQueueDispatchRequest({
       mode: identity.mode,
       text: identity.text,
-      key,
+      key: leaving.key,
       guardOption: queueGuardOption,
       // Bound when the request leaves, like every guarded action: never the
       // guard a render from before an answered action still holds.
@@ -1500,7 +1500,10 @@ export function AgentsConsoleView({
       refuseQueueRequest(targetAddress, "dispatch", built);
       return;
     }
-    queueKeyUsesRef.current.set(key, { kind: "sent", request: identity });
+    queueKeyUsesRef.current.set(leaving.key, {
+      kind: "sent",
+      request: identity,
+    });
     const draftVersion = textDraft.version();
     setQueueMutationState((curr) =>
       reduceQueueMutation(curr, {
@@ -1511,7 +1514,7 @@ export function AgentsConsoleView({
     );
     const epoch = selectionEpochRef.current;
     const res = await postGlobalAgentQueueDispatch(targetAddress, built.request);
-    if (res.ok) retireQueueKey(key);
+    if (res.ok) retireQueueKey(leaving);
     if (!deliveryAnswerIsShown(targetAddress, epoch, res)) return;
     if (res.ok) {
       const { item, dispatched, replayed } = res.data;
@@ -2210,12 +2213,13 @@ export function AgentsConsoleView({
                 }}
                 queueGuardOption={queueGuardOption}
                 onQueueGuardOptionChange={setQueueGuardOption}
-                idempotencyKey={idempotencyKey}
-                onIdempotencyKeyChange={setIdempotencyKey}
-                onRegenerateIdempotencyKey={() => {
-                  setIdempotencyKey(generateQueueIdempotencyKey());
-                  setQueueMutationState({ kind: "idle" });
-                }}
+                idempotencyKey={heldQueueKey.key}
+                onIdempotencyKeyChange={(key) =>
+                  setHeldQueueKey({ origin: "manual", key })
+                }
+                onRegenerateIdempotencyKey={() =>
+                  setHeldQueueKey(freshQueueKey())
+                }
                 textDraft={textDraft.text}
                 onTextDraftChange={textDraft.set}
                 policyMode={policyMode}

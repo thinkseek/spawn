@@ -50,6 +50,7 @@ import {
   formatDurationCompact,
   formatRssKib,
   formatTokenCount,
+  freshQueueKey,
   generateQueueIdempotencyKey,
   isQueueStatusOpen,
   isStaleSnapshotFetch,
@@ -79,6 +80,7 @@ import {
   postAgentQueueReorderWithFetch,
   postAgentQueueRequeueWithFetch,
   queueAnswerTouchedTerminal,
+  queueKeyLeaving,
   queueKeyServes,
   queueListFromState,
   reduceAction,
@@ -123,6 +125,8 @@ import {
   type EventsSyncState,
   type FusedAgentEvent,
   type FusedEventsReport,
+  type HeldQueueKey,
+  type QueueKeyUse,
   type QueueMutationState,
   type SessionDiscoveryStatus,
   type SnapshotLoadState,
@@ -4236,6 +4240,47 @@ test("an idempotency key serves the request it was sent as and no other, and non
   assert.equal(queueKeyServes({ kind: "taken" }, request), false);
 });
 
+test("a key the operator typed leaves as typed whatever was sent under it; the view's own key leaves only with the request it serves", () => {
+  const request = { address: "t1", mode: "auto", text: "first prompt" } as const;
+  const other = { ...request, text: "second prompt" };
+  const histories: Array<[string, QueueKeyUse | undefined]> = [
+    ["never sent", undefined],
+    ["sent as this request", { kind: "sent", request }],
+    ["sent as another request", { kind: "sent", request: other }],
+    ["taken", { kind: "taken" }],
+  ];
+  for (const [history, use] of histories) {
+    const uses = new Map<string, QueueKeyUse>(use ? [["k-1", use]] : []);
+
+    const typed: HeldQueueKey = { origin: "manual", key: "k-1" };
+    assert.equal(queueKeyLeaving(typed, uses, request), typed, `typed, ${history}`);
+    // The blanks around a typed key are no part of it.
+    assert.deepEqual(
+      queueKeyLeaving({ origin: "manual", key: "  k-1\t" }, uses, request),
+      { origin: "manual", key: "k-1" },
+      `typed with blanks, ${history}`,
+    );
+
+    const own: HeldQueueKey = { origin: "auto", key: "k-1" };
+    const leaving = queueKeyLeaving(own, uses, request);
+    if (queueKeyServes(use, request)) {
+      assert.equal(leaving, own, `the view's own, ${history}`);
+    } else {
+      assert.equal(leaving.origin, "auto", history);
+      assert.notEqual(leaving.key, "k-1", `the view's own, ${history}`);
+      assert.equal(validateQueueKey(leaving.key).ok, true);
+    }
+  }
+  // Only blanks typed: no key at all, and the request is refused for it.
+  const blank = queueKeyLeaving({ origin: "manual", key: "   " }, new Map(), request);
+  assert.deepEqual(blank, { origin: "manual", key: "" });
+  assert.equal(validateQueueKey(blank.key).ok, false);
+
+  const fresh = freshQueueKey();
+  assert.equal(fresh.origin, "auto");
+  assert.notEqual(fresh.key, freshQueueKey().key);
+});
+
 test("a queue answer outdates the guard exactly when its request may have reached the terminal", () => {
   const item = parseAgentQueueItem({
     id: 7,
@@ -4671,7 +4716,7 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
   // A dispatch the server took has spent its idempotency key, and that too is
   // true in whichever selection the answer arrives: it is said first.
   for (const [handler, request, first] of [
-    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(key);"],
+    ["handleQueueDispatch", "postGlobalAgentQueueDispatch(targetAddress, built.request)", "if (res.ok) retireQueueKey(leaving);"],
     ["handleQueueDrain", "postGlobalAgentQueueDrain(targetAddress, req)", ""],
     ["handleQueuePromote", "postGlobalAgentQueuePromote(targetAddress, id, req)", ""],
   ]) {
@@ -4710,7 +4755,7 @@ test("Direct Keyboard never builds send_text, shares the composer's chain, and k
     );
   }
   const handlers = view.slice(view.indexOf("const handleQueueDispatch ="), view.indexOf("const selectedDiscoveryStatus ="));
-  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(key\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
+  const answered = [...handlers.matchAll(/const epoch = selectionEpochRef\.current;\s*const res = await [^;]+;\s*(?:if \(res\.ok\) retireQueueKey\(leaving\);\s*)?if \((?:selectionEpochRef\.current !== epoch|!deliveryAnswerIsShown\(targetAddress, epoch, res\))\) return;/g)];
   assert.equal(answered.length, 9, "dispatch, drain, edit, cancel, reorder, promote, requeue, inspect, events sync");
   assert.equal(handlers.split("await ").length - 1, 9, "and those are all the requests the handlers make");
   assert.ok(!/selectedRef\.current !== targetAddress\) return;/.test(view), "none asks for the address alone");
