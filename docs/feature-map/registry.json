@@ -3257,6 +3257,7 @@
         "crates/spawn-cli/src/serve/pwa.rs",
         "crates/spawn-cli/src/serve/stream.rs",
         "crates/spawn-cli/src/serve/stream/tests.rs",
+        "crates/spawn-cli/src/serve/triage.rs",
         "crates/spawn-postgres/tests/master_message.rs",
         "web/index.html",
         "web/src/agentRuntime.ts",

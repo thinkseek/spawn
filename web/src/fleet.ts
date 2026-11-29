@@ -107,6 +107,42 @@ export interface Activity {
 
 /** An agent on the board. Its `label` says what it is doing
  * (crates/spawn-cli/src/serve/labels.rs); a row leads with it. */
+/** Server-computed agent cadence classification (`flowing` / `quiet_long` / `idle`). */
+export type AgentCadence = "flowing" | "quiet_long" | "idle";
+
+export interface ComputeNodeBreakdown {
+  name: string;
+  cores: number | null;
+  memAvailBytes: number | null;
+  memTotalBytes: number | null;
+  diskFreeBytes: number | null;
+  diskTotalBytes: number | null;
+  tmpfsFreeBytes: number | null;
+  tmpfsTotalBytes: number | null;
+}
+
+export interface ComputeSummary {
+  nodesTotal: number;
+  nodesOnline: number;
+  nodesLost: boolean;
+  schedulableNodes: number;
+  coresTotal: number | null;
+  memAvailBytes: number | null;
+  memTotalBytes: number | null;
+  memUsedPct: number | null;
+  diskFreeBytes: number | null;
+  tightestDiskFreeBytes: number | null;
+  tightestDiskNode: string | null;
+  diskTotalBytes: number | null;
+  tmpfsFreeBytes: number | null;
+  tmpfsTotalBytes: number | null;
+  diskLow: boolean;
+  memoryLow: boolean;
+  primaryMemoryLow: boolean;
+  primaryDiskLow: boolean;
+  breakdown: ComputeNodeBreakdown[];
+}
+
 export interface FleetAgent extends Labels {
   session_id: string;
   agent_id: string;
@@ -130,6 +166,7 @@ export interface FleetAgent extends Labels {
   last_event_at_ms?: number | null;
   silence_ms?: number | null;
   liveness_state?: AgentLivenessState | null;
+  cadence?: AgentCadence | null;
 }
 
 export const LADDER_STEPS = [
@@ -164,6 +201,8 @@ export interface FleetHealth {
   disk: DiskPlace[];
   /** Memory on this host, read with the disk; null when not reported. */
   memory: Memory | null;
+  /** Server-aggregated compute-node resources (`health.compute`), kept separate from primary host metrics. */
+  compute?: ComputeSummary | null;
   /** Each gated mission's waits for gate room; null when not reported. */
   gate_room: GateRoom[] | null;
   /** What uses the disk and how long it lasts; null when not reported. */
@@ -386,6 +425,56 @@ function normalizeAgentLivenessState(value: unknown): AgentLivenessState | null 
     : null;
 }
 
+const CADENCE_STATES: ReadonlySet<AgentCadence> = new Set([
+  "flowing",
+  "quiet_long",
+  "idle",
+]);
+
+function normalizeAgentCadence(value: unknown): AgentCadence | null {
+  if (typeof value !== "string") return null;
+  return CADENCE_STATES.has(value as AgentCadence) ? (value as AgentCadence) : null;
+}
+
+function normalizeComputeSummary(value: unknown): ComputeSummary | null {
+  if (value === null || value === undefined) return null;
+  const raw = object(value);
+  if (Object.keys(raw).length === 0) return null;
+  return {
+    nodesTotal: number(raw.nodes_total),
+    nodesOnline: number(raw.nodes_online),
+    nodesLost: raw.nodes_lost === true,
+    schedulableNodes: number(raw.schedulable_nodes),
+    coresTotal: optionalNumber(raw.cores_total),
+    memAvailBytes: optionalNumber(raw.mem_available_bytes),
+    memTotalBytes: optionalNumber(raw.mem_total_bytes),
+    memUsedPct: optionalNumber(raw.mem_used_pct),
+    diskFreeBytes: optionalNumber(raw.disk_free_bytes),
+    tightestDiskFreeBytes: optionalNumber(raw.tightest_disk_free_bytes),
+    tightestDiskNode: optionalText(raw.tightest_disk_node),
+    diskTotalBytes: optionalNumber(raw.disk_total_bytes),
+    tmpfsFreeBytes: optionalNumber(raw.tmpfs_free_bytes),
+    tmpfsTotalBytes: optionalNumber(raw.tmpfs_total_bytes),
+    diskLow: raw.disk_low === true,
+    memoryLow: raw.memory_low === true,
+    primaryMemoryLow: raw.primary_memory_low === true,
+    primaryDiskLow: raw.primary_disk_low === true,
+    breakdown: list(raw.breakdown).map((entry) => {
+      const node = object(entry);
+      return {
+        name: text(node.name) || "node",
+        cores: optionalNumber(node.cores),
+        memAvailBytes: optionalNumber(node.mem_available_bytes),
+        memTotalBytes: optionalNumber(node.mem_total_bytes),
+        diskFreeBytes: optionalNumber(node.disk_free_bytes),
+        diskTotalBytes: optionalNumber(node.disk_total_bytes),
+        tmpfsFreeBytes: optionalNumber(node.tmpfs_free_bytes),
+        tmpfsTotalBytes: optionalNumber(node.tmpfs_total_bytes),
+      };
+    }),
+  };
+}
+
 function normalizeAgent(value: unknown): FleetAgent | null {
   const raw = object(value);
   const sessionId = text(raw.session_id);
@@ -433,6 +522,7 @@ function normalizeAgent(value: unknown): FleetAgent | null {
       optionalNumber(raw.started_at_ms),
     silence_ms: optionalNumber(raw.silence_ms),
     liveness_state: normalizeAgentLivenessState(raw.liveness_state),
+    cadence: normalizeAgentCadence(raw.cadence),
   };
 }
 
@@ -506,6 +596,7 @@ function normalizeHealth(value: unknown, agents: FleetAgent[]): FleetHealth {
       };
     }),
     memory: normalizeMemory(health.memory),
+    compute: normalizeComputeSummary(health.compute),
     gate_room: normalizeGateRoom(health.gate_room),
     storage: normalizeStorage(health.storage),
     backups: normalizeBackups(health.backups),

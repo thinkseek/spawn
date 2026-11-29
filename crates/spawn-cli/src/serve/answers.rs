@@ -141,6 +141,22 @@ fn bucket_i64(object: &mut serde_json::Map<String, Value>, key: &str, step: i64)
 /// `health` object solely when computing the weak ETag, leaving the JSON body
 /// untouched.
 fn normalize_fleet_etag(root: &mut serde_json::Map<String, Value>) {
+    if let Some(nodes) = root.get_mut("nodes").and_then(Value::as_array_mut) {
+        for node in nodes {
+            if let Some(node_obj) = node.as_object_mut() {
+                node_obj.remove("last_beat_ms");
+                bucket_i64(node_obj, "mem_available", 32 * 1024 * 1024);
+                bucket_i64(node_obj, "disk_free", 16 * 1024 * 1024);
+                bucket_i64(node_obj, "tmpfs_free", 16 * 1024 * 1024);
+                if let Some(beat) = node_obj.get_mut("heartbeat").and_then(Value::as_object_mut) {
+                    beat.remove("at_ms");
+                    bucket_i64(beat, "mem_available", 32 * 1024 * 1024);
+                    bucket_i64(beat, "disk_free", 16 * 1024 * 1024);
+                    bucket_i64(beat, "tmpfs_free", 16 * 1024 * 1024);
+                }
+            }
+        }
+    }
     let Some(health) = root.get_mut("health").and_then(Value::as_object_mut) else {
         return;
     };
@@ -157,6 +173,21 @@ fn normalize_fleet_etag(root: &mut serde_json::Map<String, Value>) {
         for disk in disks {
             if let Some(disk_obj) = disk.as_object_mut() {
                 bucket_i64(disk_obj, "free_bytes", 16 * 1024 * 1024);
+            }
+        }
+    }
+    if let Some(compute) = health.get_mut("compute").and_then(Value::as_object_mut) {
+        bucket_i64(compute, "mem_available_bytes", 32 * 1024 * 1024);
+        bucket_i64(compute, "disk_free_bytes", 16 * 1024 * 1024);
+        bucket_i64(compute, "tightest_disk_free_bytes", 16 * 1024 * 1024);
+        bucket_i64(compute, "tmpfs_free_bytes", 16 * 1024 * 1024);
+        if let Some(breakdown) = compute.get_mut("breakdown").and_then(Value::as_array_mut) {
+            for node in breakdown {
+                if let Some(obj) = node.as_object_mut() {
+                    bucket_i64(obj, "mem_available_bytes", 32 * 1024 * 1024);
+                    bucket_i64(obj, "disk_free_bytes", 16 * 1024 * 1024);
+                    bucket_i64(obj, "tmpfs_free_bytes", 16 * 1024 * 1024);
+                }
             }
         }
     }
@@ -849,8 +880,34 @@ mod tests {
                         "agent_hours_24h": 1.0 + f64::from(i32::try_from(agent_ms).expect("ms")) / 3_600_000.0,
                         "memory": { "available_bytes": avail_bytes },
                         "storage": { "free_bytes": free_bytes },
-                        "disk": [{ "free_bytes": free_bytes }]
-                    }
+                        "disk": [{ "free_bytes": free_bytes }],
+                        "compute": {
+                            "mem_available_bytes": avail_bytes,
+                            "disk_free_bytes": free_bytes,
+                            "tightest_disk_free_bytes": free_bytes,
+                            "tmpfs_free_bytes": free_bytes,
+                            "breakdown": [{
+                                "name": "n252",
+                                "mem_available_bytes": avail_bytes,
+                                "disk_free_bytes": free_bytes,
+                                "tmpfs_free_bytes": free_bytes
+                            }]
+                        }
+                    },
+                    "nodes": [{
+                        "name": "n252",
+                        "state": "active",
+                        "last_beat_ms": at,
+                        "mem_available": avail_bytes,
+                        "disk_free": free_bytes,
+                        "tmpfs_free": free_bytes,
+                        "heartbeat": {
+                            "at_ms": at,
+                            "mem_available": avail_bytes,
+                            "disk_free": free_bytes,
+                            "tmpfs_free": free_bytes
+                        }
+                    }]
                 })),
                 "",
             )

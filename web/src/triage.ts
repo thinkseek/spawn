@@ -1,15 +1,40 @@
-// Pure Pull-vs-Push Triage, Cadence & Brief engine for Home and TriageInboxDrawer.
-// Runtime imports are type-only (plus zero-dep literals) so `node --test` executes
-// directly and Feature Map dependency boundaries remain strictly decoupled.
+// Thin Pull-vs-Push projection layer for Home and TriageInboxDrawer.
+// All classification, noise absorption, deduplication, burst coalescing, and cadence
+// decisions are computed on the backend (`crates/spawn-cli/src/serve/triage.rs`).
+// Runtime imports are type-only so `node --test` runs directly and Feature Map edges stay pure.
 
-import type { FleetAgent } from "./fleet.ts";
-import type {
-  Digest,
-  MissionProgressSummary,
-  NeedItem,
-  SystemStatusModel,
-} from "./home.ts";
+import type { AgentCadence } from "./fleet.ts";
+import type { Digest, MissionProgressSummary, SystemStatusModel } from "./home.ts";
 import type { Locale } from "./i18n.ts";
+
+export type BoundaryKind = "risk" | "stall" | "verify" | "tradeoff" | "org";
+export type TriageTier = "interrupt" | "inbox";
+
+export interface ServerTriageEntry {
+  id: string;
+  source: "approval" | "need" | "control";
+  boundary: BoundaryKind;
+  tier: TriageTier;
+  title: string;
+  detail: string | null;
+  full: string | null;
+  since_ms: number | null;
+  session: string | null;
+  command: string | null;
+  resume: { mission: number; halt: number } | null;
+  coalesced_count: number;
+  extra_details: string[];
+  can_snooze: boolean;
+}
+
+export interface ServerTriage {
+  items: ServerTriageEntry[];
+  total_count: number;
+  interrupt_count: number;
+  absorbed_count: number;
+  coalesced_count: number;
+  by_boundary: Record<BoundaryKind, number>;
+}
 
 export type TrustMode = "verbose" | "balanced" | "quiet";
 
@@ -39,8 +64,6 @@ export function trustModeMeta(
   }
 }
 
-export type BoundaryKind = "risk" | "tradeoff" | "stall" | "verify" | "org";
-
 export const BOUNDARY_KINDS: readonly BoundaryKind[] = [
   "risk",
   "stall",
@@ -49,7 +72,7 @@ export const BOUNDARY_KINDS: readonly BoundaryKind[] = [
   "org",
 ];
 
-export type PushTier = "absorb" | "inbox" | "interrupt";
+export type PushTier = "absorb" | TriageTier;
 
 export type BoundaryTone = "danger" | "warning" | "purple" | "info";
 
@@ -81,144 +104,11 @@ export function boundaryMeta(
   }
 }
 
-export interface TriageApprovalLike {
-  id: string;
-  kind: string;
-  session_id: string | null;
-  agent_id: string | null;
-  label: string;
-  summary: string | null;
-  excerpt: string;
-  options: ReadonlyArray<{
-    id: string;
-    label: string;
-    danger: boolean;
-    action: string;
-  }>;
-  resume: { mission: number; halt: number } | null;
-  judgement: { state: string | null; needs_human: number | null; reason: string | null } | null;
-  detected_at_ms: number | null;
-}
-
-const RISK_RE =
-  /\b(drop|delete|truncate|destroy|reset\s+--hard|force[- ]push|deploy|publish|prod[- ]?release|release[- ]to[- ]prod|publish[- ]to[- ]prod|production|prod|payment|billing|transfer|secret|credential|password|keychain|rm\s+-rf?)\b|删库|销毁|覆盖|重置|生产|发布|上线|扣款|资金|凭证|密钥|越权|高危/i;
-const STALL_RE =
-  /\b(halted?|stuck|stalled?|deadlock|loop|offline|outage|integrator_down|judge_down|node_lost|behind|unreachable|timeout|expired?)\b|停滞|死循环|卡死|断连|离线|暂停|阻断|失败|超时|过期|阻塞/i;
-const VERIFY_RE =
-  /\b(validator_defect|too[- ]?fast|assert(?:ion|s)?|skip(?:ped|ping)?|ignor(?:e|ed)|tamper(?:ed|ing)?|cheat(?:ing|ed)?|visual|layout|architect(?:ure)?|debt|gate)\b|断言|篡改|作弊|偏快|视觉|审美|架构|门禁|验收/i;
-const ANTI_GAMING_RE =
-  /\b(validator_defect|too[- ]?fast|tamper(?:ed|ing)?|cheat(?:ing|ed)?|assert(?:ion|s)?|skip(?:ped|ping)?)\b|断言|篡改|作弊|偏快/i;
-const ORG_RE =
-  /\b(org|legal|compliance|team|sign[- ]?off|external|owner_request_waiting|hold|source_away|third[- ]?party)\b|法务|合规|跨团队|外部|协商|签收|背书|到期|源.*等待/i;
-const TRADEOFF_RE =
-  /\b(conflict|ambigui(?:ty|ous)|tradeoff|trade-off|scope|choice|clarify|decide|question)\b|冲突|权衡|取舍|模糊|范围|选择|决定|确认/i;
-
-export interface BoundaryClassification {
-  boundary: BoundaryKind;
-  tier: Exclude<PushTier, "absorb">;
-}
-
-/** Classify an interactive Approval / live pane prompt into a 5-way objective boundary & severity tier. */
-export function classifyApprovalBoundary(
-  item: TriageApprovalLike,
-): BoundaryClassification {
-  const combined = `${item.kind} ${item.label} ${item.summary ?? ""} ${item.excerpt}`;
-  if (item.options.some((opt) => opt.danger) || RISK_RE.test(combined)) {
-    return { boundary: "risk", tier: "interrupt" };
-  }
-  if (item.kind === "mission_halted") {
-    return { boundary: "stall", tier: "interrupt" };
-  }
-  if (ANTI_GAMING_RE.test(combined)) {
-    return { boundary: "verify", tier: "interrupt" };
-  }
-  if (ORG_RE.test(combined)) {
-    return { boundary: "org", tier: "inbox" };
-  }
-  if (STALL_RE.test(combined)) {
-    return { boundary: "stall", tier: "inbox" };
-  }
-  if (item.kind === "choice" || TRADEOFF_RE.test(combined)) {
-    return { boundary: "tradeoff", tier: "inbox" };
-  }
-  if (VERIFY_RE.test(combined)) {
-    return { boundary: "verify", tier: "inbox" };
-  }
-  return { boundary: "tradeoff", tier: "inbox" };
-}
-
-function needAlertKind(item: Pick<NeedItem, "key" | "alertKind">): string | null {
-  if (item.alertKind) return item.alertKind;
-  if (!item.key.startsWith("alert:")) return null;
-  const raw = item.key.slice("alert:".length);
-  const sep = raw.indexOf(":");
-  return (sep === -1 ? raw : raw.slice(0, sep)) || null;
-}
-
-/** Classify a NeedItem from `/api/attention`, `/api/alerts`, or halted missions into 5 objective boundaries. */
-export function classifyNeedBoundary(item: NeedItem): BoundaryClassification {
-  const alertKind = needAlertKind(item);
-  const combined = `${item.key} ${alertKind ?? ""} ${item.title} ${item.detail ?? ""} ${item.full ?? ""}`;
-
-  if (item.key === "control:frozen") {
-    return { boundary: "stall", tier: "interrupt" };
-  }
-  if (RISK_RE.test(combined)) {
-    return { boundary: "risk", tier: "interrupt" };
-  }
-  if (item.key.startsWith("halted:") || alertKind === "mission_halted") {
-    return { boundary: "stall", tier: "interrupt" };
-  }
-  if (
-    alertKind === "deploy_failed" ||
-    alertKind === "integrator_down" ||
-    alertKind === "judge_down" ||
-    alertKind === "node_lost"
-  ) {
-    return { boundary: "stall", tier: "interrupt" };
-  }
-  if (item.key.startsWith("disk:") || item.key === "memory") {
-    return { boundary: "stall", tier: item.tone === "act" ? "interrupt" : "inbox" };
-  }
-  if (alertKind === "validator_defect" || VERIFY_RE.test(combined)) {
-    return {
-      boundary: "verify",
-      tier: ANTI_GAMING_RE.test(combined) ? "interrupt" : "inbox",
-    };
-  }
-  if (
-    item.key.startsWith("hold:") ||
-    alertKind === "owner_request_waiting" ||
-    alertKind === "source_away" ||
-    ORG_RE.test(combined)
-  ) {
-    return { boundary: "org", tier: "inbox" };
-  }
-  if (
-    alertKind === "agent_stuck" ||
-    alertKind === "task_stalled" ||
-    alertKind === "task_undelivered" ||
-    alertKind === "controller_behind" ||
-    STALL_RE.test(combined)
-  ) {
-    const severe =
-      item.tone === "act" &&
-      /\b(halted?|stuck|stalled?|down|lost|deadlock|loop)\b|停滞|死循环|卡死|失联|阻断/i.test(
-        combined,
-      );
-    return { boundary: "stall", tier: severe ? "interrupt" : "inbox" };
-  }
-  if (TRADEOFF_RE.test(combined)) {
-    return { boundary: "tradeoff", tier: "inbox" };
-  }
-  return { boundary: "tradeoff", tier: "inbox" };
-}
-
 export interface TriageEntry {
   id: string;
   source: "approval" | "need" | "control";
   boundary: BoundaryKind;
-  tier: Exclude<PushTier, "absorb">;
+  tier: TriageTier;
   title: string;
   detail: string | null;
   full: string | null;
@@ -243,152 +133,32 @@ export interface TriageModel {
   byBoundary: Record<BoundaryKind, number>;
 }
 
-export interface TriageInput {
-  needs: readonly NeedItem[];
-  allNeeds?: readonly NeedItem[];
-  approvals: readonly TriageApprovalLike[];
+/**
+ * Project backend-triaged entries with client-side 30m snooze preferences and
+ * local control-plane freshness warning.
+ */
+export function projectTriageView(input: {
+  serverTriage: ServerTriage | null | undefined;
   freshnessLevel: "fresh" | "aging" | "frozen";
   snoozedUntilByKey?: Readonly<Record<string, number>>;
   nowMs: number;
   locale: Locale;
-}
-
-const BOUNDARY_PRIORITY: Record<BoundaryKind, number> = {
-  risk: 0,
-  stall: 1,
-  verify: 2,
-  tradeoff: 3,
-  org: 4,
-};
-
-function mergeNeedGroupKey(item: NeedItem, boundary: BoundaryKind): string {
-  if (item.resume) return `${boundary}:mission:${item.resume.mission}`;
-  if (item.session) return `${boundary}:session:${item.session}`;
-  const alertKind = needAlertKind(item);
-  if (alertKind) return `${boundary}:alert:${alertKind}:${item.key}`;
-  return `${boundary}:key:${item.key}`;
-}
-
-function emptyBoundaryCounts(): Record<BoundaryKind, number> {
-  return { risk: 0, stall: 0, verify: 0, tradeoff: 0, org: 0 };
-}
-
-/**
- * Deduplicate, classify, absorb low-noise signals, coalesce bursts, and apply
- * user snoozes to produce a calm Push Triage Inbox model.
- */
-export function buildTriageModel(input: TriageInput): TriageModel {
-  const {
-    needs,
-    allNeeds,
-    approvals,
-    freshnessLevel,
-    snoozedUntilByKey = {},
-    nowMs,
-    locale,
-  } = input;
-
-  let absorbedCount = 0;
-  let coalescedCount = 0;
+}): TriageModel {
+  const { serverTriage, freshnessLevel, snoozedUntilByKey = {}, nowMs, locale } = input;
+  const byBoundary: Record<BoundaryKind, number> = {
+    risk: 0,
+    stall: 0,
+    verify: 0,
+    tradeoff: 0,
+    org: 0,
+  };
+  const items: TriageEntry[] = [];
+  const interruptItems: TriageEntry[] = [];
+  const inboxItems: TriageEntry[] = [];
   let snoozedCount = 0;
 
-  // Count non-actionable `allNeeds` signals absorbed out of the actionable queue.
-  const activeNeedKeys = new Set(needs.map((n) => n.key));
-  for (const extra of allNeeds ?? []) {
-    if (!activeNeedKeys.has(extra.key)) absorbedCount += 1;
-  }
-
-  const entries: TriageEntry[] = [];
-  const approvalMissions = new Set<number>();
-  const approvalSessions = new Set<string>();
-
-  for (const app of approvals) {
-    if (app.resume) approvalMissions.add(app.resume.mission);
-    if (app.session_id) approvalSessions.add(app.session_id);
-    const { boundary, tier } = classifyApprovalBoundary(app);
-    const id = `approval:${app.id}`;
-    const canSnooze = boundary !== "risk";
-    if (canSnooze && (snoozedUntilByKey[id] ?? 0) > nowMs) {
-      snoozedCount += 1;
-      continue;
-    }
-    entries.push({
-      id,
-      source: "approval",
-      boundary,
-      tier,
-      title: app.agent_id ? `${app.agent_id} · ${app.label}` : app.label,
-      detail: app.summary ?? (app.excerpt || null),
-      full: app.excerpt || null,
-      since_ms: app.detected_at_ms,
-      session: app.session_id,
-      command: null,
-      resume: app.resume,
-      coalescedCount: 1,
-      extraDetails: [],
-      canSnooze,
-    });
-  }
-
-  // Filter out needs already represented by a live interactive approval, then coalesce bursts.
-  const needGroups = new Map<string, TriageEntry>();
-  for (const item of needs) {
-    if (item.resume && approvalMissions.has(item.resume.mission)) {
-      absorbedCount += 1;
-      continue;
-    }
-    if (
-      item.session &&
-      approvalSessions.has(item.session) &&
-      (item.key.startsWith("question:") || item.key.startsWith("attention:"))
-    ) {
-      absorbedCount += 1;
-      continue;
-    }
-    const { boundary, tier } = classifyNeedBoundary(item);
-    const groupKey = mergeNeedGroupKey(item, boundary);
-    const existing = needGroups.get(groupKey);
-    if (existing) {
-      existing.coalescedCount += 1;
-      coalescedCount += 1;
-      if (tier === "interrupt") existing.tier = "interrupt";
-      if (item.since_ms !== null && (existing.since_ms === null || item.since_ms < existing.since_ms)) {
-        existing.since_ms = item.since_ms;
-      }
-      if (!existing.command && item.command) existing.command = item.command;
-      const snippet = item.detail ? `${item.title}: ${item.detail}` : item.title;
-      if (!existing.extraDetails.includes(snippet)) existing.extraDetails.push(snippet);
-      continue;
-    }
-    const id = `need:${groupKey}`;
-    needGroups.set(groupKey, {
-      id,
-      source: "need",
-      boundary,
-      tier,
-      title: item.title,
-      detail: item.detail,
-      full: item.full ?? null,
-      since_ms: item.since_ms,
-      session: item.session,
-      command: item.command,
-      resume: item.resume ?? null,
-      coalescedCount: 1,
-      extraDetails: [],
-      canSnooze: boundary !== "risk",
-    });
-  }
-
-  for (const grouped of needGroups.values()) {
-    if (grouped.canSnooze && (snoozedUntilByKey[grouped.id] ?? 0) > nowMs) {
-      snoozedCount += 1;
-      continue;
-    }
-    entries.push(grouped);
-  }
-
   if (freshnessLevel === "frozen") {
-    entries.push({
+    const frozenEntry: TriageEntry = {
       id: "control:frozen",
       source: "control",
       boundary: "stall",
@@ -406,98 +176,78 @@ export function buildTriageModel(input: TriageInput): TriageModel {
       coalescedCount: 1,
       extraDetails: [],
       canSnooze: false,
-    });
+    };
+    items.push(frozenEntry);
+    interruptItems.push(frozenEntry);
+    byBoundary.stall += 1;
   }
 
-  entries.sort((left, right) => {
-    const tierDiff = (left.tier === "interrupt" ? 0 : 1) - (right.tier === "interrupt" ? 0 : 1);
-    if (tierDiff !== 0) return tierDiff;
-    const boundaryDiff = BOUNDARY_PRIORITY[left.boundary] - BOUNDARY_PRIORITY[right.boundary];
-    if (boundaryDiff !== 0) return boundaryDiff;
-    return (left.since_ms ?? Number.MAX_SAFE_INTEGER) - (right.since_ms ?? Number.MAX_SAFE_INTEGER);
-  });
-
-  const byBoundary = emptyBoundaryCounts();
-  const interruptItems: TriageEntry[] = [];
-  const inboxItems: TriageEntry[] = [];
-  for (const entry of entries) {
+  for (const raw of serverTriage?.items ?? []) {
+    const canSnooze = raw.can_snooze && raw.boundary !== "risk";
+    if (canSnooze && (snoozedUntilByKey[raw.id] ?? 0) > nowMs) {
+      snoozedCount += 1;
+      continue;
+    }
+    const entry: TriageEntry = {
+      id: raw.id,
+      source: raw.source,
+      boundary: raw.boundary,
+      tier: raw.tier,
+      title: raw.title,
+      detail: raw.detail,
+      full: raw.full,
+      since_ms: raw.since_ms,
+      session: raw.session,
+      command: raw.command,
+      resume: raw.resume,
+      coalescedCount: raw.coalesced_count,
+      extraDetails: raw.extra_details,
+      canSnooze,
+    };
+    items.push(entry);
     byBoundary[entry.boundary] += 1;
     if (entry.tier === "interrupt") interruptItems.push(entry);
     else inboxItems.push(entry);
   }
 
   return {
-    items: entries,
+    items,
     interruptItems,
     inboxItems,
-    totalCount: entries.length,
+    totalCount: items.length,
     interruptCount: interruptItems.length,
-    absorbedCount,
-    coalescedCount,
+    absorbedCount: serverTriage?.absorbed_count ?? 0,
+    coalescedCount: serverTriage?.coalesced_count ?? 0,
     snoozedCount,
     byBoundary,
   };
 }
 
-export interface AgentCadenceInfo {
-  status: "flowing" | "quiet_long" | "idle";
-  silentMs: number | null;
-  label: string | null;
-}
-
-const QUIET_LONG_MS = 10 * 60_000;
-
-function formatMinutesShort(ms: number, locale: Locale): string {
-  const min = Math.max(1, Math.round(ms / 60_000));
-  if (min < 60) return locale === "zh" ? `${min}分钟` : `${min}m`;
-  const h = Math.round(min / 60);
-  return locale === "zh" ? `${h}小时` : `${h}h`;
-}
-
-/** Distinguish true active execution from long-silent potential stalls for Humans' Pull view. */
-export function evaluateAgentCadence(
-  agent: Pick<
-    FleetAgent,
-    "live" | "state" | "state_since_ms" | "activity" | "last_event_at_ms" | "silence_ms" | "liveness_state"
-  >,
-  nowMs: number,
+/** Format server-evaluated agent cadence state (`flowing` / `quiet_long` / `idle`). */
+export function formatCadenceLabel(
+  cadence: AgentCadence | null | undefined,
+  silenceMs: number | null | undefined,
   locale: Locale,
-): AgentCadenceInfo {
-  if (!agent.live) {
-    return { status: "idle", silentMs: null, label: null };
+): string | null {
+  if (cadence === "flowing") {
+    return locale === "zh" ? "节拍正常" : "on cadence";
   }
-  const working =
-    agent.state === "WORKING" ||
-    agent.activity.current_tool !== null ||
-    agent.activity.jobs.length > 0;
-  if (!working) {
-    return { status: "idle", silentMs: null, label: null };
+  if (cadence === "quiet_long") {
+    if (silenceMs !== null && silenceMs !== undefined) {
+      const min = Math.max(1, Math.round(silenceMs / 60_000));
+      const dur =
+        min < 60
+          ? locale === "zh"
+            ? `${min}分钟`
+            : `${min}m`
+          : locale === "zh"
+            ? `${Math.round(min / 60)}小时`
+            : `${Math.round(min / 60)}h`;
+      return locale === "zh" ? `静默 ${dur}` : `quiet ${dur}`;
+    }
+    return locale === "zh" ? "静默较久" : "quiet long";
   }
-  const lastAt =
-    agent.activity.last_event_at_ms ?? agent.last_event_at_ms ?? agent.state_since_ms;
-  const silentMs =
-    agent.silence_ms ?? (lastAt !== null ? Math.max(0, nowMs - lastAt) : null);
-
-  if (
-    agent.liveness_state === "loop_stalled" ||
-    (silentMs !== null && silentMs >= QUIET_LONG_MS)
-  ) {
-    const dur = silentMs !== null ? formatMinutesShort(silentMs, locale) : "";
-    return {
-      status: "quiet_long",
-      silentMs,
-      label:
-        locale === "zh"
-          ? `静默 ${dur || "较久"}`
-          : `quiet ${dur || "long"}`,
-    };
-  }
-
-  return {
-    status: "flowing",
-    silentMs,
-    label: locale === "zh" ? "节拍正常" : "on cadence",
-  };
+  return null;
 }
 
 /** Generate a factual 3-line stakeholder update summary ready for copying. */

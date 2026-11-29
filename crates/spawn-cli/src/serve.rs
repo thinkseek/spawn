@@ -170,6 +170,7 @@ mod prov;
 mod pwa;
 mod storage;
 mod stream;
+mod triage;
 
 use auth_token::AuthPrincipal;
 
@@ -4160,8 +4161,7 @@ fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, S
 /// at `SPAWN_NODE_LOW_BATTERY_PCT` (issue #91, crate nodes/power.rs):
 /// `low_battery_drain`, `effective_drained` and `schedulable`, which leave
 /// its `state` and the owner's drain as they are.
-fn nodes() -> Result<Value, String> {
-    let store = open_store()?;
+pub(super) fn nodes_for_store(store: &spawn_postgres::PostgresStore) -> Result<Value, String> {
     let p1 = store.nodes().map_err(|error| error.to_string())?;
     let v1 = match store.nodes_v1() {
         Ok(nodes) => nodes,
@@ -4177,15 +4177,20 @@ fn nodes() -> Result<Value, String> {
     let lost_ms = if v1.is_empty() {
         spawn_postgres::DEFAULT_NODE_LOST_MS
     } else {
-        node_v1_lost_after_ms(&store)?
+        node_v1_lost_after_ms(store)?
     };
-    let merged = merge_nodes_with_v1(
+    Ok(merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
         lost_ms,
-    );
+    ))
+}
+
+fn nodes() -> Result<Value, String> {
+    let store = open_store()?;
+    let merged = nodes_for_store(&store)?;
     Ok(json!({ "nodes": merged }))
 }
 
@@ -5224,10 +5229,23 @@ fn with_fleet_liveness(agents: &mut Value, now_ms: i64) {
         } else {
             "active_heartbeat"
         };
+        let has_tool_or_jobs = agent.get("activity").is_some_and(|activity| {
+            activity
+                .get("current_tool")
+                .and_then(Value::as_str)
+                .is_some_and(|tool| !tool.is_empty())
+                || activity
+                    .get("jobs")
+                    .and_then(Value::as_array)
+                    .is_some_and(|jobs| !jobs.is_empty())
+        });
+        let cadence =
+            triage::agent_cadence(live, &state, liveness_state, silence_ms, has_tool_or_jobs);
         if let Some(fields) = agent.as_object_mut() {
             fields.insert("last_event_at_ms".to_string(), json!(last_event_at_ms));
             fields.insert("silence_ms".to_string(), json!(silence_ms));
             fields.insert("liveness_state".to_string(), json!(liveness_state));
+            fields.insert("cadence".to_string(), json!(cadence));
         }
     }
 }
@@ -5877,6 +5895,9 @@ fn fleet() -> Result<Value, String> {
     health["memory"] = crate::memory::report();
     health["storage"] = storage::report(&store, now_ms())?;
     health["backups"] = backups(&store)?;
+    let nodes = nodes_for_store(&store).unwrap_or_else(|_| Value::Array(Vec::new()));
+    health["compute"] =
+        triage::compute_resources_summary(&nodes, &health["memory"], &health["disk"]);
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &label_context(&store)?);
     with_fleet_liveness(&mut agents, until);
@@ -5884,6 +5905,7 @@ fn fleet() -> Result<Value, String> {
         "generated_at_ms": until,
         "agents": agents,
         "health": health,
+        "nodes": nodes,
     }))
 }
 
