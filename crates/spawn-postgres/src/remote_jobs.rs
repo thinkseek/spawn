@@ -81,6 +81,11 @@ pub enum RemoteJobKind {
     Build,
     /// A batch of DE work.
     DeBatch,
+    /// A remote agent session (AR-5B, `docs/ar-5b-remote-agent-contract.md`):
+    /// the wire's `JobKind::Agent`. The ledger's `kind` check admits it only
+    /// once the AR-5C schema step lands; until then enqueueing one is refused
+    /// by the database (fail closed).
+    Agent,
 }
 
 /// Where a remote job is (design §6.1).

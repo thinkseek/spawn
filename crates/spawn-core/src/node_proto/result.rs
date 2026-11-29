@@ -19,8 +19,8 @@ pub enum Signal {
     Name(String),
 }
 
-/// The inputs the node judged (compared field by field with the
-/// primary's, as `shadow.rs` does).
+/// The inputs the node judged, compared field by field with the ones the
+/// primary granted (`integrate/remote.rs`, `judge_stored`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultInputs {
     /// Base commit.
@@ -33,6 +33,53 @@ pub struct ResultInputs {
     pub scenarios_sha256: Option<String>,
     /// Selected scenario name.
     pub scenario: Option<String>,
+}
+
+/// The `wrapper_error` of an agent session the node stopped for a
+/// cooperative drain, its state handed off in [`AgentHandoff`] (Go
+/// `result.WrapAgentDrained`).
+pub const AGENT_DRAINED: &str = "agent_drained";
+
+/// Where a drained agent session can resume (Go `result.AgentHandoff` at
+/// `spawn-node@94e5bc16`): only an agent job's metadata line carries it, so
+/// [`ResultMeta`] does not; [`AgentHandoff::of_line`] reads it. Each field
+/// is written only when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHandoff {
+    /// Why the node handed the session off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_reason: Option<String>,
+    /// Node-local terminal the session ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    /// Engine the session ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// The engine's native session, to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    /// The workspace snapshot the session left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_snapshot_digest: Option<String>,
+    /// The last `agent-events` cursor the node pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_key: Option<String>,
+}
+
+impl AgentHandoff {
+    /// The `agent_handoff` of a metadata line ([`ResultMeta::parse`]'s
+    /// rules first: size, strict JSON, valid fields), or None when the
+    /// line carries none.
+    pub fn of_line(line: &[u8]) -> Result<Option<Self>, Error> {
+        /// The one member read here.
+        #[derive(Deserialize)]
+        struct Carrier {
+            #[serde(default)]
+            agent_handoff: Option<AgentHandoff>,
+        }
+        ResultMeta::parse(line)?;
+        Ok(json::parse::<Carrier>(line)?.agent_handoff)
+    }
 }
 
 /// A result's metadata line. `exit_code`, `signal` and `verdict_raw` are
