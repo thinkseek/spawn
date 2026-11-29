@@ -2,7 +2,7 @@ import { Orbit, ShieldAlert, WifiOff } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  bindCurrentDevice,
+  bindCurrentDeviceCookie,
   fetchActiveAlerts,
   fetchAlerts,
   fetchAttention,
@@ -574,12 +574,13 @@ function DashboardShell({
         autoBindAttemptedForTokenRef.current !== currentBearer
       ) {
         autoBindAttemptedForTokenRef.current = currentBearer;
-        const bindRes = await bindCurrentDevice(
-          { set_cookie: true, mint_new: false },
-          controller.signal,
-        ).catch(() => null);
-        if (cancelled || controller.signal.aborted || !bindRes) return;
-        if (bindRes.ok && bindRes.data.cookie_bound) {
+        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(
+          () => null,
+        );
+        if (cancelled || controller.signal.aborted || !bind) return;
+        // Only once the browser has sent the cookie back: a browser that
+        // keeps none goes on with its saved device token.
+        if (bind.kind === "bound") {
           setServeToken(null, { keepLive: true });
           setSessionRefreshSeq((n) => n + 1);
         }

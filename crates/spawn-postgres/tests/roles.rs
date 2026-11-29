@@ -663,9 +663,10 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 7] = [
+const HUMAN_FUNCTIONS: [&str; 8] = [
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
+    "spawn_human_device_tokens(text,jsonb) EXECUTE",
     "spawn_human_input(text,text,text) EXECUTE",
     "spawn_human_key(text,text,text) EXECUTE",
     "spawn_human_master_message(text,text,text) EXECUTE",
@@ -674,7 +675,7 @@ const HUMAN_FUNCTIONS: [&str; 7] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 6] = [
+const READER_FUNCTIONS: [&str; 7] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
@@ -682,7 +683,33 @@ const READER_FUNCTIONS: [&str; 6] = [
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
     "spawn_task_stages(bigint) EXECUTE",
+    "spawn_verify_device_token(text) EXECUTE",
 ];
+
+/// The one relation the reader does not select: the device tokens' hashes
+/// (schema.sql, `spawn_device_tokens`). The reader verifies a hash through
+/// `spawn_verify_device_token` alone.
+const READER_HIDDEN: &str = "spawn_device_tokens";
+
+/// Every relation of the schema but [`READER_HIDDEN`], which is one of them.
+fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
+    let relations = column(
+        client,
+        "select c.relname::text from pg_class c
+          where c.relnamespace = current_schema()::regnamespace
+            and c.relkind in ('r', 'p', 'v', 'm', 'f')",
+        &[],
+    );
+    assert!(relations.len() >= 40, "{} relations", relations.len());
+    assert!(
+        relations.iter().any(|relation| relation == READER_HIDDEN),
+        "{READER_HIDDEN} is a relation of the schema"
+    );
+    relations
+        .into_iter()
+        .filter(|relation| relation != READER_HIDDEN)
+        .collect()
+}
 
 /// The functions granted to a database's supervisor login (schema.sql).
 const SUPERVISOR_FUNCTIONS: [&str; 14] = [
@@ -850,9 +877,10 @@ fn nothing_else_is_granted(client: &mut Client, logins: [&str; 4]) {
 
 /// Issue #98: each restricted login of a database holds exactly its grants
 /// over the schema, in a database of its own so its logins are this
-/// case's alone. The human login calls its four `spawn_human_*` functions
-/// and selects nothing; the reader selects every relation, calls its read
-/// functions and writes nothing; the supervisor calls the mission
+/// case's alone. The human login calls its `spawn_human_*` functions
+/// and selects nothing; the reader selects every relation but the device
+/// tokens ([`READER_HIDDEN`]), calls its read functions and writes nothing;
+/// the supervisor calls the mission
 /// functions it decides with and selects their tables. None is a member of
 /// another role, and none writes a relation but by public's gateway insert
 /// into `agent_commands`, whose trigger checks its grants. Only the owner
@@ -861,13 +889,17 @@ fn nothing_else_is_granted(client: &mut Client, logins: [&str; 4]) {
 fn each_login_holds_exactly_its_grants_and_no_more() {
     let database = Database::new("roles_matrix", None);
     let name = database.name.clone();
-    PostgresStore::connect_with_options(
+    let store = PostgresStore::connect_with_options(
         &database.url(),
         &spawn_postgres::ConnectOptions::default(),
     )
-    .expect("connect")
-    .migrate()
-    .expect("migrate");
+    .expect("connect");
+    // Twice, as every later start applies the schema again: the reader's
+    // `grant select on all tables` takes in, from the second apply on, any
+    // table made after it in the file that is not revoked again each time.
+    store.migrate().expect("migrate");
+    store.migrate().expect("migrate again");
+    drop(store);
     let mut client = Client::connect(&database.url(), NoTls).expect("the owner in the database");
     let human = format!("spawn_human_{name}");
     let reader = format!("spawn_reader_{name}");
@@ -882,17 +914,10 @@ fn each_login_holds_exactly_its_grants_and_no_more() {
 
     let held_reader = held(&mut client, &reader);
     assert_eq!(held_reader.functions, READER_FUNCTIONS);
-    let relations = column(
-        &mut client,
-        "select c.relname::text from pg_class c
-          where c.relnamespace = current_schema()::regnamespace
-            and c.relkind in ('r', 'p', 'v', 'm', 'f')",
-        &[],
-    );
-    assert!(relations.len() >= 40, "{} relations", relations.len());
     assert_eq!(
-        held_reader.selects, relations,
-        "the reader selects every relation"
+        held_reader.selects,
+        relations_shown_to_the_reader(&mut client),
+        "the reader selects every relation but {READER_HIDDEN}"
     );
     assert_eq!(held_reader.writes, gateway);
 

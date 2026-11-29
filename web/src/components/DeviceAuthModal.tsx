@@ -16,9 +16,10 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
-  bindCurrentDevice,
+  bindCurrentDeviceCookie,
   fetchBoundDevices,
   logoutCurrentDevice,
+  mintPairingDevice,
   renameBoundDevice,
   revokeBoundDevice,
   setServeToken,
@@ -136,29 +137,38 @@ export function DeviceAuthModal({
     setBindingBrowser(true);
     setBindFeedback(null);
     setActionError(null);
-    const res = await bindCurrentDevice({
+    const bind = await bindCurrentDeviceCookie({
       label: bindLabel.trim() || defaultLabel,
       role: "operator",
-      set_cookie: true,
       mint_new: false,
     });
     setBindingBrowser(false);
-    if (!res.ok) {
-      setActionError(res.message);
-      return;
-    }
-    if (res.data.cookie_bound) {
-      setServeToken(null, { keepLive: true });
-      setBindLabel("");
-      setBindFeedback(
-        tr(
-          locale,
-          "当前浏览器已绑定 10 年期 HttpOnly Cookie，本地明文 Token 已清理。",
-          "Browser bound to a 10-year HttpOnly cookie; raw localStorage token cleared.",
-        ),
-      );
-      onSessionChanged();
-      void loadDevices();
+    switch (bind.kind) {
+      case "refused":
+        setActionError(bind.message);
+        return;
+      case "cookie_not_kept":
+        setActionError(
+          tr(
+            locale,
+            "浏览器未保留 Cookie（可能已禁用 Cookie），本浏览器继续使用已保存的 Token 登录。",
+            "This browser did not keep the cookie (cookies may be blocked); it stays signed in with its saved token.",
+          ),
+        );
+        void loadDevices();
+        return;
+      case "bound":
+        setServeToken(null, { keepLive: true });
+        setBindLabel("");
+        setBindFeedback(
+          tr(
+            locale,
+            "当前浏览器已绑定 10 年期 HttpOnly Cookie，本地明文 Token 已清理。",
+            "Browser bound to a 10-year HttpOnly cookie; raw localStorage token cleared.",
+          ),
+        );
+        onSessionChanged();
+        void loadDevices();
     }
   };
 
@@ -167,11 +177,9 @@ export function DeviceAuthModal({
     setMintingPair(true);
     setMintError(null);
     setActionError(null);
-    const res = await bindCurrentDevice({
+    const res = await mintPairingDevice({
       label: pairLabel.trim() || tr(locale, "便携设备", "Mobile device"),
       role: pairRole,
-      set_cookie: false,
-      mint_new: true,
     });
     setMintingPair(false);
     if (!res.ok) {

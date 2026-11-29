@@ -68,7 +68,11 @@
 //!   to say, and the comment `: keepalive` in its place every
 //!   [`KEEPALIVE`] of quiet. A stream opened with [`AuthPrincipal::ReadOnlyViewer`]
 //!   closes automatically at its `expires_at_ms` deadline so expired viewer
-//!   tokens receive no post-expiry events or probes.
+//!   tokens receive no post-expiry events or probes. A stream opened by a
+//!   device (`sd1.`) closes `DEVICE_STREAM_WINDOW_MS` after it opens, so a
+//!   device revoked meanwhile receives nothing past that; the page reconnects
+//!   from its cursor and is verified again
+//!   ([`AuthPrincipal::stream_expires_at_ms`]).
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -754,10 +758,11 @@ pub(super) fn stream(
     if let Ok(Some(ref active_pools)) = pools {
         // Shared hub listener runs strictly on `EVENTS_POOL`, leaving `READS_POOL`
         // free for transient catch-up and ordinary HTTP/IPC reads.
+        let now_ms = current_epoch_ms();
         if *request.method() == Method::Get
             && cursor(super::header(&request, "Last-Event-ID"), query).is_ok()
             && !matches!(
-                stream_window(principal.stream_expires_at_ms(), current_epoch_ms()),
+                stream_window(principal.stream_expires_at_ms(now_ms), now_ms),
                 StreamWindow::Expired
             )
         {
@@ -805,7 +810,8 @@ pub(super) fn serve_stream<S: StoreHandle>(
                 .map_err(|error| error.to_string());
         }
     };
-    let deadline_ms = principal.stream_expires_at_ms();
+    // Fixed once, as the stream opens: a device's window starts here.
+    let deadline_ms = principal.stream_expires_at_ms(current_epoch_ms());
     if matches!(
         stream_window(deadline_ms, current_epoch_ms()),
         StreamWindow::Expired

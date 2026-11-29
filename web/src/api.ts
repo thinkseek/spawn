@@ -7,6 +7,7 @@ import {
   classifyStorageTokenEvent,
   probeAuthWithFetch,
   serveCredential,
+  takeUrlToken,
   validateSubmittedToken,
   verifyTokenWithFetch,
   type AuthProbeResult,
@@ -15,6 +16,7 @@ import {
   type TokenVerifyResult,
 } from "./token.ts";
 import {
+  bindDeviceCookieWithFetch,
   bindDeviceWithFetch,
   fetchAuthSessionWithFetch,
   listDevicesWithFetch,
@@ -24,7 +26,9 @@ import {
   type AuthSessionInfo,
   type BindDeviceRequest,
   type BindDeviceResponse,
+  type CookieBindResult,
   type DeviceAuthResult,
+  type DeviceCookieRequest,
   type DeviceRole,
   type DeviceTokenRecord,
   type LogoutDeviceRequest,
@@ -411,25 +415,32 @@ export function normalizeSession(value: unknown): SessionDetail {
   };
 }
 
-/** The token `spawn serve` wants (`SPAWN_SERVE_TOKEN`): read from the page
- * URL's `?token=` once, then kept in this browser's localStorage, so new
- * tabs, reloads and restarts of the server need no token in the URL. The
- * token reads, and lets this page type into a session; a wrong one is
- * replaced by the next `?token=`.
- *
- * The token leaves the address bar (and so history and screenshots) before
- * storage is touched: a browser whose storage throws keeps it in memory
- * only, never in the URL. */
-const tokenChoice: TokenChoice = (() => {
-  const fromUrl =
-    typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("token") : null;
-  if (fromUrl !== null) {
+/** The token the page address carries (`#token=` or `?token=`,
+ * [`takeUrlToken`]), taken out of the address bar (and so history and
+ * screenshots) at once. */
+function takeAddressToken(): string | null {
+  if (typeof window === "undefined") return null;
+  const taken = takeUrlToken(window.location.href);
+  if (taken.token !== null) {
     try {
-      window.history.replaceState(null, "", withoutToken(window.location.href));
+      window.history.replaceState(null, "", taken.href);
     } catch {
       // No history API: nothing more can be done about the address bar.
     }
   }
+  return taken.token;
+}
+
+/** The token `spawn serve` wants (`SPAWN_SERVE_TOKEN`, or a device's
+ * `sd1.`): read from the page address once, then kept in this browser's
+ * localStorage, so new tabs, reloads and restarts of the server need no
+ * token in the URL. The token reads, and lets this page type into a
+ * session; a wrong one is replaced by the next one an address carries.
+ *
+ * The token leaves the address bar before storage is touched: a browser
+ * whose storage throws keeps it in memory only, never in the URL. */
+const tokenChoice: TokenChoice = (() => {
+  const fromUrl = takeAddressToken();
   let saved: string | null = null;
   try {
     saved = localStorage.getItem(TOKEN_KEY);
@@ -475,11 +486,6 @@ function advanceAuthEpoch(): void {
   authEpoch += 1;
   reads.clear();
   for (const listener of authEpochListeners) listener(authEpoch);
-}
-
-/** Advance the auth epoch and flush ETag caches (e.g. after cookie bind or logout). */
-export function bumpAuthEpoch(): void {
-  advanceAuthEpoch();
 }
 
 const sameOriginFetch = (url: string, init: RequestInit): Promise<Response> =>
@@ -528,7 +534,9 @@ export type {
   AuthSessionInfo,
   BindDeviceRequest,
   BindDeviceResponse,
+  CookieBindResult,
   DeviceAuthResult,
+  DeviceCookieRequest,
   DeviceRole,
   DeviceTokenRecord,
   LogoutDeviceRequest,
@@ -603,13 +611,14 @@ if (typeof window !== "undefined") {
       emitAuthSync(change);
     }
   });
-}
-
-/** `href` without its `?token=` parameter; every other part is kept. */
-export function withoutToken(href: string): string {
-  const url = new URL(href);
-  url.searchParams.delete("token");
-  return url.toString();
+  // A pairing link opened in a tab already on this page changes the fragment
+  // only: nothing loads again, so the token is taken here.
+  window.addEventListener("hashchange", () => {
+    const token = serveCredential(takeAddressToken());
+    if (token === null || token === serveToken) return;
+    setServeToken(token);
+    emitAuthSync({ kind: "token_updated", token });
+  });
 }
 
 export type ApiRequestAccess = "read" | "write";
@@ -1155,45 +1164,52 @@ export async function fetchAuthSession(
   return res;
 }
 
-/** `POST /api/auth/device/bind` using an interactive submitted token before entering the shell. */
-export async function bindDeviceWithToken(
+/** Bind this browser's device cookie with a token typed at the gate, before
+ * entering the shell ([`bindDeviceCookieWithFetch`]). */
+export async function bindDeviceCookieWithToken(
   rawToken: string,
-  body: BindDeviceRequest,
+  body: DeviceCookieRequest,
   signal?: AbortSignal,
-): Promise<DeviceAuthResult<BindDeviceResponse>> {
+): Promise<CookieBindResult> {
   const checked = validateSubmittedToken(rawToken);
   if (!checked.ok) {
-    return {
-      ok: false,
-      status: 400,
-      message: checked.message,
-      code: "invalid_token_format",
-    };
+    return { kind: "refused", status: 400, message: checked.message, code: "invalid_token_format" };
   }
-  const res = await bindDeviceWithFetch(
+  const res = await bindDeviceCookieWithFetch(
     sameOriginFetch,
     body,
-    {
-      Accept: "application/json",
-      Authorization: `Bearer ${checked.token}`,
-    },
+    { Accept: "application/json", Authorization: `Bearer ${checked.token}` },
     signal,
   );
-  if (res.ok && res.data.cookie_bound) advanceAuthEpoch();
+  if (res.kind === "bound") advanceAuthEpoch();
   return res;
 }
 
-/** `POST /api/auth/device/bind` using the current session credentials (e.g. mint pairing link or bind cookie). */
-export async function bindCurrentDevice(
-  body: BindDeviceRequest = {},
+/** Bind this browser's device cookie with the page's current credential
+ * ([`bindDeviceCookieWithFetch`]). Only `bound` says the saved token may go. */
+export async function bindCurrentDeviceCookie(
+  body: DeviceCookieRequest = {},
+  signal?: AbortSignal,
+): Promise<CookieBindResult> {
+  const res = await bindDeviceCookieWithFetch(sameOriginFetch, body, apiHeaders(), signal);
+  if (res.kind === "refused") reportUnauthorizedStatus(res.status);
+  if (res.kind === "bound") advanceAuthEpoch();
+  return res;
+}
+
+/** `POST /api/auth/device/bind` with no cookie: mint a pairing credential for
+ * another device, returned once in the answer. */
+export async function mintPairingDevice(
+  body: Pick<BindDeviceRequest, "label" | "role">,
   signal?: AbortSignal,
 ): Promise<DeviceAuthResult<BindDeviceResponse>> {
-  const res = await bindDeviceWithFetch(sameOriginFetch, body, apiHeaders(), signal);
-  if (!res.ok) {
-    reportUnauthorizedStatus(res.status);
-    return res;
-  }
-  if (res.data.cookie_bound) advanceAuthEpoch();
+  const res = await bindDeviceWithFetch(
+    sameOriginFetch,
+    { ...body, set_cookie: false, mint_new: true },
+    apiHeaders(),
+    signal,
+  );
+  if (!res.ok) reportUnauthorizedStatus(res.status);
   return res;
 }
 

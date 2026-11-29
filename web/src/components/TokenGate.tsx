@@ -2,7 +2,7 @@ import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
 import { useId, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 
-import { bindDeviceWithToken, setServeToken, verifyAndApplyToken } from "../api";
+import { bindDeviceCookieWithToken, setServeToken, verifyAndApplyToken } from "../api";
 import { suggestDefaultDeviceLabel } from "../deviceAuth";
 import type { AuthPromptReason } from "../token";
 import { LocaleSwitch, ThemeSwitch } from "./Sidebar";
@@ -19,8 +19,9 @@ interface TokenGateProps {
 /**
  * Centered token-only login gate shown whenever `spawn serve` requires bearer auth.
  * Supports one-time authentication that upgrades into a 10-year HttpOnly device cookie
- * (clearing any secret from `localStorage`), with automatic fallback to standard bearer verification
- * when the token is a read-only viewer token or when Postgres device persistence is unavailable.
+ * (clearing any secret from `localStorage` once the browser is seen to send the cookie back),
+ * with automatic fallback to standard bearer verification when the browser keeps no cookie,
+ * the token is a read-only viewer token or Postgres device persistence is unavailable.
  */
 export function TokenGate({
   reason,
@@ -75,19 +76,18 @@ export function TokenGate({
     setClearedNote(null);
     try {
       if (rememberDevice) {
-        const bindRes = await bindDeviceWithToken(token, {
+        const bind = await bindDeviceCookieWithToken(token, {
           label: deviceLabel.trim() || undefined,
-          set_cookie: true,
         });
-        if (bindRes.ok && bindRes.data.cookie_bound) {
-          // Device cookie holds the persistent credential cleanly inside HttpOnly storage;
-          // wipe any legacy secret from localStorage.
+        if (bind.kind === "bound") {
+          // The browser sent the HttpOnly cookie back: it holds the
+          // credential now, so any secret saved in localStorage goes.
           setServeToken(null);
           setToken("");
           onAuthenticated();
           return;
         }
-        if (!bindRes.ok && bindRes.status === 401) {
+        if (bind.kind === "refused" && bind.status === 401) {
           setError(
             tr(
               locale,
@@ -97,10 +97,13 @@ export function TokenGate({
           );
           return;
         }
-        if (!bindRes.ok && bindRes.status === 400) {
-          setError(bindRes.message);
+        if (bind.kind === "refused" && bind.status === 400) {
+          setError(bind.message);
           return;
         }
+        // The cookie was not kept, or this token binds none (a read-only
+        // viewer token, no device store): the token itself signs in below
+        // and stays saved.
       }
 
       const verdict = await verifyAndApplyToken(token);
@@ -325,8 +328,8 @@ export function TokenGate({
             <p className="mt-4 text-caption leading-relaxed text-faint-foreground">
               {tr(
                 locale,
-                "可在服务端 spawn.env 查看 SPAWN_SERVE_TOKEN，或在其他已授权设备的「设备管理」中生成免登配对链接 /?token=sd1....。",
-                "Find SPAWN_SERVE_TOKEN in spawn.env, or generate a /?token=sd1.... pairing link from Device Management on an authorized browser.",
+                "可在服务端 spawn.env 查看 SPAWN_SERVE_TOKEN，或在其他已授权设备的「设备管理」中生成免登配对链接 /#token=sd1....。",
+                "Find SPAWN_SERVE_TOKEN in spawn.env, or generate a /#token=sd1.... pairing link from Device Management on an authorized browser.",
               )}
             </p>
           </section>
