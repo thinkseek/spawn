@@ -80,7 +80,8 @@ subscribeAuthSync(() => {
   queueItemEtagCache.clear();
 });
 
-const browserFetch: AgentFetch = (url, init) => fetch(url, init);
+const browserFetch: AgentFetch = (url, init) =>
+  fetch(url, { credentials: "same-origin", ...init });
 const onUnauthorized = () => reportUnauthorizedStatus(401);
 
 export function clearAgentRuntimeCaches(): void {

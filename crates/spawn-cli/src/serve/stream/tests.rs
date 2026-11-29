@@ -16,11 +16,40 @@ use spawn_core::id::{AgentId, SessionId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{ConnectOptions, PostgresStore};
 
-use super::super::auth_token::{AuthPrincipal, current_epoch_ms};
-use super::{
-    Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up, cursor, listen, resync,
-    serve_stream, sse_word, stream_window,
+use super::super::auth_token::{
+    AuthPrincipal, DEVICE_STREAM_WINDOW, StreamDeadline, current_epoch_ms,
 };
+use super::super::transport::BoundServer;
+use super::{
+    Clocks, EmitOutcome, Ended, Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up,
+    cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, resync, serve_stream,
+    sse_word, stream_head, stream_window,
+};
+
+/// The front door production serves through, on a port of its own.
+fn front_door() -> BoundServer {
+    BoundServer::bind("127.0.0.1:0").expect("listen")
+}
+
+/// `serve_stream` on the next request of `server`, with that request's
+/// connection at the front door, as production hands it; the query is the
+/// URL's, as `handle` routes it.
+fn serve_next<S: super::StoreHandle>(
+    server: &BoundServer,
+    hub: &Hub,
+    open: &dyn Fn() -> Result<S, String>,
+    deadline: StreamDeadline,
+    keepalive: Duration,
+) -> Result<(), String> {
+    let request = server.recv().map_err(|error| error.to_string())?;
+    let abort = server.peers().client(&request).map(|client| client.abort);
+    let query = request
+        .url()
+        .split_once('?')
+        .map_or("", |(_, query)| query)
+        .to_string();
+    serve_stream(request, &query, deadline, hub, open, keepalive, abort)
+}
 
 #[test]
 fn a_frame_is_id_event_and_one_data_line() {
@@ -234,18 +263,16 @@ fn a_whole_stream_over_http_replays_keeps_alive_and_goes_on_live() {
     let first = append(&store, 1);
     let second = append(&store, 2);
     let hub = Arc::new(Hub::new(64));
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-    let port = server.server_addr().to_ip().expect("ip").port();
+    let server = front_door();
+    let port = server.address().port();
     let serving = {
         let (hub, open) = (Arc::clone(&hub), Arc::clone(&open));
         std::thread::spawn(move || {
-            let request = server.recv().expect("a request");
-            serve_stream(
-                request,
-                &format!("after_event_id={first}"),
-                AuthPrincipal::LocalOwner,
+            serve_next(
+                &server,
                 &hub,
                 &*open,
+                StreamDeadline::Unbounded,
                 Duration::from_millis(200),
             )
         })
@@ -359,14 +386,14 @@ impl Write for Stuck {
 
 #[test]
 fn a_write_a_page_never_takes_ends_its_stream_in_time() {
-    let mut writer = TimedWriter::new(Box::new(Stuck), Duration::from_millis(200));
+    let mut writer = TimedWriter::new(Box::new(Stuck), Duration::from_millis(200), None);
     let started = Instant::now();
     let error = writer.emit(": keepalive\n\n").expect_err("timed out");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(2));
     // The writer is spent: the next write fails at once too.
     assert!(writer.emit("x").is_err());
-    let mut fine = TimedWriter::new(Box::new(Vec::new()), Duration::from_secs(1));
+    let mut fine = TimedWriter::new(Box::new(Vec::new()), Duration::from_secs(1), None);
     assert!(fine.emit("event: ready\n\n").is_ok());
 }
 
@@ -406,18 +433,16 @@ fn after_an_idle_hub_a_new_stream_gets_its_first_live_event_every_round() {
         }
         assert_eq!(hub.subscribers(), 0, "round {round}: idle");
         std::thread::sleep(Duration::from_millis(1200));
-        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-        let port = server.server_addr().to_ip().expect("ip").port();
+        let server = front_door();
+        let port = server.address().port();
         let serving = {
             let (hub, open) = (Arc::clone(&hub), Arc::clone(&open));
             std::thread::spawn(move || {
-                let request = server.recv().expect("a request");
-                serve_stream(
-                    request,
-                    "",
-                    AuthPrincipal::LocalOwner,
+                serve_next(
+                    &server,
                     &hub,
                     &*open,
+                    StreamDeadline::Unbounded,
                     Duration::from_millis(200),
                 )
             })
@@ -503,24 +528,16 @@ fn a_stream_with_after_replays_the_events_after_it() {
     let (_schema, store, open) = reader_schema("stream_after");
     let ids: Vec<i64> = (1..=5).map(|n| append(&store, n)).collect();
     let hub = Arc::new(Hub::new(64));
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-    let port = server.server_addr().to_ip().expect("ip").port();
+    let server = front_door();
+    let port = server.address().port();
     let serving = {
         let (hub, open) = (Arc::clone(&hub), Arc::clone(&open));
         std::thread::spawn(move || {
-            let request = server.recv().expect("a request");
-            // As `handle` routes it: the query is the URL's.
-            let query = request
-                .url()
-                .split_once('?')
-                .map(|(_, query)| query.to_string())
-                .unwrap_or_default();
-            serve_stream(
-                request,
-                &query,
-                AuthPrincipal::LocalOwner,
+            serve_next(
+                &server,
                 &hub,
                 &*open,
+                StreamDeadline::Unbounded,
                 Duration::from_millis(200),
             )
         })
@@ -572,8 +589,8 @@ fn churn_server(
     Arc<std::sync::atomic::AtomicUsize>,
     std::thread::JoinHandle<()>,
 ) {
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-    let port = server.server_addr().to_ip().expect("ip").port();
+    let server = front_door();
+    let port = server.address().port();
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (hub, open, counted, stop) = (
         Arc::clone(hub),
@@ -587,6 +604,7 @@ fn churn_server(
                 continue;
             };
             let (hub, open, counted) = (Arc::clone(&hub), Arc::clone(&open), Arc::clone(&counted));
+            let abort = server.peers().client(&request).map(|client| client.abort);
             counted.fetch_add(1, Ordering::AcqRel);
             std::thread::spawn(move || {
                 let query = request
@@ -597,10 +615,11 @@ fn churn_server(
                 let outcome = serve_stream(
                     request,
                     &query,
-                    AuthPrincipal::LocalOwner,
+                    StreamDeadline::Unbounded,
                     &hub,
                     &*open,
                     super::KEEPALIVE,
+                    abort,
                 );
                 counted.fetch_sub(1, Ordering::AcqRel);
                 outcome.expect("no error");
@@ -731,20 +750,12 @@ fn a_quiet_stream_probes_between_keepalives() {
     // Keepalives are never closer than this (one probe's slack).
     let spacing = super::PROBE * 2;
     let keep = ": keepalive\n\n";
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-    let port = server.server_addr().to_ip().expect("ip").port();
+    let server = front_door();
+    let port = server.address().port();
     let serving = {
         let (hub, open) = (Arc::clone(&hub), Arc::clone(&open));
         std::thread::spawn(move || {
-            let request = server.recv().expect("a request");
-            serve_stream(
-                request,
-                "",
-                AuthPrincipal::LocalOwner,
-                &hub,
-                &*open,
-                keepalive,
-            )
+            serve_next(&server, &hub, &*open, StreamDeadline::Unbounded, keepalive)
         })
     };
     let mut client = page(port, "/api/stream");
@@ -781,47 +792,131 @@ fn a_quiet_stream_probes_between_keepalives() {
 
 #[test]
 fn stream_window_enforces_exact_deadline_bounds() {
-    assert_eq!(stream_window(None, Some(1_000)), StreamWindow::Unbounded);
-    assert_eq!(stream_window(None, None), StreamWindow::Unbounded);
+    let at = |wall_ms: Option<i64>| Clocks {
+        monotonic: Instant::now(),
+        wall_ms,
+    };
+    let viewer = |expires_at_ms: i64| StreamDeadline::WallClock { expires_at_ms };
     assert_eq!(
-        stream_window(Some(2_000), Some(1_500)),
+        stream_window(StreamDeadline::Unbounded, at(Some(1_000))),
+        StreamWindow::Unbounded
+    );
+    assert_eq!(
+        stream_window(StreamDeadline::Unbounded, at(None)),
+        StreamWindow::Unbounded
+    );
+    assert_eq!(
+        stream_window(viewer(2_000), at(Some(1_500))),
         StreamWindow::Remaining(Duration::from_millis(500))
     );
     assert_eq!(
-        stream_window(Some(2_000), Some(2_000)),
+        stream_window(viewer(2_000), at(Some(2_000))),
         StreamWindow::Expired
     );
     assert_eq!(
-        stream_window(Some(2_000), Some(2_500)),
+        stream_window(viewer(2_000), at(Some(2_500))),
         StreamWindow::Expired
     );
-    assert_eq!(stream_window(Some(2_000), None), StreamWindow::Expired);
+    assert_eq!(
+        stream_window(viewer(2_000), at(None)),
+        StreamWindow::Expired
+    );
 }
 
-fn run_viewer_stream_once(
+/// B3: a device's window is read on the monotonic clock alone. Whatever the
+/// time of day says (set back a year, set forward a year, unreadable), the
+/// stream has exactly what is left of its five minutes, and nothing once
+/// they have passed.
+#[test]
+fn a_device_stream_window_ignores_the_time_of_day() {
+    const YEAR_MS: i64 = 365 * 24 * 3_600 * 1_000;
+    let opened = Instant::now();
+    let opened_wall_ms = current_epoch_ms().expect("clock");
+    let walls = [
+        Some(opened_wall_ms),
+        Some(opened_wall_ms - YEAR_MS),
+        Some(opened_wall_ms + YEAR_MS),
+        Some(i64::MIN),
+        Some(i64::MAX),
+        None,
+    ];
+    for device in [
+        AuthPrincipal::DeviceOperator {
+            device_id: "dev_0123456789abcdef".to_string(),
+            label: "iPad".to_string(),
+            via_cookie: true,
+        },
+        AuthPrincipal::DeviceViewer {
+            device_id: "dev_fedcba9876543210".to_string(),
+            label: "Display".to_string(),
+            via_cookie: false,
+        },
+    ] {
+        let deadline = device.stream_deadline(opened);
+        for wall_ms in walls {
+            let after = |elapsed: Duration| {
+                stream_window(
+                    deadline,
+                    Clocks {
+                        monotonic: opened + elapsed,
+                        wall_ms,
+                    },
+                )
+            };
+            assert_eq!(
+                after(Duration::ZERO),
+                StreamWindow::Remaining(DEVICE_STREAM_WINDOW),
+                "as it opens, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW.saturating_sub(Duration::from_secs(1))),
+                StreamWindow::Remaining(Duration::from_secs(1)),
+                "a second before the end, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW),
+                StreamWindow::Expired,
+                "at the end, the time of day {wall_ms:?}"
+            );
+            assert_eq!(
+                after(DEVICE_STREAM_WINDOW + Duration::from_hours(1)),
+                StreamWindow::Expired,
+                "an hour past the end, the time of day {wall_ms:?}"
+            );
+        }
+    }
+}
+
+/// An opener whose next connection is made already. A stream bounded by a
+/// short window must be ready inside it, and the reader's login alone
+/// (600 000 PBKDF2 rounds) takes longer than such a window when the tests
+/// beside it hold every CPU: the stream was then refused 401 for a window
+/// already over, and its test failed only when run with the others. With
+/// the connection made before the window is set, the window is the
+/// stream's and not the login's.
+fn connected(open: &Opener) -> Opener {
+    let ready = std::sync::Mutex::new(Some(open().expect("the reader connects")));
+    let open = Arc::clone(open);
+    Arc::new(move || {
+        let made = ready.lock().expect("the made connection's lock").take();
+        made.map_or_else(|| open(), Ok)
+    })
+}
+
+fn run_bounded_stream_once(
     hub: &Arc<Hub>,
     open: &Opener,
-    expires_at_ms: i64,
+    deadline: StreamDeadline,
     connection_close: bool,
 ) -> (
     std::net::TcpStream,
     std::thread::JoinHandle<Result<(), String>>,
 ) {
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
-    let port = server.server_addr().to_ip().expect("ip").port();
+    let server = front_door();
+    let port = server.address().port();
     let serving = {
         let (hub, open) = (Arc::clone(hub), Arc::clone(open));
-        std::thread::spawn(move || {
-            let request = server.recv().expect("a request");
-            serve_stream(
-                request,
-                "",
-                AuthPrincipal::ReadOnlyViewer { expires_at_ms },
-                &hub,
-                &*open,
-                super::KEEPALIVE,
-            )
-        })
+        std::thread::spawn(move || serve_next(&server, &hub, &*open, deadline, super::KEEPALIVE))
     };
     let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
     client
@@ -842,6 +937,15 @@ fn run_viewer_stream_once(
 
 #[test]
 fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
+    let run_viewer_stream_once =
+        |hub: &Arc<Hub>, open: &Opener, expires_at_ms: i64, connection_close: bool| {
+            run_bounded_stream_once(
+                hub,
+                open,
+                StreamDeadline::WallClock { expires_at_ms },
+                connection_close,
+            )
+        };
     let (_schema, store, open) = reader_schema("stream_viewer_expiry");
     let first = append(&store, 1);
     let hub = Arc::new(Hub::new(64));
@@ -860,8 +964,9 @@ fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
     assert_eq!(hub.subscribers(), 0);
 
     // Idle stream with `Connection: close`: closes cleanly with TCP EOF + chunked 0-terminator.
+    let reader = connected(&open);
     let close_exp = current_epoch_ms().expect("clock") + 1_200;
-    let (mut close_client, close_serving) = run_viewer_stream_once(&hub, &open, close_exp, true);
+    let (mut close_client, close_serving) = run_viewer_stream_once(&hub, &reader, close_exp, true);
     let mut close_seen = String::new();
     read_to(&mut close_client, &mut close_seen, "event: ready\n");
     let mut close_rest = String::new();
@@ -873,8 +978,9 @@ fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
     assert_eq!(hub.subscribers(), 0);
 
     // Idle stream on keep-alive (no `Connection: close`): emits HTTP/1.1 `0\r\n\r\n` on expiry.
+    let reader = connected(&open);
     let keepalive_exp = current_epoch_ms().expect("clock") + 1_200;
-    let (mut ka_client, ka_serving) = run_viewer_stream_once(&hub, &open, keepalive_exp, false);
+    let (mut ka_client, ka_serving) = run_viewer_stream_once(&hub, &reader, keepalive_exp, false);
     let mut ka_seen = String::new();
     read_to(&mut ka_client, &mut ka_seen, "event: ready\n");
     assert!(
@@ -893,4 +999,284 @@ fn readonly_viewer_stream_closes_cleanly_on_expiry_even_when_idle() {
     assert!(!close_rest.contains("after_expiry"), "{close_rest}");
     assert!(!ka_rest.contains("after_expiry"), "{ka_rest}");
     assert_eq!(hub.subscribers(), 0);
+}
+
+/// B3, on a live stream: one bounded on the monotonic clock is refused when
+/// its window is already over, and otherwise closes cleanly when the window
+/// ends, an idle one too, and sends nothing afterwards.
+#[test]
+fn a_monotonic_stream_closes_at_its_deadline_even_when_idle() {
+    let (_schema, store, open) = reader_schema("stream_monotonic_deadline");
+    let first = append(&store, 1);
+    let hub = Arc::new(Hub::new(64));
+
+    let over = StreamDeadline::Monotonic {
+        closes_at: Instant::now(),
+    };
+    let (mut rejected, rejected_serving) = run_bounded_stream_once(&hub, &open, over, true);
+    let mut rejected_raw = String::new();
+    rejected.read_to_string(&mut rejected_raw).expect("eof");
+    assert!(rejected_raw.starts_with("HTTP/1.1 401 "), "{rejected_raw}");
+    rejected_serving.join().expect("joined").expect("no error");
+    assert_eq!(hub.subscribers(), 0);
+
+    let reader = connected(&open);
+    let window = Duration::from_millis(1_200);
+    let opened = Instant::now();
+    let closing = StreamDeadline::Monotonic {
+        closes_at: opened + window,
+    };
+    let (mut client, serving) = run_bounded_stream_once(&hub, &reader, closing, true);
+    let mut seen = String::new();
+    read_to(&mut client, &mut seen, "event: ready\n");
+    let mut rest = String::new();
+    client.read_to_string(&mut rest).expect("clean TCP EOF");
+    assert!(rest.ends_with("0\r\n\r\n"), "{rest:?}");
+    assert!(
+        opened.elapsed() >= window,
+        "closed {:?} after it opened, before its window of {window:?} ended",
+        opened.elapsed()
+    );
+    serving.join().expect("joined").expect("no error");
+    hub.publish(&Arc::new(Frame {
+        id: Some(first + 1),
+        event: "tool.started".to_string(),
+        data: "{\"after_deadline\":true}".to_string(),
+    }));
+    assert!(!rest.contains("after_deadline"), "{rest}");
+    assert_eq!(hub.subscribers(), 0);
+}
+
+/// A page whose socket takes little: its receive buffer is set small
+/// before it connects, so the kernel never opens a wide window for it.
+fn narrow_page(port: u16, path: &str) -> std::net::TcpStream {
+    use rustix::net::{AddressFamily, SocketType};
+    let socket =
+        rustix::net::socket(AddressFamily::INET, SocketType::STREAM, None).expect("a socket");
+    rustix::net::sockopt::set_socket_recv_buffer_size(&socket, 8 * 1024).expect("SO_RCVBUF");
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    rustix::net::connect(&socket, &address).expect("connect");
+    let mut client = std::net::TcpStream::from(socket);
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    client
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+        .expect("send");
+    client
+}
+
+/// Round 3, B3: the deadline is the connection's. A page stops reading
+/// while frames far larger than every buffer between it and the stream
+/// are pushed at it, so a write waits for it when the stream's window
+/// ends. The stream and its writer end at the deadline, not when the page
+/// reads again; and when it does read again, after the deadline, it is
+/// handed no frame: the write that waited was never finished, and what
+/// the kernel had not sent was dropped with the connection.
+#[test]
+fn a_write_that_waits_at_the_deadline_is_never_finished() {
+    /// One frame's data: more than the page's whole receive buffer.
+    const FRAME: usize = 1 << 20;
+    /// Frames pushed: far more than fits on the way, fewer than the hub's
+    /// channel holds (the page is cut off by its deadline, not as a slow
+    /// consumer).
+    const FRAMES: usize = 48;
+    let (_schema, store, open) = reader_schema("stream_backpressure_deadline");
+    let first = append(&store, 1);
+    let hub = Arc::new(Hub::new(64));
+    // Made before the window is set: the window is spent on neither.
+    let padding = "x".repeat(FRAME);
+    let frames: Vec<Arc<Frame>> = (0..FRAMES)
+        .map(|n| {
+            Arc::new(Frame {
+                id: Some(first + 1 + i64::try_from(n).expect("a small number")),
+                event: "tool.started".to_string(),
+                data: format!("{{\"frame\":{n},\"padding\":\"{padding}\"}}"),
+            })
+        })
+        .collect();
+    let reader = connected(&open);
+    let server = front_door();
+    let port = server.address().port();
+    let window = Duration::from_millis(2_500);
+    let opened = Instant::now();
+    let closes_at = opened + window;
+    let serving = {
+        let hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let outcome = serve_next(
+                &server,
+                &hub,
+                &*reader,
+                StreamDeadline::Monotonic { closes_at },
+                super::KEEPALIVE,
+            );
+            (outcome, Instant::now())
+        })
+    };
+    let mut client = narrow_page(port, "/api/stream");
+    let mut seen = String::new();
+    read_to(&mut client, &mut seen, "event: ready\n");
+    // The page reads nothing from here on. Every frame is in the stream's
+    // channel at once; it writes them one after another until one waits.
+    for frame in &frames {
+        hub.publish(frame);
+    }
+    assert!(
+        Instant::now() < closes_at,
+        "the frames were pushed only after the window: the test proves nothing"
+    );
+    assert_eq!(hub.subscribers(), 1, "none was dropped as a slow consumer");
+    // (a) The stream and its writer end at the deadline, with the page
+    // still not reading.
+    let (outcome, ended) = serving.join().expect("joined");
+    outcome.expect("no error");
+    assert!(ended >= closes_at, "ended before its window did");
+    let late = ended.saturating_duration_since(closes_at);
+    // Well inside the 5 s a stream waits for a writer nothing let go of.
+    assert!(
+        late < Duration::from_secs(2),
+        "the stream ended {late:?} after its deadline"
+    );
+    assert_eq!(hub.subscribers(), 0);
+    // (b) Well after the deadline the page reads again, to the end.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut rest = Vec::new();
+    let clean = client.read_to_end(&mut rest).is_ok();
+    let rest = String::from_utf8_lossy(&rest);
+    assert!(!clean, "the connection was reset, not ended in order");
+    assert!(
+        rest.len() < FRAME,
+        "{} bytes reached the page after the deadline: a whole frame's worth",
+        rest.len()
+    );
+    assert!(
+        !rest.contains("\"}\n\n"),
+        "a frame was finished after the deadline"
+    );
+    assert!(!rest.ends_with("0\r\n\r\n"), "no end in order either");
+}
+
+/// Round 4: the deadline is held at the front door, for frames whose write
+/// ended in time too. A page stops reading while frames are written to it,
+/// until everything between the stream and the page is full; it then takes
+/// just enough for the last write to end, so every write has ended well
+/// (`Sent`) and none waits: the last frames sit at the front door, or on
+/// the bridge behind it. At the deadline the front door resets the page
+/// itself, before the stream has asked it anything; the stream, coming to
+/// its deadline late, is given no end in order; and the page, reading
+/// again after the deadline, finds the reset and never the last frame.
+#[test]
+fn a_frame_backed_up_at_the_front_door_is_never_passed_on_after_the_deadline() {
+    /// One frame's data: small beside what waits on the way.
+    const FRAME: usize = 16 * 1024;
+    let server = front_door();
+    let mut page = narrow_page(server.address().port(), "/api/stream");
+    let request = server.recv().expect("the stream's request");
+    let abort = server
+        .peers()
+        .client(&request)
+        .expect("its connection")
+        .abort;
+    let closes_at = Instant::now() + Duration::from_secs(4);
+    let deadline = StreamDeadline::Monotonic { closes_at };
+    // As `serve_stream` opens a stream: the deadline, then the head.
+    abort.bound(deadline);
+    let mut writer = TimedWriter::new(
+        request.into_writer(),
+        super::WRITE_TIMEOUT,
+        Some(abort.clone()),
+    );
+    assert_eq!(
+        emit_raw_bounded(&mut writer, &stream_head(true), deadline),
+        EmitOutcome::Sent
+    );
+    let mut seen = String::new();
+    read_to(&mut page, &mut seen, "retry: 3000\n\n");
+    // The page reads nothing from here on, and frames are written until
+    // one's write waits for it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tell, written) = std::sync::mpsc::channel();
+    let writing = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let padding = "x".repeat(FRAME);
+            let mut id = 0;
+            loop {
+                let frame = Frame {
+                    id: Some(id),
+                    event: "tool.started".to_string(),
+                    data: format!("{{\"frame\":{id},\"padding\":\"{padding}\"}}"),
+                };
+                let outcome = emit_sse_bounded(&mut writer, &frame.render(), true, deadline);
+                if outcome != EmitOutcome::Sent
+                    || tell.send(id).is_err()
+                    || stop.load(Ordering::Acquire)
+                {
+                    return (writer, outcome);
+                }
+                id += 1;
+            }
+        })
+    };
+    let mut last = None;
+    while let Ok(id) = written.recv_timeout(Duration::from_millis(500)) {
+        last = Some(id);
+    }
+    stop.store(true, Ordering::Release);
+    // That write waits: the page takes a little at a time until it ends
+    // (far less than what waits on the way: the kernel opens a sender's
+    // window again only once a few of its largest segments are read).
+    let mut little = vec![0u8; 64 * 1024];
+    let mut taken = 0;
+    loop {
+        match written.recv_timeout(Duration::from_millis(20)) {
+            Ok(id) => last = Some(id),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                page.read_exact(&mut little).expect("the page reads");
+                taken += little.len();
+            }
+        }
+    }
+    let (mut writer, outcome) = writing.join().expect("the writer's thread");
+    assert_eq!(outcome, EmitOutcome::Sent, "every frame's write ended well");
+    let last = last.expect("a frame was written");
+    assert!(
+        taken > 0,
+        "no write waited for the page: nothing is known to be on its way"
+    );
+    assert!(
+        Instant::now() < closes_at,
+        "the frames were written only after the deadline: the test proves nothing"
+    );
+    assert!(!abort.severed(), "relayed until its deadline");
+    // (a) The front door resets the page at the deadline. The stream has
+    // not come to its deadline yet: it has asked for nothing.
+    while !abort.severed() {
+        assert!(
+            Instant::now() < closes_at + Duration::from_secs(1),
+            "the front door went on holding frames for the page past its deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(Instant::now() >= closes_at, "reset before its deadline");
+    // (b) The stream comes to its deadline late, and ends as it does: no
+    // frame, and no end in order for a page that was reset.
+    assert_eq!(
+        emit_sse_bounded(&mut writer, super::PROBE_FRAME, true, deadline),
+        EmitOutcome::Expired
+    );
+    finish_chunked(writer, true, Ended::Expired);
+    // (c) Well after the deadline the page reads again, to the end.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut rest = Vec::new();
+    let clean = page.read_to_end(&mut rest).is_ok();
+    let rest = String::from_utf8_lossy(&rest);
+    assert!(!clean, "the connection was reset, not ended in order");
+    assert!(
+        !rest.contains(&format!("\"frame\":{last},")),
+        "frame {last} was written in time but reached the page after the deadline"
+    );
+    assert!(!rest.ends_with("0\r\n\r\n"), "no end in order either");
 }
