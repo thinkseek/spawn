@@ -10,6 +10,7 @@ import {
   actionableAlerts,
   agentMatches,
   agentName,
+  agentNameText,
   agentNames,
   agentSearchFields,
   agentsNow,
@@ -17,12 +18,6 @@ import {
   alertStale,
   alertRowWords,
   alertTitle,
-  alertsSpanMs,
-  awayFrom,
-  digestBand,
-  digestSince,
-  digestToday,
-  digestWindow,
   doingWords,
   latestNotes,
   allNotes,
@@ -31,7 +26,9 @@ import {
   noWorkText,
   quietText,
   conflictText,
+  taskLabelText,
   earlierConflictCount,
+  missionProgressSummary,
   needsSummary,
   needsYou,
   judgeCommand,
@@ -701,32 +698,6 @@ test("the full list keeps every line, an earlier turn's marked not current (obje
   assert.equal(rows[1]?.tasks, "T3 accepted");
 });
 
-test("today's digest: one line per task, and alerts, of the last 24 h, newest first; task notices are left out", () => {
-  const landedStage = (at: number) => ({ stage: "landed", verdict: null, at_ms: at, took_ms: null }) as MissionTask["stages"][number];
-  const sentBack = { stage: "gated", verdict: "conflict", at_ms: NOW - 2 * HOUR, took_ms: null } as MissionTask["stages"][number];
-  const digest = digestToday(
-    missions([
-      mission(6, "Supply PA", [
-        task(219, "landed", { stages: [sentBack, landedStage(NOW - HOUR)] }),
-        task(200, "landed", { stages: [landedStage(NOW - 30 * HOUR)] }),
-      ]),
-    ]),
-    [
-      alert("a1", "judge_down", "jev", { fired_at_ms: NOW - 3 * HOUR, state: "cleared" }),
-      alert("n1", "task_state", "task #219", { state: "notice", fired_at_ms: NOW - HOUR }),
-    ],
-    NOW,
-  );
-  assert.deepEqual([digest.landed, digest.sentBack, digest.alerts], [1, 1, 1]);
-  // One line per task: T219's send-back is part of its landing's story.
-  assert.deepEqual(
-    digest.entries.map((entry) => entry.kind),
-    ["landed", "alert"],
-  );
-  assert.match(digest.entries[0].text, /^Supply PA · T219 .*: landed after 1 gate, sent back 1× on the way$/);
-  assert.match(digest.entries[1].text, /\(cleared\)$/);
-});
-
 test("a dispatcher stall reads as one line; another line keeps its first clause; the whole text is kept for expanding", () => {
   assert.equal(
     oneLine(
@@ -807,12 +778,6 @@ test("a resident on a task is named by its mission, as a worker is; without one,
   assert.equal(agentName(agent("session_resident_supply", { role: "rsi" }), idle), "resident · supply");
 });
 
-test("the digest leaves out a moot alert (one about a session that has ended)", () => {
-  const agents = [agent("session_old", { live: false })];
-  const digest = digestToday(missions([]), [alert("s", "agent_stuck", "session_old", { fired_at_ms: NOW - HOUR })], NOW, agents);
-  assert.equal(digest.alerts, 0);
-});
-
 test("an open tool reads as its key input; a call recorded without one reads as the tool alone", () => {
   const base = agent("x").activity;
   assert.equal(currentToolText({ ...base, current_tool: "Read", current_tool_summary: "web/src/home.ts:1-80" }), "Read · web/src/home.ts:1-80");
@@ -880,103 +845,6 @@ test("the search matches every word, case aside, in the name, the ids, the T-num
     assert.equal(agentMatches(query, fields), true, query);
   }
   for (const query of ["T221", "supply truck", "rsi"]) assert.equal(agentMatches(query, fields), false, query);
-});
-
-test("the reader was away from the last time the page was seen, if 30 min or more ago", () => {
-  assert.equal(awayFrom(null, NOW), null, "a first visit");
-  assert.equal(awayFrom(NOW - 10 * MIN, NOW), null, "a reload, a short break");
-  assert.equal(awayFrom(NOW - 30 * MIN, NOW), NOW - 30 * MIN);
-  assert.equal(awayFrom(NOW - 3 * HOUR, NOW), NOW - 3 * HOUR);
-  assert.equal(awayFrom(NOW + MIN, NOW), null, "a clock that went back");
-  assert.equal(awayFrom(Number.NaN, NOW), null);
-});
-
-test("the digest window is since the reader went away, at least 24 h, at most 7 days", () => {
-  assert.deepEqual(digestWindow(NOW, null), { since: NOW - 24 * HOUR, away: false });
-  assert.deepEqual(digestWindow(NOW, NOW - 3 * HOUR), { since: NOW - 24 * HOUR, away: false }, "under the floor: today");
-  assert.deepEqual(digestWindow(NOW, NOW - 24 * HOUR), { since: NOW - 24 * HOUR, away: false }, "at the floor");
-  assert.deepEqual(digestWindow(NOW, NOW - 50 * HOUR), { since: NOW - 50 * HOUR, away: true });
-  assert.deepEqual(digestWindow(NOW, NOW - 30 * 24 * HOUR), { since: NOW - 7 * 24 * HOUR, away: true }, "capped");
-});
-
-test("each task's day is one line: landed after its gates, sent back and where it is now, stopped, or moved", () => {
-  const stage = (name: string, at: number, verdict: string | null = null) => ({ stage: name, verdict, at_ms: at, took_ms: null }) as MissionTask["stages"][number];
-  const since = NOW - 24 * HOUR;
-  const supply = mission(6, "Supply PA", [
-    task(1, "landed", { task_title: "two gates", stages: [stage("assigned", NOW - 40 * HOUR), stage("gated", NOW - 30 * HOUR, "rejected"), stage("gated", NOW - 2 * HOUR, "accepted"), stage("landed", NOW - HOUR)] } as Partial<MissionTask>),
-    task(2, "reported", { task_title: "sent back twice", stages: [stage("gated", NOW - 5 * HOUR, "rejected"), stage("gated", NOW - 3 * HOUR, "conflict"), stage("reported", NOW - 2 * HOUR)] } as Partial<MissionTask>),
-    task(3, "cancelled", { task_title: "stopped", stages: [stage("assigned", NOW - 6 * HOUR), stage("cancelled", NOW - 4 * HOUR)] } as Partial<MissionTask>),
-    task(4, "delivered", { task_title: "new", stages: [stage("assigned", NOW - 20 * MIN), stage("delivered", NOW - 19 * MIN)] } as Partial<MissionTask>),
-    task(5, "landed", { task_title: "old", stages: [stage("landed", NOW - 30 * HOUR)] } as Partial<MissionTask>),
-  ]);
-  const digest = digestSince(missions([supply]), [], NOW, since);
-  const byTask = new Map(digest.entries.map((entry) => [entry.text.split(" ")[3], entry]));
-  assert.equal(byTask.get("T1")?.text, "Supply PA · T1 two gates: landed after 2 gates");
-  assert.equal(byTask.get("T1")?.kind, "landed");
-  assert.equal(byTask.get("T2")?.text, "Supply PA · T2 sent back twice: sent back 2× (rejected, conflict); now gating");
-  assert.equal(byTask.get("T3")?.text, "Supply PA · T3 stopped: cancelled");
-  assert.equal(byTask.get("T3")?.kind, "stopped");
-  assert.equal(byTask.get("T4")?.text, "Supply PA · T4 new: started; now in work");
-  assert.equal(byTask.has("T5"), false, "nothing in the window");
-  assert.deepEqual([digest.landed, digest.sentBack], [1, 2]);
-  assert.equal(digest.entries[0].text.includes("T4"), true, "newest first");
-});
-
-test("a mission's halt, resume or end is a line; a counter moving is not", () => {
-  const rsi = mission(4, "Spawn RSI", []);
-  const change = (key: string, at: number, before: object, after: object) =>
-    alert(key, "mission_state", "mission #4", { state: "notice", fired_at_ms: at, evidence: { mission: 4, before, after } });
-  const base = { state: "active", halted: null, gate_rejections: 0 };
-  const digest = digestSince(
-    missions([rsi]),
-    [
-      change("c", NOW - 4 * HOUR, base, { ...base, gate_rejections: 1 }),
-      change("h", NOW - 3 * HOUR, base, { ...base, halted: "3 rejections" }),
-      change("r", NOW - 2 * HOUR, { ...base, halted: "3 rejections" }, base),
-      change("d", NOW - HOUR + MIN, base, { ...base, state: "done" }),
-      alert("t", "task_state", "task #9", { state: "notice", fired_at_ms: NOW - HOUR }),
-      // A task notice is never read, whatever its evidence holds: the missions tell the task.
-      alert("t2", "task_state", "task #9", { state: "notice", fired_at_ms: NOW - HOUR, evidence: { mission: 4, before: { state: "reported" }, after: { state: "landing" } } }),
-    ],
-    NOW,
-    NOW - 24 * HOUR,
-  );
-  assert.deepEqual(digest.entries.map((entry) => entry.text), ["Spawn RSI: done", "Spawn RSI: resumed", "Spawn RSI: halted (3 rejections)"]);
-  assert.ok(digest.entries.every((entry) => entry.kind === "mission"));
-  assert.equal(digest.alerts, 0, "a notice is not an alert");
-});
-
-test("lines are grouped by when: last hour, earlier today, yesterday, then the day", () => {
-  const now = new Date(2026, 10, 10, 15, 0).getTime();
-  assert.equal(digestBand(now - 20 * MIN, now), "Last hour");
-  assert.equal(digestBand(new Date(2026, 10, 10, 9, 0).getTime(), now), "Earlier today");
-  assert.equal(digestBand(new Date(2026, 10, 9, 23, 0).getTime(), now), "Yesterday");
-  assert.equal(digestBand(new Date(2026, 10, 7, 12, 0).getTime(), now), "Sat, Nov 7");
-  const stage = (at: number) => ({ stage: "landed", verdict: null, at_ms: at, took_ms: null }) as MissionTask["stages"][number];
-  const digest = digestSince(
-    missions([mission(6, "Supply PA", [task(1, "landed", { stages: [stage(now - 10 * MIN)] }), task(2, "landed", { stages: [stage(now - 5 * HOUR)] }), task(3, "landed", { stages: [stage(now - 6 * HOUR)] })])]),
-    [],
-    now,
-    now - 24 * HOUR,
-  );
-  assert.deepEqual(digest.bands.map((band) => [band.label, band.entries.length]), [["Last hour", 1], ["Earlier today", 2]]);
-});
-
-test("the digest asks for alerts as far back as it reads, in whole hours, never under 24 h", () => {
-  assert.equal(alertsSpanMs(NOW, NOW - 24 * HOUR), 24 * HOUR);
-  assert.equal(alertsSpanMs(NOW, NOW - 3 * HOUR), 24 * HOUR, "the server's own window at least");
-  assert.equal(alertsSpanMs(NOW, NOW - 50 * HOUR - MIN), 51 * HOUR, "rounded up");
-  assert.equal(alertsSpanMs(NOW, NOW - 7 * 24 * HOUR), 7 * 24 * HOUR);
-});
-
-test("a 3-day digest holds an alert that fired and cleared 2 days ago (rev-f F1)", () => {
-  const cleared = alert("j", "judge_down", "jev", { state: "cleared", fired_at_ms: NOW - 48 * HOUR, cleared_at_ms: NOW - 47 * HOUR });
-  const away = digestSince(missions([]), [cleared], NOW, NOW - 72 * HOUR, null, true);
-  assert.equal(away.alerts, 1);
-  assert.equal(away.entries[0].text, "The model judge answers no call · jev (cleared)");
-  assert.deepEqual(away.bands.map((band) => band.entries.length), [1]);
-  // The last 24 h does not.
-  assert.equal(digestSince(missions([]), [cleared], NOW, NOW - 24 * HOUR).alerts, 0);
 });
 
 test("a source away from this host has its own title in Needs you (P12)", () => {
@@ -1152,8 +1020,10 @@ test("Home's in-flight line shows the conflict text beside the task's state, in 
   const end = home.indexOf("{hiddenCount > 0", start);
   assert.ok(start >= 0 && end > start, "MissionCompletionCard renders shownTasks");
   const line = home.slice(start, end);
-  assert.match(line, /\{task\.conflictText && \(\s*<span className="[^"]*text-warning[^"]*"[^>]*>\s*\{task\.conflictText\}/);
-  assert.ok(line.indexOf("task.conflictText") < line.indexOf("{task.state}"), "the text sits beside the state");
+  // Worded in the page's locale from the counts, then shown beside the state.
+  assert.match(line, /const conflict = conflictText\(task\.conflicts, task\.earlierConflicts, locale\)/);
+  assert.match(line, /\{conflict && \(\s*<span className="[^"]*text-warning[^"]*"[^>]*>\s*\{conflict\}/);
+  assert.ok(line.indexOf("{conflict &&") < line.indexOf("taskLabelText(task.state, locale)"), "the text sits beside the state");
 });
 
 test("an owner's landing request waiting for its verdict has its own title, and the withdrawal as its command (S24)", () => {
@@ -1218,8 +1088,7 @@ test("each alert in Needs you names the verb that judges it", () => {
   assert.ok(halted.every((entry) => !entry.judge));
 });
 
-test("closed mission digest matches between full /api/missions and ?summary=1 payload (PR #285 R3)", () => {
-  const since = NOW - 24 * HOUR;
+test("closed mission progress matches between full /api/missions and ?summary=1 payload (PR #285 R3)", () => {
   const fullPayload = {
     missions: [
       {
@@ -1273,15 +1142,22 @@ test("closed mission digest matches between full /api/missions and ?summary=1 pa
     })),
   };
 
-  const fullDigest = digestSince(normalizeMissions(fullPayload), [], NOW, since);
-  const summaryDigest = digestSince(normalizeMissions(summaryPayload), [], NOW, since);
+  const full = missionProgressSummary(normalizeMissions(fullPayload), NOW);
+  const summary = missionProgressSummary(normalizeMissions(summaryPayload), NOW);
 
-  assert.equal(fullDigest.landed, 3);
-  assert.equal(summaryDigest.landed, 3);
-  assert.equal(fullDigest.entries.length, 3);
-  assert.equal(summaryDigest.entries.length, 3);
-  assert.deepEqual(
-    summaryDigest.entries.map((e) => ({ at_ms: e.at_ms, kind: e.kind, text: e.text })),
-    fullDigest.entries.map((e) => ({ at_ms: e.at_ms, kind: e.kind, text: e.text })),
-  );
+  assert.equal(full.closedMissions, 1);
+  assert.deepEqual(summary, full);
+});
+
+test("Home words a task's state, an agent's role and the conflict line in Chinese, English kept as it was", () => {
+  assert.equal(taskLabelText("in work", "zh"), "执行中");
+  assert.equal(taskLabelText("waiting for its worker", "zh"), "等待执行者");
+  assert.equal(taskLabelText("in work"), "in work");
+  assert.equal(taskLabelText("some new state", "zh"), "some new state", "an unknown word stays as it is");
+  assert.equal(agentNameText("supervisor", "zh"), "主控");
+  assert.equal(agentNameText("worker · Supply PA T222", "zh"), "执行者 · Supply PA T222");
+  assert.equal(agentNameText("resident · supply", "zh"), "常驻 · supply");
+  assert.equal(agentNameText("worker · Supply PA T222", "en"), "worker · Supply PA T222");
+  assert.equal(conflictText(2, 1, "zh"), "因冲突打回 3 次（1 次在早前尝试）");
+  assert.equal(conflictText(1, 0, "zh"), null);
 });

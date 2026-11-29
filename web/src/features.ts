@@ -961,20 +961,6 @@ export function backlogExplanation(
   return `The mission's backlog ${backlog} could not be read: its objectives are unknown, ${capabilities}`;
 }
 
-/** How many real problems a mission raises (blocker, unreadable backlog or
- * mapping, graph link warnings): a control-plane snapshot raises none. */
-export function missionAlertCount(
-  mission: Pick<FeatureMission, "blocker" | "backlog_error" | "mapping">,
-  graphIssueCount: number,
-): number {
-  return (
-    (mission.blocker ? 1 : 0) +
-    (mission.backlog_error ? 1 : 0) +
-    (mission.mapping.error ? 1 : 0) +
-    (graphIssueCount > 0 ? 1 : 0)
-  );
-}
-
 const BACKLOG_MODE_ZH: Record<BacklogMode, { label: string; note: string }> = {
   local: { label: "本地 backlog", note: "从本机 backlog 目录读取目标进度" },
   local_fallback: {

@@ -4,7 +4,8 @@ import { test } from "node:test";
 import {
   INTERRUPT_EXPIRY_MS,
   MASTER_MODES,
-  MODE_HELP,
+  MODE_TEXT,
+  modeText,
   expired,
   isMode,
   masterBody,
@@ -13,7 +14,21 @@ import {
 
 test("the four modes, each explained", () => {
   assert.deepEqual(MASTER_MODES, ["auto", "steer", "queue", "restart"]);
-  for (const mode of MASTER_MODES) assert.ok(MODE_HELP[mode].length > 0);
+  for (const mode of MASTER_MODES) {
+    for (const locale of ["zh", "en"] as const) {
+      assert.ok(MODE_TEXT[mode][locale].label.length > 0);
+      assert.ok(MODE_TEXT[mode][locale].hint.length > 0);
+    }
+  }
+  // Localized labels, never the raw wire value.
+  assert.deepEqual(
+    MASTER_MODES.map((mode) => modeText(mode, "zh").label),
+    ["智能", "插话", "排队", "重启"],
+  );
+  assert.deepEqual(
+    MASTER_MODES.map((mode) => modeText(mode, "en").label),
+    ["Auto", "Interrupt", "Queue", "Restart"],
+  );
   assert.ok(isMode("steer"));
   assert.ok(!isMode("STEER"));
   assert.ok(!isMode(null));

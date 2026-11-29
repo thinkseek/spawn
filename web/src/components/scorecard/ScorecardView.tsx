@@ -43,6 +43,7 @@ import type { ViewOption } from "../ViewToggle";
 import { keptAnswer } from "../../keptAnswer.ts";
 import { settlingNote } from "../../settling.ts";
 import { tokenReachNote } from "../../tokenReach.ts";
+import { CoreLinesSection } from "./CoreLines";
 import { FleetDecisions } from "./FleetDecisions";
 
 const POLL_MS = 60_000;
@@ -250,6 +251,7 @@ export function ScorecardView({
                 />
               </>
             )}
+            <CoreLinesSection />
           </div>
         </div>
       )}

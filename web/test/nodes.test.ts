@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -335,42 +334,6 @@ test("mergeNodeRows combines /api/nodes and /api/fleet node payloads without los
   assert.deepEqual(mergeNodeRows(null, fleetNodes).map((row) => row.name), ["alpha", "beta", "gamma"]);
   assert.deepEqual(mergeNodeRows(apiNodes, undefined).map((row) => row.name), ["alpha", "beta"]);
   assert.deepEqual(mergeNodeRows(null, null), []);
-});
-
-test("NodeRows and FleetDetailsSection wire build_sha monospace badge tooltip and node_version", () => {
-  const nodeRows = readFileSync(new URL("../src/components/fleet/NodeRows.tsx", import.meta.url), "utf8");
-  const fleetView = readFileSync(new URL("../src/components/fleet/FleetView.tsx", import.meta.url), "utf8");
-  const fleetDetails = readFileSync(
-    new URL("../src/components/fleet/FleetDetailsSection.tsx", import.meta.url),
-    "utf8",
-  );
-  for (const needle of [
-    "mergeNodeRows(data, fleetNodes)",
-    "buildShaBadge(node)",
-    "nodeVersionText(node)",
-    "title={sha.full}",
-    "{sha.short}",
-    "font-mono",
-  ]) {
-    assert.ok(nodeRows.includes(needle), `NodeRows.tsx includes ${needle}`);
-  }
-  assert.ok(fleetView.includes("<FleetDetailsSection"), "FleetView renders lazy FleetDetailsSection");
-  assert.ok(fleetDetails.includes("<NodeRows fleetNodes={data.nodes} />"), "FleetDetailsSection passes /api/fleet nodes to NodeRows");
-});
-
-test("NodeRows renders v1 telemetry (cpu, used/total mem, disk capacity, tmpfs) and links to #/hardware", () => {
-  const nodeRows = readFileSync(new URL("../src/components/fleet/NodeRows.tsx", import.meta.url), "utf8");
-  for (const needle of [
-    'href="#/hardware"',
-    "diskSpace(node.disk_free_bytes, node.disk_total_bytes)",
-    "usedOfTotalText(node.mem_used_bytes, node.mem_bytes)",
-    "node.arch ?? node.os",
-    "node.cpu_pct !== null",
-    "node.tmpfs_total_mb !== null",
-  ]) {
-    assert.ok(nodeRows.includes(needle), `NodeRows.tsx includes ${needle}`);
-  }
-  assert.ok(!nodeRows.includes("gibText(node.disk_free_bytes)} free"), "no unconditional '— free' disk cell");
 });
 
 test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, drained, and telemetry", () => {

@@ -1,142 +1,95 @@
-import { Suspense, useCallback, useMemo, useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { Suspense, useCallback, useMemo } from "react";
 
-import type { Alert, PollResult } from "../../api";
+import type { PollResult } from "../../api";
+import type { Approvals } from "../../approvals";
 import { freshAt } from "../../validated";
 import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
-import type { NeedItem } from "../../home";
+import type { NeedItem, SystemLivenessInput } from "../../home";
 import {
-  actionableHomeNeeds,
   agentNames,
   agentsNow,
+  allNotes,
   buildSystemStatusModel,
   countOutageAlerts,
+  latestNotes,
   missionProgressSummary,
   nameTask,
 } from "../../home";
 import { tr } from "../../i18n";
 import type { Missions } from "../../missions";
-import type { FleetContext, Liveness } from "../../ordering";
-import {
-  effectiveSnapshotFreshness,
-  groupAgents,
-  missingAlwaysOn,
-  residentName,
-  uptimeMs,
-  usualEngine,
-} from "../../ordering";
+import type { FleetContext } from "../../ordering";
+import { effectiveSnapshotFreshness, groupAgents, missingAlwaysOn } from "../../ordering";
 import { useNow } from "../rsi/Phase";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
-import { FOCUS_RING_INSET, LiveStatus, PageHeader, cx, useLocale } from "../ui";
-import { useAway } from "../home/Home";
+import { LiveStatus, PageHeader, useLocale } from "../ui";
 import { HomeView } from "../home/HomeView";
-import { ApprovalsQueue } from "./ApprovalsQueue";
-import { MasterComposer } from "./MasterComposer";
+import { ActionRequired } from "../home/ActionRequired";
+import { SupervisorNotes } from "../home/Home";
 
 const loadAgentDetail = () =>
   import("./AgentDetail").then((mod) => ({ default: mod.AgentDetail }));
-const loadFleetDetailsSection = () => import("./FleetDetailsSection");
 
 const AgentDetail = retryableLazy(loadAgentDetail);
-const FleetDetailsSection = retryableLazy(loadFleetDetailsSection);
 
 export function prefetchAgentDetail(): void {
   void loadAgentDetail().catch(() => {});
 }
 
-export function prefetchFleetDetails(): void {
-  void loadFleetDetailsSection().catch(() => {});
-}
-
 interface FleetViewProps {
   /** Its agents marked by what is escalated (App, attention.ts). */
   fleet: PollResult<Fleet>;
-  /** The dispatcher's view, `/api/attention` (App polls it). */
+  /** The dispatcher's view, `/api/attention` (App polls it): the supervisor's lines. */
   attention: PollResult<Attention>;
   /** Residents and held tasks, from /api/missions (App polls it). */
   context: FleetContext;
   /** The missions themselves, for completion progress rows. */
   missions: Missions | null;
-  /** The alert window (folded into details digest). */
-  alerts: Alert[] | null;
-  /** Raw "Needs you" computed in App; filtered to actionable items on Home. */
-  needs: NeedItem[];
-  /** Action-only filtered needs for Home. */
-  actionableNeeds?: NeedItem[];
+  /** App's actionable "Needs you" items: the same list the sidebar badge counts. */
+  actionableNeeds: NeedItem[];
+  /** `/api/approvals` (App polls it): folded into Action Required. */
+  approvals: PollResult<Approvals>;
   onShowMissions: () => void;
-  onShowFeatures?: () => void;
-  onShowAgents?: () => void;
+  onShowAgents: () => void;
   selectedId: string | null;
   onSelect: (sessionId: string | null) => void;
   onOpenTimeline: (sessionId: string) => void;
 }
 
 /**
- * Primary Overview page (`#fleet`): leads with System Status & Mission Completion,
- * keeps Approvals / Action Required conditional, and folds heavy engineering
- * diagnostics (`AlwaysOnAgents`, `HealthStrip`, `NodeRows`, `FleetBoard`,
- * `Digest`, `Interventions`, `CoreLines`) cleanly at the bottom.
+ * Overview (`#fleet`): system status, the one "Action Required" card, the
+ * supervisor's fresh lines, mission progress and who works now. Engineering
+ * detail lives on its own pages (Hardware, Agents, Scorecard).
  */
 export function FleetView({
   fleet,
   attention,
   context,
   missions,
-  alerts,
-  needs,
   actionableNeeds,
+  approvals,
   selectedId,
   onSelect,
   onOpenTimeline,
   onShowMissions,
-  onShowFeatures,
   onShowAgents,
 }: FleetViewProps) {
   const { locale } = useLocale();
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const now = useNow(15_000);
   const data = fleet.data;
   const selected =
     data?.agents.find((agent) => agent.session_id === selectedId) ?? null;
   const updated = data?.health.generated_at_ms ?? null;
   const agents = data?.agents;
-  const groups = useMemo(() => groupAgents(agents ?? [], context), [agents, context]);
   const names = useMemo(() => agentNames(agents ?? [], context), [agents, context]);
-  const onBoard = agents?.find((agent) => agent.role === "supervisor") ?? null;
-  const supervisor = useMemo(
-    () => ({
-      session:
-        attention.data?.supervisor?.session_id ?? onBoard?.session_id ?? "session_supervisor",
-      live: attention.data?.supervisor?.live ?? onBoard?.live ?? true,
-    }),
-    [
-      attention.data?.supervisor?.session_id,
-      attention.data?.supervisor?.live,
-      onBoard?.session_id,
-      onBoard?.live,
-    ],
-  );
-  const engine = useMemo(() => usualEngine(agents ?? []), [agents]);
-  const alwaysOn = groups[0].agents;
-  const missing = useMemo(() => missingAlwaysOn(agents ?? [], context), [agents, context]);
-  const liveness = useMemo<Liveness>(
-    () => ({
-      total: alwaysOn.length + missing.length,
+  const liveness = useMemo<SystemLivenessInput>(() => {
+    const alwaysOn = groupAgents(agents ?? [], context)[0].agents;
+    return {
+      total: alwaysOn.length + missingAlwaysOn(agents ?? [], context).length,
       up: alwaysOn.filter((agent) => agent.live).length,
-      shortest: alwaysOn.reduce<Liveness["shortest"]>((best, agent) => {
-        const ms = uptimeMs(agent);
-        if (ms === null || agent.started_at_ms === null || (best && best.ms <= ms)) return best;
-        const name =
-          agent.role === "supervisor"
-            ? "supervisor"
-            : `resident ${residentName(agent, context) ?? agent.agent_id}`;
-        return { name, ms, since: agent.started_at_ms };
-      }, null),
-    }),
-    [alwaysOn, missing.length, context],
-  );
+    };
+  }, [agents, context]);
 
   const latestNodeBeatMs = useMemo(() => {
     if (!data?.nodes.length) return null;
@@ -167,7 +120,6 @@ export function FleetView({
       : `${freshness.label} · ${displayUpdated ? relativeTime(displayUpdated) : "live"}`
     : tr(locale, "连接中", "Connecting");
 
-  const away = useAway();
   const openAgent = useCallback(
     (session: string) => {
       prefetchAgentDetail();
@@ -176,18 +128,15 @@ export function FleetView({
     [onSelect],
   );
   const agentsNowModel = useMemo(
-    () => agentsNow(agents ?? null, context),
-    [agents, context],
-  );
-
-  const actionItems = useMemo(
-    () => actionableNeeds ?? actionableHomeNeeds(needs),
-    [actionableNeeds, needs],
+    () => agentsNow(agents ?? null, context, locale),
+    [agents, context, locale],
   );
   const missionProgress = useMemo(
     () => missionProgressSummary(missions, now),
     [missions, now],
   );
+  const notes = useMemo(() => latestNotes(attention.data, now), [attention.data, now]);
+  const noteRows = useMemo(() => allNotes(attention.data), [attention.data]);
   const systemStatus = useMemo(
     () =>
       buildSystemStatusModel({
@@ -196,11 +145,11 @@ export function FleetView({
         agents: agents ?? null,
         nodes: data?.nodes ?? [],
         missionProgress,
-        actionCount: actionItems.filter((item) => item.tone === "act").length,
-        criticalOutageCount: countOutageAlerts(actionItems),
+        actionCount: actionableNeeds.filter((item) => item.tone === "act").length,
+        criticalOutageCount: countOutageAlerts(actionableNeeds),
         freshnessLevel: freshness.level,
       }),
-    [data?.health, data?.nodes, liveness, agents, missionProgress, actionItems, freshness.level],
+    [data?.health, data?.nodes, liveness, agents, missionProgress, actionableNeeds, freshness.level],
   );
 
   return (
@@ -212,11 +161,6 @@ export function FleetView({
           </h1>
         }
       >
-        {actionItems.length > 0 && (
-          <span className="tnum hidden rounded-chip bg-wait-tint px-2 py-0.5 text-caption font-medium text-warning sm:inline">
-            {tr(locale, `${actionItems.length} 项待处理`, `${actionItems.length} to act on`)}
-          </span>
-        )}
         <LiveStatus
           error={fleet.error}
           freshness={freshness.level}
@@ -260,81 +204,17 @@ export function FleetView({
             )}
 
             <HomeView
-              now={now}
               systemStatus={systemStatus}
               missionProgress={missionProgress}
-              freshnessLevel={freshness.level}
-              freshnessLabel={freshnessLabel}
-              actionableNeeds={actionItems}
-              approvals={<ApprovalsQueue onOpenAgent={openAgent} />}
-              masterControl={<MasterComposer />}
+              actionRequired={
+                <ActionRequired needs={actionableNeeds} approvals={approvals} onOpenAgent={openAgent} />
+              }
+              notes={<SupervisorNotes model={notes} all={noteRows} />}
               agents={agentsNowModel}
               onOpenAgent={openAgent}
               onShowMissions={onShowMissions}
-              onShowAgents={onShowAgents ?? (() => undefined)}
-              onShowFeatures={onShowFeatures ?? (() => undefined)}
+              onShowAgents={onShowAgents}
             />
-
-            <button
-              type="button"
-              onClick={() => setDetailsOpen((value) => !value)}
-              onMouseEnter={prefetchFleetDetails}
-              onFocus={prefetchFleetDetails}
-              aria-expanded={detailsOpen}
-              className={cx(
-                "mt-1 flex items-center gap-1.5 self-start rounded-control px-2 py-1 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
-                FOCUS_RING_INSET,
-              )}
-            >
-              <ChevronRight
-                size={12}
-                aria-hidden="true"
-                className={cx("transition-transform motion-reduce:transition-none", detailsOpen && "rotate-90")}
-              />
-              {tr(locale, "展开系统详情与工程指标", "System details & engineering metrics")}
-              <span className="tnum font-normal text-faint-foreground">
-                {tr(
-                  locale,
-                  `${data.agents.length} 个 Agent · 节点 · 资源 · 主控日志`,
-                  `${data.agents.length} agents · nodes · resources · digest`,
-                )}
-              </span>
-            </button>
-
-            {detailsOpen && (
-              <RouteErrorBoundary resetKey="fleet-details" compact>
-                <Suspense
-                  fallback={
-                    <div
-                      role="status"
-                      className="rounded-card border border-surface-border bg-surface px-4 py-3 text-caption text-muted-foreground"
-                    >
-                      {tr(locale, "正在加载系统详情与工程指标…", "Loading system details & engineering metrics…")}
-                    </div>
-                  }
-                >
-                  <FleetDetailsSection
-                    now={now}
-                    data={data}
-                    attention={attention}
-                    context={context}
-                    missions={missions}
-                    alerts={alerts}
-                    agents={agents}
-                    awayFromMs={away?.from ?? null}
-                    awayAtMs={away?.at ?? null}
-                    supervisor={supervisor}
-                    alwaysOn={alwaysOn}
-                    missing={missing}
-                    liveness={liveness}
-                    groups={groups}
-                    engine={engine}
-                    selectedId={selectedId}
-                    onSelect={onSelect}
-                  />
-                </Suspense>
-              </RouteErrorBoundary>
-            )}
           </div>
         </div>
       )}
