@@ -15,6 +15,7 @@ use super::rollup::{graph_summary, roll_up_domains};
 use super::row::derive;
 use super::shipped::{shipped_by_deploy, with_deployed};
 use super::specs::specs_for_with_fallback;
+use super::translate::TranslateService;
 use super::values::{counts, first_line, state_rank, text};
 
 /// `GET /api/features`: the feature map of every open objective mission, or
@@ -171,7 +172,7 @@ pub(super) fn build_with_owner_landings_and_fallback(
         .iter()
         .map(|mission| mission_row(mission, &facts, fallback))
         .collect();
-    json!({
+    let mut answer = json!({
         "generated_at_ms": now,
         // The newest deploy of any outcome (the display window), and the
         // newest successful one over the whole log (the live anchor), so the
@@ -179,7 +180,18 @@ pub(super) fn build_with_owner_landings_and_fallback(
         "deploy": facts.deployments.first().cloned().unwrap_or(Value::Null),
         "live_anchor": live_anchor.clone(),
         "missions": rows,
-    })
+    });
+    TranslateService::global().enrich_map_response(&mut answer);
+    answer
+}
+
+fn is_missing_backlog_error(error: Option<&str>) -> bool {
+    let Some(msg) = error else {
+        return false;
+    };
+    msg.contains("No such file or directory")
+        || msg.contains("os error 2")
+        || msg.contains("not found")
 }
 
 /// One mission's capabilities, counts, blocker and mapping.
@@ -226,6 +238,37 @@ fn mission_row(
         .iter()
         .find(|blocker| blocker["id"].as_i64() == Some(id))
         .and_then(blocker_of);
+    let cp_registry_fallback_active = mapping["fallback"].as_bool() == Some(true)
+        && mapping["error"].is_null()
+        && !features.is_empty();
+    let raw_backlog_error = mission["backlog_error"].as_str();
+    let suppress_missing_backlog =
+        cp_registry_fallback_active && is_missing_backlog_error(raw_backlog_error);
+    let backlog_error = if suppress_missing_backlog {
+        Value::Null
+    } else {
+        mission["backlog_error"].clone()
+    };
+    let backlog_mode = if suppress_missing_backlog {
+        "control_plane_registry"
+    } else if !backlog_error.is_null() {
+        "error"
+    } else if mission["backlog_fallback"].as_bool() == Some(true) {
+        "local_fallback"
+    } else {
+        "local"
+    };
+    let backlog_configured_path = mission
+        .get("backlog_configured_path")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| {
+            if suppress_missing_backlog {
+                mission["backlog"].clone()
+            } else {
+                Value::Null
+            }
+        });
     json!({
         "id": id,
         "text": mission["text"],
@@ -239,9 +282,14 @@ fn mission_row(
         "gate_rejections": mission["gate_rejections"],
         "gate_aborts": mission["gate_aborts"],
         "backlog": mission["backlog"],
+        "backlog_mode": backlog_mode,
+        "backlog_configured_path": backlog_configured_path,
         // A backlog that cannot be read leaves the fallback empty: say so
-        // rather than render four empty columns as "no capabilities".
-        "backlog_error": mission["backlog_error"],
+        // rather than render four empty columns as "no capabilities". When
+        // a read-only control-plane registry fallback supplies the mission's
+        // capabilities cleanly on a host without that historical path, keep
+        // the configured path metadata without flashing a false-alarm error.
+        "backlog_error": backlog_error,
         // The mission is a person's request (origin `human`): the owner's
         // provenance for every capability inside it.
         "source": {"kind": "mission", "ref": format!("mission:{id}"),

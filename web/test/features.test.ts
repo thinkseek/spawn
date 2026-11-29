@@ -5,13 +5,19 @@ import {
   backlogExplanation,
   blockerText,
   deployNote,
+  featureSummary,
+  featureTitle,
   gapText,
   groupByState,
   landingLabel,
+  missionText,
   normalizeFeatureMap,
   objectiveName,
   ownerText,
+  relationLabel,
   sourceLabel,
+  stateBlurb,
+  stateLabel,
   verificationNote,
 } from "../src/features.ts";
 import type { FeatureBlocker, FeatureLanding } from "../src/features.ts";
@@ -544,4 +550,64 @@ test("hierarchy, kind, tags, files, relations, and mission graph normalize clean
   assert.equal(api.kind, "capability");
   assert.deepEqual(api.tags, []);
   assert.deepEqual(api.relations, []);
+});
+
+test("zh translation cache fields, backlog_mode, i18n stats, and localized helpers normalize cleanly", () => {
+  const map = normalizeFeatureMap({
+    generated_at_ms: 3000,
+    i18n: {
+      zh_cached: 49,
+      zh_total: 50,
+      zh_pending: 1,
+      translator_configured: true,
+    },
+    missions: [
+      {
+        id: 4,
+        text: "Spawn RSI",
+        text_zh: "Spawn 自主演进",
+        backlog: "/home/ckl/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
+        backlog_mode: "control_plane_registry",
+        backlog_configured_path: "/home/ckl/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
+        backlog_error: null,
+        features: [
+          feature({
+            id: "cap-zh",
+            title: "Feature Map",
+            title_zh: "能力地图",
+            summary: "Shows capabilities.",
+            summary_zh: "展示全部能力状态。",
+          }),
+          feature({
+            id: "cap-en-only",
+            title: "Raw English Feature",
+          }),
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(map.i18n, {
+    zh_cached: 49,
+    zh_total: 50,
+    zh_pending: 1,
+    translator_configured: true,
+  });
+  const mission = map.missions[0];
+  assert.equal(mission.backlog_mode, "control_plane_registry");
+  assert.equal(mission.backlog_error, null);
+  assert.equal(missionText(mission, "zh"), "Spawn 自主演进");
+  assert.equal(missionText(mission, "en"), "Spawn RSI");
+
+  const [zhFeat, enOnly] = mission.features;
+  assert.equal(featureTitle(zhFeat, "zh"), "能力地图");
+  assert.equal(featureTitle(zhFeat, "en"), "Feature Map");
+  assert.equal(featureSummary(zhFeat, "zh"), "展示全部能力状态。");
+  assert.equal(featureSummary(zhFeat, "en"), "Shows capabilities.");
+  assert.equal(featureTitle(enOnly, "zh"), "Raw English Feature");
+  assert.equal(stateLabel("live", "zh"), "已上线");
+  assert.equal(stateLabel("live", "en"), "Live");
+  assert.match(stateBlurb("planned", "zh"), /尚未落地/);
+  assert.equal(relationLabel("depends_on", "zh"), "依赖");
+  assert.equal(relationLabel("depends_on", "zh", true), "被依赖");
 });

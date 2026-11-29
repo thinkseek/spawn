@@ -189,10 +189,29 @@ export interface FeatureObjective {
   status: string | null;
 }
 
+export const BACKLOG_MODES = [
+  "local",
+  "local_fallback",
+  "control_plane_registry",
+  "error",
+] as const;
+export type BacklogMode = (typeof BACKLOG_MODES)[number];
+
+export type FeatureLocale = "zh" | "en";
+
+export interface FeatureMapI18n {
+  zh_cached: number;
+  zh_total: number;
+  zh_pending: number;
+  translator_configured: boolean;
+}
+
 export interface Feature {
   id: string;
   title: string;
+  title_zh: string | null;
   summary: string | null;
+  summary_zh: string | null;
   parent: string | null;
   kind: FeatureKind;
   tags: string[];
@@ -225,6 +244,7 @@ export interface FeatureMapping {
 export interface FeatureMission {
   id: number;
   text: string;
+  text_zh: string | null;
   state: string;
   halted: string | null;
   baseline: string | null;
@@ -233,6 +253,8 @@ export interface FeatureMission {
   accept: string;
   resident: { name: string | null; session_id: string | null; state: string | null } | null;
   backlog: string | null;
+  backlog_mode: BacklogMode | null;
+  backlog_configured_path: string | null;
   /** Why the backlog could not be read, or null: without it the map is empty. */
   backlog_error: string | null;
   source: FeatureSource | null;
@@ -259,6 +281,7 @@ export interface FeatureMap {
   deploy: FeatureDeploy | null;
   live_anchor: FeatureDeploy | null;
   missions: FeatureMission[];
+  i18n: FeatureMapI18n | null;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -477,6 +500,21 @@ function normalizeObjective(value: unknown): FeatureObjective {
   };
 }
 
+function backlogModeOf(value: unknown): BacklogMode | null {
+  return BACKLOG_MODES.includes(value as BacklogMode) ? (value as BacklogMode) : null;
+}
+
+function normalizeI18n(value: unknown): FeatureMapI18n | null {
+  if (value === null || value === undefined || typeof value !== "object") return null;
+  const raw = object(value);
+  return {
+    zh_cached: number(raw.zh_cached),
+    zh_total: number(raw.zh_total),
+    zh_pending: number(raw.zh_pending),
+    translator_configured: bool(raw.translator_configured),
+  };
+}
+
 function normalizeFeature(value: unknown): Feature {
   const raw = object(value);
   const evidence = object(raw.evidence);
@@ -484,7 +522,9 @@ function normalizeFeature(value: unknown): Feature {
   return {
     id: text(raw.id),
     title: text(raw.title, "Untitled capability"),
+    title_zh: optionalText(raw.title_zh),
     summary: optionalText(raw.summary),
+    summary_zh: optionalText(raw.summary_zh),
     parent: optionalText(raw.parent),
     kind: featureKindOf(raw.kind),
     tags: strings(raw.tags),
@@ -526,6 +566,7 @@ function normalizeMission(value: unknown): FeatureMission {
   return {
     id: number(raw.id),
     text: text(raw.text),
+    text_zh: optionalText(raw.text_zh),
     state: text(raw.state, "open"),
     halted: optionalText(raw.halted),
     baseline: optionalText(raw.baseline),
@@ -538,6 +579,8 @@ function normalizeMission(value: unknown): FeatureMission {
       state: optionalText(resident.state),
     },
     backlog: optionalText(raw.backlog),
+    backlog_mode: backlogModeOf(raw.backlog_mode),
+    backlog_configured_path: optionalText(raw.backlog_configured_path),
     backlog_error: optionalText(raw.backlog_error),
     source: raw.source === null || raw.source === undefined ? null : normalizeSource(raw.source),
     mapping: {
@@ -570,7 +613,93 @@ export function normalizeFeatureMap(value: unknown): FeatureMap {
     deploy: normalizeDeploy(raw.deploy),
     live_anchor: normalizeDeploy(raw.live_anchor),
     missions: list(raw.missions).map(normalizeMission),
+    i18n: normalizeI18n(raw.i18n),
   };
+}
+
+/** Human-readable localized capability title (backend Chinese cache when `locale === "zh"`). */
+export function featureTitle(
+  feature: Pick<Feature, "title" | "title_zh">,
+  locale: FeatureLocale,
+): string {
+  return locale === "zh" && feature.title_zh ? feature.title_zh : feature.title;
+}
+
+/** Human-readable localized capability summary (backend Chinese cache when `locale === "zh"`). */
+export function featureSummary(
+  feature: Pick<Feature, "summary" | "summary_zh">,
+  locale: FeatureLocale,
+): string | null {
+  return locale === "zh" && feature.summary_zh ? feature.summary_zh : feature.summary;
+}
+
+/** Localized mission heading text. */
+export function missionText(
+  mission: Pick<FeatureMission, "text" | "text_zh">,
+  locale: FeatureLocale,
+): string {
+  return locale === "zh" && mission.text_zh ? mission.text_zh : mission.text;
+}
+
+const STATE_ZH: Record<FeatureState, { label: string; blurb: string }> = {
+  planned: {
+    label: "规划中",
+    blurb: "尚未落地代码：仅新建任务、PR 或 Issue 不算已实现",
+  },
+  implemented: {
+    label: "已实现",
+    blurb: "代码已合入主干源码，但尚未在运行产物中完成验证",
+  },
+  verified: {
+    label: "已验证",
+    blurb: "最近一次落地后已有验证通过记录，但尚未部署上线",
+  },
+  live: {
+    label: "已上线",
+    blurb: "最近一次落地之后已有成功部署记录",
+  },
+};
+
+export function stateLabel(state: FeatureState, locale: FeatureLocale): string {
+  return locale === "zh" ? STATE_ZH[state].label : STATE_INFO[state].label;
+}
+
+export function stateBlurb(state: FeatureState, locale: FeatureLocale): string {
+  return locale === "zh" ? STATE_ZH[state].blurb : STATE_INFO[state].blurb;
+}
+
+const RELATION_ZH: Record<RelationKind, { label: string; inverseLabel: string }> = {
+  depends_on: { label: "依赖", inverseLabel: "被依赖" },
+  blocks: { label: "阻塞", inverseLabel: "被阻塞" },
+  implements: { label: "实现", inverseLabel: "由…实现" },
+  extends: { label: "扩展", inverseLabel: "被扩展" },
+  relates_to: { label: "关联", inverseLabel: "关联" },
+  supersedes: { label: "替代", inverseLabel: "被替代" },
+  verifies: { label: "验证", inverseLabel: "被验证" },
+  documented_by: { label: "文档化", inverseLabel: "归档说明" },
+  contains: { label: "包含", inverseLabel: "隶属于" },
+};
+
+export function relationLabel(
+  kind: RelationKind,
+  locale: FeatureLocale,
+  inverse = false,
+): string {
+  if (locale === "zh") {
+    return inverse ? RELATION_ZH[kind].inverseLabel : RELATION_ZH[kind].label;
+  }
+  const enFallback: Record<RelationKind, { label: string; inverseLabel: string }> = {
+    depends_on: { label: "depends on", inverseLabel: "required by" },
+    blocks: { label: "blocks", inverseLabel: "blocked by" },
+    implements: { label: "implements", inverseLabel: "implemented by" },
+    extends: { label: "extends", inverseLabel: "extended by" },
+    relates_to: { label: "relates to", inverseLabel: "related to" },
+    supersedes: { label: "supersedes", inverseLabel: "superseded by" },
+    verifies: { label: "verifies", inverseLabel: "verified by" },
+    documented_by: { label: "documented by", inverseLabel: "documents" },
+    contains: { label: "contains", inverseLabel: "contained by" },
+  };
+  return inverse ? enFallback[kind].inverseLabel : enFallback[kind].label;
 }
 
 /** The capabilities in one column each, planned first; an unknown state is
@@ -741,8 +870,18 @@ export function deployNote(feature: Feature): string {
 /** Why the map has no backlog objectives, and whether a mapping still
  * supplies capabilities: a readable mapping keeps its capabilities when the
  * backlog directory moves, so the banner must not claim the map is empty. */
-export function backlogExplanation(mission: FeatureMission): string {
-  const backlog = mission.backlog ?? "path";
+export function backlogExplanation(
+  mission: FeatureMission,
+  locale: FeatureLocale = "en",
+): string {
+  const backlog = mission.backlog ?? (locale === "zh" ? "目标清单路径" : "path");
+  if (locale === "zh") {
+    const capabilities =
+      mission.mapping.kind === "file" && mission.features.length > 0
+        ? "下方能力列表仍由映射文件提供"
+        : "因此地图暂无可展示的能力项";
+    return `任务 backlog（${backlog}）无法读取：各目标进度未知，${capabilities}`;
+  }
   const capabilities =
     mission.mapping.kind === "file" && mission.features.length > 0
       ? "the capabilities below come from its mapping"
