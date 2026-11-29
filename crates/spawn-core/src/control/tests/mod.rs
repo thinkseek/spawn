@@ -23,6 +23,8 @@ use super::task_gated::{GateOutcome, HostRetry, TaskGatedRecord};
 use super::vocab::{GateVerdict, GateVerdictClass, TaskKind};
 use super::wire::GradeWire;
 
+mod checkpoint;
+mod coord_records;
 mod drills;
 mod episode_parts;
 mod episode_views;

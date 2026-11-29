@@ -46,6 +46,12 @@ pub(super) fn validate_control_record_strict(
         ControlRecord::TaskGated(r) => {
             r.outcome()?;
         }
+        ControlRecord::TaskReported(r) => {
+            r.body()?;
+        }
+        ControlRecord::TaskContracted(r) => r.check()?,
+        ControlRecord::TaskDrifted(r) => r.check()?,
+        ControlRecord::DecisionRecorded(r) => r.check()?,
         ControlRecord::TaskReviewed(r)
             if !r.accepted && r.note.as_deref().is_none_or(|n| n.trim().is_empty()) =>
         {

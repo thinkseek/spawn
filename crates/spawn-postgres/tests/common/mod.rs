@@ -7,6 +7,8 @@
 use postgres::{Client, NoTls};
 use spawn_postgres::PostgresStore;
 
+pub mod coord;
+
 pub fn url() -> String {
     std::env::var("SPAWN_TEST_DATABASE_URL")
         .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip")
