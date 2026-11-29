@@ -268,7 +268,7 @@ mod verifications;
 mod wake;
 
 pub use acks::{AckRecord, ReportAnswer};
-pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError};
+pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use control_mask::stored_text as control_stored_text;
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,

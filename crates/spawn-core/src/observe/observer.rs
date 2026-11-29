@@ -204,6 +204,12 @@ impl Tracked {
 
     /// Fold one log record, read at `seen`, into the session.
     fn apply(&mut self, record: &EventRecord, seen: Timestamp) {
+        if matches!(
+            record.event.kind,
+            EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
+        ) {
+            return;
+        }
         // Only the Observer's rows count as observations; anything else
         // claiming to be one is ignored as a judgement, but is still a fact
         // of the session that the next judgement covers.
@@ -337,11 +343,15 @@ impl Observer {
                 return Ok(());
             }
             let seen = self.clock.now();
-            // The control stream is not an agent's session.
-            for record in batch
-                .iter()
-                .filter(|record| !record.event.kind.is_control())
-            {
+            // The control stream and isolated agent ledger telemetry are not
+            // session facts for Observer classification.
+            for record in batch.iter().filter(|record| {
+                !record.event.kind.is_control()
+                    && !matches!(
+                        record.event.kind,
+                        EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
+                    )
+            }) {
                 self.sessions
                     .entry(record.event.session_id.clone())
                     .or_insert_with(|| Tracked::new(record.event.agent_id.clone()))
@@ -788,5 +798,105 @@ mod tests {
                 "{phase:?}"
             );
         }
+    }
+
+    #[test]
+    fn agent_queue_and_observed_events_never_retrigger_or_add_sessions() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::Observer;
+        use crate::event::{EventKind, ModelProfile, NewEvent, Source};
+        use crate::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
+        use crate::memory::MemoryStore;
+        use crate::port::EventLog as _;
+        use crate::time::{ManualClock, Timestamp};
+
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new(
+            "test",
+            Arc::clone(&clock) as Arc<dyn crate::time::Clock>,
+        ));
+        let agent = AgentId::new("agent_w").expect("agent");
+        let session = SessionId::new("session_w").expect("session");
+        store
+            .append(NewEvent {
+                agent_id: agent.clone(),
+                session_id: session.clone(),
+                execution_id: Some(ExecutionId::new("exec_1").expect("exec")),
+                source: Source::Bridge,
+                source_event_id: None,
+                kind: EventKind::ExecutionStarted {
+                    engine: "claude".to_string(),
+                    workspace: WorkspaceId::new("w:/workspaces/w").expect("ws"),
+                    command_id: CommandId(1),
+                    fork: None,
+                    model: ModelProfile::Default,
+                    transcript_from: None,
+                    launch: None,
+                },
+            })
+            .expect("seed started");
+
+        let mut observer = Observer::new(Arc::clone(&store) as Arc<dyn crate::port::EventLog>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn crate::time::Clock>);
+        let initial = observer.tick().expect("initial tick");
+        assert_eq!(initial, 1);
+        assert_eq!(observer.session_count(), 1);
+
+        clock.advance(Duration::from_secs(5));
+        store
+            .append(NewEvent {
+                agent_id: agent,
+                session_id: session,
+                execution_id: None,
+                source: Source::Gateway,
+                source_event_id: Some("q-worker-1".to_string()),
+                kind: EventKind::AgentQueueUpdated {
+                    terminal_address: "t1".to_string(),
+                    managed_session_id: Some("session_w".to_string()),
+                    queue_id: 1,
+                    action: "reordered".to_string(),
+                    mode: "queue".to_string(),
+                    status: "queued".to_string(),
+                    principal: "human".to_string(),
+                    summary: None,
+                    error: None,
+                },
+            })
+            .expect("append queue event to worker");
+        store
+            .append(NewEvent {
+                agent_id: AgentId::new("agent_term_t1_0123456789abcdef").expect("term agent"),
+                session_id: SessionId::new("session_term_t1_0123456789abcdef")
+                    .expect("term session"),
+                execution_id: None,
+                source: Source::Observer,
+                source_event_id: Some("obs-term-1".to_string()),
+                kind: EventKind::AgentObserved {
+                    terminal_address: "t1".to_string(),
+                    managed_session_id: Some("session_w".to_string()),
+                    engine: Some("claude".to_string()),
+                    native_session_id: None,
+                    fidelity: "screen_only".to_string(),
+                    origins: vec!["herdr_pty".to_string()],
+                    event_kind: "screen_changed".to_string(),
+                    summary: None,
+                    observed_at_ms: Some(6_000),
+                    metadata: serde_json::json!({}),
+                },
+            })
+            .expect("append observed event to terminal fallback session");
+
+        let after = observer.tick().expect("second tick");
+        assert_eq!(
+            after, 0,
+            "queue/observed events must not trigger observation"
+        );
+        assert_eq!(
+            observer.session_count(),
+            1,
+            "fallback ledger session must not pollute Observer.sessions"
+        );
     }
 }

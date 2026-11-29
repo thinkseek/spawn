@@ -941,6 +941,7 @@ mod tests {
     fn agent_observed_and_queue_updated_redact_secrets() {
         let mut observed = EventKind::AgentObserved {
             terminal_address: "t1".to_string(),
+            managed_session_id: None,
             engine: Some("claude".to_string()),
             native_session_id: None,
             fidelity: "screen_only".to_string(),
@@ -962,6 +963,7 @@ mod tests {
 
         let mut queued = EventKind::AgentQueueUpdated {
             terminal_address: "t1".to_string(),
+            managed_session_id: None,
             queue_id: 7,
             action: "failed".to_string(),
             mode: "steer".to_string(),

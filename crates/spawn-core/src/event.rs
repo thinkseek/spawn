@@ -34,7 +34,9 @@ pub enum Source {
     Claude,
     /// Agent Bridge lifecycle facts.
     Bridge,
-    /// Observer judgements.
+    /// Observer judgements (`observation.recorded`, which restore Observer state)
+    /// and read-only external agent telemetry (`agent.observed`, persisted into
+    /// isolated terminal ledger sessions and ignored by Observer classification).
     Observer,
     /// SQL gateway command intake and completion.
     Gateway,
@@ -769,10 +771,16 @@ pub enum EventKind {
     },
     /// Global agent runtime event fused from PTY, native-session, and control sources
     /// and persisted into the append-only event ledger (`Wave-AR AR-4C`).
+    /// Read-only multi-source fused agent observation ingested for audit/ledger
+    /// persistence (`Wave-AR AR-4C`). Written to an isolated deterministic terminal
+    /// ledger session (`session_term_<slug>_<hash16>`) and ignored by Observer.
     #[serde(rename = "agent.observed")]
     AgentObserved {
         /// Target Herdr terminal address (`t1` or `machine/t1`).
         terminal_address: String,
+        /// Correlated verified Spawn worker session id when present, as metadata only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_session_id: Option<String>,
         /// Detected agent engine (`claude`, `codex`, `agy`, ...), if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<String>,
@@ -797,13 +805,17 @@ pub enum EventKind {
         metadata: serde_json::Value,
     },
     /// Lifecycle transition of a persistent global agent queue item (`Wave-AR AR-4C`).
+    /// Written to an isolated deterministic terminal ledger session and ignored by Observer.
     #[serde(rename = "agent.queue_updated")]
     AgentQueueUpdated {
         /// Target Herdr terminal address (`t1` or `machine/t1`).
         terminal_address: String,
+        /// Correlated verified Spawn worker session id when present, as metadata only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        managed_session_id: Option<String>,
         /// Row identifier in `spawn_agent_queue`.
         queue_id: i64,
-        /// Transition verb (`queued`, `delivering`, `requeued`, `edited`, `reordered`, `promoted`, `delivered`, `cancelled`, `failed`, `steered`, `interrupted`).
+        /// Transition verb (`queued`, `delivering`, `requeued`, `edited`, `reordered`, `promoted`, `delivered`, `cancelled`, `failed`, `steered`, `interrupted`, `lease_expired`).
         action: String,
         /// Delivery mode (`auto`, `steer`, `queue`, `interrupt`).
         mode: String,
@@ -1255,6 +1267,7 @@ mod tests {
             },
             EventKind::AgentObserved {
                 terminal_address: "t1".to_string(),
+                managed_session_id: None,
                 engine: Some("claude".to_string()),
                 native_session_id: Some("native-1".to_string()),
                 fidelity: "session_enriched".to_string(),
@@ -1266,6 +1279,7 @@ mod tests {
             },
             EventKind::AgentQueueUpdated {
                 terminal_address: "t1".to_string(),
+                managed_session_id: None,
                 queue_id: 1,
                 action: "queued".to_string(),
                 mode: "queue".to_string(),

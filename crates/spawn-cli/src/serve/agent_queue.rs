@@ -13,10 +13,11 @@ use spawn_core::agent_queue::{
     AgentQueueDispatchRequest, AgentQueueDrainOutcome, AgentQueueDrainRequest,
     AgentQueueEditRequest, AgentQueueItem, AgentQueueList, AgentQueueMode,
     AgentQueuePromoteRequest, AgentQueueReorderRequest, AgentQueueStatus, DEFAULT_QUEUE_LIST_LIMIT,
-    MAX_LEDGER_BATCH_EVENTS, MAX_QUEUE_LIST_LIMIT, build_ledger_batch,
+    MAX_LEDGER_BATCH_EVENTS, MAX_QUEUE_LIST_LIMIT, build_ledger_batch, queue_body_sha256,
     resolve_terminal_ledger_identity, validate_dispatch_request, validate_queue_key,
 };
 use spawn_core::port::{AgentStatus, StoreError};
+use spawn_core::redact::redact;
 use spawn_core::tui::{
     ScreenGuard, SendPolicy, TerminalAddress, TerminalLiveState, TuiAction, TuiActionOutcome,
     TuiSnapshot,
@@ -278,17 +279,18 @@ pub(crate) fn dispatch_queue(
         s.find_agent_queue_by_key(principal, key)
             .map_err(|e| store_error_tuple(&e))
     })? {
-        if existing.terminal_address == target.address.as_str()
-            && existing.mode == req.mode
-            && existing.text == text
+        let body_sha = queue_body_sha256(&text);
+        if existing.item.terminal_address == target.address.as_str()
+            && existing.initial_mode == req.mode
+            && existing.initial_body_sha256 == body_sha
         {
-            return Ok((200, replayed_outcome(existing)));
+            return Ok((200, replayed_outcome(existing.item)));
         }
         return Err((
             409,
             format!(
                 "idempotency key {key:?} already used for item {} on terminal {} (mode {})",
-                existing.id, existing.terminal_address, existing.mode
+                existing.item.id, existing.item.terminal_address, existing.initial_mode
             ),
         ));
     }
@@ -309,6 +311,7 @@ pub(crate) fn dispatch_queue(
             text: &text,
             claim_now,
             is_live,
+            lease_ms: None,
         })
         .map_err(queue_error_tuple)
     })?;
@@ -386,10 +389,17 @@ fn fail_delivery(
     item_id: i64,
     err: GlobalHerdrError,
 ) -> (u16, String) {
-    let _ = access.write(|s| {
+    if let Err((_, db_err)) = access.write(|s| {
         s.agent_queue_complete(addr, item_id, false, Some("failed"), Some(&err.message))
             .map_err(queue_error_tuple)
-    });
+    }) {
+        let clean_db_err = redact(&db_err);
+        eprintln!("warn: failed to mark queue item {item_id} on {addr} failed: {clean_db_err}");
+        let (status, mut msg) = agent_error_tuple(err);
+        msg.push_str("; queue state update failed: ");
+        msg.push_str(&clean_db_err);
+        return (status, msg);
+    }
     agent_error_tuple(err)
 }
 
@@ -869,6 +879,19 @@ pub(super) fn cancel_queue_item_bytes(
             .map_err(queue_error_tuple)
     })?;
     serialize_json(200, json!({ "item": item }), "cancelled queue item")
+}
+
+pub(super) fn requeue_queue_item_bytes(
+    human: &Arc<RoleConnPool>,
+    target: QueueHerdrTarget<'_>,
+    id: i64,
+) -> Result<(u16, Value), (u16, String)> {
+    let item = with_pool(human, |store| {
+        store
+            .agent_queue_requeue(target.address, id)
+            .map_err(queue_error_tuple)
+    })?;
+    serialize_json(200, json!({ "item": item }), "requeued queue item")
 }
 
 pub(super) fn drain_queue_bytes(

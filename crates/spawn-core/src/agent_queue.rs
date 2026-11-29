@@ -44,6 +44,25 @@ pub const MAX_LEDGER_SUMMARY_BYTES: usize = 1024;
 /// Maximum Unicode scalar values kept in an `agent.queue_updated` audit preview.
 pub const MAX_QUEUE_AUDIT_SUMMARY_CHARS: usize = 256;
 
+/// Default lease duration for a claimed `delivering` queue item (milliseconds).
+pub const DEFAULT_QUEUE_LEASE_MS: i64 = 60_000;
+
+/// Minimum allowed delivery lease duration (milliseconds).
+pub const MIN_QUEUE_LEASE_MS: i64 = 1_000;
+
+/// Maximum allowed delivery lease duration (milliseconds).
+pub const MAX_QUEUE_LEASE_MS: i64 = 3_600_000;
+
+const fn default_queue_lease_ms() -> i64 {
+    DEFAULT_QUEUE_LEASE_MS
+}
+
+/// Closed allowlist of `audit_action` values when completing as `delivered`.
+pub const COMPLETE_DELIVERED_ACTIONS: [&str; 3] = ["delivered", "steered", "interrupted"];
+
+/// Closed allowlist of `audit_action` values when completing as `failed`.
+pub const COMPLETE_FAILED_ACTIONS: [&str; 2] = ["failed", "lease_expired"];
+
 /// Delivery mode for a global agent queue message.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +171,9 @@ pub struct AgentQueueItem {
     pub agent_id: String,
     /// Bound ledger `session_id`.
     pub session_id: String,
+    /// Verified active Spawn worker session correlated at enqueue time, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_session_id: Option<String>,
     /// Caller-provided idempotency key unique per principal.
     pub idempotency_key: String,
     /// Requested or promoted delivery mode.
@@ -173,6 +195,12 @@ pub struct AgentQueueItem {
     pub created_at_ms: i64,
     /// UTC last-updated timestamp in milliseconds.
     pub updated_at_ms: i64,
+    /// UTC claim timestamp in milliseconds while `status == Delivering`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at_ms: Option<i64>,
+    /// Lease duration in milliseconds guarding `Delivering` claims.
+    #[serde(default = "default_queue_lease_ms")]
+    pub lease_ms: i64,
     /// UTC delivery timestamp in milliseconds when delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered_at_ms: Option<i64>,
@@ -393,6 +421,28 @@ pub fn validate_dispatch_request(req: &AgentQueueDispatchRequest) -> Result<Stri
     Ok(raw.to_string())
 }
 
+/// Computes the 64-character lowercase SHA-256 hex digest of UTF-8 `text`.
+#[must_use]
+pub fn queue_body_sha256(text: &str) -> String {
+    sha256_prefix(text, 64)
+}
+
+/// Validates that `action` belongs to the closed audit action allowlist for `delivered`.
+pub fn validate_complete_audit_action(delivered: bool, action: &str) -> Result<(), String> {
+    let allowed = if delivered {
+        COMPLETE_DELIVERED_ACTIONS.as_slice()
+    } else {
+        COMPLETE_FAILED_ACTIONS.as_slice()
+    };
+    if allowed.contains(&action) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid completion audit action {action:?} for delivered={delivered} (expected one of {})",
+        allowed.join(", ")
+    ))
+}
+
 /// Returns a bounded, secret-redacted preview suitable for `agent.queue_updated.summary`.
 #[must_use]
 pub fn redacted_queue_summary(text: &str) -> Option<String> {
@@ -487,6 +537,7 @@ fn build_one_ledger_event(
             .terminal_address
             .clone()
             .unwrap_or_else(|| address.as_str().to_string()),
+        managed_session_id: None,
         engine: report.engine.clone(),
         native_session_id: ev.session_id.clone().or_else(|| {
             report
@@ -689,8 +740,8 @@ mod tests {
 
     use super::{
         AgentQueueDispatchRequest, AgentQueueMode, AgentQueueStatus, bounded_source_event_id,
-        build_ledger_batch, resolve_terminal_ledger_identity, validate_dispatch_request,
-        validate_queue_text,
+        build_ledger_batch, queue_body_sha256, resolve_terminal_ledger_identity,
+        validate_complete_audit_action, validate_dispatch_request, validate_queue_text,
     };
 
     #[test]
@@ -811,5 +862,27 @@ mod tests {
             }
             other => panic!("unexpected event kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn request_fingerprint_sha256_and_complete_audit_action_allowlist() {
+        assert_eq!(
+            queue_body_sha256(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            queue_body_sha256("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        for ok in ["delivered", "steered", "interrupted"] {
+            assert!(validate_complete_audit_action(true, ok).is_ok());
+            assert!(validate_complete_audit_action(false, ok).is_err());
+        }
+        for ok in ["failed", "lease_expired"] {
+            assert!(validate_complete_audit_action(false, ok).is_ok());
+            assert!(validate_complete_audit_action(true, ok).is_err());
+        }
+        assert!(validate_complete_audit_action(false, "anything ghp_secret").is_err());
+        assert!(validate_complete_audit_action(true, "queued").is_err());
     }
 }

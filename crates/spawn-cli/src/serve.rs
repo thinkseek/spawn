@@ -1787,18 +1787,38 @@ use self::agent_queue::agent_error_tuple;
 const MAX_AGENT_WAIT_MS: u64 = 120_000;
 const MAX_AGENT_EVENTS_LIMIT: usize = 1_000;
 
+#[derive(Clone, Copy)]
+pub(super) enum AgentQueueItemPostAction {
+    Reorder,
+    Promote,
+    Requeue,
+}
+
+pub(super) enum AgentQueueRoute {
+    Collection {
+        address: TerminalAddress,
+    },
+    Drain {
+        address: TerminalAddress,
+    },
+    Item {
+        address: TerminalAddress,
+        id: i64,
+    },
+    ItemPost {
+        address: TerminalAddress,
+        id: i64,
+        action: AgentQueueItemPostAction,
+    },
+}
+
 pub(super) enum AgentRoute {
     List,
     Snapshot { address: TerminalAddress },
     Events { address: TerminalAddress },
     EventsSync { address: TerminalAddress },
     Action { address: TerminalAddress },
-    Queue { address: TerminalAddress },
-    QueueDrain { address: TerminalAddress },
-    QueueItem { address: TerminalAddress, id: i64 },
-    QueueReorder { address: TerminalAddress, id: i64 },
-    QueuePromote { address: TerminalAddress, id: i64 },
-    QueueCancel { address: TerminalAddress, id: i64 },
+    Queue(AgentQueueRoute),
     InvalidAddress,
     InvalidQueueId,
 }
@@ -1817,7 +1837,7 @@ fn parse_agent_queue_subroute(rest: &str) -> Option<AgentRoute> {
     if raw_addr.is_empty() || raw_addr.contains('/') || tail.is_empty() {
         return None;
     }
-    let build = |make: fn(TerminalAddress, i64) -> AgentRoute, raw_id: &str| {
+    let build = |make: fn(TerminalAddress, i64) -> AgentQueueRoute, raw_id: &str| {
         if raw_id.contains('/') {
             return None;
         }
@@ -1827,27 +1847,39 @@ fn parse_agent_queue_subroute(rest: &str) -> Option<AgentRoute> {
         let Some(id) = parse_queue_item_id(raw_id) else {
             return Some(AgentRoute::InvalidQueueId);
         };
-        Some(make(address, id))
+        Some(AgentRoute::Queue(make(address, id)))
     };
     if let Some(raw_id) = tail.strip_suffix("/reorder") {
         return build(
-            |address, id| AgentRoute::QueueReorder { address, id },
+            |address, id| AgentQueueRoute::ItemPost {
+                address,
+                id,
+                action: AgentQueueItemPostAction::Reorder,
+            },
             raw_id,
         );
     }
     if let Some(raw_id) = tail.strip_suffix("/promote") {
         return build(
-            |address, id| AgentRoute::QueuePromote { address, id },
+            |address, id| AgentQueueRoute::ItemPost {
+                address,
+                id,
+                action: AgentQueueItemPostAction::Promote,
+            },
             raw_id,
         );
     }
-    if let Some(raw_id) = tail.strip_suffix("/cancel") {
+    if let Some(raw_id) = tail.strip_suffix("/requeue") {
         return build(
-            |address, id| AgentRoute::QueueCancel { address, id },
+            |address, id| AgentQueueRoute::ItemPost {
+                address,
+                id,
+                action: AgentQueueItemPostAction::Requeue,
+            },
             raw_id,
         );
     }
-    build(|address, id| AgentRoute::QueueItem { address, id }, tail)
+    build(|address, id| AgentQueueRoute::Item { address, id }, tail)
 }
 
 pub(super) fn parse_agent_route(path: &str) -> Option<AgentRoute> {
@@ -1877,12 +1909,14 @@ pub(super) fn parse_agent_route(path: &str) -> Option<AgentRoute> {
         return Some(decode(raw_addr, |address| AgentRoute::Action { address }));
     }
     if let Some(raw_addr) = rest.strip_suffix("/queue/drain") {
-        return Some(decode(raw_addr, |address| AgentRoute::QueueDrain {
-            address,
+        return Some(decode(raw_addr, |address| {
+            AgentRoute::Queue(AgentQueueRoute::Drain { address })
         }));
     }
     if let Some(raw_addr) = rest.strip_suffix("/queue") {
-        return Some(decode(raw_addr, |address| AgentRoute::Queue { address }));
+        return Some(decode(raw_addr, |address| {
+            AgentRoute::Queue(AgentQueueRoute::Collection { address })
+        }));
     }
     parse_agent_queue_subroute(rest)
 }
@@ -2158,7 +2192,7 @@ fn respond_result_json(
 }
 
 fn respond_agent_route(
-    mut request: Request,
+    request: Request,
     route: AgentRoute,
     query: &str,
     access: AuthPrincipal,
@@ -2227,54 +2261,66 @@ fn respond_agent_route(
             )
         }
         AgentRoute::EventsSync { address } => {
-            if *request.method() != Method::Post {
-                return request
-                    .respond(not_allowed("POST"))
-                    .map_err(|error| error.to_string());
-            }
-            let res =
-                optional_json_mutation_body(&mut request, access, shared, "an agent events sync")
-                    .and_then(|raw_body| {
-                        let pools = agent_queue_pools(shared)?;
-                        agent_queue::sync_events_bytes(
-                            pools.human,
-                            queue_target(&address, shared),
-                            &raw_body,
-                        )
-                    });
-            respond_result_json(request, res)
+            respond_agent_events_sync(request, &address, access, shared)
         }
-        AgentRoute::Action { address } => {
-            if *request.method() != Method::Post {
-                return request
-                    .respond(not_allowed("POST"))
-                    .map_err(|error| error.to_string());
-            }
-            let res = write_body(&mut request, access, shared, "an agent action").and_then(
-                |(raw_body, _)| {
-                    agent_action_checked_bytes(
-                        &raw_body,
-                        &address,
-                        shared.agent_socket.as_deref(),
-                        &shared.herdr_discovery,
-                    )
-                },
-            );
-            respond_result_json(request, res)
+        AgentRoute::Action { address } => respond_agent_action(request, &address, access, shared),
+        AgentRoute::Queue(queue_route) => {
+            respond_agent_queue_route(request, queue_route, query, access, shared)
         }
-        queue_route => respond_agent_queue_route(request, queue_route, query, access, shared),
     }
+}
+
+fn respond_agent_events_sync(
+    mut request: Request,
+    address: &TerminalAddress,
+    access: AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    if *request.method() != Method::Post {
+        return request
+            .respond(not_allowed("POST"))
+            .map_err(|error| error.to_string());
+    }
+    let res = optional_json_mutation_body(&mut request, access, shared, "an agent events sync")
+        .and_then(|raw_body| {
+            let pools = agent_queue_pools(shared)?;
+            agent_queue::sync_events_bytes(pools.human, queue_target(address, shared), &raw_body)
+        });
+    respond_result_json(request, res)
+}
+
+fn respond_agent_action(
+    mut request: Request,
+    address: &TerminalAddress,
+    access: AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    if *request.method() != Method::Post {
+        return request
+            .respond(not_allowed("POST"))
+            .map_err(|error| error.to_string());
+    }
+    let res =
+        write_body(&mut request, access, shared, "an agent action").and_then(|(raw_body, _)| {
+            agent_action_checked_bytes(
+                &raw_body,
+                address,
+                shared.agent_socket.as_deref(),
+                &shared.herdr_discovery,
+            )
+        });
+    respond_result_json(request, res)
 }
 
 fn respond_agent_queue_route(
     mut request: Request,
-    route: AgentRoute,
+    route: AgentQueueRoute,
     query: &str,
     access: AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
     match route {
-        AgentRoute::Queue { address } => match request.method() {
+        AgentQueueRoute::Collection { address } => match request.method() {
             Method::Get | Method::Head => {
                 let answer = agent_reader_pool(shared).and_then(|pool| {
                     agent_queue::list_queue_answer(
@@ -2304,7 +2350,7 @@ fn respond_agent_queue_route(
                 .respond(not_allowed("GET, HEAD, POST"))
                 .map_err(|error| error.to_string()),
         },
-        AgentRoute::QueueDrain { address } => {
+        AgentQueueRoute::Drain { address } => {
             if *request.method() != Method::Post {
                 return request
                     .respond(not_allowed("POST"))
@@ -2317,10 +2363,14 @@ fn respond_agent_queue_route(
                 });
             respond_result_json(request, res)
         }
-        AgentRoute::QueueItem { address, id } => {
+        AgentQueueRoute::Item { address, id } => {
             respond_agent_queue_item(request, &address, id, access, shared)
         }
-        other => respond_agent_queue_item_post(request, other, access, shared),
+        AgentQueueRoute::ItemPost {
+            address,
+            id,
+            action,
+        } => respond_agent_queue_item_post(request, &address, id, action, access, shared),
     }
 }
 
@@ -2377,7 +2427,9 @@ fn respond_agent_queue_item(
 
 fn respond_agent_queue_item_post(
     mut request: Request,
-    route: AgentRoute,
+    address: &TerminalAddress,
+    id: i64,
+    action: AgentQueueItemPostAction,
     access: AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
@@ -2386,43 +2438,42 @@ fn respond_agent_queue_item_post(
             .respond(not_allowed("POST"))
             .map_err(|error| error.to_string());
     }
-    let res = match route {
-        AgentRoute::QueueReorder { address, id } => {
+    let res = match action {
+        AgentQueueItemPostAction::Reorder => {
             write_body(&mut request, access, shared, "an agent queue reorder").and_then(
                 |(raw_body, _)| {
                     let pools = agent_queue_pools(shared)?;
                     agent_queue::reorder_queue_item_bytes(
                         pools.human,
-                        queue_target(&address, shared),
+                        queue_target(address, shared),
                         id,
                         &raw_body,
                     )
                 },
             )
         }
-        AgentRoute::QueuePromote { address, id } => {
+        AgentQueueItemPostAction::Promote => {
             optional_json_mutation_body(&mut request, access, shared, "an agent queue promote")
                 .and_then(|raw_body| {
                     let pools = agent_queue_pools(shared)?;
                     agent_queue::promote_queue_item_bytes(
                         pools.human,
-                        queue_target(&address, shared),
+                        queue_target(address, shared),
                         id,
                         &raw_body,
                     )
                 })
         }
-        AgentRoute::QueueCancel { address, id } => authorize_mutation_request(
+        AgentQueueItemPostAction::Requeue => authorize_mutation_request(
             &request,
             access,
             shared,
-            "an agent queue cancel",
+            "an agent queue requeue",
         )
         .and_then(|()| {
             let pools = agent_queue_pools(shared)?;
-            agent_queue::cancel_queue_item_bytes(pools.human, queue_target(&address, shared), id)
+            agent_queue::requeue_queue_item_bytes(pools.human, queue_target(address, shared), id)
         }),
-        _ => Ok((500, json!({ "error": "unreachable non-queue route" }))),
     };
     respond_result_json(request, res)
 }
@@ -13639,7 +13690,7 @@ mod tests {
                 viewer_json_hdr.as_str(),
                 "{}",
             ),
-            ("POST", "/api/agents/t1/queue/1/cancel", viewer_hdr, ""),
+            ("POST", "/api/agents/t1/queue/1/requeue", viewer_hdr, ""),
             ("DELETE", "/api/agents/t1/queue/1", viewer_hdr, ""),
             (
                 "POST",
@@ -13678,6 +13729,10 @@ mod tests {
         );
         assert_eq!(
             raw_method(port, "GET", "/api/agents/t1/queue/", admin_hdr, "").status,
+            404
+        );
+        assert_eq!(
+            raw_method(port, "POST", "/api/agents/t1/queue/1/cancel", admin_hdr, "").status,
             404
         );
         for (method, path, hdr) in [
@@ -13942,6 +13997,113 @@ mod tests {
         );
     }
 
+    fn assert_agent_queue_http_immutable_replay(port: u16, admin_json_hdr: &str) {
+        let q_orig = r#"{"mode":"queue","text":"orig http","key":"http-n1-1"}"#;
+        let created = raw_method(port, "POST", "/api/agents/t2/queue", admin_json_hdr, q_orig);
+        assert_eq!(created.status, 202, "{created:?}");
+        let id = created.body["item"]["id"].as_i64().expect("id");
+
+        assert_eq!(
+            raw_method(
+                port,
+                "PATCH",
+                &format!("/api/agents/t2/queue/{id}"),
+                admin_json_hdr,
+                r#"{"text":"edited http"}"#,
+            )
+            .status,
+            200
+        );
+        let rep_edit = raw_method(port, "POST", "/api/agents/t2/queue", admin_json_hdr, q_orig);
+        assert_eq!(rep_edit.status, 200, "{rep_edit:?}");
+        assert_eq!(rep_edit.body["replayed"], true);
+        assert_eq!(rep_edit.body["item"]["text"], "edited http");
+
+        assert_eq!(
+            raw_method(
+                port,
+                "POST",
+                &format!("/api/agents/t2/queue/{id}/promote"),
+                admin_json_hdr,
+                "{}",
+            )
+            .status,
+            200
+        );
+        let rep_prom = raw_method(port, "POST", "/api/agents/t2/queue", admin_json_hdr, q_orig);
+        assert_eq!(rep_prom.status, 200, "{rep_prom:?}");
+        assert_eq!(rep_prom.body["replayed"], true);
+        assert_eq!(rep_prom.body["item"]["mode"], "steer");
+        assert_eq!(rep_prom.body["item"]["status"], "delivered");
+        assert_eq!(
+            raw_method(
+                port,
+                "POST",
+                "/api/agents/t2/queue",
+                admin_json_hdr,
+                r#"{"mode":"steer","text":"orig http","key":"http-n1-1"}"#,
+            )
+            .status,
+            409
+        );
+    }
+
+    fn assert_agent_queue_http_requeue(
+        port: u16,
+        admin_hdr: &str,
+        admin_json_hdr: &str,
+        human: &Arc<super::ipc::RoleConnPool>,
+    ) {
+        use spawn_core::agent_queue::resolve_terminal_ledger_identity;
+        use spawn_core::tui::{TerminalAddress, TerminalOrigin};
+
+        let q_fail = raw_method(
+            port,
+            "POST",
+            "/api/agents/t2/queue",
+            admin_json_hdr,
+            r#"{"mode":"queue","text":"recover me","key":"http-requeue-1"}"#,
+        );
+        assert_eq!(q_fail.status, 202, "{q_fail:?}");
+        let fail_id = q_fail.body["item"]["id"].as_i64().expect("fail id");
+        let addr = TerminalAddress::parse("t2").expect("t2");
+        let id = resolve_terminal_ledger_identity(&addr, &TerminalOrigin::External);
+        super::agent_queue::with_pool(human, |s| {
+            let claimed = s
+                .agent_queue_claim_head(&addr, &id)
+                .map_err(super::agent_queue::queue_error_tuple)?
+                .expect("claimed head");
+            assert_eq!(claimed.id, fail_id);
+            s.agent_queue_complete(&addr, fail_id, false, Some("failed"), Some("boom"))
+                .map(|_| ())
+                .map_err(super::agent_queue::queue_error_tuple)
+        })
+        .expect("mark item failed");
+
+        let req_res = raw_method(
+            port,
+            "POST",
+            &format!("/api/agents/t2/queue/{fail_id}/requeue"),
+            admin_hdr,
+            "",
+        );
+        assert_eq!(req_res.status, 200, "{req_res:?}");
+        assert_eq!(req_res.body["item"]["status"], "queued");
+        assert_eq!(req_res.body["item"]["error"], serde_json::Value::Null);
+
+        assert_eq!(
+            raw_method(
+                port,
+                "POST",
+                &format!("/api/agents/t2/queue/{fail_id}/requeue"),
+                admin_hdr,
+                "",
+            )
+            .status,
+            409
+        );
+    }
+
     #[test]
     fn agent_queue_http_lifecycle_replay_and_viewer_rbac() {
         let sock_dir = std::env::temp_dir().join(format!(
@@ -13967,7 +14129,7 @@ mod tests {
                 owner,
                 master,
                 Some(mock_sock.clone()),
-                |port, _pools| {
+                |port, pools| {
                     assert_agent_queue_http_viewer_rbac_and_errors(
                         port,
                         &viewer_hdr,
@@ -13986,6 +14148,13 @@ mod tests {
                         &admin_hdr,
                         &admin_json_hdr,
                         &srv_state,
+                    );
+                    assert_agent_queue_http_immutable_replay(port, &admin_json_hdr);
+                    assert_agent_queue_http_requeue(
+                        port,
+                        &admin_hdr,
+                        &admin_json_hdr,
+                        pools.human.as_ref().expect("human pool"),
                     );
                 },
             );
