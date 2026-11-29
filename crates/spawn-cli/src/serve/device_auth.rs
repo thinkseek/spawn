@@ -299,9 +299,28 @@ fn split_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
     Some((trimmed, None))
 }
 
-/// Validates that `Origin` is present and matches `Host` over either `http://` or `https://`
-/// (supporting reverse-proxied TLS origins where `Host` omits `:443`).
-pub(super) fn same_origin_any_scheme(host: Option<&str>, origin: Option<&str>) -> bool {
+/// Whether a cookie-backed request comes from this server's own page: the
+/// CSRF check of every write a device cookie authorizes (a cookie is sent by
+/// the browser on its own, whichever page asks).
+pub(super) fn cookie_request_is_same_origin(request: &Request) -> bool {
+    origin_names_host(
+        header(request, "Host"),
+        header(request, "Origin"),
+        is_https_request(request),
+    )
+}
+
+/// Whether `Origin` is present and names `Host`. A request that came over
+/// HTTPS (`https_request`, [`is_https_request`]) is its own page's only from
+/// an `https://` origin: an `http://` origin of the same host is a page
+/// anyone on the network path can have written. A request not known to be
+/// HTTPS takes either scheme, so a TLS proxy that forwards no scheme (and a
+/// `Host` without `:443`) still serves its own page.
+pub(super) fn origin_names_host(
+    host: Option<&str>,
+    origin: Option<&str>,
+    https_request: bool,
+) -> bool {
     let (Some(host_raw), Some(origin_raw)) = (host, origin) else {
         return false;
     };
@@ -312,7 +331,10 @@ pub(super) fn same_origin_any_scheme(host: Option<&str>, origin: Option<&str>) -
     let (default_port, origin_auth) =
         if origin_trimmed.len() >= 8 && origin_trimmed[..8].eq_ignore_ascii_case("https://") {
             (443_u16, &origin_trimmed[8..])
-        } else if origin_trimmed.len() >= 7 && origin_trimmed[..7].eq_ignore_ascii_case("http://") {
+        } else if !https_request
+            && origin_trimmed.len() >= 7
+            && origin_trimmed[..7].eq_ignore_ascii_case("http://")
+        {
             (80_u16, &origin_trimmed[7..])
         } else {
             return false;
@@ -640,9 +662,7 @@ pub(super) fn handle_logout(
         && let Ok(principal) = super::access(&request, query, shared)
         && let Some(device_id) = principal.device_id()
     {
-        if principal.is_cookie_auth()
-            && !same_origin_any_scheme(header(&request, "Host"), header(&request, "Origin"))
-        {
+        if principal.is_cookie_auth() && !cookie_request_is_same_origin(&request) {
             return request
                 .respond(no_store_json(
                     403,
@@ -694,8 +714,8 @@ pub(super) fn respond_auth_route(
                 "principal": access.principal_name(),
                 "role": access.role_name(),
                 "can_mutate": access.can_mutate(),
-                "persistent": access.stream_expires_at_ms().is_none(),
-                "expires_at_ms": access.stream_expires_at_ms(),
+                "persistent": access.credential_expires_at_ms().is_none(),
+                "expires_at_ms": access.credential_expires_at_ms(),
                 "cookie_bound": access.is_cookie_auth(),
                 "device": device,
             });
@@ -763,9 +783,7 @@ fn handle_bind_device(
     if matches!(access, AuthPrincipal::ReadOnlyViewer { .. }) {
         return refuse_readonly_mutation(request);
     }
-    if access.is_cookie_auth()
-        && !same_origin_any_scheme(header(&request, "Host"), header(&request, "Origin"))
-    {
+    if access.is_cookie_auth() && !cookie_request_is_same_origin(&request) {
         return request
             .respond(no_store_json(
                 403,
@@ -791,54 +809,43 @@ fn handle_bind_device(
         }
     };
 
-    let set_cookie = body.set_cookie.unwrap_or(true);
-    let mint_new = body.mint_new.unwrap_or(false);
-    let ua_header = header(&request, "User-Agent").map(str::to_string);
-    let secure = is_https_request(&request);
-
     // If caller already authenticated with a persistent `sd1.` device token and did NOT request minting a separate one,
     // bind that existing credential into the browser's HttpOnly cookie cleanly (works for both operator and viewer `sd1.` links!).
-    if !mint_new && let Some(device_id) = access.device_id() {
-        return bind_existing_device_cookie(
-            request,
-            query,
-            device_id,
-            body.role.as_deref(),
-            set_cookie,
-            ua_header.as_deref(),
-            secure,
-            access,
-            shared,
-        );
+    if !body.mint_new.unwrap_or(false)
+        && let Some(device_id) = access.device_id()
+    {
+        return bind_existing_device_cookie(request, query, &body, device_id, access, shared);
     }
 
     if !access.can_mutate() {
         return refuse_readonly_mutation(request);
     }
 
-    mint_new_device_cookie(
-        request,
-        &body,
-        set_cookie,
-        ua_header.as_deref(),
-        secure,
-        shared,
-    )
+    mint_new_device_cookie(request, &body, shared)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The `Set-Cookie` header carrying `raw_token`, when the bind asked for the
+/// cookie (`set_cookie` omitted or `true`) and the token fits one.
+fn requested_device_cookie(
+    request: &Request,
+    body: &BindDeviceBody,
+    raw_token: &str,
+) -> Option<Header> {
+    body.set_cookie
+        .unwrap_or(true)
+        .then(|| build_device_cookie_header(raw_token, is_https_request(request)))
+        .flatten()
+}
+
 fn bind_existing_device_cookie(
     request: Request,
     query: &str,
+    body: &BindDeviceBody,
     device_id: &str,
-    requested_role: Option<&str>,
-    set_cookie: bool,
-    ua_header: Option<&str>,
-    secure: bool,
     access: &AuthPrincipal,
     shared: &Shared,
 ) -> Result<(), String> {
-    if let Some(requested_role) = requested_role
+    if let Some(requested_role) = body.role.as_deref()
         && DeviceTokenRole::parse(requested_role)
             .map(DeviceTokenRole::as_str)
             .ok()
@@ -851,10 +858,10 @@ fn bind_existing_device_cookie(
             ))
             .map_err(|e| e.to_string());
     }
-    let raw_token = presented_token(&request, query)
+    let cookie = presented_token(&request, query)
         .or_else(|| extract_device_cookie(&request))
-        .map(str::to_string);
-    let device = match store_touch_ua(shared, device_id, ua_header) {
+        .and_then(|raw| requested_device_cookie(&request, body, raw));
+    let device = match store_touch_ua(shared, device_id, header(&request, "User-Agent")) {
         Ok(d) => d,
         Err((status, msg)) => {
             return request
@@ -862,29 +869,25 @@ fn bind_existing_device_cookie(
                 .map_err(|e| e.to_string());
         }
     };
-    let mut resp = no_store_json(
+    let resp = no_store_json(
         200,
         &json!({
             "device": device,
             "reused": true,
-            "cookie_bound": set_cookie,
+            "cookie_bound": cookie.is_some(),
         }),
     );
-    if set_cookie
-        && let Some(raw) = raw_token.as_deref()
-        && let Some(hdr) = build_device_cookie_header(raw, secure)
-    {
-        resp = resp.with_header(hdr);
-    }
-    request.respond(resp).map_err(|e| e.to_string())
+    request
+        .respond(match cookie {
+            Some(header) => resp.with_header(header),
+            None => resp,
+        })
+        .map_err(|e| e.to_string())
 }
 
 fn mint_new_device_cookie(
     request: Request,
     body: &BindDeviceBody,
-    set_cookie: bool,
-    ua_header: Option<&str>,
-    secure: bool,
     shared: &Shared,
 ) -> Result<(), String> {
     let role = match body.role.as_deref() {
@@ -901,12 +904,16 @@ fn mint_new_device_cookie(
         },
         None => DeviceTokenRole::Operator,
     };
+    let ua_header = header(&request, "User-Agent").map(str::to_string);
     let label = body
         .label
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| infer_device_label(ua_header), ToString::to_string);
+        .map_or_else(
+            || infer_device_label(ua_header.as_deref()),
+            ToString::to_string,
+        );
 
     let (device_id, raw_token, token_hash) = match mint_device_token() {
         Ok(parts) => parts,
@@ -923,7 +930,7 @@ fn mint_new_device_cookie(
             label: &label,
             role,
             token_hash: &token_hash,
-            user_agent: ua_header,
+            user_agent: ua_header.as_deref(),
         },
     ) {
         Ok(rec) => rec,
@@ -933,18 +940,21 @@ fn mint_new_device_cookie(
                 .map_err(|e| e.to_string());
         }
     };
-    let mut resp = no_store_json(
-        201,
-        &json!({
-            "device": record,
-            "token": &*raw_token,
-            "reused": false,
-            "cookie_bound": set_cookie,
-        }),
-    );
-    if set_cookie && let Some(hdr) = build_device_cookie_header(&raw_token, secure) {
-        resp = resp.with_header(hdr);
-    }
+    // The new secret leaves the server in one place only: the `HttpOnly`
+    // cookie when one is bound (no script, log or proxy that reads the body
+    // sees it), else, once, this body (a portable pairing credential).
+    let cookie = requested_device_cookie(&request, body, &raw_token);
+    let mut answer = json!({
+        "device": record,
+        "reused": false,
+        "cookie_bound": cookie.is_some(),
+    });
+    let resp = if let Some(header) = cookie {
+        no_store_json(201, &answer).with_header(header)
+    } else {
+        answer["token"] = json!(&*raw_token);
+        no_store_json(201, &answer)
+    };
     request.respond(resp).map_err(|e| e.to_string())
 }
 
@@ -1104,37 +1114,97 @@ pub(super) fn device_token_cli(flags: &crate::Flags) -> Result<i32, String> {
 mod tests {
     use super::{
         DEVICE_COOKIE_NAME, DeviceAuthCache, build_clear_device_cookie_header,
-        build_device_cookie_header, infer_device_label, parse_auth_route, same_origin_any_scheme,
+        build_device_cookie_header, infer_device_label, origin_names_host, parse_auth_route,
     };
     use spawn_postgres::{DeviceTokenRecord, DeviceTokenRole};
 
     #[test]
     fn origin_scheme_matching_handles_http_https_and_rejects_cross_origin() {
-        assert!(same_origin_any_scheme(
+        // Not known to be HTTPS (plain HTTP, or a TLS proxy forwarding no scheme).
+        assert!(origin_names_host(
             Some("127.0.0.1:8787"),
-            Some("http://127.0.0.1:8787")
+            Some("http://127.0.0.1:8787"),
+            false
         ));
-        assert!(same_origin_any_scheme(
+        for https_request in [false, true] {
+            assert!(origin_names_host(
+                Some("spawn.example.com"),
+                Some("https://spawn.example.com"),
+                https_request
+            ));
+            assert!(origin_names_host(
+                Some("spawn.example.com:443"),
+                Some("https://spawn.example.com"),
+                https_request
+            ));
+            assert!(origin_names_host(
+                Some("spawn.example.com"),
+                Some("https://spawn.example.com:443"),
+                https_request
+            ));
+            assert!(!origin_names_host(
+                Some("spawn.example.com"),
+                Some("https://evil.example.com"),
+                https_request
+            ));
+            assert!(!origin_names_host(
+                Some("127.0.0.1:8787"),
+                Some("https://127.0.0.1:9999"),
+                https_request
+            ));
+            assert!(!origin_names_host(
+                Some("127.0.0.1:8787"),
+                None,
+                https_request
+            ));
+            assert!(!origin_names_host(
+                None,
+                Some("https://spawn.example.com"),
+                https_request
+            ));
+        }
+    }
+
+    /// S5: over HTTPS only an `https://` origin is the server's own page.
+    #[test]
+    fn an_https_request_refuses_an_http_origin_of_the_same_host() {
+        for (host, origin) in [
+            ("spawn.example.com", "http://spawn.example.com"),
+            ("spawn.example.com", "HTTP://spawn.example.com"),
+            ("spawn.example.com:80", "http://spawn.example.com"),
+            ("spawn.example.com:80", "http://spawn.example.com:80"),
+            ("spawn.example.com:443", "http://spawn.example.com:443"),
+            ("127.0.0.1:8787", "http://127.0.0.1:8787"),
+        ] {
+            assert!(
+                !origin_names_host(Some(host), Some(origin), true),
+                "{origin} for {host} over HTTPS"
+            );
+        }
+        // The same pairs, not known to be HTTPS: the two with matching ports pass.
+        assert!(origin_names_host(
             Some("spawn.example.com"),
-            Some("https://spawn.example.com")
+            Some("http://spawn.example.com"),
+            false
         ));
-        assert!(same_origin_any_scheme(
-            Some("spawn.example.com:443"),
-            Some("https://spawn.example.com")
-        ));
-        assert!(same_origin_any_scheme(
-            Some("spawn.example.com"),
-            Some("https://spawn.example.com:443")
-        ));
-        assert!(!same_origin_any_scheme(
-            Some("spawn.example.com"),
-            Some("https://evil.example.com")
-        ));
-        assert!(!same_origin_any_scheme(
+        assert!(origin_names_host(
             Some("127.0.0.1:8787"),
-            Some("https://127.0.0.1:9999")
+            Some("http://127.0.0.1:8787"),
+            false
         ));
-        assert!(!same_origin_any_scheme(Some("127.0.0.1:8787"), None));
+        // Neither scheme: never.
+        for https_request in [false, true] {
+            assert!(!origin_names_host(
+                Some("spawn.example.com"),
+                Some("ftp://spawn.example.com"),
+                https_request
+            ));
+            assert!(!origin_names_host(
+                Some("spawn.example.com"),
+                Some("null"),
+                https_request
+            ));
+        }
     }
 
     #[test]

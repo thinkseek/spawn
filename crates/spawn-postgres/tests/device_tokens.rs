@@ -1,14 +1,16 @@
 //! PostgreSQL contract tests for persistent device tokens (`spawn_device_tokens`),
-//! verifying privilege separation (`spawn_reader` cannot select raw hashes),
-//! verification, listing, renaming, and idempotent revocation.
+//! verifying privilege separation (no restricted login selects raw hashes, on
+//! the first apply of the schema or on a later one), verification, the
+//! last-seen throttle, listing, renaming, and idempotent revocation.
 
+use postgres::error::SqlState;
 use spawn_postgres::{
     ConnectOptions, CreateDeviceTokenParams, DeviceTokenError, DeviceTokenRole, PostgresStore,
     role_url_with_passfile,
 };
 
 mod common;
-use common::{schema_url, store};
+use common::{admin, as_login, schema_url, store};
 
 fn login_store(schema: &str, base: &str) -> PostgresStore {
     let url = role_url_with_passfile(&schema_url(schema), base, None).expect("role url");
@@ -46,7 +48,7 @@ fn create_verify_rename_revoke_and_least_privilege_grants() {
     assert_eq!(verified.label, "My iPad Pro");
     assert_eq!(verified.role, DeviceTokenRole::Operator);
 
-    // Direct SELECT by `spawn_reader` or management call by `spawn_reader` / `spawn_supervisor` fail closed.
+    // A management call by `spawn_reader` and a verification by `spawn_supervisor` fail closed.
     assert!(
         reader
             .verify_device_token("not-a-sha256")
@@ -106,4 +108,127 @@ fn create_verify_rename_revoke_and_least_privilege_grants() {
         human.human_rename_device_token(&created.id, "After Revoke"),
         Err(DeviceTokenError::NotFound(_))
     ));
+}
+
+/// The SQLSTATE of reading the hashes as the restricted login `base`.
+fn select_hashes_as(schema: &str, base: &str) -> Option<SqlState> {
+    as_login(schema, base)
+        .query("select token_hash from spawn_device_tokens", &[])
+        .err()
+        .and_then(|error| error.code().cloned())
+}
+
+/// The reader's `grant select on all tables` (schema.sql) runs on every
+/// apply. The table is made after it, so a first apply never grants it; a
+/// second one would, were it not revoked again each time. Every start
+/// applies the schema, so the second apply is the one an install lives in.
+#[test]
+fn no_login_selects_the_hashes_after_the_schema_is_applied_again() {
+    let (owner, schema) = store("device_tokens_reapply");
+    let human = login_store(&schema, "spawn_human");
+    let hash_hex = "b".repeat(64);
+    human
+        .human_create_device_token(&CreateDeviceTokenParams {
+            id: "dev_00000000000000b1",
+            label: "Reapply",
+            role: DeviceTokenRole::Viewer,
+            token_hash: &hash_hex,
+            user_agent: None,
+        })
+        .expect("create device token");
+
+    for apply in 1..=3 {
+        for base in ["spawn_reader", "spawn_supervisor", "spawn_human"] {
+            assert_eq!(
+                select_hashes_as(&schema, base),
+                Some(SqlState::INSUFFICIENT_PRIVILEGE),
+                "{base} selects token_hash after apply {apply}"
+            );
+        }
+        let granted: Vec<String> = admin(&schema)
+            .query(
+                "select a.grantee::regrole::text || ' ' || a.privilege_type
+                   from pg_class c cross join lateral aclexplode(c.relacl) a
+                  where c.oid = 'spawn_device_tokens'::regclass and a.grantee <> c.relowner",
+                &[],
+            )
+            .expect("the table's grants")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            granted.is_empty(),
+            "granted on the table after apply {apply}: {granted:?}"
+        );
+        // The reader still verifies through its function after every apply.
+        let reader = login_store(&schema, "spawn_reader");
+        assert!(
+            reader
+                .verify_device_token(&hash_hex)
+                .expect("verify")
+                .is_some(),
+            "the reader verifies after apply {apply}"
+        );
+        owner.migrate().expect("apply the schema again");
+    }
+}
+
+/// Verifying writes `last_seen_at_ms` at most once a minute for a device.
+#[test]
+fn verifying_moves_last_seen_at_most_once_a_minute() {
+    let (_owner, schema) = store("device_tokens_last_seen");
+    let human = login_store(&schema, "spawn_human");
+    let reader = login_store(&schema, "spawn_reader");
+    let hash_hex = "c".repeat(64);
+    let created = human
+        .human_create_device_token(&CreateDeviceTokenParams {
+            id: "dev_00000000000000c1",
+            label: "Throttle",
+            role: DeviceTokenRole::Operator,
+            token_hash: &hash_hex,
+            user_agent: None,
+        })
+        .expect("create device token");
+    let stored = |schema: &str| -> i64 {
+        admin(schema)
+            .query_one(
+                "select last_seen_at_ms from spawn_device_tokens where id = $1",
+                &[&"dev_00000000000000c1"],
+            )
+            .expect("the row")
+            .get(0)
+    };
+
+    // Seen less than a minute ago: verified, the row untouched.
+    let mut owner = admin(&schema);
+    owner
+        .execute(
+            "update spawn_device_tokens set last_seen_at_ms = last_seen_at_ms - 30000
+              where id = $1",
+            &[&created.id],
+        )
+        .expect("age the row under a minute");
+    let recent = stored(&schema);
+    let verified = reader
+        .verify_device_token(&hash_hex)
+        .expect("verify")
+        .expect("active");
+    assert_eq!(verified.last_seen_at_ms, recent);
+    assert_eq!(stored(&schema), recent, "no write within the minute");
+
+    // Seen a minute ago or more: the one write, to now.
+    owner
+        .execute(
+            "update spawn_device_tokens set last_seen_at_ms = last_seen_at_ms - 31000
+              where id = $1",
+            &[&created.id],
+        )
+        .expect("age the row past a minute");
+    let stale = stored(&schema);
+    let verified = reader
+        .verify_device_token(&hash_hex)
+        .expect("verify")
+        .expect("active");
+    assert!(verified.last_seen_at_ms >= stale + 60_000);
+    assert_eq!(stored(&schema), verified.last_seen_at_ms);
 }

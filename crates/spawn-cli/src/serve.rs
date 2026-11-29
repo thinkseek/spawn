@@ -2673,10 +2673,7 @@ fn authorize_mutation_request(
         AuthPrincipal::DeviceOperator {
             via_cookie: true, ..
         } => {
-            if !device_auth::same_origin_any_scheme(
-                header(request, "Host"),
-                header(request, "Origin"),
-            ) {
+            if !device_auth::cookie_request_is_same_origin(request) {
                 return Err((
                     403,
                     format!("forbidden: {what} using a device cookie needs this page's own Origin"),
@@ -3704,10 +3701,7 @@ fn feature_scan_post(
         AuthPrincipal::DeviceOperator {
             via_cookie: true, ..
         } => {
-            if !device_auth::same_origin_any_scheme(
-                header(&request, "Host"),
-                header(&request, "Origin"),
-            ) {
+            if !device_auth::cookie_request_is_same_origin(&request) {
                 return request
                     .respond(json_response(
                         403,
@@ -3941,12 +3935,22 @@ fn typed_text(text: Option<String>) -> Result<String, String> {
     Ok(text)
 }
 
+/// `Referrer-Policy: no-referrer`, on the page, its files and every JSON
+/// answer: the address of a page opened by a pairing link (`/#token=sd1.…`,
+/// or the older `/?token=…`) holds a credential until the page takes it out,
+/// and a `Referer` would carry a query's to whatever the page loads or
+/// links to. With this policy the browser sends none.
+pub(super) fn no_referrer() -> Header {
+    Header::from_bytes("Referrer-Policy", "no-referrer").expect("static header is valid")
+}
+
 fn json_response(status: u16, body: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
     let header = Header::from_bytes("Content-Type", "application/json; charset=utf-8")
         .expect("static header is valid");
     let response = Response::from_string(body.to_string())
         .with_status_code(status)
-        .with_header(header);
+        .with_header(header)
+        .with_header(no_referrer());
     match successor_link() {
         Some(link) => response.with_header(link),
         None => response,
@@ -6576,7 +6580,10 @@ fn static_file(request: Request, web: &Path, path: &str) -> Result<(), String> {
     let cache = Header::from_bytes("Cache-Control", answers::file_cache_control(&relative))
         .expect("static header is valid");
     if answers::not_modified(header(&request, "If-None-Match"), &asset.etag) {
-        let mut unchanged = Response::empty(304).with_header(tag).with_header(cache);
+        let mut unchanged = Response::empty(304)
+            .with_header(tag)
+            .with_header(cache)
+            .with_header(no_referrer());
         if compressible {
             unchanged.add_header(
                 Header::from_bytes("Vary", "Accept-Encoding").expect("static header is valid"),
@@ -6610,6 +6617,7 @@ fn static_file(request: Request, web: &Path, path: &str) -> Result<(), String> {
             Header::from_bytes("Vary", "Accept-Encoding").expect("static header is valid"),
         );
     }
+    response.add_header(no_referrer());
     request.respond(response).map_err(|error| error.to_string())
 }
 
@@ -9678,6 +9686,46 @@ mod tests {
             raw_header(&asset, "Cache-Control"),
             Some("public, max-age=31536000, immutable")
         );
+    }
+
+    /// The page, its files (sent or not sent again), the PWA shell and a JSON
+    /// answer all carry `Referrer-Policy: no-referrer`: the address a pairing
+    /// link opens holds a credential, and no `Referer` may carry it on.
+    #[test]
+    fn the_page_its_files_and_json_answers_send_no_referrer() {
+        let (port, web) = serving("referrer", 4);
+        std::fs::write(web.join("index.html"), "<html>spawn</html>").expect("page");
+        std::fs::create_dir_all(web.join("assets")).expect("assets");
+        std::fs::write(web.join("assets/app-1a2b.js"), "1").expect("asset");
+        let page = raw_get(port, "/", "");
+        let tag = raw_header(&page, "ETag").expect("a tag").to_string();
+        let unchanged = raw_get(port, "/", &format!("If-None-Match: {tag}\r\n"));
+        let asset = raw_get(port, "/assets/app-1a2b.js", "");
+        let worker = raw_get(port, "/sw.js", "");
+        let worker_tag = raw_header(&worker, "ETag").expect("a tag").to_string();
+        let worker_unchanged = raw_get(port, "/sw.js", &format!("If-None-Match: {worker_tag}\r\n"));
+        let session = raw_get(port, "/api/auth/session", "");
+        let refused = raw_get(port, "/api/auth/session", "Authorization: Bearer nope\r\n");
+        let _ = std::fs::remove_dir_all(&web);
+        for (answer, status) in [
+            (&page, "200"),
+            (&unchanged, "304"),
+            (&asset, "200"),
+            (&worker, "200"),
+            (&worker_unchanged, "304"),
+            (&session, "200"),
+            (&refused, "401"),
+        ] {
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}")),
+                "{status}: {answer}"
+            );
+            assert_eq!(
+                raw_header(answer, "Referrer-Policy"),
+                Some("no-referrer"),
+                "{answer}"
+            );
+        }
     }
 
     /// The PWA shell (issue #91 P1b) is the binary's own (serve/pwa.rs):
@@ -15102,17 +15150,16 @@ mod tests {
             .as_str()
             .expect("device id")
             .to_string();
-        let op_tok = body["token"].as_str().expect("device token").to_string();
-        assert!(op_tok.starts_with("sd1."));
+        // S2: bound into the cookie, the new secret is in the cookie alone.
+        assert!(body.get("token").is_none(), "token echoed: {body}");
+        assert!(!body.to_string().contains("sd1."), "token echoed: {body}");
         assert!(
             head.contains("HttpOnly")
                 && head.contains("Max-Age=315360000")
                 && head.contains("; Secure")
         );
-        assert_eq!(
-            extract_set_cookie(&head, "spawn_device_token").as_deref(),
-            Some(op_tok.as_str())
-        );
+        let op_tok = extract_set_cookie(&head, "spawn_device_token").expect("device cookie");
+        assert!(op_tok.starts_with(&format!("sd1.{op_id}.")), "{op_tok}");
 
         let (st, _, sess) = send_raw_http(
             port,
@@ -15134,7 +15181,7 @@ mod tests {
         let probe_body = r#"{"probe":true}"#;
         let viewer_bind =
             r#"{"label":"Guest Wall","role":"viewer","set_cookie":false,"mint_new":true}"#;
-        let (st, _, vbody) = send_raw_http(
+        let (st, vhead, vbody) = send_raw_http(
             port,
             &format!(
                 "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://127.0.0.1:PORT\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{viewer_bind}",
@@ -15142,6 +15189,12 @@ mod tests {
             ),
         );
         assert_eq!(st, 201, "{vbody}");
+        // Not bound into a cookie: the pairing credential is in the body, once.
+        assert_eq!(vbody["cookie_bound"], false);
+        assert!(
+            extract_set_cookie(&vhead, "spawn_device_token").is_none(),
+            "{vhead}"
+        );
         let v_tok = vbody["token"].as_str().expect("viewer token").to_string();
 
         let (st, _, vsess) = send_raw_http(
@@ -15197,6 +15250,50 @@ mod tests {
             ),
         );
         assert_eq!(st, 200);
+    }
+
+    /// S5 over HTTP, then S2 on binding a device's own token again.
+    fn assert_https_origin_rule_and_rebind(port: u16, op_tok: &str) {
+        let probe_body = r#"{"probe":true}"#;
+        // S5: over HTTPS the same host's `http://` origin is not this page.
+        let (st, _, downgraded) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: http://127.0.0.1:PORT\r\nX-Forwarded-Proto: https\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                probe_body.len()
+            ),
+        );
+        assert_eq!(
+            st, 403,
+            "an http Origin on an HTTPS cookie POST must fail CSRF: {downgraded}"
+        );
+        let (st, _, upgraded) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/master/message HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nOrigin: https://127.0.0.1:PORT\r\nX-Forwarded-Proto: https\r\nCookie: spawn_device_token={op_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{probe_body}",
+                probe_body.len()
+            ),
+        );
+        assert!(
+            st != 401 && st != 403,
+            "an https Origin on an HTTPS cookie POST passes: {st} {upgraded}"
+        );
+
+        // Binding the device's own token again sets the cookie and echoes no token.
+        let (st, head, rebound) = send_raw_http(
+            port,
+            &format!(
+                "POST /api/auth/device/bind HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nAuthorization: Bearer {op_tok}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(st, 200, "{rebound}");
+        assert_eq!(rebound["reused"], true);
+        assert_eq!(rebound["cookie_bound"], true);
+        assert!(rebound.get("token").is_none(), "token echoed: {rebound}");
+        assert_eq!(
+            extract_set_cookie(&head, "spawn_device_token").as_deref(),
+            Some(op_tok)
+        );
     }
 
     #[test]
@@ -15258,6 +15355,8 @@ mod tests {
             ),
         );
         assert_eq!(st, 403, "cross-origin cookie POST must fail CSRF: {csrf}");
+
+        assert_https_origin_rule_and_rebind(port, &op_tok);
 
         assert_viewer_rbac_and_revoke(port, &op_id, &op_tok);
 

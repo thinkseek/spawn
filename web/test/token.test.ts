@@ -14,6 +14,7 @@ import {
   isAbortError,
   probeAuthWithFetch,
   serveCredential,
+  takeUrlToken,
   unauthorizedReason,
   validateSubmittedToken,
   verifyTokenWithFetch,
@@ -39,6 +40,59 @@ test("every token chosen fits an Authorization header", () => {
   ] as const) {
     const { token } = chooseToken(fromUrl, saved);
     assert.doesNotThrow(() => new Headers(token ? { Authorization: `Bearer ${token}` } : {}));
+  }
+});
+
+test("a #token= fragment is read and leaves the address", () => {
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=sd1.dev_1.sec%2B2%2F3"), {
+    token: "sd1.dev_1.sec+2/3",
+    href: "https://spawn.example.com/",
+  });
+  // The rest of the address is kept.
+  assert.deepEqual(takeUrlToken("http://127.0.0.1:8787/?present=1#token=abc"), {
+    token: "abc",
+    href: "http://127.0.0.1:8787/?present=1",
+  });
+  // An empty one is still taken out; chooseToken refuses it.
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token="), {
+    token: "",
+    href: "https://spawn.example.com/",
+  });
+  assert.match(chooseToken("", null).problem ?? "", /not a token/);
+  // Not percent-encoded text: taken out as it stands (the server refuses it).
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/#token=%E0%A4%A"), {
+    token: "%E0%A4%A",
+    href: "https://spawn.example.com/",
+  });
+  // Decoded to something no header can carry: out of the address, never sent.
+  const unusable = takeUrlToken("https://spawn.example.com/#token=a%0Ab");
+  assert.equal(unusable.href, "https://spawn.example.com/");
+  assert.equal(chooseToken(unusable.token, "kept").token, "kept");
+});
+
+test("a ?token= query is still read, and leaves the address", () => {
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=master-1&x=1#/fleet"), {
+    token: "master-1",
+    href: "https://spawn.example.com/?x=1#/fleet",
+  });
+});
+
+test("the fragment wins over the query, and both leave the address", () => {
+  assert.deepEqual(takeUrlToken("https://spawn.example.com/?token=from-query#token=from-fragment"), {
+    token: "from-fragment",
+    href: "https://spawn.example.com/",
+  });
+});
+
+test("an address with no token is left as it is, its route fragment kept", () => {
+  for (const href of [
+    "https://spawn.example.com/",
+    "https://spawn.example.com/#/agents/n252%2Ft7",
+    "https://spawn.example.com/?present=1#/show?replay",
+    // A route that only mentions the word, not a pairing fragment.
+    "https://spawn.example.com/#/show?token=x",
+  ]) {
+    assert.deepEqual(takeUrlToken(href), { token: null, href });
   }
 });
 

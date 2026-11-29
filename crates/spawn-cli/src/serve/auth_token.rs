@@ -30,6 +30,11 @@ pub(super) const DEFAULT_VIEWER_TTL_SECS: u64 = 2 * 60 * 60;
 /// Maximum permitted lifetime for any minted viewer token (24 hours).
 pub(super) const MAX_VIEWER_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// How long one `/api/stream` connection of a device principal runs before it
+/// closes and the page reconnects, to be verified again: the longest a revoked
+/// device goes on receiving events ([`AuthPrincipal::stream_expires_at_ms`]).
+pub(super) const DEVICE_STREAM_WINDOW_MS: i64 = 5 * 60_000;
+
 /// Error body message returned when a `ReadOnlyViewer` attempts any mutation.
 pub(super) const READONLY_MUTATION_ERROR: &str = "read-only viewer token cannot mutate state";
 
@@ -82,14 +87,35 @@ impl AuthPrincipal {
         )
     }
 
-    /// Wall-clock Unix deadline in milliseconds beyond which an active `/api/stream`
-    /// connection for this principal must close (`None` for persistent/unbounded principals).
-    pub(super) const fn stream_expires_at_ms(&self) -> Option<i64> {
+    /// Wall-clock Unix deadline in milliseconds at which the credential itself
+    /// lapses (`None`: it has no expiry of its own; a device's ends by revocation).
+    pub(super) const fn credential_expires_at_ms(&self) -> Option<i64> {
         match self {
             Self::LocalOwner
             | Self::AdminToken
             | Self::DeviceOperator { .. }
             | Self::DeviceViewer { .. } => None,
+            Self::ReadOnlyViewer { expires_at_ms } => Some(*expires_at_ms),
+        }
+    }
+
+    /// Wall-clock Unix deadline in milliseconds beyond which an `/api/stream`
+    /// connection opened at `opened_at_ms` must close (`None`: unbounded).
+    ///
+    /// A viewer token's stream ends with the token. A device's ends
+    /// [`DEVICE_STREAM_WINDOW_MS`] after it opens: a stream is authorized
+    /// once, as it opens, so without a bound a device revoked afterwards
+    /// would go on receiving events for as long as it kept the connection.
+    /// The page reconnects from its cursor and is verified again; a revoked
+    /// device is refused there. With no clock (`opened_at_ms` is `None`) a
+    /// device's window cannot be placed, so it is already over.
+    pub(super) const fn stream_expires_at_ms(&self, opened_at_ms: Option<i64>) -> Option<i64> {
+        match self {
+            Self::LocalOwner | Self::AdminToken => None,
+            Self::DeviceOperator { .. } | Self::DeviceViewer { .. } => Some(match opened_at_ms {
+                Some(opened) => opened.saturating_add(DEVICE_STREAM_WINDOW_MS),
+                None => i64::MIN,
+            }),
             Self::ReadOnlyViewer { expires_at_ms } => Some(*expires_at_ms),
         }
     }
@@ -394,6 +420,7 @@ mod tests {
 
     const MASTER: &str = "super-secret-master-token-for-tests";
     const NOW: u64 = 1_795_838_000;
+    const NOW_MS: i64 = 1_795_838_000_000;
 
     #[test]
     fn ttl_parser_enforces_units_bounds_and_max_24h() {
@@ -524,8 +551,12 @@ mod tests {
         let admin = authenticate_bearer(MASTER, MASTER, Some(NOW));
         assert_eq!(admin, Some(AuthPrincipal::AdminToken));
         assert!(admin.as_ref().is_some_and(AuthPrincipal::can_mutate));
-        assert_eq!(AuthPrincipal::LocalOwner.stream_expires_at_ms(), None);
-        assert_eq!(AuthPrincipal::AdminToken.stream_expires_at_ms(), None);
+        for opened in [Some(NOW_MS), None] {
+            assert_eq!(AuthPrincipal::LocalOwner.stream_expires_at_ms(opened), None);
+            assert_eq!(AuthPrincipal::AdminToken.stream_expires_at_ms(opened), None);
+        }
+        assert_eq!(AuthPrincipal::LocalOwner.credential_expires_at_ms(), None);
+        assert_eq!(AuthPrincipal::AdminToken.credential_expires_at_ms(), None);
 
         let viewer = authenticate_bearer(&tok, MASTER, Some(NOW));
         assert_eq!(
@@ -535,10 +566,19 @@ mod tests {
             })
         );
         assert!(!viewer.as_ref().is_some_and(AuthPrincipal::can_mutate));
+        // A viewer's stream ends with its token, whenever it was opened.
+        for opened in [Some(NOW_MS), Some(exp_ms + 1), None] {
+            assert_eq!(
+                viewer
+                    .as_ref()
+                    .and_then(|principal| principal.stream_expires_at_ms(opened)),
+                Some(exp_ms)
+            );
+        }
         assert_eq!(
             viewer
                 .as_ref()
-                .and_then(AuthPrincipal::stream_expires_at_ms),
+                .and_then(AuthPrincipal::credential_expires_at_ms),
             Some(exp_ms)
         );
 
@@ -575,7 +615,6 @@ mod tests {
         };
         assert!(op.can_mutate());
         assert!(op.is_cookie_auth());
-        assert_eq!(op.stream_expires_at_ms(), None);
         assert_eq!(op.device_id(), Some(dev_id.as_str()));
         assert_eq!(op.role_name(), "operator");
         assert_eq!(op.principal_name(), "device_operator");
@@ -587,9 +626,46 @@ mod tests {
         };
         assert!(!vw.can_mutate());
         assert!(!vw.is_cookie_auth());
-        assert_eq!(vw.stream_expires_at_ms(), None);
         assert_eq!(vw.role_name(), "viewer");
         assert_eq!(vw.principal_name(), "device_viewer");
+    }
+
+    /// B3: a device's stream is bounded, so a device revoked while its stream
+    /// is open stops receiving events within the window.
+    #[test]
+    fn device_streams_close_after_a_bounded_window_while_the_credential_never_lapses() {
+        let operator = AuthPrincipal::DeviceOperator {
+            device_id: "dev_0123456789abcdef".to_string(),
+            label: "iPad".to_string(),
+            via_cookie: true,
+        };
+        let viewer = AuthPrincipal::DeviceViewer {
+            device_id: "dev_fedcba9876543210".to_string(),
+            label: "Display".to_string(),
+            via_cookie: false,
+        };
+        assert_eq!(super::DEVICE_STREAM_WINDOW_MS, 300_000);
+        for device in [&operator, &viewer] {
+            // Bounded from the moment the stream opens.
+            assert_eq!(
+                device.stream_expires_at_ms(Some(NOW_MS)),
+                Some(NOW_MS + super::DEVICE_STREAM_WINDOW_MS)
+            );
+            // A later stream (the page's reconnect) gets a window of its own.
+            assert_eq!(
+                device.stream_expires_at_ms(Some(NOW_MS + 1_000)),
+                Some(NOW_MS + 1_000 + super::DEVICE_STREAM_WINDOW_MS)
+            );
+            // No clock: bounded and already over, never unbounded.
+            assert_eq!(device.stream_expires_at_ms(None), Some(i64::MIN));
+            assert_eq!(
+                device.stream_expires_at_ms(Some(i64::MAX)),
+                Some(i64::MAX),
+                "the deadline saturates"
+            );
+            // The credential itself is persistent: only revocation ends it.
+            assert_eq!(device.credential_expires_at_ms(), None);
+        }
     }
 
     #[test]

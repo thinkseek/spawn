@@ -22,15 +22,44 @@ export interface TokenChoice {
   problem: string | null;
 }
 
-/** Decide from the page URL's `?token=` (`fromUrl`) and the saved value
- * (`saved`). A usable `?token=` wins and is saved; an unusable one is
- * neither saved nor sent. An unusable saved value is removed. */
+/** How a pairing link's fragment starts ([`takeUrlToken`]). */
+export const URL_TOKEN_FRAGMENT = "#token=";
+
+/** The token a page address carries, and the address without it.
+ *
+ * A pairing link carries it in the fragment (`/#token=sd1.…`): a fragment is
+ * never sent to the server, so the secret reaches no access log, proxy log
+ * or `Referer`. `?token=` (the older form, still what `spawn.env`'s token is
+ * opened with) is read when there is no such fragment. Both leave `href`,
+ * whichever was read, so neither stays in the address bar or the history.
+ * A fragment that is not `#token=…` (a route, `#/fleet`) is kept. */
+export function takeUrlToken(address: string): { token: string | null; href: string } {
+  const url = new URL(address);
+  let token = url.searchParams.get("token");
+  url.searchParams.delete("token");
+  if (url.hash.startsWith(URL_TOKEN_FRAGMENT)) {
+    const raw = url.hash.slice(URL_TOKEN_FRAGMENT.length);
+    try {
+      token = decodeURIComponent(raw);
+    } catch {
+      // Not percent-encoded text: taken as it stands.
+      token = raw;
+    }
+    url.hash = "";
+  }
+  return { token, href: url.toString() };
+}
+
+/** Decide from the page address's token (`fromUrl`, [`takeUrlToken`]) and
+ * the saved value (`saved`). A usable one from the address wins and is
+ * saved; an unusable one is neither saved nor sent. An unusable saved value
+ * is removed. */
 export function chooseToken(fromUrl: string | null, saved: string | null): TokenChoice {
   const given = serveCredential(fromUrl);
   const kept = serveCredential(saved);
   const problems: string[] = [];
   if (fromUrl !== null && given === null) {
-    problems.push("the ?token= in the address is not a token (visible ASCII, at most 512 characters) and was not saved");
+    problems.push("the token in the address is not a token (visible ASCII, at most 512 characters) and was not saved");
   }
   if (saved !== null && kept === null) {
     problems.push("the saved token was not a token and was removed");

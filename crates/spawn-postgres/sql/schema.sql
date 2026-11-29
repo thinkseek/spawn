@@ -12221,17 +12221,22 @@ end
 $$;
 
 -- Persistent per-device bearer / HttpOnly cookie credentials (`sd1.<id>.<secret>`).
--- Only the lowercase hex SHA-256 hash (`token_hash`) is persisted; direct table access
--- is revoked from all restricted logins so callers verify via `spawn_verify_device_token`
--- and mutate via `spawn_human_device_tokens`.
+-- Only the lowercase hex SHA-256 hash (`token_hash`) is persisted. No login
+-- reads or writes the table itself: the reader verifies through
+-- `spawn_verify_device_token` and the human login manages through
+-- `spawn_human_device_tokens`. The reader's `grant select on all tables`
+-- above runs on every apply and would take this table in from the second
+-- apply on, so the block that closes this section revokes it from every
+-- login again, each time. Both times are written by those two functions,
+-- so neither column has a default.
 create table if not exists spawn_device_tokens (
     id              text   primary key,
     label           text   not null,
     role            text   not null check (role in ('operator', 'viewer')),
     token_hash      text   not null unique,
     user_agent      text,
-    created_at_ms   bigint not null default spawn_now_ms(),
-    last_seen_at_ms bigint not null default spawn_now_ms(),
+    created_at_ms   bigint not null,
+    last_seen_at_ms bigint not null,
     revoked_at_ms   bigint
 );
 
@@ -12241,6 +12246,16 @@ create index if not exists spawn_device_tokens_active
     on spawn_device_tokens (created_at_ms desc, id)
     where revoked_at_ms is null;
 
+-- The device a token hash names, or null when no active device has it.
+-- SECURITY DEFINER, because its callers hold nothing on the table: it is the
+-- reader's only way to the one row whose hash it already presents, and it
+-- returns no hash. It is also the one write the reader's login reaches:
+-- `last_seen_at_ms`, which Device Management shows so an owner can tell a
+-- device in use from a forgotten one. That write is made at most once a
+-- minute for a device (a request a second would otherwise rewrite the row a
+-- second), sets that one column of that one row and nothing a caller
+-- chooses, and is skipped on a read-only server (a standby), where the
+-- token still verifies.
 create or replace function spawn_verify_device_token(
     p_token_hash text
 ) returns jsonb
@@ -12249,8 +12264,8 @@ declare
     v_row spawn_device_tokens%rowtype;
     v_now bigint;
 begin
-    if spawn_principal() not in ('spawn_reader', 'human')
-       and spawn_mission_caller() <> 'owner' then
+    if spawn_principal() is distinct from 'spawn_reader'
+       and spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not verify device tokens', session_user
             using errcode = '42501';
     end if;
@@ -12310,7 +12325,8 @@ declare
     v_now bigint;
     v_list jsonb;
 begin
-    if spawn_principal() <> 'human' and spawn_mission_caller() <> 'owner' then
+    if spawn_principal() is distinct from 'human'
+       and spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not manage device tokens', session_user
             using errcode = '42501';
     end if;
@@ -12436,6 +12452,8 @@ begin
 end $$;
 
 do $$
+declare
+    v_login text;
 begin
     execute format(
         'alter function spawn_verify_device_token(text) set search_path = %I, pg_temp',
@@ -12445,10 +12463,6 @@ begin
     execute format(
         'grant execute on function spawn_verify_device_token(text) to %I',
         spawn_login_role('spawn_reader')
-    );
-    execute format(
-        'grant execute on function spawn_verify_device_token(text) to %I',
-        spawn_login_role('spawn_human')
     );
 
     execute format(
@@ -12460,5 +12474,13 @@ begin
         'grant execute on function spawn_human_device_tokens(text, jsonb) to %I',
         spawn_login_role('spawn_human')
     );
+
+    -- Every apply: `revoke ... from public` does not take back a grant made
+    -- to a login by name, and the reader's is made again above each time.
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format('revoke all on table spawn_device_tokens from %I',
+                       spawn_login_role(v_login));
+    end loop;
 end
 $$;

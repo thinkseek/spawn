@@ -533,6 +533,7 @@ pub(super) fn respond(
     if let Some(link) = super::successor_link() {
         response.add_header(link);
     }
+    response.add_header(super::no_referrer());
     request.respond(response).map_err(|error| error.to_string())
 }
 

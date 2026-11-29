@@ -1,4 +1,4 @@
-import { classifyTokenRole, serveCredential, type SessionRole } from "./token.ts";
+import { URL_TOKEN_FRAGMENT, classifyTokenRole, serveCredential, type SessionRole } from "./token.ts";
 
 export type DeviceRole = "operator" | "viewer";
 
@@ -50,6 +50,22 @@ export interface BindDeviceResponse {
   reused: boolean;
   cookie_bound: boolean;
 }
+
+/** What a browser asks when it binds its own device cookie: `set_cookie` is
+ * always on ([`bindDeviceCookieWithFetch`]). */
+export type DeviceCookieRequest = Omit<BindDeviceRequest, "set_cookie">;
+
+/** What became of binding this browser's device cookie. Only `bound` means
+ * the cookie now signs this browser in, so only then may a saved bearer
+ * token be cleared. */
+export type CookieBindResult =
+  /** The server set the cookie and the browser sent it back. */
+  | { kind: "bound"; device: DeviceTokenRecord }
+  /** The server set it, the browser did not send it back (cookies blocked,
+   * a `Secure` cookie on a plain-http page): the caller's own credential is
+   * all this browser has. */
+  | { kind: "cookie_not_kept"; device: DeviceTokenRecord }
+  | { kind: "refused"; status: number; message: string; code?: string };
 
 export interface LogoutDeviceRequest {
   revoke_current?: boolean;
@@ -123,7 +139,10 @@ export function suggestDefaultDeviceLabel(userAgent?: string | null): string {
   return "Browser device";
 }
 
-/** Build a one-tap device onboarding URL anchored at the origin root with `?token=...`. */
+/** Build a one-tap device onboarding URL at the origin root, the token in
+ * its fragment (`/#token=sd1.…`): a fragment is never sent to the server, so
+ * the secret is in no access log, proxy log or `Referer`
+ * ([`takeUrlToken`] reads it and takes it out of the address). */
 export function buildDevicePairingUrl(originHref: string, token: string): string {
   const cleanToken = serveCredential(token);
   if (!cleanToken) {
@@ -131,8 +150,8 @@ export function buildDevicePairingUrl(originHref: string, token: string): string
   }
   const url = new URL(originHref);
   url.pathname = "/";
-  url.search = `?token=${encodeURIComponent(cleanToken)}`;
-  url.hash = "";
+  url.search = "";
+  url.hash = `${URL_TOKEN_FRAGMENT}${encodeURIComponent(cleanToken)}`;
   return url.toString();
 }
 
@@ -355,6 +374,48 @@ export function bindDeviceWithFetch(
     },
     normalizeBindDeviceResponse,
   );
+}
+
+/** Whether the browser sends the device cookie of `deviceId` back: the
+ * session read with no `Authorization` header answers as that device, by
+ * its cookie. */
+async function deviceCookieIsSent(
+  fetcher: DeviceAuthFetch,
+  deviceId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const session = await fetchAuthSessionWithFetch(fetcher, { Accept: "application/json" }, signal);
+  return session.ok && session.data.cookie_bound && session.data.device?.id === deviceId;
+}
+
+/** Bind this browser's device cookie as the caller (`headers` carry its
+ * credential), and check the browser keeps it before saying so.
+ *
+ * The server's `cookie_bound` says only that it sent `Set-Cookie`. A browser
+ * that blocks cookies drops it, and a page that then cleared its saved token
+ * would be signed out, bind again on the next sign-in and leave one more
+ * device behind each time. So the cookie is read back first
+ * ([`deviceCookieIsSent`]). When it is not sent, a device minted for this
+ * browser is held by no one (its secret was in that cookie alone) and is
+ * revoked at once as the caller; a device the caller already was
+ * (`reused`) is the caller's own credential and stays. */
+export async function bindDeviceCookieWithFetch(
+  fetcher: DeviceAuthFetch,
+  body: DeviceCookieRequest,
+  headers: Record<string, string> = { Accept: "application/json" },
+  signal?: AbortSignal,
+): Promise<CookieBindResult> {
+  const bound = await bindDeviceWithFetch(fetcher, { ...body, set_cookie: true }, headers, signal);
+  if (!bound.ok) {
+    const { status, message, code } = bound;
+    return { kind: "refused", status, message, ...(code ? { code } : {}) };
+  }
+  const { device, reused, cookie_bound: cookieSet } = bound.data;
+  if (cookieSet && (await deviceCookieIsSent(fetcher, device.id, signal))) {
+    return { kind: "bound", device };
+  }
+  if (!reused) await revokeDeviceWithFetch(fetcher, device.id, headers, signal);
+  return { kind: "cookie_not_kept", device };
 }
 
 export function logoutDeviceWithFetch(
