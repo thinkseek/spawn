@@ -82,9 +82,19 @@ impl Snapshot {
 
     /// Apply one event.
     pub(super) fn apply(&mut self, record: &EventRecord) {
+        if matches!(
+            record.event.kind,
+            EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
+        ) {
+            return;
+        }
         self.note_times(record);
-        // A hook event is newer than any screen reading and means the engine
-        // moved on, so an older screen state or permission prompt is stale.
+        self.clear_stale_screen(record);
+        self.apply_event(record);
+    }
+
+    /// Clear older screen/permission state when a newer engine hook event lands.
+    fn clear_stale_screen(&mut self, record: &EventRecord) {
         if matches!(
             record.event.kind,
             EventKind::ToolStarted { .. }
@@ -97,6 +107,10 @@ impl Snapshot {
             self.screen = None;
             self.permission_pending = false;
         }
+    }
+
+    /// Fold one non-telemetry event after recording evidence timestamps.
+    fn apply_event(&mut self, record: &EventRecord) {
         match &record.event.kind {
             EventKind::ExecutionStarted {
                 engine, workspace, ..
@@ -789,5 +803,54 @@ mod tests {
             super::ExecutionPhase::EndStalled(EndCause::Stopped)
         );
         assert_eq!(input.open_jobs, 1);
+    }
+
+    #[test]
+    fn agent_queue_and_observed_events_leave_snapshot_and_quiet_ms_unchanged() {
+        let mut snapshot = Snapshot::default();
+        apply_ev(&mut snapshot, 1, Source::Bridge, started().1);
+        apply_ev(&mut snapshot, 2, Source::Claude, tool("t1").1);
+        let agent = AgentId::new("agent_w").expect("valid");
+        let session = SessionId::new("session_w").expect("valid");
+        let before = snapshot.input(&agent, &session, Timestamp(10_000));
+
+        apply_ev(
+            &mut snapshot,
+            3,
+            Source::Gateway,
+            EventKind::AgentQueueUpdated {
+                terminal_address: "t1".to_string(),
+                managed_session_id: Some("session_w".to_string()),
+                queue_id: 11,
+                action: "reordered".to_string(),
+                mode: "queue".to_string(),
+                status: "queued".to_string(),
+                principal: "human".to_string(),
+                summary: Some("reorder".to_string()),
+                error: None,
+            },
+        );
+        apply_ev(
+            &mut snapshot,
+            4,
+            Source::Observer,
+            EventKind::AgentObserved {
+                terminal_address: "t1".to_string(),
+                managed_session_id: Some("session_w".to_string()),
+                engine: Some("claude".to_string()),
+                native_session_id: None,
+                fidelity: "screen_only".to_string(),
+                origins: vec!["herdr_pty".to_string()],
+                event_kind: "screen_changed".to_string(),
+                summary: Some("redraw".to_string()),
+                observed_at_ms: Some(4_000),
+                metadata: serde_json::json!({}),
+            },
+        );
+        let after = snapshot.input(&agent, &session, Timestamp(10_000));
+        assert_eq!(after, before);
+        assert_eq!(after.evidence_seq, SessionSeq(2));
+        assert_eq!(after.quiet_ms, Some(8_000));
+        assert_eq!(after.progress_ms, Some(8_000));
     }
 }

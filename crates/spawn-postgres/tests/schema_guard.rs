@@ -113,6 +113,20 @@ const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
         pinned_search_path: false,
     },
     FunctionContract {
+        name: "spawn_human_agent_events_ingest",
+        identity_args: "p_terminal text, p_payload jsonb",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
+    FunctionContract {
+        name: "spawn_human_agent_queue",
+        identity_args: "p_op text, p_terminal text, p_payload jsonb",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
+    FunctionContract {
         name: "spawn_human_input",
         identity_args: "p_session text, p_key text, p_text text",
         result_type: "bigint",

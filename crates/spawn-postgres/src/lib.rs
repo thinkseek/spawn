@@ -239,6 +239,7 @@ macro_rules! commit_watermark_cte {
 
 mod acks;
 mod activity;
+mod agent_queue;
 mod alerts;
 mod command_queue;
 mod commit_map;
@@ -267,6 +268,7 @@ mod verifications;
 mod wake;
 
 pub use acks::{AckRecord, ReportAnswer};
+pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use control_mask::stored_text as control_stored_text;
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,
