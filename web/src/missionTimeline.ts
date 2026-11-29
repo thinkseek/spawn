@@ -517,12 +517,13 @@ export function splitEarlier<G extends BarGroup>(
 
 /** The folded row's words: "3 tasks ended before 18:00", with the weekday
  * when the edge is not on `now`'s day ("before Mon 18:00"). */
-export function earlierLabel(count: number, cut: number, now: number): string {
+export function earlierLabel(count: number, cut: number, now: number, locale: "zh" | "en" = "en"): string {
   const edge = new Date(cut);
   const pad = (value: number) => String(value).padStart(2, "0");
   const clock = `${pad(edge.getHours())}:${pad(edge.getMinutes())}`;
   const sameDay = edge.toDateString() === new Date(now).toDateString();
-  const day = sameDay ? "" : `${edge.toLocaleDateString("en", { weekday: "short" })} `;
+  const day = sameDay ? "" : `${edge.toLocaleDateString(locale === "zh" ? "zh-CN" : "en", { weekday: "short" })} `;
+  if (locale === "zh") return `${count} 个任务在 ${day}${clock} 前结束`;
   return `${count} task${count === 1 ? "" : "s"} ended before ${day}${clock}`;
 }
 
@@ -557,26 +558,31 @@ export function laneToday(lane: Pick<Lane, "bars">, now: number, day = LANE_DAY_
 const REASON_CHARS = 100;
 
 /** "5 min", "3 h", "2 d": an age a header line can hold. */
-function shortAge(ms: number): string {
+function shortAge(ms: number, locale: "zh" | "en" = "en"): string {
+  const zh = locale === "zh";
   const minutes = Math.max(0, Math.round(ms / 60_000));
-  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60) return zh ? `${minutes} 分钟` : `${minutes} min`;
   const hours = Math.round(minutes / 60);
-  return hours < 48 ? `${hours} h` : `${Math.round(hours / 24)} d`;
+  if (hours < 48) return zh ? `${hours} 小时` : `${hours} h`;
+  const days = Math.round(hours / 24);
+  return zh ? `${days} 天` : `${days} d`;
 }
 
 /** The header line: "3 in flight · 13 landed in 24 h · last rejected 2 h ago
  * (T221): 051.sh fails on the candidate"; a quiet mission's says so. */
-export function laneTodayText(today: LaneToday, now: number): string {
+export function laneTodayText(today: LaneToday, now: number, locale: "zh" | "en" = "en"): string {
+  const zh = locale === "zh";
   const parts: string[] = [];
-  if (today.inFlight > 0) parts.push(`${today.inFlight} in flight`);
+  if (today.inFlight > 0) parts.push(zh ? `${today.inFlight} 个在途` : `${today.inFlight} in flight`);
   // Only what happened: an empty day says nothing.
-  if (today.landed > 0) parts.push(`${today.landed} landed in 24 h`);
+  if (today.landed > 0) parts.push(zh ? `24 小时内合入 ${today.landed}` : `${today.landed} landed in 24 h`);
   if (today.lastBack) {
     const back = today.lastBack;
     // Its first line, clipped: a gate's reason can run to a whole log.
     const first = back.reason?.split("\n")[0].trim() ?? "";
     const why = first ? `: ${first.length > REASON_CHARS ? `${first.slice(0, REASON_CHARS - 1).trimEnd()}…` : first}` : "";
-    parts.push(`last ${back.verdict} ${shortAge(now - back.at)} ago (${back.task})${why}`);
+    const age = shortAge(now - back.at, locale);
+    parts.push(zh ? `${age}前 ${back.verdict}（${back.task}）${why}` : `last ${back.verdict} ${age} ago (${back.task})${why}`);
   }
   return parts.join(" · ");
 }
@@ -596,12 +602,19 @@ export function laneLifetimeText(counts: LaneCounts): string {
 
 /** A held source on its mission's header: "source held · expires in 2 h ·
  * 1 task waiting". */
-export function holdText(hold: { expires_ms: number | null; waiting: readonly number[] }, now: number): string {
-  const parts = ["source held"];
+export function holdText(
+  hold: { expires_ms: number | null; waiting: readonly number[] },
+  now: number,
+  locale: "zh" | "en" = "en",
+): string {
+  const zh = locale === "zh";
+  const parts = [zh ? "代码源已锁定" : "source held"];
   if (hold.expires_ms !== null) {
-    parts.push(hold.expires_ms <= now ? "expired" : `expires in ${shortAge(hold.expires_ms - now)}`);
+    const left = shortAge(hold.expires_ms - now, locale);
+    parts.push(hold.expires_ms <= now ? (zh ? "已过期" : "expired") : zh ? `${left}后到期` : `expires in ${left}`);
   }
-  if (hold.waiting.length > 0) parts.push(`${hold.waiting.length} task${hold.waiting.length === 1 ? "" : "s"} waiting`);
+  const waiting = hold.waiting.length;
+  if (waiting > 0) parts.push(zh ? `${waiting} 个任务等待` : `${waiting} task${waiting === 1 ? "" : "s"} waiting`);
   return parts.join(" · ");
 }
 

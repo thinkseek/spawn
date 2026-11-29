@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
 
 import type { TaskGradingView } from "../../missions";
-import { cx } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 import { Badge } from "../ui/badge";
 
 /** The task's agent, linked to its session in the fleet view. */
@@ -38,12 +38,13 @@ export function AgentLink({
 
 /** Full task grading, preset, model, and rework trajectory fields inside TaskPanel `<dl>`. */
 export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
+  const { locale } = useLocale();
   const initialDifficulty = grading.difficultyLabel ?? grading.routedDifficultyLabel;
   return (
     <>
       {(initialDifficulty || grading.routedDifficultyLabel) && (
         <>
-          <dt className="text-muted-foreground">Difficulty</dt>
+          <dt className="text-muted-foreground">{tr(locale, "难度", "Difficulty")}</dt>
           <dd className="tnum min-w-0 text-foreground">
             <span className="inline-flex flex-wrap items-center gap-1.5">
               {initialDifficulty && (
@@ -53,12 +54,12 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
                 <>
                   <span className="text-faint-foreground">→</span>
                   <Badge tone="warning">{grading.routedDifficultyLabel}</Badge>
-                  <span className="text-caption text-warning">stepped up</span>
+                  <span className="text-caption text-warning">{tr(locale, "已升级", "stepped up")}</span>
                 </>
               ) : (
                 grading.routedDifficultyLabel && (
                   <span className="text-caption text-muted-foreground">
-                    routed {grading.routedDifficultyLabel}
+                    {tr(locale, "路由", "routed")} {grading.routedDifficultyLabel}
                   </span>
                 )
               )}
@@ -68,7 +69,7 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
       )}
       {grading.tierRole && (
         <>
-          <dt className="text-muted-foreground">Tier role</dt>
+          <dt className="text-muted-foreground">{tr(locale, "层级角色", "Tier role")}</dt>
           <dd className="tnum min-w-0 text-foreground">
             <span className="font-mono text-caption">{grading.tierRole}</span>
           </dd>
@@ -77,7 +78,7 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
       {(grading.presetId || grading.engineModelLabel || grading.executionProfile) && (
         <>
           <dt className="text-muted-foreground">
-            {grading.presetId ? "Preset" : "Model"}
+            {grading.presetId ? tr(locale, "预设", "Preset") : tr(locale, "模型", "Model")}
           </dt>
           <dd className="tnum min-w-0 text-foreground">
             {grading.presetId && (
@@ -108,7 +109,7 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
       )}
       {grading.presetTrajectory && (
         <>
-          <dt className="text-muted-foreground">Reroute</dt>
+          <dt className="text-muted-foreground">{tr(locale, "改路由", "Reroute")}</dt>
           <dd className="tnum min-w-0 text-foreground">
             <Badge tone="warning" title={grading.presetTitle}>
               <span className="font-mono">{grading.presetTrajectory}</span>
@@ -116,7 +117,7 @@ export function TaskGradingDetails({ grading }: { grading: TaskGradingView }) {
           </dd>
         </>
       )}
-      <dt className="text-muted-foreground">Quality rej</dt>
+      <dt className="text-muted-foreground">{tr(locale, "质量退回", "Quality rejections")}</dt>
       <dd className="tnum min-w-0 text-foreground">
         <span className="inline-flex flex-wrap items-center gap-1.5">
           {grading.qualityRejections > 0 ? (

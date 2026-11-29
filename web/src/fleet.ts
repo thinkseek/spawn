@@ -717,7 +717,16 @@ export const ROLE_LABEL: Record<Role, string> = {
   rsi: "RSI",
 };
 
-export function stateLabelUpper(state: FleetState): string {
+const FLEET_STATE_ZH: Record<string, string> = {
+  WORKING: "工作中",
+  WAITING: "等待",
+  BLOCKED: "受阻",
+  COMPLETED: "已完成",
+  UNKNOWN: "未知",
+};
+
+export function stateLabelUpper(state: FleetState, locale: "zh" | "en" = "en"): string {
+  if (locale === "zh") return FLEET_STATE_ZH[state] ?? state;
   return state.charAt(0) + state.slice(1).toLowerCase();
 }
 

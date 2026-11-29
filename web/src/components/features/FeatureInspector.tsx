@@ -267,7 +267,7 @@ function FeatureDetailBody({
           </DeliveryRow>
           <DeliveryRow on={feature.verified} state="verified" label={tr(locale, "验证", "Verified")}>
             {verificationNote(feature, locale)}
-            {verifiedAt ? <span className="text-faint-foreground"> · {relativeTime(verifiedAt)}</span> : null}
+            {verifiedAt ? <span className="text-faint-foreground"> · {relativeTime(verifiedAt, locale)}</span> : null}
           </DeliveryRow>
           <DeliveryRow
             on={feature.live}
@@ -823,7 +823,7 @@ function newestLanding(feature: Feature): FeatureLanding | null {
 function landingText(feature: Feature, locale: FeatureLocale): string {
   const landing = newestLanding(feature);
   if (landing === null) return locale === "zh" ? "尚未落地" : "not landed";
-  return landingLabel(landing, landing.at_ms ? relativeTime(landing.at_ms) : "", locale);
+  return landingLabel(landing, landing.at_ms ? relativeTime(landing.at_ms, locale) : "", locale);
 }
 
 function reviewText(task: FeatureTask, locale: FeatureLocale): string {

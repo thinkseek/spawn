@@ -13,7 +13,7 @@ import { LINEAR, breakLabel } from "../../timeFold";
 import type { TimeFold } from "../../timeFold";
 import { tickPattern } from "../../timeWindow";
 import type { Domain } from "../../timeWindow";
-import { cx } from "../ui";
+import { cx, tr, useLocale } from "../ui";
 import type { TimeWindow } from "./useTimeWindow";
 
 /** Width of the fading tail on a span that is still running. */
@@ -83,6 +83,7 @@ export interface BreakMark {
 
 /** The breaks of a fold in plot coordinates, those on screen. */
 export function useBreaks(domain: Domain, plotW: number, fold: TimeFold): BreakMark[] {
+  const { locale } = useLocale();
   return useMemo(() => {
     if (plotW <= 0) return [];
     const k = plotW / Math.max(domain.to - domain.from, 1);
@@ -91,11 +92,11 @@ export function useBreaks(domain: Domain, plotW: number, fold: TimeFold): BreakM
         x0: (item.at - domain.from) * k,
         // A gap is squeezed to min(gap, keep): its band is no wider.
         x1: (item.at + Math.min(fold.keep, item.to - item.from) - domain.from) * k,
-        label: breakLabel(item),
+        label: breakLabel(item, locale),
         key: item.from,
       }))
       .filter((mark) => mark.x1 >= 0 && mark.x0 <= plotW);
-  }, [domain.from, domain.to, plotW, fold]);
+  }, [domain.from, domain.to, plotW, fold, locale]);
 }
 
 /** Folded gaps in the plot: a quiet band between two dashed edges. */
@@ -312,15 +313,16 @@ export function ZoomControls({
   /** More windows, beside the fit (the missions' Today). */
   children?: ReactNode;
 }) {
+  const { locale } = useLocale();
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1">
       <span className="mr-2 hidden text-caption text-faint-foreground 2xl:inline">
-        ⌘/Ctrl + scroll to zoom · drag to pan
+        {tr(locale, "⌘/Ctrl + 滚轮缩放 · 拖动平移", "⌘/Ctrl + scroll to zoom · drag to pan")}
       </span>
-      <IconButton label="Zoom out (−)" onClick={() => view.zoomBy(2)}>
+      <IconButton label={tr(locale, "缩小 (−)", "Zoom out (−)")} onClick={() => view.zoomBy(2)}>
         <Minus size={13} />
       </IconButton>
-      <IconButton label="Zoom in (+)" onClick={() => view.zoomBy(0.5)}>
+      <IconButton label={tr(locale, "放大 (+)", "Zoom in (+)")} onClick={() => view.zoomBy(0.5)}>
         <Plus size={13} />
       </IconButton>
       {children}

@@ -214,7 +214,7 @@ function StepRow({ step, locale }: { step: StreamStep; locale: Locale }) {
                   <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 font-mono text-micro">
                     {pairs(ev.detail).map(([k, v], idx) => (
                       <div key={`${k}:${idx}`} className="contents">
-                        <dt className="text-faint-foreground">{k || "detail"}</dt>
+                        <dt className="text-faint-foreground">{k || tr(locale, "详情", "detail")}</dt>
                         <dd className="break-words text-muted-foreground">{v}</dd>
                       </div>
                     ))}
@@ -270,6 +270,15 @@ function TurnSection({
               ? tr(locale, "执行中", "Running")
               : tr(locale, "完成", "Done")}
         </span>
+        {turn.coarseOnly && (
+          <span
+            className="inline-flex items-center gap-1 rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
+            title={tr(locale, "本轮只记录了起止时间，没有逐步事件", "Only this turn's start and end were recorded")}
+          >
+            <Info size={11} aria-hidden="true" />
+            {tr(locale, "仅轮次耗时", "Timing only")}
+          </span>
+        )}
 
         <div className="ml-auto flex flex-wrap items-center gap-3 text-micro text-muted-foreground">
           <span className="tnum">
@@ -277,7 +286,11 @@ function TurnSection({
           </span>
           {(turn.inputTokens > 0 || turn.outputTokens > 0) && (
             <span className="tnum font-mono">
-              {turn.inputTokens.toLocaleString()} in / {turn.outputTokens.toLocaleString()} out
+              {tr(
+                locale,
+                `入 ${turn.inputTokens.toLocaleString()} / 出 ${turn.outputTokens.toLocaleString()}`,
+                `${turn.inputTokens.toLocaleString()} in / ${turn.outputTokens.toLocaleString()} out`,
+              )}
             </span>
           )}
           <span className="tnum font-mono font-semibold text-foreground">
@@ -295,23 +308,12 @@ function TurnSection({
         </div>
       )}
 
-      {turn.coarseOnly && (
-        <div className="flex items-start gap-2 border-b border-surface-border/70 bg-wait-tint/40 px-3 py-2 text-micro text-warning sm:px-4">
-          <Info size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
-          <span>
-            {tr(
-              locale,
-              "本轮当前仅采集到轮次起止与时长，未写入工具调用 / 文件改动 / 思考过程等细粒度步骤（需后端事件统一采集支持）。",
-              "Only coarse turn boundaries were recorded for this turn; fine-grained tool, thinking, and file-edit events are missing from the backend log.",
-            )}
-          </span>
-        </div>
-      )}
-
       {visible.length === 0 ? (
-        <p className="px-4 py-3 text-caption text-faint-foreground">
-          {tr(locale, "当前筛选条件下本轮无匹配步骤。", "No steps in this turn match the active filter.")}
-        </p>
+        turn.coarseOnly ? null : (
+          <p className="px-4 py-2.5 text-caption text-faint-foreground">
+            {tr(locale, "无匹配步骤", "No matching steps")}
+          </p>
+        )
       ) : (
         <ol>
           {visible.map((step) => (
@@ -387,7 +389,7 @@ export function SessionStreamView({
         </div>
       </div>
 
-      {/* Summary metrics bar for evaluating long-horizon behavior */}
+      {/* One line of counts for the whole session. */}
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-surface-border bg-inset/40 px-4 py-2 text-micro sm:px-5">
         <span className="tnum text-muted-foreground">
           <strong className="font-semibold text-foreground">{s.totalTurns}</strong>{" "}
@@ -420,22 +422,13 @@ export function SessionStreamView({
             {tr(locale, `${s.repeatedSteps} 疑似循环`, `${s.repeatedSteps} repeated`)}
           </span>
         )}
-        {s.coarseTurns > 0 && (
-          <span className="tnum rounded-chip bg-muted px-1.5 py-px text-muted-foreground">
-            {tr(locale, `${s.coarseTurns} 轮仅含粗粒度耗时`, `${s.coarseTurns} coarse-only turn(s)`)}
-          </span>
-        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4">
         {model.turns.length === 0 ? (
           <EmptyState
-            title={tr(locale, "暂无可展示的步骤流", "No sequential steps captured yet")}
-            hint={tr(
-              locale,
-              "可切换至「原始事件」查看底层事件日志。",
-              "Switch to List to inspect underlying log records.",
-            )}
+            title={tr(locale, "暂无步骤", "No steps yet")}
+            hint={tr(locale, "可切换到「原始事件」查看", "See them in List")}
           />
         ) : (
           <div className="mx-auto flex max-w-[1000px] flex-col gap-3">

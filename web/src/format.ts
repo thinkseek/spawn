@@ -1,14 +1,25 @@
-/** Format an epoch-millisecond time as a short age. */
-export function relativeTime(ms: number | null | undefined): string {
+import type { Locale } from "./i18n.ts";
+
+/** Format an epoch-millisecond time as a short age: "2m ago" / "2分钟前".
+ * English by default, so pure callers and their tests read the same. */
+export function relativeTime(ms: number | null | undefined, locale: Locale = "en", now = Date.now()): string {
   if (ms == null || !Number.isFinite(ms) || ms <= 0) return "—";
-  const seconds = Math.floor(Math.max(0, Date.now() - ms) / 1000);
-  if (seconds < 1) return "just now";
-  if (seconds < 60) return `${seconds}s ago`;
+  const zh = locale === "zh";
+  const seconds = Math.floor(Math.max(0, now - ms) / 1000);
+  if (seconds < 1) return zh ? "刚刚" : "just now";
+  if (seconds < 60) return zh ? `${seconds}秒前` : `${seconds}s ago`;
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 60) return zh ? `${minutes}分钟前` : `${minutes}m ago`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+  if (hours < 24) return zh ? `${hours}小时前` : `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return zh ? `${days}天前` : `${days}d ago`;
+}
+
+/** The age without its "ago": "12m" / "12分钟", a duration up to now. */
+export function sinceText(ms: number | null | undefined, locale: Locale = "en"): string {
+  const said = relativeTime(ms, locale);
+  return locale === "zh" ? said.replace(/前$/, "") : said.replace(/ ago$/, "");
 }
 
 /** Format an epoch-millisecond time as a local wall clock. */
@@ -71,9 +82,9 @@ export function utcDateTime(ms: number | null | undefined): string {
 
 /** The tooltip of a relative or local time: the local time to the second,
  * then UTC. Undefined when there is no time, so no empty tooltip shows. */
-export function absoluteTitle(ms: number | null | undefined): string | undefined {
+export function absoluteTitle(ms: number | null | undefined, locale: Locale = "en"): string | undefined {
   if (ms == null || !Number.isFinite(ms) || ms <= 0) return undefined;
-  return `${localDateTime(ms, true)} local · ${utcDateTime(ms)}`;
+  return `${localDateTime(ms, true)} ${locale === "zh" ? "本地" : "local"} · ${utcDateTime(ms)}`;
 }
 
 /** Token counts and other large counts, in decimal units (K = 10^3, M =

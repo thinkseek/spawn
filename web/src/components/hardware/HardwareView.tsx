@@ -286,7 +286,7 @@ function NodeCard({
       </dl>
 
       <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">
-        <span className="truncate" title={absoluteTitle(node.last_seen_ms)}>
+        <span className="truncate" title={absoluteTitle(node.last_seen_ms, locale)}>
           {tr(locale, "上报", "seen")} {agoText(node.last_seen_ms, locale)}
         </span>
         <span className="tnum shrink-0">

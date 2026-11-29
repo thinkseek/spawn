@@ -16,8 +16,16 @@ export const PRINCIPAL_LABEL: Record<string, string> = {
   spawn: "Spawn",
 };
 
-export function principalWords(principal: string): string {
-  return PRINCIPAL_LABEL[principal] ?? principal;
+const PRINCIPAL_LABEL_ZH: Record<string, string> = {
+  human: "你",
+  spawn_supervisor: "主控",
+  "spawn-dispatch": "调度器",
+  "spawn-liveness": "存活检测",
+  spawn: "Spawn",
+};
+
+export function principalWords(principal: string, locale: "zh" | "en" = "en"): string {
+  return (locale === "zh" ? PRINCIPAL_LABEL_ZH : PRINCIPAL_LABEL)[principal] ?? principal;
 }
 
 /** The header a dispatcher digest starts with: its count and how to check

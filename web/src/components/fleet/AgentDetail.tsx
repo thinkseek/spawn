@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronRight,
   CircleAlert,
   Copy,
   History,
@@ -43,7 +44,7 @@ import type { HeldTask, JudgementRun } from "../../agentPage";
 import { recentToolRows, rowText, runEnd } from "../../trace";
 import { freshAt } from "../../validated";
 import { LiveBadge, TerminalPanel } from "../Terminal";
-import { Ago, Button, Card, CardHeader, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale } from "../ui";
+import { Ago, Button, Card, CardHeader, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import {
   AgentLivenessPill,
   DoingIcon,
@@ -56,7 +57,7 @@ import {
   SectionLabel,
   doingNow,
 } from "./bits";
-import { InputBox, useWritable } from "./InputBox";
+import { InputBox, busyAgentHint, useWritable } from "./InputBox";
 import { moveAnswer, sendAnswer } from "../../input";
 import { keyLabel } from "../../keys";
 import type { KeyName } from "../../keys";
@@ -121,7 +122,12 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
         };
 
   const { locale } = useLocale();
-  const liveness = agentLiveness(agent);
+  const liveness = agentLiveness(agent, Date.now(), locale);
+  // One status pill: the judged state and the process fold into its tooltip.
+  const statusTitle = [
+    `${tr(locale, "判断状态", "Judged state")}: ${stateLabelUpper(agent.state, locale)}`,
+    agent.live ? tr(locale, "进程运行中", "Process running") : tr(locale, "进程已结束", "Process ended"),
+  ].join(" · ");
 
   return (
     <Drawer
@@ -130,7 +136,6 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
       header={
         <div className="flex min-w-0 flex-1 flex-col gap-1.5 py-0.5">
           <div className="flex min-w-0 items-center gap-2">
-            <FleetStateDot state={agent.state} pulse={liveness.pulse} />
             <h2
               className="min-w-0 flex-1 truncate text-title-sm font-semibold text-foreground"
               title={[shownName, agent.label].filter(Boolean).join("\n")}
@@ -153,21 +158,15 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
                 {agent.label}
               </span>
             )}
-            <CopyIds agentId={agent.agent_id} sessionId={sessionId} />
+            <AgentLivenessPill liveness={liveness} title={statusTitle} />
             <RoleBadge role={agent.role} />
-            <FleetStateBadge state={agent.state} pulse={liveness.pulse} />
-            <LiveBadge live={agent.live} pulse={liveness.pulse} />
-            <AgentLivenessPill liveness={liveness} />
+            <CopyIds agentId={agent.agent_id} sessionId={sessionId} />
             {agent.attention && (
               <span
                 className="text-caption font-medium text-warning"
-                title={tr(
-                  locale,
-                  "已在调度器 Escalations 队列中置顶提醒",
-                  "In the dispatcher's Escalations, at the top of the Fleet page",
-                )}
+                title={tr(locale, "已列入总览的待处理事项", "Listed under Action required on Overview")}
               >
-                {tr(locale, "已升级待关注", "escalated")}
+                {tr(locale, "需要关注", "Needs attention")}
               </span>
             )}
           </div>
@@ -179,7 +178,7 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
         {agent.role === "worker" && (
           <WorkerMoves sessionId={sessionId} to={shownName} onOpenTimeline={onOpenTimeline} />
         )}
-        <div className="grid gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+        <div className="grid gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
           <div className="flex min-w-0 flex-col gap-3">
             <RecentTools session={tail.data} error={tail.error} />
             {/* Read and type in one place: the screen, then the input. */}
@@ -205,6 +204,9 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
                 />
               </div>
             </div>
+          </div>
+          {/* The record, folded: one line each until opened. */}
+          <div className="flex min-w-0 flex-col gap-3">
             <JevPanel
               judgement={shown.judgement}
               at={shown.at}
@@ -212,8 +214,6 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
               pinned={pinned !== null}
               onBackToLatest={backToLatest}
             />
-          </div>
-          <div className="flex min-w-0 flex-col gap-3">
             <JudgementHistory
               records={judgements.data}
               error={judgements.error}
@@ -234,16 +234,22 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
 
 type Move = "restart" | "reassign";
 
-const MOVE_WORDS: Record<Move, { button: string; hint: string; done: string }> = {
+const MOVE_WORDS: Record<Move, Record<Locale, { button: string; hint: string; done: string }>> = {
   restart: {
-    button: "Restart",
-    hint: "Stop its running execution (its work is checkpointed) and resume the same session on the same workspace.",
-    done: "Restarted",
+    zh: { button: "重启", hint: "停止当前执行（保留已完成的工作），在同一工作区继续同一会话。", done: "已重启" },
+    en: {
+      button: "Restart",
+      hint: "Stop its running execution (its work is kept) and resume the same session on the same workspace.",
+      done: "Restarted",
+    },
   },
   reassign: {
-    button: "Reassign",
-    hint: "Cancel its task and give it to a fresh worker whose branch starts from this worker's work.",
-    done: "Reassigned as",
+    zh: { button: "改派", hint: "取消它的任务，交给一个从它的工作继续的新 Worker。", done: "已改派为" },
+    en: {
+      button: "Reassign",
+      hint: "Cancel its task and give it to a fresh worker that starts from this worker's work.",
+      done: "Reassigned as",
+    },
   },
 };
 
@@ -260,6 +266,8 @@ function WorkerMoves({
   to: string;
   onOpenTimeline: (sessionId: string) => void;
 }) {
+  const { locale } = useLocale();
+  const words = (move: Move) => MOVE_WORDS[move][locale];
   const reasonId = useId();
   const [asking, setAsking] = useState<Move | null>(null);
   const [reason, setReason] = useState("");
@@ -292,7 +300,7 @@ function WorkerMoves({
   return (
     <div className="flex flex-col gap-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className="flex flex-wrap items-center gap-2 text-caption">
-        <span className="text-faint-foreground">Stalled?</span>
+        <span className="text-faint-foreground">{tr(locale, "卡住了？", "Stalled?")}</span>
         {(["restart", "reassign"] as const).map((move) => (
           <Button
             key={move}
@@ -301,15 +309,15 @@ function WorkerMoves({
               setAsking(asking === move ? null : move);
               setLast(null);
             }}
-            title={MOVE_WORDS[move].hint}
+            title={words(move).hint}
             className={asking === move ? "text-foreground" : undefined}
           >
-            {MOVE_WORDS[move].button}
+            {words(move).button}
           </Button>
         ))}
         {last?.ok === true && (
           <span className="text-muted-foreground">
-            {MOVE_WORDS[last.move].done} task #{last.task}
+            {words(last.move).done} {tr(locale, "任务", "task")} #{last.task}
             {last.session_id !== sessionId && (
               <>
                 {" · "}
@@ -335,7 +343,7 @@ function WorkerMoves({
           }}
         >
           <label htmlFor={reasonId} className="text-caption text-muted-foreground">
-            Why {asking} {to}?
+            {tr(locale, `为什么要${words(asking).button} ${to}？`, `Why ${asking} ${to}?`)}
           </label>
           <input
             id={reasonId}
@@ -346,7 +354,7 @@ function WorkerMoves({
               keyRef.current = null;
               setReason(event.target.value);
             }}
-            placeholder="The reason, recorded with it"
+            placeholder={tr(locale, "原因（会一并记录）", "The reason, recorded with it")}
             className={cx(
               "h-7 min-w-0 flex-1 rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline",
               FOCUS_RING,
@@ -357,7 +365,7 @@ function WorkerMoves({
             disabled={sending || reason.trim() === ""}
             className="inline-flex h-7 shrink-0 items-center rounded-control bg-surface px-2.5 text-caption font-medium text-foreground shadow-hairline hover:bg-surface-hover disabled:opacity-60"
           >
-            {sending ? "Sending…" : MOVE_WORDS[asking].button}
+            {sending ? tr(locale, "发送中…", "Sending…") : words(asking).button}
           </button>
           <Button
             onClick={() => {
@@ -365,7 +373,7 @@ function WorkerMoves({
               setAsking(null);
             }}
           >
-            Cancel
+            {tr(locale, "取消", "Cancel")}
           </Button>
         </form>
       )}
@@ -380,14 +388,19 @@ const TOOL_ROWS = 8;
 /** The agent's latest tool calls in words (`Bash · cargo test ×3`), newest
  * last, each with its duration and, when it failed, its outcome. */
 function RecentTools({ session, error }: { session: SessionDetail | null; error: string | null }) {
+  const { locale } = useLocale();
   const now = Date.now();
   const rows = session ? recentToolRows(session.timeline, now, TOOL_ROWS) : [];
   return (
     <Card>
-      <CardHeader title="Latest tool calls" />
+      <CardHeader title={tr(locale, "最近工具调用", "Latest tool calls")} />
       {rows.length === 0 ? (
-        <p className="px-4 pb-3 text-caption text-faint-foreground">
-          {error ? `Could not read the session: ${error}` : session ? "No tool calls in its latest events." : "Loading…"}
+        <p className="px-4 py-3 text-caption text-faint-foreground">
+          {error
+            ? tr(locale, `无法读取会话：${error}`, `Could not read the session: ${error}`)
+            : session
+              ? tr(locale, "最近没有工具调用", "No recent tool calls")
+              : tr(locale, "加载中…", "Loading…")}
         </p>
       ) : (
         <ol className="px-2 pb-2">
@@ -398,19 +411,19 @@ function RecentTools({ session, error }: { session: SessionDetail | null; error:
               title={span.summary ? `${span.label} · ${span.summary}` : span.label}
             >
               <span className="tnum w-16 shrink-0 text-faint-foreground">{clockTime(span.start)}</span>
-              <span className="min-w-0 truncate font-mono text-foreground/85">{rowText(span)}</span>
+              <span className="min-w-0 truncate font-mono text-foreground/85">{rowText(span, undefined, locale)}</span>
               {run.length > 1 && <span className="tnum shrink-0 font-medium text-muted-foreground">×{run.length}</span>}
               {span.failed && (
                 <span className="flex min-w-0 shrink items-center gap-1 text-muted-foreground">
-                  <AlertTriangle size={11} className="shrink-0 text-destructive" aria-label="Failed" />
+                  <AlertTriangle size={11} className="shrink-0 text-destructive" aria-label={tr(locale, "失败", "Failed")} />
                   <span className="truncate">{span.outcome}</span>
                 </span>
               )}
               <span className="tnum ml-auto shrink-0 pl-2 text-faint-foreground">
                 {span.state === "open"
-                  ? `running · ${formatDuration(now - span.start)}`
+                  ? `${tr(locale, "运行中", "running")} · ${formatDuration(now - span.start)}`
                   : span.state === "orphan"
-                    ? "no start"
+                    ? tr(locale, "无开始", "no start")
                     : formatDuration(runEnd(run, now) - span.start)}
               </span>
             </li>
@@ -430,12 +443,13 @@ function AgentSummary({
   held: HeldTask | null;
   commands: CommandRecord[] | null;
 }) {
+  const { locale } = useLocale();
   // A worker's task when it holds no person's input: "T247 · Cost you can see".
   const shown = summaryTask(agent, held);
   const line = shown && "task" in shown ? shown.task : null;
   const now = doingNow(agent);
-  const liveness = agentLiveness(agent);
-  const since = forHowLong(agent.state_since_ms, Date.now());
+  const liveness = agentLiveness(agent, Date.now(), locale);
+  const since = forHowLong(agent.state_since_ms, Date.now(), locale);
   const activity = agent.activity;
   // A standing agent's input leads while fresh (UI note §4.6); an older
   // one folds under its age, so a two-day-old note is not its headline.
@@ -445,13 +459,10 @@ function AgentSummary({
     <div className="border-b border-surface-border bg-page-canvas px-4 py-3 sm:px-5">
       {agent.task && !leads ? (
         <details className="group">
-          <summary
-            className="cursor-pointer list-none text-caption text-muted-foreground"
-            title="Inputs to a standing agent lead its page for 6 hours"
-          >
-            <span className="font-medium">Older input</span>
+          <summary className="cursor-pointer list-none text-caption text-muted-foreground">
+            <span className="font-medium">{tr(locale, "较早的输入", "Older input")}</span>
             {" · "}
-            {at !== null ? relativeTime(at) : "before the latest commands"}
+            {at !== null ? relativeTime(at, locale) : tr(locale, "早于最近的指令", "before the latest commands")}
             <span className="mt-0.5 line-clamp-1 text-faint-foreground group-open:hidden">
               {agent.task.split("\n")[0]}
             </span>
@@ -469,13 +480,13 @@ function AgentSummary({
       ) : line ? (
         <p className="line-clamp-2 text-label text-foreground">{line}</p>
       ) : (
-        <p className="text-label text-faint-foreground">No task recorded.</p>
+        <p className="text-label text-faint-foreground">{tr(locale, "暂无任务记录", "No task recorded")}</p>
       )}
       {/* What it does and for how long (design §2.5); the rest on demand. */}
       <p className="mt-3 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-label">
         <span className="inline-flex min-w-0 items-center gap-1.5 text-foreground" title={now.label}>
           <DoingIcon now={now} size={12} />
-          <span className="truncate">{doingWords(agent, null)}</span>
+          <span className="truncate">{doingWords(agent, null, locale)}</span>
         </span>
         {since && (
           <span className="tnum text-muted-foreground" title={agent.state_since_ms ? new Date(agent.state_since_ms).toLocaleString() : undefined}>
@@ -485,30 +496,32 @@ function AgentSummary({
       </p>
       <details className="group/facts mt-1.5">
         <summary className="w-fit cursor-pointer list-none text-caption text-faint-foreground hover:text-muted-foreground">
-          <span className="group-open/facts:hidden">Details</span>
-          <span className="hidden group-open/facts:inline">Hide details</span>
+          <span className="group-open/facts:hidden">{tr(locale, "详情", "Details")}</span>
+          <span className="hidden group-open/facts:inline">{tr(locale, "收起详情", "Hide details")}</span>
         </summary>
         <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4 lg:grid-cols-8">
-          <Fact label="Liveness">
+          <Fact label={tr(locale, "活跃度", "Liveness")}>
             {liveness.label}
-            {liveness.silenceMs !== null ? ` · silent ${formatDuration(liveness.silenceMs)}` : ""}
+            {liveness.silenceMs !== null
+              ? ` · ${tr(locale, "静默", "silent")} ${formatDuration(liveness.silenceMs)}`
+              : ""}
           </Fact>
-          <Fact label="Last event"><Ago ms={activity.last_event_at_ms} /></Fact>
-          <Fact label="In state since"><Ago ms={agent.state_since_ms} /></Fact>
-          <Fact label="Engine · execution" mono>
+          <Fact label={tr(locale, "最近事件", "Last event")}><Ago ms={activity.last_event_at_ms} /></Fact>
+          <Fact label={tr(locale, "进入当前状态", "In state since")}><Ago ms={agent.state_since_ms} /></Fact>
+          <Fact label={tr(locale, "引擎 · 执行", "Engine · execution")} mono>
             {[agent.engine, agent.execution_id].filter(Boolean).join(" · ") || "—"}
           </Fact>
-          <Fact label="Started">{clockTime(agent.started_at_ms)}</Fact>
-          <Fact label="Ended">
-            {agent.ended_at_ms ? clockTime(agent.ended_at_ms) : agent.live ? "running" : "—"}
+          <Fact label={tr(locale, "开始", "Started")}>{clockTime(agent.started_at_ms)}</Fact>
+          <Fact label={tr(locale, "结束", "Ended")}>
+            {agent.ended_at_ms ? clockTime(agent.ended_at_ms) : agent.live ? tr(locale, "运行中", "running") : "—"}
           </Fact>
-          <Fact label="Events · tools · execs">
+          <Fact label={tr(locale, "事件 · 工具 · 执行", "Events · tools · execs")}>
             <span className="tnum">
               {activity.event_count ?? "—"} · {activity.tool_calls ?? "—"} ·{" "}
               {activity.executions ?? "—"}
             </span>
           </Fact>
-          <Fact label="Session" mono>
+          <Fact label={tr(locale, "会话", "Session")} mono>
             {agent.session_id}
           </Fact>
         </div>
@@ -533,12 +546,15 @@ function JevPanel({
   pinned: boolean;
   onBackToLatest: () => void;
 }) {
+  const { locale } = useLocale();
   const [opened, setOpened] = useState(false);
   if (!judgement) {
     return (
       <Card>
-        <CardHeader icon={<Sparkles size={14} />} title="Latest judgement" />
-        <EmptyState title="Not judged yet" hint="The observer has not classified this agent." />
+        <div className="flex items-center gap-2 px-4 py-2.5 text-caption text-faint-foreground">
+          <Sparkles size={14} className="shrink-0" />
+          {tr(locale, "尚无判断", "Not judged yet")}
+        </div>
       </Card>
     );
   }
@@ -550,23 +566,27 @@ function JevPanel({
   const reason = reasonText(judgement.reason);
   const unavailable = judgement.reason === "JUDGE_UNAVAILABLE";
   const evidence = judgement.evidence;
+  // One line by default (design §2.5); amber when it says what the rules
+  // did not, so news still shows folded. A pinned one opens.
+  const speaks = judgementSpeaks(judgement);
 
-  // One line unless it says what the rules did not (design §2.5): a
-  // judgement that agrees, and asks for nothing, is not worth a card.
-  if (!pinned && !opened && !judgementSpeaks(judgement)) {
+  if (!pinned && !opened) {
     return (
       <Card>
         <button
           type="button"
           aria-expanded={false}
           onClick={() => setOpened(true)}
-          title="The full judgement: its reason, its facts and Jev's distribution"
+          title={tr(locale, "展开完整判断", "Open the full judgement")}
           className={cx("flex w-full items-center gap-2 px-4 py-2.5 text-left text-caption hover:bg-surface-hover", FOCUS_RING)}
         >
+          <ChevronRight size={13} className="shrink-0 text-faint-foreground" />
           <Sparkles size={14} className={cx("shrink-0", kind === "jev" ? "text-jev" : "text-muted-foreground")} />
-          <span className="min-w-0 flex-1 truncate text-foreground">{judgementLine(judgement, reasonText)}</span>
-          <Ago ms={at} />
-          <span className="shrink-0 text-faint-foreground">details</span>
+          <span className="shrink-0 font-medium text-foreground">{tr(locale, "最新判断", "Latest judgement")}</span>
+          <span className={cx("min-w-0 flex-1 truncate", speaks ? "text-warning" : "text-muted-foreground")}>
+            {judgementLine(judgement, reasonText, locale)}
+          </span>
+          <Ago ms={at} className="text-faint-foreground" />
         </button>
       </Card>
     );
@@ -576,17 +596,21 @@ function JevPanel({
     <Card className={cx(pinned && "ring-1 ring-jev/40")}>
       <CardHeader
         icon={<Sparkles size={14} className={kind === "jev" ? "text-jev" : undefined} />}
-        title={pinned ? `Judgement at seq ${seq ?? "—"}` : "Latest judgement"}
+        title={
+          pinned
+            ? tr(locale, `判断 · seq ${seq ?? "—"}`, `Judgement at seq ${seq ?? "—"}`)
+            : tr(locale, "最新判断", "Latest judgement")
+        }
         meta={
           <>
-            {opened && !pinned && !judgementSpeaks(judgement) && (
+            {!pinned && (
               <button
                 type="button"
                 aria-expanded={true}
                 onClick={() => setOpened(false)}
                 className="rounded px-1.5 py-0.5 text-caption font-medium text-muted-foreground hover:bg-surface-hover"
               >
-                Less
+                {tr(locale, "收起", "Fold")}
               </button>
             )}
             {pinned && (
@@ -595,7 +619,7 @@ function JevPanel({
                 onClick={onBackToLatest}
                 className="rounded px-1.5 py-0.5 text-caption font-medium text-jev hover:bg-judge-tint"
               >
-                Back to latest
+                {tr(locale, "回到最新", "Back to latest")}
               </button>
             )}
             <Ago ms={at} />
@@ -606,26 +630,21 @@ function JevPanel({
         {/* Verdict line */}
         <div className="flex flex-wrap items-center gap-2">
           <JudgeBadge judge={judgement.judge} />
-          <span className="text-caption text-muted-foreground">decided</span>
           <FleetStateBadge state={judgement.state} />
           <span className="tnum text-caption text-muted-foreground">
-            at {percent(judgement.confidence)} confidence
+            {tr(locale, `置信度 ${percent(judgement.confidence)}`, `${percent(judgement.confidence)} confidence`)}
           </span>
           {judgement.based_on_seq != null && (
             <span className="tnum ml-auto font-mono text-micro text-faint-foreground">
-              based on seq {judgement.based_on_seq}
+              seq {judgement.based_on_seq}
             </span>
           )}
         </div>
 
         {judgement.attention && (
-          <p
-            className="text-caption text-muted-foreground"
-            title="The judge's opinion only. What is escalated is the dispatcher's view: the Escalations at the top of the Fleet page."
-          >
-            <span className="font-medium text-foreground">The judge asks for attention</span>
+          <p className="text-caption text-muted-foreground">
+            <span className="font-medium text-foreground">{tr(locale, "判断建议关注", "The judge asks for attention")}</span>
             {judgement.attention_reason && <> · {reasonText(judgement.attention_reason)}</>}
-            <span className="text-faint-foreground"> · its opinion, not the dispatcher's escalations</span>
           </p>
         )}
 
@@ -639,20 +658,17 @@ function JevPanel({
             )}
           >
             {unavailable && <CircleAlert size={13} className="mt-px shrink-0" />}
-            <span>
-              <span className="text-muted-foreground">Reason · </span>
+            <span title={judgement.reason ?? undefined}>
+              <span className="text-muted-foreground">{tr(locale, "原因 · ", "Reason · ")}</span>
               {reason}
-              <span className="ml-1.5 font-mono text-micro text-faint-foreground">
-                {judgement.reason}
-              </span>
             </span>
           </div>
         )}
 
         {/* Why the rules handed it over */}
-        {judgement.ambiguity ? (
+        {judgement.ambiguity && (
           <div>
-            <SectionLabel>Why Jev was asked</SectionLabel>
+            <SectionLabel>{tr(locale, "为何交给 Jev", "Why Jev was asked")}</SectionLabel>
             <p className="mt-1.5 text-label text-foreground">
               {ambiguity}
               {question && (
@@ -661,13 +677,12 @@ function JevPanel({
             </p>
             {allowed && (
               <div className="mt-2 flex flex-wrap items-center gap-1.5 text-caption">
-                <span className="text-muted-foreground">Facts allow</span>
+                <span className="text-muted-foreground">{tr(locale, "事实允许", "Facts allow")}</span>
                 {FLEET_STATES.map((state) => {
                   const ok = allowed.includes(state);
                   return (
                     <span
                       key={state}
-                      title={ok ? "Allowed by the facts" : "Ruled out by the facts"}
                       className={cx(
                         "inline-flex h-5 items-center gap-1 rounded px-1.5 ring-1 ring-inset",
                         ok
@@ -675,31 +690,24 @@ function JevPanel({
                           : "text-faint-foreground line-through ring-surface-border",
                       )}
                     >
-                      {stateLabelUpper(state)}
+                      {stateLabelUpper(state, locale)}
                     </span>
                   );
                 })}
               </div>
             )}
           </div>
-        ) : (
-          kind === "rules" && (
-            <p className="text-caption text-muted-foreground">
-              The rules settled this from the facts alone — no ambiguity, so Jev
-              was not asked.
-            </p>
-          )
         )}
 
         {/* Distribution */}
-        {judgement.probabilities ? (
+        {judgement.probabilities && (
           <div>
             <SectionLabel trailing={judgement.latency_ms != null && (
               <span className="tnum text-micro text-faint-foreground">
-                answered in {formatDuration(judgement.latency_ms)}
+                {formatDuration(judgement.latency_ms)}
               </span>
             )}>
-              Jev's distribution
+              {tr(locale, "Jev 概率分布", "Jev's distribution")}
             </SectionLabel>
             <ul className="mt-2 space-y-1.5">
               {FLEET_STATES.map((state) => {
@@ -711,14 +719,14 @@ function JevPanel({
                   <li
                     key={state}
                     className={cx(
-                      "grid grid-cols-[6.5rem_minmax(0,1fr)_2.75rem_7.5rem] items-center gap-2 text-caption",
+                      "grid grid-cols-[6.5rem_minmax(0,1fr)_2.75rem_6rem] items-center gap-2 text-caption",
                       ruledOut && "opacity-55",
                     )}
                   >
                     <span className="flex items-center gap-1.5">
                       <FleetStateDot state={state} size="sm" />
                       <span className={isFinal ? "font-medium text-foreground" : "text-muted-foreground"}>
-                        {stateLabelUpper(state)}
+                        {stateLabelUpper(state, locale)}
                       </span>
                     </span>
                     <span
@@ -744,31 +752,21 @@ function JevPanel({
                     </span>
                     <span className="flex gap-1 text-micro">
                       {isFinal && (
-                        <span className="rounded bg-judge-tint px-1 text-jev">final</span>
+                        <span className="rounded bg-judge-tint px-1 text-jev">{tr(locale, "最终", "final")}</span>
                       )}
                       {isRules && (
-                        <span className="rounded bg-muted px-1 text-muted-foreground">rules</span>
+                        <span className="rounded bg-muted px-1 text-muted-foreground">{tr(locale, "规则", "rules")}</span>
                       )}
                       {ruledOut && (
-                        <span className="text-faint-foreground">ruled out</span>
+                        <span className="text-faint-foreground">{tr(locale, "已排除", "ruled out")}</span>
                       )}
                     </span>
                   </li>
                 );
               })}
             </ul>
-            {allowed && (
-              <p className="mt-1.5 text-micro text-faint-foreground">
-                Jev's answer is narrowed to the states the facts allow; the
-                final state is the most likely allowed one.
-              </p>
-            )}
           </div>
-        ) : kind === "jev" ? (
-          <p className="text-caption text-faint-foreground">
-            No distribution was recorded for this judgement.
-          </p>
-        ) : null}
+        )}
 
         {/* Rules vs final, risk scores */}
         {(judgement.rules_state ||
@@ -776,7 +774,7 @@ function JevPanel({
           judgement.stuck != null) && (
           <div className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)]">
             <div className="col-span-2 min-w-0 sm:col-span-1">
-              <div className="text-caption text-muted-foreground">Rules' guess → final</div>
+              <div className="text-caption text-muted-foreground">{tr(locale, "规则 → 最终", "Rules → final")}</div>
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 {judgement.rules_state ? (
                   <>
@@ -792,10 +790,10 @@ function JevPanel({
                       )}
                     >
                       {judgement.rules_state === judgement.state
-                        ? "agree"
+                        ? tr(locale, "一致", "agree")
                         : unavailable
-                          ? "rules stood"
-                          : "Jev overrode"}
+                          ? tr(locale, "沿用规则", "rules stood")
+                          : tr(locale, "Jev 改判", "Jev overrode")}
                     </span>
                   </>
                 ) : (
@@ -803,24 +801,22 @@ function JevPanel({
                 )}
               </div>
             </div>
-            <Meter label="Needs human" value={judgement.needs_human} />
-            <Meter label="Stuck" value={judgement.stuck} />
+            <Meter label={tr(locale, "需要人工", "Needs human")} value={judgement.needs_human} />
+            <Meter label={tr(locale, "卡住", "Stuck")} value={judgement.stuck} />
           </div>
         )}
 
         {/* Evidence */}
-        {evidence && (
+        {evidence && (evidence.facts.length > 0 || evidence.task) && (
           <div className="space-y-2">
             <SectionLabel
               trailing={
                 judgement.fingerprint && (
-                  <span className="font-mono text-micro text-faint-foreground" title="Evidence fingerprint">
-                    {judgement.fingerprint}
-                  </span>
+                  <span className="font-mono text-micro text-faint-foreground">{judgement.fingerprint}</span>
                 )
               }
             >
-              What Jev saw
+              {tr(locale, "判断依据", "What Jev saw")}
             </SectionLabel>
             {evidence.facts.length > 0 && (
               <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md bg-surface-raised/60 px-3 py-2 sm:grid-cols-3">
@@ -833,17 +829,12 @@ function JevPanel({
             )}
             {evidence.task && (
               <div className="rounded-md border border-surface-border px-3 py-2">
-                <div className="text-micro text-faint-foreground">task</div>
+                <div className="text-micro text-faint-foreground">{tr(locale, "任务", "task")}</div>
                 <p className="mt-0.5 line-clamp-4 whitespace-pre-wrap text-caption text-foreground">
                   {evidence.task}
                 </p>
               </div>
             )}
-            <p className="text-caption text-faint-foreground">
-              {evidence.screen_tail
-                ? "The screen it saw: \u201cAs judged\u201d on the terminal card."
-                : "No screen captured."}
-            </p>
           </div>
         )}
       </div>
@@ -862,10 +853,10 @@ function formatFactMs(value: string): string {
 type ScreenView = "live" | "judged";
 
 /**
- * The agent's Herdr (`herdr-core` / `spawn-hc`) terminal pane, once: "Live"
- * is the 3 s capture (not stored), and "As judged" is the screen tail stored
- * with the judgement shown beside it (the latest, or the one pinned from the
- * history).
+ * The agent's terminal pane, once: "Live" is its screen now (read every 3 s
+ * from Herdr, the `herdr ${terminal}` tooltip names it), and "As judged" is
+ * the screen kept with the judgement shown beside it (the latest, or the one
+ * pinned from the history).
  */
 function AgentScreen({
   sessionId,
@@ -881,6 +872,7 @@ function AgentScreen({
   onView: (view: ScreenView) => void;
   judged: { text: string | null; judged: boolean; seq: number | null; at: number | null };
 }) {
+  const { locale } = useLocale();
   const pane = usePoll(
     `pane:${sessionId}`,
     (signal) => fetchAgentPane(sessionId, signal),
@@ -937,21 +929,22 @@ function AgentScreen({
   return (
     <TerminalPanel
       className="h-[26rem]"
-      title={<span className="sr-only">Screen</span>}
+      title={<span className="sr-only">{tr(locale, "屏幕", "Screen")}</span>}
       tabs={
         <div
           role="tablist"
-          aria-label="Screen"
+          aria-label={tr(locale, "屏幕", "Screen")}
           onKeyDown={onTabKey}
           className="flex shrink-0 items-center gap-1"
         >
-          {tab("live", "Live", data?.terminal ? `herdr ${data.terminal}` : undefined)}
+          {tab("live", tr(locale, "实时屏幕", "Live screen"), data?.terminal ? `herdr ${data.terminal}` : undefined)}
           {tab(
             "judged",
             <span className="tnum whitespace-nowrap">
-              As judged · seq {judged.seq ?? "\u2014"}
-              {judged.at ? <> · {relativeTime(judged.at)}</> : null}
+              {tr(locale, "判断时", "As judged")}
+              {judged.at ? <> · {relativeTime(judged.at, locale)}</> : null}
             </span>,
+            judged.seq !== null ? `seq ${judged.seq}` : undefined,
           )}
         </div>
       }
@@ -961,34 +954,27 @@ function AgentScreen({
       placeholder={
         live
           ? pane.error
-            ? `Could not read the pane: ${pane.error}`
+            ? tr(locale, `无法读取屏幕：${pane.error}`, `Could not read the screen: ${pane.error}`)
             : data
               ? data.live
-                ? "The pane is empty."
-                : "No terminal is running for this agent."
-              : "Connecting\u2026"
+                ? tr(locale, "屏幕为空", "The screen is empty")
+                : tr(locale, "该 Agent 没有运行中的终端", "No terminal is running for this agent")
+              : tr(locale, "连接中…", "Connecting…")
           : judged.judged
-            ? "No screen was captured with this judgement."
-            : "Not judged yet."
+            ? tr(locale, "这次判断没有保存屏幕", "No screen was kept with this judgement")
+            : tr(locale, "尚无判断", "Not judged yet")
       }
       status={
         live ? (
           <>
-            <span className="hidden text-micro text-faint-foreground sm:inline">
-              herdr capture, not stored
-            </span>
             {data?.captured_at_ms ? (
               <span className="tnum text-caption text-faint-foreground">
-                {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt))}
+                {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt), locale)}
               </span>
             ) : null}
             <LiveBadge live={data?.live === true} known={data !== null} />
           </>
-        ) : (
-          <span className="hidden text-micro text-faint-foreground sm:inline">
-            stored with the judgement
-          </span>
-        )
+        ) : null
       }
     />
   );
@@ -996,6 +982,51 @@ function AgentScreen({
 
 // ---------------------------------------------------------------------------
 // History and commands
+
+/** A card folded to one line: its title, a count and what is newest; open,
+ * its whole record. */
+function FoldCard({
+  icon,
+  title,
+  count,
+  summary,
+  open,
+  onToggle,
+  children,
+}: {
+  icon: ReactNode;
+  title: string;
+  count: number | null;
+  summary: ReactNode;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Card className="flex flex-col overflow-hidden">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className={cx(
+          "flex min-h-10 w-full items-center gap-2 px-4 py-2.5 text-left text-caption hover:bg-surface-hover",
+          open && "border-b border-surface-border",
+          FOCUS_RING,
+        )}
+      >
+        <ChevronRight
+          size={13}
+          className={cx("shrink-0 text-faint-foreground transition-transform motion-reduce:transition-none", open && "rotate-90")}
+        />
+        <span className="flex shrink-0 text-faint-foreground">{icon}</span>
+        <span className="shrink-0 text-label font-medium text-foreground">{title}</span>
+        {count !== null && <span className="tnum shrink-0 text-faint-foreground">{count}</span>}
+        <span className="min-w-0 flex-1 truncate text-right text-muted-foreground">{summary}</span>
+      </button>
+      {open && children}
+    </Card>
+  );
+}
 
 function JudgementHistory({
   records,
@@ -1008,28 +1039,36 @@ function JudgementHistory({
   selectedSeq: number | null;
   onSelect: (seq: number) => void;
 }) {
+  const { locale } = useLocale();
+  const [open, setOpen] = useState(false);
+  const runs = records ? judgementRuns(records) : [];
+  const clock = (ms: number | null) => historyClock(ms, Date.now(), clockTime);
   return (
-    <Card className="flex flex-col overflow-hidden">
-      <CardHeader
-        icon={<History size={14} />}
-        title="Judgement history"
-        meta={
-          records && (
-            <span className="text-faint-foreground">
-              newest first · repeats folded · click to inspect
-            </span>
-          )
-        }
-      />
+    <FoldCard
+      icon={<History size={14} />}
+      title={tr(locale, "判断历史", "Judgement history")}
+      count={records ? records.length : null}
+      summary={
+        !records
+          ? error
+            ? tr(locale, "加载失败", "Could not load")
+            : tr(locale, "加载中…", "Loading…")
+          : runs[0]
+            ? runLabel(runs[0], clock, locale)
+            : tr(locale, "暂无", "None yet")
+      }
+      open={open || selectedSeq !== null}
+      onToggle={() => setOpen(!(open || selectedSeq !== null))}
+    >
       {!records ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
-          {error ? `Could not load judgements: ${error}` : "Loading…"}
+          {error ? tr(locale, `无法加载判断：${error}`, `Could not load judgements: ${error}`) : tr(locale, "加载中…", "Loading…")}
         </p>
       ) : records.length === 0 ? (
-        <EmptyState title="No judgements yet" />
+        <EmptyState title={tr(locale, "暂无判断", "No judgements yet")} />
       ) : (
         <ul className="max-h-[20rem] divide-y divide-surface-border overflow-y-auto">
-          {judgementRuns(records).map((run, index) =>
+          {runs.map((run, index) =>
             run.records.length === 1 ? (
               <HistoryRow key={`${run.records[0].session_seq ?? "x"}-${index}`} record={run.records[0]} selectedSeq={selectedSeq} onSelect={onSelect} />
             ) : (
@@ -1038,10 +1077,9 @@ function JudgementHistory({
           )}
         </ul>
       )}
-    </Card>
+    </FoldCard>
   );
 }
-
 
 /** One judgement of the history: its time, judge, state, confidence and
  * what it rests on; click to pin it. */
@@ -1054,6 +1092,7 @@ function HistoryRow({
   selectedSeq: number | null;
   onSelect: (seq: number) => void;
 }) {
+  const { locale } = useLocale();
   const o = record.observation;
   const seq = record.session_seq;
   const disagree = o.rules_state != null && o.rules_state !== o.state;
@@ -1081,7 +1120,7 @@ function HistoryRow({
         </span>
         <span className="flex items-center gap-1.5">
           <FleetStateDot state={o.state} size="sm" />
-          <span className="text-foreground">{stateLabelUpper(o.state)}</span>
+          <span className="text-foreground">{stateLabelUpper(o.state, locale)}</span>
         </span>
         <span className="tnum text-right text-muted-foreground">
           {percent(o.confidence)}
@@ -1089,7 +1128,7 @@ function HistoryRow({
         <span className="min-w-0 truncate text-faint-foreground">
           {[
             disagree && o.rules_state
-              ? `rules: ${stateLabelUpper(o.rules_state).toLowerCase()}`
+              ? `${tr(locale, "规则", "rules")}: ${stateLabelUpper(o.rules_state, locale).toLowerCase()}`
               : null,
             ambiguityText(o.ambiguity),
             reasonText(o.reason),
@@ -1113,6 +1152,7 @@ function HistoryRun({
   selectedSeq: number | null;
   onSelect: (seq: number) => void;
 }) {
+  const { locale } = useLocale();
   const holds = run.records.some((record) => record.session_seq != null && record.session_seq === selectedSeq);
   const [open, setOpen] = useState(false);
   const shown = open || holds;
@@ -1126,8 +1166,8 @@ function HistoryRun({
         className={cx("flex w-full items-center gap-2 px-4 py-1.5 text-left text-caption hover:bg-surface-hover", FOCUS_RING)}
       >
         <FleetStateDot state={first.state} size="sm" />
-        <span className="tnum min-w-0 flex-1 truncate text-foreground">{runLabel(run, (ms) => historyClock(ms, Date.now(), clockTime))}</span>
-        <span className="shrink-0 text-faint-foreground">{shown ? "fold" : "open"}</span>
+        <span className="tnum min-w-0 flex-1 truncate text-foreground">{runLabel(run, (ms) => historyClock(ms, Date.now(), clockTime), locale)}</span>
+        <span className="shrink-0 text-faint-foreground">{shown ? tr(locale, "收起", "fold") : tr(locale, "展开", "open")}</span>
       </button>
       {shown && (
         <ul className="divide-y divide-surface-border bg-surface-raised/40">
@@ -1141,6 +1181,7 @@ function HistoryRun({
 }
 
 function PrincipalBadge({ principal }: { principal: string }) {
+  const { locale } = useLocale();
   const human = principal === "human";
   return (
     <span
@@ -1154,29 +1195,27 @@ function PrincipalBadge({ principal }: { principal: string }) {
             : "bg-muted text-muted-foreground ring-surface-border",
       )}
     >
-      {principalWords(principal)}
+      {principalWords(principal, locale)}
     </span>
   );
 }
 
 function CommandOutcome({ record }: { record: CommandRecord }) {
+  const { locale } = useLocale();
   if (record.succeeded === true) {
-    return <span className="text-success">ok</span>;
+    return <span className="text-success">{tr(locale, "成功", "ok")}</span>;
   }
   if (record.succeeded === false) {
-    return <span className="text-destructive">failed</span>;
+    return <span className="text-destructive">{tr(locale, "失败", "failed")}</span>;
   }
   if (record.waiting) {
     return (
-      <span
-        className="text-warning"
-        title="The agent is in a turn: the Bridge types it when the turn ends"
-      >
-        waiting for its turn
+      <span className="text-warning" title={busyAgentHint(locale)}>
+        {tr(locale, "排队中", "queued")}
       </span>
     );
   }
-  return <span className="text-muted-foreground">{record.state ?? "pending"}</span>;
+  return <span className="text-muted-foreground">{record.state ?? tr(locale, "待处理", "pending")}</span>;
 }
 
 function CommandList({
@@ -1186,20 +1225,37 @@ function CommandList({
   records: CommandRecord[] | null;
   error: string | null;
 }) {
+  const { locale } = useLocale();
+  const [shown, setShown] = useState(false);
   // Runs of one sender's one action fold (`Dispatcher → input ×6`); their
   // texts differ, and the run opens to list each (UI note §4.3).
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const runs = records ? foldCommands(records) : [];
   const keyOf = (record: CommandRecord, index: number) => String(record.command_id ?? `i${index}`);
+  const newest = records?.[0] ?? null;
   return (
-    <Card className="flex flex-col overflow-hidden">
-      <CardHeader icon={<Send size={14} />} title="Commands into this agent" />
+    <FoldCard
+      icon={<Send size={14} />}
+      title={tr(locale, "发给它的指令", "Commands sent to it")}
+      count={records ? records.length : null}
+      summary={
+        !records
+          ? error
+            ? tr(locale, "加载失败", "Could not load")
+            : tr(locale, "加载中…", "Loading…")
+          : newest
+            ? `${principalWords(newest.principal, locale)} · ${newest.action} · ${clockTime(newest.created_at_ms)}`
+            : tr(locale, "暂无", "None yet")
+      }
+      open={shown}
+      onToggle={() => setShown(!shown)}
+    >
       {!records ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
-          {error ? `Could not load commands: ${error}` : "Loading…"}
+          {error ? tr(locale, `无法加载指令：${error}`, `Could not load commands: ${error}`) : tr(locale, "加载中…", "Loading…")}
         </p>
       ) : records.length === 0 ? (
-        <EmptyState title="No commands yet" />
+        <EmptyState title={tr(locale, "暂无指令", "No commands yet")} />
       ) : (
         <ul className="max-h-[22rem] divide-y divide-surface-border overflow-y-auto">
           {runs.map((run, index) => {
@@ -1230,7 +1286,7 @@ function CommandList({
                   <PrincipalBadge principal={run.first.principal} />
                   <span className="font-mono text-foreground">{run.first.action}</span>
                   <span className="tnum font-medium text-muted-foreground">×{run.items.length}</span>
-                  <span className="ml-auto text-faint-foreground">{opened ? "fold" : "list them"}</span>
+                  <span className="ml-auto text-faint-foreground">{opened ? tr(locale, "收起", "fold") : tr(locale, "展开", "list them")}</span>
                 </button>
                 {opened && (
                   <ul className="divide-y divide-surface-border border-t border-surface-border bg-surface-hover/40">
@@ -1244,13 +1300,14 @@ function CommandList({
           })}
         </ul>
       )}
-    </Card>
+    </FoldCard>
   );
 }
 
 /** One command: when, who, what, how it ended, and what its text says
  * (a digest's items, not its header); the whole text opens below. */
 function CommandItem({ record }: { record: CommandRecord }) {
+  const { locale } = useLocale();
   const gist = commandSummary(record.action, record.text);
   const line = messageLine(record);
   return (
@@ -1268,7 +1325,7 @@ function CommandItem({ record }: { record: CommandRecord }) {
         {line && (
           <span
             className={record.message?.not_taken ? "text-warning" : "text-faint-foreground"}
-            title="The message this command typed, by its id: typed, taken by the engine, answered, and the agent's own answer (spawn ack, or its task's report): done or declined"
+            title={tr(locale, "这条消息的去向：已输入、已接收、已回复，或 Agent 的确认/拒绝", "Where its message went: typed, taken, answered, or the agent's own done/declined")}
           >
             {line}
           </span>
@@ -1305,6 +1362,7 @@ function useAgentKeys(
   sessionId: string,
   to: string | null,
 ): { to: string; onKey: (name: KeyName) => void; feedback?: ReactNode } | null {
+  const { locale } = useLocale();
   const writable = useWritable(sessionId);
   const [last, setLast] = useState<{ ok: boolean; text: string } | null>(null);
   if (!to || writable.state !== "yes") return null;
@@ -1313,7 +1371,7 @@ function useAgentKeys(
     setLast({ ok: true, text: `${label}\u2026` });
     void postKey(sessionId, { name, key: newKey() }).then((reply) => {
       const answer = sendAnswer(reply.status, reply.body);
-      setLast(answer.ok ? { ok: true, text: `${label} sent` } : { ok: false, text: answer.error });
+      setLast(answer.ok ? { ok: true, text: tr(locale, `已发送 ${label}`, `${label} sent`) } : { ok: false, text: answer.error });
     });
   };
   return {
@@ -1329,6 +1387,7 @@ function useAgentKeys(
  * then session id), which its title shows. The summary below shows the
  * session id in full. */
 function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string }) {
+  const { locale } = useLocale();
   const [copied, setCopied] = useState<"copied" | "failed" | null>(null);
   const ids = [agentId, sessionId].filter(Boolean).join(" ");
   return (
@@ -1347,15 +1406,15 @@ function CopyIds({ agentId, sessionId }: { agentId: string; sessionId: string })
             void navigator.clipboard.writeText(ids).then(() => show("copied"), () => show("failed"));
           } else show(copyByCommand(ids) ? "copied" : "failed");
         }}
-        title={copied === "failed" ? `Could not copy; select them: ${ids}` : `Copy the ids: ${ids}`}
-        aria-label="Copy the agent and session ids"
+        title={copied === "failed" ? tr(locale, `复制失败，请手动选择：${ids}`, `Could not copy; select them: ${ids}`) : tr(locale, `复制 ID：${ids}`, `Copy the ids: ${ids}`)}
+        aria-label={tr(locale, "复制 Agent 与会话 ID", "Copy the agent and session ids")}
         className={cx(
           "inline-flex h-6 shrink-0 items-center gap-1 rounded-chip px-1 text-micro text-faint-foreground hover:bg-surface-hover hover:text-foreground",
           FOCUS_RING,
         )}
       >
         {copied === "copied" ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-        {copied === "copied" ? <span>Copied</span> : copied === "failed" ? <span className="text-destructive">Not copied</span> : null}
+        {copied === "copied" ? <span>{tr(locale, "已复制", "Copied")}</span> : copied === "failed" ? <span className="text-destructive">{tr(locale, "未复制", "Not copied")}</span> : null}
       </button>
     </span>
   );

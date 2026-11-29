@@ -169,7 +169,7 @@ export function DependencyTruthPanel({
             }
           />
           <div className="flex flex-wrap items-center gap-2 border-b border-surface-border px-4 py-2.5">
-            <div className="flex items-center gap-1" role="group" aria-label="Filter by severity">
+            <div className="flex items-center gap-1" role="group" aria-label={tr(locale, "按严重度筛选", "Filter by severity")}>
               {SEVERITIES.map((item) => (
                 <button
                   key={item}
@@ -191,7 +191,7 @@ export function DependencyTruthPanel({
 
             {presentCodes.length > 1 && (
               <select
-                aria-label="Filter by finding code"
+                aria-label={tr(locale, "按问题类型筛选", "Filter by finding code")}
                 value={code}
                 onChange={(event) => setCode(event.target.value)}
                 className={cx(
@@ -213,7 +213,7 @@ export function DependencyTruthPanel({
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder={tr(locale, "按能力、类型或路径筛选…", "Filter by feature, code or path…")}
-              aria-label="Search dependency truth and purity findings"
+              aria-label={tr(locale, "搜索依赖与纯度问题", "Search dependency and purity findings")}
               className={cx(
                 "h-7 min-w-0 flex-1 basis-48 rounded-control border border-surface-border bg-surface px-2.5 text-caption text-foreground placeholder:text-faint-foreground",
                 FOCUS_RING,
