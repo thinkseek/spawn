@@ -255,6 +255,24 @@ export function AgentsConsoleView({
   // action sent right now is bound to.
   const latestSnapshotRef = useRef<LatestSnapshot | null>(null);
   const snapshotFetchSeqRef = useRef(0);
+  // Per terminal: the number of the newest snapshot fetch that had started
+  // when the newest action aimed at it got its answer. A held snapshot from
+  // that fetch or an earlier one may show the screen from before the action,
+  // so nothing guarded binds to it (`snapshotPredatesAction`). Nothing clears
+  // an entry: only a fetch that started later, and landed, outdates it.
+  const answeredSeqRef = useRef(new Map<string, number>());
+  // Counts the selections this view has committed. A layout cleanup, like
+  // `mountedRef`: it runs in the commit that changes the selected terminal or
+  // removes the view. A composer action that waited on the chain across such
+  // a commit is void, also when the selection is back on its terminal by the
+  // time its turn comes.
+  const selectionEpochRef = useRef(0);
+  useLayoutEffect(
+    () => () => {
+      selectionEpochRef.current += 1;
+    },
+    [selectedAddress],
+  );
 
   useEffect(() => {
     if (role.kind === "viewer") {
@@ -821,6 +839,10 @@ export function AgentsConsoleView({
         });
         throw cause;
       }
+      // Answered, taken or refused: the screen the held snapshot shows may be
+      // gone. Its guard binds nothing until a fetch that starts from here on
+      // lands, whether or not this action's own reload is the one.
+      answeredSeqRef.current.set(targetAddress, snapshotFetchSeqRef.current);
       if (selectedRef.current !== targetAddress) {
         settleUnshown({ kind: "idle" });
         return res.ok;
@@ -889,18 +911,37 @@ export function AgentsConsoleView({
     [serialized, postAction, refreshAfterAction],
   );
 
+  /** What an action sent to `address` right now would be bound to: the newest
+   * snapshot held for it, without its guard while the reload owed after an
+   * answered action has not landed. */
+  const capabilitiesNow = useCallback(
+    (address: string): ActionCapabilities =>
+      capabilitiesOfLatestSnapshot(
+        liveContextRef.current.role,
+        liveContextRef.current.serverReadOnlyRefused,
+        latestSnapshotRef.current,
+        address,
+        answeredSeqRef.current.get(address) ?? 0,
+      ),
+    [],
+  );
+
   /** Send a composer action for the terminal on show; true when the terminal
    * took it. `build` gets the capabilities of the newest snapshot when the
    * action's turn on the chain comes: a click made while an earlier action's
-   * reload is still out is bound to the screen that reload brings. An action
-   * whose terminal is no longer on show by then is not sent. `taken` runs
-   * once the terminal has taken the action, before its reload. */
+   * reload is still out is bound to the screen that reload brings. If that
+   * reload failed, a guarded action is not sent at all: `build` is refused
+   * the guard and the reason is shown. An action is void once the selection
+   * it was clicked in has ended, even if its terminal is selected again by
+   * the time its turn comes. `taken` runs once the terminal has taken the
+   * action, before its reload. */
   const dispatchAction = useCallback(
     (
       targetAddress: string,
       build: (capabilities: ActionCapabilities) => BuiltAction,
       taken?: () => void,
     ): Promise<boolean> => {
+      const clickedInEpoch = selectionEpochRef.current;
       setComposerWaiting(true);
       return dispatchSerializedAction(
         actionPorts,
@@ -908,17 +949,14 @@ export function AgentsConsoleView({
         () => {
           // Its turn has come: from here `postAction` says what is in flight.
           setComposerWaiting(false);
-          if (!mountedRef.current || selectedRef.current !== targetAddress) {
+          if (
+            !mountedRef.current ||
+            selectionEpochRef.current !== clickedInEpoch ||
+            selectedRef.current !== targetAddress
+          ) {
             return null;
           }
-          const built = build(
-            capabilitiesOfLatestSnapshot(
-              liveContextRef.current.role,
-              liveContextRef.current.serverReadOnlyRefused,
-              latestSnapshotRef.current,
-              targetAddress,
-            ),
-          );
+          const built = build(capabilitiesNow(targetAddress));
           if (built.ok) return built.action;
           setActionState({
             kind: "failed",
@@ -932,7 +970,7 @@ export function AgentsConsoleView({
         // A request with no answer was already shown by `postAction`.
         .catch(() => false);
     },
-    [actionPorts],
+    [actionPorts, capabilitiesNow],
   );
 
   // Direct Keyboard type-ahead. Keys pressed while a request is in flight wait
@@ -1003,13 +1041,7 @@ export function AgentsConsoleView({
           viewportRef.current?.isConnected
             ? selectedRef.current
             : null,
-        capabilities: (address) =>
-          capabilitiesOfLatestSnapshot(
-            liveContextRef.current.role,
-            liveContextRef.current.serverReadOnlyRefused,
-            latestSnapshotRef.current,
-            address,
-          ),
+        capabilities: capabilitiesNow,
         stopped: (address, stop, dropped) => {
           // A reload that failed behind the last key of a burst lost nothing.
           if (stop.kind === "refresh_failed" && dropped === 0) return;
@@ -1022,7 +1054,7 @@ export function AgentsConsoleView({
     } finally {
       directKeysDrainingRef.current = false;
     }
-  }, [actionPorts]);
+  }, [actionPorts, capabilitiesNow]);
 
   const handleViewportKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!directKeyboard || !selectedAddress) return;
