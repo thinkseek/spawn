@@ -521,10 +521,6 @@ pub(crate) enum Why {
     /// A mission's source that was away is back, or no longer watched
     /// ([`digest::source_away_news`]).
     SourceBack,
-    /// A gate runner judged a copy of a verdict on the same inputs and
-    /// disagreed with the primary ([`digest::shadow_disagreements`], told
-    /// once): it decided nothing.
-    ShadowDisagrees,
     /// An open task's step has not moved within its bound ([`stall`]).
     Stalled,
     /// The deployed charter could not be typed into the supervisor's pane:
@@ -597,7 +593,6 @@ impl Why {
                 | Self::MainGreen
                 | Self::SourceAway
                 | Self::SourceBack
-                | Self::ShadowDisagrees
                 | Self::HoldExpired
                 | Self::ObjectiveSolved
                 | Self::DrainExpired
@@ -878,7 +873,7 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 
 /// The digest items the host's and the integrator's records name, each read
 /// once a pass ([`read_plan`]): the gate's room, host faults and base
-/// disagreements, red and green mains, sources away, shadow verdicts, overruns, objective
+/// disagreements, red and green mains, sources away, overruns, objective
 /// yields, closes and orders, expired holds and drains, and the recovery's
 /// final model records.
 fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
@@ -902,10 +897,6 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
     host.extend(digest::source_away_news(&records(
         store.source_away_news(),
         "source away records",
-    )?));
-    host.extend(digest::shadow_disagreements(&records(
-        store.shadow_disagreements(),
-        "shadow verdict records",
     )?));
     host.extend(digest::over_budget_escalations(&records(
         store.over_budget_escalations(),

@@ -1,5 +1,5 @@
-//! spawn-node v1's owner commands (PR S4; design §2.5, §8 Stage 1), beside
-//! the P1 nodes' and over the ledger of `spawn_node_state`:
+//! spawn-node v1's owner commands (PR S4; design §2.5, §8 Stage 1), over
+//! the ledger of `spawn_node_state`:
 //!
 //! - `spawn node enroll-token <name> [--cell c0]`: a one-time token,
 //!   printed once (`sne1.<base64url of 32 random bytes>.<base64url of the
@@ -694,23 +694,14 @@ mod tests {
         // A new token for the same name replaces the old one.
         enroll_token(&store, "n252", None, &primary).unwrap();
 
-        // A P1-joined name is refused by the store.
-        let mut joined = super::super::inventory(
-            "@arch\nx86_64\n@os\nGNU/Linux\n@kernel\n6.1\n@cores\n4\n@meminfo\n\
-             MemTotal: 1024 kB\nMemAvailable: 512 kB\n@df\n\
-             Filesystem 1024-blocks Used Available Capacity Mounted on\n\
-             /dev/x 100 50 50 50% /\n@gpu\n@end\n",
-        )
-        .expect("an inventory");
-        for (key, value) in [
-            ("type", json!("node.joined")),
-            ("name", json!("p1node")),
-            ("ssh", json!("p1node")),
-            ("note", Value::Null),
-            ("exit_country", Value::Null),
-        ] {
-            joined[key] = value;
-        }
+        // A P1-joined name (a join recorded before the P1 SSH track's
+        // retirement) is refused by the store.
+        let joined = json!({
+            "type": "node.joined", "name": "p1node", "ssh": "p1node",
+            "arch": "x86_64", "os": "GNU/Linux", "kernel": "6.1", "cores": 4,
+            "cpu_max": null, "mem_total": 1_048_576, "mem_max": null,
+            "disk_free": 51_200, "gpu": null, "note": null, "exit_country": null,
+        });
         store.node_record(&joined).expect("a P1 join");
         assert!(enroll_token(&store, "p1node", None, &primary).is_err());
 
