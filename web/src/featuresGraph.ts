@@ -1844,7 +1844,7 @@ export function spineLinkText(
       : via.title
     : link.viaFeatureId;
   const title = [
-    `${relation} · ${link.viaFeatureId}`,
+    `${relation} · ${target}`,
     via && target !== via.title ? via.title : null,
     link.label,
   ]
@@ -1870,6 +1870,35 @@ export function spineEdgeLabel(kind: DependencyEdgeKind, locale: FeatureLocale):
 }
 
 /** A spine card's work signal in one localized line (tone stays in the view). */
+const TASK_STATE_ZH: Record<string, string> = {
+  assigned: "待执行",
+  delivered: "执行中",
+  reported: "已提交",
+  revise: "已打回",
+  accepted: "已验收",
+  landing: "落地中",
+  landed: "已落地",
+  cancelled: "已取消",
+};
+
+const BLOCKER_KIND_ZH: Record<string, string> = {
+  mission_halted: "任务阻断",
+  mission_paused: "任务暂停",
+  main_red: "主干变红",
+  sent_back: "已打回",
+  cancelled: "已取消",
+  accepted_without_landing: "未经门禁验收",
+};
+
+const BLOCKER_KIND_EN: Record<string, string> = {
+  mission_halted: "mission halted",
+  mission_paused: "mission paused",
+  main_red: "main is red",
+  sent_back: "sent back",
+  cancelled: "cancelled",
+  accepted_without_landing: "accepted outside a gate",
+};
+
 export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLocale): string {
   const zh = locale === "zh";
   const task = (id: number | null, prefix: string) =>
@@ -1877,11 +1906,11 @@ export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLoca
   switch (signal.kind) {
     case "blocked":
       return zh
-        ? `已阻塞（${signal.blockerKind}）${signal.reason ? `：${signal.reason}` : ""}`
-        : `blocked (${signal.blockerKind})${signal.reason ? `: ${signal.reason}` : ""}`;
+        ? `已阻塞（${BLOCKER_KIND_ZH[signal.blockerKind] ?? signal.blockerKind}）${signal.reason ? `：${signal.reason}` : ""}`
+        : `blocked (${BLOCKER_KIND_EN[signal.blockerKind] ?? signal.blockerKind})${signal.reason ? `: ${signal.reason}` : ""}`;
     case "active_owner":
       return zh
-        ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${signal.taskState}）`
+        ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${TASK_STATE_ZH[signal.taskState] ?? signal.taskState}）`
         : `in progress · ${signal.agentId ?? "owner"}${task(signal.taskId, "task #")} (${signal.taskState})`;
     case "active_tasks":
       return zh
@@ -1889,7 +1918,7 @@ export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLoca
         : `${signal.activeTaskCount} active task${signal.activeTaskCount === 1 ? "" : "s"}${task(signal.taskId, "#")}${signal.agentId ? ` (${signal.agentId})` : ""}`;
     case "recent_owner":
       return zh
-        ? `最近负责人：${signal.agentId ?? "智能体"}${task(signal.taskId, "#")}（${signal.taskState}）`
+        ? `最近负责人：${signal.agentId ?? "智能体"}${task(signal.taskId, "#")}（${TASK_STATE_ZH[signal.taskState] ?? signal.taskState}）`
         : `last owner: ${signal.agentId ?? "agent"}${task(signal.taskId, "#")} (${signal.taskState})`;
     case "unowned":
       return zh ? "待认领 · 暂无在途任务" : "unowned · no task in flight";

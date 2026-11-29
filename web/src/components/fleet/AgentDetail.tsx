@@ -46,6 +46,7 @@ import { LiveBadge, TerminalPanel } from "../Terminal";
 import { Ago, Button, Card, CardHeader, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale } from "../ui";
 import {
   AgentLivenessPill,
+  DoingIcon,
   Fact,
   FleetStateBadge,
   FleetStateDot,
@@ -53,8 +54,8 @@ import {
   Meter,
   RoleBadge,
   SectionLabel,
+  doingNow,
 } from "./bits";
-import { DoingIcon, doingNow } from "./FleetBoard";
 import { InputBox, useWritable } from "./InputBox";
 import { moveAnswer, sendAnswer } from "../../input";
 import { keyLabel } from "../../keys";

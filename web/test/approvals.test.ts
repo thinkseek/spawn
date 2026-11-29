@@ -5,7 +5,9 @@ import {
   actBody,
   actUrl,
   actVerdict,
+  actionCount,
   kindText,
+  mergeActions,
   normalizeApprovals,
   probeWritable,
   resumeVerdict,
@@ -90,6 +92,7 @@ test("the queue reads each known item, its options and its resume", () => {
   assert.deepEqual(mission.resume, { mission: 7, halt: 4412 });
   assert.deepEqual(read.warnings, ["approvals: a pane: gone"]);
   assert.equal(kindText("yes_no"), "yes / no");
+  assert.equal(kindText("mission_halted", "zh"), "任务已阻断");
 });
 
 test("active approval items carry the herdr backend while legacy backend strings remain defensively readable", () => {
@@ -242,4 +245,26 @@ test("the probe says whether this page may answer", () => {
   });
   assert.deepEqual(probeWritable(null, null), { writable: false, reason: "Cannot reach the server." });
   assert.equal(probeWritable(200, { writable: false }).writable, false);
+});
+
+test("Action Required says each thing once: a halted mission and a waiting session are the need's, a prompt is the queue's", () => {
+  const read = normalizeApprovals(ANSWER);
+  const needs = [
+    // The halted mission 7, with its reason and Resume.
+    { key: "halted:7", session: null, resume: { mission: 7, halt: 4412 } },
+    // The judge's "waits for a person" session b.
+    { key: "question:b", session: "session_worker_b", resume: null },
+    // An alert about session a, which shows a prompt to answer.
+    { key: "alert:a", session: "session_worker_a", resume: null },
+    // A need about nothing the queue holds.
+    { key: "disk", session: null, resume: null },
+  ];
+  const merged = mergeActions(needs, read.items);
+  assert.deepEqual(merged.approvals.map((item) => item.id), ["session_worker_a:3f2c00000000beef"]);
+  assert.deepEqual(merged.needs.map((need) => need.key), ["halted:7", "question:b", "disk"]);
+  // The badge and the card count the same: every kept approval, and needs to act on.
+  const toned = needs.map((need) => ({ ...need, tone: need.key === "disk" ? "know" : "act" }));
+  assert.equal(actionCount(mergeActions(toned, read.items)), 1 + 2);
+  // With no needs, the queue is shown whole.
+  assert.equal(mergeActions([], read.items).approvals.length, read.items.length);
 });

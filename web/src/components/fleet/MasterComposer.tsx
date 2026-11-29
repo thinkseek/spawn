@@ -4,14 +4,13 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { live, postMaster, subscribeAuthEpoch } from "../../api";
 import { newKey, textProblem } from "../../input";
 import type { MasterMode } from "../../master";
-import { MASTER_MODES, MODE_HELP, expired, isMode, masterBody, masterVerdict } from "../../master";
+import { MASTER_MODES, expired, isMode, masterBody, masterVerdict, modeText } from "../../master";
 import type { OutboxEntry, SendOutcome } from "../../outbox";
 import { Outbox, openOutboxStore } from "../../outbox";
 import { KeyCap, PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { cx, tr, useLocale, type Locale } from "../ui";
 
 export interface MasterComposerProps {
-  compact?: boolean;
   autoFocus?: boolean;
 }
 
@@ -24,23 +23,6 @@ function outbox(): Promise<Outbox> {
   return outboxOpening;
 }
 
-function localizedModeHelp(locale: Locale, mode: MasterMode): string {
-  switch (mode) {
-    case "auto":
-      return tr(
-        locale,
-        "运行中立即引导，空闲排队，主控停止时自动唤醒后送达",
-        MODE_HELP.auto,
-      );
-    case "steer":
-      return tr(locale, "立即插话引导正在运行的主控", MODE_HELP.steer);
-    case "queue":
-      return tr(locale, "排队等待主控当前回合结束后读取", MODE_HELP.queue);
-    case "restart":
-      return tr(locale, "重启主控会话并将本条消息作为新指令", MODE_HELP.restart);
-  }
-}
-
 /** One send of an outbox entry: its own key, as body and header. */
 async function sendEntry(
   entry: OutboxEntry,
@@ -50,12 +32,9 @@ async function sendEntry(
   const reply = await postMaster(masterBody(entry.text, mode, entry.key));
   const verdict = masterVerdict(reply.status, reply.body);
   if (verdict.state === "sent") {
-    const how = verdict.replayed
-      ? tr(locale, "幂等去重已接收", "already taken")
-      : verdict.woke
-        ? tr(locale, "已唤醒主控并送达", "the supervisor was woken")
-        : tr(locale, "已送达主控", "taken");
-    return { state: "sent", detail: `${how}, #${verdict.command_id}` };
+    return verdict.woke
+      ? { state: "sent", detail: tr(locale, "已唤醒主控", "Master was woken") }
+      : { state: "sent" };
   }
   return verdict.state === "retry"
     ? { state: "retry", error: verdict.error }
@@ -76,9 +55,10 @@ const RETRY_MS = 15_000;
  * one of four modes (auto, steer, queue, restart). A stopped supervisor is
  * woken first, never refused. Each message is written to the durable outbox
  * with an idempotency key before delivery and automatically re-probed on network,
- * visibility, stream reconnect, and auth-epoch changes.
+ * visibility, stream reconnect, and auth-epoch changes. The page shows none of
+ * that machinery: only "Delivered" or "Offline, will send".
  */
-export function MasterComposer({ compact = false, autoFocus = false }: MasterComposerProps = {}) {
+export function MasterComposer({ autoFocus = false }: MasterComposerProps = {}) {
   const { locale } = useLocale();
   const [text, setText] = useState("");
   const [mode, setMode] = useState<MasterMode>("auto");
@@ -119,7 +99,7 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
           key: entry.key,
           text: entry.text,
           state: "sent" as const,
-          detail: details.get(entry.key) ?? tr(locale, "已送达", "taken"),
+          detail: details.get(entry.key) ?? "",
         })),
         ...result.refused.map(({ entry, error }) => ({
           key: entry.key,
@@ -263,25 +243,18 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
 
   const ready = writable.state === "yes";
   const now = Date.now();
+  const entryLabel = (raw: string) => modeText(isMode(raw) ? raw : "auto", locale).label;
   return (
-    <section
-      aria-label={tr(locale, "主控指令台", "Master Control")}
-      className={cx("rounded-card bg-surface shadow-card", compact ? "px-3 py-2.5" : "px-4 py-3")}
-    >
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-        <label htmlFor={id}>{tr(locale, "发消息给主控 (Master)", "To the supervisor")}</label>
-        {writable.state === "checking" && (
-          <span className="inline-flex items-center gap-1.5 normal-case tracking-normal text-muted-foreground">
-            <PixelGridLoader tone="accent" size="xs" />
-            <ShimmerLabel>{tr(locale, "正在检测写入权限…", "Probing access…")}</ShimmerLabel>
-          </span>
-        )}
-        {ready && (
-          <span className="ml-auto rounded-chip bg-inset px-1.5 py-0.5 text-micro font-medium normal-case tracking-normal text-muted-foreground shadow-hairline">
-            {tr(locale, "可直达主控", "Master prompt")}
-          </span>
-        )}
-      </div>
+    <section aria-label={tr(locale, "发消息给主控", "Message Master")} className="rounded-card bg-surface px-4 py-3 shadow-card">
+      <label htmlFor={id} className="sr-only">
+        {tr(locale, "发给主控的消息", "Message to Master")}
+      </label>
+      {writable.state === "checking" && (
+        <p className="mb-2 inline-flex items-center gap-1.5 text-caption text-muted-foreground">
+          <PixelGridLoader tone="accent" size="xs" />
+          <ShimmerLabel>{tr(locale, "正在连接主控…", "Connecting to Master…")}</ShimmerLabel>
+        </p>
+      )}
 
       {/* Unified inset composer + integrated mode & send toolbar */}
       <div
@@ -292,7 +265,7 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
       >
         <textarea
           id={id}
-          rows={compact ? 2 : 3}
+          rows={3}
           autoFocus={autoFocus}
           value={text}
           disabled={!ready}
@@ -300,12 +273,8 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
             writable.state === "checking"
               ? tr(locale, "正在确认当前会话是否有权限给主控发消息…", "Checking whether this page may write…")
               : ready
-                ? tr(
-                    locale,
-                    `输入发给主控的消息（${mode}）：${localizedModeHelp(locale, mode)}`,
-                    `Message the supervisor (${mode}): ${localizedModeHelp(locale, mode)}`,
-                  )
-                : tr(locale, "当前为只读权限或无法连接主控", "Read-only here")
+                ? tr(locale, "输入发给主控的消息…", "Message Master…")
+                : tr(locale, "当前为只读，无法给主控发消息", "Read-only: cannot message Master")
           }
           onChange={(event) => {
             setText(event.target.value);
@@ -328,7 +297,7 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
                 type="button"
                 role="radio"
                 aria-checked={mode === option}
-                title={localizedModeHelp(locale, option)}
+                title={modeText(option, locale).hint}
                 onClick={() => setMode(option)}
                 className={cx(
                   "rounded-chip px-2 py-0.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-ring",
@@ -339,13 +308,15 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                 )}
               >
-                {option}
+                {modeText(option, locale).label}
               </button>
             ))}
           </div>
 
           <div className="ml-auto flex items-center gap-2">
-            <KeyCap className="hidden sm:inline-flex">Ctrl↵</KeyCap>
+            <span className="hidden sm:inline-flex">
+              <KeyCap>Ctrl↵</KeyCap>
+            </span>
             <button
               type="button"
               onClick={() => void send()}
@@ -363,6 +334,7 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
           </div>
         </div>
       </div>
+      <p className="mt-1.5 text-caption text-muted-foreground">{modeText(mode, locale).hint}</p>
       {writable.state === "no" && <p className="mt-1.5 text-caption text-muted-foreground">{writable.reason}</p>}
       {problem && <p className="mt-1.5 text-caption text-destructive">{problem}</p>}
       {trouble && (
@@ -385,8 +357,8 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
                 {held ? <Clock size={12} className="shrink-0" /> : <CloudOff size={12} className="shrink-0" />}
                 <span className="shrink-0 font-medium">
                   {held
-                    ? tr(locale, `${entry.mode} 已过期（已暂停自动重发）`, `Expired ${entry.mode}: not sent by itself`)
-                    : tr(locale, "等待重发", "Waiting to send")}
+                    ? tr(locale, `${entryLabel(entry.mode)}已过期，未自动发送`, `${entryLabel(entry.mode)} expired, not sent`)
+                    : tr(locale, "离线待发送", "Offline, will send")}
                 </span>
                 <span className="min-w-0 truncate text-muted-foreground" title={entry.text}>
                   {entry.text.replace(/\s+/g, " ")}
@@ -406,7 +378,7 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
                       type="button"
                       disabled={!ready}
                       onClick={() => void sendAnyway(entry.key)}
-                      title={tr(locale, `按现在的时间立刻重发此 ${entry.mode} 消息`, `Send this ${entry.mode} now, as if written now`)}
+                      title={tr(locale, "立刻按现在的时间重新发送", "Send it now, as if written now")}
                       className="rounded-chip bg-surface px-1.5 py-0.5 text-micro font-medium text-foreground shadow-btn hover:bg-surface-hover disabled:opacity-50"
                     >
                       {tr(locale, "仍然发送", "Send anyway")}
@@ -440,14 +412,16 @@ export function MasterComposer({ compact = false, autoFocus = false }: MasterCom
                 <CircleAlert size={12} className="shrink-0 self-center" />
               )}
               <span className="shrink-0 font-medium">
-                {row.state === "sent" ? tr(locale, "已发送", "Sent") : tr(locale, "未送达", "Not sent")}
+                {row.state === "sent" ? tr(locale, "已送达", "Delivered") : tr(locale, "未送达", "Not sent")}
               </span>
               <span className="min-w-0 truncate text-muted-foreground" title={row.text}>
                 {row.text.replace(/\s+/g, " ")}
               </span>
-              <span className="ml-auto shrink-0 truncate text-faint-foreground" title={row.detail}>
-                {row.detail}
-              </span>
+              {row.detail && (
+                <span className="ml-auto shrink-0 truncate text-faint-foreground" title={row.detail}>
+                  {row.detail}
+                </span>
+              )}
             </li>
           ))}
         </ul>

@@ -1,13 +1,14 @@
-import { Activity } from "lucide-react";
+import { Activity, ChevronRight } from "lucide-react";
+import { useEffect, useState } from "react";
 
-import { readApi } from "../../api";
+import { readApi, usePoll } from "../../api";
 import type { CoreFigure, CoreLinesAnswer, CoreMark } from "../../coreLines.ts";
 import { coreLinesView, trendView } from "../../coreLines.ts";
-import { HomeCard, LoadingLines } from "../aui/HomeCard";
+import { LoadingLines } from "../aui/HomeCard";
 import { NorthStarChart } from "../aui/NorthStarChart";
-import { cx } from "../ui";
+import { FOCUS_RING_INSET, cx, tr, useLocale } from "../ui";
 
-/** How often Home reads the core lines. */
+/** How often the open section reads the core lines. */
 export const CORE_LINES_POLL_MS = 60_000;
 
 const TONE: Record<CoreMark["tone"], string> = {
@@ -95,10 +96,10 @@ function Guardrail({ mark, figure }: { mark: CoreMark; figure: CoreFigure | unde
  * sustainability) follow its guardrails, each with its note where the range
  * would be. Under the recoverability row, the recovery table's rows
  * each with its drill's last pass, "never passed" or "no drill" (objective
- * 093). Read-only, from its props: Home polls the answer
+ * 093). Read-only, from its props: CoreLinesLive polls the answer
  * ([`fetchCoreLines`]); both null while the first read is out.
  */
-export function CoreLinesCard({
+function CoreLinesBody({
   answer,
   error,
   now,
@@ -109,7 +110,7 @@ export function CoreLinesCard({
 }) {
   const view = answer ? coreLinesView(answer, now) : null;
   return (
-    <HomeCard icon={<Activity size={14} />} title="Core lines">
+    <div className="flex flex-col gap-3">
       {!view ? (
         error ? (
           <p className="text-caption text-faint-foreground" role="status">
@@ -224,6 +225,50 @@ export function CoreLinesCard({
           </ul>
         </>
       )}
-    </HomeCard>
+    </div>
+  );
+}
+
+function useNow(intervalMs = 30_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(id);
+  }, [intervalMs]);
+  return now;
+}
+
+/** The core lines and their guardrails (`/api/core-lines`), read only while open. */
+function CoreLinesLive() {
+  const now = useNow(60_000);
+  const lines = usePoll("core-lines", fetchCoreLines, CORE_LINES_POLL_MS);
+  return <CoreLinesBody answer={lines.data} error={lines.data ? null : lines.error} now={now} />;
+}
+
+/** The Scorecard's last section: the core lines, folded until asked for. */
+export function CoreLinesSection() {
+  const { locale } = useLocale();
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className="group min-w-0 rounded-card bg-surface shadow-card"
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary
+        className={cx(
+          "flex cursor-pointer list-none items-center gap-2 rounded-card px-4 py-3 text-label font-medium text-foreground select-none hover:bg-surface-hover [&::-webkit-details-marker]:hidden",
+          FOCUS_RING_INSET,
+        )}
+      >
+        <ChevronRight size={13} aria-hidden="true" className="text-faint-foreground transition-transform group-open:rotate-90" />
+        <Activity size={14} aria-hidden="true" className="text-muted-foreground" />
+        {tr(locale, "核心指标线", "Core lines")}
+      </summary>
+      {open && (
+        <div className="border-t border-surface-border px-4 py-3">
+          <CoreLinesLive />
+        </div>
+      )}
+    </details>
   );
 }

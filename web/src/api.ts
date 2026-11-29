@@ -48,8 +48,6 @@ import type { LiveStatus, LiveTopic } from "./stream.ts";
 import { CHANNEL_NAME, LiveStream, topicsOf } from "./stream.ts";
 import type { Approvals } from "./approvals.ts";
 import { actUrl, normalizeApprovals } from "./approvals.ts";
-import type { Digest } from "./digest.ts";
-import { normalizeDigest } from "./digest.ts";
 import { MASTER_TIMEOUT_MS, MASTER_URL } from "./master.ts";
 import type { EventWindow, PageReader } from "./sessionWindow.ts";
 
@@ -892,11 +890,6 @@ export async function postMaster(
     window.clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
-}
-
-/** `GET /api/context/digest` (digest.ts). */
-export async function fetchDigest(signal: AbortSignal): Promise<Digest> {
-  return readApi("/api/context/digest", signal, normalizeDigest);
 }
 
 /** The page's one live stream (stream.ts), shared among its tabs: started

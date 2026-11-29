@@ -1,8 +1,9 @@
-import { ListChecks, Sparkles } from "lucide-react";
+import { Hourglass, ListChecks, Sparkles, Wrench } from "lucide-react";
 import type { ReactNode } from "react";
 
-import type { FleetState, Role } from "../../fleet";
-import { ROLE_LABEL, judgeKind, percent, sessionState } from "../../fleet";
+import type { FleetAgent, FleetState, Role } from "../../fleet";
+import { ROLE_LABEL, jobsText, judgeKind, onOwnJob, percent, sessionState } from "../../fleet";
+import { currentToolText } from "../../home";
 import type { AgentLivenessView } from "../../ordering";
 import { StateBadge, StateDot } from "../StateDot";
 import { cx } from "../ui";
@@ -222,4 +223,37 @@ export function SectionLabel({
       )}
     </div>
   );
+}
+
+/** One line for "what is it doing right now": its open tool; else, when the
+ * rules judged it waiting at its prompt on a background job of its own, that
+ * job and its age (`job`); else its latest event. */
+export function doingNow(agent: FleetAgent): {
+  label: string;
+  tool: boolean;
+  job: boolean;
+  at: number | null;
+} {
+  const activity = agent.activity;
+  const tool = currentToolText(activity);
+  if (tool) {
+    return { label: tool, tool: true, job: false, at: activity.last_event_at_ms };
+  }
+  const jobs = onOwnJob(agent) ? jobsText(activity.jobs) : null;
+  if (jobs) {
+    return { label: `background job: ${jobs}`, tool: false, job: true, at: activity.last_event_at_ms };
+  }
+  return {
+    label: activity.last_event_name ?? "—",
+    tool: false,
+    job: false,
+    at: activity.last_event_at_ms,
+  };
+}
+
+/** The icon of "doing now": a tool, or a background job. */
+export function DoingIcon({ now, size = 12 }: { now: { tool: boolean; job: boolean }; size?: number }) {
+  if (now.tool) return <Wrench size={size} className="shrink-0 text-success" />;
+  if (now.job) return <Hourglass size={size} className="shrink-0 text-success" />;
+  return null;
 }
