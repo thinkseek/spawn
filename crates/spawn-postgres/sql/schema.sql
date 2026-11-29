@@ -146,10 +146,7 @@ create index if not exists spawn_events_session_name
 -- store's own refusal of a second, whatever writes it. The kinds: one
 -- verdict, and the `stale` after an `accepted` (the `task.aborted` a done
 -- mission makes of it is that `stale`); one landing; one owner's outcome,
--- moved or refused. (An earlier draft of this index, never on live, had
--- another key under the name spawn_events_control_judging: dropped, so a
--- database that took it holds only this one.)
-drop index if exists spawn_events_control_judging;
+-- moved or refused.
 create unique index if not exists spawn_events_control_judging_outcome
     on spawn_events ((kind #>> '{detail,record,judging}'),
                      (case kind #>> '{detail,record,type}'
@@ -1649,46 +1646,6 @@ drop function if exists spawn_read_artifacts(text);
 drop function if exists spawn_read_task_events(text);
 drop function if exists spawn_read_lineage(text);
 drop function if exists spawn_read_open_tools(text);
-
--- The retired RSI controller's tables. `spawn mission import-rsi` brought
--- each landed attempt into the control stream as a `legacy.imported` task
--- (created by `rsi`, its objective the attempt's task, created when the
--- attempt was); nothing else of theirs was imported. They are dropped only
--- when that loses nothing: every attempt has its record and no iteration or
--- controller state is left. Otherwise they stay, with a warning.
-do $$
-declare
-    v_attempts bigint := 0;
-    v_rest bigint := 0;
-begin
-    if to_regclass('rsi_attempts') is not null then
-        select count(*) into v_attempts
-          from rsi_attempts a
-         where not exists (
-             select 1 from spawn_events e
-              cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
-                and x.r ->> 'type' = 'legacy.imported' and x.r ->> 'table' = 'mission_tasks'
-                and x.r -> 'row' ->> 'created_by' = 'rsi'
-                and (x.r -> 'row' ->> 'objective')::bigint = a.task_id
-                and (x.r -> 'row' ->> 'created_at_ms')::bigint = a.created_at_ms);
-    end if;
-    if to_regclass('rsi_iterations') is not null then
-        v_rest := v_rest + (select count(*) from rsi_iterations);
-    end if;
-    if to_regclass('rsi_state') is not null then
-        v_rest := v_rest + (select count(*) from rsi_state);
-    end if;
-    if v_attempts = 0 and v_rest = 0 then
-        drop table if exists rsi_attempts, rsi_iterations, rsi_state;
-    else
-        raise warning 'kept rsi_attempts, rsi_iterations and rsi_state: % attempts have no '
-                      'imported record and % iteration or state rows were never imported; '
-                      'dump them (pg_dump -t ''rsi_*'') and drop them to keep their history',
-                      v_attempts, v_rest;
-    end if;
-end
-$$;
 
 -- `spawn_terminal`, a login for engine terminals to append their own
 -- events, is unused: an existing one may not log in. Roles are the
@@ -4027,7 +3984,8 @@ begin
         on conflict (mission_id, objective) do nothing;
     when 'task.shadow_gated' then
         -- A gate runner's judging of a copy of what the primary judged
-        -- (spawn-cli integrate/shadow.rs), beside the primary's verdict: it
+        -- (the shadow track, retired in ADR-008 Purge-2A; its records stay
+        -- in the log), beside the primary's verdict: it
         -- decides nothing, so it changes no task, landing, halt or count.
         -- Read from the log (the supervisor's digest), folded into no table.
         null;
@@ -6307,8 +6265,9 @@ begin
         raise exception 'task.released names a parked task, its by and its reason: %',
             p_record using errcode = '22023';
     end if;
-    -- A shadow verdict (spawn-cli integrate/shadow.rs): a gate runner judged
-    -- a copy of what the primary judged, on the inputs it names. It is
+    -- A shadow verdict (the shadow track, retired in ADR-008 Purge-2A): a
+    -- gate runner judged a copy of what the primary judged, on the inputs it
+    -- names. It is
     -- beside the verdict, never part of it: whatever the task's state now
     -- (it has usually landed), it moves nothing. It names its task, its
     -- runner, its inputs and the fields unlike the primary's, and compares

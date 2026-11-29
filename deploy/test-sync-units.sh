@@ -15,8 +15,8 @@
 # unit's text is ever printed (a value planted in a unit and a drop-in is
 # never in the output); the repo's deploy/systemd and host-local agree (no
 # name in both); spawn-node-gateway.service is in deploy/systemd and reads
-# its own node-gateway.env, never spawn.env; deploy.sh syncs before it restarts the services, and
-# cutover-controller.sh runs the sync.
+# its own node-gateway.env, never spawn.env; and deploy.sh syncs before it
+# restarts the services.
 #
 # TEST_SYNC_UNITS_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
@@ -185,7 +185,6 @@ check "spawn-node-gateway.service uses node-gateway.env, never spawn.env" \
   _ "$repo_units/spawn-node-gateway.service"
 check "deploy.sh syncs the units before it restarts the services" \
   bash -c 'awk "/sync-units.sh\" --apply/ { s = NR } /^restart\$/ && s && !r { r = NR } END { exit !(s && r > s) }" "$1"' _ "$here/deploy/deploy.sh"
-check "cutover-controller.sh runs the sync" grep -q 'deploy/sync-units.sh" --apply' "$here/deploy/cutover-controller.sh"
 
 # Phase 2 opt-in SPAWN_DEPLOY_EDGE_MODE=legacy|go-uds tests.
 p2_src=$scratch/p2-src p2_units=$scratch/p2-units

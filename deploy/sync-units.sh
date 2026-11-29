@@ -7,10 +7,10 @@
 #
 # <units-dir> is a commit's deploy/systemd (default: the one beside this
 # script). deploy/deploy.sh runs --apply with the deployed controller's copy
-# on every deploy, after main moved and before the services restart, and
-# deploy/cutover-controller.sh step 3 runs it too. Before this, nothing
-# installed a unit after the first time: the cutover did it once per host
-# for four units, the README's `cp` by hand for the rest, and a deploy only
+# on every deploy, after main moved and before the services restart. Before
+# this, nothing installed a unit after the first time: the controller
+# cutover (a once-per-host script, since retired) did it for four units,
+# the README's `cp` by hand for the rest, and a deploy only
 # the binary, the UI, the controller and the relays' scripts. So
 # spawn-maintenance.service kept SPAWN_MAINTENANCE_SCRATCH_AGE_MIN=180 for
 # two weeks after main removed it (6d852b3a6, 2026-11-10): the timer ran the

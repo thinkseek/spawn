@@ -2929,7 +2929,6 @@
       "files": [
         "crates/spawn-postgres/tests/deploy.rs",
         "deploy/controller.sh",
-        "deploy/cutover-controller.sh",
         "deploy/deploy.sh",
         "deploy/detach.sh",
         "deploy/docker/Dockerfile",
