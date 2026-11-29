@@ -1,0 +1,326 @@
+//! Task contracts and their leases on a real PostgreSQL
+//! (`SPAWN_TEST_DATABASE_URL`): `spawn_task_contract` refuses a lease that
+//! collides with one another open task holds on the same source (23P01,
+//! naming the holders), component by component and never shared with
+//! shared; two connections racing for one exclusive lease leave exactly one
+//! holder; a contract is its task's next revision, once; and leases go when
+//! their task closes, but pass from a task over budget to its continuation.
+
+use std::sync::{Arc, Barrier, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use postgres::Client;
+use serde_json::json;
+use spawn_core::coord::LeaseMode::{Exclusive, Shared};
+use spawn_core::coord::{FileLockLease, TaskContract};
+use spawn_core::port::StoreError;
+use spawn_postgres::PostgresStore;
+
+mod common;
+use common::coord::{contract, contract_on, lease, refusal, text};
+use common::{admin, store};
+
+/// The source every contract here is on, unless a case names another.
+const SOURCE: &str = "spawn";
+
+fn mission(store: &PostgresStore, text: &str) -> i64 {
+    store
+        .mission_add(text, &json!(["/tmp/spawn-coord-repo"]), "human")
+        .expect("a mission")
+}
+
+fn task(store: &PostgresStore, mission: i64, brief: &str) -> i64 {
+    store
+        .task_assign(mission, "ephemeral", "w", brief, "default")
+        .expect("a task")
+}
+
+/// `task`'s first contract on [`SOURCE`], holding `leases`.
+fn hold(
+    store: &PostgresStore,
+    mission: i64,
+    task: i64,
+    leases: &[FileLockLease],
+) -> Result<i64, StoreError> {
+    store.task_contract(&contract(task, mission, SOURCE, 1, leases))
+}
+
+fn assert_collides(result: Result<i64, StoreError>, holders: &str) {
+    match result {
+        Err(StoreError::Rejected(message)) => assert!(
+            message.contains(&format!("those task {holders} holds on {SOURCE}")),
+            "{message} ~ {holders}"
+        ),
+        other => panic!("expected a collision with task {holders}, got {other:?}"),
+    }
+}
+
+/// The SQLSTATE `spawn_task_contract` refuses `contract` with.
+fn refused(client: &mut Client, contract: &TaskContract) -> String {
+    refusal(&contract_on(client, contract).expect_err("refused")).0
+}
+
+/// A `coord_leases` row: kind, path, mode.
+fn row(kind: &str, path: &str, mode: &str) -> (String, String, String) {
+    (kind.to_string(), path.to_string(), mode.to_string())
+}
+
+fn leases_of(schema: &str, task: i64) -> Vec<(String, String, String)> {
+    admin(schema)
+        .query(
+            "select kind, path, mode from coord_leases where task = $1 order by kind, path",
+            &[&task],
+        )
+        .expect("the leases")
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+#[test]
+fn leases_collide_by_component_and_mode_and_never_shared_with_shared() {
+    let (store, schema) = store("coord_lease_rules");
+    let m = mission(&store, "leases");
+    let [t1, t2, t3, t4, t5, t6] = ["a", "b", "c", "d", "e", "f"].map(|b| task(&store, m, b));
+    hold(&store, m, t1, &[lease("src/a/", Exclusive)]).expect("t1 holds src/a/");
+    hold(&store, m, t2, &[lease("src/ab/x.rs", Exclusive)]).expect("src/ab is not below src/a");
+    assert_collides(
+        hold(&store, m, t3, &[lease("src/a/x.rs", Shared)]),
+        &t1.to_string(),
+    );
+    hold(&store, m, t3, &[lease("docs/registry.json", Shared)]).expect("a refusal spends nothing");
+    hold(&store, m, t4, &[lease("docs/registry.json", Shared)]).expect("shared with shared");
+    assert_collides(
+        hold(&store, m, t5, &[lease("docs/registry.json", Exclusive)]),
+        &format!("{t3}, {t4}"),
+    );
+    assert_collides(
+        hold(&store, m, t5, &[lease("src/", Shared)]),
+        &format!("{t1}, {t2}"),
+    );
+    hold(
+        &store,
+        m,
+        t5,
+        &[lease("src/b/", Exclusive), lease("docs/", Shared)],
+    )
+    .expect("apart, and shared over shared");
+    assert_collides(
+        hold(&store, m, t6, &[lease("src/b", Exclusive)]),
+        &t5.to_string(),
+    );
+    store
+        .task_contract(&contract(t6, m, "other", 1, &[lease("src/a/", Exclusive)]))
+        .expect("another source collides with nothing here");
+    assert_eq!(
+        leases_of(&schema, t5),
+        [
+            row("dir", "docs", "shared"),
+            row("dir", "src/b", "exclusive")
+        ]
+    );
+}
+
+#[test]
+fn two_connections_racing_for_one_exclusive_lease_leave_one_holder() {
+    let (store, schema) = store("coord_lease_race");
+    // Two missions on one source: the source's lock serializes them, not
+    // either mission's.
+    let (m1, m2) = (mission(&store, "race one"), mission(&store, "race two"));
+    for round in 0..8 {
+        let racers = [
+            (task(&store, m1, &format!("a{round}")), m1),
+            (task(&store, m2, &format!("b{round}")), m2),
+        ];
+        let path = format!("src/race{round}.rs");
+        let barrier = Arc::new(Barrier::new(racers.len()));
+        let handles: Vec<_> = racers
+            .into_iter()
+            .map(|(task, mission)| {
+                let (barrier, schema) = (Arc::clone(&barrier), schema.to_string());
+                let claim = contract(task, mission, SOURCE, 1, &[lease(&path, Exclusive)]);
+                thread::spawn(move || {
+                    let mut client = admin(&schema);
+                    barrier.wait();
+                    let result = contract_on(&mut client, &claim);
+                    (task, result.map_err(|error| refusal(&error)))
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a racer"))
+            .collect();
+        let winners: Vec<i64> = results
+            .iter()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(task, _)| *task)
+            .collect();
+        assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+        let (code, message) = results
+            .iter()
+            .find_map(|(_, result)| result.as_ref().err())
+            .expect("a loser");
+        assert_eq!(code, "23P01", "round {round}: {message}");
+        assert!(
+            message.contains(&format!("those task {} holds", winners[0])),
+            "round {round}: {message}"
+        );
+        assert_eq!(leases_of(&schema, winners[0]).len(), 1);
+    }
+}
+
+#[test]
+fn a_contract_waits_for_the_source_lock_and_sees_the_holder_it_waited_for() {
+    let (store, schema) = store("coord_lease_wait");
+    let (m1, m2) = (mission(&store, "wait one"), mission(&store, "wait two"));
+    let (a, b) = (task(&store, m1, "a"), task(&store, m2, "b"));
+    let mut first = admin(&schema);
+    let mut held = first.transaction().expect("begin");
+    held.query_one(
+        "select spawn_task_contract($1)",
+        &[&text(&contract(
+            a,
+            m1,
+            SOURCE,
+            1,
+            &[lease("src/", Exclusive)],
+        ))],
+    )
+    .expect("a holds src/, uncommitted");
+    let (sent, received) = mpsc::channel();
+    let waiting = contract(b, m2, SOURCE, 1, &[lease("src/x.rs", Shared)]);
+    let schema_name = schema.to_string();
+    let waiter = thread::spawn(move || {
+        let mut client = admin(&schema_name);
+        let result = contract_on(&mut client, &waiting).map_err(|error| refusal(&error));
+        sent.send(()).expect("signal");
+        result
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        received.try_recv().is_err(),
+        "b waits for the source's lock while a's contract is uncommitted"
+    );
+    held.commit().expect("commit a");
+    let (code, message) = waiter.join().expect("the waiter").expect_err("b collides");
+    assert_eq!(code, "23P01");
+    assert!(
+        message.contains(&format!("those task {a} holds")),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_contract_is_its_tasks_next_revision_once_and_replaces_its_leases() {
+    let (store, schema) = store("coord_revisions");
+    let m = mission(&store, "revisions");
+    let t = task(&store, m, "t");
+    let first = contract(t, m, SOURCE, 1, &[lease("src/a.rs", Exclusive)]);
+    let event = store.task_contract(&first).expect("revision 1");
+    assert_eq!(
+        store.task_contract(&first).expect("revision 1 again"),
+        event,
+        "the same bytes are the record already made"
+    );
+    let mut client = admin(&schema);
+    let other = contract(t, m, SOURCE, 1, &[lease("src/b.rs", Exclusive)]);
+    assert_eq!(
+        refused(&mut client, &other),
+        "23505",
+        "other bytes, same revision"
+    );
+    assert_eq!(
+        refused(&mut client, &contract(t, m, SOURCE, 3, &[])),
+        "22023"
+    );
+    assert_eq!(
+        refused(&mut client, &contract(t, m + 1, SOURCE, 2, &[])),
+        "22023"
+    );
+    store
+        .task_contract(&contract(
+            t,
+            m,
+            SOURCE,
+            2,
+            &[lease("src/b.rs", Shared), lease("src/b.rs", Exclusive)],
+        ))
+        .expect("revision 2");
+    assert_eq!(
+        leases_of(&schema, t),
+        [row("file", "src/b.rs", "exclusive")],
+        "the latest revision's leases, a path leased both ways held exclusive"
+    );
+    let records: i64 = client
+        .query_one(
+            "select count(*) from spawn_events
+              where session_id = 'session_control'
+                and kind -> 'detail' -> 'record' ->> 'type' = 'task.contracted'",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert_eq!(records, 2);
+    store.task_cancel(t).expect("cancel");
+    assert!(leases_of(&schema, t).is_empty(), "a cancel gives them up");
+    assert_eq!(
+        refused(&mut client, &contract(t, m, SOURCE, 3, &[])),
+        "22023"
+    );
+}
+
+#[test]
+fn leases_pass_from_a_task_over_budget_to_its_continuation_and_go_when_it_ends() {
+    let (store, schema) = store("coord_lease_lineage");
+    store
+        .resident_propose_in("alpha", "Primary resident", Some("workers"))
+        .expect("propose");
+    store.resident_approve("alpha").expect("approve");
+    let m = mission(&store, "objectives");
+    store
+        .mission_configure(
+            m,
+            Some("/tmp/gate.sh"),
+            "gate",
+            Some(&json!({"tool_calls": 5})),
+            Some(&json!({"backlog": "/tmp/backlog", "resident": "alpha", "workers": 2})),
+        )
+        .expect("configure");
+    let over = store
+        .objective_assign(m, 2, Some("002.sh"), "Objective 2")
+        .expect("assign");
+    hold(&store, m, over, &[lease("src/x.rs", Exclusive)]).expect("holds src/x.rs");
+    store.task_delivered(over, 204).expect("deliver");
+    store
+        .integrator_record(&json!({"type": "task.over_budget", "id": over,
+                                   "reason": "tool cap reached", "tool_calls": 6,
+                                   "budget": {"tool_calls": 5}}))
+        .expect("over budget");
+    assert_eq!(
+        leases_of(&schema, over).len(),
+        1,
+        "kept for the continuation"
+    );
+    let stranger = task(&store, m, "stranger");
+    assert_collides(
+        hold(&store, m, stranger, &[lease("src/", Shared)]),
+        &over.to_string(),
+    );
+    let next = store
+        .objective_assign_continuing(m, 2, Some("002.sh"), "Objective 2 cont", Some(over))
+        .expect("continue");
+    hold(&store, m, next, &[lease("src/x.rs", Exclusive)]).expect("the continuation takes them");
+    assert!(leases_of(&schema, over).is_empty());
+    assert_eq!(leases_of(&schema, next).len(), 1);
+    store.task_delivered(next, 205).expect("deliver");
+    store
+        .integrator_record(&json!({"type": "task.aborted", "id": next, "reason": "gate timeout"}))
+        .expect("abort");
+    assert!(
+        leases_of(&schema, next).is_empty(),
+        "an abort gives them up"
+    );
+    hold(&store, m, stranger, &[lease("src/", Shared)]).expect("free again");
+}

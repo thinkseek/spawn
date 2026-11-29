@@ -57,6 +57,12 @@ pub enum ControlRecordKind {
     TaskReleased,
     /// `task.landed` record.
     TaskLanded,
+    /// `task.contracted` record.
+    TaskContracted,
+    /// `task.drifted` record.
+    TaskDrifted,
+    /// `decision.recorded` record.
+    DecisionRecorded,
     /// `resident.proposed` record.
     ResidentProposed,
     /// `resident.approved` record.
@@ -148,8 +154,8 @@ pub enum ControlRecordKind {
 }
 
 impl ControlRecordKind {
-    /// Every `ControlRecordKind` in canonical declaration order (68 variants).
-    pub const ALL: [Self; 68] = [
+    /// Every `ControlRecordKind` in canonical declaration order (71 variants).
+    pub const ALL: [Self; 71] = [
         Self::MissionAdded,
         Self::MissionConfigured,
         Self::MissionClosed,
@@ -174,6 +180,9 @@ impl ControlRecordKind {
         Self::TaskHeld,
         Self::TaskReleased,
         Self::TaskLanded,
+        Self::TaskContracted,
+        Self::TaskDrifted,
+        Self::DecisionRecorded,
         Self::ResidentProposed,
         Self::ResidentApproved,
         Self::ResidentRetired,
@@ -247,6 +256,9 @@ impl ControlRecordKind {
             Self::TaskHeld => "task.held",
             Self::TaskReleased => "task.released",
             Self::TaskLanded => "task.landed",
+            Self::TaskContracted => "task.contracted",
+            Self::TaskDrifted => "task.drifted",
+            Self::DecisionRecorded => "decision.recorded",
             Self::ResidentProposed => "resident.proposed",
             Self::ResidentApproved => "resident.approved",
             Self::ResidentRetired => "resident.retired",
