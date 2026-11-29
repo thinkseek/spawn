@@ -46,6 +46,11 @@ const PAIRS = [
   ["trace-tool", "surface", 3, "trace span: tool"],
   ["trace-command", "surface", 3, "trace span: command"],
   ["chart-line", "surface", 3, "chart line"],
+  ["hw-cpu", "surface", 3, "hardware chart: CPU % line"],
+  ["hw-mem", "surface", 3, "hardware chart: memory % line"],
+  ["hw-tokens", "surface", 3, "hardware chart: token bar cap"],
+  ["hw-cpu", "inset", 3, "hardware: CPU meter on an inset"],
+  ["hw-mem", "inset", 3, "hardware: memory meter on an inset"],
   ["judge-ink", "surface", 4.5, "model judge text on a card"],
   ["info-ink", "surface", 4.5, "working/info text on a card"],
   // The names the views use (aliases of the roles above).

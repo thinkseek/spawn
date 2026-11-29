@@ -294,3 +294,91 @@ export function formatBucketLabel(atMs: number, window: HardwareWindow): string 
   }
   return `${hh}:${mm}`;
 }
+
+/** How much of a series the 1-minute sampler has filled: `empty` (no bucket
+ * holds a CPU/memory sample), `warming` (1–2 such buckets, the ring just
+ * started), `ready` otherwise. Tokens come from the ledger, not the ring. */
+export type TelemetryPhase = "empty" | "warming" | "ready";
+
+export interface TelemetryCoverage {
+  phase: TelemetryPhase;
+  /** Buckets holding a CPU or memory reading. */
+  sampledBuckets: number;
+  /** Node samples summed over every bucket. */
+  totalSamples: number;
+  hasCpu: boolean;
+  hasMem: boolean;
+  hasTokens: boolean;
+  maxTokens: number;
+}
+
+/** What the chart can draw from a series: which measures exist and its phase. */
+export function telemetryCoverage(series: readonly HardwareSeriesPoint[]): TelemetryCoverage {
+  let sampledBuckets = 0;
+  let totalSamples = 0;
+  let hasCpu = false;
+  let hasMem = false;
+  let maxTokens = 0;
+  for (const pt of series) {
+    const cpu = pt.cpu_pct !== null;
+    const mem = pt.mem_used_pct !== null;
+    if (cpu || mem) sampledBuckets += 1;
+    hasCpu ||= cpu;
+    hasMem ||= mem;
+    totalSamples += pt.samples;
+    if (pt.tokens > maxTokens) maxTokens = pt.tokens;
+  }
+  const phase: TelemetryPhase = sampledBuckets === 0 ? "empty" : sampledBuckets <= 2 ? "warming" : "ready";
+  return { phase, sampledBuckets, totalSamples, hasCpu, hasMem, hasTokens: maxTokens > 0, maxTokens };
+}
+
+/** Indices whose value is present while both neighbours are absent: a line
+ * cannot draw a lone point, so the chart marks each with a dot. */
+export function isolatedIndices(
+  series: readonly HardwareSeriesPoint[],
+  pick: (pt: HardwareSeriesPoint) => number | null,
+): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < series.length; i += 1) {
+    if (pick(series[i]!) === null) continue;
+    const prev = i > 0 ? pick(series[i - 1]!) : null;
+    const next = i < series.length - 1 ? pick(series[i + 1]!) : null;
+    if (prev === null && next === null) out.push(i);
+  }
+  return out;
+}
+
+/** The bucket nearest `atMs` (series sorted by `at_ms`); -1 for an empty series. */
+export function nearestBucket(series: readonly HardwareSeriesPoint[], atMs: number): number {
+  if (series.length === 0 || !Number.isFinite(atMs)) return -1;
+  let lo = 0;
+  let hi = series.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (series[mid]!.at_ms < atMs) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && atMs - series[lo - 1]!.at_ms < series[lo]!.at_ms - atMs) return lo - 1;
+  return lo;
+}
+
+/** A node's disk as it can be said: free of total, the total alone (v1
+ * nodes report capacity, not free space), or nothing known. */
+export type DiskSpace =
+  | { kind: "free"; free_bytes: number; total_bytes: number | null }
+  | { kind: "total"; total_bytes: number }
+  | null;
+
+export function diskSpace(freeBytes: number | null, totalBytes: number | null): DiskSpace {
+  if (freeBytes !== null) return { kind: "free", free_bytes: freeBytes, total_bytes: totalBytes };
+  if (totalBytes !== null) return { kind: "total", total_bytes: totalBytes };
+  return null;
+}
+
+/** `used / total` in compact bytes (`604G / 1.9T`); the total alone when no
+ * used figure is known; `"—"` when neither is. */
+export function usedOfTotalText(usedBytes: number | null, totalBytes: number | null): string {
+  if (totalBytes === null) return usedBytes === null ? "—" : formatMemBytes(usedBytes);
+  if (usedBytes === null) return formatMemBytes(totalBytes);
+  return `${formatMemBytes(usedBytes)} / ${formatMemBytes(totalBytes)}`;
+}

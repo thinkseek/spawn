@@ -23,6 +23,9 @@
   --color-terminal-foreground: var(--terminal-foreground);
   --color-border-strong: var(--border-strong);
   --color-chart-line: var(--chart-line);
+  --color-hw-cpu: var(--hw-cpu);
+  --color-hw-mem: var(--hw-mem);
+  --color-hw-tokens: var(--hw-tokens);
   --color-jev: var(--jev);
   --color-trace-command: var(--trace-command);
   --color-trace-execution: var(--trace-execution);
@@ -97,6 +100,17 @@
   --trace-tool: oklch(0.70 0.06 170);
   --trace-command: oklch(0.64 0.01 250);
   --chart-line: oklch(0.74 0.01 250);
+  /* #/hardware series (CPU %, memory %, tokens): three hues validated as a
+   * set for colour-vision deficiency (worst all-pairs CVD ΔE ≥ 9) and 3:1 on
+   * a card. Data identity, not status, so they sit outside the calm status
+   * ladder's chroma cap; text never wears them. */
+  --hw-cpu: #3987e5;
+  --hw-mem: #199e70;
+  --hw-tokens: #d95926;
+  /* Token bars are a background layer: fainter on dark, where the orange
+   * otherwise reads as a solid brown block under the lines. */
+  --hw-bar-opacity: 0.16;
+  --hw-bar-opacity-hover: 0.36;
   --bar-label: oklch(0.18 0.006 250);
   --shadow-hairline: 0 0 0 1px var(--line);
   --shadow-btn: 0 0 0 1px var(--line-strong), 0 1px 2px oklch(0 0 0 / 0.22);
@@ -158,6 +172,11 @@
   --trace-tool: oklch(0.56 0.06 170);
   --trace-command: oklch(0.60 0.01 250);
   --chart-line: oklch(0.55 0.012 250);
+  --hw-cpu: #2a78d6;
+  --hw-mem: #13996f;
+  --hw-tokens: #d9622b;
+  --hw-bar-opacity: 0.24;
+  --hw-bar-opacity-hover: 0.46;
   --bar-label: oklch(0.99 0.002 250);
   --shadow-hairline: 0 0 0 1px var(--line);
   --shadow-btn: 0 0 0 1px var(--line-strong), 0 0 4px 0 oklch(0 0 0 / 0.04);

@@ -302,13 +302,6 @@ export function viaText(row: Pick<NodeRow, "via">): string | null {
   return row.via.length ? `via ${row.via.join(" → ")}` : null;
 }
 
-/** Bytes as GiB, one decimal under 10 G: "12G", "7.5G"; "—" unread. */
-export function gibText(bytes: number | null): string {
-  if (bytes === null) return "—";
-  const gib = bytes / 1024 ** 3;
-  return gib < 10 ? `${gib.toFixed(1)}G` : `${Math.round(gib)}G`;
-}
-
 /** The cores as a row says them: "16", or "16 (10 allowed)" under a cgroup limit. */
 export function coresText(row: Pick<NodeRow, "cores" | "cpu_limit">): string {
   if (row.cores === null) return "—";
