@@ -1,0 +1,10 @@
+[Unit]
+Description=Spawn: periodic systemic auto-GC every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

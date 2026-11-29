@@ -32,6 +32,7 @@ main, changes nothing live until that commit is gated and deployed.
 | `spawn-deploy-on-landing` (`.timer`) | `deploy/on-landing.sh` from the controller (#54): deploys what the fleet landed on the Spawn source, `deploy.sh --main` from its own checkout of main, once the store holds a gate-accepted landing of it, after a quiet spell (at the latest a max wait), never while the source is held, a deploy is pending or running, or the nightly is red (below) | oneshot, a minute after the last tick |
 | `spawn-upgrade-watchdog` (`.timer`) | `ops/upgrade-watchdog.sh` (installed alongside `ops/self-upgrade.sh` outside `current/`): independent external rollback watchdog (`deploy/upgrade-watchdog.sh`), transitions `status` to `superseded` if an external deploy replaces managed symlinks, otherwise monitors `upgrade-state.json` during an active post-upgrade window, probes units (`ActiveState=active`, `SubState=running`, `NRestarts==0`) and control-plane HTTP endpoints without invoking `bin/spawn`, atomically flips `current -> previous` at `--failure-threshold` (`3` by default), and debounces once `status` leaves `active` | oneshot, every 30 s after completion |
 | `spawn-maintenance` (`.timer`) | `scripts/maintenance.sh` from the controller: the gate's leftover scratch (`$TMPDIR/spawn-gate.XXXXXX` whose gate is gone, by the pid, start time and boot the gate recorded in it; never a running gate's, whatever its age), deploy.sh's dumps in the backups directory beyond the newest 5, and a VACUUM (ANALYZE) of the test databases' own catalogs, the fleet's and the gates' shared spawn_test (`scripts/vacuum-catalogs.sh`, P21: refused on the live database's port or name, left alone while another session is connected, drops no schema; `--url-var SPAWN_TEST_DATABASE_URL --full`, a dry run unless `--apply`, is the one-time rewrite that gives a leak's room back, run by hand at a quiet moment, never on the timer); nothing Spawn did not create ([docs/storage.md](../../docs/storage.md#disk-room)) | oneshot, hourly |
+| `spawn-gc` (`.timer`) | `spawn gc --apply --json`: periodic 3-layer systemic auto-GC running under the owner role via `~/.local/share/spawn-rsi/spawn.env` (isolated from `spawn-serve`'s restricted logins, ordered `After=spawn-loop.service`), bounded-sweeping stale Bridge shards, expired `spawn_agent_queue` leases (emitting standard `agent.queue_updated` / `lease_expired` ledger events via `spawn_agent_queue_expire_leases`), terminal operational rows past retention, `spawn_node_sweep()`, immutable `releases/` & `web-extracted/` beyond `--keep-releases` (detaching doomed trees to `.gc-trash-*` under sub-millisecond `self-upgrade.lock` flock and unlinking after release), and orphan `node-artifacts/` & `node-results/` ([docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | oneshot, every 15 min (`OnCalendar=*:0/15`, `Persistent=true`, +60 s jitter) |
 | `spawn-session-backup` (`.timer`), `spawn-session-backup-drill` (`.timer`) | `deploy/session-backup.sh`: every account's Claude Code sessions (`~/.claude/projects`, `history.jsonl`, `file-history`) copied as a version (a reflink copy, its manifest and its file and dir counts), thinned to one version per day after 48 h but never a version that holds a file no later one holds (both units run `thin --dry-run`: print-only); daily, a restore of the newest into scratch, checked file by file. **System** units, run as root, installed by hand (below, "Session backups") | oneshot, every 15 min; the drill daily at 05:30 |
 
 `spawn-loop` uses `KillMode=process` so a restart keeps the agents' Herdr
@@ -305,6 +306,20 @@ journalctl --user -u spawn-maintenance -n 20
 Settings, in `spawn.env`: `SPAWN_MAINTENANCE_KEEP_DUMPS` (5),
 `SPAWN_MAINTENANCE_SCRATCH_AGE_MIN` (1440: only for a scratch that holds no
 record of its gate, and never under `SPAWN_GATE_WALL_CLOCK_MINUTES`).
+
+- `spawn-gc.timer` (installed alongside `spawn-gc.service`): runs
+  `spawn gc --apply --json` every 15 minutes (`OnBootSec=5min`,
+  `RandomizedDelaySec=60s`, `Persistent=true`, `Nice=19`,
+  `IOSchedulingClass=idle`, `MemoryMax=128M`) under the owner role via
+  `~/.local/share/spawn-rsi/spawn.env` (isolated from `spawn-serve`'s
+  restricted `spawn_reader`/`spawn_human` logins). Preview with
+  `spawn gc --json` before enabling:
+
+```sh
+cp deploy/systemd/spawn-gc.service deploy/systemd/spawn-gc.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now spawn-gc.timer
+```
 
 - `spawn-nightly@spawn.timer` (gate v2 step 5a, sync/design-nightly-min.md),
   installed by hand. It takes every host scenario slot as the run holding

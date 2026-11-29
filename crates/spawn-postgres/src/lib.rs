@@ -251,6 +251,7 @@ mod experience;
 mod features;
 mod fleet;
 mod gateway;
+pub mod gc;
 mod grading;
 mod host;
 mod missions;
@@ -278,6 +279,7 @@ pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanResume, HumanTask, HumanWrite, MAX_MASTER_KEY_BYTES,
     MasterMessageMode,
 };
+pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome};
 pub use grading::RoutedTask;
 pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,

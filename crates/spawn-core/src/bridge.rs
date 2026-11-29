@@ -3909,6 +3909,7 @@ impl Bridge {
             return Ok(false);
         }
         active.follow.end_tried_at = Some(now);
+        let runner_already_gone = self.runner_is_gone(active);
         // The runner first, gone with everything it started: what the engine
         // writes as it dies is in the checkpoint below. A kill still waiting
         // for its processes leaves the end pending (no failure): the next
@@ -3924,23 +3925,25 @@ impl Bridge {
         }
         active.follow.kill_failed_at = None;
         active.follow.end_error = None;
-        let committed = self.checkpoint(
-            agent_id,
-            session,
-            active,
-            CheckpointReason::ExecutionEnded,
-            None,
-            report,
-        )?;
-        if !committed && discard {
-            report.warnings.push(format!(
-                "{session}: final checkpoint failed; discarded: unmounting {} with what it \
-                 did not commit",
-                active.workspace
-            ));
-        } else if !committed {
-            let error = report.warnings.last().cloned().unwrap_or_default();
-            return self.end_failed(agent_id, session, active, (true, error), report);
+        if !self.skip_absent_workspace_checkpoint(session, active, runner_already_gone, report) {
+            let committed = self.checkpoint(
+                agent_id,
+                session,
+                active,
+                CheckpointReason::ExecutionEnded,
+                None,
+                report,
+            )?;
+            if !committed && discard {
+                report.warnings.push(format!(
+                    "{session}: final checkpoint failed; discarded: unmounting {} with what it \
+                     did not commit",
+                    active.workspace
+                ));
+            } else if !committed {
+                let error = report.warnings.last().cloned().unwrap_or_default();
+                return self.end_failed(agent_id, session, active, (true, error), report);
+            }
         }
         // The transcript is whole now, and a container's copy goes next.
         // A copy that fails is made on a later pass ([`Self::archive_ended`]).
@@ -3961,6 +3964,42 @@ impl Bridge {
             (cause, exit_code, signal),
             report,
         )
+    }
+
+    /// Whether `active`'s runner is already reported gone.
+    fn runner_is_gone(&self, active: &Active) -> bool {
+        match self.runners.as_ref() {
+            Some(runners) => matches!(runners.get(&active.terminal()), None | Some(Runner::Gone)),
+            None => matches!(
+                self.terminals.runner(&active.terminal(), &active.workspace),
+                Ok(Runner::Gone)
+            ),
+        }
+    }
+
+    /// Skip final checkpoint when the runner is already gone and the workspace directory does not exist on this host.
+    fn skip_absent_workspace_checkpoint(
+        &self,
+        session: &SessionId,
+        active: &mut Active,
+        runner_already_gone: bool,
+        report: &mut TickReport,
+    ) -> bool {
+        if !runner_already_gone || self.workspaces.is_mounted(&active.workspace) {
+            return false;
+        }
+        report.warnings.push(format!(
+            "{session}: runner is gone and workspace {} is absent on this host; ending \
+             execution without final checkpoint",
+            active.workspace
+        ));
+        let suffix = "workspace absent on this host (skipped final checkpoint)";
+        active.follow.evidence = Some(match active.follow.evidence.take() {
+            Some(prev) if !prev.contains(suffix) => format!("{prev}; {suffix}"),
+            Some(prev) => prev,
+            None => suffix.to_string(),
+        });
+        true
     }
 
     /// The last of an end, from its recorded `execution.unmounting` (the
@@ -17757,6 +17796,66 @@ mod tests {
                     && key.is_none()
             }),
             "TuiSnapshot witness must promote Permission in follow_screen without a fake hs key: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn gone_runner_with_absent_foreign_workspace_ends_without_stalling() {
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+        let host = store.clone();
+        let mut config = BridgeConfig::new("gc-foreign-bridge");
+        config.recover_worker_leases = false;
+        let agent = AgentId::new("agent_foreign_1").expect("agent");
+        let session = SessionId::new("session_foreign_1").expect("session");
+        let execution = ExecutionId::new("exec_foreign_1").expect("execution");
+        let foreign_ws = WorkspaceId::new("agent_foreign_1:/workspaces/agent_foreign_1")
+            .expect("foreign workspace");
+
+        store
+            .append(crate::event::NewEvent {
+                agent_id: agent.clone(),
+                session_id: session.clone(),
+                execution_id: Some(execution.clone()),
+                source: Source::Bridge,
+                source_event_id: Some(format!("{execution}:started")),
+                kind: EventKind::ExecutionStarted {
+                    engine: ENGINE.to_string(),
+                    workspace: foreign_ws.clone(),
+                    command_id: CommandId(1),
+                    fork: None,
+                    model: crate::event::ModelProfile::Default,
+                    transcript_from: None,
+                    launch: None,
+                },
+            })
+            .expect("append execution.started");
+
+        let mut bridge = Bridge::new(store.clone(), store.clone(), store.clone(), host, config)
+            .with_clock(clock);
+
+        assert!(!store.is_mounted(&foreign_ws));
+        let tick = bridge.tick().expect("single bridge tick");
+        assert!(!bridge.ends_pending(), "end must finish without stalling");
+
+        let kinds: Vec<EventKind> = records(&store).into_iter().map(|r| r.event.kind).collect();
+        assert!(
+            !kinds
+                .iter()
+                .any(|k| matches!(k, EventKind::ExecutionEndStalled { .. })),
+            "must not emit execution.end_stalled for gone runner with absent workspace: {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| matches!(
+                k,
+                EventKind::ExecutionEnded {
+                    cause: crate::event::EndCause::Lost,
+                    evidence: Some(ev),
+                    ..
+                } if ev.contains("workspace absent on this host")
+            )),
+            "expected immediate execution.ended (Lost) with absent workspace evidence, got: {kinds:?}, warnings: {:?}",
+            tick.warnings
         );
     }
 }
