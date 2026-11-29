@@ -2,22 +2,30 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  ChevronRight,
   GitBranch,
   Network,
   OctagonAlert,
   RotateCcw,
 } from "lucide-react";
+import { useMemo } from "react";
 
-import type { FeatureMission } from "../../features";
-import { STATE_INFO, objectiveName } from "../../features";
+import type { Feature, FeatureLocale, FeatureMission } from "../../features";
+import {
+  STATE_INFO,
+  featureSummary,
+  featureTitle,
+  objectiveName,
+  stateLabel,
+} from "../../features";
 import type {
   ActiveSpineModel,
   ActiveSpineNode,
-  DependencyEdgeKind,
   SpineDependencyNode,
   SpineWorkSignal,
 } from "../../featuresGraph";
-import { Card, FOCUS_RING, cx } from "../ui";
+import { spineLinkText, spineWorkSignalText } from "../../featuresGraph";
+import { Card, FOCUS_RING, cx, tr, useLocale } from "../ui";
 
 export interface ActiveSpineViewProps {
   mission: FeatureMission;
@@ -29,77 +37,75 @@ export interface ActiveSpineViewProps {
   onInspectInMindMap: (featureId: string) => void;
 }
 
-const MODE_META: Record<
-  ActiveSpineModel["kind"],
-  { label: string; badgeClass: string; subtitle: string }
-> = {
-  empty: {
-    label: "Empty",
-    badgeClass: "bg-muted text-muted-foreground",
-    subtitle: "No capabilities defined in this mission.",
-  },
-  focused: {
-    label: "Focused",
-    badgeClass: "bg-info-tint text-info",
-    subtitle: "Centered on selected capability with upstream prerequisites and downstream unlocks.",
-  },
-  active_work: {
-    label: "Active Spine",
-    badgeClass: "bg-info-tint text-info",
-    subtitle: "Server-derived non-live / in-flight capabilities ordered by urgency and fan-out.",
-  },
-  all_live: {
-    label: "All Live",
-    badgeClass: "bg-ok-tint text-success",
-    subtitle: "Every capability in this mission is live; click any item to trace dependencies.",
-  },
-};
-
-function workSignalView(signal: SpineWorkSignal): { text: string; toneClass: string } {
-  switch (signal.kind) {
-    case "blocked":
+function modeMeta(
+  kind: ActiveSpineModel["kind"],
+  locale: FeatureLocale,
+): { label: string; badgeClass: string; subtitle: string } {
+  switch (kind) {
+    case "empty":
       return {
-        text: `blocked (${signal.blockerKind})${signal.reason ? `: ${signal.reason}` : ""}`,
-        toneClass: "bg-fail-tint text-destructive",
+        label: tr(locale, "暂无能力", "Empty"),
+        badgeClass: "bg-muted text-muted-foreground",
+        subtitle: tr(locale, "该任务尚未定义任何能力。", "No capabilities defined in this mission."),
       };
-    case "active_owner":
+    case "focused":
       return {
-        text: `${signal.agentId ?? "owner"}${signal.taskId !== null ? ` · task #${signal.taskId}` : ""} (${signal.taskState})`,
-        toneClass: "bg-info-tint text-info",
+        label: tr(locale, "聚焦视图", "Focused"),
+        badgeClass: "bg-info-tint text-info",
+        subtitle: tr(
+          locale,
+          "围绕你选中的能力，展示它需要的前置与它解锁的下游。",
+          "Centered on the capability you picked: what it needs and what it unlocks.",
+        ),
       };
-    case "active_tasks":
+    case "active_work":
       return {
-        text: `${signal.activeTaskCount} active task${signal.activeTaskCount === 1 ? "" : "s"}${signal.taskId !== null ? ` · #${signal.taskId}` : ""}${signal.agentId ? ` (${signal.agentId})` : ""}`,
-        toneClass: "bg-info-tint text-info",
+        label: tr(locale, "活跃主心骨", "Active spine"),
+        badgeClass: "bg-info-tint text-info",
+        subtitle: tr(
+          locale,
+          "尚未上线、正在推进的核心能力，按紧急度与影响面排序。",
+          "Capabilities not live yet and in flight, ordered by urgency and fan-out.",
+        ),
       };
-    case "recent_owner":
+    case "all_live":
       return {
-        text: `last: ${signal.agentId ?? "agent"}${signal.taskId !== null ? ` · #${signal.taskId}` : ""} (${signal.taskState})`,
-        toneClass: "bg-muted text-muted-foreground",
-      };
-    case "unowned":
-      return {
-        text: "unowned · no task in flight",
-        toneClass: "bg-wait-tint text-warning",
-      };
-    case "idle":
-      return {
-        text: "idle",
-        toneClass: "bg-muted text-muted-foreground",
+        label: tr(locale, "全部已上线", "All live"),
+        badgeClass: "bg-ok-tint text-success",
+        subtitle: tr(
+          locale,
+          "本任务的能力已全部上线；点击任意卡片追踪它的依赖。",
+          "Every capability is live; click any card to trace its dependencies.",
+        ),
       };
   }
 }
 
-function edgeLabel(kind: DependencyEdgeKind): string {
-  switch (kind) {
-    case "depends_on":
-      return "depends on";
-    case "blocked_by":
-      return "blocks spine";
-    case "blocks":
-      return "blocked by spine";
-    case "required_by":
-      return "unlocks";
+function signalTone(signal: SpineWorkSignal): string {
+  switch (signal.kind) {
+    case "blocked":
+      return "bg-fail-tint text-destructive";
+    case "active_owner":
+    case "active_tasks":
+      return "bg-info-tint text-info";
+    case "unowned":
+      return "bg-wait-tint text-warning";
+    case "recent_owner":
+    case "idle":
+      return "bg-muted text-muted-foreground";
+  }
+}
+
+function roleLabel(role: ActiveSpineNode["role"], locale: FeatureLocale): string {
+  switch (role) {
+    case "focused":
+      return tr(locale, "聚焦", "focused");
+    case "in_flight":
+      return tr(locale, "推进中", "in flight");
+    case "live_reference":
+      return tr(locale, "已上线", "live");
+    case "non_live":
+      return tr(locale, "待推进", "planned");
   }
 }
 
@@ -114,36 +120,54 @@ export function ActiveSpineView({
   onOpenSession,
   onInspectInMindMap,
 }: ActiveSpineViewProps) {
-  const meta = MODE_META[model.kind];
+  const { locale } = useLocale();
+  const meta = modeMeta(model.kind, locale);
+  const featuresById = useMemo(
+    () => new Map(mission.features.map((feature) => [feature.id, feature])),
+    [mission.features],
+  );
 
   return (
     <div className="flex flex-col gap-3 xl:min-h-0 xl:min-w-0 xl:flex-1">
-      <Card className="shrink-0 border border-surface-border px-3.5 py-2">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <div className="flex min-w-0 items-center gap-2">
+      <Card className="shrink-0 border border-surface-border px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <div className="flex min-w-0 flex-1 basis-full flex-wrap items-center gap-x-2 gap-y-1 sm:basis-[320px]">
             <GitBranch size={14} className="shrink-0 text-info" />
             <span
               className={cx(
-                "rounded-chip px-2 py-px text-micro font-semibold",
+                "shrink-0 rounded-chip px-2 py-px text-caption font-semibold",
                 meta.badgeClass,
               )}
             >
               {meta.label}
             </span>
-            <p className="truncate text-caption text-muted-foreground">{meta.subtitle}</p>
+            <p className="min-w-0 flex-1 basis-[240px] text-caption text-muted-foreground">
+              {meta.subtitle}
+            </p>
           </div>
-          <div className="ml-auto flex flex-wrap items-center gap-2 text-micro">
+          <div className="flex flex-wrap items-center gap-2 text-micro">
             <span className="tnum rounded-chip bg-muted px-2 py-px text-muted-foreground">
-              {model.summary.upstreamCount} upstream · {model.summary.spineCount} spine ·{" "}
-              {model.summary.downstreamCount} downstream
+              {tr(
+                locale,
+                `上游 ${model.summary.upstreamCount} · 主心骨 ${model.summary.spineCount} · 下游 ${model.summary.downstreamCount}`,
+                `${model.summary.upstreamCount} upstream · ${model.summary.spineCount} spine · ${model.summary.downstreamCount} downstream`,
+              )}
             </span>
             {model.summary.cycleGuardedEdges > 0 && (
               <span
-                title="Graph traversal pruned cyclic back-edges while preserving reachable dependencies"
+                title={tr(
+                  locale,
+                  "遍历时剪除了循环回边，可达依赖保持完整",
+                  "Graph traversal pruned cyclic back-edges while preserving reachable dependencies",
+                )}
                 className="tnum inline-flex items-center gap-1 rounded-chip bg-wait-tint px-2 py-px text-warning"
               >
                 <OctagonAlert size={11} />
-                {model.summary.cycleGuardedEdges} cycle guarded
+                {tr(
+                  locale,
+                  `已拦截 ${model.summary.cycleGuardedEdges} 条循环`,
+                  `${model.summary.cycleGuardedEdges} cycle guarded`,
+                )}
               </span>
             )}
             {model.kind === "focused" && (
@@ -151,27 +175,37 @@ export function ActiveSpineView({
                 type="button"
                 onClick={onResetFocus}
                 className={cx(
-                  "inline-flex items-center gap-1 rounded-chip bg-surface-selected px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover",
+                  "inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 text-caption font-medium text-info hover:bg-surface-hover",
                   FOCUS_RING,
                 )}
               >
                 <RotateCcw size={11} />
-                Reset focus
+                {tr(locale, "返回全局主心骨", "Back to the global spine")}
               </button>
             )}
           </div>
         </div>
+        <ReadingGuide locale={locale} />
       </Card>
 
       <div className="grid grid-cols-1 gap-3 xl:min-h-0 xl:flex-1 xl:grid-cols-3 xl:grid-rows-[minmax(0,1fr)]">
         {/* Left Column: Upstream */}
         <ColumnShell
-          ariaLabel="前依赖 (Upstream)"
+          ariaLabel={tr(locale, "上游前置依赖", "Upstream prerequisites")}
           icon={<ArrowLeft size={14} className="text-info" />}
-          title="前依赖 · Upstream"
+          step="①"
+          title={tr(locale, "上游前置依赖", "Upstream prerequisites")}
           count={model.upstream.length}
-          meta={`${model.summary.directUpstreamCount} direct`}
-          emptyMessage="No upstream dependencies for the active spine."
+          meta={tr(
+            locale,
+            `直接 ${model.summary.directUpstreamCount}`,
+            `${model.summary.directUpstreamCount} direct`,
+          )}
+          emptyMessage={tr(
+            locale,
+            "主心骨没有需要先具备的前置能力。",
+            "The spine has no upstream prerequisites.",
+          )}
           highlighted={false}
         >
           {model.upstream.map((item) => (
@@ -179,6 +213,8 @@ export function ActiveSpineView({
               key={item.feature.id}
               missionId={mission.id}
               item={item}
+              featuresById={featuresById}
+              locale={locale}
               selected={selectedNodeId === item.feature.id}
               onSelect={() => onSelectFeature(item.feature.id)}
               onOpenSession={onOpenSession}
@@ -188,12 +224,21 @@ export function ActiveSpineView({
 
         {/* Center Column: Active Spine */}
         <ColumnShell
-          ariaLabel="当前主心骨 (Active Spine)"
+          ariaLabel={tr(locale, "核心主心骨", "Active spine")}
           icon={<GitBranch size={14} className="text-info" />}
-          title="当前主心骨 · Active Spine"
+          step="②"
+          title={tr(locale, "核心主心骨", "Active spine")}
           count={model.spine.length}
-          meta={`${model.summary.liveCount}/${model.summary.totalFeatures} live`}
-          emptyMessage="No active spine capabilities in this mission."
+          meta={tr(
+            locale,
+            `已上线 ${model.summary.liveCount}/${model.summary.totalFeatures}`,
+            `${model.summary.liveCount}/${model.summary.totalFeatures} live`,
+          )}
+          emptyMessage={tr(
+            locale,
+            "当前任务没有正在推进的主心骨能力。",
+            "No active spine capabilities in this mission.",
+          )}
           highlighted
         >
           {model.spine.map((item) => (
@@ -201,6 +246,7 @@ export function ActiveSpineView({
               key={item.feature.id}
               missionId={mission.id}
               item={item}
+              locale={locale}
               selected={selectedNodeId === item.feature.id}
               onSelect={() => onSelectFeature(item.feature.id)}
               onOpenSession={onOpenSession}
@@ -211,12 +257,21 @@ export function ActiveSpineView({
 
         {/* Right Column: Downstream Unlocked */}
         <ColumnShell
-          ariaLabel="后依赖 (Downstream Unlocked)"
+          ariaLabel={tr(locale, "解锁的下游能力", "Downstream unlocks")}
           icon={<ArrowRight size={14} className="text-success" />}
-          title="后依赖 · Downstream Unlocked"
+          step="③"
+          title={tr(locale, "解锁的下游能力", "Downstream unlocks")}
           count={model.downstream.length}
-          meta={`${model.summary.directDownstreamCount} direct`}
-          emptyMessage="No downstream capabilities depend on or await the active spine."
+          meta={tr(
+            locale,
+            `直接 ${model.summary.directDownstreamCount}`,
+            `${model.summary.directDownstreamCount} direct`,
+          )}
+          emptyMessage={tr(
+            locale,
+            "暂时没有下游能力在等待主心骨完成。",
+            "No downstream capabilities depend on or await the spine.",
+          )}
           highlighted={false}
         >
           {model.downstream.map((item) => (
@@ -224,6 +279,8 @@ export function ActiveSpineView({
               key={item.feature.id}
               missionId={mission.id}
               item={item}
+              featuresById={featuresById}
+              locale={locale}
               selected={selectedNodeId === item.feature.id}
               onSelect={() => onSelectFeature(item.feature.id)}
               onOpenSession={onOpenSession}
@@ -235,9 +292,59 @@ export function ActiveSpineView({
   );
 }
 
+/** The three columns read left to right as one sentence. */
+function ReadingGuide({ locale }: { locale: FeatureLocale }) {
+  const steps = [
+    {
+      n: "①",
+      title: tr(locale, "上游前置", "Upstream"),
+      hint: tr(locale, "需先具备的基础", "what must exist first"),
+      tone: "text-info",
+    },
+    {
+      n: "②",
+      title: tr(locale, "当前主心骨", "Active spine"),
+      hint: tr(locale, "正在推进 / 聚焦的核心", "the core in flight or in focus"),
+      tone: "text-foreground",
+    },
+    {
+      n: "③",
+      title: tr(locale, "下游解锁", "Downstream"),
+      hint: tr(locale, "完成后打通的能力", "what it unlocks when done"),
+      tone: "text-success",
+    },
+  ];
+  return (
+    <ol
+      aria-label={tr(locale, "阅读顺序", "How to read")}
+      data-spine-reading-guide="true"
+      className="mt-2 flex flex-col gap-1 border-t border-surface-border pt-2 text-caption sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-1.5"
+    >
+      {steps.map((step, index) => (
+        <li key={step.n} className="flex min-w-0 items-center gap-1.5">
+          {index > 0 && (
+            <ChevronRight
+              size={13}
+              aria-hidden="true"
+              className="hidden shrink-0 text-faint-foreground sm:block"
+            />
+          )}
+          <span className={cx("font-semibold", step.tone)}>
+            {step.n} {step.title}
+          </span>
+          <span className="text-muted-foreground">
+            {tr(locale, `（${step.hint}）`, `(${step.hint})`)}
+          </span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 function ColumnShell({
   ariaLabel,
   icon,
+  step,
   title,
   count,
   meta,
@@ -247,6 +354,7 @@ function ColumnShell({
 }: {
   ariaLabel: string;
   icon: React.ReactNode;
+  step: string;
   title: string;
   count: number;
   meta: string;
@@ -269,7 +377,10 @@ function ColumnShell({
         )}
       >
         {icon}
-        <h2 className="min-w-0 truncate text-label font-semibold text-foreground">{title}</h2>
+        <h2 className="min-w-0 truncate text-label font-semibold text-foreground">
+          <span className="mr-1 text-muted-foreground">{step}</span>
+          {title}
+        </h2>
         <span className="tnum ml-auto shrink-0 text-micro text-muted-foreground">{meta}</span>
         <span
           className={cx(
@@ -293,9 +404,80 @@ function ColumnShell({
   );
 }
 
+function StateBadge({ feature, locale }: { feature: Feature; locale: FeatureLocale }) {
+  const info = STATE_INFO[feature.state];
+  return (
+    <span
+      className={cx(
+        "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+        info.badge,
+      )}
+    >
+      <span className={cx("size-1.5 rounded-full", info.dot)} />
+      {stateLabel(feature.state, locale)}
+    </span>
+  );
+}
+
+function CardTitle({
+  feature,
+  locale,
+  weight,
+}: {
+  feature: Feature;
+  locale: FeatureLocale;
+  weight: "font-semibold" | "font-medium";
+}) {
+  const title = featureTitle(feature, locale);
+  const summary = featureSummary(feature, locale);
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-0.5">
+      <h3
+        className={cx("text-body leading-snug text-foreground", weight)}
+        title={title === feature.title ? feature.id : `${feature.title}\n${feature.id}`}
+      >
+        {title}
+      </h3>
+      {summary && (
+        <p className="line-clamp-2 w-full text-caption text-muted-foreground">{summary}</p>
+      )}
+      <p
+        className="truncate font-mono text-[10px] leading-tight text-faint-foreground"
+        title={feature.id}
+      >
+        {feature.id}
+      </p>
+    </div>
+  );
+}
+
+function SessionButton({
+  sessionId,
+  locale,
+  onOpenSession,
+}: {
+  sessionId: string;
+  locale: FeatureLocale;
+  onOpenSession: (sessionId: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpenSession(sessionId)}
+      className={cx(
+        "inline-flex shrink-0 items-center gap-0.5 rounded-chip bg-surface-selected px-1.5 py-px text-micro text-info hover:underline",
+        FOCUS_RING,
+      )}
+    >
+      {tr(locale, "会话", "session")} <ArrowUpRight size={10} />
+    </button>
+  );
+}
+
 function SpineCard({
   missionId,
   item,
+  locale,
   selected,
   onSelect,
   onOpenSession,
@@ -303,22 +485,19 @@ function SpineCard({
 }: {
   missionId: number;
   item: ActiveSpineNode;
+  locale: FeatureLocale;
   selected: boolean;
   onSelect: () => void;
   onOpenSession: (sessionId: string) => void;
   onInspectInMindMap: (featureId: string) => void;
 }) {
   const { feature } = item;
-  const stateInfo = STATE_INFO[feature.state];
-  const signal = workSignalView(item.workSignal);
 
   return (
     <article
       className={cx(
-        "flex w-full flex-col gap-1.5 rounded-control border p-3 transition-colors",
-        selected
-          ? "border-info bg-surface-selected"
-          : "border-surface-border bg-surface",
+        "flex w-full flex-col gap-2 rounded-control border p-3 transition-colors",
+        selected ? "border-info bg-surface-selected" : "border-surface-border bg-surface",
       )}
     >
       <button
@@ -331,62 +510,41 @@ function SpineCard({
         )}
       >
         <div className="flex w-full flex-wrap items-center gap-1.5">
-          <span
-            className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
-              stateInfo.badge,
-            )}
-          >
-            <span className={cx("size-1.5 rounded-full", stateInfo.dot)} />
-            {stateInfo.label}
-          </span>
+          <StateBadge feature={feature} locale={locale} />
           <span className="rounded-chip bg-info-tint px-1.5 py-px text-micro font-medium text-info">
-            {item.role === "focused"
-              ? "focused"
-              : item.role === "in_flight"
-                ? "in flight"
-                : item.role === "live_reference"
-                  ? "live"
-                  : "planned"}
+            {roleLabel(item.role, locale)}
           </span>
           {feature.objectives.length > 0 && (
             <span className="tnum font-mono text-micro text-faint-foreground">
               {objectiveName(missionId, feature.objectives[0])}
             </span>
           )}
-          <span className="tnum ml-auto text-micro text-faint-foreground">
+          <span
+            className="tnum ml-auto text-micro text-faint-foreground"
+            title={tr(
+              locale,
+              `直接上游 ${item.directUpstreamCount} 项 · 直接下游 ${item.directDownstreamCount} 项`,
+              `${item.directUpstreamCount} direct upstream · ${item.directDownstreamCount} direct downstream`,
+            )}
+          >
             ← {item.directUpstreamCount} · {item.directDownstreamCount} →
           </span>
         </div>
-
-        <div className="w-full">
-          <h3 className="text-label font-semibold text-foreground">{feature.title}</h3>
-          <p className="truncate font-mono text-micro text-faint-foreground">{feature.id}</p>
-        </div>
-
-        {feature.summary && (
-          <p className="line-clamp-2 w-full text-caption text-muted-foreground">{feature.summary}</p>
-        )}
+        <CardTitle feature={feature} locale={locale} weight="font-semibold" />
       </button>
 
-      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-        <span className={cx("max-w-full truncate rounded-chip px-1.5 py-px text-micro", signal.toneClass)}>
-          {signal.text}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span
+          className={cx(
+            "max-w-full truncate rounded-chip px-1.5 py-px text-micro",
+            signalTone(item.workSignal),
+          )}
+        >
+          {spineWorkSignalText(item.workSignal, locale)}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {item.sessionId && (
-            <button
-              type="button"
-              onClick={() => {
-                if (item.sessionId) onOpenSession(item.sessionId);
-              }}
-              className={cx(
-                "inline-flex items-center gap-0.5 rounded-chip bg-surface-selected px-1.5 py-px text-micro text-info hover:underline",
-                FOCUS_RING,
-              )}
-            >
-              session <ArrowUpRight size={10} />
-            </button>
+            <SessionButton sessionId={item.sessionId} locale={locale} onOpenSession={onOpenSession} />
           )}
           <button
             type="button"
@@ -396,7 +554,7 @@ function SpineCard({
               FOCUS_RING,
             )}
           >
-            <Network size={10} /> map
+            <Network size={10} /> {tr(locale, "导图查看", "map")}
           </button>
         </div>
       </div>
@@ -407,27 +565,27 @@ function SpineCard({
 function DependencyCard({
   missionId,
   item,
+  featuresById,
+  locale,
   selected,
   onSelect,
   onOpenSession,
 }: {
   missionId: number;
   item: SpineDependencyNode;
+  featuresById: ReadonlyMap<string, Feature>;
+  locale: FeatureLocale;
   selected: boolean;
   onSelect: () => void;
   onOpenSession: (sessionId: string) => void;
 }) {
   const { feature } = item;
-  const stateInfo = STATE_INFO[feature.state];
-  const signal = workSignalView(item.workSignal);
 
   return (
     <article
       className={cx(
-        "flex w-full flex-col gap-1.5 rounded-control border p-2.5 transition-colors",
-        selected
-          ? "border-info bg-surface-selected"
-          : "border-surface-border bg-surface",
+        "flex w-full flex-col gap-2 rounded-control border p-2.5 transition-colors",
+        selected ? "border-info bg-surface-selected" : "border-surface-border bg-surface",
       )}
     >
       <button
@@ -440,15 +598,7 @@ function DependencyCard({
         )}
       >
         <div className="flex w-full flex-wrap items-center gap-1.5">
-          <span
-            className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
-              stateInfo.badge,
-            )}
-          >
-            <span className={cx("size-1.5 rounded-full", stateInfo.dot)} />
-            {stateInfo.label}
-          </span>
+          <StateBadge feature={feature} locale={locale} />
           <span
             className={cx(
               "tnum rounded-chip px-1.5 py-px text-micro",
@@ -457,7 +607,9 @@ function DependencyCard({
                 : "bg-muted text-muted-foreground",
             )}
           >
-            {item.proximity === "direct" ? "direct" : `hop ${item.depth}`}
+            {item.proximity === "direct"
+              ? tr(locale, "直接依赖", "direct")
+              : tr(locale, `间接 ${item.depth} 跳`, `${item.depth} hops away`)}
           </span>
           {feature.objectives.length > 0 && (
             <span className="tnum ml-auto font-mono text-micro text-faint-foreground">
@@ -466,43 +618,42 @@ function DependencyCard({
           )}
         </div>
 
-        <div className="w-full">
-          <h3 className="text-label font-medium text-foreground">{feature.title}</h3>
-          <p className="truncate font-mono text-micro text-faint-foreground">{feature.id}</p>
-        </div>
+        <CardTitle feature={feature} locale={locale} weight="font-medium" />
 
         {item.links.length > 0 && (
-          <div className="flex w-full flex-wrap gap-1">
-            {item.links.slice(0, 3).map((link) => (
-              <span
-                key={`${link.viaFeatureId}:${link.edgeKind}`}
-                title={link.label ?? undefined}
-                className="truncate rounded-chip bg-muted px-1.5 py-px font-mono text-micro text-muted-foreground"
-              >
-                {edgeLabel(link.edgeKind)} · {link.viaFeatureId}
-              </span>
-            ))}
+          <div className="flex w-full min-w-0 flex-wrap gap-1">
+            {item.links.slice(0, 3).map((link) => {
+              const words = spineLinkText(link, featuresById, locale);
+              return (
+                <span
+                  key={`${link.viaFeatureId}:${link.edgeKind}`}
+                  title={words.title}
+                  data-spine-link="true"
+                  className="max-w-full truncate rounded-chip bg-muted px-1.5 py-px text-micro text-muted-foreground"
+                >
+                  <span className="font-medium text-foreground">{words.relation}</span>
+                  {" · "}
+                  {words.target}
+                </span>
+              );
+            })}
           </div>
         )}
       </button>
 
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className={cx("max-w-full truncate rounded-chip px-1.5 py-px text-micro", signal.toneClass)}>
-          {signal.text}
+        <span
+          className={cx(
+            "max-w-full truncate rounded-chip px-1.5 py-px text-micro",
+            signalTone(item.workSignal),
+          )}
+        >
+          {spineWorkSignalText(item.workSignal, locale)}
         </span>
         {item.sessionId && (
-          <button
-            type="button"
-            onClick={() => {
-              if (item.sessionId) onOpenSession(item.sessionId);
-            }}
-            className={cx(
-              "ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1 text-micro text-info hover:underline",
-              FOCUS_RING,
-            )}
-          >
-            session <ArrowUpRight size={10} />
-          </button>
+          <span className="ml-auto">
+            <SessionButton sessionId={item.sessionId} locale={locale} onOpenSession={onOpenSession} />
+          </span>
         )}
       </div>
     </article>

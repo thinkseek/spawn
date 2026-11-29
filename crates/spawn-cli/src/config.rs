@@ -224,6 +224,275 @@ pub(crate) fn feature_registry_override() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolve an alternate local `rsi/backlog` directory for Spawn-repo missions
+/// when a migrated mission row stores a stale host backlog path.
+pub(crate) fn spawn_backlog_fallback() -> Option<PathBuf> {
+    spawn_backlog_fallback_with(env_value, Path::is_dir)
+}
+
+fn spawn_backlog_fallback_with<F, E>(env: F, is_dir: E) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&Path) -> bool,
+{
+    let non_empty_abs = |name: &str| {
+        env(name).and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty() && Path::new(trimmed).is_absolute())
+                .then(|| PathBuf::from(trimmed))
+        })
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(backlog) = non_empty_abs("SPAWN_FEATURE_BACKLOG") {
+        candidates.push(backlog);
+    }
+    if let Some(feature_root) = non_empty_abs("SPAWN_FEATURE_ROOT") {
+        candidates.push(feature_root.join("rsi").join("backlog"));
+    }
+    if let Some(rsi_dir) = non_empty_abs("SPAWN_RSI_DIR") {
+        candidates.push(
+            rsi_dir
+                .join("controllers")
+                .join("spawn")
+                .join("rsi")
+                .join("backlog"),
+        );
+    }
+    if let Some(live) = non_empty_abs("SPAWN_LIVE") {
+        candidates.push(
+            live.join("controllers")
+                .join("spawn")
+                .join("rsi")
+                .join("backlog"),
+        );
+    }
+    if let Some(registry) = non_empty_abs("SPAWN_FEATURE_REGISTRY") {
+        let is_docs_layout = registry.file_name().and_then(|s| s.to_str()) == Some("registry.json")
+            && registry
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                == Some("feature-map")
+            && registry
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                == Some("docs");
+        if is_docs_layout {
+            if let Some(repo_root) = registry
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+            {
+                candidates.push(repo_root.join("rsi").join("backlog"));
+            }
+        } else {
+            for ancestor in registry.ancestors().skip(1).take(3) {
+                candidates.push(ancestor.join("rsi").join("backlog"));
+            }
+        }
+    }
+    if let Some(home) = non_empty_abs("HOME") {
+        candidates.push(home.join(".local/share/spawn-rsi/controllers/spawn/rsi/backlog"));
+    }
+    candidates.into_iter().find(|candidate| is_dir(candidate))
+}
+
+/// Persistent Chinese translation cache file for `#/features` (`GET /api/features`).
+///
+/// Precedence: `SPAWN_FEATURE_TRANSLATE_CACHE` ->
+/// `$XDG_CACHE_HOME/spawn/feature-map-zh-cache.json` ->
+/// `$HOME/.cache/spawn/feature-map-zh-cache.json`.
+pub(crate) fn feature_translate_cache_path() -> Option<PathBuf> {
+    feature_translate_cache_path_with(env_value)
+}
+
+fn feature_translate_cache_path_with<F>(env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(explicit) = non_empty_env(&env, "SPAWN_FEATURE_TRANSLATE_CACHE") {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(xdg) = non_empty_env(&env, "XDG_CACHE_HOME") {
+        return Some(
+            PathBuf::from(xdg)
+                .join("spawn")
+                .join("feature-map-zh-cache.json"),
+        );
+    }
+    non_empty_env(&env, "HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".cache")
+            .join("spawn")
+            .join("feature-map-zh-cache.json")
+    })
+}
+
+/// Wire protocol spoken by the background feature-map translation endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureTranslateProtocol {
+    /// OpenAI `/chat/completions` compatible JSON shape.
+    OpenAiChat,
+    /// Anthropic `/v1/messages` compatible JSON shape.
+    AnthropicMessages,
+}
+
+/// Resolved small-model endpoint configuration read cleanly at the config boundary.
+#[derive(Clone)]
+pub(crate) struct FeatureTranslateLlmConfig {
+    pub(crate) url: String,
+    pub(crate) model: String,
+    pub(crate) api_key: Option<SecretString>,
+    pub(crate) protocol: FeatureTranslateProtocol,
+}
+
+impl std::fmt::Debug for FeatureTranslateLlmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeatureTranslateLlmConfig")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("api_key_set", &self.api_key.is_some())
+            .field("protocol", &self.protocol)
+            .finish()
+    }
+}
+
+fn is_truthy_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_disabled_url(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "off" | "none" | "disabled" | "0" | "false"
+        )
+}
+
+/// Resolve small-model endpoint configuration for non-blocking feature-map translation.
+pub(crate) fn feature_translate_llm_config() -> Option<FeatureTranslateLlmConfig> {
+    if env_value("SPAWN_FEATURE_TRANSLATE_DISABLED").is_some_and(|v| is_truthy_flag(&v)) {
+        return None;
+    }
+    let deepseek_cred = credential_secret("deepseek.api-key").ok().flatten();
+    feature_translate_llm_config_with(env_value, deepseek_cred)
+}
+
+fn feature_translate_llm_config_with<F>(
+    env: F,
+    deepseek_cred: Option<SecretString>,
+) -> Option<FeatureTranslateLlmConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if env("SPAWN_FEATURE_TRANSLATE_DISABLED").is_some_and(|v| is_truthy_flag(&v)) {
+        return None;
+    }
+    let non_empty_secret = |name: &str| {
+        env(name).and_then(|v| {
+            let t = v.trim();
+            (!t.is_empty()).then(|| SecretString::new(t))
+        })
+    };
+    let explicit_model = non_empty_env(&env, "SPAWN_FEATURE_TRANSLATE_MODEL");
+
+    if let Some(url) = non_empty_env(&env, "SPAWN_FEATURE_TRANSLATE_URL") {
+        let protocol = match non_empty_env(&env, "SPAWN_FEATURE_TRANSLATE_PROTOCOL")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("anthropic") => FeatureTranslateProtocol::AnthropicMessages,
+            Some("openai") => FeatureTranslateProtocol::OpenAiChat,
+            _ if url.contains("/messages") => FeatureTranslateProtocol::AnthropicMessages,
+            _ => FeatureTranslateProtocol::OpenAiChat,
+        };
+        let default_model = match protocol {
+            FeatureTranslateProtocol::AnthropicMessages => "claude-haiku-4-5-20251001",
+            FeatureTranslateProtocol::OpenAiChat => "deepseek-chat",
+        };
+        return Some(FeatureTranslateLlmConfig {
+            url,
+            model: explicit_model.unwrap_or_else(|| default_model.to_string()),
+            api_key: non_empty_secret("SPAWN_FEATURE_TRANSLATE_API_KEY"),
+            protocol,
+        });
+    }
+
+    if let Some(api_key) = deepseek_cred.or_else(|| non_empty_secret("DEEPSEEK_API_KEY")) {
+        let base = non_empty_env(&env, "DEEPSEEK_BASE_URL")
+            .unwrap_or_else(|| "https://api.deepseek.com".to_string());
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/chat/completions")
+        };
+        return Some(FeatureTranslateLlmConfig {
+            url,
+            model: explicit_model.unwrap_or_else(|| "deepseek-chat".to_string()),
+            api_key: Some(api_key),
+            protocol: FeatureTranslateProtocol::OpenAiChat,
+        });
+    }
+
+    if let Some(api_key) = non_empty_secret("OPENAI_API_KEY") {
+        let base = non_empty_env(&env, "OPENAI_BASE_URL")
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/chat/completions")
+        };
+        return Some(FeatureTranslateLlmConfig {
+            url,
+            model: explicit_model.unwrap_or_else(|| "gpt-4o-mini".to_string()),
+            api_key: Some(api_key),
+            protocol: FeatureTranslateProtocol::OpenAiChat,
+        });
+    }
+
+    if let Some(api_key) = non_empty_secret("ANTHROPIC_API_KEY") {
+        let base = non_empty_env(&env, "ANTHROPIC_BASE_URL")
+            .unwrap_or_else(|| "https://api.anthropic.com".to_string());
+        let trimmed = base.trim_end_matches('/');
+        let url = if trimmed.ends_with("/v1/messages") || trimmed.ends_with("/messages") {
+            trimmed.to_string()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/messages")
+        } else {
+            format!("{trimmed}/v1/messages")
+        };
+        return Some(FeatureTranslateLlmConfig {
+            url,
+            model: explicit_model.unwrap_or_else(|| "claude-haiku-4-5-20251001".to_string()),
+            api_key: Some(api_key),
+            protocol: FeatureTranslateProtocol::AnthropicMessages,
+        });
+    }
+
+    if let Some(relay) =
+        non_empty_env(&env, "SPAWN_MODEL_RELAY").filter(|value| !is_disabled_url(value))
+    {
+        let trimmed = relay.trim_end_matches('/');
+        return Some(FeatureTranslateLlmConfig {
+            url: format!("{trimmed}/v1/messages"),
+            model: explicit_model.unwrap_or_else(|| "deepseek-chat".to_string()),
+            api_key: non_empty_secret("SPAWN_FEATURE_TRANSLATE_API_KEY"),
+            protocol: FeatureTranslateProtocol::AnthropicMessages,
+        });
+    }
+
+    None
+}
+
 /// Resolve [`FeatureCoverageSource`] from the process environment boundary.
 pub(crate) fn feature_coverage_source() -> FeatureCoverageSource {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -1851,6 +2120,156 @@ mod workspace_tests {
             ))
         );
         assert_eq!(canonical_spawn_mission_repo_with(env(&[])), None);
+    }
+
+    #[test]
+    fn spawn_backlog_fallback_follows_precedence_and_rejects_relative() {
+        use super::spawn_backlog_fallback_with;
+        use std::collections::{HashMap, HashSet};
+
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let dirs = |items: &[&str]| {
+            let set: HashSet<PathBuf> = items.iter().map(PathBuf::from).collect();
+            move |path: &Path| set.contains(path)
+        };
+
+        assert_eq!(
+            spawn_backlog_fallback_with(
+                env(&[
+                    ("SPAWN_FEATURE_BACKLOG", " /srv/custom/backlog "),
+                    ("SPAWN_FEATURE_ROOT", "/srv/root"),
+                ]),
+                dirs(&["/srv/custom/backlog", "/srv/root/rsi/backlog"]),
+            ),
+            Some(PathBuf::from("/srv/custom/backlog"))
+        );
+        assert_eq!(
+            spawn_backlog_fallback_with(
+                env(&[
+                    ("SPAWN_FEATURE_BACKLOG", "/srv/missing"),
+                    ("SPAWN_FEATURE_ROOT", "/srv/root"),
+                    ("SPAWN_RSI_DIR", "/srv/rsi"),
+                ]),
+                dirs(&[
+                    "/srv/root/rsi/backlog",
+                    "/srv/rsi/controllers/spawn/rsi/backlog",
+                ]),
+            ),
+            Some(PathBuf::from("/srv/root/rsi/backlog"))
+        );
+        assert_eq!(
+            spawn_backlog_fallback_with(
+                env(&[("SPAWN_RSI_DIR", "/srv/rsi"), ("SPAWN_LIVE", "/srv/live"),]),
+                dirs(&[
+                    "/srv/rsi/controllers/spawn/rsi/backlog",
+                    "/srv/live/controllers/spawn/rsi/backlog",
+                ]),
+            ),
+            Some(PathBuf::from("/srv/rsi/controllers/spawn/rsi/backlog"))
+        );
+        assert_eq!(
+            spawn_backlog_fallback_with(
+                env(&[
+                    (
+                        "SPAWN_FEATURE_REGISTRY",
+                        "/srv/release/docs/feature-map/registry.json"
+                    ),
+                    ("HOME", "/home/u"),
+                ]),
+                dirs(&[
+                    "/srv/release/rsi/backlog",
+                    "/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog",
+                ]),
+            ),
+            Some(PathBuf::from("/srv/release/rsi/backlog"))
+        );
+        assert_eq!(
+            spawn_backlog_fallback_with(
+                env(&[
+                    ("SPAWN_FEATURE_BACKLOG", "relative/backlog"),
+                    ("SPAWN_FEATURE_ROOT", "relative/root"),
+                    ("HOME", "/home/u"),
+                ]),
+                dirs(&["/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog"]),
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/spawn-rsi/controllers/spawn/rsi/backlog"
+            ))
+        );
+        assert_eq!(
+            spawn_backlog_fallback_with(env(&[("HOME", "/home/u")]), dirs(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn feature_translate_config_follows_precedence_and_honors_disable_flag() {
+        use super::{
+            FeatureTranslateProtocol, SecretString, feature_translate_cache_path_with,
+            feature_translate_llm_config_with,
+        };
+        use std::collections::HashMap;
+
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+
+        assert_eq!(
+            feature_translate_cache_path_with(env(&[
+                ("SPAWN_FEATURE_TRANSLATE_CACHE", "/tmp/zh.json"),
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home/u"),
+            ])),
+            Some(PathBuf::from("/tmp/zh.json"))
+        );
+        assert_eq!(
+            feature_translate_cache_path_with(env(&[
+                ("XDG_CACHE_HOME", "/xdg"),
+                ("HOME", "/home/u"),
+            ])),
+            Some(PathBuf::from("/xdg/spawn/feature-map-zh-cache.json"))
+        );
+        assert_eq!(
+            feature_translate_cache_path_with(env(&[("HOME", "/home/u")])),
+            Some(PathBuf::from(
+                "/home/u/.cache/spawn/feature-map-zh-cache.json"
+            ))
+        );
+
+        let ds_cfg =
+            feature_translate_llm_config_with(env(&[("DEEPSEEK_API_KEY", "sk-test")]), None)
+                .expect("deepseek config");
+        assert_eq!(ds_cfg.url, "https://api.deepseek.com/chat/completions");
+        assert_eq!(ds_cfg.model, "deepseek-chat");
+        assert_eq!(ds_cfg.protocol, FeatureTranslateProtocol::OpenAiChat);
+
+        let cred_cfg = feature_translate_llm_config_with(
+            env(&[("OPENAI_API_KEY", "sk-openai")]),
+            Some(SecretString::new("sk-cred")),
+        )
+        .expect("cred takes priority");
+        assert_eq!(cred_cfg.url, "https://api.deepseek.com/chat/completions");
+
+        assert!(
+            feature_translate_llm_config_with(
+                env(&[
+                    ("SPAWN_FEATURE_TRANSLATE_DISABLED", "true"),
+                    ("DEEPSEEK_API_KEY", "sk-test"),
+                ]),
+                None,
+            )
+            .is_none()
+        );
     }
 
     #[test]

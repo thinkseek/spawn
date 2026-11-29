@@ -4,17 +4,28 @@ import {
   FileCode,
   Link2,
   Maximize2,
+  Minimize2,
   Minus,
   OctagonAlert,
   Plus,
   RotateCcw,
+  ScanSearch,
   Search,
   X,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { FeatureMission, RelationKind } from "../../features";
-import { RELATION_KINDS, STATE_INFO, STATES } from "../../features";
+import type { FeatureLocale, FeatureMission, RelationKind } from "../../features";
+import {
+  RELATION_KINDS,
+  STATE_INFO,
+  STATES,
+  featureKindLabel,
+  missionText,
+  relationLabel,
+  stateLabel,
+} from "../../features";
 import type {
   FeatureMindMapTree,
   FileIndex,
@@ -30,11 +41,12 @@ import {
   defaultExpandedIds,
   layoutMindMap,
   mindMapGraphIdentity,
+  mindMapNodeTitle,
   reconcileExpandedIds,
   shouldAutoFitOnInspectorToggle,
   shouldAutoFitOnRefresh,
 } from "../../featuresGraph";
-import { FOCUS_RING, chip, cx } from "../ui";
+import { FOCUS_RING, chip, cx, tr, useLocale } from "../ui";
 
 export interface FeatureMindMapProps {
   mission: FeatureMission;
@@ -47,6 +59,12 @@ export interface FeatureMindMapProps {
   onSelectNode: (nodeId: string | null) => void;
   /** Incrementing request token to center the canvas on `selectedNodeId`. */
   focusTrigger: number;
+  /** Whether the map fills the whole browser viewport. */
+  fullscreen: boolean;
+  onToggleFullscreen: () => void;
+  /** A floating layer over the canvas (the fullscreen inspector drawer): it
+   * covers the canvas without shrinking it. */
+  canvasOverlay?: ReactNode;
 }
 
 const MIN_ZOOM = 0.28;
@@ -65,7 +83,11 @@ export function FeatureMindMap({
   selectedNodeId,
   onSelectNode,
   focusTrigger,
+  fullscreen,
+  onToggleFullscreen,
+  canvasOverlay,
 }: FeatureMindMapProps) {
+  const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => defaultExpandedIds(tree));
   const [searchQuery, setSearchQuery] = useState("");
@@ -109,18 +131,6 @@ export function FeatureMindMap({
       return next === prev ? prev : next;
     });
   }, [graphIdentity, tree]);
-
-  // Refit gently when the inspector drawer opens/closes ONLY if the user has
-  // not manually zoomed or panned the canvas.
-  const inspectorOpen = selectedNodeId !== null;
-  const prevInspectorOpenRef = useRef(inspectorOpen);
-  useEffect(() => {
-    if (prevInspectorOpenRef.current === inspectorOpen) return;
-    prevInspectorOpenRef.current = inspectorOpen;
-    if (shouldAutoFitOnInspectorToggle(userTransformedRef.current)) {
-      setFitRequest((n) => n + 1);
-    }
-  }, [inspectorOpen]);
 
   // Whenever a node is selected (e.g., jumped to from Inspector), ensure all
   // ancestors are expanded so the target node is guaranteed visible.
@@ -170,6 +180,39 @@ export function FeatureMindMap({
   const handleFitClick = useCallback(() => {
     userTransformedRef.current = false;
     fitToView();
+  }, [fitToView]);
+
+  // Entering or leaving fullscreen is an explicit request to see the whole map.
+  const prevFullscreenRef = useRef(fullscreen);
+  useEffect(() => {
+    if (prevFullscreenRef.current === fullscreen) return;
+    prevFullscreenRef.current = fullscreen;
+    userTransformedRef.current = false;
+    setFitRequest((n) => n + 1);
+  }, [fullscreen]);
+
+  // The canvas changes size when the inspector opens or closes, the window
+  // resizes, or fullscreen toggles: refit (one frame later, once layout has
+  // settled) unless the user has zoomed or panned by hand.
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let raf = 0;
+    let last = { width: 0, height: 0 };
+    const observer = new ResizeObserver((entries) => {
+      const box = entries[0]?.contentRect;
+      if (!box) return;
+      if (Math.abs(box.width - last.width) < 1 && Math.abs(box.height - last.height) < 1) return;
+      last = { width: box.width, height: box.height };
+      if (!shouldAutoFitOnInspectorToggle(userTransformedRef.current)) return;
+      window.cancelAnimationFrame(raf);
+      raf = window.requestAnimationFrame(() => fitToView());
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(raf);
+    };
   }, [fitToView]);
 
   // Run auto-fit ONLY when `fitRequest` is explicitly incremented (initial
@@ -347,13 +390,24 @@ export function FeatureMindMap({
   );
 
   const matchCount = layout.matchedIds.size;
+  const toolButton =
+    "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground";
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col rounded-card border border-surface-border bg-surface shadow-card overflow-hidden">
+    <div
+      data-mindmap-root="true"
+      data-mindmap-fullscreen={fullscreen ? "true" : "false"}
+      className={cx(
+        "flex min-w-0 flex-1 flex-col overflow-hidden bg-surface",
+        fullscreen
+          ? "min-h-0"
+          : "min-h-min rounded-card border border-surface-border shadow-card",
+      )}
+    >
       {/* Top control bar */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-surface-border bg-page-canvas px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-page-canvas px-3 py-2">
         {/* Search */}
-        <div className="relative flex min-w-[200px] flex-1 max-w-xs items-center">
+        <div className="relative flex min-w-[200px] flex-1 basis-full items-center sm:basis-auto sm:max-w-xs">
           <Search
             size={13}
             className="pointer-events-none absolute left-2.5 text-faint-foreground"
@@ -362,8 +416,12 @@ export function FeatureMindMap({
             type="text"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            placeholder="Filter nodes, objectives, files, tags…"
-            aria-label="Filter mind map"
+            placeholder={tr(
+              locale,
+              "搜索能力、目标、文件、标签…",
+              "Filter nodes, objectives, files, tags…",
+            )}
+            aria-label={tr(locale, "筛选思维导图", "Filter mind map")}
             className={cx(
               "h-7 w-full rounded-control border border-surface-border bg-surface pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground",
               FOCUS_RING,
@@ -373,7 +431,7 @@ export function FeatureMindMap({
             <button
               type="button"
               onClick={() => setSearchQuery("")}
-              aria-label="Clear search"
+              aria-label={tr(locale, "清除搜索", "Clear search")}
               className="absolute right-1.5 grid size-5 place-items-center rounded text-faint-foreground hover:text-foreground"
             >
               <X size={12} />
@@ -382,23 +440,37 @@ export function FeatureMindMap({
         </div>
         {searchQuery.trim() !== "" && (
           <span className="tnum rounded-chip bg-info-tint px-2 py-0.5 text-micro font-medium text-info">
-            {matchCount} match{matchCount === 1 ? "" : "es"}
+            {tr(
+              locale,
+              `${matchCount} 个匹配`,
+              `${matchCount} match${matchCount === 1 ? "" : "es"}`,
+            )}
           </span>
         )}
 
+        {/* Tool row: one horizontally scrollable line on phones, wrapping on wider screens. */}
+        <div
+          data-mindmap-toolrow="true"
+          className="flex min-w-0 flex-1 basis-full flex-nowrap items-center gap-2 overflow-x-auto [scrollbar-width:none] sm:basis-auto sm:flex-wrap sm:overflow-visible"
+        >
         {/* Grouping selector (useful for flat/dense missions) */}
         {!tree.hasExplicitHierarchy && mission.features.length > 12 && (
-          <div className="flex items-center gap-1" role="group" aria-label="Branch grouping">
+          <div
+            className="flex shrink-0 items-center gap-1"
+            role="group"
+            aria-label={tr(locale, "分支分组方式", "Branch grouping")}
+          >
             {(
               [
-                ["auto", "Auto branches"],
-                ["state", "By state"],
+                ["auto", tr(locale, "自动分组", "Auto branches")],
+                ["state", tr(locale, "按状态分栏", "By state")],
               ] as const
             ).map(([mode, label]) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => onGroupingModeChange(mode)}
+                aria-pressed={groupingMode === mode}
                 className={cx(chip(groupingMode === mode), "h-7 px-2.5", FOCUS_RING)}
               >
                 {label}
@@ -408,36 +480,30 @@ export function FeatureMindMap({
         )}
 
         {/* Expand / collapse */}
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={handleExpandAll}
-            className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
+            className={cx(toolButton, FOCUS_RING)}
           >
-            Expand all
+            {tr(locale, "全部展开", "Expand all")}
           </button>
           <button
             type="button"
             onClick={handleCollapseToBranches}
-            className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
+            className={cx(toolButton, FOCUS_RING)}
           >
-            Collapse to branches
+            {tr(locale, "收起为分支", "Collapse to branches")}
           </button>
         </div>
 
         {/* Zoom controls */}
-        <div className="ml-auto flex items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
             type="button"
             onClick={() => zoomBy(1 / 1.2)}
-            title="Zoom out"
-            aria-label="Zoom out"
+            title={tr(locale, "缩小", "Zoom out")}
+            aria-label={tr(locale, "缩小", "Zoom out")}
             className={cx(
               "grid size-7 place-items-center rounded-control bg-surface text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
@@ -445,14 +511,17 @@ export function FeatureMindMap({
           >
             <Minus size={13} />
           </button>
-          <span className="tnum w-11 text-center text-micro text-muted-foreground">
+          <span
+            className="tnum w-11 text-center text-micro text-muted-foreground"
+            title={tr(locale, "当前缩放比例", "Current zoom")}
+          >
             {Math.round(transform.scale * 100)}%
           </span>
           <button
             type="button"
             onClick={() => zoomBy(1.2)}
-            title="Zoom in"
-            aria-label="Zoom in"
+            title={tr(locale, "放大", "Zoom in")}
+            aria-label={tr(locale, "放大", "Zoom in")}
             className={cx(
               "grid size-7 place-items-center rounded-control bg-surface text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
@@ -463,33 +532,50 @@ export function FeatureMindMap({
           <button
             type="button"
             onClick={handleFitClick}
-            title="Fit map to viewport"
-            className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
-              FOCUS_RING,
-            )}
+            title={tr(locale, "缩放到完整显示导图", "Fit map to viewport")}
+            className={cx(toolButton, FOCUS_RING)}
           >
-            <Maximize2 size={12} /> Fit
+            <ScanSearch size={12} /> {tr(locale, "自适应", "Fit")}
           </button>
           <button
             type="button"
             onClick={handleReset}
-            title="Reset zoom and pan"
+            title={tr(locale, "重置缩放与平移", "Reset zoom and pan")}
+            className={cx(toolButton, FOCUS_RING)}
+          >
+            <RotateCcw size={12} /> {tr(locale, "重置", "Reset")}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            aria-pressed={fullscreen}
+            data-mindmap-fullscreen-toggle="true"
+            title={
+              fullscreen
+                ? tr(locale, "退出全屏（Esc）", "Exit fullscreen (Esc)")
+                : tr(locale, "全屏查看导图", "View the map fullscreen")
+            }
             className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control bg-surface px-2 text-caption text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
+              toolButton,
+              fullscreen && "bg-info-tint text-info hover:text-info",
               FOCUS_RING,
             )}
           >
-            <RotateCcw size={12} /> Reset
+            {fullscreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            {fullscreen ? tr(locale, "退出全屏", "Exit fullscreen") : tr(locale, "全屏", "Fullscreen")}
           </button>
+        </div>
         </div>
       </div>
 
       {/* Relation-type filter & legend bar (shown when relations exist) */}
       {presentRelationKinds.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-surface-border bg-surface px-3 py-1.5">
-          <span className="inline-flex items-center gap-1 text-micro font-medium text-faint-foreground">
-            <Link2 size={11} /> Links:
+        <div
+          data-mindmap-relationbar="true"
+          className="flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-surface-border bg-surface px-3 py-1.5 [scrollbar-width:none] sm:flex-wrap sm:overflow-visible"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1 text-micro font-medium text-faint-foreground">
+            <Link2 size={11} /> {tr(locale, "关联边：", "Links:")}
           </span>
           {presentRelationKinds.map((kind) => {
             const meta = RELATION_META[kind];
@@ -502,7 +588,7 @@ export function FeatureMindMap({
                 onClick={() => toggleRelationKind(kind)}
                 aria-pressed={on}
                 className={cx(
-                  "inline-flex h-6 items-center gap-1.5 rounded-full px-2 text-micro transition-colors",
+                  "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2 text-micro transition-colors",
                   on
                     ? "bg-surface-selected font-medium text-foreground shadow-hairline"
                     : "bg-page-canvas text-faint-foreground hover:text-muted-foreground",
@@ -521,29 +607,40 @@ export function FeatureMindMap({
                     opacity={on ? 1 : 0.35}
                   />
                 </svg>
-                <span>{meta.label}</span>
+                <span>{relationLabel(kind, locale)}</span>
                 <span className="tnum text-faint-foreground">{count}</span>
               </button>
             );
           })}
           {layout.hiddenRelationCount > 0 && (
-            <span className="ml-auto text-micro text-faint-foreground">
-              {layout.hiddenRelationCount} link{layout.hiddenRelationCount === 1 ? "" : "s"} in
-              collapsed branches
+            <span className="ml-auto hidden shrink-0 text-micro text-faint-foreground sm:inline">
+              {tr(
+                locale,
+                `${layout.hiddenRelationCount} 条关联位于已收起的分支`,
+                `${layout.hiddenRelationCount} link${layout.hiddenRelationCount === 1 ? "" : "s"} in collapsed branches`,
+              )}
             </span>
           )}
         </div>
       )}
 
-      {/* Interactive pan/zoom canvas */}
+      {/* Interactive pan/zoom canvas, with an optional floating overlay beside it
+          (a sibling, so the overlay scrolls and receives clicks on its own). */}
+      <div
+        className={cx(
+          "relative flex min-w-0 flex-1",
+          fullscreen ? "min-h-0" : "min-h-[max(520px,62dvh)]",
+        )}
+      >
       <div
         ref={viewportRef}
+        data-mindmap-canvas="true"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
         className={cx(
-          "relative min-h-[460px] flex-1 overflow-hidden select-none bg-page-canvas",
+          "relative min-w-0 flex-1 overflow-hidden select-none bg-page-canvas",
           dragging ? "cursor-grabbing" : "cursor-grab",
         )}
         style={{
@@ -611,6 +708,7 @@ export function FeatureMindMap({
                   key={edge.id}
                   edge={edge}
                   activeFocusId={activeFocusId}
+                  locale={locale}
                 />
               ))}
             </g>
@@ -626,6 +724,8 @@ export function FeatureMindMap({
               hasFocus={activeFocusId !== null}
               fileIndex={fileIndex}
               relationIndex={relationIndex}
+              locale={locale}
+              missionHeading={missionText(mission, locale)}
               onSelect={() => onSelectNode(positioned.id)}
               onToggleExpand={() => toggleExpand(positioned.id)}
               onHoverChange={(hovering) =>
@@ -640,17 +740,28 @@ export function FeatureMindMap({
           {STATES.map((state) => (
             <span key={state} className="inline-flex items-center gap-1">
               <span className={cx("size-2 rounded-full", STATE_INFO[state].dot)} />
-              <span>{STATE_INFO[state].label}</span>
+              <span>{stateLabel(state, locale)}</span>
             </span>
           ))}
           <span className="text-faint-foreground">·</span>
           <span className="tnum">
-            {layout.totalVisibleFeatures}/{mission.features.length} visible
+            {tr(
+              locale,
+              `可见 ${layout.totalVisibleFeatures}/${mission.features.length}`,
+              `${layout.totalVisibleFeatures}/${mission.features.length} visible`,
+            )}
           </span>
           <span className="hidden text-faint-foreground sm:inline">
-            · Drag to pan · Scroll to zoom · Click node to inspect
+            ·{" "}
+            {tr(
+              locale,
+              "拖拽平移 · 滚轮缩放 · 点击节点查看详情",
+              "Drag to pan · Scroll to zoom · Click node to inspect",
+            )}
           </span>
         </div>
+      </div>
+      {canvasOverlay}
       </div>
     </div>
   );
@@ -659,16 +770,19 @@ export function FeatureMindMap({
 function RelationArc({
   edge,
   activeFocusId,
+  locale,
 }: {
   edge: MindMapRelationEdge;
   activeFocusId: string | null;
+  locale: FeatureLocale;
 }) {
   const meta = RELATION_META[edge.kind];
+  const kindLabel = relationLabel(edge.kind, locale);
   const connected =
     activeFocusId !== null &&
     (edge.sourceId === activeFocusId || edge.targetId === activeFocusId);
   const dimmed = activeFocusId !== null && !connected;
-  const labelText = edge.label ? `${meta.label}: ${edge.label}` : meta.label;
+  const labelText = edge.label ? `${kindLabel}: ${edge.label}` : kindLabel;
 
   return (
     <g opacity={dimmed ? 0.16 : connected ? 1 : 0.72}>
@@ -714,6 +828,8 @@ function MindMapNodeCard({
   hasFocus,
   fileIndex,
   relationIndex,
+  locale,
+  missionHeading,
   onSelect,
   onToggleExpand,
   onHoverChange,
@@ -724,6 +840,8 @@ function MindMapNodeCard({
   hasFocus: boolean;
   fileIndex: FileIndex;
   relationIndex: RelationIndex;
+  locale: FeatureLocale;
+  missionHeading: string;
   onSelect: () => void;
   onToggleExpand: () => void;
   onHoverChange: (hovering: boolean) => void;
@@ -741,6 +859,15 @@ function MindMapNodeCard({
     : 0;
 
   const dimmed = positioned.isDimmed || (hasFocus && !connected && !selected);
+  const displayTitle = mindMapNodeTitle(node, locale, missionHeading);
+  const hoverTitle =
+    feature && displayTitle !== feature.title
+      ? `${displayTitle}\n${feature.title}\n${feature.id}`
+      : feature
+        ? `${feature.title}\n${feature.id}`
+        : displayTitle === node.title
+          ? node.title
+          : `${displayTitle}\n${node.title}`;
 
   return (
     <div
@@ -785,17 +912,17 @@ function MindMapNodeCard({
                 )}
               >
                 <span className={cx("size-1.5 rounded-full", STATE_INFO[feature.state].dot)} />
-                {STATE_INFO[feature.state].label}
+                {stateLabel(feature.state, locale)}
               </span>
               {feature.kind !== "capability" && (
-                <span className="truncate font-mono text-micro text-faint-foreground">
-                  {feature.kind}
+                <span className="truncate text-micro text-faint-foreground" title={feature.kind}>
+                  {featureKindLabel(feature.kind, locale)}
                 </span>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1">
                 {feature.blocked && (
                   <span
-                    title="Blocked"
+                    title={tr(locale, "已阻塞", "Blocked")}
                     className="inline-flex items-center text-destructive"
                   >
                     <OctagonAlert size={11} />
@@ -803,10 +930,10 @@ function MindMapNodeCard({
                 )}
                 {feature.gaps.length > 0 && (
                   <span
-                    title={`${feature.gaps.length} gap(s)`}
+                    title={tr(locale, `${feature.gaps.length} 处缺口`, `${feature.gaps.length} gap(s)`)}
                     className="tnum rounded-chip bg-wait-tint px-1 text-micro text-warning"
                   >
-                    {feature.gaps.length}g
+                    {tr(locale, `缺口 ${feature.gaps.length}`, `${feature.gaps.length}g`)}
                   </span>
                 )}
               </span>
@@ -814,21 +941,25 @@ function MindMapNodeCard({
 
             <div
               className="truncate text-label font-semibold text-foreground"
-              title={feature.title}
+              title={hoverTitle}
             >
-              {feature.title}
+              {displayTitle}
             </div>
 
             <div className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
-              <span className="truncate font-mono">{feature.id}</span>
+              <span className="truncate font-mono text-[10px]" title={feature.id}>
+                {feature.id}
+              </span>
               <span className="ml-auto flex shrink-0 items-center gap-1.5">
                 {feature.objectives.length > 0 && (
-                  <span className="tnum">{feature.objectives.length} obj</span>
+                  <span className="tnum">
+                    {tr(locale, `目标 ${feature.objectives.length}`, `${feature.objectives.length} obj`)}
+                  </span>
                 )}
                 {relationCount > 0 && (
                   <span
                     className="tnum inline-flex items-center gap-0.5 text-info"
-                    title={`${relationCount} typed link(s)`}
+                    title={tr(locale, `${relationCount} 条关联`, `${relationCount} typed link(s)`)}
                   >
                     <Link2 size={10} />
                     {relationCount}
@@ -837,7 +968,7 @@ function MindMapNodeCard({
                 {sharedFileCount > 0 && (
                   <span
                     className="tnum inline-flex items-center gap-0.5 text-muted-foreground"
-                    title={`${sharedFileCount} shared file(s)`}
+                    title={tr(locale, `${sharedFileCount} 个共享文件`, `${sharedFileCount} shared file(s)`)}
                   >
                     <FileCode size={10} />
                     {sharedFileCount}
@@ -854,18 +985,20 @@ function MindMapNodeCard({
                   className={cx("size-2 shrink-0 rounded-full", STATE_INFO[node.clusterState].dot)}
                 />
               )}
-              <span className="truncate text-label font-semibold text-foreground" title={node.title}>
-                {node.title}
+              <span className="truncate text-label font-semibold text-foreground" title={hoverTitle}>
+                {displayTitle}
               </span>
             </div>
             <div className="flex items-center gap-2 text-micro text-muted-foreground">
-              <span className="tnum font-medium">{node.totalFeatures} cap</span>
+              <span className="tnum font-medium">
+                {tr(locale, `${node.totalFeatures} 项能力`, `${node.totalFeatures} cap`)}
+              </span>
               <span className="flex items-center gap-1.5">
                 {STATES.map((state) =>
                   node.stateCounts[state] > 0 ? (
                     <span
                       key={state}
-                      title={`${node.stateCounts[state]} ${STATE_INFO[state].label}`}
+                      title={`${node.stateCounts[state]} ${stateLabel(state, locale)}`}
                       className="tnum inline-flex items-center gap-0.5"
                     >
                       <span className={cx("size-1.5 rounded-full", STATE_INFO[state].dot)} />
@@ -890,13 +1023,21 @@ function MindMapNodeCard({
           aria-expanded={positioned.expanded}
           aria-label={
             positioned.expanded
-              ? `Collapse ${node.title}`
-              : `Expand ${node.title} (+${positioned.collapsedCount})`
+              ? tr(locale, `收起 ${displayTitle}`, `Collapse ${node.title}`)
+              : tr(
+                  locale,
+                  `展开 ${displayTitle}（+${positioned.collapsedCount}）`,
+                  `Expand ${node.title} (+${positioned.collapsedCount})`,
+                )
           }
           title={
             positioned.expanded
-              ? "Collapse branch"
-              : `Expand branch (+${positioned.collapsedCount} nodes)`
+              ? tr(locale, "收起分支", "Collapse branch")
+              : tr(
+                  locale,
+                  `展开分支（+${positioned.collapsedCount} 个节点）`,
+                  `Expand branch (+${positioned.collapsedCount} nodes)`,
+                )
           }
           className={cx(
             "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l border-surface-border bg-page-canvas/70 text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",

@@ -7,6 +7,7 @@
 
 import type {
   Feature,
+  FeatureLocale,
   FeatureMission,
   FeatureState,
   RelationKind,
@@ -910,7 +911,9 @@ export function searchMindMap(
     if (!matches && node.feature) {
       const f = node.feature;
       matches =
+        (f.title_zh?.toLowerCase().includes(query) ?? false) ||
         (f.summary?.toLowerCase().includes(query) ?? false) ||
+        (f.summary_zh?.toLowerCase().includes(query) ?? false) ||
         f.kind.toLowerCase().includes(query) ||
         f.state.toLowerCase().includes(query) ||
         f.tags.some((t) => t.toLowerCase().includes(query)) ||
@@ -1211,6 +1214,20 @@ export function shouldAutoFitOnRefresh(
  * skip once the user has manually zoomed or panned the viewport. */
 export function shouldAutoFitOnInspectorToggle(userTransformed: boolean): boolean {
   return !userTransformed;
+}
+
+/** What `Esc` does on the mind map: close the floating inspector first, then
+ * leave fullscreen. Another layer that already handled the key (a modal, a
+ * cleared search) wins, so the map never steals its `Esc`. */
+export type MindMapEscapeAction = "close_inspector" | "exit_fullscreen" | "none";
+
+export function mindMapEscapeAction(state: {
+  fullscreen: boolean;
+  inspectorOpen: boolean;
+  handledElsewhere: boolean;
+}): MindMapEscapeAction {
+  if (!state.fullscreen || state.handledElsewhere) return "none";
+  return state.inspectorOpen ? "close_inspector" : "exit_fullscreen";
 }
 
 export type SpineWorkSignal =
@@ -1810,3 +1827,108 @@ export function buildActiveSpineModel(
     summary,
   };
 }
+
+/** A dependency chip on an Active Spine card, in words a person can read: the
+ * relation from the card's capability to `viaFeatureId`, named by the via
+ * capability's localized title. `title` keeps the raw id for tooltips. */
+export function spineLinkText(
+  link: SpineDependencyLink,
+  featuresById: ReadonlyMap<string, Pick<Feature, "title" | "title_zh">>,
+  locale: FeatureLocale,
+): { relation: string; target: string; text: string; title: string } {
+  const relation = spineEdgeLabel(link.edgeKind, locale);
+  const via = featuresById.get(link.viaFeatureId);
+  const target = via
+    ? locale === "zh" && via.title_zh
+      ? via.title_zh
+      : via.title
+    : link.viaFeatureId;
+  const title = [
+    `${relation} · ${link.viaFeatureId}`,
+    via && target !== via.title ? via.title : null,
+    link.label,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return { relation, target, text: `${relation} · ${target}`, title };
+}
+
+/** The relation a card's capability holds to the spine capability it reaches
+ * through: upstream cards are prerequisites of (or block) it, downstream cards
+ * are unlocked (or blocked) by it. */
+export function spineEdgeLabel(kind: DependencyEdgeKind, locale: FeatureLocale): string {
+  switch (kind) {
+    case "depends_on":
+      return locale === "zh" ? "前置依赖" : "prerequisite of";
+    case "blocked_by":
+      return locale === "zh" ? "阻塞" : "blocks";
+    case "blocks":
+      return locale === "zh" ? "被其阻塞" : "blocked by";
+    case "required_by":
+      return locale === "zh" ? "解锁自" : "unlocked by";
+  }
+}
+
+/** A spine card's work signal in one localized line (tone stays in the view). */
+export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLocale): string {
+  const zh = locale === "zh";
+  const task = (id: number | null, prefix: string) =>
+    id === null ? "" : ` · ${prefix}${id}`;
+  switch (signal.kind) {
+    case "blocked":
+      return zh
+        ? `已阻塞（${signal.blockerKind}）${signal.reason ? `：${signal.reason}` : ""}`
+        : `blocked (${signal.blockerKind})${signal.reason ? `: ${signal.reason}` : ""}`;
+    case "active_owner":
+      return zh
+        ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${signal.taskState}）`
+        : `in progress · ${signal.agentId ?? "owner"}${task(signal.taskId, "task #")} (${signal.taskState})`;
+    case "active_tasks":
+      return zh
+        ? `在途任务 ${signal.activeTaskCount} 个${task(signal.taskId, "#")}${signal.agentId ? `（${signal.agentId}）` : ""}`
+        : `${signal.activeTaskCount} active task${signal.activeTaskCount === 1 ? "" : "s"}${task(signal.taskId, "#")}${signal.agentId ? ` (${signal.agentId})` : ""}`;
+    case "recent_owner":
+      return zh
+        ? `最近负责人：${signal.agentId ?? "智能体"}${task(signal.taskId, "#")}（${signal.taskState}）`
+        : `last owner: ${signal.agentId ?? "agent"}${task(signal.taskId, "#")} (${signal.taskState})`;
+    case "unowned":
+      return zh ? "待认领 · 暂无在途任务" : "unowned · no task in flight";
+    case "idle":
+      return zh ? "空闲" : "idle";
+  }
+}
+
+/** A mind-map node's display title in `locale`: a capability's localized
+ * title, the mission's localized heading, a state cluster's state, and the
+ * layout's own range / general-group labels in Chinese. Topic labels come from
+ * capability ids and stay as they are. */
+export function mindMapNodeTitle(
+  node: Pick<MindMapTreeNode, "nodeKind" | "title" | "feature" | "clusterState">,
+  locale: FeatureLocale,
+  missionHeading?: string,
+): string {
+  if (node.feature) {
+    return locale === "zh" && node.feature.title_zh ? node.feature.title_zh : node.feature.title;
+  }
+  if (node.nodeKind === "mission") {
+    const heading = firstLine(missionHeading ?? "");
+    return heading || node.title;
+  }
+  if (node.clusterState) {
+    return locale === "zh" ? STATE_ZH_LABEL[node.clusterState] : STATE_INFO[node.clusterState].label;
+  }
+  if (locale !== "zh") return node.title;
+  if (node.title === "General Capabilities") return "通用能力";
+  const range = /^Objectives? (.+)$/.exec(node.title);
+  if (range) return `目标 ${range[1]}`;
+  const group = /^Group (.+)$/.exec(node.title);
+  if (group) return `分组 ${group[1]}`;
+  return node.title;
+}
+
+const STATE_ZH_LABEL: Record<FeatureState, string> = {
+  planned: "规划中",
+  implemented: "已实现",
+  verified: "已验证",
+  live: "已上线",
+};
