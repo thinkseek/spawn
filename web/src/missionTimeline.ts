@@ -569,7 +569,8 @@ function shortAge(ms: number): string {
 export function laneTodayText(today: LaneToday, now: number): string {
   const parts: string[] = [];
   if (today.inFlight > 0) parts.push(`${today.inFlight} in flight`);
-  parts.push(today.landed > 0 ? `${today.landed} landed in 24 h` : "nothing landed in 24 h");
+  // Only what happened: an empty day says nothing.
+  if (today.landed > 0) parts.push(`${today.landed} landed in 24 h`);
   if (today.lastBack) {
     const back = today.lastBack;
     // Its first line, clipped: a gate's reason can run to a whole log.

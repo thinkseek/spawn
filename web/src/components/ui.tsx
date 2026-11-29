@@ -1,5 +1,5 @@
-import { ChevronRight, WifiOff, X } from "lucide-react";
-import { useEffect, useSyncExternalStore } from "react";
+import { WifiOff, X } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
 import { absoluteTitle, relativeTime } from "../format";
@@ -11,7 +11,6 @@ import {
   tr,
   type Locale,
 } from "../i18n";
-import { splitId } from "../ordering";
 
 export { tr, type Locale };
 
@@ -22,6 +21,16 @@ export function useLocale(): { locale: Locale; setLocale: (next: Locale) => void
     syncDocumentLocale(locale);
   }, [locale]);
   return { locale, setLocale };
+}
+
+/** Wall clock that re-renders its caller every `intervalMs`. */
+export function useNow(intervalMs = 1_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
 }
 
 /** Join class names, skipping falsy ones. */
@@ -100,14 +109,18 @@ export function Eyebrow({
 
 export function PageHeader({
   title,
+  repeatsNav = false,
   children,
 }: {
   title: ReactNode;
+  /** The title only repeats the page's nav label: below `md` the mobile
+   * header already says it, so it is not said twice. */
+  repeatsNav?: boolean;
   children?: ReactNode;
 }) {
   return (
     <header className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
-      <div className="flex min-w-0 items-center gap-2.5">{title}</div>
+      <div className={cx("min-w-0 items-center gap-2.5", repeatsNav ? "hidden md:flex" : "flex")}>{title}</div>
       <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">{children}</div>
     </header>
   );
@@ -356,63 +369,6 @@ export const FOCUS_RING =
 export const FOCUS_RING_INSET =
   "focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-/**
- * A long id truncated in the middle: the head loses its end to an
- * ellipsis, the distinguishing suffix stays (`agent_worker_…_96`). The
- * whole id is the tooltip.
- */
-export function MiddleId({
-  id,
-  className,
-  title = true,
-}: {
-  id: string;
-  className?: string;
-  title?: boolean;
-}) {
-  const { head, tail } = splitId(id);
-  return (
-    <span
-      className={cx("inline-flex min-w-0 max-w-full", className)}
-      title={title ? id : undefined}
-    >
-      <span className="min-w-0 truncate">{head}</span>
-      {tail && <span className="shrink-0">{tail}</span>}
-    </span>
-  );
-}
-
-/** What a row names first: the server's semantic label (one line that says
- * what the agent, task or item is doing, crates/spawn-cli/src/serve/labels.rs),
- * with the raw id under it, small and monospace, selectable whole: ids are
- * the keys of the CLI and of SQL. Without a label (an older server) the id
- * alone, as before. */
-export function LabeledId({
-  label,
-  id,
-  className,
-  clamp = 2,
-}: {
-  label: string | null;
-  id: string;
-  className?: string;
-  /** Lines the label may wrap to before it is cut. */
-  clamp?: 1 | 2;
-}) {
-  if (!label) return <MiddleId id={id} className={className} />;
-  return (
-    <span className="flex min-w-0 max-w-full flex-col">
-      <span
-        className={cx("min-w-0", clamp === 2 ? "line-clamp-2 break-words" : "truncate", className)}
-        title={label}
-      >
-        {label}
-      </span>
-      <MiddleId id={id} className="select-all font-mono text-micro font-normal text-faint-foreground" />
-    </span>
-  );
-}
-
 /** A relative time ("12m ago") that carries the absolute local time, and
  * UTC, in its tooltip. */
 export function Ago({
@@ -439,67 +395,4 @@ export function Ago({
 /** "12m" from "12m ago": a duration up to now. */
 export function sinceText(ms: number | null | undefined): string {
   return relativeTime(ms).replace(" ago", "");
-}
-
-/**
- * The header of a group in a list: its label and count, and, when it
- * folds, a button with aria-expanded.
- */
-export function GroupHeader({
-  label,
-  count,
-  expanded,
-  onToggle,
-  trailing,
-  className,
-}: {
-  label: ReactNode;
-  count: number;
-  /** Undefined for a group that does not fold. */
-  expanded?: boolean;
-  onToggle?: () => void;
-  trailing?: ReactNode;
-  className?: string;
-}) {
-  const body = (
-    <>
-      {onToggle && (
-        <ChevronRight
-          size={12}
-          aria-hidden="true"
-          className={cx(
-            "shrink-0 transition-transform duration-150 motion-reduce:transition-none",
-            expanded && "rotate-90",
-          )}
-        />
-      )}
-      <span>{label}</span>
-      <span className="tnum font-normal tracking-normal text-muted-foreground">{count}</span>
-    </>
-  );
-  return (
-    <div
-      className={cx(
-        "flex items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground",
-        className,
-      )}
-    >
-      {onToggle ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={onToggle}
-          className={cx(
-            "-mx-1 inline-flex items-center gap-1.5 rounded px-1 py-0.5 uppercase hover:text-foreground",
-            FOCUS_RING,
-          )}
-        >
-          {body}
-        </button>
-      ) : (
-        <span className="inline-flex items-center gap-1.5">{body}</span>
-      )}
-      {trailing && <span className="ml-auto normal-case tracking-normal">{trailing}</span>}
-    </div>
-  );
 }

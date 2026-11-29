@@ -83,23 +83,49 @@ export function spanWords(ms: number): string {
 
 /** The line under a delivered task's stepper at `now`: "last output 4m ago
  * (tool.completed) · 12 tool calls since delivery", or "no output in the
- * 31m since delivery"; in the warning tone once no engine output came for
- * [`QUIET_MS`] or more. */
-export function activityLine(activity: TaskActivity, now: number): { text: string; warning: boolean } {
-  const calls = `${activity.tool_calls} tool call${activity.tool_calls === 1 ? "" : "s"} since delivery`;
+ * 31m since delivery" (in Chinese for `zh`); in the warning tone once no
+ * engine output came for [`QUIET_MS`] or more. */
+export function activityLine(
+  activity: TaskActivity,
+  now: number,
+  locale: "zh" | "en" = "en",
+): { text: string; warning: boolean } {
+  const zh = locale === "zh";
+  const count = activity.tool_calls;
+  const calls = zh
+    ? `交付后 ${count} 次工具调用`
+    : `${count} tool call${count === 1 ? "" : "s"} since delivery`;
   if (activity.at_ms === null) {
     const since = now - activity.since_ms;
     return {
-      text: `no output in the ${spanWords(since)} since delivery`,
+      text: zh ? `交付后 ${spanWords(since)} 无输出` : `no output in the ${spanWords(since)} since delivery`,
       warning: since >= QUIET_MS,
     };
   }
   const quiet = now - activity.at_ms;
   const event = activity.event !== null ? ` (${activity.event})` : "";
   return {
-    text: `last output ${spanWords(quiet)} ago${event} · ${calls}`,
+    text: zh
+      ? `最近输出于 ${spanWords(quiet)} 前${event} · ${calls}`
+      : `last output ${spanWords(quiet)} ago${event} · ${calls}`,
     warning: quiet >= QUIET_MS,
   };
+}
+
+const LIVENESS_EN: Record<string, string> = {
+  实时推进: "Working",
+  "已下发·静默": "Delivered · quiet",
+  静默运行: "Quiet",
+  疑似停滞: "Possibly stalled",
+  待审核: "Awaiting review",
+  已结束: "Ended",
+  待下发: "Not yet delivered",
+};
+
+/** A liveness label in the reader's language (the labels are the Android
+ * model's Chinese words). */
+export function livenessLabel(view: Pick<TaskLivenessView, "label">, locale: "zh" | "en"): string {
+  return locale === "zh" ? view.label : (LIVENESS_EN[view.label] ?? view.label);
 }
 
 /** Classify a task's execution liveness at `now`, aligned with

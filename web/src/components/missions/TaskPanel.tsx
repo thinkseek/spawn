@@ -7,33 +7,37 @@ import { PHASE_LABEL } from "../../missionTimeline";
 import type { Lane, TaskBar } from "../../missionTimeline";
 import {
   formatTaskGrading,
+  isReviewable,
   stageStep,
   taskReviewCommands,
   type TaskReviewCommand,
 } from "../../missions";
 import { taskTitle } from "../../ordering";
 import { VerdictBadge } from "../rsi/Phase";
-import { FOCUS_RING, cx } from "../ui";
+import { FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import { taskLiveness } from "../../taskActivity";
 import { TaskText, useTaskTexts } from "./TaskTexts";
 import { AgentLink, Collapsible, TaskGradingDetails } from "./parts";
 import { TaskActivityLine } from "./TaskActivity";
+import { HaltGuardChips, TaskGateChecks, type HaltGuards } from "./TaskGate";
 import { PHASE_COLOR, verdictColor } from "./timelineStyle";
 
-const OUTCOME_LABEL: Record<TaskBar["outcome"], string> = {
-  landed: "landed",
-  accepted: "accepted",
-  cancelled: "cancelled",
-  aborted: "aborted (over budget)",
-  open: "in flight",
+const OUTCOME_LABEL: Record<TaskBar["outcome"], { zh: string; en: string; tone: string }> = {
+  landed: { zh: "已合入", en: "landed", tone: "bg-ok-tint text-success ring-success/25" },
+  accepted: { zh: "已接受", en: "accepted", tone: "bg-ok-tint text-success ring-success/25" },
+  cancelled: { zh: "已取消", en: "cancelled", tone: "bg-muted text-muted-foreground ring-surface-border" },
+  aborted: { zh: "已中止（超预算）", en: "aborted (over budget)", tone: "bg-fail-tint text-destructive ring-destructive/25" },
+  open: { zh: "进行中", en: "in flight", tone: "bg-info-tint text-info ring-info/25" },
 };
 
-/** The selected task: its brief, report, candidate, verdicts and every
- * record, as the cards show them, beside the timeline. */
+/** The selected task beside the timeline: what it came to, its stages and
+ * verdicts, then its texts; the rest (gate logs, grading, candidate, review
+ * commands) folds away until asked for. */
 export function TaskPanel({
   bar,
   lane,
   now,
+  guards,
   reduceMotion,
   onClose,
   onZoom,
@@ -41,23 +45,30 @@ export function TaskPanel({
   bar: TaskBar;
   lane: Lane;
   now: number;
+  /** Its mission's halt guards, for an objective mission. */
+  guards: HaltGuards | null;
   reduceMotion: boolean;
   onClose: () => void;
   onZoom: () => void;
 }) {
+  const { locale } = useLocale();
   const task = bar.task;
   const grading = formatTaskGrading(task);
-  const reviewCommands = taskReviewCommands(task.id);
+  const terminal = task.state === "landed" || task.state === "cancelled";
+  const reviewCommands = isReviewable(task) ? taskReviewCommands(task.id, locale) : [];
   // Opened, the task's texts are read in full (the board sends their first
   // lines).
   const texts = useTaskTexts(task, true);
   const lastVerdict = [...bar.verdicts].reverse().find((verdict) => verdict.by === "gated") ?? null;
   const reason = lastVerdict?.reason ?? task.last_gate?.reason ?? null;
   const total = (bar.end ?? now) - bar.start;
+  const outcome = OUTCOME_LABEL[bar.outcome];
+  const title = task.label ?? taskTitle(task, { missionName: lane.name });
+  const hasDetails = Boolean(task.candidate || task.metric || task.model === "cheap" || grading);
 
   return (
     <motion.aside
-      aria-label={`Task ${task.id ?? ""}`}
+      aria-label={tr(locale, `任务 ${task.id ?? ""}`, `Task ${task.id ?? ""}`)}
       initial={reduceMotion ? { opacity: 0 } : { opacity: 0, x: 16 }}
       animate={{ opacity: 1, x: 0 }}
       exit={reduceMotion ? { opacity: 0 } : { opacity: 0, x: 16 }}
@@ -69,95 +80,81 @@ export function TaskPanel({
           <div className="truncate text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
             {lane.name}
           </div>
-          {task.label && (
-            <h3
-              className="mt-1 line-clamp-2 text-title-sm font-semibold text-foreground"
-              title={task.label}
-            >
-              {task.label}
+          {title && (
+            <h3 className="mt-1 line-clamp-2 text-title-sm font-semibold text-foreground" title={title}>
+              {title}
             </h3>
           )}
-          <div
-            className={cx(
-              "flex items-center gap-2",
-              task.label
-                ? "mt-0.5 select-all font-mono text-micro text-faint-foreground"
-                : "mt-1 text-title-sm font-semibold text-foreground",
-            )}
-          >
-            Task #{task.id ?? "?"}
-            {task.objective !== null && (
-              <span className={cx(!task.label && "text-label font-normal text-muted-foreground")}>
-                objective {task.objective}
-              </span>
-            )}
-          </div>
-          {!task.label && taskTitle(task, { missionName: lane.name }) && (
-            <p className="mt-1 line-clamp-2 text-label text-foreground">
-              {taskTitle(task, { missionName: lane.name })}
-            </p>
-          )}
-          <div className="mt-1 flex min-w-0 items-center gap-2">
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-micro">
+            <span className="select-all font-mono text-faint-foreground">
+              T{task.id ?? "?"}
+              {task.objective !== null && ` · ${tr(locale, "目标", "objective")} ${task.objective}`}
+            </span>
             <AgentLink sessionId={task.session_id} agentId={task.agent_id} />
           </div>
-          <div className="mt-1">
-            <TaskActivityLine
-              activity={task.activity}
-              liveness={taskLiveness(task, Boolean(lane.mission.gate), now)}
-              now={now}
-            />
-          </div>
+          {!terminal && (
+            <div className="mt-1.5">
+              <TaskActivityLine
+                activity={task.activity}
+                liveness={taskLiveness(task, Boolean(lane.mission.gate), now)}
+                now={now}
+              />
+            </div>
+          )}
         </div>
         <button
           type="button"
           onClick={onZoom}
-          title="Zoom the axis to this task (Enter)"
-          aria-label="Zoom to task"
-          className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          title={tr(locale, "将时间轴缩放到此任务（Enter）", "Zoom the axis to this task (Enter)")}
+          aria-label={tr(locale, "缩放到任务", "Zoom to task")}
+          className={cx(
+            "grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            FOCUS_RING,
+          )}
         >
           <Crosshair size={14} />
         </button>
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close detail"
-          title="Close (Esc)"
-          className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+          aria-label={tr(locale, "关闭详情", "Close detail")}
+          title={tr(locale, "关闭（Esc）", "Close (Esc)")}
+          className={cx(
+            "grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            FOCUS_RING,
+          )}
         >
           <X size={15} />
         </button>
       </header>
 
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-5">
-        <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-label">
-          <Field label="Outcome">
-            <span className={cx(bar.outcome === "aborted" && "text-destructive")}>
-              {OUTCOME_LABEL[bar.outcome]}
-              {bar.stalled && <span className="text-warning"> · mission halted</span>}
-            </span>
-          </Field>
-          <Field label="Took">{formatDuration(total)}</Field>
-          <Field label="Assigned">{clockTime(bar.start)}</Field>
-          {bar.attempts > 1 && <Field label="Attempts">{bar.attempts}</Field>}
-          {task.candidate && (
-            <Field label="Candidate">
-              <span className="font-mono text-caption" title={task.candidate}>
-                {task.candidate.slice(0, 10)}
-              </span>
-            </Field>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-caption text-muted-foreground">
+          <span
+            className={cx(
+              "inline-flex h-5 items-center rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
+              outcome.tone,
+            )}
+          >
+            {tr(locale, outcome.zh, outcome.en)}
+            {bar.stalled && tr(locale, " · 任务已暂停", " · mission halted")}
+          </span>
+          <span className="tnum" title={tr(locale, "耗时", "Took")}>
+            {formatDuration(total)}
+          </span>
+          <span className="tnum" title={tr(locale, "分配于", "Assigned at")}>
+            {tr(locale, `分配于 ${clockTime(bar.start)}`, `assigned ${clockTime(bar.start)}`)}
+          </span>
+          {bar.attempts > 1 && (
+            <span className="tnum">{tr(locale, `第 ${bar.attempts} 轮`, `round ${bar.attempts}`)}</span>
           )}
-          {task.metric && (
-            <Field label="Metric">
-              <span className="font-mono text-caption">{task.metric}</span>
-            </Field>
-          )}
-          {task.model === "cheap" && <Field label="Model">cheap (DeepSeek)</Field>}
-          {grading && <TaskGradingDetails grading={grading} />}
-        </dl>
+        </div>
+
+        {!terminal && <HaltGuardChips guards={guards} />}
 
         {lastVerdict && (
           <section>
-            <Label>Last verdict</Label>
+            <Label>{tr(locale, "最近门禁结论", "Last verdict")}</Label>
             <div className="mt-1.5 flex items-center gap-2">
               <VerdictBadge verdict={lastVerdict.verdict} />
               <span className="tnum text-caption text-faint-foreground" title={clockTime(lastVerdict.at)}>
@@ -172,7 +169,7 @@ export function TaskPanel({
           <section className="rounded-md bg-wait-tint px-3 py-2">
             <div className="flex items-center gap-1.5 text-caption font-medium text-warning">
               <RotateCcw size={12} />
-              Review note
+              {tr(locale, "评审意见", "Review note")}
             </div>
             <TaskText
               what="note"
@@ -186,7 +183,7 @@ export function TaskPanel({
         )}
 
         <section>
-          <Label>Stages</Label>
+          <Label>{tr(locale, "阶段", "Stages")}</Label>
           <ol className="mt-1.5 space-y-0.5">
             {bar.segments.map((segment, index) => (
               <li key={index} className="flex items-center gap-2 text-label">
@@ -197,13 +194,15 @@ export function TaskPanel({
                 />
                 <span className="text-foreground">{PHASE_LABEL[segment.phase]}</span>
                 {bar.attempts > 1 && (
-                  <span className="text-caption text-faint-foreground">try {segment.attempt}</span>
+                  <span className="text-caption text-faint-foreground">
+                    {tr(locale, `第 ${segment.attempt} 轮`, `try ${segment.attempt}`)}
+                  </span>
                 )}
                 <span className="tnum ml-auto text-caption text-muted-foreground">
                   {clockTime(segment.start)}
                 </span>
                 <span className="tnum w-16 text-right text-caption text-foreground/80">
-                  {segment.end === null ? "now" : formatDuration(segment.end - segment.start)}
+                  {segment.end === null ? tr(locale, "至今", "now") : formatDuration(segment.end - segment.start)}
                 </span>
               </li>
             ))}
@@ -219,11 +218,12 @@ export function TaskPanel({
                   />
                   <span className="min-w-0 flex-1">
                     <span className="text-foreground">
-                      {verdict.by === "reviewed" ? "review" : "gate"} {verdict.verdict}
+                      {verdict.by === "reviewed" ? tr(locale, "评审", "review") : tr(locale, "门禁", "gate")}{" "}
+                      {verdict.verdict}
                     </span>
-                    {verdict.sentBack && <span className="text-warning"> · sent back</span>}
+                    {verdict.sentBack && <span className="text-warning">{tr(locale, " · 已退回", " · sent back")}</span>}
                     {verdict.verdict === "host_fault" && (
-                      <span className="text-info"> · the host's, not the work's</span>
+                      <span className="text-info">{tr(locale, " · 主机故障，非任务问题", " · the host's, not the work's")}</span>
                     )}
                     {verdict.reason && (
                       <span className="block truncate text-caption text-muted-foreground" title={verdict.reason}>
@@ -238,29 +238,51 @@ export function TaskPanel({
               ))}
             </ol>
           )}
-          {task.stages.length > 0 && (
-            <div className="mt-3">
-            <Collapsible label="Records">
-              <ol className="space-y-0.5 font-mono text-micro">
-                {task.stages.map((stage, index) => (
-                  <li key={index} className="flex gap-3">
-                    <span className="text-foreground/85">{stageStep(stage).label}</span>
-                    <span className="ml-auto text-faint-foreground">{clockTime(stage.at_ms)}</span>
-                    <span className="w-14 text-right text-muted-foreground">
-                      {stageDuration(stage.took_ms)}
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            </Collapsible>
-            </div>
-          )}
         </section>
 
-        <TaskReviewCliPanel commands={reviewCommands} />
+        {lane.mission.gate && task.id !== null && <TaskGateChecks task={task.id} settled={terminal} />}
+
+        {task.stages.length > 0 && (
+          <Collapsible label={tr(locale, "原始记录", "Records")}>
+            <ol className="space-y-0.5 font-mono text-micro">
+              {task.stages.map((stage, index) => (
+                <li key={index} className="flex gap-3">
+                  <span className="text-foreground/85">{stageStep(stage).label}</span>
+                  <span className="ml-auto text-faint-foreground">{clockTime(stage.at_ms)}</span>
+                  <span className="w-14 text-right text-muted-foreground">
+                    {stageDuration(stage.took_ms)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </Collapsible>
+        )}
+
+        {hasDetails && (
+          <Collapsible label={tr(locale, "候选与评级", "Candidate & grading")}>
+            <dl className="grid grid-cols-[6.5rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-label">
+              {task.candidate && (
+                <Field label={tr(locale, "候选提交", "Candidate")}>
+                  <span className="select-all font-mono text-caption" title={task.candidate}>
+                    {task.candidate.slice(0, 10)}
+                  </span>
+                </Field>
+              )}
+              {task.metric && (
+                <Field label={tr(locale, "指标", "Metric")}>
+                  <span className="font-mono text-caption">{task.metric}</span>
+                </Field>
+              )}
+              {task.model === "cheap" && <Field label={tr(locale, "模型", "Model")}>cheap (DeepSeek)</Field>}
+              {grading && <TaskGradingDetails grading={grading} />}
+            </dl>
+          </Collapsible>
+        )}
+
+        <TaskReviewCliPanel commands={reviewCommands} locale={locale} />
 
         {task.brief && (
-          <Collapsible label="Brief">
+          <Collapsible label={tr(locale, "任务说明", "Brief")}>
             <TaskText
               what="brief"
               excerpt={task.brief}
@@ -270,8 +292,8 @@ export function TaskPanel({
             />
           </Collapsible>
         )}
-        {task.report !== null || (task.report_bytes ?? 0) > 0 ? (
-          <Collapsible label="Report" defaultOpen>
+        {(task.report !== null || (task.report_bytes ?? 0) > 0) && (
+          <Collapsible label={tr(locale, "交付报告", "Report")} defaultOpen>
             <TaskText
               what="report"
               excerpt={task.report}
@@ -280,15 +302,15 @@ export function TaskPanel({
               read={texts}
             />
           </Collapsible>
-        ) : (
-          <p className="text-caption text-faint-foreground">No report yet.</p>
         )}
       </div>
     </motion.aside>
   );
 }
 
-function TaskReviewCliPanel({ commands }: { commands: readonly TaskReviewCommand[] }) {
+/** The review and dry-run land commands of a task still waiting to land
+ * ("Review & land CLI"); copied, never run by the page. */
+function TaskReviewCliPanel({ commands, locale }: { commands: readonly TaskReviewCommand[]; locale: Locale }) {
   const [feedback, setFeedback] = useState<{ command: string; state: "copied" | "failed" } | null>(
     null,
   );
@@ -328,7 +350,7 @@ function TaskReviewCliPanel({ commands }: { commands: readonly TaskReviewCommand
   };
 
   return (
-    <Collapsible label="Review & land CLI">
+    <Collapsible label={tr(locale, "审阅与合入命令", "Review & land CLI")}>
       <ul className="space-y-1.5">
         {commands.map((item) => {
           const state = feedback?.command === item.command ? feedback.state : null;
@@ -344,8 +366,8 @@ function TaskReviewCliPanel({ commands }: { commands: readonly TaskReviewCommand
                   onClick={() => copyCommand(item.command)}
                   title={
                     state === "failed"
-                      ? `Could not copy; select command: ${item.command}`
-                      : `Copy command: ${item.command}`
+                      ? tr(locale, `复制失败，请手动选择：${item.command}`, `Could not copy; select command: ${item.command}`)
+                      : tr(locale, `复制命令：${item.command}`, `Copy command: ${item.command}`)
                   }
                   aria-label={`Copy ${item.command}`}
                   className={cx(
@@ -359,11 +381,11 @@ function TaskReviewCliPanel({ commands }: { commands: readonly TaskReviewCommand
                     <Copy size={11} aria-hidden="true" />
                   )}
                   {state === "copied" ? (
-                    <span>Copied</span>
+                    <span>{tr(locale, "已复制", "Copied")}</span>
                   ) : state === "failed" ? (
-                    <span className="text-destructive">Not copied</span>
+                    <span className="text-destructive">{tr(locale, "未复制", "Not copied")}</span>
                   ) : (
-                    <span>Copy</span>
+                    <span>{tr(locale, "复制", "Copy")}</span>
                   )}
                 </button>
               </div>

@@ -3593,7 +3593,6 @@
         "web/src/components/fleet/MasterComposer.tsx",
         "web/src/components/hardware/HardwareView.tsx",
         "web/src/components/hardware/TelemetryChart.tsx",
-        "web/src/components/storage/StorageTreeView.tsx",
         "web/src/hardware.ts",
         "web/src/main.tsx",
         "web/src/master.ts",
@@ -3602,9 +3601,6 @@
         "web/src/pwa/icon.svg",
         "web/src/pwa/manifest.webmanifest",
         "web/src/pwa/sw.js",
-        "web/src/storageTree.test.mjs",
-        "web/src/storageTree.ts",
-        "web/src/storageTreeApi.ts",
         "web/src/stream.ts",
         "web/src/validated.ts",
         "web/test/agentRuntime.test.ts",
@@ -3718,7 +3714,7 @@
       "title": "Capability Status Feature Map (`/api/features`, `#/features`)",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82).",
+      "summary": "Evidence-derived four-state capability map (planned, implemented, verified, live) with provenance, gaps, blockers, and deploy anchor (PR #82); its Coverage tab (`#/features/coverage`) holds file coverage and dependency checks.",
       "files": [
         "crates/spawn-cli/src/serve/feature_map/answer.rs",
         "crates/spawn-cli/src/serve/feature_map/evidence.rs",
@@ -3832,7 +3828,7 @@
       "title": "Web Shell, Routing, Auth Token & Design System",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "React/Vite/Tailwind app shell, sidebar & mobile nav, design tokens, affectUI & reusable UI primitives, ETag fetch client, pnpm frozen install, and contrast verification.",
+      "summary": "React/Vite/Tailwind app shell, routing (seven listed views, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` among them), ETag fetch client, pnpm frozen install, and contrast verification.",
       "files": [
         "docs/view-architecture.md",
         "rsi/backlog/119.json",
@@ -4109,7 +4105,6 @@
         "web/src/components/fleet/FleetView.tsx",
         "web/src/components/fleet/InputBox.tsx",
         "web/src/components/fleet/bits.tsx",
-        "web/src/components/missions/HeldSources.tsx",
         "web/src/fleet.ts",
         "web/src/home.ts",
         "web/src/input.ts",
@@ -4161,16 +4156,15 @@
     },
     {
       "id": "cap-web-alerts-view",
-      "title": "Web Alerts View & Notice Folding UI",
+      "title": "Web Notice Folding",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Alerts dashboard view, open-alerts banner helpers, and notice folding client logic.",
+      "summary": "Notice folding client logic (`notices.ts`: current notices, source-main advances). The Alerts log page was retired (`#/alerts` redirects to Overview, whose Action Required card carries the open alerts that need the owner).",
       "files": [
         "rsi/backlog/080.json",
         "rsi/backlog/151.json",
         "rsi/scenarios/nightly/080.sh",
         "rsi/scenarios/nightly/151.sh",
-        "web/src/components/alerts/AlertsView.tsx",
         "web/src/notices.ts",
         "web/test/notices.test.ts"
       ],
@@ -4182,14 +4176,6 @@
         {
           "kind": "relates_to",
           "target": "cap-alerts-and-acks"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-session-trace-views"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-fleet-board"
         }
       ],
       "provenance": {
@@ -4334,20 +4320,22 @@
     },
     {
       "id": "cap-web-missions-view",
-      "title": "Web Missions Board, Timeline & Task Drawer",
+      "title": "Web Missions Timeline, Objectives & Task Panel",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Missions list/board, mission timeline, markdown task panel, held-source indicators, and worker task activity.",
+      "summary": "Missions page (`#/missions`, which absorbed the RSI page): one timeline of every mission with a task panel (halt-guard chips and on-demand gate checks with their logs), the mission in focus with its Info, Resume and source-hold actions, its objectives and metric trends from `/api/objectives`, a residents drawer, and worker task activity.",
       "files": [
         "rsi/backlog/066.json",
         "rsi/backlog/211.json",
         "rsi/scenarios/nightly/066.sh",
         "rsi/scenarios/nightly/211.sh",
-        "web/src/components/missions/HeldSources.tsx",
         "web/src/components/missions/Markdown.tsx",
+        "web/src/components/missions/MissionActions.tsx",
         "web/src/components/missions/MissionTimeline.tsx",
         "web/src/components/missions/MissionsView.tsx",
+        "web/src/components/missions/Objectives.tsx",
         "web/src/components/missions/TaskActivity.tsx",
+        "web/src/components/missions/TaskGate.tsx",
         "web/src/components/missions/TaskPanel.tsx",
         "web/src/components/missions/TaskTexts.tsx",
         "web/src/components/missions/parts.tsx",
@@ -4376,6 +4364,10 @@
         {
           "kind": "depends_on",
           "target": "cap-web-session-trace-views"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-web-rsi-view"
         }
       ],
       "provenance": {
@@ -4394,24 +4386,18 @@
     },
     {
       "id": "cap-web-rsi-view",
-      "title": "Web RSI Progress, Metric Charts & Gate Verdict Views",
+      "title": "Web RSI Read Model, Metric Chart & Gate Log",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "RSI mission dashboard, progress/metric charts, gate logs, verdict pills, phase banners, and live agent pane.",
+      "summary": "The RSI read model (`rsi.ts`: `/api/objectives`, `/api/tasks/<n>/gate`, panes and whole prompts; `rsiProgress.ts`) and the pieces the Missions page draws from it: the metric ratchet chart, the gate log and verdict badges. The RSI page itself was folded into Missions (`#/rsi` redirects there).",
       "files": [
         "rsi/backlog/052.json",
         "rsi/backlog/063.json",
         "rsi/scenarios/052.sh",
         "rsi/scenarios/nightly/063.sh",
-        "web/src/components/rsi/AgentPane.tsx",
         "web/src/components/rsi/GateLog.tsx",
-        "web/src/components/rsi/GateVerdicts.tsx",
         "web/src/components/rsi/MetricChart.tsx",
-        "web/src/components/rsi/ObjectiveName.tsx",
         "web/src/components/rsi/Phase.tsx",
-        "web/src/components/rsi/ProgressChart.tsx",
-        "web/src/components/rsi/RsiView.tsx",
-        "web/src/components/rsi/Verdicts.tsx",
         "web/src/components/rsi/metric.ts",
         "web/src/fleet.ts",
         "web/src/rsi.ts",
@@ -4426,10 +4412,6 @@
         {
           "kind": "relates_to",
           "target": "cap-rsi-integration-gate"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-missions-view"
         },
         {
           "kind": "depends_on",
@@ -4685,7 +4667,7 @@
       "title": "Slice B: Pure Coverage Core, Registry, CLI/API & Wild-File UI",
       "kind": "slice",
       "parent": "t559u-feature-map-initiative",
-      "summary": "Reusable pure-Rust coverage/consistency core (`spawn-core::feature_coverage`), IO/CLI/HTTP adapter, semantically audited repo registry, library extraction analysis, and `#/coverage` UI.",
+      "summary": "Reusable pure-Rust coverage/consistency core (`spawn-core::feature_coverage`), IO/CLI/HTTP adapter, semantically audited repo registry, library extraction analysis, and the Feature map's Coverage tab (`#/features/coverage`).",
       "status_note": "Implemented on branch t559u-fm-coverage and semantically audited on t559u-fm-audit-coverage.",
       "files": [
         "crates/spawn-cli/src/feature_inventory.rs",
@@ -4722,10 +4704,6 @@
         {
           "kind": "depends_on",
           "target": "cap-agent-grading"
-        },
-        {
-          "kind": "depends_on",
-          "target": "cap-web-alerts-view"
         },
         {
           "kind": "depends_on",

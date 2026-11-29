@@ -1,4 +1,4 @@
-import type { Direction, MetricPoint } from "../../rsi";
+import type { MetricPoint } from "../../rsi";
 
 export interface Ratchet {
   /** Landings that carry a value, oldest first. */
@@ -9,7 +9,6 @@ export interface Ratchet {
   steps: number[];
   /** Current baseline value (last step). */
   best: number | null;
-  landed: number;
 }
 
 /** The ratchet of one metric: where it started and every landing since. */
@@ -18,27 +17,15 @@ export function ratchet(all: MetricPoint[]): Ratchet {
     (point) => point.candidate !== null || point.baseline !== null,
   );
   if (points.length === 0) {
-    return { points, start: null, steps: [], best: null, landed: 0 };
+    return { points, start: null, steps: [], best: null };
   }
-  const start =
-    points[0].baseline ??
-    points.find((point) => point.accepted)?.candidate ??
-    points[0].candidate ??
-    0;
+  // Every point is a landing: each moves the baseline to its value.
+  const start = points[0].baseline ?? points[0].candidate ?? 0;
   const steps: number[] = [start];
   for (const point of points) {
-    const previous = steps[steps.length - 1];
-    steps.push(
-      point.accepted && point.candidate !== null ? point.candidate : previous,
-    );
+    steps.push(point.candidate ?? steps[steps.length - 1]);
   }
-  return {
-    points,
-    start,
-    steps,
-    best: steps[steps.length - 1],
-    landed: points.filter((point) => point.accepted).length,
-  };
+  return { points, start, steps, best: steps[steps.length - 1] };
 }
 
 /** Signed change from `start` to `value`, in percent. */
@@ -54,26 +41,4 @@ export function formatPercent(change: number | null): string {
   if (change === null || !Number.isFinite(change)) return "—";
   if (Math.abs(change) < 0.05) return "0%";
   return `${change > 0 ? "+" : "−"}${Math.abs(change).toFixed(1)}%`;
-}
-
-export function isImprovement(
-  change: number | null,
-  direction: Direction,
-): boolean {
-  if (change === null || Math.abs(change) < 0.05) return false;
-  return direction === "lower" ? change < 0 : change > 0;
-}
-
-/** Share of the distance from `start` to `target` already covered, 0..1. */
-export function progressToTarget(
-  start: number | null,
-  best: number | null,
-  target: number | null,
-  direction: Direction,
-): number | null {
-  if (start === null || best === null || target === null) return null;
-  const total = direction === "lower" ? start - target : target - start;
-  const done = direction === "lower" ? start - best : best - start;
-  if (total <= 0) return 1;
-  return Math.min(1, Math.max(0, done / total));
 }

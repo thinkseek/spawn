@@ -4,7 +4,6 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import {
   bindCurrentDeviceCookie,
   fetchActiveAlerts,
-  fetchAlerts,
   fetchApprovals,
   fetchAttention,
   fetchAuthSession,
@@ -15,7 +14,6 @@ import {
   live,
   logoutCurrentDevice,
   peekActiveAlerts,
-  peekAlerts,
   peekApi,
   peekAttention,
   peekOverview,
@@ -42,59 +40,45 @@ import {
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
-import { tr, useLocale } from "./components/ui";
+import { tr, useLocale, useNow } from "./components/ui";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
-import type { NavView } from "./navigation";
+import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
 import { fleetContext, missingAlwaysOn } from "./ordering";
-import { actionableAlerts, actionableHomeNeeds, agentNames, needsYou } from "./home";
+import { actionableHomeNeeds, agentNames, needsYou } from "./home";
 import { registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
 // diagnostic, trace, and chart view splits into its own on-demand chunk.
 const loadAgentsConsoleView = () => import("./components/agents/AgentsConsoleView");
-const loadAlertsView = () => import("./components/alerts/AlertsView");
 const loadCostView = () => import("./components/cost/CostView");
-const loadCoveragePage = () => import("./components/features/CoveragePage");
 const loadFeatureMapView = () => import("./components/features/FeatureMapView");
 const loadGradingView = () => import("./components/grading/GradingView");
 const loadHardwareView = () => import("./components/hardware/HardwareView");
 const loadMissionsView = () => import("./components/missions/MissionsView");
-const loadRsiView = () => import("./components/rsi/RsiView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
 const loadSessionsView = () => import("./components/SessionsView");
 const loadShowView = () => import("./components/show/ShowView");
-const loadStorageTreeView = () => import("./components/storage/StorageTreeView");
 
+// Show is an unlisted wall-screen route: it loads when opened, never warmed.
 registerRouteLoaders({
   agents: loadAgentsConsoleView,
-  alerts: loadAlertsView,
   cost: loadCostView,
-  coverage: loadCoveragePage,
   features: loadFeatureMapView,
   grading: loadGradingView,
   hardware: loadHardwareView,
   missions: loadMissionsView,
-  rsi: loadRsiView,
   scorecard: loadScorecardView,
   sessions: loadSessionsView,
-  show: loadShowView,
-  storage: loadStorageTreeView,
 });
 
 const AgentsConsoleView = retryableLazy(() =>
   loadAgentsConsoleView().then((module) => ({ default: module.AgentsConsoleView })),
 );
-const AlertsView = retryableLazy(() =>
-  loadAlertsView().then((module) => ({ default: module.AlertsView })),
-);
 const CostView = retryableLazy(() =>
   loadCostView().then((module) => ({ default: module.CostView })),
-);
-const CoveragePage = retryableLazy(() =>
-  loadCoveragePage().then((module) => ({ default: module.CoveragePage })),
 );
 const FeatureMapView = retryableLazy(() =>
   loadFeatureMapView().then((module) => ({ default: module.FeatureMapView })),
@@ -108,9 +92,6 @@ const HardwareView = retryableLazy(() =>
 const MissionsView = retryableLazy(() =>
   loadMissionsView().then((module) => ({ default: module.MissionsView })),
 );
-const RsiView = retryableLazy(() =>
-  loadRsiView().then((module) => ({ default: module.RsiView })),
-);
 const ScorecardView = retryableLazy(() =>
   loadScorecardView().then((module) => ({ default: module.ScorecardView })),
 );
@@ -119,9 +100,6 @@ const SessionsView = retryableLazy(() =>
 );
 const ShowView = retryableLazy(() =>
   loadShowView().then((module) => ({ default: module.ShowView })),
-);
-const StorageTreeView = retryableLazy(() =>
-  loadStorageTreeView().then((module) => ({ default: module.StorageTreeView })),
 );
 const DeviceAuthModal = retryableLazy(() =>
   import("./components/DeviceAuthModal").then((module) => ({
@@ -136,79 +114,10 @@ const MasterDrawer = retryableLazy(() =>
 
 const peekMissions = () => peekApi("/api/missions", normalizeMissions);
 const peekMissionsSummary = () => peekApi("/api/missions?summary=1", normalizeMissions);
-const EMPTY_SESSIONS: NonNullable<ReturnType<typeof peekOverview>>["sessions"] = [];
 
 export type View = NavView;
 
-interface Route {
-  view: View;
-  /** Agent open in the fleet view's detail drawer, or terminal address in Agents view. */
-  agent: string | null;
-}
-
-function routeFromHash(): Route {
-  const hash = window.location.hash;
-  if (hash.startsWith("#/sessions")) return { view: "sessions", agent: null };
-  const agentsMatch = /^#\/agents\/(.+)$/.exec(hash);
-  if (agentsMatch) {
-    let agent: string | null = null;
-    try {
-      agent = decodeURIComponent(agentsMatch[1]);
-    } catch {
-      agent = null;
-    }
-    return { view: "agents", agent };
-  }
-  if (hash.startsWith("#/agents")) return { view: "agents", agent: null };
-  if (hash.startsWith("#/rsi")) return { view: "rsi", agent: null };
-  if (hash.startsWith("#/grading")) return { view: "grading", agent: null };
-  if (hash.startsWith("#/missions")) return { view: "missions", agent: null };
-  if (hash.startsWith("#/features")) return { view: "features", agent: null };
-  if (hash.startsWith("#/coverage")) return { view: "coverage", agent: null };
-  if (hash.startsWith("#/alerts")) return { view: "alerts", agent: null };
-  if (hash.startsWith("#/scorecard")) return { view: "scorecard", agent: null };
-  if (hash.startsWith("#/cost")) return { view: "cost", agent: null };
-  if (hash.startsWith("#/hardware")) return { view: "hardware", agent: null };
-  if (hash.startsWith("#/storage")) return { view: "storage", agent: null };
-  if (hash.startsWith("#/show")) return { view: "show", agent: null };
-  const match = /^#\/fleet\/(.+)$/.exec(hash);
-  let agent: string | null = null;
-  if (match) {
-    try {
-      agent = decodeURIComponent(match[1]);
-    } catch {
-      agent = null;
-    }
-  }
-  return { view: "fleet", agent };
-}
-
-function hashFor(route: Route): string {
-  if (route.view === "fleet") {
-    return route.agent
-      ? `#/fleet/${encodeURIComponent(route.agent)}`
-      : "#/fleet";
-  }
-  if (route.view === "agents") {
-    return route.agent
-      ? `#/agents/${encodeURIComponent(route.agent)}`
-      : "#/agents";
-  }
-  if (route.view === "missions") return "#/missions";
-  if (route.view === "grading") return "#/grading";
-  if (route.view === "features") return "#/features";
-  if (route.view === "coverage") return "#/coverage";
-  if (route.view === "alerts") return "#/alerts";
-  if (route.view === "scorecard") return "#/scorecard";
-  if (route.view === "cost") return "#/cost";
-  if (route.view === "hardware") return "#/hardware";
-  if (route.view === "storage") return "#/storage";
-  // The Show view keeps its options (`?present`, `?replay`) in its hash.
-  if (route.view === "show") {
-    return window.location.hash.startsWith("#/show") ? window.location.hash : "#/show";
-  }
-  return route.view === "rsi" ? "#/rsi" : "#/sessions";
-}
+const currentRoute = (): Route => routeFromHash(window.location.hash);
 
 /** `?present`, in the query or the hash: the Show view alone, no chrome,
  * for a wall screen. */
@@ -218,17 +127,6 @@ function presenting(): boolean {
     new URLSearchParams(window.location.search).has("present") ||
     new URLSearchParams(hashQuery).has("present")
   );
-}
-
-/** The time, to the minute: what "Needs you" is computed at, so its
- * time-bound items (a hold's expiry) move once a minute, not each render. */
-function useMinute(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return now;
 }
 
 export default function App() {
@@ -485,9 +383,9 @@ function DashboardShell({
     };
   }, [onUnauthorized]);
   useEffect(() => {
-    return scheduleIdlePrefetch(routeFromHash().view);
+    return scheduleIdlePrefetch(currentRoute().view);
   }, []);
-  const [route, setRoute] = useState<Route>(routeFromHash);
+  const [route, setRoute] = useState<Route>(currentRoute);
   const view = route.view;
   const overview = usePoll(
     "overview",
@@ -509,19 +407,10 @@ function DashboardShell({
     live: ["attention"],
     initial: peekAttention,
   });
-  // The alerts Spawn raised; poll active alerts outside `/alerts` to trim payload.
-  const alertsKey = view === "alerts" ? "alerts" : "alerts:active";
-  const fetchAlertsForView = view === "alerts" ? fetchAlerts : fetchActiveAlerts;
-  const alertsInitial = useCallback(
-    () =>
-      view === "alerts"
-        ? (peekAlerts() ?? peekActiveAlerts())
-        : (peekActiveAlerts() ?? peekAlerts()),
-    [view],
-  );
-  const alerts = usePoll(alertsKey, fetchAlertsForView, 5_000, {
+  // The open alerts: Home's "Needs you" (and so the badge) folds them in.
+  const alerts = usePoll("alerts:active", fetchActiveAlerts, 5_000, {
     live: ["alerts"],
-    initial: alertsInitial,
+    initial: peekActiveAlerts,
   });
   const needs = useMemo(
     () => (attention.data ? needsHuman(attention.data) : null),
@@ -543,17 +432,14 @@ function DashboardShell({
     }),
     [fleetData, fleetPoll.error, fleetPoll.checkedAt],
   );
-  const applying = useMemo(
-    () => actionableAlerts(alerts.data, fleetPoll.data?.agents ?? null),
-    [alerts.data, fleetPoll.data],
-  );
-  const openAlerts = applying.length;
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
   const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const [masterOpen, setMasterOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const openMaster = useCallback(() => setMasterOpen(true), []);
+  const openDevices = useCallback(() => setDevicesOpen(true), []);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -611,7 +497,7 @@ function DashboardShell({
   const selectAgentAddress = useCallback(
     (agent: string | null) =>
       setRoute((curr) =>
-        curr.view === "agents" ? { view: "agents", agent } : curr,
+        curr.view === "agents" ? { view: "agents", detail: agent } : curr,
       ),
     [],
   );
@@ -640,7 +526,8 @@ function DashboardShell({
   );
   // "Needs you" is computed here, once: the Home card lists these items and
   // the Home badge counts their actions, so the two never disagree.
-  const minute = useMinute();
+  // To the minute: a hold's expiry moves once a minute, not each render.
+  const minute = useNow(60_000);
   // One name per agent (design §4.5), unique across the board.
   const pollNames = useMemo(() => agentNames(fleetPoll.data?.agents ?? [], context), [fleetPoll.data, context]);
   const needItems = useMemo(
@@ -669,39 +556,24 @@ function DashboardShell({
     }),
     [homeNeeds, approvals.data, attention.data, attention.error],
   );
-  const setView = useCallback((next: View) => setRoute({ view: next, agent: null }), []);
-  const showHome = useCallback(() => setView("fleet"), [setView]);
+  const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
   const showAgents = useCallback(() => setView("agents"), [setView]);
   const showMissions = useCallback(() => setView("missions"), [setView]);
-  const showGrading = useCallback(() => setView("grading"), [setView]);
-  const showFeatures = useCallback(() => setView("features"), [setView]);
-  const showCoverage = useCallback(() => setView("coverage"), [setView]);
-  const showRsi = useCallback(() => setView("rsi"), [setView]);
-  const showAlerts = useCallback(() => setView("alerts"), [setView]);
-  const showScorecard = useCallback(() => setView("scorecard"), [setView]);
-  const showCost = useCallback(() => setView("cost"), [setView]);
-  const showHardware = useCallback(() => setView("hardware"), [setView]);
-  const showStorage = useCallback(() => setView("storage"), [setView]);
-  const showShow = useCallback(() => setView("show"), [setView]);
-  const showSessions = useCallback(() => setView("sessions"), [setView]);
-  const selectSessionFromSidebar = useCallback(
-    (id: string) => {
-      setSelectedId(id);
-      setView("sessions");
-    },
-    [setView],
+  const setCoverage = useCallback(
+    (open: boolean) => setRoute({ view: "features", detail: open ? "coverage" : null }),
+    [],
   );
-  const selectFleetAgent = useCallback((agent: string | null) => setRoute({ view: "fleet", agent }), []);
+  const selectFleetAgent = useCallback((agent: string | null) => setRoute({ view: "fleet", detail: agent }), []);
 
   useEffect(() => {
-    const next = hashFor(route);
+    const next = hashFor(route, window.location.hash);
     if (window.location.hash !== next) {
       window.history.replaceState(null, "", next);
     }
   }, [route]);
 
   useEffect(() => {
-    const onHash = () => setRoute(routeFromHash());
+    const onHash = () => setRoute(currentRoute());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -763,56 +635,21 @@ function DashboardShell({
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
       <MobileNav
         view={view}
-        rsi={rsi}
         error={overview.error}
         attention={humanCount}
-        openAlerts={openAlerts}
-        onShowFleet={showHome}
-        onShowAgents={showAgents}
-        onShowMissions={showMissions}
-        onShowGrading={showGrading}
-        onShowFeatures={showFeatures}
-        onShowCoverage={showCoverage}
-        onShowRsi={showRsi}
-        onShowAlerts={showAlerts}
-        onShowScorecard={showScorecard}
-        onShowCost={showCost}
-        onShowHardware={showHardware}
-        onShowStorage={showStorage}
-        onShowShow={showShow}
-        onShowSessions={showSessions}
-        onOpenMaster={() => setMasterOpen(true)}
-        onOpenDevices={() => setDevicesOpen(true)}
+        onNavigate={setView}
+        onOpenMaster={openMaster}
+        onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
         onSignOut={canSignOut ? onSignOut : undefined}
       />
       <Sidebar
-        sessions={overview.data?.sessions ?? EMPTY_SESSIONS}
-        agents={fleet.data?.agents ?? null}
-        context={context}
-        selectedId={view === "sessions" ? selectedId : null}
         view={view}
-        rsi={rsi}
         error={overview.error}
         attention={humanCount}
-        onShowFleet={showHome}
-        onShowAgents={showAgents}
-        onShowMissions={showMissions}
-        onShowGrading={showGrading}
-        onShowFeatures={showFeatures}
-        onShowCoverage={showCoverage}
-        onShowRsi={showRsi}
-        onShowAlerts={showAlerts}
-        openAlerts={openAlerts}
-        onShowScorecard={showScorecard}
-        onShowCost={showCost}
-        onShowHardware={showHardware}
-        onShowStorage={showStorage}
-        onShowShow={showShow}
-        onShowSessions={showSessions}
-        onSelect={selectSessionFromSidebar}
-        onOpenMaster={() => setMasterOpen(true)}
-        onOpenDevices={() => setDevicesOpen(true)}
+        onNavigate={setView}
+        onOpenMaster={openMaster}
+        onOpenDevices={openDevices}
         deviceLabel={authSession?.device?.label ?? null}
         onSignOut={canSignOut ? onSignOut : undefined}
       />
@@ -828,17 +665,17 @@ function DashboardShell({
           approvals={approvals}
           onShowMissions={showMissions}
           onShowAgents={showAgents}
-          selectedId={route.agent}
+          selectedId={route.detail}
           onSelect={selectFleetAgent}
           onOpenTimeline={openTimeline}
         />
       ) : (
-        <RouteErrorBoundary resetKey={`${view}:${route.agent ?? ""}`}>
+        <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
           <Suspense fallback={<ViewLoadingFallback label={tr(locale, "正在加载视图…", "Loading view…")} />}>
           {view === "agents" ? (
             <AgentsConsoleView
               role={tokenRole}
-              selectedAddress={route.agent}
+              selectedAddress={route.detail}
               onSelectAddress={selectAgentAddress}
             />
           ) : view === "missions" ? (
@@ -848,17 +685,8 @@ function DashboardShell({
           ) : view === "features" ? (
             <FeatureMapView
               onOpenSession={openTimeline}
-              onOpenCoverage={showCoverage}
-            />
-          ) : view === "coverage" ? (
-            <CoveragePage />
-          ) : view === "rsi" ? (
-            <RsiView onOpenSession={openTimeline} />
-          ) : view === "alerts" ? (
-            <AlertsView
-              agents={fleetPoll.data?.agents ?? null}
-              nameOf={(session) => pollNames.get(session) ?? null}
-              onShowHome={showHome}
+              coverage={route.detail === "coverage"}
+              onCoverageChange={setCoverage}
             />
           ) : view === "scorecard" ? (
             <ScorecardView missions={missions.data} health={fleetPoll.data?.health ?? null} />
@@ -866,8 +694,6 @@ function DashboardShell({
             <CostView />
           ) : view === "hardware" ? (
             <HardwareView />
-          ) : view === "storage" ? (
-            <StorageTreeView />
           ) : view === "show" ? (
             <ShowView fleet={fleet} present={false} />
           ) : (

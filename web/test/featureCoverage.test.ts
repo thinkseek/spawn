@@ -17,11 +17,8 @@ import {
   fileAssociatedFeatures,
   formatBytes,
   initialWildFileSelection,
-  initiativesAndSlices,
-  isResearchInitiative,
   isRegistryReadOnlyRefusal,
   isScanClean,
-  kindLabel,
   normalizeFeatureCoverage,
   parseCoverageHttpResponse,
   parseFeatureCoverageResponse,
@@ -256,14 +253,11 @@ test("t565u #5: stale references are strictly separated from wild files", () => 
   ]);
 });
 
-test("initiatives, research-initiative badging, and empty-payload resilience", () => {
+test("research-initiative kind survives normalization, and empty payloads stay resilient", () => {
   const data = normalizeFeatureCoverage(basePayload());
-  const tracked = initiativesAndSlices(data.features);
-  assert.equal(tracked.length, 3);
-  const research = tracked.find((f) => f.id === "t567u-multi-machine-distributed");
+  const research = data.features.find((f) => f.id === "t567u-multi-machine-distributed");
   assert.ok(research);
-  assert.equal(isResearchInitiative(research), true);
-  assert.equal(kindLabel(research.kind), "Research / design");
+  assert.equal(research.kind, "research-initiative");
   assert.equal(consistencyIssueCount(data.report.consistency), 0);
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(2048), "2.0 KiB");
@@ -611,11 +605,9 @@ test("multi-slice initiative coverage fixture normalizes domain hierarchy, cross
   assert.equal(isScanClean(parsed.report), true);
   assert.equal(accountingIdentitiesHold(parsed.report), true);
   assert.equal(parsed.features.find((f) => f.id === "domain-dashboard-web")?.file_count, 0);
-  const tracked = initiativesAndSlices(parsed.features);
-  assert.equal(tracked.length, 5);
-  const research = tracked.find((f) => f.id === "t567u-multi-machine-distributed");
+  const research = parsed.features.find((f) => f.id === "t567u-multi-machine-distributed");
   assert.ok(research);
-  assert.equal(isResearchInitiative(research), true);
+  assert.equal(research.kind, "research-initiative");
   assert.equal(research.parent, null);
   assert.deepEqual(fileAssociatedFeatures(parsed.report, "docs/recoverable-storage-keys.md"), [
     "t559u-slice-c-storage-keys",
@@ -776,7 +768,7 @@ test("read-only deployed registry: payload fields normalize, banner text, and As
   assert.equal(canSubmitWildFileAssociation(selected, false, false), false);
   assert.equal(canSubmitWildFileAssociation(selected), true);
 
-  // The panel wires the banner and the disabled controls to these helpers.
+  // The panel wires the banner and the hidden controls to these helpers.
   const here = path.dirname(fileURLToPath(import.meta.url));
   const panelSource = fs.readFileSync(
     path.resolve(here, "../src/components/features/WildFileScanPanel.tsx"),
@@ -787,7 +779,10 @@ test("read-only deployed registry: payload fields normalize, banner text, and As
   assert.ok(
     panelSource.includes("canSubmitWildFileAssociation(selected, saving, registryWritable)"),
   );
-  assert.ok(panelSource.includes("disabled={!registryWritable}"));
+  // Read-only: the link controls are not drawn at all (no greyed-out
+  // pickers); the suggestions read as plain text.
+  assert.ok(panelSource.includes("{!registryWritable ? ("));
+  assert.equal(panelSource.includes("disabled={!registryWritable}"), false);
 });
 
 test("read-only deployed registry: the associate route's structured 409 surfaces its clear message", async () => {
@@ -923,4 +918,33 @@ test("any project: a late load, scan or association from an earlier project sele
   assert.ok(page.includes("shown && isCurrentCoverageScope(shown.scope, scope) ? shown.data : null"));
   assert.ok(page.includes("key={scope.epoch}"));
   assert.equal(page.includes("runWildFileScan(undefined, mission)"), false);
+});
+
+test("Coverage lives in the Feature map: a tab of #/features, without the old page's filler", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const read = (file: string) => fs.readFileSync(path.resolve(here, `../src/${file}`), "utf8");
+  const mapView = read("components/features/FeatureMapView.tsx");
+  const page = read("components/features/CoveragePage.tsx");
+  const wild = read("components/features/WildFileScanPanel.tsx");
+  const truth = read("components/features/DependencyTruthPanel.tsx");
+  const app = read("App.tsx");
+
+  assert.match(mapView, /import\("\.\/CoveragePage"\)/, "the map loads Coverage as its own tab");
+  assert.equal(app.includes("CoveragePage"), false, "no Coverage route of its own");
+  assert.equal(page.includes("<PageHeader"), false, "Coverage renders inside the map's header");
+  assert.match(page, /"文件覆盖", "File coverage"/);
+  assert.match(page, /"依赖真值校验", "Dependency checks"/);
+  for (const gone of ["Safety guarantee", "MetricTile", "ConsistencyBadge", "initiativesAndSlices", "Last scanned", "registry: {data.registry_path}"]) {
+    assert.equal(wild.includes(gone), false, `WildFileScanPanel drops ${gone}`);
+  }
+  for (const gone of ["TruthMetricTile", "registry: {data.registry_path}", "as of: {data.today}", ">Read-only<"]) {
+    assert.equal(truth.includes(gone), false, `DependencyTruthPanel drops ${gone}`);
+  }
+  // Clean reports draw no empty cards; exclusions start folded.
+  assert.match(wild, /\{report\.unassociated_files\.length > 0 && \(/);
+  assert.match(wild, /\{report\.stale_references\.length > 0 && \(/);
+  assert.match(wild, /\{consistencyIssues > 0 && \(/);
+  assert.match(wild, /<details className="group rounded-card/);
+  assert.match(truth, /\{data\.findings\.length > 0 && \(/);
+  assert.match(truth, /\{data\.purity\.findings\.length > 0 && \(/);
 });

@@ -2,7 +2,7 @@ import { cx } from "../ui";
 import { formatNumber } from "./Phase";
 import { formatPercent, percentChange } from "./metric";
 
-export interface Verdict {
+interface Verdict {
   accepted: boolean;
   reason: string | null;
 }
@@ -22,13 +22,6 @@ function verdictOf(line: string): Verdict | null {
   } catch {
     return null;
   }
-}
-
-/** The gate's final JSON verdict line, if it printed one. */
-export function parseVerdict(log: string): Verdict | null {
-  const lines = log.split("\n").filter((line) => line.trim());
-  const last = lines[lines.length - 1];
-  return last ? verdictOf(last) : null;
 }
 
 function metricOf(text: string) {

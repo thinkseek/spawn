@@ -1,4 +1,4 @@
-/* Small pieces the missions cards and the missions timeline both show. */
+/* Small pieces the missions timeline and its task panel share. */
 
 import { ArrowUpRight, ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
@@ -33,75 +33,6 @@ export function AgentLink({
       {label}
       <ArrowUpRight size={12} className="shrink-0" />
     </a>
-  );
-}
-
-/** Badges shown on Missions card task rows: difficulty, preset routing, and rework step-up. */
-export function TaskGradingBadges({ grading }: { grading: TaskGradingView }) {
-  return (
-    <>
-      {grading.difficultyBadge && (
-        <Badge tone={grading.difficultyTone} title={grading.difficultyTitle}>
-          {grading.difficultyBadge}
-          {grading.tierRole ? ` · ${grading.tierRole}` : ""}
-        </Badge>
-      )}
-      {grading.presetBadge && (
-        <Badge
-          tone={grading.rerouted ? "warning" : "neutral"}
-          title={grading.presetTitle}
-        >
-          <span className="font-mono">{grading.presetBadge}</span>
-        </Badge>
-      )}
-      {grading.reworkBadge && (
-        <Badge tone="warning" title={grading.reworkTitle}>
-          {grading.reworkBadge}
-        </Badge>
-      )}
-    </>
-  );
-}
-
-/** Compact grading pills for Missions timeline rows and nested earlier attempts. */
-export function TaskGradingCompact({
-  grading,
-  showPreset = false,
-}: {
-  grading: TaskGradingView;
-  showPreset?: boolean;
-}) {
-  const showReworkMarker =
-    grading.compactReworkBadge !== null &&
-    (!grading.steppedUp || grading.qualityRejections > 0);
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1">
-      {grading.compactDifficultyBadge && (
-        <Badge
-          tone={grading.difficultyTone}
-          size="sm"
-          title={grading.tooltipLine || grading.difficultyTitle}
-        >
-          {grading.compactDifficultyBadge}
-        </Badge>
-      )}
-      {showPreset && grading.presetId && (
-        <Badge
-          tone={grading.rerouted ? "warning" : "neutral"}
-          size="sm"
-          title={grading.presetTitle}
-        >
-          <span className="max-w-[7rem] truncate font-mono">
-            {grading.presetId}
-          </span>
-        </Badge>
-      )}
-      {showReworkMarker && (
-        <Badge tone="warning" size="sm" title={grading.reworkTitle}>
-          {grading.compactReworkBadge}
-        </Badge>
-      )}
-    </span>
   );
 }
 

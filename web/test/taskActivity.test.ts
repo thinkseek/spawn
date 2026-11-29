@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { normalizeMissions, taskReviewCommands } from "../src/missions.ts";
+import { isReviewable, normalizeMissions, taskReviewCommands, type TaskState } from "../src/missions.ts";
 import {
   QUIET_MS,
   STALLED_MS,
   activityLine,
+  livenessLabel,
   normalizeActivity,
   spanWords,
   taskLiveness,
@@ -95,14 +96,46 @@ test("taskReviewCommands returns an empty list for non-positive, non-integer, or
   }
 });
 
-test("TaskPanel wires Review & land CLI helper with copy action and zero extra API fetches", () => {
+test("TaskPanel offers the Review & land CLI only for unlanded reviewable work, and reads the gate only on demand", () => {
   const panel = readFileSync(new URL("../src/components/missions/TaskPanel.tsx", import.meta.url), "utf8");
-  assert.ok(panel.includes("taskReviewCommands(task.id)"));
+  const gate = readFileSync(new URL("../src/components/missions/TaskGate.tsx", import.meta.url), "utf8");
+  assert.ok(panel.includes("isReviewable(task) ? taskReviewCommands(task.id, locale) : []"));
   assert.ok(panel.includes("TaskReviewCliPanel"));
-  assert.ok(panel.includes('label="Review & land CLI"'));
+  assert.ok(panel.includes('"Review & land CLI"'));
   assert.ok(panel.includes("navigator.clipboard"));
+  // The panel itself fetches nothing; its gate checks are read by TaskGate,
+  // and only once the reader opens them.
   assert.equal(panel.includes("fetch("), false);
   assert.equal(panel.includes("/api/"), false);
+  assert.match(gate, /\{open && <GateChecks task=\{task\} settled=\{settled\} \/>\}/);
+  assert.match(gate, /fetchTask\(task, signal\)/);
+  // A finished task shows no live activity line.
+  assert.match(panel, /\{!terminal && \(\s*<div className="mt-1\.5">\s*<TaskActivityLine/);
+});
+
+test("isReviewable: only work that can still land, with a candidate or under judgement", () => {
+  const at = (state: TaskState, candidate: string | null = null) => isReviewable({ state, candidate });
+  for (const state of ["reported", "revise", "accepted", "landing"] as const) {
+    assert.equal(at(state), true, state);
+  }
+  assert.equal(at("delivered"), false, "delivered without a candidate: nothing to review yet");
+  assert.equal(at("delivered", "abc123"), true, "a pushed candidate can be reviewed");
+  for (const state of ["landed", "cancelled", "unknown"] as const) {
+    assert.equal(at(state, "abc123"), false, state);
+  }
+});
+
+test("activityLine and livenessLabel speak the reader's language", () => {
+  const now = 1_800_000_000_000;
+  const working = { since_ms: now - 600_000, at_ms: now - 30_000, event: "tool.started", tool_calls: 3 };
+  assert.equal(activityLine(working, now, "zh").text, "最近输出于 30s 前 (tool.started) · 交付后 3 次工具调用");
+  assert.equal(
+    activityLine({ ...working, at_ms: null, event: null }, now, "zh").text,
+    "交付后 10m 无输出",
+  );
+  assert.equal(livenessLabel({ label: "疑似停滞" }, "en"), "Possibly stalled");
+  assert.equal(livenessLabel({ label: "疑似停滞" }, "zh"), "疑似停滞");
+  assert.equal(livenessLabel({ label: "实时推进" }, "en"), "Working");
 });
 
 test("taskLiveness distinguishes 实时推进, 已下发·静默, 静默运行, 疑似停滞, 待审核, and 已结束", () => {
