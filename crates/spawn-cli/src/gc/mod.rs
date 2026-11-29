@@ -1,0 +1,164 @@
+//! `spawn gc`: the systemic auto-GC of the database, the host's immutable
+//! releases and its node artifacts, and (`--host`, `--all`) the host's own
+//! scratch in RAM and on disk (dry-run unless `--apply`).
+//!
+//! Modules, lowest first (acyclic): `paths` (no-follow path checks, sizes,
+//! ages and removal), `retained` (what release GC must keep: the upgrade
+//! lock it yields to and the retained tags), `trash` (`.gc-trash-*`
+//! staging), `releases`, `blobs` (the node-artifacts content store),
+//! `artifacts`, `host` (the host sweep), `options` (the flags) and
+//! `report`; this file runs them.
+
+mod artifacts;
+mod blobs;
+mod host;
+mod options;
+mod paths;
+mod releases;
+mod report;
+mod retained;
+mod trash;
+
+#[cfg(test)]
+mod tests;
+
+use std::time::SystemTime;
+
+use artifacts::sweep_artifacts;
+use host::{HostFacts, Mounts, sweep_host};
+use options::{GcOptions, GcScope, parse_args, resolve_optional_dir};
+use releases::sweep_releases;
+use report::{ArtifactGcOutcome, GcReport, ReleaseGcOutcome, print_human_report};
+use spawn_postgres::GcSweepOutcome;
+
+use crate::config::open_store;
+
+pub(crate) use options::USAGE;
+
+/// Entrypoint for `spawn gc`.
+pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
+    let options = parse_args(rest)?;
+    let now = SystemTime::now();
+    let mut warnings = Vec::new();
+
+    // The host plan is resolved (its roots checked) before anything is
+    // swept: a bad `--ram-root` refuses the whole run.
+    let host = match &options.scope {
+        GcScope::Host(flags) | GcScope::All(flags) => {
+            Some(flags.resolve(&options.rsi_dir, &Mounts::read())?)
+        }
+        GcScope::Standard | GcScope::DbOnly | GcScope::DiskOnly => None,
+    };
+
+    let (db, releases, artifacts) = if matches!(options.scope, GcScope::Host(_)) {
+        let skipped = || Some("host_only_mode".to_string());
+        (
+            None,
+            ReleaseGcOutcome {
+                skipped_reason: skipped(),
+                ..ReleaseGcOutcome::default()
+            },
+            ArtifactGcOutcome {
+                skipped_reason: skipped(),
+                ..ArtifactGcOutcome::default()
+            },
+        )
+    } else {
+        standard_sweeps(&options, now, &mut warnings)?
+    };
+
+    // The host's facts (its processes, mounts, pressure) are read just
+    // before its sweep, after the standard sweeps.
+    let host =
+        host.map(|plan| sweep_host(&plan, &HostFacts::read(), options.apply, now, &mut warnings));
+
+    let report = GcReport {
+        dry_run: !options.apply,
+        db,
+        releases,
+        artifacts,
+        host,
+        warnings,
+    };
+
+    if options.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|err| format!("serialize gc report: {err}"))?;
+        println!("{json}");
+    } else {
+        print_human_report(&report);
+    }
+    Ok(0)
+}
+
+/// The database, the releases and the node artifacts, as the scope has
+/// them.
+fn standard_sweeps(
+    options: &GcOptions,
+    now: SystemTime,
+    warnings: &mut Vec<String>,
+) -> Result<(Option<GcSweepOutcome>, ReleaseGcOutcome, ArtifactGcOutcome), String> {
+    let db_only = matches!(options.scope, GcScope::DbOnly);
+    let (db_outcome, active_refs, artifact_skip_fallback) = if matches!(
+        options.scope,
+        GcScope::DiskOnly
+    ) {
+        (None, None, Some("disk_only_mode".to_string()))
+    } else {
+        let store = open_store()?;
+        let policy = options.db_policy();
+        let sweep = store
+            .gc_sweep(&policy)
+            .map_err(|err| format!("spawn_gc_sweep failed: {err}"))?;
+        if db_only {
+            (Some(sweep), None, Some("db_only_mode".to_string()))
+        } else {
+            match store.active_remote_job_refs() {
+                Ok(refs) => (Some(sweep), Some(refs), None),
+                Err(err) => {
+                    warnings.push(format!(
+                        "failed to query active remote jobs; skipping artifact GC fail-closed: {err}"
+                    ));
+                    (Some(sweep), None, Some("db_unavailable".to_string()))
+                }
+            }
+        }
+    };
+
+    let releases = if db_only {
+        ReleaseGcOutcome {
+            skipped_reason: Some("db_only_mode".to_string()),
+            ..ReleaseGcOutcome::default()
+        }
+    } else {
+        sweep_releases(
+            &options.rsi_dir,
+            options.keep_releases,
+            options.apply,
+            now,
+            warnings,
+        )?
+    };
+
+    let artifacts = if let Some(skip_reason) = artifact_skip_fallback {
+        ArtifactGcOutcome {
+            skipped_reason: Some(skip_reason),
+            ..ArtifactGcOutcome::default()
+        }
+    } else {
+        let artifacts_dir = resolve_optional_dir("SPAWN_NODE_ARTIFACTS")?
+            .unwrap_or_else(|| options.rsi_dir.join("node-artifacts"));
+        let results_dir = resolve_optional_dir("SPAWN_NODE_RESULTS")?
+            .unwrap_or_else(|| options.rsi_dir.join("node-results"));
+        sweep_artifacts(
+            &artifacts_dir,
+            &results_dir,
+            options.artifact_retention_days,
+            options.apply,
+            active_refs.as_ref(),
+            now,
+            warnings,
+        )?
+    };
+    Ok((db_outcome, releases, artifacts))
+}
