@@ -1,12 +1,11 @@
 import { Activity, ChevronRight } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { readApi, usePoll } from "../../api";
 import type { CoreFigure, CoreLinesAnswer, CoreMark } from "../../coreLines.ts";
 import { coreLinesView, trendView } from "../../coreLines.ts";
 import { LoadingLines } from "../aui/HomeCard";
 import { NorthStarChart } from "../aui/NorthStarChart";
-import { useNow } from "../rsi/Phase";
 import { FOCUS_RING_INSET, cx, tr, useLocale } from "../ui";
 
 /** How often the open section reads the core lines. */
@@ -228,6 +227,15 @@ function CoreLinesBody({
       )}
     </div>
   );
+}
+
+function useNow(intervalMs = 30_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(id);
+  }, [intervalMs]);
+  return now;
 }
 
 /** The core lines and their guardrails (`/api/core-lines`), read only while open. */

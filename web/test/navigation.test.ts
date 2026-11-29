@@ -293,7 +293,7 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
     assert.ok(!fleetView.includes(gone), `FleetView drops ${gone}`);
   }
   assert.ok(!homeView.includes("MasterComposer") && !homeView.includes("NeedsYou"));
-  assert.equal((homeView.match(/<ActionRequired/g) ?? []).length, 1, "one merged Action Required card");
+  assert.equal((fleetView.match(/<ActionRequired/g) ?? []).length, 1, "one merged Action Required card");
   assert.match(action, /mergeActions\(needs, queue\)/);
   // The sidebar badge counts the very list the card shows.
   const app = read("App.tsx");

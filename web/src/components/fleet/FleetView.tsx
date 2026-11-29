@@ -25,6 +25,7 @@ import { useNow } from "../rsi/Phase";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import { LiveStatus, PageHeader, useLocale } from "../ui";
 import { HomeView } from "../home/HomeView";
+import { ActionRequired } from "../home/ActionRequired";
 import { SupervisorNotes } from "../home/Home";
 
 const loadAgentDetail = () =>
@@ -205,8 +206,9 @@ export function FleetView({
             <HomeView
               systemStatus={systemStatus}
               missionProgress={missionProgress}
-              actionableNeeds={actionableNeeds}
-              approvals={approvals}
+              actionRequired={
+                <ActionRequired needs={actionableNeeds} approvals={approvals} onOpenAgent={openAgent} />
+              }
               notes={<SupervisorNotes model={notes} all={noteRows} />}
               agents={agentsNowModel}
               onOpenAgent={openAgent}
