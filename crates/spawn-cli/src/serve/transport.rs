@@ -64,12 +64,13 @@
 //!   afterwards is passed on (the bridge is told the client's end and
 //!   drained); it returns once nothing more is handed to the client.
 //! - A stream's deadline is its connection's ([`TransportAbort::bound`]).
-//!   The loop holds it, wakes at it, and reads the clocks again before it
-//!   passes anything on to such a client: from the deadline on nothing
-//!   more is. A frame the handler had written in time that still waits
-//!   here, or unread on the bridge, is dropped and the client reset, there
-//!   and then, whether or not its handler has got as far as asking; a
-//!   client that then reads again finds a reset, never the frame. What the
+//!   The loop holds it, wakes at it (at once when it finds it passed with
+//!   bytes still waiting here), and reads the clocks afresh right before
+//!   each write to such a client: from the deadline on nothing more is. A
+//!   frame the handler had written in time that still waits here, or
+//!   unread on the bridge, is dropped and the client reset, there and
+//!   then, whether or not its handler has got as far as asking; a client
+//!   that then reads again finds a reset, never the frame. What the
 //!   kernel had taken for the client before the deadline stays the
 //!   client's. A connection carries one bounded stream (its answer says
 //!   `Connection: close`): bound a second time, it is reset.
@@ -564,15 +565,36 @@ impl Open {
         (client, bridge)
     }
 
-    /// Whether its stream's deadline has passed, by the clocks as they
-    /// are now: from then on nothing more is passed on to the client
-    /// (module doc).
-    fn expired(&self) -> bool {
+    /// Whether its stream's deadline has passed by `clocks`: from then on
+    /// nothing more is passed on to the client (module doc).
+    fn expired(&self, clocks: Clocks) -> bool {
         self.deadline != StreamDeadline::Unbounded
-            && stream_window(self.deadline, Clocks::now()) == StreamWindow::Expired
+            && stream_window(self.deadline, clocks) == StreamWindow::Expired
     }
 
-    fn turn(&mut self, client_ready: bool, bridge_ready: bool, scratch: &mut [u8]) -> Step {
+    /// When the loop is to come back to it for its deadline, by `clocks`:
+    /// at the deadline, or at once when the deadline has passed with bytes
+    /// of it still waiting here (`expire` resets it then, not when its
+    /// client next reads). None for one with no deadline, or with nothing
+    /// waiting past it: the first bytes that come reset it.
+    fn wake_at(&self, clocks: Clocks) -> Option<Instant> {
+        match stream_window(self.deadline, clocks) {
+            StreamWindow::Unbounded => None,
+            StreamWindow::Remaining(left) => clocks.monotonic.checked_add(left),
+            StreamWindow::Expired => (!self.down.is_empty()).then_some(clocks.monotonic),
+        }
+    }
+
+    /// One turn. `clock` is read afresh right before each write to the
+    /// client: no verdict on the deadline is carried from one write to the
+    /// next.
+    fn turn(
+        &mut self,
+        client_ready: bool,
+        bridge_ready: bool,
+        scratch: &mut [u8],
+        clock: &mut dyn FnMut() -> Clocks,
+    ) -> Step {
         if !self.connected {
             if !bridge_ready {
                 return Step::Keep;
@@ -583,13 +605,14 @@ impl Open {
             self.connected = true;
             return Step::Keep;
         }
-        // The deadline before anything is passed on: what still waits
-        // here, or comes from the bridge, at or after it is dropped with
-        // the client, never handed over late.
-        let expired = self.expired();
-        // tiny_http's answer first: read before anything more is written
-        // to a side that may have closed.
-        if !self.down.is_empty() && (expired || self.down.flush(&self.client).is_err()) {
+        // The deadline is read afresh before each write to the client:
+        // what still waits here, or comes from the bridge, at or after it
+        // is dropped with the client, never handed over late. tiny_http's
+        // answer first: read before anything more is written to a side
+        // that may have closed.
+        if !self.down.is_empty()
+            && (self.expired(clock()) || self.down.flush(&self.client).is_err())
+        {
             return Step::ClientGone;
         }
         if self.down.is_empty() && bridge_ready {
@@ -597,7 +620,7 @@ impl Open {
                 // Read only with nothing waiting: the whole answer is in
                 // the kernel's hands by now.
                 Ok(0) => return Step::BackendEnded,
-                Ok(_) if expired => return Step::ClientGone,
+                Ok(_) if self.expired(clock()) => return Step::ClientGone,
                 Ok(read) => match send(&self.client, &scratch[..read]) {
                     Ok(sent) => self.down.keep(&scratch[sent..read]),
                     Err(_) => return Step::ClientGone,
@@ -804,12 +827,10 @@ impl Relay {
             match connection {
                 Connection::Open(open) => {
                     connecting += usize::from(!open.connected);
-                    // Woken at a stream's deadline: one with bytes still
-                    // waiting here is reset then (`expire`), not when its
-                    // client next reads.
-                    if let StreamWindow::Remaining(left) = stream_window(open.deadline, clocks)
-                        && let Some(at) = now.checked_add(left)
-                    {
+                    // Woken at a stream's deadline, or at once past it:
+                    // one with bytes still waiting here is reset then
+                    // (`expire`), not when its client next reads.
+                    if let Some(at) = open.wake_at(clocks) {
                         sooner(at);
                     }
                     let (client, bridge) = open.interest();
@@ -963,7 +984,12 @@ impl Relay {
         bridge_ready: bool,
         now: Instant,
     ) -> Option<Connection> {
-        match open.turn(client_ready, bridge_ready, &mut self.scratch) {
+        match open.turn(
+            client_ready,
+            bridge_ready,
+            &mut self.scratch,
+            &mut Clocks::now,
+        ) {
             Step::Keep => Some(Connection::Open(open)),
             Step::ClientGone => self.client_gone(open),
             Step::BackendEnded => {
@@ -1108,7 +1134,7 @@ impl Relay {
             .connections
             .iter()
             .filter(|(_, connection)| match connection {
-                Connection::Open(open) => !open.down.is_empty() && open.expired(),
+                Connection::Open(open) => !open.down.is_empty() && open.expired(Clocks::now()),
                 Connection::Tail(tail) => tail.until <= now,
                 Connection::Drain(_) => false,
             })

@@ -763,6 +763,7 @@ fn serve_requests_with_queue(
     let worker_handles: Vec<_> = (0..workers)
         .filter_map(|idx| spawn_request_worker(idx, &rq, shared))
         .collect();
+    let mut refusals = Refusals::default();
     loop {
         let request = match server.recv() {
             Ok(request) => request,
@@ -783,7 +784,7 @@ fn serve_requests_with_queue(
         // and no stream slot, and is told so (403) even with every one of
         // those taken.
         if shared.peers.client(&request).is_none() {
-            refuse_past_the_listener(request);
+            refusals.refuse(request);
             continue;
         }
         if stream::is_stream(&request) {
@@ -842,21 +843,108 @@ fn forbid_past_the_listener(request: Request) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// [`forbid_past_the_listener`] from the receive loop, on a thread of its
-/// own. Answering takes the request, and tiny_http then reads out the rest
-/// of a body its sender still owes: a sender that never sends it would
-/// hold whoever answered. The loop waits for nobody, and such a request is
-/// given no worker to hold either.
-fn refuse_past_the_listener(request: Request) {
-    let spawned = std::thread::Builder::new()
-        .name("serve-forbid".to_string())
-        .spawn(move || {
+/// How many requests past the listener are answered at once
+/// ([`Refusals`]).
+const REFUSERS: usize = 4;
+
+/// [`forbid_past_the_listener`] for the receive loop: at most [`REFUSERS`]
+/// threads, each started as it is first needed, each answering the next
+/// request of one queue.
+///
+/// Answering a request takes it, and tiny_http then reads out the rest of
+/// a body its sender still owes; dropping one unanswered answers it (500)
+/// and waits the same way. A sender that never sends its body holds
+/// whichever thread answers it until it sends or closes, and tiny_http
+/// gives no handle on its connection to end that sooner. So the receive
+/// loop only hands a request over ([`Refusals::refuse`]): it never answers
+/// or drops one itself, and waits for nobody. With every thread held, a
+/// request waits in the queue for the next that is free; one handed over
+/// when no thread could be started waits for one started later. However
+/// many such requests come, they take no more than [`REFUSERS`] threads,
+/// and no worker or stream slot.
+#[derive(Default)]
+struct Refusals {
+    queue: Arc<RefusalQueue>,
+    /// Threads started so far: each lasts until the queue is closed and
+    /// empty.
+    started: usize,
+}
+
+#[derive(Default)]
+struct RefusalQueue {
+    state: Mutex<RefusalState>,
+    cond: Condvar,
+}
+
+#[derive(Default)]
+struct RefusalState {
+    waiting: VecDeque<Request>,
+    closed: bool,
+}
+
+impl Refusals {
+    /// Hand `request` over to be answered 403 (struct doc). It is queued
+    /// first, so a thread that cannot be started leaves it waiting there,
+    /// never back on the caller's thread.
+    fn refuse(&mut self, request: Request) {
+        self.queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiting
+            .push_back(request);
+        self.queue.cond.notify_one();
+        if self.started < REFUSERS {
+            let queue = Arc::clone(&self.queue);
+            let spawned = std::thread::Builder::new()
+                .name("serve-forbid".to_string())
+                .spawn(move || queue.answer_all());
+            match spawned {
+                Ok(_) => self.started += 1,
+                Err(error) => {
+                    eprintln!("serve: no thread to refuse requests past the listener: {error}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Refusals {
+    /// The receive loop has ended: each thread ends once nothing waits.
+    fn drop(&mut self) {
+        self.queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed = true;
+        self.queue.cond.notify_all();
+    }
+}
+
+impl RefusalQueue {
+    /// One refusing thread: the next request, answered, until the queue is
+    /// closed and empty.
+    fn answer_all(&self) {
+        loop {
+            let request = {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(request) = state.waiting.pop_front() {
+                        break request;
+                    }
+                    if state.closed {
+                        return;
+                    }
+                    state = self
+                        .cond
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
             if let Err(error) = forbid_past_the_listener(request) {
                 eprintln!("serve: {error}");
             }
-        });
-    if let Err(error) = spawned {
-        eprintln!("serve: no thread to refuse a request past the listener: {error}");
+        }
     }
 }
 
@@ -10579,6 +10667,126 @@ mod tests {
             assert_eq!(status, 401, "the one stream slot is free: {body}");
         }
         drop((regular, stream));
+    }
+
+    /// A connection to `to` that sends a request owing a body of 64 KiB,
+    /// and never sends it.
+    fn owing_past(to: std::net::SocketAddr) -> std::net::TcpStream {
+        use std::io::Write;
+        let mut sender = std::net::TcpStream::connect(to).expect("connect");
+        sender
+            .write_all(b"POST /api/overview HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n")
+            .expect("send");
+        sender
+    }
+
+    /// Whether `sender` has been answered 403 by now (its read timeout).
+    fn refused_by_now(sender: &mut std::net::TcpStream) -> bool {
+        use std::io::Read;
+        let mut answer = [0u8; 256];
+        match sender.read(&mut answer) {
+            Ok(0) => panic!("closed without an answer"),
+            Ok(read) => {
+                let answer = String::from_utf8_lossy(&answer[..read]);
+                assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+                true
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                false
+            }
+            Err(error) => panic!("no answer: {error}"),
+        }
+    }
+
+    /// Round 6: requests past the listener take at most `REFUSERS`
+    /// threads, and handing one over never waits. Four times as many as
+    /// there are threads each owe a body they never send: each is handed
+    /// over at once, only `REFUSERS` of them are answered (a thread that
+    /// answered one then waits for its body), and the rest are answered in
+    /// turn, `REFUSERS` at a time, as the senders answered before close.
+    #[test]
+    fn requests_past_the_listener_take_a_bounded_number_of_threads() {
+        use std::time::{Duration, Instant};
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("listen");
+        let address = server.server_addr().to_ip().expect("an IP address");
+        let mut refusals = super::Refusals::default();
+        let mut waiting: Vec<std::net::TcpStream> = Vec::new();
+        for _ in 0..super::REFUSERS * 4 {
+            // One sender at a time: tiny_http gives each connection a task
+            // of its pool, and connections that come all at once can leave
+            // a task queued behind threads every one of which is held by a
+            // body never sent, so its request would never be received.
+            waiting.push(owing_past(address));
+            let request = server.recv().expect("a request");
+            let handed = Instant::now();
+            refusals.refuse(request);
+            assert!(
+                handed.elapsed() < Duration::from_millis(500),
+                "handing a request over waited {:?}",
+                handed.elapsed()
+            );
+        }
+        assert_eq!(refusals.started, super::REFUSERS);
+        for sender in &waiting {
+            sender
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .expect("timeout");
+        }
+        while !waiting.is_empty() {
+            let due = super::REFUSERS.min(waiting.len());
+            let mut answered = vec![false; waiting.len()];
+            let until = Instant::now() + Duration::from_secs(5);
+            while answered.iter().filter(|seen| **seen).count() < due {
+                assert!(Instant::now() < until, "not {due} answered within 5 s");
+                for (sender, seen) in waiting.iter_mut().zip(answered.iter_mut()) {
+                    *seen = *seen || refused_by_now(sender);
+                }
+            }
+            // A while longer: none more is answered while every thread
+            // waits for a body.
+            std::thread::sleep(Duration::from_millis(300));
+            for (sender, seen) in waiting.iter_mut().zip(answered.iter_mut()) {
+                *seen = *seen || refused_by_now(sender);
+            }
+            assert_eq!(
+                answered.iter().filter(|seen| **seen).count(),
+                due,
+                "more answered at once than there are threads to answer"
+            );
+            // Those answered close, and their threads go on to the next.
+            let mut answered = answered.into_iter();
+            waiting.retain(|_| !answered.next().unwrap_or(false));
+        }
+        assert_eq!(refusals.started, super::REFUSERS);
+    }
+
+    /// Round 6: a flood of requests past the listener, more than there are
+    /// threads to refuse them and each owing a body it never sends, never
+    /// holds the receive loop: the requests that come through the
+    /// listener are served all along.
+    #[test]
+    fn a_flood_past_the_listener_never_holds_the_receive_loop() {
+        use std::time::{Duration, Instant};
+        let (port, past) = serving_past(Some("secret"), Slots::new(1), Slots::new(1));
+        let flood: Vec<_> = (0..super::REFUSERS * 4).map(|_| owing_past(past)).collect();
+        // The receive loop has taken them all by now.
+        std::thread::sleep(Duration::from_millis(300));
+        for _ in 0..3 {
+            let asked = Instant::now();
+            let (status, body) = raw_status(port, "/api/overview", "");
+            assert_eq!(status, 401, "served through the listener: {body}");
+            assert!(
+                asked.elapsed() < Duration::from_secs(2),
+                "the receive loop was held for {:?}",
+                asked.elapsed()
+            );
+        }
+        drop(flood);
     }
 
     /// Rev 1: over HTTP, a stream from an address that holds its share of

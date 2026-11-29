@@ -4,15 +4,22 @@
 
 #![cfg(test)]
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
-use super::{BoundServer, StreamDeadline, TransportAbort};
+use super::{
+    BoundServer, Clocks, Connection, Door, Gate, Open, PeerTable, Pending, Relay, SCRATCH, Step,
+    StreamDeadline, TransportAbort, reset,
+};
 
 fn door() -> BoundServer {
     BoundServer::bind("127.0.0.1:0").expect("listen")
@@ -551,4 +558,201 @@ fn a_dropped_door_frees_its_port_and_closes_its_clients() {
     assert_eq!(again.address(), address);
     let (seen, _) = read_out(&mut idle);
     assert!(seen.is_empty(), "closed, nothing sent");
+}
+
+/// Two ends of one loopback connection: the loop's, which waits for
+/// nothing, and the other.
+fn loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+    let other = TcpStream::connect(listener.local_addr().expect("its address")).expect("connect");
+    let (ours, _) = listener.accept().expect("accept");
+    ours.set_nonblocking(true).expect("waits for nothing");
+    other
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    (ours, other)
+}
+
+/// A connection the loop relays, bound to `deadline`, with `queued` of
+/// tiny_http's answer waiting at the door: it, its client's own socket and
+/// tiny_http's end of its bridge.
+fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStream) {
+    let (client, page) = loopback_pair();
+    let (bridge, backend) = loopback_pair();
+    let mut down = Pending::default();
+    down.keep(queued);
+    let open = Open {
+        client,
+        key: bridge.local_addr().expect("the bridge's address"),
+        bridge,
+        gate: Arc::new(Gate::new()),
+        connected: true,
+        up: Pending::default(),
+        down,
+        client_ended: false,
+        bridge_told: false,
+        deadline,
+    };
+    (open, page, backend)
+}
+
+/// The loop over `open` alone, as `BoundServer::bind` makes it, with no
+/// listener.
+fn relay_of(open: Open) -> Relay {
+    let (wake, woken) = UnixStream::pair().expect("a pair");
+    for end in [&wake, &woken] {
+        end.set_nonblocking(true).expect("waits for nothing");
+    }
+    Relay {
+        listener: None,
+        backend: open.key,
+        sources: None,
+        woken,
+        door: Arc::new(Door {
+            wake,
+            asks: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        }),
+        peers: Arc::new(PeerTable::new()),
+        connections: HashMap::from([(0, Connection::Open(open))]),
+        next: 1,
+        scratch: vec![0; SCRATCH].into_boxed_slice(),
+        accept_after: None,
+        said_paused: false,
+        stopping: None,
+    }
+}
+
+/// Write to `socket` until it takes nothing more, again after a pause
+/// until a whole pass takes nothing: how much it took.
+fn fill_up(socket: &TcpStream) -> usize {
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut to = socket;
+    let mut taken = 0;
+    loop {
+        let mut this_pass = 0;
+        loop {
+            match to.write(&chunk) {
+                Ok(written) => this_pass += written,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling the client: {error}"),
+            }
+        }
+        if this_pass == 0 {
+            return taken;
+        }
+        taken += this_pass;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Wait at most 5 s for `socket` to be ready for `flags`.
+fn ready(socket: &TcpStream, flags: PollFlags) {
+    let mut fds = [PollFd::new(socket, flags)];
+    let at_most = Timespec::try_from(Duration::from_secs(5)).expect("a timeout");
+    assert_eq!(
+        poll(&mut fds, Some(&at_most)).expect("poll"),
+        1,
+        "{flags:?}"
+    );
+}
+
+/// Round 6: the deadline is read afresh right before each write to the
+/// client, never carried from one write to the next. In one turn the
+/// bytes waiting at the door go out before the deadline; the deadline
+/// passes; and what tiny_http wrote next, read from the bridge in the same
+/// turn, is not handed over: the client is reset instead.
+#[test]
+fn the_deadline_is_read_again_before_each_write_to_the_client() {
+    let start = Instant::now();
+    let closes_at = start + Duration::from_mins(1);
+    let (mut open, mut page, mut backend) =
+        relayed(StreamDeadline::Monotonic { closes_at }, b"<queued in time>");
+    backend
+        .write_all(b"<from the bridge>")
+        .expect("tiny_http writes");
+    ready(&open.bridge, PollFlags::IN);
+    // Before the deadline at the first reading, at it from the second on.
+    let reads = Cell::new(0);
+    let mut clock = || {
+        reads.set(reads.get() + 1);
+        let monotonic = if reads.get() == 1 { start } else { closes_at };
+        Clocks {
+            monotonic,
+            wall_ms: None,
+        }
+    };
+    let step = open.turn(true, true, &mut [0u8; 1024], &mut clock);
+    assert!(
+        matches!(step, Step::ClientGone),
+        "the bridge's bytes were passed on by a reading of the clocks taken before the deadline"
+    );
+    assert_eq!(reads.get(), 2, "one reading before each write");
+    read_until(&mut page, b"<queued in time>");
+    reset(open.client);
+    let (rest, clean) = read_out(&mut page);
+    assert!(!clean, "reset, not ended in order");
+    assert!(
+        !holds(&rest, b"<from the bridge>"),
+        "handed over after the deadline: {}",
+        String::from_utf8_lossy(&rest)
+    );
+}
+
+/// Round 6: a deadline the loop finds passed as it goes to wait, with
+/// bytes still waiting at the door for a client that takes none, is acted
+/// on at once: the wait ends then, not when the client next reads. The
+/// client, taking bytes again right after the deadline (writable at
+/// expiry), is reset in the loop's next pass and never handed what waited.
+#[test]
+fn a_client_writable_only_after_its_deadline_is_reset_and_never_handed_what_waited() {
+    let (open, mut page, _backend) = relayed(
+        StreamDeadline::Monotonic {
+            closes_at: Instant::now(),
+        },
+        b"<queued>",
+    );
+    // The client takes nothing: every buffer on its way is full.
+    let filler = fill_up(&open.client);
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    // Were the deadline slept through, this wakes the wait after 3 s.
+    let wake = relay.door.wake.try_clone().expect("the wake end");
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = (&wake).write(&[0]);
+    });
+    let asked = Instant::now();
+    relay.wait().expect("the wait");
+    let waited = asked.elapsed();
+    assert!(
+        waited < Duration::from_secs(1),
+        "a deadline already passed with bytes waiting was slept through for {waited:?}"
+    );
+    // The client reads again: it takes what it was sent before the
+    // deadline, and its socket is writable from then on.
+    let (took, taken) = std::sync::mpsc::channel();
+    let reading = std::thread::spawn(move || {
+        let mut sent = vec![0u8; filler];
+        page.read_exact(&mut sent).expect("what was sent in time");
+        took.send(()).expect("told");
+        read_out(&mut page)
+    });
+    taken
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the client took what it was sent");
+    // The loop's next pass: the client is ready to take more.
+    let Some(Connection::Open(open)) = relay.connections.get(&0) else {
+        panic!("reset before the client was ready");
+    };
+    ready(&open.client, PollFlags::OUT);
+    relay.turn(0, true, false, Instant::now());
+    relay.expire(Instant::now());
+    assert!(gate.severed(), "the client was not reset at its deadline");
+    let (rest, clean) = reading.join().expect("the reader");
+    assert!(!clean, "reset, not ended in order");
+    assert!(
+        !holds(&rest, b"<queued>"),
+        "what waited at the door was handed over after the deadline"
+    );
 }

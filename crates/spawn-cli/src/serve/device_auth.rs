@@ -3,6 +3,7 @@
 //! cookie-backed mutations, and `/api/auth/*` lifecycle endpoints.
 
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -368,14 +369,17 @@ pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
 ///   else (`https`, `wss`, a typo) makes the request HTTPS.
 /// - `Forwarded`, every line ([`forwarded_is_plain_http`]): each must be
 ///   well formed in every element and every parameter, whatever its name
-///   ([`forwarded_pair`]), and each `proto` it carries exactly `http`. A
-///   parameter that is no `name=value` (no `=`, an empty or impossible
-///   name or value, an empty element or `;` segment, a quoted-string left
-///   open or followed by more), or a `proto` of any other scheme, makes
-///   the request HTTPS. A quoted-string left open would otherwise swallow
-///   what a proxy appended after it (`for="x` and then `, proto=https`),
-///   and a line that is not what RFC 7239 writes is not one to take a
-///   scheme from.
+///   ([`forwarded_pair`]), no element may name a parameter twice (in any
+///   case), every `for`, `by` and `host` must hold a value RFC 7239 allows
+///   ([`forwarded_value_is_valid`]), and each `proto` it carries must be
+///   exactly `http`. A parameter that is no `name=value` (no `=`, an empty
+///   or impossible name or value, an empty element or `;` segment, a
+///   quoted-string left open or followed by more), a parameter named twice
+///   in one element, a `for`/`by` that is no node or a `host` that is no
+///   host, or a `proto` of any other scheme, makes the request HTTPS. A
+///   quoted-string left open would otherwise swallow what a proxy appended
+///   after it (`for="x` and then `, proto=https`), and a line that is not
+///   what RFC 7239 writes is not one to take a scheme from.
 pub(super) fn is_https_request(request: &Request) -> bool {
     request.headers().iter().any(|hdr| {
         let value = hdr.value.as_str();
@@ -393,27 +397,138 @@ pub(super) fn is_https_request(request: &Request) -> bool {
 
 /// Whether one `Forwarded` header line (RFC 7239: comma-separated elements,
 /// one per proxy, each a semicolon-separated list of `name=value` pairs)
-/// says nothing but plain HTTP: every element and every pair of it is well
-/// formed ([`forwarded_pair`]), whatever the pair's name, and every `proto`
-/// in it, at any hop, is `http`. The parameter's name and the scheme are
-/// case-insensitive, and the scheme may be a quoted-string. A separator
-/// inside a quoted-string (`for="[2001:db8::1]:4711"`, or text made to look
-/// like a parameter) separates nothing. A well-formed line that names no
-/// `proto` at all says nothing about the scheme; an empty line, element or
-/// pair is not well formed.
+/// says nothing but plain HTTP: every element of it does
+/// ([`forwarded_element_is_plain_http`]). A separator inside a
+/// quoted-string (`for="[2001:db8::1]:4711"`, or text made to look like a
+/// parameter) separates nothing. A well-formed line that names no `proto`
+/// at all says nothing about the scheme; an empty line, element or pair is
+/// not well formed.
 fn forwarded_is_plain_http(value: &str) -> bool {
-    let Some(elements) = split_outside_quotes(value, ',') else {
+    split_outside_quotes(value, ',')
+        .is_some_and(|elements| elements.into_iter().all(forwarded_element_is_plain_http))
+}
+
+/// Whether one `Forwarded` element says nothing but plain HTTP: every pair
+/// of it is well formed ([`forwarded_pair`]), whatever its name; no name
+/// comes twice, in any case (RFC 7239 §4: which of the two a proxy meant
+/// cannot be told); each standardized value is one RFC 7239 allows
+/// ([`forwarded_value_is_valid`]); and its `proto`, if any, is `http`. The
+/// parameter's name and the scheme are case-insensitive, and the scheme
+/// may be a quoted-string.
+fn forwarded_element_is_plain_http(element: &str) -> bool {
+    let Some(pairs) = split_outside_quotes(element, ';') else {
         return false;
     };
-    elements.into_iter().all(|element| {
-        split_outside_quotes(element, ';').is_some_and(|pairs| {
-            pairs.into_iter().all(|pair| {
-                forwarded_pair(pair).is_some_and(|(name, value)| {
-                    !name.eq_ignore_ascii_case("proto") || value.eq_ignore_ascii_case("http")
-                })
-            })
+    let mut names: Vec<String> = Vec::with_capacity(pairs.len());
+    pairs.into_iter().all(|pair| {
+        forwarded_pair(pair).is_some_and(|(name, value)| {
+            let name = name.to_ascii_lowercase();
+            let plain = !names.contains(&name)
+                && forwarded_value_is_valid(&name, &value)
+                && (name != "proto" || value.eq_ignore_ascii_case("http"));
+            names.push(name);
+            plain
         })
     })
+}
+
+/// Whether `value` is one RFC 7239 allows for the parameter `name` (in
+/// lower case): a node for `for` and `by` (§§5.1, 5.2,
+/// [`is_forwarded_node`]), a host for `host` (§5.3,
+/// [`is_forwarded_host`]). `proto` is read for its scheme alone, and a
+/// parameter RFC 7239 does not standardize takes any value.
+fn forwarded_value_is_valid(name: &str, value: &str) -> bool {
+    match name {
+        "for" | "by" => is_forwarded_node(value),
+        "host" => is_forwarded_host(value),
+        _ => true,
+    }
+}
+
+/// `text` cut where its port would begin: after the closing `]` of one
+/// that opens with `[`, else at its first `:`. The second part is empty
+/// or begins with what follows.
+fn split_port(text: &str) -> (&str, &str) {
+    let at = match text.find(']') {
+        Some(end) if text.starts_with('[') => end + 1,
+        _ => text.find(':').unwrap_or(text.len()),
+    };
+    text.split_at(at)
+}
+
+/// For `text` in `[` and `]`, whether what is inside is an IPv6 address;
+/// None for any other `text`.
+fn bracketed_ipv6(text: &str) -> Option<bool> {
+    text.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .map(|inner| inner.parse::<Ipv6Addr>().is_ok())
+}
+
+/// RFC 7239 §6 `node = nodename [ ":" node-port ]`: the nodename an IPv4
+/// address, an IPv6 address in `[` and `]`, `unknown` or an obfuscated
+/// identifier (`_` and then letters, digits, `.`, `_`, `-`); the port a
+/// number of at most five digits that fits 16 bits, or an obfuscated one.
+fn is_forwarded_node(node: &str) -> bool {
+    let (nodename, port) = split_port(node);
+    let nodename_ok = bracketed_ipv6(nodename).unwrap_or_else(|| {
+        nodename.parse::<Ipv4Addr>().is_ok()
+            || nodename.eq_ignore_ascii_case("unknown")
+            || is_obfuscated(nodename)
+    });
+    nodename_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|port| is_port(port) || is_obfuscated(port)))
+}
+
+/// RFC 7239 §5.3, the `Host` syntax (RFC 7230 §5.4): `uri-host [ ":" port ]`,
+/// the host an IPv6 address in `[` and `]` or a registered name (RFC 3986:
+/// letters, digits, ``-._~!$&'()*+,;=`` and `%` with two hex digits), not
+/// empty; the port as [`is_port`] reads it.
+fn is_forwarded_host(host: &str) -> bool {
+    let (uri_host, port) = split_port(host);
+    bracketed_ipv6(uri_host).unwrap_or_else(|| is_reg_name(uri_host))
+        && (port.is_empty() || port.strip_prefix(':').is_some_and(is_port))
+}
+
+/// `_` and then at least one letter, digit, `.`, `_` or `-` (RFC 7239 §6.3).
+fn is_obfuscated(text: &str) -> bool {
+    text.strip_prefix('_').is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    })
+}
+
+/// One to five digits whose number fits a port (at most 65535).
+fn is_port(text: &str) -> bool {
+    (1..=5).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && text.parse::<u16>().is_ok()
+}
+
+/// A registered name (RFC 3986 `reg-name`), not empty: unreserved
+/// characters, sub-delims and percent-encoded octets.
+fn is_reg_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' if bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                at += 3;
+            }
+            byte if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte) => {
+                at += 1;
+            }
+            _ => return false,
+        }
+    }
+    !bytes.is_empty()
 }
 
 /// `text` cut at each `separator` that is outside a quoted-string (`"` to
@@ -1509,9 +1624,9 @@ mod tests {
             "xproto=https",
             "proto-x=https",
             // Text inside a closed quoted-string is no parameter.
-            r#"for="a;proto=https""#,
-            r#"for="a, proto=https""#,
-            r#"for="\";proto=https""#,
+            r#"ext="a;proto=https""#,
+            r#"ext="a, proto=https""#,
+            r#"ext="\";proto=https""#,
             r#"for="[2001:db8:cafe::17]:4711";proto=http"#,
             // A quoted-pair is the character it takes.
             r#"proto="h\ttp""#,
@@ -1644,8 +1759,7 @@ mod tests {
             "for=_hidden, for=_SEVKISEK;proto=http",
             "for=unknown;proto=http;by=_proxy-1",
             "proto=http ; for=1.2.3.4 , by=10.0.0.1\t;\thost=example.com",
-            r#"for="a b";proto=http"#,
-            "for=\"tab\\\tand \\\"quote\\\"\";proto=http",
+            "ext=\"tab\\\tand \\\"quote\\\"\";proto=http",
             "a!#$%&'*+-.^_`|~9=b!#$%&'*+-.^_`|~9;proto=http",
         ] {
             assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
@@ -1661,6 +1775,93 @@ mod tests {
             r#"for=192.0.2.43, for="[2001:db8:cafe::17]";Proto="HTTPS""#,
         ] {
             assert!(!forwarded_is_plain_http(https), "{https:?} is HTTPS");
+        }
+    }
+
+    /// Round 6: one element names each parameter at most once, in any
+    /// case (RFC 7239 §4), and `for`, `by` and `host` hold only what RFC
+    /// 7239 §§5-6 allows: a node (an IPv4 address, an IPv6 address in
+    /// brackets, `unknown` or an obfuscated identifier, with an optional
+    /// port or obfuscated port) and a host (`uri-host [":" port]`). A line
+    /// that breaks either is not one to take plain HTTP from: the request
+    /// is HTTPS.
+    #[test]
+    fn a_repeated_or_invalid_standard_forwarded_parameter_fails_closed() {
+        for invalid in [
+            // A parameter named twice in one element, in any case.
+            "proto=http;proto=http",
+            "proto=http;PROTO=http",
+            r#"Proto=http;proto="http""#,
+            "for=1.2.3.4;For=5.6.7.8;proto=http",
+            "by=10.0.0.1;BY=10.0.0.2;proto=http",
+            "host=example.com;Host=example.org;proto=http",
+            "ext=a;EXT=b;proto=http",
+            "for=1.2.3.4, proto=http;proto=http",
+            // A `for` or `by` that is no node.
+            r#"for="a b";proto=http"#,
+            "for=a;proto=http",
+            "for=example.com;proto=http",
+            "by=localhost;proto=http",
+            "for=_;proto=http",
+            "for=_a~b;proto=http",
+            "for=unknownx;proto=http",
+            "for=256.1.1.1;proto=http",
+            "for=1.2.3;proto=http",
+            "for=01.2.3.4;proto=http",
+            r#"for="[1.2.3.4]";proto=http"#,
+            r#"for="[2001:db8::zz]";proto=http"#,
+            r#"for="[2001:db8::1";proto=http"#,
+            r#"for="2001:db8::1";proto=http"#,
+            r#"for="[2001:db8::1]x";proto=http"#,
+            // A port that is no port.
+            r#"for="1.2.3.4:";proto=http"#,
+            r#"for="1.2.3.4:65536";proto=http"#,
+            r#"for="1.2.3.4:000080";proto=http"#,
+            r#"for="1.2.3.4:8a";proto=http"#,
+            r#"for="1.2.3.4:_";proto=http"#,
+            r#"for="1.2.3.4:80:81";proto=http"#,
+            r#"by="[2001:db8::1]:99999";proto=http"#,
+            // A `host` that is no host.
+            r#"host="exa mple.com";proto=http"#,
+            r#"host="ex@mple.com";proto=http"#,
+            r#"host="example.com:";proto=http"#,
+            r#"host="example.com:http";proto=http"#,
+            r#"host="example.com:70000";proto=http"#,
+            r#"host=":80";proto=http"#,
+            r#"host="[2001:db8::1";proto=http"#,
+            r#"host="%zzexample.com";proto=http"#,
+        ] {
+            assert!(
+                !forwarded_is_plain_http(invalid),
+                "{invalid:?} fails closed"
+            );
+            assert!(
+                is_https_request(&request_with(&[("Forwarded", invalid)])),
+                "{invalid:?} makes the request HTTPS"
+            );
+        }
+        for plain in [
+            "for=192.0.2.43;by=203.0.113.43;host=example.com;proto=http",
+            "for=unknown;by=UNKNOWN;proto=http",
+            "for=_hidden;by=_SEVKISEK;proto=http",
+            r#"for="_gazonk:_port";proto=http"#,
+            r#"for="192.0.2.43:47011";proto=http"#,
+            r#"for="192.0.2.43:0";by="203.0.113.43:65535";proto=http"#,
+            r#"for="[2001:db8:cafe::17]:4711";by="[::1]";proto=http"#,
+            r#"for="[::ffff:192.0.2.1]";proto=http"#,
+            r#"host="example.com:8443";proto=http"#,
+            r#"host="[2001:db8::1]:443";proto=http"#,
+            "host=ex%41mple.com;proto=http",
+            "host=127.0.0.1;proto=http",
+            // The same name in two elements is two proxies' words.
+            "proto=http, proto=http",
+            "for=1.2.3.4;proto=http, for=5.6.7.8;proto=http",
+        ] {
+            assert!(forwarded_is_plain_http(plain), "{plain:?} is plain HTTP");
+            assert!(
+                !is_https_request(&request_with(&[("Forwarded", plain)])),
+                "{plain:?} is a plain HTTP request"
+            );
         }
     }
 
