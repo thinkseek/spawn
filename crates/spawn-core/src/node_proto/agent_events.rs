@@ -78,9 +78,18 @@ fn valid_bounded_key(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_EVENT_KEY_BYTES && !text.chars().any(char::is_control)
 }
 
-/// Validates a single-segment node-local terminal identifier (`"t7"`, never `"n252/t7"`).
+/// Validates a single-segment node-local terminal identifier (`"t7"`, never `"n252/t7"`),
+/// matching PostgreSQL `spawn_node_gw_agent_events` strict ASCII grammar
+/// `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
 pub fn validate_node_local_terminal(raw: &str) -> Result<TerminalAddress, Error> {
-    if raw.len() > 128 {
+    let bytes = raw.as_bytes();
+    if raw.is_empty()
+        || raw.len() > 128
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
         return Err(Error::Body("terminal"));
     }
     let addr = TerminalAddress::parse(raw).map_err(|_| Error::Body("terminal"))?;
@@ -197,12 +206,27 @@ mod tests {
         assert!(!serialized.contains("ghp_012345"));
         assert!(serialized.contains(REDACTED));
 
-        for bad_term in ["n252/t7", "../t7", "", "bad term"] {
+        let too_long_term = "a".repeat(129);
+        for bad_term in [
+            "n252/t7",
+            "../t7",
+            ".",
+            "..",
+            "-t1",
+            ".t1",
+            "_t1",
+            "",
+            "bad term",
+            "\u{00a0}t1",
+            "t1\u{2028}x",
+            "t1\u{202e}x",
+            too_long_term.as_str(),
+        ] {
             let mut bad = push.clone();
             bad.terminal = bad_term.to_string();
             assert!(
                 NodeAgentEventsPush::parse(&proto_json::to_vec(&bad)).is_err(),
-                "{bad_term}"
+                "{bad_term:?}"
             );
         }
 

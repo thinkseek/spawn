@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_cas::{Digest, Store, is_valid_name};
 use spawn_core::event::EventKind;
+use spawn_core::node_proto::Limit;
 use spawn_core::node_proto::agent_events::{
     MAX_EVENT_KEY_BYTES, MAX_NODE_AGENT_EVENTS_BATCH, validate_node_local_terminal,
 };
@@ -385,7 +386,21 @@ fn sanitize_node_agent_events(items: &[NodeAgentEventItemReq]) -> Result<Value, 
     Ok(json!({ "events": sanitized }))
 }
 
+fn check_node_agent_events_size(body_len: usize) -> Option<IpcResponse> {
+    let limit = Limit::AgentEvents.bytes();
+    (body_len > limit).then(|| {
+        err_json(
+            413,
+            "payload_too_large",
+            format!("node/agent-events body exceeds {limit} bytes"),
+        )
+    })
+}
+
 fn handle_node_agent_events(body: &[u8], state: &IpcState) -> IpcResponse {
+    if let Some(resp) = check_node_agent_events_size(body.len()) {
+        return resp;
+    }
     let parsed: NodeAgentEventsReq = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {

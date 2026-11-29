@@ -3966,23 +3966,23 @@ fn grading() -> Result<Value, String> {
     ))
 }
 
-/// Matches `nodes::v1::LOST_AFTER_MS` (`spawn_node_sweep` lease window).
-const NODE_V1_LOST_AFTER_MS: i64 = 90_000;
-
-fn v1_node_is_lost(node: &spawn_postgres::NodeV1, now: i64) -> bool {
+/// Evaluate whether a `spawn-node` v1 host has missed heartbeats past `lost_after_ms`
+/// (`spawn_node_failover_policy.lost_ms`, default [`spawn_postgres::DEFAULT_NODE_LOST_MS`]).
+fn v1_node_is_lost(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> bool {
     node.status == spawn_postgres::NodeStatus::Active
         && node
             .last_beat_ms
-            .is_none_or(|beat| now.saturating_sub(beat) > NODE_V1_LOST_AFTER_MS)
+            .is_none_or(|beat| now.saturating_sub(beat) > lost_after_ms)
 }
 
-fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64) -> String {
-    let mut state =
-        if node.status == spawn_postgres::NodeStatus::Active && v1_node_is_lost(node, now) {
-            "lost".to_string()
-        } else {
-            node.status.as_str().to_string()
-        };
+fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> String {
+    let mut state = if node.status == spawn_postgres::NodeStatus::Active
+        && v1_node_is_lost(node, now, lost_after_ms)
+    {
+        "lost".to_string()
+    } else {
+        node.status.as_str().to_string()
+    };
     if node.drained {
         state.push_str(",drained");
     }
@@ -3992,17 +3992,17 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64) -> String {
     state
 }
 
-fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64) -> Value {
+fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
     json!({
         "name": node.name,
         "proto": "node-v1",
         "node_id": node.node_id,
         "cell_id": node.cell_id,
         "status": node.status,
-        "state": v1_node_state(node, now),
+        "state": v1_node_state(node, now, lost_after_ms),
         "drained": node.drained,
         "degraded": node.degraded,
-        "lost": v1_node_is_lost(node, now),
+        "lost": v1_node_is_lost(node, now, lost_after_ms),
         "host_fault_strikes": node.host_fault_strikes,
         "last_beat_ms": node.last_beat_ms,
         "spec_sha256": node.spec_sha256,
@@ -4018,6 +4018,7 @@ fn merge_nodes_with_v1(
     v1: &[spawn_postgres::NodeV1],
     now: i64,
     threshold: u8,
+    lost_after_ms: i64,
 ) -> Value {
     crate::nodes::power::with_soft_drain(&mut p1, threshold);
     let mut all = match p1 {
@@ -4026,16 +4027,19 @@ fn merge_nodes_with_v1(
         other => vec![other],
     };
     if !v1.is_empty() {
-        let originals: Vec<String> = v1.iter().map(|node| v1_node_state(node, now)).collect();
+        let originals: Vec<String> = v1
+            .iter()
+            .map(|node| v1_node_state(node, now, lost_after_ms))
+            .collect();
         let mut v1_array = Value::Array(
             v1.iter()
                 .zip(&originals)
                 .map(|(node, original_state)| {
-                    let mut obj = v1_node_json(node, now);
+                    let mut obj = v1_node_json(node, now, lost_after_ms);
                     let mapped = if node.drained {
                         "drained"
                     } else if node.status == spawn_postgres::NodeStatus::Active
-                        && !v1_node_is_lost(node, now)
+                        && !v1_node_is_lost(node, now, lost_after_ms)
                         && !node.degraded
                     {
                         "live"
@@ -4062,6 +4066,21 @@ fn merge_nodes_with_v1(
     public_nodes(Value::Array(all))
 }
 
+fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, String> {
+    match store.node_failover_policy() {
+        Ok(policy) => Ok(policy.lost_ms),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("spawn_node_failover_policy") && message.contains("does not exist")
+            {
+                Ok(spawn_postgres::DEFAULT_NODE_LOST_MS)
+            } else {
+                Err(message)
+            }
+        }
+    }
+}
+
 /// `/api/nodes`: every legacy P1 node joined and not removed (multi-host P1,
 /// crate nodes.rs) plus every enrolled `spawn-node` v1 node (`spawn_node_state`),
 /// `{nodes: [...]}`, read through the reader login like every other read. No
@@ -4084,11 +4103,17 @@ fn nodes() -> Result<Value, String> {
             }
         }
     };
+    let lost_ms = if v1.is_empty() {
+        spawn_postgres::DEFAULT_NODE_LOST_MS
+    } else {
+        node_v1_lost_after_ms(&store)?
+    };
     let merged = merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
+        lost_ms,
     );
     Ok(json!({ "nodes": merged }))
 }
@@ -11545,8 +11570,13 @@ mod tests {
         ndegraded.degraded = true;
         ndegraded.host_fault_strikes = 3;
 
-        let merged =
-            super::merge_nodes_with_v1(p1, &[n252, nlost, nbatt, ndrained, ndegraded], now, 20);
+        let merged = super::merge_nodes_with_v1(
+            p1,
+            &[n252, nlost, nbatt, ndrained, ndegraded],
+            now,
+            20,
+            spawn_postgres::DEFAULT_NODE_LOST_MS,
+        );
         let rows = merged.as_array().expect("merged array");
         assert_eq!(rows.len(), 6);
 
@@ -11595,6 +11625,62 @@ mod tests {
         assert_eq!(r_degraded["state"], "active,degraded");
         assert_eq!(r_degraded["host_fault_strikes"], 3);
         assert_eq!(r_degraded["schedulable"], false);
+    }
+
+    #[test]
+    fn merge_nodes_with_v1_tracks_failover_policy_lost_ms_default_and_tuned() {
+        let schema = spawn_postgres::testing::TestSchema::new("serve_v1_policy_lost");
+        let owner = spawn_postgres::PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("owner connect");
+        let base_url = schema.url();
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let reader_url =
+            spawn_postgres::role_url_with_passfile(&owner_in_schema, "spawn_reader", None)
+                .expect("reader url");
+        let reader = spawn_postgres::PostgresStore::connect_with_options(
+            &reader_url,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("reader connect");
+
+        let mut silent_20s = sample_v1_node("n252");
+        silent_20s.last_beat_ms = Some(1_000_000);
+        let batch = [silent_20s];
+
+        // Default 30s: 20s silent stays active, 35s silent becomes lost.
+        let default_ms = super::node_v1_lost_after_ms(&reader).expect("default policy via reader");
+        assert_eq!(default_ms, 30_000);
+        let at_20s = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, default_ms);
+        assert_eq!(at_20s[0]["state"], "active");
+        assert_eq!(at_20s[0]["lost"], false);
+        let at_35s = super::merge_nodes_with_v1(json!([]), &batch, 1_035_000, 0, default_ms);
+        assert_eq!(at_35s[0]["state"], "lost");
+        assert_eq!(at_35s[0]["lost"], true);
+
+        // Tuned to 15s: 20s silent now displays lost via reader lookup.
+        owner
+            .set_node_failover_policy(15_000, 30_000, 30_000)
+            .unwrap();
+        let tuned_15s = super::node_v1_lost_after_ms(&reader).expect("15s policy via reader");
+        assert_eq!(tuned_15s, 15_000);
+        let at_20s_short = super::merge_nodes_with_v1(json!([]), &batch, 1_020_000, 0, tuned_15s);
+        assert_eq!(at_20s_short[0]["state"], "lost");
+        assert_eq!(at_20s_short[0]["lost"], true);
+
+        // Tuned to 120s: 50s silent stays active via reader lookup.
+        owner
+            .set_node_failover_policy(120_000, 30_000, 30_000)
+            .unwrap();
+        let tuned_120s = super::node_v1_lost_after_ms(&reader).expect("120s policy via reader");
+        assert_eq!(tuned_120s, 120_000);
+        let at_50s_long = super::merge_nodes_with_v1(json!([]), &batch, 1_050_000, 0, tuned_120s);
+        assert_eq!(at_50s_long[0]["state"], "active");
+        assert_eq!(at_50s_long[0]["lost"], false);
     }
 
     #[test]

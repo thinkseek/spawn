@@ -14,7 +14,7 @@
 //!   (monotonic) it runs the small [`BEAT`] on each SSH node (one bounded
 //!   probe in flight per node, on a thread of its own), records
 //!   `node.heartbeat` every [`RECORD_EVERY_MS`] while the node answers,
-//!   `node.lost` after `SPAWN_NODE_LOST_SECS` (30) without an answer, and
+//!   `node.lost` after `SPAWN_NODE_LOST_SECS` (60) without an answer, and
 //!   `node.back` at the next one. Each names its `join`, the event of the
 //!   node's current `node.joined`, which the writer compares under the append
 //!   lock: a probe of a join since removed records nothing. At each read of
@@ -117,8 +117,8 @@ pub(crate) const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const RECORD_EVERY_MS: i64 = 600_000;
 /// `SPAWN_NODE_LOST_SECS`: its default and range (at least a probe
 /// interval plus a probe's bound).
-const LOST_SECS: u64 = 30;
-const LOST_RANGE: std::ops::RangeInclusive<u64> = 10..=86_400;
+const LOST_SECS: u64 = 60;
+const LOST_RANGE: std::ops::RangeInclusive<u64> = 30..=86_400;
 /// How often the worker reads the membership: while no node is joined,
 /// and while one is.
 const IDLE_LIST_EVERY_MS: i64 = 60_000;

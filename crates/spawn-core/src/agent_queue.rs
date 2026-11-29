@@ -19,7 +19,7 @@ use crate::agent_events::{
     EventFidelity, EventOrigin, FusedAgentEvent, FusedEventKind, FusedEventsReport,
 };
 use crate::event::EventKind;
-use crate::id::{AgentId, SessionId};
+use crate::id::SessionId;
 use crate::redact::{redact, redact_event};
 use crate::tui::{ScreenGuard, TerminalAddress, TerminalOrigin, TuiActionOutcome};
 
@@ -329,12 +329,9 @@ pub struct AgentQueueDrainOutcome {
 /// Deterministic ledger identity binding for a global Herdr terminal address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLedgerIdentity {
-    /// Existing Spawn session id when `origin` is `SpawnManaged` with a valid `SessionId`.
+    /// Existing Spawn session id when `origin` is `SpawnManaged` with a valid `SessionId`
+    /// and a non-federated local terminal address.
     pub preferred_session: Option<SessionId>,
-    /// Deterministic collision-resistant fallback `AgentId` (`agent_term_<slug>_<hash16>`).
-    pub fallback_agent: AgentId,
-    /// Deterministic collision-resistant fallback `SessionId` (`session_term_<slug>_<hash16>`).
-    pub fallback_session: SessionId,
 }
 
 /// One validated, secret-redacted observation ready for idempotent `spawn_events` ingest.
@@ -455,43 +452,25 @@ pub fn redacted_queue_summary(text: &str) -> Option<String> {
     Some(truncate_chars(trimmed, MAX_QUEUE_AUDIT_SUMMARY_CHARS))
 }
 
-/// Derives deterministic ledger `AgentId` / `SessionId` bindings for `address` and `origin`.
+/// Resolves optional managed-session affinity for `address` and `origin`.
+/// Federated remote terminals (`<machine>/<terminal>`) never inherit a local
+/// `SpawnManaged` `preferred_session`.
 #[must_use]
 pub fn resolve_terminal_ledger_identity(
     address: &TerminalAddress,
     origin: &TerminalOrigin,
 ) -> AgentLedgerIdentity {
-    let hash16 = sha256_prefix(address.as_str(), 16);
-    let mut slug: String = address
-        .as_str()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
+    let preferred_session = if address.is_federated() {
+        None
+    } else {
+        match origin {
+            TerminalOrigin::SpawnManaged { owner_session, .. } => {
+                SessionId::new(owner_session.clone()).ok()
             }
-        })
-        .take(16)
-        .collect();
-    if slug.is_empty() {
-        slug.push_str("term");
-    }
-    let fallback_agent =
-        AgentId::new(format!("agent_term_{slug}_{hash16}")).expect("bounded valid agent id");
-    let fallback_session =
-        SessionId::new(format!("session_term_{slug}_{hash16}")).expect("bounded valid session id");
-    let preferred_session = match origin {
-        TerminalOrigin::SpawnManaged { owner_session, .. } => {
-            SessionId::new(owner_session.clone()).ok()
+            TerminalOrigin::External => None,
         }
-        TerminalOrigin::External => None,
     };
-    AgentLedgerIdentity {
-        preferred_session,
-        fallback_agent,
-        fallback_session,
-    }
+    AgentLedgerIdentity { preferred_session }
 }
 
 /// Builds a deterministic, control-char-free `source_event_id` within `MAX_QUEUE_KEY_BYTES`.
@@ -792,33 +771,47 @@ mod tests {
 
     #[test]
     fn ledger_identity_avoids_collisions_and_honors_spawn_managed() {
-        let a = TerminalAddress::parse("a/b").unwrap();
-        let b = TerminalAddress::parse("a_b").unwrap();
         let local = TerminalAddress::parse("t7").unwrap();
-        let m1 = TerminalAddress::federated("n252", "t7").unwrap();
-        let m2 = TerminalAddress::federated("n253", "t7").unwrap();
-        let id_a = resolve_terminal_ledger_identity(&a, &TerminalOrigin::External);
-        let id_b = resolve_terminal_ledger_identity(&b, &TerminalOrigin::External);
-        let id_local = resolve_terminal_ledger_identity(&local, &TerminalOrigin::External);
-        let id_m1 = resolve_terminal_ledger_identity(&m1, &TerminalOrigin::External);
-        let id_m2 = resolve_terminal_ledger_identity(&m2, &TerminalOrigin::External);
-        assert_ne!(id_a.fallback_agent, id_b.fallback_agent);
-        assert_ne!(id_a.fallback_session, id_b.fallback_session);
-        assert_ne!(id_local.fallback_session, id_m1.fallback_session);
-        assert_ne!(id_m1.fallback_session, id_m2.fallback_session);
-        assert!(id_a.preferred_session.is_none());
+        let remote = TerminalAddress::federated("n252", "t7").unwrap();
+        assert!(
+            resolve_terminal_ledger_identity(&local, &TerminalOrigin::External)
+                .preferred_session
+                .is_none()
+        );
+        assert!(
+            resolve_terminal_ledger_identity(&remote, &TerminalOrigin::External)
+                .preferred_session
+                .is_none()
+        );
 
         let managed = TerminalOrigin::SpawnManaged {
             owner_session: "session_worker_1".to_string(),
             terminal_name: "spawn-1".to_string(),
             workspace: None,
         };
-        let id_m = resolve_terminal_ledger_identity(&a, &managed);
+        let id_local = resolve_terminal_ledger_identity(&local, &managed);
         assert_eq!(
-            id_m.preferred_session
+            id_local
+                .preferred_session
                 .as_ref()
                 .map(crate::id::SessionId::as_str),
             Some("session_worker_1")
+        );
+        assert!(
+            resolve_terminal_ledger_identity(&remote, &managed)
+                .preferred_session
+                .is_none()
+        );
+
+        let invalid_managed = TerminalOrigin::SpawnManaged {
+            owner_session: "bad session!".to_string(),
+            terminal_name: "spawn-1".to_string(),
+            workspace: None,
+        };
+        assert!(
+            resolve_terminal_ledger_identity(&local, &invalid_managed)
+                .preferred_session
+                .is_none()
         );
     }
 
