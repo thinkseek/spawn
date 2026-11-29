@@ -1,0 +1,2 @@
+spawn-context-v1
+{"claim":"The stub stays under 2 KiB.","evidence":{"type":"blob","path":"crates/spawn-cli/src/deliver/prompts.rs","blob":"sha256:2dc6c36ddadc84dd3e6bff1c0805e0c03a13e234232dd270588cb9114afd83d5"}}

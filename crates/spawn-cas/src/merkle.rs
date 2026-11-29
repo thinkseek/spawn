@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::chunker::CHUNK_MAX;
-use crate::{CasError, Digest, NS_TREE, Store, sha256_of};
+use crate::{CasError, Digest, NS_TREE, OnDamage, Store, sha256_of};
 
 /// Magic header for `spawn-tree-v1` canonical tree objects.
 pub(crate) const TREE_MAGIC: &[u8] = b"spawn-tree-v1\n";
@@ -543,7 +543,13 @@ impl Store {
 
     /// Read, verify, and decode a canonical `spawn-tree-v1` node.
     pub fn read_tree(&self, digest: &Digest) -> Result<Tree, CasError> {
-        let bytes = self.read(digest)?;
+        self.read_tree_with(digest, OnDamage::Remove)
+    }
+
+    /// [`read_tree`](Self::read_tree), with damaged bytes removed or kept as
+    /// `on_damage` says.
+    pub fn read_tree_with(&self, digest: &Digest, on_damage: OnDamage) -> Result<Tree, CasError> {
+        let bytes = self.read_with(digest, on_damage)?;
         Tree::decode(&bytes)
     }
 

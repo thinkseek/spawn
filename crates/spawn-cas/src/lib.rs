@@ -12,10 +12,10 @@
 //!
 //! # Class B & Persistent D6 Namespaces
 //!
-//! Ephemeral namespaces (`artifacts`, `base-cache`, `backup`, `data`) are
-//! crash-only unless pinned; D6 persistent namespaces (`tree`, `blob`) are never
-//! LRU-evicted and support filesystem-level [`Store::sync_store`] before
-//! publishing PostgreSQL snapshot roots.
+//! Ephemeral namespaces (`artifacts`, `base-cache`, `backup`, `data`,
+//! `context`) are crash-only unless pinned; D6 persistent namespaces (`tree`,
+//! `blob`) are never LRU-evicted and support filesystem-level
+//! [`Store::sync_store`] before publishing PostgreSQL snapshot roots.
 //!
 //! # Digests
 //!
@@ -71,8 +71,8 @@ pub use digest::{
     Algo, Digest, Hasher, Verified, is_hex64, sha256_of, sha256_reader, verify_reader,
 };
 pub use gc::{
-    GcReport, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_BLOB, NS_DATA, NS_TREE, Quotas,
-    TMP_MAX_AGE, default_quotas,
+    GcReport, NS_ARTIFACTS, NS_BACKUP, NS_BASE_CACHE, NS_BLOB, NS_CONTEXT, NS_DATA, NS_TREE,
+    Quotas, TMP_MAX_AGE, default_quotas,
 };
 pub use gc_fence::{
     DEFAULT_PERSISTENT_GC_GRACE, GC_UNREACH_STATE_FILE, GcFenceBinding, PersistentGcReport,
@@ -88,7 +88,7 @@ pub use merkle::{
     Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,
 };
 pub use store::{
-    CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, Publish, Store, is_valid_name,
+    CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, OnDamage, Publish, Store, is_valid_name,
     system_clock,
 };
 pub use tree::{TREE_SKIP_REGISTRY, registry_sha256, scenarios_sha256, tree_sha256_v1};
