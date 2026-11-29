@@ -10,9 +10,9 @@ use super::replay_state::{ReplayState, close_episode};
 use super::task_gated::{GateOutcome, TaskGatedRecord};
 use super::task_records::{
     TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskOverBudgetRecord,
-    TaskReportedRecord, TaskReroutedRecord, TaskRestartedRecord, TaskReviewedRecord,
-    TaskStolenRecord,
+    TaskReroutedRecord, TaskRestartedRecord, TaskReviewedRecord, TaskStolenRecord,
 };
+use super::task_reported::TaskReportedRecord;
 use super::vocab::AcceptMode;
 
 impl ReplayState {

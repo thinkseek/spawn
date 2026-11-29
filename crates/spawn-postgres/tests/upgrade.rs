@@ -11,6 +11,7 @@
 //! A real database is required (`SPAWN_TEST_DATABASE_URL`).
 
 use postgres::Client;
+use serde_json::json;
 use spawn_core::event::{ENGINE, EventKind, GlobalPosition, ModelProfile, NewEvent, Source};
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::{EventLog, StoreError};
@@ -164,6 +165,147 @@ fn the_first_shape_of_every_table_migrates_to_the_current_columns() {
     let before = columns(&mut client, &schema);
     upgraded.migrate().expect("migrate again");
     assert_eq!(columns(&mut client, &schema), before);
+}
+
+/// The one-time `over_budget` backfill reads a logged overrun's task id as
+/// the fold does, by PostgreSQL's bigint cast: an older writer's id padded
+/// to 22 characters, in hex or with digit separators names the task, right
+/// after the column is added and after a refold alike.
+#[test]
+fn the_over_budget_backfill_reads_a_logged_task_id_by_value() {
+    let (store, schema) = store("upgrade_over_budget");
+    let mission = store
+        .mission_add("Budgeted", &json!(["/tmp/source.git"]), "human")
+        .expect("add");
+    let mut client = admin(&schema);
+    let assign = |store: &PostgresStore| {
+        store
+            .task_assign(mission, "ephemeral", "w", "brief", "default")
+            .expect("assign")
+    };
+    let [padded, hexed] = [(); 2].map(|()| assign(&store));
+    // A task of 19 digits, past the 18 a text match of the id took.
+    client
+        .batch_execute(
+            "select setval(pg_get_serial_sequence('mission_tasks', 'id'), 1000000000000000000)",
+        )
+        .expect("widen the task ids");
+    let wide = assign(&store);
+    assert_eq!(wide, 1_000_000_000_000_000_001);
+    // Each overrun spells its task's id another way the bigint cast takes.
+    let tasks = [padded, hexed, wide];
+    let spelled = [
+        format!("{padded:0>22}"),
+        format!("0x{hexed:x}"),
+        "1_000_000_000_000_000_001".to_string(),
+    ];
+    for (task, id) in tasks.iter().zip(&spelled) {
+        store.task_delivered(*task, 1).expect("delivered");
+        store
+            .integrator_record(&json!({"type": "task.over_budget", "id": id,
+                                       "reason": "tool cap reached", "tool_calls": 6,
+                                       "budget": {"tool_calls": 5}}))
+            .expect("an overrun");
+    }
+    let over_budget = |client: &mut Client| -> Vec<bool> {
+        tasks
+            .iter()
+            .map(|task| {
+                client
+                    .query_one(
+                        "select over_budget from mission_tasks where id = $1",
+                        &[task],
+                    )
+                    .expect("the task")
+                    .get(0)
+            })
+            .collect()
+    };
+    assert_eq!(over_budget(&mut client), [true; 3], "the fold reads each");
+    // A schema from before the column: the migration adds it and backfills,
+    // past a logged overrun whose id is no bigint (it names no task).
+    client
+        .batch_execute(
+            "alter table mission_tasks drop column over_budget;
+             insert into spawn_events (agent_id, session_id, source, kind, session_seq,
+                                       recorded_at_ms)
+             select 'agent_control', 'session_control', 'control',
+                    jsonb_build_object('name', 'control.recorded', 'detail',
+                        jsonb_build_object('record', jsonb_build_object(
+                            'type', 'task.over_budget', 'id', '99999999999999999999'))),
+                    max(session_seq) + 1, 2000
+               from spawn_events where session_id = 'session_control'",
+        )
+        .expect("drop the column, log an id past bigint");
+    store.migrate().expect("migrate");
+    assert_eq!(
+        over_budget(&mut client),
+        [true; 3],
+        "the backfill reads each"
+    );
+    client
+        .batch_execute(
+            "delete from spawn_events where session_id = 'session_control'
+                and kind -> 'detail' -> 'record' ->> 'id' = '99999999999999999999';
+             select spawn_control_refold()",
+        )
+        .expect("refold");
+    assert_eq!(over_budget(&mut client), [true; 3], "and so does a refold");
+}
+
+/// `record` through `spawn_integrator_record` on `client`, waiting at most
+/// 150 ms for a lock.
+fn record_within(client: &mut Client, record: &serde_json::Value) -> Result<(), postgres::Error> {
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute("set local lock_timeout = '150ms'")?;
+    transaction.query_one("select spawn_integrator_record($1)", &[record])?;
+    transaction.commit()
+}
+
+/// A record whose id is spelled another way the bigint cast takes still
+/// takes the lock of the mission the writer and the fold act on, never key
+/// 0: while another session holds only that mission's lock, it waits.
+#[test]
+fn an_accepted_id_spelling_takes_the_missions_advisory_lock() {
+    let (store, schema) = store("upgrade_id_lock");
+    let m = store
+        .mission_add("Locked", &json!(["/tmp/source.git"]), "human")
+        .expect("add");
+    let t = store
+        .task_assign(m, "ephemeral", "w", "brief", "default")
+        .expect("assign");
+    store.task_delivered(t, 1).expect("delivered");
+    let records = [
+        json!({"type": "task.over_budget", "id": format!("0x{t:x}"),
+               "reason": "tool cap reached", "tool_calls": 6, "budget": {"tool_calls": 5}}),
+        json!({"type": "objective.solved", "id": format!("0x{m:x}"), "objective": 1,
+               "task": t, "scenario": "001.sh", "base": "b1", "log": "passes at the base"}),
+    ];
+    let mut holder = admin(&schema);
+    let mut contender = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute(
+        "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
+        &[&m],
+    )
+    .expect("the mission's lock");
+    for record in &records {
+        let error = record_within(&mut contender, record).expect_err("waits for the mission");
+        let code = error.as_db_error().map(|db| db.code().code());
+        assert_eq!(code, Some("55P03"), "{record}: {error}");
+    }
+    held.rollback().expect("release the mission's lock");
+    for record in &records {
+        record_within(&mut contender, record).expect("recorded");
+    }
+    let (state, over_budget): (String, bool) = contender
+        .query_one(
+            "select state, over_budget from mission_tasks where id = $1",
+            &[&t],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .expect("the task");
+    assert_eq!((state.as_str(), over_budget), ("cancelled", true));
 }
 
 fn insert_raw_kind_json(

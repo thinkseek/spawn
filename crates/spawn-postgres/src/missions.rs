@@ -15,6 +15,12 @@ use spawn_core::port::StoreError;
 
 use crate::{PostgresStore, backend};
 
+/// The typed `session_control` stream, `(session_seq, recorded_at_ms,
+/// record)` in stream order, and what reading it found (`total_rows`,
+/// `parsed_rows`, `warnings`, `unknown_variants`, `parse_errors`,
+/// `by_kind`).
+pub type ControlRecordStream = (Vec<(i64, i64, ControlRecord)>, Value);
+
 /// Free text a SQL function writes into a control record from its
 /// parameters (objective 171: a mission's text, a brief, a report, a note,
 /// a reason, a charter, a summary), masked before SQL sees it: 170's mask
@@ -3058,12 +3064,21 @@ impl PostgresStore {
     /// decode via [`ControlRecord::from_value_compat`], skipping unknown or
     /// unparseable historical variants while accumulating structured warning
     /// counts in the returned metadata JSON.
-    #[allow(clippy::type_complexity)]
-    pub fn control_record_stream(
+    pub fn control_record_stream(&self, strict: bool) -> Result<ControlRecordStream, StoreError> {
+        self.control_record_stream_after(strict, None)
+    }
+
+    /// [`Self::control_record_stream`] from a cursor: only the records whose
+    /// `session_seq` is after `after_seq` (every record for `None`), so a
+    /// reader holding a replay checkpoint through `after_seq` reads only the
+    /// tail it folds on top of it
+    /// ([`ReplayState::resume`](spawn_core::control::ReplayState::resume)).
+    pub fn control_record_stream_after(
         &self,
         strict: bool,
-    ) -> Result<(Vec<(i64, i64, ControlRecord)>, Value), StoreError> {
-        let rows = self.query(CONTROL_RECORD_STREAM, &[])?;
+        after_seq: Option<i64>,
+    ) -> Result<ControlRecordStream, StoreError> {
+        let rows = self.query(CONTROL_RECORD_STREAM, &[&after_seq])?;
         let mut records = Vec::with_capacity(rows.len());
         let mut total_rows: u64 = 0;
         let mut warnings: u64 = 0;
@@ -3208,6 +3223,7 @@ select session_seq, recorded_at_ms, kind -> 'detail' -> 'record'
   from spawn_events
  where session_id = 'session_control'
    and event_name = 'control.recorded'
+   and ($1::bigint is null or session_seq > $1)
  order by session_seq, id";
 
 const EPISODE_PARITY_TASKS: &str = r"

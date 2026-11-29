@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
+use super::coord_records::{contracted, decided, drifted};
 use super::{
     ControlRecord, ControlRecordError, ControlRecordKind, GradingRecord, GradingRecordKind,
 };
@@ -80,6 +81,9 @@ fn sample_control_payloads() -> Vec<Value> {
         json!({"type": "backup.drilled.controllers", "ok": false, "reason": "fail", "bundle": "b", "bundle_event_id": 1, "mismatches": 1, "duration_ms": 5}),
         json!({"type": "backup.drilled.sync", "ok": true, "reason": "", "bundle": "b", "bundle_event_id": 1, "mismatches": 0, "duration_ms": 5}),
         json!({"type": "legacy.imported", "table": "mission_missions", "row": {"id": 1, "text": "old"}}),
+        contracted(),
+        drifted(),
+        decided(),
     ]
 }
 

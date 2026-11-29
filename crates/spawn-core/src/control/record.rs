@@ -1,4 +1,4 @@
-//! The [`ControlRecord`] ADT (68 variants) and its compatible reading
+//! The [`ControlRecord`] ADT (71 variants) and its compatible reading
 //! ([`CompatControlRecord`]).
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use super::backup_drill_records::{BackupDrillRecord, BackupDrilledControllersRec
 use super::backup_records::{
     BackupBundledRecord, BackupDumpedRecord, BackupStoredRecord, BackupVerifiedRecord,
 };
+use super::coord_records::{DecisionRecordedRecord, TaskContractedRecord, TaskDriftedRecord};
 use super::host_records::{
     AlertClearedRecord, AlertFiredRecord, AlertJudgedRecord, AlertUpdatedRecord,
     DeployFinishedRecord, ExecutionClearedRecord, ExecutionInterruptedRecord, HostCoreLinesRecord,
@@ -30,9 +31,10 @@ use super::task_gated::TaskGatedRecord;
 use super::task_records::{
     TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskForkFailedRecord,
     TaskHeldRecord, TaskLandedRecord, TaskOverBudgetRecord, TaskReleasedRecord,
-    TaskReportUnfinishedRecord, TaskReportedRecord, TaskReroutedRecord, TaskRestartedRecord,
-    TaskReviewedRecord, TaskShadowGatedRecord, TaskStolenRecord,
+    TaskReportUnfinishedRecord, TaskReroutedRecord, TaskRestartedRecord, TaskReviewedRecord,
+    TaskShadowGatedRecord, TaskStolenRecord,
 };
+use super::task_reported::TaskReportedRecord;
 
 /// Strongly-typed ADT covering every `control.recorded` record folded or
 /// stored through `spawn_control_apply` / `spawn_control_record`.
@@ -112,6 +114,15 @@ pub enum ControlRecord {
     /// `task.landed` control record.
     #[serde(rename = "task.landed")]
     TaskLanded(Box<TaskLandedRecord>),
+    /// `task.contracted` control record.
+    #[serde(rename = "task.contracted")]
+    TaskContracted(Box<TaskContractedRecord>),
+    /// `task.drifted` control record.
+    #[serde(rename = "task.drifted")]
+    TaskDrifted(Box<TaskDriftedRecord>),
+    /// `decision.recorded` control record.
+    #[serde(rename = "decision.recorded")]
+    DecisionRecorded(Box<DecisionRecordedRecord>),
 
     /// `resident.proposed` control record.
     #[serde(rename = "resident.proposed")]

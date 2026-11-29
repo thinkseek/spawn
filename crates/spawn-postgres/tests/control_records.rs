@@ -142,6 +142,8 @@ fn schema_sql_control_and_grading_kinds_match_rust_adt_bidirectionally() {
         "spawn_task_assign",
         "spawn_task_delivered",
         "spawn_task_reported",
+        "spawn_task_contract",
+        "spawn_decision_record",
         "spawn_task_report_unfinished",
         "spawn_task_fork_failed",
         "spawn_task_review",

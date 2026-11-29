@@ -21,21 +21,6 @@ pub struct TaskDeliveredRecord {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// Payload for `task.reported`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TaskReportedRecord {
-    /// Task ID being reported.
-    pub id: i64,
-    /// Structured or textual completion report submitted by the worker.
-    pub report: String,
-    /// Optional candidate commit SHA associated with the report.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    /// Forward-compatible extra JSON fields.
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra: BTreeMap<String, Value>,
-}
-
 /// Payload for `task.report_unfinished`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskReportUnfinishedRecord {

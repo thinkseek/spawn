@@ -2402,6 +2402,46 @@ alter table mission_tasks add column if not exists first_preset_id text;
 alter table mission_tasks add column if not exists quality_rejections integer not null default 0;
 alter table mission_tasks add column if not exists engine text;
 alter table mission_tasks add column if not exists model_label text;
+-- A record's id as the fold reads it: PostgreSQL's own bigint cast
+-- (`(record ->> 'id')::bigint`), so every spelling it takes ("0001", " +1 ",
+-- "1_000", "0x3e9", 19 digits) is the same id here; null, never an error,
+-- for text it refuses or a value past bigint. The over-budget backfill and
+-- spawn_integrator_record's choice of mission lock read ids with it, so
+-- each names the task (or mission) the writer and the fold act on. Not
+-- parallel safe: its exception block is a subtransaction.
+create or replace function spawn_record_id(p_value text) returns bigint
+language plpgsql immutable as $$
+begin
+    return p_value::bigint;
+exception
+    when invalid_text_representation or numeric_value_out_of_range then
+        return null;
+end
+$$;
+revoke execute on function spawn_record_id(text) from public;
+
+-- Whether the task went over its budget (`task.over_budget`): only such a
+-- task of an objective is continued (`continues`), and only its leases pass
+-- to its continuation (spawn_coord_handover_predecessor). Added after every
+-- other column, so a migrated table keeps a fresh one's column order; a
+-- schema from before it reads its over-budget tasks from the log, once, as
+-- a refold would.
+do $$
+begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'mission_tasks'::regclass and attname = 'over_budget'
+                      and not attisdropped) then
+        alter table mission_tasks add column over_budget boolean not null default false;
+        update mission_tasks k set over_budget = true
+         where exists (select 1 from spawn_events e
+                        where e.session_id = 'session_control'
+                          and e.event_name = 'control.recorded'
+                          and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.over_budget'
+                          -- By value, as the fold reads it: "0001" is task 1.
+                          and spawn_record_id(e.kind -> 'detail' -> 'record' ->> 'id') = k.id);
+    end if;
+end
+$$;
 
 -- Agent grading: a grade or difficulty's rank from its wire name (`l1` to
 -- `l3`), or from a bare rank (`1` to `3`) as a record might hold it; null
@@ -2429,6 +2469,127 @@ end
 $$;
 
 create index if not exists mission_tasks_agent on mission_tasks (agent_id, id);
+
+-- Multi-agent coordination (`spawn_core::coord`): three projections of the
+-- control log, as the mission tables are: refolded with them
+-- (spawn_control_refold), written only by spawn_control_apply.
+--
+-- `coord_contracts`: every revision of every task's contract
+-- (`task.contracted`), as recorded: `digest` is the sha256 of its
+-- canonical spawn-context-v1 bytes, `contract` their JSON.
+create table if not exists coord_contracts (
+    task     bigint  not null,
+    revision integer not null check (revision >= 1),
+    mission  bigint  not null,
+    source   text    not null,
+    digest   text    not null check (digest ~ '^sha256:[0-9a-f]{64}$'),
+    contract jsonb   not null,
+    event    bigint  not null,
+    at_ms    bigint  not null,
+    primary key (task, revision)
+);
+create index if not exists coord_contracts_digest on coord_contracts (digest);
+
+-- `coord_leases`: the leases of each open task's latest contract revision,
+-- on its source: a file, or a directory and everything below it, held
+-- exclusive or shared. A task's leases go when it closes (landed,
+-- cancelled, aborted, accepted with no gate), except an objective's task
+-- over budget: the task that continues it takes them over with its first
+-- contract (they go if the objective is solved or retired instead). An accepted task whose mission's gate is restored takes its
+-- latest contract's back.
+create table if not exists coord_leases (
+    source   text    not null,
+    kind     text    not null check (kind in ('file', 'dir')),
+    path     text    not null,
+    mode     text    not null check (mode in ('exclusive', 'shared')),
+    task     bigint  not null,
+    revision integer not null,
+    primary key (task, kind, path)
+);
+create index if not exists coord_leases_source on coord_leases (source, path);
+
+-- `coord_decisions`: every decision of the supervisor or the owner
+-- (`decision.recorded`), by digest. `supersedes` names the decision it
+-- replaced, `superseded_by` the one that replaced it: the decisions in
+-- force are those with none.
+create table if not exists coord_decisions (
+    digest        text   primary key check (digest ~ '^sha256:[0-9a-f]{64}$'),
+    about         text   not null check (about in ('mission', 'task', 'fleet')),
+    about_id      bigint,
+    supersedes    text,
+    superseded_by text,
+    text          text   not null,
+    decision      jsonb  not null,
+    event         bigint not null,
+    at_ms         bigint not null,
+    check ((about = 'fleet') = (about_id is null))
+);
+create index if not exists coord_decisions_in_force on coord_decisions (about, about_id)
+    where superseded_by is null;
+
+-- Whether task `p_task` is open, the one reading of it the leases use: in
+-- flight, or accepted on a gated mission (a gate still lands it). The
+-- duplicate check of spawn_task_assign reads open tasks the same way.
+create or replace function spawn_coord_task_open(p_task bigint) returns boolean
+language sql stable as $$
+    select exists (
+        select 1 from mission_tasks k join mission_missions m on m.id = k.mission_id
+         where k.id = p_task
+           and (k.state in ('assigned', 'delivered', 'reported', 'revise', 'landing')
+                or (k.state = 'accepted' and m.gate is not null)))
+$$;
+revoke execute on function spawn_coord_task_open(bigint) from public;
+
+-- Whether lease (`p_kind`, `p_root`) covers `p_path`: the file itself, or
+-- the directory or anything below it, component by component (`src/a`
+-- never covers `src/ab`). Mirrors `coord::LeasePath::covers`.
+create or replace function spawn_coord_lease_covers(p_kind text, p_root text, p_path text)
+returns boolean language sql immutable parallel safe as $$
+    select p_path = p_root or (p_kind = 'dir' and starts_with(p_path, p_root || '/'))
+$$;
+revoke execute on function spawn_coord_lease_covers(text, text, text) from public;
+
+-- Whether two leases collide: one covers the other's root, and either is
+-- exclusive (shared with shared never collides). Mirrors
+-- `coord::leases_conflict`.
+create or replace function spawn_coord_leases_conflict(
+    p_kind text, p_root text, p_mode text, p_other_kind text, p_other_root text, p_other_mode text)
+returns boolean language sql immutable parallel safe as $$
+    select (spawn_coord_lease_covers(p_kind, p_root, p_other_root)
+            or spawn_coord_lease_covers(p_other_kind, p_other_root, p_root))
+       and 'exclusive' in (p_mode, p_other_mode)
+$$;
+revoke execute on function spawn_coord_leases_conflict(text, text, text, text, text, text)
+    from public;
+
+-- The lock of a source's leases: a control-namespace key below zero, apart
+-- from the mission keys (0 and up, spawn_mission_lock_key). Leases are
+-- checked per source, since two missions on one source can collide.
+create or replace function spawn_coord_source_lock_key(p_source text) returns integer
+language sql immutable parallel safe as $$
+    select -1 - (hashtext(p_source) & 2147483647)
+$$;
+revoke execute on function spawn_coord_source_lock_key(text) from public;
+
+-- The leases mission `p_mission`'s accepted tasks take back when a gate is
+-- restored (a gate lands them again, so they are open again): each
+-- accepted task holding none takes its latest contract's, a path leased
+-- both ways held exclusive. spawn_mission_configure checks them before the
+-- gate is recorded; the `mission.configured` fold takes them.
+create or replace function spawn_coord_reopened_leases(p_mission bigint)
+returns table (task bigint, revision integer, source text, kind text, path text, mode text)
+language sql stable as $$
+    select c.task, c.revision, c.source, p.kind, p.root #>> '{}', min(l.lease ->> 'mode')
+      from (select distinct on (x.task) x.task, x.revision, x.source, x.contract
+              from coord_contracts x join mission_tasks k on k.id = x.task
+             where k.mission_id = p_mission and k.state = 'accepted'
+               and not exists (select 1 from coord_leases h where h.task = k.id)
+             order by x.task, x.revision desc) c
+     cross join lateral jsonb_array_elements(c.contract -> 'leases') as l(lease)
+     cross join lateral jsonb_each(l.lease -> 'path') as p(kind, root)
+     group by c.task, c.revision, c.source, p.kind, p.root #>> '{}'
+$$;
+revoke execute on function spawn_coord_reopened_leases(bigint) from public;
 
 -- The grading catalog (docs/agent-grading.md): every graded preset a task
 -- may be routed to, its cost rank, state and grades (1 to 3: `l1` to `l3`).
@@ -2509,6 +2670,25 @@ create table if not exists mission_retired_objectives (
     at_ms      bigint  not null,
     primary key (mission_id, objective)
 );
+
+-- The task whose leases task `p_task` takes over with its contract: the
+-- one it continues (`continues`), when that one is of the same mission and
+-- the same (real) objective, not retired, went over its budget and is
+-- closed; else null.
+-- The one rule the contract writer's collision check, the `task.contracted`
+-- fold and spawn_objective_assign's `p_continues` share, so an open task's
+-- leases never pass to another, nor count for nothing against it.
+create or replace function spawn_coord_handover_predecessor(p_task bigint) returns bigint
+language sql stable as $$
+    select p.id
+      from mission_tasks k join mission_tasks p on p.id = k.continues
+     where k.id = p_task and p.mission_id = k.mission_id
+       and k.objective is not null and p.objective = k.objective
+       and p.over_budget and not spawn_coord_task_open(p.id)
+       and not exists (select 1 from mission_retired_objectives r
+                        where r.mission_id = p.mission_id and r.objective = p.objective)
+$$;
+revoke execute on function spawn_coord_handover_predecessor(bigint) from public;
 
 -- A source whose main is red on a check (docs/fleet-architecture.md §10.3,
 -- "Main is red"): the fold of the integrator's `source.main_red` records
@@ -3295,6 +3475,10 @@ begin
          where m.id = k.mission_id and k.mission_id = v_id
            and not spawn_task_may_continue(k.state, m.state, m.gate is not null,
                    (select r.state from mission_residents r where r.agent_id = k.agent_id));
+        -- Its closed tasks give their leases up, and so does a task over
+        -- budget: no task of a closed mission continues it.
+        delete from coord_leases l using mission_tasks k
+         where l.task = k.id and k.mission_id = v_id and not spawn_coord_task_open(k.id);
     when 'task.assigned' then
         insert into mission_tasks (id, mission_id, kind, agent_id, session_id, brief,
                                    created_by, objective, scenario, model, reissue_of,
@@ -3327,6 +3511,20 @@ begin
                                     budget = p_record -> 'budget',
                                     objectives = p_record -> 'objectives', updated_at_ms = p_at
          where id = v_id;
+        -- A gate removed closes the mission's accepted tasks (nothing will
+        -- land them): their leases go. A gate restored opens them again:
+        -- they take their latest contract's leases back
+        -- (spawn_coord_reopened_leases; spawn_mission_configure refused the
+        -- gate if any collides).
+        if p_record ->> 'gate' is null then
+            delete from coord_leases l using mission_tasks k
+             where l.task = k.id and k.mission_id = v_id and k.state = 'accepted';
+        else
+            insert into coord_leases (source, kind, path, mode, task, revision)
+            select r.source, r.kind, r.path, r.mode, r.task, r.revision
+              from spawn_coord_reopened_leases(v_id) r
+            on conflict (task, kind, path) do nothing;
+        end if;
     when 'mission.halted' then
         -- The halt the mission is in: this record, and the scenarios it
         -- names gone (a halt on the scenario floor).
@@ -3533,6 +3731,11 @@ begin
                        then p_record ->> 'pushed' end,
                updated_at_ms = p_at
          where id = v_id;
+        -- A verdict that leaves the task closed (a stale one accepting it by
+        -- review once its mission's gate is gone) takes its leases with it.
+        if not spawn_coord_task_open(v_id) then
+            delete from coord_leases where task = v_id;
+        end if;
         update mission_missions
            set baseline = coalesce(baseline, p_record ->> 'base'),
                gate_rejections = case v_verdict when 'rejected' then gate_rejections + 1
@@ -3654,6 +3857,8 @@ begin
                updated_at_ms = p_at
          where id = v_mission;
     when 'task.landed' then
+        -- A closed task gives its leases up.
+        delete from coord_leases where task = v_id;
         -- A task that ends leaves the load-sensitive bound (rev-e F2): no
         -- board line, no release, for a task no gate judges again.
         update mission_tasks set state = 'landed',
@@ -3680,6 +3885,8 @@ begin
                 or m.id in (select x::bigint
                               from jsonb_array_elements_text(p_record -> 'missions') x));
     when 'task.aborted' then
+        -- A closed task gives its leases up.
+        delete from coord_leases where task = v_id;
         -- Over budget: the work is dropped, and it counts toward the abort halt.
         update mission_tasks set state = 'cancelled', review_note = p_record ->> 'reason',
                                  gate_load_sensitive_pushed = null,
@@ -3703,8 +3910,12 @@ begin
         update mission_tasks set state = 'cancelled', review_note = p_record ->> 'reason',
                                  gate_load_sensitive_pushed = null,
                                  gate_load_sensitive_scenarios = null, gate_parked_pushed = null,
-                                 updated_at_ms = p_at
+                                 over_budget = true, updated_at_ms = p_at
          where id = v_id;
+        -- Its leases wait for its continuation; a task of no objective has
+        -- none (spawn_coord_handover_predecessor), so its leases go.
+        delete from coord_leases l using mission_tasks k
+         where l.task = k.id and k.id = v_id and k.objective is null;
         -- A task that leaves the gate ends its run of `no_room`.
         update mission_missions set gate_room_task = null, gate_room_since_ms = null,
                                     gate_room_last_ms = null, gate_room_waits = 0,
@@ -3727,6 +3938,8 @@ begin
          where id = v_id
            and (p_record ->> 'revision' is null
                 or revisions = (p_record ->> 'revision')::integer);
+        -- Accepted with no gate to land it, the task is closed: its leases go.
+        delete from coord_leases where task = v_id and not spawn_coord_task_open(v_id);
     when 'task.released' then
         -- A person releases a task the load-sensitive bound parked
         -- (`spawn task release`): its next gate judges it, and the count
@@ -3736,6 +3949,8 @@ begin
                                  gate_parked_pushed = null, updated_at_ms = p_at
          where id = v_id;
     when 'task.cancelled' then
+        -- A closed task gives its leases up.
+        delete from coord_leases where task = v_id;
         -- `by` names who cancelled (spawn_task_cancel_by), read by the
         -- scorecard, not by the fold.
         update mission_tasks set state = 'cancelled',
@@ -3786,6 +4001,10 @@ begin
          where m.id = k.mission_id and r.agent_id = k.agent_id
            and r.name = p_record ->> 'name'
            and not spawn_task_may_continue(k.state, m.state, m.gate is not null, r.state);
+        -- Its closed tasks give their leases up.
+        delete from coord_leases l using mission_tasks k, mission_residents r
+         where l.task = k.id and r.agent_id = k.agent_id and r.name = p_record ->> 'name'
+           and not spawn_coord_task_open(k.id);
     when 'host.disk' then
         -- A fact about this host's free disk (spawn loop, crate disk.rs):
         -- read from the log, folded into no table.
@@ -3972,8 +4191,16 @@ begin
         -- The objective's scenario passes at a base commit main already
         -- holds, so no task of it can change anything: the assignment rule
         -- reads this record as a landing (OBJECTIVE_LANDINGS), and the task
-        -- it ends is cancelled on it. Folded into no table.
-        null;
+        -- it ends is cancelled on it. No task of it is continued, so the
+        -- leases its closed tasks kept (over budget) go. The record names
+        -- the mission by `id` (integrate/landing.rs), the task by `task`.
+        if v_id is not null and p_record ->> 'objective' ~ '^[0-9]{1,6}$' then
+            delete from coord_leases l using mission_tasks k
+             where l.task = k.id
+               and k.mission_id = v_id
+               and k.objective = (p_record ->> 'objective')::integer
+               and not spawn_coord_task_open(k.id);
+        end if;
     when 'objective.retired' then
         -- An objective retired by hand (spawn_objective_retire, objective
         -- 210): closed whatever its kind. The first record wins.
@@ -3982,6 +4209,12 @@ begin
         values (v_id, (p_record ->> 'objective')::integer, p_record ->> 'by',
                 p_record ->> 'reason', p_record ->> 'caller', p_event, p_at)
         on conflict (mission_id, objective) do nothing;
+        -- No task of it is continued: the leases its closed tasks kept (over
+        -- budget) go.
+        delete from coord_leases l using mission_tasks k
+         where l.task = k.id and k.mission_id = v_id
+           and k.objective = (p_record ->> 'objective')::integer
+           and not spawn_coord_task_open(k.id);
     when 'task.shadow_gated' then
         -- A gate runner's judging of a copy of what the primary judged
         -- (the shadow track, retired in ADR-008 Purge-2A; its records stay
@@ -3989,6 +4222,48 @@ begin
         -- decides nothing, so it changes no task, landing, halt or count.
         -- Read from the log (the supervisor's digest), folded into no table.
         null;
+    when 'task.contracted' then
+        -- A task's contract (spawn_task_contract): every revision is kept,
+        -- and the task holds the latest one's leases while it is open. A
+        -- continuation's contract takes over the leases its predecessor
+        -- kept when it went over budget (spawn_coord_handover_predecessor,
+        -- the rule spawn_task_contract exempts it by).
+        insert into coord_contracts (task, revision, mission, source, digest, contract,
+                                     event, at_ms)
+        values (v_id, (p_record ->> 'revision')::integer,
+                (p_record -> 'contract' ->> 'mission')::bigint,
+                p_record -> 'contract' ->> 'source', p_record ->> 'digest',
+                p_record -> 'contract', p_event, p_at)
+        on conflict (task, revision) do nothing;
+        delete from coord_leases
+         where task = v_id or task = spawn_coord_handover_predecessor(v_id);
+        insert into coord_leases (source, kind, path, mode, task, revision)
+        -- `exclusive` sorts first: a path leased both ways is held exclusive.
+        select p_record -> 'contract' ->> 'source', p.kind, p.root #>> '{}',
+               min(l.lease ->> 'mode'), v_id, (p_record ->> 'revision')::integer
+          from jsonb_array_elements(p_record -> 'contract' -> 'leases') as l(lease)
+         cross join lateral jsonb_each(l.lease -> 'path') as p(kind, root)
+         where spawn_coord_task_open(v_id)
+         group by p.kind, p.root #>> '{}';
+    when 'task.drifted' then
+        -- What a move under an open task means for it (the integrator's
+        -- for main, the dispatcher's for a sibling's checkpoint): the
+        -- dispatcher reads it from the log. Folded into no table.
+        null;
+    when 'decision.recorded' then
+        -- A decision of the supervisor or the owner (spawn_decision_record),
+        -- in force until one supersedes it. The first record of a digest
+        -- wins.
+        insert into coord_decisions (digest, about, about_id, supersedes, text, decision,
+                                     event, at_ms)
+        values (p_record ->> 'digest', p_record -> 'decision' -> 'about' ->> 'type',
+                (p_record -> 'decision' -> 'about' ->> 'id')::bigint,
+                p_record -> 'decision' -> 'supersedes' ->> 'digest',
+                p_record -> 'decision' ->> 'text', p_record -> 'decision', p_event, p_at)
+        on conflict (digest) do nothing;
+        update coord_decisions set superseded_by = p_record ->> 'digest'
+         where digest = p_record -> 'decision' -> 'supersedes' ->> 'digest'
+           and superseded_by is null;
     when 'legacy.imported' then
         -- A row from before the control stream, as it was.
         case p_record ->> 'table'
@@ -4007,7 +4282,7 @@ begin
             insert into mission_tasks
             select * from jsonb_populate_record(null::mission_tasks,
                 jsonb_build_object('model', 'default', 'pinned', false, 'difficulty', 2,
-                                   'quality_rejections', 0)
+                                   'quality_rejections', 0, 'over_budget', false)
                 || (p_record -> 'row'));
         else
             raise exception 'legacy record of unknown table %', p_record ->> 'table';
@@ -4079,6 +4354,9 @@ begin
     delete from mission_retired_objectives;
     delete from mission_source_reds;
     delete from spawn_alerts;
+    delete from coord_leases;
+    delete from coord_contracts;
+    delete from coord_decisions;
     delete from mission_tasks;
     delete from mission_residents;
     delete from mission_missions;
@@ -4424,10 +4702,23 @@ end $$;
 -- recorded): the integrator judges the report against it, never against an
 -- older checkpoint. Null only when the agent has no checkpoint at all; the
 -- first version took none, and still records a null commit.
-create or replace function spawn_task_reported(p_task bigint, p_report text, p_commit text)
+--
+-- A sealed report also names its handoff (`coord::HandoffPacket`):
+-- `p_handoff`, the packet's JSON as the dispatcher sealed it, and
+-- `p_handoff_digest`, the sha256 of its canonical spawn-context-v1 bytes.
+-- The two come together; the packet is a valid one, exactly the JSON of
+-- its canonical text (spawn_coord_canonical_handoff), and the digest is of
+-- that text; it is of this task, its summary is the report and its commit
+-- the report's. Anything else is refused with 22023 and moves nothing. A
+-- report without them is recorded as it always was.
+drop function if exists spawn_task_reported(bigint, text, text);
+create or replace function spawn_task_reported(p_task bigint, p_report text, p_commit text,
+                                               p_handoff jsonb default null,
+                                               p_handoff_digest text default null)
 returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
+    v_canonical text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -4435,13 +4726,35 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record reports', session_user using errcode = '42501';
     end if;
+    if (p_handoff is null) <> (p_handoff_digest is null) then
+        raise exception 'a handoff and its digest are recorded together' using errcode = '22023';
+    end if;
+    if p_handoff is not null
+       and (p_handoff_digest !~ '^sha256:[0-9a-f]{64}$'
+            or p_handoff ->> 'task' is distinct from p_task::text
+            or p_handoff ->> 'summary' is distinct from p_report
+            or p_handoff ->> 'commit' is distinct from p_commit) then
+        raise exception 'the handoff is not task %''s report: its task, summary and commit are the report''s, its digest a sha256',
+            p_task using errcode = '22023';
+    end if;
+    if p_handoff is not null then
+        v_canonical := spawn_coord_canonical_handoff(p_handoff);
+        if substr(v_canonical, length(E'spawn-context-v1\n') + 1)::jsonb <> p_handoff
+           or p_handoff_digest <> 'sha256:' || encode(sha256(convert_to(v_canonical, 'UTF8')), 'hex') then
+            raise exception 'the handoff of task % is not the sealed packet its digest % names',
+                p_task, p_handoff_digest using errcode = '22023';
+        end if;
+    end if;
     -- A report of work the closure rule dropped is not taken.
     if not exists (select 1 from mission_tasks where id = p_task and state = 'delivered')
        or not spawn_task_may_move(p_task, 'reported') then
         return false;
     end if;
     perform spawn_control_record(jsonb_build_object(
-        'type', 'task.reported', 'id', p_task, 'report', p_report, 'commit', p_commit));
+        'type', 'task.reported', 'id', p_task, 'report', p_report, 'commit', p_commit)
+        || case when p_handoff is not null
+                then jsonb_build_object('handoff', p_handoff, 'handoff_digest', p_handoff_digest)
+                else '{}'::jsonb end);
     return true;
 end $$;
 
@@ -4449,6 +4762,679 @@ create or replace function spawn_task_reported(p_task bigint, p_report text)
 returns boolean language plpgsql security definer as $$
 begin
     return spawn_task_reported(p_task, p_report, null);
+end $$;
+
+-- Append one record to the control stream under an idempotency key (the
+-- event's source key) and fold it. The same key again is the event already
+-- made: nothing is appended or folded twice.
+create or replace function spawn_control_record_keyed(p_record jsonb, p_key text)
+returns bigint language plpgsql as $$
+declare
+    v_id bigint;
+    v_at bigint;
+    v_inserted boolean;
+begin
+    perform spawn_lock_migrate_shared();
+    select a.out_id, a.out_at, a.out_inserted into v_id, v_at, v_inserted
+      from spawn_append_trusted('agent_control', 'session_control', null, 'control', p_key,
+                                jsonb_build_object('name', 'control.recorded',
+                                                   'detail', jsonb_build_object('record', p_record))) a;
+    if v_inserted then
+        perform spawn_control_apply(p_record, v_at, v_id);
+    end if;
+    return v_id;
+end $$;
+
+-- The JSON of a coordination record's canonical spawn-context-v1 text (the
+-- magic line, then the JSON), refused (22023) when it is not one: over
+-- 64 KiB (`RECORD_CAP`) before anything parses it, without the magic line,
+-- or JSON that does not parse (a number out of PostgreSQL's range too).
+create or replace function spawn_coord_record_json(p_text text, p_what text)
+returns jsonb language plpgsql immutable as $$
+declare
+    v_magic constant text := E'spawn-context-v1\n';
+begin
+    if p_text is null or not starts_with(p_text, v_magic) then
+        raise exception 'a % is spawn-context-v1 text', p_what using errcode = '22023';
+    end if;
+    if octet_length(convert_to(p_text, 'UTF8')) > 65536 then
+        raise exception 'a % is at most 65536 bytes of spawn-context-v1 text', p_what
+            using errcode = '22023';
+    end if;
+    return substr(p_text, length(v_magic) + 1)::jsonb;
+exception when invalid_text_representation or untranslatable_character
+               or numeric_value_out_of_range then
+    raise exception 'a % is spawn-context-v1 text: its JSON does not parse', p_what
+        using errcode = '22023';
+end $$;
+revoke execute on function spawn_coord_record_json(text, text) from public;
+
+-- The canonical spawn-context-v1 encoding of coordination records, at the
+-- SQL boundary (`spawn_core::coord::Canonical`): each record's JSON is
+-- checked against its type's rules (every field present, no other, every
+-- bound) and rebuilt as serde writes it: fields in declaration order,
+-- `"type"` tags first, sets sorted bytewise and deduplicated, no
+-- whitespace. A writer takes a record's text only when it is exactly that
+-- rebuild, so the digest the log keeps is the one `Canonical::digest`
+-- computes. Every refusal is 22023, naming what was refused and why.
+create or replace function spawn_coord_refuse(p_what text, p_why text) returns void
+language plpgsql immutable as $$
+begin
+    raise exception '% refused: %', p_what, p_why using errcode = '22023';
+end $$;
+
+-- `p` is an object with exactly the fields `p_fields`.
+create or replace function spawn_coord_fields(p jsonb, p_what text, p_fields text[])
+returns void language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'object' then
+        perform spawn_coord_refuse(p_what, 'not an object');
+    end if;
+    if (select array_agg(k order by k) from jsonb_object_keys(p) k)
+       is distinct from (select array_agg(k order by k) from unnest(p_fields) k) then
+        perform spawn_coord_refuse(p_what, 'its fields are exactly ' || array_to_string(p_fields, ', '));
+    end if;
+end $$;
+
+-- `p`, a list (of at least one item when `p_nonempty`).
+create or replace function spawn_coord_list(p jsonb, p_what text, p_nonempty boolean)
+returns void language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'array' then
+        perform spawn_coord_refuse(p_what, 'not a list');
+    end if;
+    if p_nonempty and jsonb_array_length(p) = 0 then
+        perform spawn_coord_refuse(p_what, 'empty where at least one item is required');
+    end if;
+end $$;
+
+-- The `"type"` tag of the enum value `p`.
+create or replace function spawn_coord_tag(p jsonb, p_what text) returns text
+language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'object' or jsonb_typeof(p -> 'type') is distinct from 'string' then
+        perform spawn_coord_refuse(p_what, 'not an object tagged with its "type"');
+    end if;
+    return p ->> 'type';
+end $$;
+
+-- `Text<N>`: 1 to `p_cap` bytes, no control character but newline and tab.
+-- Its JSON string, escaped as serde escapes it (the two allowed controls
+-- as `\n` and `\t`, `"` and `\` escaped, nothing else).
+create or replace function spawn_coord_text(p jsonb, p_what text, p_cap integer) returns text
+language plpgsql immutable as $$
+declare
+    v text;
+begin
+    if jsonb_typeof(p) is distinct from 'string' then
+        perform spawn_coord_refuse(p_what, 'not a string');
+    end if;
+    v := p #>> '{}';
+    if v = '' or octet_length(convert_to(v, 'UTF8')) > p_cap then
+        perform spawn_coord_refuse(p_what, format('1 to %s bytes', p_cap));
+    end if;
+    if v ~ '[\x01-\x08\x0b-\x1f\x7f-\x9f]' then
+        perform spawn_coord_refuse(p_what, 'a control character other than newline or tab');
+    end if;
+    return to_json(v)::text;
+end $$;
+
+-- An integer from `p_min` to `p_max` (an i64, a u32), written as serde
+-- writes it.
+create or replace function spawn_coord_int(p jsonb, p_what text, p_min numeric, p_max numeric)
+returns text language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'number' or p::text !~ '^(0|-?[1-9][0-9]*)$' then
+        perform spawn_coord_refuse(p_what, 'not an integer');
+    end if;
+    if p::text::numeric < p_min or p::text::numeric > p_max then
+        perform spawn_coord_refuse(p_what, format('not from %s to %s', p_min, p_max));
+    end if;
+    return p::text;
+end $$;
+
+create or replace function spawn_coord_i64(p jsonb, p_what text) returns text
+language sql immutable as $$
+    select spawn_coord_int(p, p_what, -9223372036854775808, 9223372036854775807)
+$$;
+
+create or replace function spawn_coord_bool(p jsonb, p_what text) returns text
+language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'boolean' then
+        perform spawn_coord_refuse(p_what, 'not a boolean');
+    end if;
+    return p::text;
+end $$;
+
+-- `Sha256`: `sha256:` and 64 lowercase hex digits.
+create or replace function spawn_coord_sha(p jsonb, p_what text) returns text
+language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'string' or p #>> '{}' !~ '^sha256:[0-9a-f]{64}$' then
+        perform spawn_coord_refuse(p_what, 'not sha256: and 64 lowercase hex digits');
+    end if;
+    return p::text;
+end $$;
+
+-- `CommitId`: 1 to 256 bytes, no control character.
+create or replace function spawn_coord_commit(p jsonb, p_what text) returns text
+language plpgsql immutable as $$
+begin
+    if jsonb_typeof(p) is distinct from 'string' or p #>> '{}' = ''
+       or octet_length(convert_to(p #>> '{}', 'UTF8')) > 256
+       or p #>> '{}' ~ '[\x01-\x1f\x7f-\x9f]' then
+        perform spawn_coord_refuse(p_what, 'not a commit of 1 to 256 bytes without a control character');
+    end if;
+    return p::text;
+end $$;
+
+-- `RepoPath`, as `RepoPath::new` reads one: at most 4096 bytes, no
+-- control character, `/`-separated names, none empty, `.`, `..` or `.git`
+-- (ASCII case ignored, trailing dots and spaces trimmed). The path itself,
+-- not its JSON: sets sort by it.
+create or replace function spawn_coord_path(p jsonb, p_what text) returns text
+language plpgsql immutable as $$
+declare
+    v text;
+    v_name text;
+begin
+    if jsonb_typeof(p) is distinct from 'string' then
+        perform spawn_coord_refuse(p_what, 'not a string');
+    end if;
+    v := p #>> '{}';
+    if octet_length(convert_to(v, 'UTF8')) > 4096 or v ~ '[\x01-\x1f\x7f-\x9f]' then
+        perform spawn_coord_refuse(p_what, 'over 4096 bytes, or a control character');
+    end if;
+    if v = '' then
+        perform spawn_coord_refuse(p_what, 'empty');
+    end if;
+    foreach v_name in array string_to_array(v, '/') loop
+        if v_name in ('', '.', '..') or translate(rtrim(v_name, '. '), 'GIT', 'git') = '.git' then
+            perform spawn_coord_refuse(p_what, format('the name %s', to_json(v_name)));
+        end if;
+    end loop;
+    return v;
+end $$;
+
+-- A set of paths (`BTreeSet<RepoPath>`): sorted bytewise, each once.
+create or replace function spawn_coord_paths(p jsonb, p_what text, p_nonempty boolean)
+returns text language plpgsql immutable as $$
+declare
+    v text;
+begin
+    perform spawn_coord_list(p, p_what, p_nonempty);
+    select '[' || coalesce(string_agg(to_json(x.path)::text, ',' order by x.path collate "C"), '') || ']'
+      into v
+      from (select distinct spawn_coord_path(e, p_what) as path from jsonb_array_elements(p) e) x;
+    return v;
+end $$;
+
+-- A lease (`FileLockLease`): its sort key (`File` before `Dir`, then the
+-- path bytewise, then `exclusive` before `shared`) and its JSON.
+create or replace function spawn_coord_lease(p jsonb, out kind_rank integer, out root text,
+                                             out mode text, out body text)
+language plpgsql immutable as $$
+declare
+    v_kind text;
+begin
+    perform spawn_coord_fields(p, 'a lease', array['path', 'mode']);
+    if jsonb_typeof(p -> 'path') = 'object' then
+        select k into v_kind from jsonb_object_keys(p -> 'path') k
+         where (select count(*) from jsonb_object_keys(p -> 'path')) = 1;
+    end if;
+    if v_kind is null or v_kind not in ('file', 'dir') then
+        perform spawn_coord_refuse('a lease', 'its path is {"file": ...} or {"dir": ...}');
+    end if;
+    if p -> 'mode' not in ('"exclusive"'::jsonb, '"shared"'::jsonb) then
+        perform spawn_coord_refuse('a lease', 'held exclusive or shared');
+    end if;
+    kind_rank := case v_kind when 'file' then 0 else 1 end;
+    root := spawn_coord_path(p -> 'path' -> v_kind, 'a lease''s path');
+    mode := p ->> 'mode';
+    body := format('{"path":{"%s":%s},"mode":"%s"}', v_kind, to_json(root), mode);
+end $$;
+
+-- An invariant: its sort key (variant order, then the list's digest) and
+-- its JSON.
+create or replace function spawn_coord_invariant(p jsonb, out rank integer, out list text,
+                                                 out body text)
+language plpgsql immutable as $$
+declare
+    v_type text := spawn_coord_tag(p, 'an invariant');
+begin
+    rank := array_position(array['protected_paths_untouched', 'registry_covers_files',
+                                 'base_tests_kept', 'no_build_time_code', 'leases_respected'],
+                           v_type) - 1;
+    if rank is null then
+        perform spawn_coord_refuse('an invariant', format('no invariant is %s', to_json(v_type)));
+    elsif rank = 0 then
+        perform spawn_coord_fields(p, 'an invariant', array['type', 'list']);
+        list := spawn_coord_sha(p -> 'list', 'an invariant''s list');
+        body := format('{"type":"%s","list":%s}', v_type, list);
+    else
+        perform spawn_coord_fields(p, 'an invariant', array['type']);
+        list := '';
+        body := format('{"type":"%s"}', v_type);
+    end if;
+end $$;
+
+-- An acceptance: a scenario, check or test by name, or a review.
+create or replace function spawn_coord_acceptance(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_type text := spawn_coord_tag(p, 'an acceptance');
+begin
+    if v_type in ('scenario', 'check', 'test') then
+        perform spawn_coord_fields(p, 'an acceptance', array['type', 'name']);
+        return format('{"type":"%s","name":%s}', v_type,
+                      spawn_coord_text(p -> 'name', 'an acceptance''s name', 200));
+    elsif v_type = 'review' then
+        perform spawn_coord_fields(p, 'an acceptance', array['type']);
+        return '{"type":"review"}';
+    end if;
+    perform spawn_coord_refuse('an acceptance', format('no acceptance is %s', to_json(v_type)));
+    return null;
+end $$;
+
+-- The magic line, then `p_json`: a record, refused over 64 KiB
+-- (`RECORD_CAP`).
+create or replace function spawn_coord_record(p_json text) returns text
+language plpgsql immutable as $$
+declare
+    v text := E'spawn-context-v1\n' || p_json;
+begin
+    if octet_length(convert_to(v, 'UTF8')) > 65536 then
+        perform spawn_coord_refuse('a spawn-context-v1 record', 'over 65536 bytes');
+    end if;
+    return v;
+end $$;
+
+-- The canonical text of the contract `p` (`TaskContract`).
+create or replace function spawn_coord_canonical_contract(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_non_goals text;
+    v_leases text;
+    v_invariants text;
+    v_acceptance text;
+begin
+    perform spawn_coord_fields(p, 'a contract',
+        array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
+              'invariants', 'acceptance', 'context']);
+    perform spawn_coord_fields(p -> 'base', 'a contract''s base', array['commit', 'snapshot']);
+    perform spawn_coord_fields(p -> 'context', 'a contract''s context',
+                               array['bundle', 'through_event']);
+    perform spawn_coord_list(p -> 'non_goals', 'a contract''s non-goals', false);
+    perform spawn_coord_list(p -> 'leases', 'a contract''s leases', false);
+    perform spawn_coord_list(p -> 'invariants', 'a contract''s invariants', false);
+    perform spawn_coord_list(p -> 'acceptance', 'a contract''s acceptance', true);
+    select string_agg(spawn_coord_text(e, 'a non-goal', 200), ',' order by n)
+      into v_non_goals from jsonb_array_elements(p -> 'non_goals') with ordinality as x(e, n);
+    select string_agg(l.body, ',' order by l.kind_rank, l.root collate "C", l.mode)
+      into v_leases
+      from (select distinct s.kind_rank, s.root, s.mode, s.body
+              from jsonb_array_elements(p -> 'leases') e
+             cross join lateral spawn_coord_lease(e) s) l;
+    select string_agg(i.body, ',' order by i.rank, i.list collate "C")
+      into v_invariants
+      from (select distinct s.rank, s.list, s.body
+              from jsonb_array_elements(p -> 'invariants') e
+             cross join lateral spawn_coord_invariant(e) s) i;
+    select string_agg(spawn_coord_acceptance(e), ',' order by n)
+      into v_acceptance from jsonb_array_elements(p -> 'acceptance') with ordinality as x(e, n);
+    return spawn_coord_record(format(
+        '{"task":%s,"revision":%s,"mission":%s,"source":%s,"base":{"commit":%s,"snapshot":%s},'
+        '"goal":%s,"non_goals":[%s],"leases":[%s],"invariants":[%s],"acceptance":[%s],'
+        '"context":{"bundle":%s,"through_event":%s}}',
+        spawn_coord_i64(p -> 'task', 'a contract''s task'),
+        spawn_coord_int(p -> 'revision', 'a contract''s revision', 0, 4294967295),
+        spawn_coord_i64(p -> 'mission', 'a contract''s mission'),
+        spawn_coord_text(p -> 'source', 'a contract''s source', 200),
+        spawn_coord_commit(p -> 'base' -> 'commit', 'a contract''s base commit'),
+        spawn_coord_sha(p -> 'base' -> 'snapshot', 'a contract''s base snapshot'),
+        spawn_coord_text(p -> 'goal', 'a contract''s goal', 4096),
+        v_non_goals, v_leases, v_invariants, v_acceptance,
+        spawn_coord_sha(p -> 'context' -> 'bundle', 'a contract''s bundle'),
+        spawn_coord_i64(p -> 'context' -> 'through_event', 'a contract''s through_event')));
+end $$;
+
+-- The canonical text of the decision `p` (`DecisionRecord`): about a
+-- mission, a task or the fleet, at most 2 KiB of text (`DECISION_CAP`),
+-- superseding nothing or one decision.
+create or replace function spawn_coord_canonical_decision(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_about text;
+    v_supersedes text;
+    v_tag text;
+begin
+    perform spawn_coord_fields(p, 'a decision', array['about', 'text', 'supersedes']);
+    v_tag := spawn_coord_tag(p -> 'about', 'a decision''s subject');
+    if v_tag in ('mission', 'task') then
+        perform spawn_coord_fields(p -> 'about', 'a decision''s subject', array['type', 'id']);
+        v_about := format('{"type":"%s","id":%s}', v_tag,
+                          spawn_coord_i64(p -> 'about' -> 'id', 'a decision''s subject'));
+    elsif v_tag = 'fleet' then
+        perform spawn_coord_fields(p -> 'about', 'a decision''s subject', array['type']);
+        v_about := '{"type":"fleet"}';
+    else
+        perform spawn_coord_refuse('a decision''s subject', 'a mission, a task or the fleet');
+    end if;
+    v_tag := spawn_coord_tag(p -> 'supersedes', 'what a decision supersedes');
+    if v_tag = 'nothing' then
+        perform spawn_coord_fields(p -> 'supersedes', 'what a decision supersedes', array['type']);
+        v_supersedes := '{"type":"nothing"}';
+    elsif v_tag = 'decision' then
+        perform spawn_coord_fields(p -> 'supersedes', 'what a decision supersedes',
+                                   array['type', 'digest']);
+        v_supersedes := format('{"type":"decision","digest":%s}',
+                               spawn_coord_sha(p -> 'supersedes' -> 'digest',
+                                               'a superseded decision'));
+    else
+        perform spawn_coord_refuse('what a decision supersedes', 'nothing or a decision');
+    end if;
+    return spawn_coord_record(format('{"about":%s,"text":%s,"supersedes":%s}', v_about,
+                                     spawn_coord_text(p -> 'text', 'a decision''s text', 2048),
+                                     v_supersedes));
+end $$;
+
+-- A blocker: a decision, leased paths, a task, or the environment.
+create or replace function spawn_coord_blocker(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_type text := spawn_coord_tag(p, 'a blocker');
+begin
+    if v_type in ('decision', 'environment') then
+        perform spawn_coord_fields(p, 'a blocker',
+            array['type', case v_type when 'decision' then 'question' else 'what' end]);
+        return format('{"type":"%1$s","%2$s":%3$s}', v_type,
+                      case v_type when 'decision' then 'question' else 'what' end,
+                      spawn_coord_text(p -> case v_type when 'decision' then 'question' else 'what' end,
+                                       'a blocker''s text', 512));
+    elsif v_type = 'lease' then
+        perform spawn_coord_fields(p, 'a blocker', array['type', 'paths']);
+        return format('{"type":"lease","paths":%s}',
+                      spawn_coord_paths(p -> 'paths', 'a blocker''s paths', true));
+    elsif v_type = 'dependency' then
+        perform spawn_coord_fields(p, 'a blocker', array['type', 'task']);
+        return format('{"type":"dependency","task":%s}',
+                      spawn_coord_i64(p -> 'task', 'a blocker''s task'));
+    end if;
+    perform spawn_coord_refuse('a blocker', format('no blocker is %s', to_json(v_type)));
+    return null;
+end $$;
+
+-- A list of blockers, in order (of at least one when `p_nonempty`).
+create or replace function spawn_coord_blockers(p jsonb, p_what text, p_nonempty boolean)
+returns text language plpgsql immutable as $$
+declare
+    v text;
+begin
+    perform spawn_coord_list(p, p_what, p_nonempty);
+    select string_agg(spawn_coord_blocker(e), ',' order by n)
+      into v from jsonb_array_elements(p) with ordinality as x(e, n);
+    return '[' || coalesce(v, '') || ']';
+end $$;
+
+-- How a turn ended: done, blocked on its blockers, or failed.
+create or replace function spawn_coord_outcome(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_type text := spawn_coord_tag(p, 'an outcome');
+    v_failure text;
+begin
+    if v_type = 'done' then
+        perform spawn_coord_fields(p, 'an outcome', array['type']);
+        return '{"type":"done"}';
+    elsif v_type = 'blocked' then
+        perform spawn_coord_fields(p, 'an outcome', array['type', 'on']);
+        return format('{"type":"blocked","on":%s}',
+                      spawn_coord_blockers(p -> 'on', 'what an outcome is blocked on', true));
+    elsif v_type = 'failed' then
+        perform spawn_coord_fields(p, 'an outcome', array['type', 'failure']);
+        v_type := spawn_coord_tag(p -> 'failure', 'a failure');
+        if v_type = 'budget' then
+            perform spawn_coord_fields(p -> 'failure', 'a failure', array['type']);
+            v_failure := '{"type":"budget"}';
+        elsif v_type = 'infeasible' then
+            perform spawn_coord_fields(p -> 'failure', 'a failure', array['type', 'why']);
+            v_failure := format('{"type":"infeasible","why":%s}',
+                                spawn_coord_text(p -> 'failure' -> 'why', 'a failure''s why', 1024));
+        elsif v_type = 'engine' then
+            perform spawn_coord_fields(p -> 'failure', 'a failure', array['type', 'error']);
+            v_failure := format('{"type":"engine","error":%s}',
+                                spawn_coord_text(p -> 'failure' -> 'error', 'a failure''s error', 512));
+        else
+            perform spawn_coord_refuse('a failure', format('no failure is %s', to_json(v_type)));
+        end if;
+        return format('{"type":"failed","failure":%s}', v_failure);
+    end if;
+    perform spawn_coord_refuse('an outcome', format('no outcome is %s', to_json(v_type)));
+    return null;
+end $$;
+
+-- A sealed fact: a claim and its evidence (a blob, or a test or check run
+-- on a commit).
+create or replace function spawn_coord_fact(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_type text;
+    v_evidence text;
+begin
+    perform spawn_coord_fields(p, 'a fact', array['claim', 'evidence']);
+    v_type := spawn_coord_tag(p -> 'evidence', 'a fact''s evidence');
+    if v_type = 'blob' then
+        perform spawn_coord_fields(p -> 'evidence', 'a fact''s evidence', array['type', 'path', 'blob']);
+        v_evidence := format('{"type":"blob","path":%s,"blob":%s}',
+            to_json(spawn_coord_path(p -> 'evidence' -> 'path', 'a fact''s evidence path')),
+            spawn_coord_sha(p -> 'evidence' -> 'blob', 'a fact''s evidence blob'));
+    elsif v_type in ('test', 'check') then
+        perform spawn_coord_fields(p -> 'evidence', 'a fact''s evidence',
+                                   array['type', 'name', 'commit', 'passed']);
+        v_evidence := format('{"type":"%s","name":%s,"commit":%s,"passed":%s}', v_type,
+            spawn_coord_text(p -> 'evidence' -> 'name', 'a fact''s evidence name', 200),
+            spawn_coord_commit(p -> 'evidence' -> 'commit', 'a fact''s evidence commit'),
+            spawn_coord_bool(p -> 'evidence' -> 'passed', 'a fact''s evidence result'));
+    else
+        perform spawn_coord_refuse('a fact''s evidence', format('no evidence is %s', to_json(v_type)));
+    end if;
+    return format('{"claim":%s,"evidence":%s}',
+                  spawn_coord_text(p -> 'claim', 'a fact''s claim', 300), v_evidence);
+end $$;
+
+-- A produced file and its blob digest.
+create or replace function spawn_coord_artifact(p jsonb) returns text
+language plpgsql immutable as $$
+begin
+    perform spawn_coord_fields(p, 'an artifact', array['path', 'blob']);
+    return format('{"path":%s,"blob":%s}',
+                  to_json(spawn_coord_path(p -> 'path', 'an artifact''s path')),
+                  spawn_coord_sha(p -> 'blob', 'an artifact''s blob'));
+end $$;
+
+-- The canonical text of the sealed handoff `p` (`HandoffPacket`).
+create or replace function spawn_coord_canonical_handoff(p jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_facts text;
+    v_artifacts text;
+begin
+    perform spawn_coord_fields(p, 'a handoff',
+        array['task', 'contract', 'commit', 'outcome', 'summary', 'facts', 'artifacts',
+              'touched', 'open']);
+    perform spawn_coord_list(p -> 'facts', 'a handoff''s facts', false);
+    perform spawn_coord_list(p -> 'artifacts', 'a handoff''s artifacts', false);
+    select string_agg(spawn_coord_fact(e), ',' order by n)
+      into v_facts from jsonb_array_elements(p -> 'facts') with ordinality as x(e, n);
+    select string_agg(spawn_coord_artifact(e), ',' order by n)
+      into v_artifacts from jsonb_array_elements(p -> 'artifacts') with ordinality as x(e, n);
+    return spawn_coord_record(format(
+        '{"task":%s,"contract":%s,"commit":%s,"outcome":%s,"summary":%s,"facts":[%s],'
+        '"artifacts":[%s],"touched":%s,"open":%s}',
+        spawn_coord_i64(p -> 'task', 'a handoff''s task'),
+        spawn_coord_sha(p -> 'contract', 'a handoff''s contract'),
+        spawn_coord_commit(p -> 'commit', 'a handoff''s commit'),
+        spawn_coord_outcome(p -> 'outcome'),
+        spawn_coord_text(p -> 'summary', 'a handoff''s summary', 2048),
+        v_facts, v_artifacts,
+        spawn_coord_paths(p -> 'touched', 'a handoff''s touched paths', false),
+        spawn_coord_blockers(p -> 'open', 'what a handoff leaves open', false)));
+end $$;
+
+revoke execute on function spawn_coord_refuse(text, text), spawn_coord_fields(jsonb, text, text[]),
+    spawn_coord_list(jsonb, text, boolean), spawn_coord_tag(jsonb, text),
+    spawn_coord_text(jsonb, text, integer), spawn_coord_int(jsonb, text, numeric, numeric),
+    spawn_coord_i64(jsonb, text), spawn_coord_bool(jsonb, text), spawn_coord_sha(jsonb, text),
+    spawn_coord_commit(jsonb, text), spawn_coord_path(jsonb, text),
+    spawn_coord_paths(jsonb, text, boolean), spawn_coord_lease(jsonb),
+    spawn_coord_invariant(jsonb), spawn_coord_acceptance(jsonb), spawn_coord_record(text),
+    spawn_coord_canonical_contract(jsonb), spawn_coord_canonical_decision(jsonb),
+    spawn_coord_blocker(jsonb), spawn_coord_blockers(jsonb, text, boolean),
+    spawn_coord_outcome(jsonb), spawn_coord_fact(jsonb), spawn_coord_artifact(jsonb),
+    spawn_coord_canonical_handoff(jsonb) from public;
+
+-- Record a task's contract (`task.contracted`). `p_contract` is the
+-- contract's canonical spawn-context-v1 text, byte for byte
+-- (spawn_coord_canonical_contract; anything else is refused with 22023
+-- before it spends a revision): the record's digest is the sha256 of
+-- exactly those bytes. The owner or the supervisor writes it for an open
+-- task, as the task's next revision. Its leases are checked under the lock
+-- of its source, which two missions may share: a lease that overlaps one
+-- another open task holds, where either is exclusive, is refused with
+-- 23P01 naming the holders (shared with shared never collides; the closed
+-- task a continuation takes over from, spawn_coord_handover_predecessor,
+-- holds nothing against it). The same revision again with the same bytes
+-- is the record already made (key `contract-<task>-<revision>`); with
+-- other bytes it is refused.
+create or replace function spawn_task_contract(p_contract text)
+returns bigint language plpgsql security definer as $$
+declare
+    v_contract jsonb;
+    v_digest text;
+    v_task bigint;
+    v_revision bigint;
+    v_mission bigint;
+    v_source text;
+    v_lock_mission bigint;
+    v_existing record;
+    v_next integer;
+    v_predecessor bigint;
+    v_holders text;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is null then
+        raise exception '% may not write contracts', session_user using errcode = '42501';
+    end if;
+    v_contract := spawn_coord_record_json(p_contract, 'contract');
+    if spawn_coord_canonical_contract(v_contract) collate "C" <> p_contract collate "C" then
+        raise exception 'a contract is its canonical spawn-context-v1 text: fields in order, sets sorted, no whitespace'
+            using errcode = '22023';
+    end if;
+    v_digest := 'sha256:' || encode(sha256(convert_to(p_contract, 'UTF8')), 'hex');
+    v_task := (v_contract ->> 'task')::bigint;
+    v_revision := (v_contract ->> 'revision')::bigint;
+    v_mission := (v_contract ->> 'mission')::bigint;
+    v_source := v_contract ->> 'source';
+    select mission_id into v_lock_mission from mission_tasks where id = v_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    perform pg_advisory_xact_lock(1399957402, spawn_coord_source_lock_key(v_source));
+    if v_lock_mission is distinct from v_mission then
+        raise exception 'task % is not a task of mission %', v_task, v_mission
+            using errcode = '22023';
+    end if;
+    select c.digest, c.event into v_existing
+      from coord_contracts c where c.task = v_task and c.revision = v_revision;
+    if found then
+        if v_existing.digest = v_digest then
+            return v_existing.event;
+        end if;
+        raise exception 'task % already has contract revision % (%), not %',
+            v_task, v_revision, v_existing.digest, v_digest using errcode = '23505';
+    end if;
+    if not spawn_coord_task_open(v_task) then
+        raise exception 'task % is closed: it takes no contract', v_task using errcode = '22023';
+    end if;
+    v_next := coalesce((select max(c.revision) from coord_contracts c where c.task = v_task), 0) + 1;
+    if v_revision <> v_next then
+        raise exception 'task % takes contract revision %, not %', v_task, v_next, v_revision
+            using errcode = '22023';
+    end if;
+    v_predecessor := spawn_coord_handover_predecessor(v_task);
+    select array_to_string(array_agg(distinct h.task order by h.task), ', ') into v_holders
+      from jsonb_array_elements(v_contract -> 'leases') as l(lease)
+     cross join lateral jsonb_each(l.lease -> 'path') as p(kind, root)
+      join coord_leases h
+        on h.source = v_source
+       and h.task <> v_task
+       and h.task is distinct from v_predecessor
+       and spawn_coord_leases_conflict(p.kind, p.root #>> '{}', l.lease ->> 'mode',
+                                       h.kind, h.path, h.mode);
+    if v_holders is not null then
+        raise exception 'the leases of task % collide with those task % holds on %',
+            v_task, v_holders, v_source using errcode = '23P01';
+    end if;
+    return spawn_control_record_keyed(jsonb_build_object(
+        'type', 'task.contracted', 'id', v_task, 'revision', v_revision,
+        'digest', v_digest, 'contract', v_contract),
+        format('contract-%s-%s', v_task, v_revision));
+end $$;
+
+-- Record a decision of the supervisor or the owner (`decision.recorded`).
+-- `p_decision` is its canonical spawn-context-v1 text, byte for byte
+-- (spawn_coord_canonical_decision: at most 2 KiB of text; anything else is
+-- refused with 22023), whose sha256 is its digest. It is about a mission
+-- or a task that exists, or the fleet; one
+-- that supersedes another names a recorded decision still in force (the
+-- decisions in force are a chain, never a fork). The same bytes again are
+-- the record already made (key `decision-<digest>`).
+create or replace function spawn_decision_record(p_decision text)
+returns bigint language plpgsql security definer as $$
+declare
+    v_decision jsonb;
+    v_digest text;
+    v_about text;
+    v_about_id bigint;
+    v_supersedes text;
+    v_existing bigint;
+    v_superseded_by text;
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957402, 0);
+    if spawn_mission_caller() is null then
+        raise exception '% may not record decisions', session_user using errcode = '42501';
+    end if;
+    v_decision := spawn_coord_record_json(p_decision, 'decision');
+    if spawn_coord_canonical_decision(v_decision) collate "C" <> p_decision collate "C" then
+        raise exception 'a decision is its canonical spawn-context-v1 text: fields in order, no whitespace'
+            using errcode = '22023';
+    end if;
+    v_digest := 'sha256:' || encode(sha256(convert_to(p_decision, 'UTF8')), 'hex');
+    v_about := v_decision -> 'about' ->> 'type';
+    v_about_id := (v_decision -> 'about' ->> 'id')::bigint;
+    v_supersedes := v_decision -> 'supersedes' ->> 'digest';
+    if (v_about = 'mission' and not exists (select 1 from mission_missions where id = v_about_id))
+       or (v_about = 'task' and not exists (select 1 from mission_tasks where id = v_about_id)) then
+        raise exception 'no % %', v_about, v_about_id using errcode = '22023';
+    end if;
+    select event into v_existing from coord_decisions where digest = v_digest;
+    if found then
+        return v_existing;
+    end if;
+    if v_supersedes is not null then
+        select superseded_by into v_superseded_by from coord_decisions where digest = v_supersedes;
+        if not found then
+            raise exception 'decision % supersedes %, which is not recorded', v_digest, v_supersedes
+                using errcode = '22023';
+        end if;
+        if v_superseded_by is not null then
+            raise exception 'decision % was already superseded by %', v_supersedes, v_superseded_by
+                using errcode = '23505';
+        end if;
+    end if;
+    return spawn_control_record_keyed(jsonb_build_object(
+        'type', 'decision.recorded', 'digest', v_digest, 'decision', v_decision),
+        'decision-' || v_digest);
 end $$;
 
 -- Whether a report of `p_task` whose content has digest `p_digest` was
@@ -4990,6 +5976,12 @@ begin
            and (
                k.state in ('assigned', 'delivered', 'reported', 'revise')
                or (k.state = 'accepted' and m.gate is not null)
+               -- An accepted task with a contract on an open ungated
+               -- mission would take its leases back with a restored gate
+               -- (spawn_coord_reopened_leases): its cancel takes it out of
+               -- that set, so the owner can settle a collision first.
+               or (k.state = 'accepted' and m.gate is null and m.state in ('open', 'active')
+                   and exists (select 1 from coord_contracts c where c.task = k.id))
            )
     ) then
         raise exception 'task % is already closed', p_task;
@@ -5542,6 +6534,9 @@ create or replace function spawn_mission_configure(p_mission bigint, p_gate text
 returns void language plpgsql security definer as $$
 declare
     v_landing bigint;
+    v_gate text;
+    v_lock_key integer;
+    v_collision text;
 begin
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
@@ -5619,6 +6614,44 @@ begin
     if v_landing is not null then
         raise exception 'mission %: task % is landing; clearing the gate or moving accept away from gate waits until nothing lands',
             p_mission, v_landing;
+    end if;
+    -- A gate restored on an ungated mission opens its accepted tasks again,
+    -- and they take their latest contract's leases back (the
+    -- `mission.configured` fold, spawn_coord_reopened_leases). Checked
+    -- first, under the lock of each of their sources in key order: a lease
+    -- that collides with one another task holds, or with another reopened
+    -- task's, refuses the gate with 23P01 and the mission stays ungated.
+    select m.gate into v_gate from mission_missions m where m.id = p_mission;
+    if v_gate is null and p_gate is not null then
+        for v_lock_key in
+            select distinct spawn_coord_source_lock_key(r.source) as lock_key
+              from spawn_coord_reopened_leases(p_mission) r
+             order by lock_key
+        loop
+            perform pg_advisory_xact_lock(1399957402, v_lock_key);
+        end loop;
+        select format('task %s collides with task %s on %s', r.task, h.task, r.source)
+          into v_collision
+          from spawn_coord_reopened_leases(p_mission) r
+          join coord_leases h
+            on h.source = r.source and h.task <> r.task
+           and spawn_coord_leases_conflict(r.kind, r.path, r.mode, h.kind, h.path, h.mode)
+         order by r.task, h.task
+         limit 1;
+        if v_collision is null then
+            select format('task %s collides with task %s on %s', a.task, b.task, a.source)
+              into v_collision
+              from spawn_coord_reopened_leases(p_mission) a
+              join spawn_coord_reopened_leases(p_mission) b
+                on b.source = a.source and a.task < b.task
+               and spawn_coord_leases_conflict(a.kind, a.path, a.mode, b.kind, b.path, b.mode)
+             order by a.task, b.task
+             limit 1;
+        end if;
+        if v_collision is not null then
+            raise exception 'mission %: restoring the gate reopens its accepted tasks, and %',
+                p_mission, v_collision using errcode = '23P01';
+        end if;
     end if;
     perform spawn_control_record(jsonb_build_object(
         'type', 'mission.configured', 'id', p_mission, 'gate', p_gate,
@@ -5802,6 +6835,19 @@ begin
     end if;
     if p_continues is not null then
         select * into v_old from mission_tasks where id = p_continues;
+        -- The rule spawn_coord_handover_predecessor reads: a continuation
+        -- continues a closed task of the same mission and the same (real)
+        -- objective, not retired, that went over its budget.
+        if not coalesce(p_objective is not null and v_old.id is not null
+                        and v_old.mission_id = p_mission and v_old.objective is not null
+                        and v_old.objective = p_objective and v_old.over_budget
+                        and not spawn_coord_task_open(v_old.id)
+                        and not exists (select 1 from mission_retired_objectives r
+                                         where r.mission_id = p_mission
+                                           and r.objective = p_objective), false) then
+            raise exception 'task % is no closed over-budget task of objective % of mission %: nothing continues it',
+                p_continues, p_objective, p_mission using errcode = '22023';
+        end if;
     end if;
     if v_old.preset_id is not null then
         -- `TaskDifficulty::for_rework`, the same thresholds.
@@ -6203,34 +7249,31 @@ declare
     v_request jsonb;
     v_hold mission_source_holds;
     v_rec_type text := p_record ->> 'type';
+    v_rec_id bigint := spawn_record_id(p_record ->> 'id');
     v_lock_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    -- The mission lock of the record's mission: a task's records name the
+    -- task by `id`, a halt and an `objective.solved` the mission. The id is
+    -- read as the writer's lookups and the fold read it (spawn_record_id).
     if v_rec_type = 'task.landed' then
         perform pg_advisory_xact_lock(1399957402, 0);
-        if coalesce(p_record ->> 'id', '') ~ '^[0-9]{1,18}$' then
+        if v_rec_id is not null then
             select mission_id into v_lock_mission from mission_tasks
-             where id = (p_record ->> 'id')::bigint;
+             where id = v_rec_id;
             if v_lock_mission is not null then
                 perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
             end if;
         end if;
     elsif v_rec_type in ('task.gated', 'task.aborted', 'task.over_budget',
                          'task.held', 'task.cancelled', 'task.shadow_gated', 'task.released') then
-        if coalesce(p_record ->> 'id', '') ~ '^[0-9]{1,18}$' then
+        if v_rec_id is not null then
             select mission_id into v_lock_mission from mission_tasks
-             where id = (p_record ->> 'id')::bigint;
+             where id = v_rec_id;
         end if;
         perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
-    elsif v_rec_type = 'mission.halted' then
-        if coalesce(p_record ->> 'id', '') ~ '^[0-9]{1,18}$' then
-            v_lock_mission := (p_record ->> 'id')::bigint;
-        end if;
-        perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
-    elsif v_rec_type = 'objective.solved' then
-        if coalesce(p_record ->> 'mission', '') ~ '^[0-9]{1,18}$' then
-            v_lock_mission := (p_record ->> 'mission')::bigint;
-        end if;
+    elsif v_rec_type in ('mission.halted', 'objective.solved') then
+        v_lock_mission := v_rec_id;
         perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     else
         perform pg_advisory_xact_lock(1399957402, 0);
@@ -6794,6 +7837,17 @@ begin
            and revisions::text = p_record ->> 'revision') then
         raise exception 'task % is not at the revision the verdict judged (%)',
                         p_record ->> 'id', coalesce(p_record ->> 'revision', 'none named');
+    end if;
+    -- A gate accepts only a task of a mission with a gate: `landing` waits
+    -- for the gate's landing, which never comes once the gate is gone. A
+    -- judging begun before the owner removed it ends here, the task still
+    -- `reported` for a person to review (or cancel).
+    if p_record ->> 'type' = 'task.gated' and p_record ->> 'verdict' = 'accepted'
+       and not exists (
+        select 1 from mission_tasks k join mission_missions m on m.id = k.mission_id
+         where k.id = (p_record ->> 'id')::bigint and m.gate is not null) then
+        raise exception 'task % is of a mission with no gate: no gate''s acceptance lands it',
+                        p_record ->> 'id';
     end if;
     -- A landing moves the baseline of the other missions on its source
     -- whose baseline was its `from` (they saw the same main), never a halted
@@ -10186,7 +11240,7 @@ order by g.tag, c.id;
 
 revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
                mission_source_reds, spawn_alerts, mission_retired_objectives,
-               grading_presets from public;
+               grading_presets, coord_contracts, coord_leases, coord_decisions from public;
 -- Every mission function: search_path pinned, closed to public. The
 -- supervisor may call the ones it decides with; the rest are the owner's
 -- (humans, the dispatcher, the integrator).
@@ -10205,11 +11259,13 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)', 'spawn_task_reported(bigint, text)',
-        'spawn_task_reported(bigint, text, text)',
+        'spawn_task_reported(bigint, text, text, jsonb, text)',
+        'spawn_task_contract(text)', 'spawn_decision_record(text)',
         'spawn_task_report_unfinished(bigint, text, jsonb, text, bigint)',
         'spawn_task_report_unfinished_recorded(bigint, text)',
         'spawn_task_fork_failed(bigint, bigint, text, text)',
         'spawn_control_apply(jsonb, bigint, bigint)', 'spawn_control_record(jsonb)',
+        'spawn_control_record_keyed(jsonb, text)',
         'spawn_control_refold()', 'spawn_mission_configure(bigint, text, text, jsonb, jsonb)',
         'spawn_mission_reconfigure(bigint, jsonb)', 'spawn_settings_merge(jsonb, jsonb, text)',
         'spawn_mission_resume(bigint)', 'spawn_mission_pause(bigint, text)',
@@ -10242,13 +11298,15 @@ begin
         'spawn_task_cancel(bigint)', 'spawn_task_restart(bigint, text)',
         'spawn_task_reassign(bigint, text)', 'spawn_resident_propose(text, text, text)',
         'spawn_resident_retire(text)', 'spawn_task_stages(bigint)',
-        'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)'] loop
+        'spawn_objective_retire(jsonb)', 'spawn_task_reroute(bigint, text, integer, integer)',
+        'spawn_task_contract(text)', 'spawn_decision_record(text)'] loop
         execute format('grant execute on function %s to %I', v_function,
                        spawn_login_role('spawn_supervisor'));
     end loop;
     execute format('grant select on mission_missions, mission_residents, mission_tasks, '
                    'mission_source_holds, mission_source_reds, spawn_alerts, '
                    'mission_retired_objectives, grading_presets, '
+                   'coord_contracts, coord_leases, coord_decisions, '
                    'spawn_alert_scores, spawn_decisions, spawn_interventions, spawn_outcomes, '
                    'spawn_escalations, spawn_human_intents to %I',
                    spawn_login_role('spawn_supervisor'));
