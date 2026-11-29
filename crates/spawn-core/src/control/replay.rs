@@ -22,16 +22,31 @@ use super::wire::GradeWire;
 /// `spawn_control_apply` & `spawn_task_spans`.
 pub fn replay_task_episodes(records: &[(i64, i64, ControlRecord)]) -> Vec<TaskEpisode> {
     let mut state = ReplayState::default();
-    for (seq, at_ms, record) in records {
-        state.apply(*seq, *at_ms, record);
-    }
-    let mut out: Vec<TaskEpisode> = state.episodes.into_values().collect();
-    out.sort_by_key(|ep| (ep.assigned_seq, ep.task_id));
-    out
+    state.apply_all(records);
+    state.into_episodes()
 }
 
 impl ReplayState {
-    fn apply(&mut self, seq: i64, at_ms: i64, record: &ControlRecord) {
+    /// Fold `records`, `(event_seq, recorded_at_ms, record)` in stream
+    /// order, one by one ([`Self::apply`]).
+    pub fn apply_all(&mut self, records: &[(i64, i64, ControlRecord)]) {
+        for (seq, at_ms, record) in records {
+            self.apply(*seq, *at_ms, record);
+        }
+    }
+
+    /// The episodes folded so far, ordered by assignment (`assigned_seq`,
+    /// then task id).
+    pub fn into_episodes(self) -> Vec<TaskEpisode> {
+        let mut out: Vec<TaskEpisode> = self.episodes.into_values().collect();
+        out.sort_by_key(|ep| (ep.assigned_seq, ep.task_id));
+        out
+    }
+
+    /// Fold one record, the one at `seq` recorded at `at_ms`, as SQL
+    /// `spawn_control_apply` folds it into the task tables.
+    pub fn apply(&mut self, seq: i64, at_ms: i64, record: &ControlRecord) {
+        self.through_seq = self.through_seq.max(seq);
         match record {
             ControlRecord::MissionAdded(r) => {
                 self.missions.insert(r.id, MissionMeta::default());
@@ -74,13 +89,28 @@ impl ReplayState {
             ControlRecord::TaskHeld(r) => self.record_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::TaskReleased(r) => self.record_stage(r.id, seq, at_ms, record.kind()),
             ControlRecord::LegacyImported(r) => self.on_legacy_imported(seq, at_ms, r),
+            // A contract or a drift is a stage of its task, as SQL's
+            // `spawn_task_stages` lists every task record, and moves nothing
+            // else, its `updated_at_ms` included: both fold into the
+            // `coord_*` tables, never into `mission_tasks`. A decision names
+            // no task.
+            ControlRecord::TaskContracted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
+            ControlRecord::TaskDrifted(r) => self.push_stage(r.id, seq, at_ms, record.kind()),
             _ => {}
         }
     }
 
+    /// A stage of task `task_id` that moves it: its `updated_at_ms` too.
     fn record_stage(&mut self, task_id: i64, seq: i64, at_ms: i64, kind: ControlRecordKind) {
         if let Some(ep) = self.episodes.get_mut(&task_id) {
             ep.updated_at_ms = at_ms;
+        }
+        self.push_stage(task_id, seq, at_ms, kind);
+    }
+
+    /// A stage of task `task_id`, and nothing else.
+    fn push_stage(&mut self, task_id: i64, seq: i64, at_ms: i64, kind: ControlRecordKind) {
+        if let Some(ep) = self.episodes.get_mut(&task_id) {
             ep.stages.push(EpisodeStage {
                 event_seq: seq,
                 at_ms,

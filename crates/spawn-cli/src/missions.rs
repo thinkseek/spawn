@@ -6110,14 +6110,7 @@ mod database_tests {
                 1_700_000_000_000,
                 "initial base commit",
             );
-            let mission_id = harness
-                .store
-                .mission_add(
-                    "D6 task inspection mission",
-                    &serde_json::json!([project]),
-                    "human",
-                )
-                .expect("mission add");
+            let mission_id = gated_mission(&harness.store, "D6 task inspection mission", &project);
             let task_id = harness
                 .store
                 .task_assign(
@@ -6778,6 +6771,18 @@ mod database_tests {
         );
     }
 
+    /// Mission `text` on `project`, with a gate: only a gated mission's
+    /// task takes a gate's acceptance (spawn_integrator_record).
+    fn gated_mission(store: &spawn_postgres::PostgresStore, text: &str, project: &str) -> i64 {
+        let mission = store
+            .mission_add(text, &json!([project]), "human")
+            .expect("mission add");
+        store
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .expect("a gate");
+        mission
+    }
+
     fn record_task_gate_acceptance(
         store: &spawn_postgres::PostgresStore,
         task_id: i64,
@@ -7007,10 +7012,7 @@ mod database_tests {
             1_700_000_000_000,
             "m1",
         );
-        let mission_id = h
-            .store
-            .mission_add("D6 squash test", &json!([project]), "human")
-            .expect("mission add");
+        let mission_id = gated_mission(&h.store, "D6 squash test", &project);
         let adv_task = h
             .store
             .task_assign(mission_id, "ephemeral", "w_adv", "advance main", "default")
@@ -7103,10 +7105,7 @@ mod database_tests {
             .expect("import");
         spawn_host::claim_root(&h.root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
 
-        let mission_id = h
-            .store
-            .mission_add("Border D6 land test", &json!([project]), "human")
-            .expect("mission add");
+        let mission_id = gated_mission(&h.store, "Border D6 land test", &project);
         let task_id = h
             .store
             .task_assign(

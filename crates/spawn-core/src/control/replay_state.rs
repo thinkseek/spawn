@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::mission::TaskState;
 
 use super::episode::TaskEpisode;
 use super::episode_views::EpisodeClosure;
 use super::vocab::AcceptMode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum MissionTrackState {
     Open,
     Active,
@@ -17,7 +20,8 @@ pub(super) enum MissionTrackState {
     Dropped,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct MissionMeta {
     pub(super) gated: bool,
     pub(super) accept: AcceptMode,
@@ -34,15 +38,26 @@ impl Default for MissionMeta {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum ResidentTrackState {
     Proposed,
     Approved,
     Retired,
 }
 
-#[derive(Default)]
-pub(super) struct ReplayState {
+/// The replay's fold of the control stream so far: each mission's and
+/// resident's state as the closure rules read it, and each task's episode.
+/// Built by [`ReplayState::apply`] record by record (what
+/// [`replay_task_episodes`](super::replay_task_episodes) does from empty),
+/// it can be saved after any record ([`ReplayState::checkpoint`]) and
+/// continued from there ([`ReplayState::resume`]) with the same result as
+/// folding the whole stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayState {
+    /// The highest record seq folded; 0 before any.
+    pub(super) through_seq: i64,
     pub(super) missions: BTreeMap<i64, MissionMeta>,
     pub(super) residents: BTreeMap<String, ResidentTrackState>,
     pub(super) episodes: BTreeMap<i64, TaskEpisode>,

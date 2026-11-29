@@ -3,7 +3,9 @@
 //!
 //! SQL (`crates/spawn-postgres/sql/schema.sql`) is the source of truth:
 //! - [`ControlRecord`] covers every `control.recorded` `'type'` folded or
-//!   accepted by `spawn_control_apply` / `spawn_control_record` (68 variants).
+//!   accepted by `spawn_control_apply` / `spawn_control_record` (71 variants),
+//!   the coordination records of [`crate::coord`] among them
+//!   (`task.contracted`, `task.drifted`, `decision.recorded`).
 //! - [`GradingRecord`] covers every `grading.recorded` `'type'` folded by
 //!   `spawn_grading_apply` / `spawn_grading_record` (`preset.*`, 5 variants).
 //! - Spawn's restore drills are emitted under `backup.drilled.*`; there are no
@@ -13,10 +15,14 @@
 //! [`GradingRecord::ALL_KINDS`] bidirectionally against `sql/schema.sql` in
 //! `crates/spawn-postgres/tests/control_records.rs`.
 //!
+//! [`ReplayState`] is the replay's fold; it can be checkpointed after any
+//! record and resumed from there with the rest of the stream.
+//!
 //! This module performs no IO and uses zero `unsafe` code.
 
 mod backup_drill_records;
 mod backup_records;
+mod coord_records;
 mod episode;
 mod episode_parts;
 mod episode_read;
@@ -30,6 +36,7 @@ mod mission_records;
 mod record;
 mod record_wire;
 mod replay;
+mod replay_checkpoint;
 mod replay_legacy;
 mod replay_state;
 mod replay_tasks;
@@ -37,6 +44,7 @@ mod source_records;
 mod task_assigned;
 mod task_gated;
 mod task_records;
+mod task_reported;
 mod validate;
 mod vocab;
 mod wire;
@@ -50,6 +58,7 @@ pub use backup_drill_records::{
 pub use backup_records::{
     BackupBundledRecord, BackupDumpedRecord, BackupStoredRecord, BackupVerifiedRecord,
 };
+pub use coord_records::{DecisionRecordedRecord, TaskContractedRecord, TaskDriftedRecord};
 pub use episode::{TaskEpisode, TaskEpisodeView};
 pub use episode_parts::{
     EpisodeObjective, EpisodeOutcome, EpisodePredecessor, EpisodeRouting, EpisodeStage,
@@ -80,6 +89,8 @@ pub use mission_records::{
 pub use record::{CompatControlRecord, ControlRecord};
 pub use record_wire::control_kind_set;
 pub use replay::replay_task_episodes;
+pub use replay_checkpoint::ReplayCheckpointError;
+pub use replay_state::ReplayState;
 pub use source_records::{
     SourceHeldRecord, SourceHoldExpiredRecord, SourceMainGreenRecord, SourceMainProbeRecord,
     SourceMainRedRecord, SourceMovedRecord, SourcePushNoVerdictRecord, SourcePushRefusedRecord,
@@ -90,9 +101,10 @@ pub use task_gated::{GateOutcome, HostRetry, TaskGatedRecord};
 pub use task_records::{
     TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskForkFailedRecord,
     TaskHeldRecord, TaskLandedRecord, TaskOverBudgetRecord, TaskReleasedRecord,
-    TaskReportUnfinishedRecord, TaskReportedRecord, TaskReroutedRecord, TaskRestartedRecord,
-    TaskReviewedRecord, TaskShadowGatedRecord, TaskStolenRecord,
+    TaskReportUnfinishedRecord, TaskReroutedRecord, TaskRestartedRecord, TaskReviewedRecord,
+    TaskShadowGatedRecord, TaskStolenRecord,
 };
+pub use task_reported::{ReportBody, TaskReportedRecord};
 pub use vocab::{
     AcceptMode, AlertVerdict, BackupArea, DeployBy, GateVerdict, GateVerdictClass, HostDiskState,
     HostJudgeState, InterruptionCause, MissionCloseState, ObjectiveRetireKind, RecoveryPath,

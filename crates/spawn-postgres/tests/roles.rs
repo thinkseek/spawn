@@ -712,9 +712,10 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 14] = [
+const SUPERVISOR_FUNCTIONS: [&str; 16] = [
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
+    "spawn_decision_record(text) EXECUTE",
     "spawn_mission_add(text,jsonb,text) EXECUTE",
     "spawn_mission_close(bigint,text,text) EXECUTE",
     "spawn_objective_retire(jsonb) EXECUTE",
@@ -722,6 +723,7 @@ const SUPERVISOR_FUNCTIONS: [&str; 14] = [
     "spawn_resident_retire(text) EXECUTE",
     "spawn_task_assign(bigint,text,text,text,text,boolean,boolean,integer,text,jsonb,text,text) EXECUTE",
     "spawn_task_cancel(bigint) EXECUTE",
+    "spawn_task_contract(text) EXECUTE",
     "spawn_task_reassign(bigint,text) EXECUTE",
     "spawn_task_reroute(bigint,text,integer,integer) EXECUTE",
     "spawn_task_restart(bigint,text) EXECUTE",
@@ -740,7 +742,10 @@ const GATEWAY_FUNCTIONS: [&str; 5] = [
 ];
 
 /// The relations a database's supervisor login selects by a grant of its own.
-const SUPERVISOR_SELECTS: [&str; 18] = [
+const SUPERVISOR_SELECTS: [&str; 21] = [
+    "coord_contracts",
+    "coord_decisions",
+    "coord_leases",
     "grading_presets",
     "mission_missions",
     "mission_residents",
