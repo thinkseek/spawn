@@ -186,7 +186,7 @@ function TierSection({ group }: { group: TopDownTierGroup }) {
       <CardHeader
         icon={<Layers size={14} />}
         title={
-          <span className="flex items-center gap-2">
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-2">
             <span>{group.label}</span>
             {group.tierRole && (
               <Badge tone={gradeTone(group.grade)}>{group.tierRole}</Badge>
@@ -362,27 +362,18 @@ function EpisodesTimelineSection() {
     <Card>
       <CardHeader
         icon={<Clock size={14} />}
-        title={
-          <span className="flex flex-wrap items-center gap-2">
-            <span>Control-stream Episode Replay &amp; Sync Points</span>
-            {data && (
-              <Badge tone={data.parity_ok ? "success" : "danger"}>
-                {data.parity_ok ? "SQL parity OK" : `parity drift (${data.drift_count})`}
-              </Badge>
-            )}
-            {data && data.warnings > 0 && (
-              <Badge tone="warning" icon={<OctagonAlert size={11} />}>
-                {data.warnings} compat skip{data.warnings === 1 ? "" : "s"}
-              </Badge>
-            )}
-          </span>
-        }
+        title={<span>Control-stream Episode Replay &amp; Sync Points</span>}
         meta={
           data ? (
-            <span className="tnum">
-              {filtered.length}/{data.summary.total} episode
-              {data.summary.total === 1 ? "" : "s"} · {data.summary.review_sync_points} review ·{" "}
-              {data.summary.gate_verdicts} gate
+            <span className="tnum inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span>
+                {filtered.length}/{data.summary.total} episode
+                {data.summary.total === 1 ? "" : "s"}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{data.summary.review_sync_points} review</span>
+              <span aria-hidden="true">·</span>
+              <span>{data.summary.gate_verdicts} gate</span>
             </span>
           ) : (
             <span>Read-only replay</span>
@@ -398,8 +389,16 @@ function EpisodesTimelineSection() {
 
       {data && (
         <div className="space-y-3 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-3">
-            <div className="flex flex-wrap items-center gap-2 text-caption">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-border pb-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-caption">
+              <Badge tone={data.parity_ok ? "success" : "danger"}>
+                {data.parity_ok ? "SQL parity OK" : `parity drift (${data.drift_count})`}
+              </Badge>
+              {data.warnings > 0 && (
+                <Badge tone="warning" icon={<OctagonAlert size={11} />}>
+                  {data.warnings} compat skip{data.warnings === 1 ? "" : "s"}
+                </Badge>
+              )}
               <Badge tone="success">landed {data.summary.landed}</Badge>
               <Badge tone="success">accepted {data.summary.accepted}</Badge>
               <Badge tone="info">in flight {data.summary.in_flight}</Badge>
@@ -407,7 +406,7 @@ function EpisodesTimelineSection() {
               <Badge tone="neutral">reroutes {data.summary.total_reroutes}</Badge>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-caption">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-caption">
               <label className="flex items-center gap-1.5 text-muted-foreground">
                 <span>Mission</span>
                 <select
@@ -494,7 +493,7 @@ function EpisodeRow({ episode }: { episode: TaskEpisode }) {
             {rerouted ? `${episode.first_preset_id} -> ${episode.preset_id}` : episode.preset_id}
           </span>
         )}
-        <span className="ml-auto flex items-center gap-2 font-mono text-micro text-faint-foreground">
+        <span className="ml-auto flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground">
           <span>rework {episode.rework}</span>
           {episode.quality_rejections > 0 && <span>rej {episode.quality_rejections}</span>}
           {episode.reroutes > 0 && <span>reroute {episode.reroutes}</span>}

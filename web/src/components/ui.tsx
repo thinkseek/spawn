@@ -39,7 +39,7 @@ export function Card({
   return (
     <section
       className={cx(
-        "rounded-card bg-surface shadow-card",
+        "min-w-0 rounded-card bg-surface shadow-card",
         className,
       )}
     >
@@ -62,18 +62,20 @@ export function CardHeader({
   return (
     <header
       className={cx(
-        "flex h-10 shrink-0 items-center gap-2 border-b border-surface-border px-4",
+        "flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-surface-border px-4 py-2",
         className,
       )}
     >
-      {icon && (
-        <span className="flex shrink-0 text-faint-foreground">{icon}</span>
-      )}
-      <h2 className="min-w-0 truncate text-label font-medium text-foreground">
-        {title}
-      </h2>
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {icon && (
+          <span className="flex shrink-0 text-faint-foreground">{icon}</span>
+        )}
+        <h2 className="min-w-0 break-words text-label font-medium text-foreground">
+          {title}
+        </h2>
+      </div>
       {meta && (
-        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-2 text-caption text-muted-foreground">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted-foreground">
           {meta}
         </div>
       )}
