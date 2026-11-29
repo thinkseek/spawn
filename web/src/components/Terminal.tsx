@@ -4,7 +4,7 @@ import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 
 import { armHint, clickArms, keyHint, panelKey } from "../keys";
 import type { KeyName } from "../keys";
-import { cx } from "./ui";
+import { cx, tr, useLocale } from "./ui";
 
 /** Light emphasis for Claude Code's screen-reader transcript. */
 function lineClass(line: string): string {
@@ -45,6 +45,7 @@ export function LiveBadge({
   pulse?: boolean;
   label?: string;
 }) {
+  const { locale } = useLocale();
   const shouldPulse = pulse ?? live;
   return (
     <span
@@ -64,7 +65,7 @@ export function LiveBadge({
             : "bg-muted-foreground",
         )}
       />
-      {known ? (label ?? (live ? "Live" : "Ended")) : "…"}
+      {known ? (label ?? (live ? tr(locale, "在线", "Live") : tr(locale, "已结束", "Ended"))) : "…"}
     </span>
   );
 }
@@ -122,6 +123,7 @@ export function TerminalPanel({
   className,
   keys,
 }: TerminalPanelProps) {
+  const { locale } = useLocale();
   const scroller = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [following, setFollowing] = useState(true);
@@ -197,7 +199,7 @@ export function TerminalPanel({
         aria-labelledby={panel?.labelledBy}
         tabIndex={panel || keys ? 0 : undefined}
         aria-keyshortcuts={keys ? "Escape ArrowUp ArrowDown ArrowLeft ArrowRight Enter Y N" : undefined}
-        aria-description={keys ? (armed ? keyHint(keys.to) : armHint(keys.to)) : undefined}
+        aria-description={keys ? (armed ? keyHint(keys.to, locale) : armHint(keys.to, locale)) : undefined}
         onKeyDown={keys ? onKeyDown : undefined}
         onFocus={keys ? (event) => event.target === event.currentTarget && setFocused(true) : undefined}
         // A deliberate click into the screen arms it (keys.ts clickArms): a
@@ -254,12 +256,12 @@ export function TerminalPanel({
           {focused && armed ? (
             <span className="flex min-w-0 items-center gap-2">
               <span className="shrink-0 rounded bg-info/15 px-1.5 py-px text-micro font-medium text-info ring-1 ring-inset ring-info/30">
-                Keys on
+                {tr(locale, "按键已开启", "Keys on")}
               </span>
-              <span className="truncate text-foreground">{keyHint(keys.to)}</span>
+              <span className="truncate text-foreground">{keyHint(keys.to, locale)}</span>
             </span>
           ) : focused ? (
-            <span className="truncate text-muted-foreground">{armHint(keys.to)}</span>
+            <span className="truncate text-muted-foreground">{armHint(keys.to, locale)}</span>
           ) : null}
           {keys.feedback ? <span className="ml-auto shrink-0 truncate">{keys.feedback}</span> : null}
         </div>
@@ -278,7 +280,7 @@ export function TerminalPanel({
           className="absolute right-4 bottom-3 inline-flex h-7 items-center gap-1.5 rounded-md border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-foreground shadow-[var(--floating-shadow)] transition-colors hover:bg-surface-selected"
         >
           <ArrowDown size={12} />
-          Follow output
+          {tr(locale, "跟随输出", "Follow output")}
         </button>
       )}
     </section>

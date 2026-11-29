@@ -95,7 +95,7 @@ function GateChecks({ task, settled }: { task: number; settled: boolean }) {
                 {gate.reason ?? ""}
               </span>
               <span className="tnum shrink-0 text-micro text-faint-foreground" title={clockTime(gate.at_ms)}>
-                {relativeTime(gate.at_ms)}
+                {relativeTime(gate.at_ms, locale)}
               </span>
             </summary>
             {gate.log?.trim() ? (

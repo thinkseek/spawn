@@ -234,7 +234,7 @@ function DevicesButton({
   const { locale } = useLocale();
   const label = deviceLabel
     ? tr(locale, `设备：${deviceLabel}`, `Device: ${deviceLabel}`)
-    : tr(locale, "设备与免登授权", "Devices & Auth");
+    : tr(locale, "设备与访问", "Devices & access");
   return (
     <button
       type="button"

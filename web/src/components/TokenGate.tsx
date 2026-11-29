@@ -18,7 +18,7 @@ interface TokenGateProps {
 
 /**
  * Centered token-only login gate shown whenever `spawn serve` requires bearer auth.
- * Supports one-time authentication that upgrades into a 10-year HttpOnly device cookie
+ * Supports one-time sign-in that can remember the device (a revocable device cookie)
  * (clearing any secret from `localStorage` once the browser is seen to send the cookie back),
  * with automatic fallback to standard bearer verification when the browser keeps no cookie,
  * the token is a read-only viewer token or Postgres device persistence is unavailable.
@@ -61,8 +61,8 @@ export function TokenGate({
       : reason === "invalid_token"
         ? tr(
             locale,
-            "提供的 Token 格式无效，请输入有效的访问 Token。",
-            "Invalid token format. Please enter a valid access token.",
+            "令牌格式不正确，请重新输入。",
+            "That token doesn't look right. Please enter it again.",
           )
         : null;
 
@@ -91,7 +91,7 @@ export function TokenGate({
           setError(
             tr(
               locale,
-              "Token 无效或已过期，请核对后重试。",
+              "令牌无效或已过期，请核对后重试。",
               "Token rejected or expired. Please check and try again.",
             ),
           );
@@ -130,8 +130,8 @@ export function TokenGate({
         setClearedNote(
           tr(
             locale,
-            "已清除本地旧 Token；当前服务端仍需输入有效 Token。",
-            "Cleared saved token; server still requires valid credentials.",
+            "已清除保存的令牌；服务端仍需要有效令牌。",
+            "Saved token cleared; the server still needs a valid token.",
           ),
         );
       }
@@ -171,8 +171,8 @@ export function TokenGate({
                 <p className="mt-0.5 text-caption text-muted-foreground">
                   {tr(
                     locale,
-                    "输入唯一访问令牌或设备配对凭据（无需用户名）",
-                    "Single access token or device pairing token (no username)",
+                    "输入访问令牌或配对令牌",
+                    "Enter an access token or a pairing token",
                   )}
                 </p>
               </div>
@@ -192,7 +192,7 @@ export function TokenGate({
                   className="mb-1.5 flex items-center gap-1.5 text-caption font-medium text-muted-foreground"
                 >
                   <LockKeyhole size={12} aria-hidden="true" />
-                  {tr(locale, "访问令牌 (Token)", "Access Token")}
+                  {tr(locale, "访问令牌", "Access token")}
                 </label>
                 <div className="relative flex items-center rounded-control bg-inset shadow-inset-field ring-1 ring-inset ring-line transition-[background-color,box-shadow] focus-within:bg-surface focus-within:shadow-raised focus-within:ring-ring">
                   <input
@@ -207,8 +207,8 @@ export function TokenGate({
                     spellCheck={false}
                     placeholder={tr(
                       locale,
-                      "粘贴 SPAWN_SERVE_TOKEN 或 sd1....",
-                      "Paste SPAWN_SERVE_TOKEN or sd1....",
+                      "粘贴访问令牌或配对令牌",
+                      "Paste an access or pairing token",
                     )}
                     onChange={(event) => {
                       setToken(event.target.value);
@@ -219,8 +219,8 @@ export function TokenGate({
                   <button
                     type="button"
                     onClick={() => setVisible((current) => !current)}
-                    aria-label={visible ? tr(locale, "隐藏 Token", "Hide token") : tr(locale, "显示 Token", "Show token")}
-                    title={visible ? tr(locale, "隐藏 Token", "Hide token") : tr(locale, "显示 Token", "Show token")}
+                    aria-label={visible ? tr(locale, "隐藏令牌", "Hide token") : tr(locale, "显示令牌", "Show token")}
+                    title={visible ? tr(locale, "隐藏令牌", "Hide token") : tr(locale, "显示令牌", "Show token")}
                     className={cx(
                       "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                       FOCUS_RING,
@@ -246,13 +246,13 @@ export function TokenGate({
                   />
                   <span className="min-w-0">
                     <span className="block text-label font-medium text-foreground">
-                      {tr(locale, "记住此设备（10年免登）", "Remember this device (10 years)")}
+                      {tr(locale, "记住此设备", "Remember this device")}
                     </span>
                     <span className="mt-0.5 block text-caption text-muted-foreground">
                       {tr(
                         locale,
-                        "签发独立设备凭据并写入 HttpOnly Cookie，可随时在「设备管理」中单独吊销。",
-                        "Issues a revocable per-device credential in an HttpOnly cookie instead of storing raw secrets in localStorage.",
+                        "下次免密访问；可随时在「设备与访问」中吊销。",
+                        "Sign in without a token next time; revoke it any time under Devices & access.",
                       )}
                     </span>
                   </span>
@@ -304,8 +304,8 @@ export function TokenGate({
                 )}
               >
                 {busy
-                  ? tr(locale, "正在验证并授权设备…", "Verifying credentials…")
-                  : tr(locale, "进入控制台", "Sign in to Dashboard")}
+                  ? tr(locale, "正在验证…", "Verifying…")
+                  : tr(locale, "登录", "Sign in")}
               </button>
 
               {hasStoredToken && (
@@ -319,8 +319,8 @@ export function TokenGate({
                   )}
                 >
                   {clearing
-                    ? tr(locale, "正在清除并重探…", "Clearing stored token…")
-                    : tr(locale, "清除已存 Token / 尝试免登连接", "Clear saved token & retry")}
+                    ? tr(locale, "正在清除…", "Clearing…")
+                    : tr(locale, "清除已保存的令牌并重试", "Clear saved token and retry")}
                 </button>
               )}
             </form>
@@ -328,8 +328,8 @@ export function TokenGate({
             <p className="mt-4 text-caption leading-relaxed text-faint-foreground">
               {tr(
                 locale,
-                "可在服务端 spawn.env 查看 SPAWN_SERVE_TOKEN，或在其他已授权设备的「设备管理」中生成免登配对链接 /#token=sd1....。",
-                "Find SPAWN_SERVE_TOKEN in spawn.env, or generate a /#token=sd1.... pairing link from Device Management on an authorized browser.",
+                "令牌在服务端 spawn.env 的 SPAWN_SERVE_TOKEN 中；也可在已登录设备的「设备与访问」里生成配对链接。",
+                "The token is SPAWN_SERVE_TOKEN in the server's spawn.env; or create a pairing link under Devices & access on a signed-in device.",
               )}
             </p>
           </section>

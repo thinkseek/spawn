@@ -59,7 +59,7 @@ import {
   useWheelZoom,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx } from "../ui";
+import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr, useLocale } from "../ui";
 import { useStoredChoice } from "../ViewToggle";
 import { TaskPanel } from "./TaskPanel";
 import type { HaltGuards } from "./TaskGate";
@@ -147,6 +147,7 @@ export function MissionTimeline({
   /** Each objective mission's halt guards, by mission id. */
   guards: ReadonlyMap<number, HaltGuards>;
 }) {
+  const { locale } = useLocale();
   const reduceMotion = useReducedMotion() ?? false;
   const ids = useId();
   // Seeded at the wall clock so a board with no bars at all (a mission
@@ -282,7 +283,7 @@ export function MissionTimeline({
             key: earlierKey,
             lane,
             count: split.earlier.length,
-            label: earlierLabel(split.earlier.length, edge, Date.now()),
+            label: earlierLabel(split.earlier.length, edge, Date.now(), locale),
             y,
             h: ATTEMPT_H,
             shown: opened,
@@ -293,7 +294,7 @@ export function MissionTimeline({
       }
     }
     return { list, height: y };
-  }, [lanes, folded, edge, earlierShown, holdsSelection]);
+  }, [lanes, folded, edge, earlierShown, holdsSelection, locale]);
 
   // The axis spans what the filters show, so one mission fills the width.
   const shown = useMemo(() => {
@@ -516,8 +517,8 @@ export function MissionTimeline({
       {empty ? (
         <EmptyState
           className="flex-1"
-          title="No tasks yet"
-          hint="Tasks appear here once the integrator assigns one."
+          title={tr(locale, "暂无任务", "No tasks yet")}
+          hint={tr(locale, "分配任务后会出现在这里", "Tasks appear here once one is assigned")}
         />
       ) : (
         <>
@@ -532,18 +533,21 @@ export function MissionTimeline({
               />
             )}
             <Chips
-              label="Task state"
+              label={tr(locale, "任务状态", "Task state")}
               value={stateFilter}
               onChange={setStateFilter}
-              options={STATE_FILTERS.map((entry) => ({ id: entry.id, label: entry.label }))}
+              options={STATE_FILTERS.map((entry) => ({
+                id: entry.id,
+                label: locale === "zh" ? STATE_FILTER_ZH[entry.id] : entry.label,
+              }))}
             />
             <div className="ml-auto flex items-center gap-1">
               {/* The phases' colours are read once: behind a "?" (design §2.3). */}
               <button
                 type="button"
                 aria-expanded={legendOpen}
-                aria-label="What the colours mean"
-                title="What the colours mean"
+                aria-label={tr(locale, "颜色含义", "What the colours mean")}
+                title={tr(locale, "颜色含义", "What the colours mean")}
                 onClick={() => setLegendOpen((open) => !open)}
                 className={cx(
                   "inline-flex size-7 items-center justify-center rounded-md text-faint-foreground hover:bg-surface-hover hover:text-foreground",
@@ -560,8 +564,8 @@ export function MissionTimeline({
                   onClick={() => setFolding(folding === "on" ? "off" : "on")}
                   title={
                     folding === "on"
-                      ? "Idle stretches of 30 min or more are folded into marked breaks; click for a linear axis"
-                      : "A linear axis; click to fold idle stretches into breaks"
+                      ? tr(locale, "已折叠 ≥30 分钟的空闲时段；点击切换线性时间轴", "Idle stretches (≥30 min) folded; click for a linear axis")
+                      : tr(locale, "线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
                   }
                   className={cx(
                     "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover",
@@ -569,12 +573,12 @@ export function MissionTimeline({
                   )}
                 >
                   <FoldHorizontal size={13} />
-                  {folding === "on" ? "Idle folded" : "Linear"}
+                  {folding === "on" ? tr(locale, "折叠空闲", "Idle folded") : tr(locale, "线性", "Linear")}
                 </button>
               ) : null}
-              <ZoomControls view={view} fitLabel="Fit every task">
+              <ZoomControls view={view} fitLabel={tr(locale, "适配全部任务", "Fit every task")}>
                 <IconButton
-                  label="Today: the last 24 h, following the live end (t)"
+                  label={tr(locale, "今天：最近 24 小时 (t)", "Today: the last 24 h (t)")}
                   onClick={today}
                   active={view.follow.mode === "since"}
                 >
@@ -598,8 +602,8 @@ export function MissionTimeline({
                 {formatDuration(timeline.end - timeline.start)}
               </span>
               <span className="tnum truncate text-faint-foreground">
-                {totalTasks} task{totalTasks === 1 ? "" : "s"}
-                {timeline.openCount > 0 && ` · ${timeline.openCount} open`}
+                {tr(locale, `${totalTasks} 个任务`, `${totalTasks} task${totalTasks === 1 ? "" : "s"}`)}
+                {timeline.openCount > 0 && tr(locale, ` · ${timeline.openCount} 进行中`, ` · ${timeline.openCount} open`)}
               </span>
             </div>
             <Overview
@@ -619,18 +623,18 @@ export function MissionTimeline({
                 breaks={breaks}
                 labelW={labelW}
                 plotW={plotW}
-                caption="Mission · task"
+                caption={tr(locale, "任务 · 子任务", "Mission · task")}
               />
               <div ref={scrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6">
                 {rows.list.length === 0 ? (
                   <p className="px-5 py-10 text-center text-caption text-faint-foreground">
-                    No task matches these filters.
+                    {tr(locale, "没有符合筛选条件的任务", "No task matches these filters")}
                   </p>
                 ) : (
                   <div
                     ref={rowsRef}
                     role="tree"
-                    aria-label="Missions timeline"
+                    aria-label={tr(locale, "任务时间线", "Missions timeline")}
                     tabIndex={0}
                     onKeyDown={onKeyDown}
                     onPointerDown={onPointerDown}
@@ -793,8 +797,9 @@ function scrollIntoView(element: HTMLElement | null, top: number, height: number
 }
 
 function Legend() {
+  const { locale } = useLocale();
   return (
-    <ul className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" aria-label="Phases">
+    <ul className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1" aria-label={tr(locale, "阶段", "Phases")}>
       {PHASE_LEGEND.map((entry) => (
         <li key={entry.label} className="flex items-center gap-1.5 text-caption text-muted-foreground">
           <span
@@ -808,24 +813,24 @@ function Legend() {
                 : { background: entry.color }
             }
           />
-          {entry.label}
+          {locale === "zh" ? entry.zh : entry.label}
         </li>
       ))}
       <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
         <span aria-hidden="true" className="size-2 rounded-full" style={{ background: "var(--success)" }} />
-        accepted
+        {tr(locale, "通过", "accepted")}
       </li>
       <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
         <span aria-hidden="true" className="size-2 rounded-full" style={{ background: "var(--destructive)" }} />
-        rejected
+        {tr(locale, "拒绝", "rejected")}
       </li>
       <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
         <span aria-hidden="true" className="size-2 rounded-full" style={{ background: "var(--warning)" }} />
-        conflict · incompatible
+        {tr(locale, "冲突 · 不兼容", "conflict · incompatible")}
       </li>
       <li className="flex items-center gap-1.5 text-caption text-muted-foreground">
         <span aria-hidden="true" className="size-2 rounded-full" style={{ background: "var(--info)" }} />
-        host fault
+        {tr(locale, "主机故障", "host fault")}
       </li>
     </ul>
   );
@@ -875,6 +880,7 @@ function MissionChips({
   more: boolean;
   onMore: () => void;
 }) {
+  const { locale } = useLocale();
   const closed = lanes.filter((lane) => missionClass(lane.mission) === "closed");
   const shown = lanes.filter((lane) => missionClass(lane.mission) !== "closed");
   const picked = closed.find((lane) => lane.mission.id === value);
@@ -882,11 +888,11 @@ function MissionChips({
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-1">
       <Chips
-        label="Mission"
+        label={tr(locale, "任务", "Mission")}
         value={value}
         onChange={onChange}
         options={[
-          { id: null, label: "All missions" },
+          { id: null, label: tr(locale, "全部任务", "All missions") },
           ...[...shown, ...extra].map((lane) => ({ id: lane.mission.id, label: lane.name })),
         ]}
       />
@@ -895,10 +901,10 @@ function MissionChips({
           type="button"
           aria-expanded={more}
           onClick={onMore}
-          title={more ? "Hide the closed missions" : "Show the closed missions"}
+          title={more ? tr(locale, "隐藏已关闭任务", "Hide the closed missions") : tr(locale, "显示已关闭任务", "Show the closed missions")}
           className={cx(chip(false), FOCUS_RING)}
         >
-          {more ? "Fewer" : `More · ${closed.length} closed`}
+          {more ? tr(locale, "收起", "Fewer") : tr(locale, `更多 · ${closed.length} 个已关闭`, `More · ${closed.length} closed`)}
           <ChevronRight
             size={12}
             aria-hidden="true"
@@ -919,6 +925,21 @@ const SECTION_SHORT: Record<TaskSection, string> = {
   cancelled: "Cancelled",
 };
 
+const SECTION_ZH: Record<TaskSection, string> = {
+  in_flight: "进行中",
+  landed: "已合入或通过",
+  sent_back: "已退回",
+  cancelled: "已取消",
+};
+
+const STATE_FILTER_ZH: Record<(typeof STATE_FILTERS)[number]["id"], string> = {
+  all: "全部",
+  open: "进行中",
+  landed: "已合入",
+  "sent-back": "已退回",
+  cancelled: "已取消",
+};
+
 /** The folded row of a section's tasks that ended before the window (P10):
  * "25 tasks ended before Mon 18:00"; a click shows them, dimmed, below it,
  * and another folds them again. */
@@ -935,6 +956,7 @@ function EarlierRowLabel({
   short: boolean;
   onToggle: () => void;
 }) {
+  const { locale } = useLocale();
   return (
     <div
       role="treeitem"
@@ -948,7 +970,7 @@ function EarlierRowLabel({
         type="button"
         onClick={onToggle}
         aria-label={row.label}
-        title={`${row.label}: ${row.shown ? "fold them again" : "show them, dimmed; Fit (0) shows their bars"}`}
+        title={`${row.label}: ${row.shown ? tr(locale, "再次折叠", "fold them again") : tr(locale, "展开显示（淡色）", "show them, dimmed")}`}
         className={cx(
           "pointer-events-auto inline-flex min-w-0 items-center gap-1.5 rounded bg-page-canvas px-1 text-micro text-faint-foreground hover:text-foreground",
           FOCUS_RING,
@@ -960,7 +982,7 @@ function EarlierRowLabel({
           aria-hidden="true"
           className={cx("shrink-0 transition-transform duration-150 motion-reduce:transition-none", row.shown && "rotate-90")}
         />
-        <span className="tnum truncate">{short ? `${row.count} earlier` : row.label}</span>
+        <span className="tnum truncate">{short ? tr(locale, `${row.count} 个更早`, `${row.count} earlier`) : row.label}</span>
       </button>
     </div>
   );
@@ -977,6 +999,7 @@ function SectionRowLabel({
   folded: boolean;
   onToggle: () => void;
 }) {
+  const { locale } = useLocale();
   return (
     <div
       role="treeitem"
@@ -999,19 +1022,19 @@ function SectionRowLabel({
           aria-hidden="true"
           className={cx("transition-transform duration-150 motion-reduce:transition-none", !folded && "rotate-90")}
         />
-        {(short ? SECTION_SHORT : SECTION_LABEL)[row.section]}
+        {locale === "zh" ? SECTION_ZH[row.section] : (short ? SECTION_SHORT : SECTION_LABEL)[row.section]}
         <span className="tnum font-normal tracking-normal text-muted-foreground">{row.count}</span>
       </button>
     </div>
   );
 }
 
-const LANE_STATE: Record<Lane["state"], { label: string; dot: string; text: string }> = {
-  active: { label: "active", dot: "bg-success", text: "text-muted-foreground" },
-  paused: { label: "paused", dot: "bg-faint-foreground", text: "text-muted-foreground" },
-  halted: { label: "halted", dot: "bg-warning", text: "text-warning" },
-  done: { label: "done", dot: "bg-faint-foreground", text: "text-muted-foreground" },
-  closed: { label: "closed", dot: "bg-faint-foreground", text: "text-muted-foreground" },
+const LANE_STATE: Record<Lane["state"], { label: string; zh: string; dot: string; text: string }> = {
+  active: { label: "active", zh: "进行中", dot: "bg-success", text: "text-muted-foreground" },
+  paused: { label: "paused", zh: "已暂停", dot: "bg-faint-foreground", text: "text-muted-foreground" },
+  halted: { label: "halted", zh: "已中止", dot: "bg-warning", text: "text-warning" },
+  done: { label: "done", zh: "已完成", dot: "bg-faint-foreground", text: "text-muted-foreground" },
+  closed: { label: "closed", zh: "已关闭", dot: "bg-faint-foreground", text: "text-muted-foreground" },
 };
 
 function LaneLabel({
@@ -1035,8 +1058,9 @@ function LaneLabel({
   const { lane } = row;
   const state = LANE_STATE[lane.state];
   // Its day, not its lifetime (design §2.3); the totals are in the title.
+  const { locale } = useLocale();
   const day = laneToday(whole, now);
-  const today = laneTodayText(day, now);
+  const today = laneTodayText(day, now, locale);
   const lifetime = laneLifetimeText(lane.counts);
   return (
     <div
@@ -1070,7 +1094,7 @@ function LaneLabel({
         </span>
         <span className={cx("flex min-w-0 shrink items-center gap-1.5 text-caption", state.text)}>
           <span aria-hidden="true" className={cx("size-1.5 shrink-0 rounded-full", state.dot)} />
-          <span className="shrink-0">{state.label}</span>
+          <span className="shrink-0">{locale === "zh" ? state.zh : state.label}</span>
           {lane.halted && (
             <span className="min-w-0 truncate text-warning/90" title={lane.halted}>
               · {lane.halted}
@@ -1086,7 +1110,7 @@ function LaneLabel({
         {hold && (
           <span className="flex shrink-0 items-center gap-1 text-caption text-warning" title={holdTitle(hold, now)}>
             <Lock size={11} aria-hidden="true" />
-            {holdText(hold, now)}
+            {holdText(hold, now, locale)}
           </span>
         )}
       </button>
@@ -1460,13 +1484,14 @@ function TaskTip({
   time: number;
   now: number;
 }) {
+  const { locale } = useLocale();
   if (verdict) {
     return (
       <>
         <div className="flex items-center gap-2">
           <span className="size-2 shrink-0 rounded-full" style={{ background: verdictColor(verdict.verdict) }} />
           <span className="font-medium">
-            {verdict.by === "reviewed" ? "Review" : "Gate"} {verdict.verdict}
+            {verdict.by === "reviewed" ? tr(locale, "评审", "Review") : tr(locale, "门禁", "Gate")} {verdict.verdict}
           </span>
           <span className="text-white/50">
             {bar.label}
@@ -1490,7 +1515,11 @@ function TaskTip({
         <span className="font-medium">{bar.label}</span>
         {bar.task.objective !== null && <span className="text-white/50">objective {bar.task.objective}</span>}
         <span className="text-white/50">
-          {bar.outcome === "open" ? (bar.stalled ? "stalled" : "in flight") : bar.outcome}
+          {bar.outcome === "open"
+            ? bar.stalled
+              ? tr(locale, "停滞", "stalled")
+              : tr(locale, "进行中", "in flight")
+            : bar.outcome}
         </span>
       </div>
       {title && <div className="mt-0.5 line-clamp-2 text-white/85">{title}</div>}

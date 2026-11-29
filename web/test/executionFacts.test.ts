@@ -42,3 +42,15 @@ test("the drawer shows the id and the start as text (rev-f F3), not only on hove
   assert.equal(ended.get("Exit"), "2");
   assert.equal(ended.get("Cause"), "lost");
 });
+
+test("the header line and the fields read in Chinese when the page is zh", () => {
+  assert.deepEqual(executionLine(execution(), NOW, "zh"), ["claude", "运行中 1h 30m"]);
+  assert.deepEqual(
+    executionLine(execution({ ended_at_ms: NOW - M, exit_code: 0, duration_ms: 3 * M }), NOW, "zh"),
+    ["claude", "退出码 0", "3m 0s"],
+  );
+  const fields = new Map(executionFields(execution(), NOW, "zh"));
+  assert.equal(fields.get("执行 ID"), "exec_1521");
+  assert.match(fields.get("开始") ?? "", /^1小时前 · \d\d:\d\d:\d\d$/);
+  assert.equal(fields.get("已运行"), "1h 30m");
+});

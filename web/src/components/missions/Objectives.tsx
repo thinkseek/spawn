@@ -194,7 +194,7 @@ function ObjectiveDetail({ mission, objective }: { mission: number; objective: R
               <span className="tnum font-mono">{formatMetric(latest.baseline, objective.unit)}</span>
               <ArrowRight size={10} aria-hidden="true" className="text-faint-foreground" />
               <span className="tnum font-mono text-success">{formatMetric(latest.candidate, objective.unit)}</span>
-              <span className="ml-auto">{relativeTime(latest.at_ms)}</span>
+              <span className="ml-auto">{relativeTime(latest.at_ms, locale)}</span>
             </div>
           )}
         </div>

@@ -101,6 +101,28 @@ test("retired routes land on their successors; live routes round-trip through th
   assert.deepEqual(routeFromHash(""), { view: "fleet", detail: null });
 });
 
+test("#/sessions deep links: every detail is URI-encoded on the way out and decoded on the way in", () => {
+  assert.deepEqual(routeFromHash("#/sessions"), { view: "sessions", detail: null });
+  assert.equal(hashFor({ view: "sessions", detail: null }), "#/sessions");
+  for (const id of ["sess_42", "sess/42", "host:w1 #3", "会话-甲", "a?b=c&d", "100%"]) {
+    const hash = hashFor({ view: "sessions", detail: id });
+    assert.equal(hash, `#/sessions/${encodeURIComponent(id)}`, id);
+    assert.deepEqual(routeFromHash(hash), { view: "sessions", detail: id }, id);
+  }
+  // The same holds for every view with a sub-path.
+  assert.deepEqual(routeFromHash(hashFor({ view: "fleet", detail: "s 1/2" })), { view: "fleet", detail: "s 1/2" });
+  assert.deepEqual(routeFromHash(hashFor({ view: "agents", detail: "node:w#1" })), { view: "agents", detail: "node:w#1" });
+  assert.equal(hashFor({ view: "features", detail: "coverage" }), "#/features/coverage");
+  // A sub-path that does not decode is dropped, never thrown.
+  assert.deepEqual(routeFromHash("#/sessions/%E0%A4%A"), { view: "sessions", detail: null });
+  // The Feature Map names only its own tabs.
+  assert.deepEqual(routeFromHash("#/features/nowhere"), { view: "features", detail: null });
+  // Views without a sub-path drop one.
+  assert.equal(hashFor({ view: "missions", detail: "x" }), "#/missions");
+  // A query after the sub-path is not part of it.
+  assert.deepEqual(routeFromHash("#/sessions/s1?x=1"), { view: "sessions", detail: "s1" });
+});
+
 test("the shell: no session tree, no host/online line, no RSI badge or Diagnostics count; one shared useNow", () => {
   const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const sidebarSrc = readFileSync(new URL("../src/components/Sidebar.tsx", import.meta.url), "utf8");

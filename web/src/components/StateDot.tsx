@@ -1,5 +1,5 @@
 import type { SessionState } from "../api";
-import { cx } from "./ui";
+import { cx, useLocale, type Locale } from "./ui";
 
 /**
  * One state palette for the whole app. Color carries meaning only:
@@ -8,42 +8,42 @@ import { cx } from "./ui";
  */
 const TONE: Record<
   SessionState,
-  { dot: string; badge: string; pulse: boolean; label: string }
+  { dot: string; badge: string; pulse: boolean; label: Record<Locale, string> }
 > = {
   working: {
     dot: "bg-success",
     badge: "bg-ok-tint text-success ring-success/25",
     pulse: true,
-    label: "Working",
+    label: { zh: "运行中", en: "Working" },
   },
   waiting: {
     dot: "bg-info",
     badge: "bg-info-tint text-info ring-info/25",
     pulse: false,
-    label: "Waiting",
+    label: { zh: "等待中", en: "Waiting" },
   },
   blocked: {
     dot: "bg-warning",
     badge: "bg-wait-tint text-warning ring-warning/25",
     pulse: false,
-    label: "Blocked",
+    label: { zh: "受阻", en: "Blocked" },
   },
   completed: {
     dot: "bg-muted-foreground",
     badge: "bg-muted text-muted-foreground ring-surface-border",
     pulse: false,
-    label: "Completed",
+    label: { zh: "已完成", en: "Completed" },
   },
   unknown: {
     dot: "bg-faint-foreground",
     badge: "bg-muted text-faint-foreground ring-surface-border",
     pulse: false,
-    label: "Unknown",
+    label: { zh: "未知", en: "Unknown" },
   },
 };
 
-export function stateLabel(state: SessionState): string {
-  return TONE[state].label;
+export function stateLabel(state: SessionState, locale: Locale = "en"): string {
+  return TONE[state].label[locale];
 }
 
 export function StateDot({
@@ -79,6 +79,7 @@ export function StateBadge({
   size?: "sm" | "md";
   pulse?: boolean;
 }) {
+  const { locale } = useLocale();
   const tone = TONE[state];
   return (
     <span
@@ -91,7 +92,7 @@ export function StateBadge({
       )}
     >
       <StateDot state={state} size={size === "md" ? "md" : "sm"} pulse={pulse} />
-      {tone.label}
+      {tone.label[locale]}
     </span>
   );
 }

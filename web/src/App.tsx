@@ -33,6 +33,7 @@ import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Side
 import { TokenGate } from "./components/TokenGate";
 import { isDeviceTokenFormat, sessionRoleFromAuthSession } from "./deviceAuth";
 import {
+  FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   authStateFromProbe,
   authStateOnUnauthorized,
   isAbortError,
@@ -41,6 +42,7 @@ import {
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
 import { tr, useLocale, useNow } from "./components/ui";
+import { getLocale } from "./i18n";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
@@ -192,7 +194,7 @@ export default function App() {
         if (isAbortError(cause) || controller.signal.aborted || !mounted.current) return;
         setAuth({
           kind: "unreachable",
-          message: cause instanceof Error ? cause.message : "无法连接到服务端",
+          message: cause instanceof Error ? cause.message : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
           hasStoredToken: getServeToken() !== null,
         });
       });
@@ -228,7 +230,7 @@ export default function App() {
           if (isAbortError(cause) || controller.signal.aborted || !mounted.current) return;
           setAuth({
             kind: "unreachable",
-            message: cause instanceof Error ? cause.message : "无法连接到服务端",
+            message: cause instanceof Error ? cause.message : tr(getLocale(), "无法连接到服务端", "Cannot reach the server"),
             hasStoredToken: getServeToken() !== null,
           });
         });
@@ -275,17 +277,19 @@ export default function App() {
               <div className="flex items-center gap-2.5 text-foreground">
                 <ShieldAlert size={18} className="shrink-0 text-destructive" />
                 <h1 className="text-title-sm font-semibold">
-                  {tr(locale, "访问被服务端拒绝", "Access denied by server")}
+                  {tr(locale, "服务端拒绝访问", "Access denied")}
                 </h1>
               </div>
-              <p className="mt-2.5 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
-                {auth.message}
+              <p className="mt-2.5 rounded-control bg-fail-tint px-3 py-2 text-caption break-words text-destructive">
+                {auth.message === FORBIDDEN_HOST_OR_ORIGIN_MESSAGE
+                  ? tr(locale, "HTTP 403 · 当前访问地址未获允许", "HTTP 403 · This address is not allowed")
+                  : auth.message}
               </p>
               <p className="mt-3 text-caption leading-relaxed text-faint-foreground">
                 {tr(
                   locale,
-                  "服务端在只读探测（GET）阶段返回了 HTTP 403，通常源于 Host 或 Origin 安全策略拦截，而非只读 Token 限制。请核对浏览器访问域名或反向代理的 Host/Origin 转发配置后再重试。",
-                  "The server returned HTTP 403 on the read-only probe, typically due to Host or Origin policy checks. Verify the domain or reverse-proxy Host/Origin headers and retry.",
+                  "请确认访问地址正确；如经过反向代理，请检查其转发设置后重试。",
+                  "Check the address you opened; behind a reverse proxy, check its forwarding settings, then retry.",
                 )}
               </p>
               <div className="mt-4">
@@ -317,10 +321,10 @@ export default function App() {
               <div className="flex items-center gap-2.5 text-foreground">
                 <WifiOff size={18} className="text-muted-foreground" />
                 <h1 className="text-title-sm font-semibold">
-                  {tr(locale, "暂时无法连接 Spawn 服务端", "Cannot reach Spawn server")}
+                  {tr(locale, "无法连接 Spawn", "Cannot reach Spawn")}
                 </h1>
               </div>
-              <p className="mt-2.5 rounded-control bg-inset px-3 py-2 font-mono text-caption text-muted-foreground">
+              <p className="mt-2.5 rounded-control bg-inset px-3 py-2 font-mono text-caption break-words text-muted-foreground">
                 {auth.message}
               </p>
               <div className="mt-4 space-y-2.5">
@@ -337,7 +341,7 @@ export default function App() {
                     onClick={() => void handleClearStoredAndRetry()}
                     className="inline-flex h-11 w-full items-center justify-center rounded-control bg-inset px-4 text-caption font-medium text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground"
                   >
-                    {tr(locale, "清除已存 Token 并重试", "Clear stored token and retry")}
+                    {tr(locale, "清除已保存的令牌并重试", "Clear saved token and retry")}
                   </button>
                 )}
               </div>
@@ -432,7 +436,9 @@ function DashboardShell({
     }),
     [fleetData, fleetPoll.error, fleetPoll.checkedAt],
   );
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // The session last opened, kept while other views show; the route names
+  // it while Sessions shows (`#/sessions/<id>`).
+  const [pickedId, setPickedId] = useState<string | null>(null);
   const [railOpen, setRailOpen] = useState(false);
   const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
@@ -580,29 +586,18 @@ function DashboardShell({
 
   /** Open one session: the Sessions view with it selected, named in the hash. */
   const selectSession = useCallback((sessionId: string) => {
-    setSelectedId(sessionId);
+    setPickedId(sessionId);
     setRoute({ view: "sessions", detail: sessionId });
   }, []);
   const openTimeline = selectSession;
 
-  // A `#/sessions/<id>` link (from Grading, or pasted) selects that session.
+  // Which session shows: the one the hash names (a picker choice, a link
+  // from Grading, a pasted URL), else the last one opened, else the newest.
+  const routedId = route.view === "sessions" ? route.detail : null;
   useEffect(() => {
-    if (route.view === "sessions" && route.detail !== null) setSelectedId(route.detail);
-  }, [route]);
-
-  useEffect(() => {
-    const data = overview.data;
-    if (!data) return;
-    setSelectedId((current) => {
-      if (
-        current &&
-        data.sessions.some((session) => session.session_id === current)
-      ) {
-        return current;
-      }
-      return data.sessions[0]?.session_id ?? null;
-    });
-  }, [overview.data]);
+    if (routedId !== null) setPickedId(routedId);
+  }, [routedId]);
+  const selectedId = routedId ?? pickedId ?? overview.data?.sessions[0]?.session_id ?? null;
 
   // The session poll runs only in the Sessions view.
   const sessionKey = view === "sessions" ? (selectedId ?? "none") : "hidden";

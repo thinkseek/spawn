@@ -15,12 +15,12 @@ export const PHASE_COLOR: Record<Phase, string> = {
 };
 
 /** The legend: one entry per tone. */
-export const PHASE_LEGEND: ReadonlyArray<{ label: string; color: string; hatch?: boolean }> = [
-  { label: "assigned", color: PHASE_COLOR.queued },
-  { label: "working", color: PHASE_COLOR.working },
-  { label: "review · gated", color: PHASE_COLOR.gate },
-  { label: "landing", color: PHASE_COLOR.landing },
-  { label: "sent back", color: PHASE_COLOR.revise, hatch: true },
+export const PHASE_LEGEND: ReadonlyArray<{ label: string; zh: string; color: string; hatch?: boolean }> = [
+  { label: "assigned", zh: "已分配", color: PHASE_COLOR.queued },
+  { label: "working", zh: "进行中", color: PHASE_COLOR.working },
+  { label: "review · gated", zh: "评审 · 门禁", color: PHASE_COLOR.gate },
+  { label: "landing", zh: "合入中", color: PHASE_COLOR.landing },
+  { label: "sent back", zh: "退回", color: PHASE_COLOR.revise, hatch: true },
 ];
 
 /** Verdicts are states, so they wear the status colours, never a phase's. */

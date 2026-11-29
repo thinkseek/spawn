@@ -359,7 +359,7 @@ export function MissionCompletionCard({
                           )}
                           <span className="tnum shrink-0 text-muted-foreground">
                             {taskLabelText(task.state, locale)}
-                            {task.since_ms !== null && ` ${sinceText(task.since_ms)}`}
+                            {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
                           </span>
                         </li>
                         );
@@ -427,7 +427,7 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpen
                 <span className="tnum flex min-w-0 items-center gap-1.5 text-caption text-foreground sm:justify-end">
                   <ToolChip label={agent.doing} tone="active" />
                   {agent.since_ms !== null && (
-                    <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms)}</span>
+                    <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
                   )}
                 </span>
               </button>
@@ -453,7 +453,7 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpen
               >
                 {agent.name}
               </button>
-              {agent.since_ms !== null && ` ${sinceText(agent.since_ms)}`}
+              {agent.since_ms !== null && ` ${sinceText(agent.since_ms, locale)}`}
             </span>
           ))}
         </p>
@@ -508,7 +508,7 @@ export function SupervisorNotes({ model, all }: { model: NotesShown; all: NoteRo
                 )}
               </div>
               {note.at_ms !== null && (
-                <span className="tnum shrink-0 text-caption text-faint-foreground">{relativeTime(note.at_ms)}</span>
+                <span className="tnum shrink-0 text-caption text-faint-foreground">{relativeTime(note.at_ms, locale)}</span>
               )}
             </li>
           );

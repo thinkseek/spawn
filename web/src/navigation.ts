@@ -123,7 +123,11 @@ export interface Route {
   detail: string | null;
 }
 
-const PLAIN_VIEWS: readonly NavView[] = ["missions", "features", "cost", "hardware", "scorecard", "grading", "show"];
+/** Views whose route carries no sub-path. */
+const PLAIN_VIEWS = ["missions", "cost", "hardware", "scorecard", "grading", "show"] as const;
+
+/** The Feature Map's tabs a route may name (`#/features/<tab>`). */
+export const FEATURE_TABS = ["coverage"] as const;
 
 function decoded(part: string): string | null {
   try {
@@ -134,24 +138,48 @@ function decoded(part: string): string | null {
 }
 
 /** The route a location hash names; a retired route lands on its successor,
- * anything unknown on Overview. */
+ * anything unknown on Overview. Sub-paths are URI-decoded; one that does
+ * not decode, or names no Feature Map tab, is dropped. */
 export function routeFromHash(hash: string): Route {
   const retired = retiredRoute(hash);
   if (retired) return retired;
   const [, head = "", rest = ""] = /^#\/([a-z]+)(?:\/([^?]*))?/.exec(hash) ?? [];
-  if (head === "fleet" || head === "agents" || head === "sessions") {
-    return { view: head, detail: rest ? decoded(rest) : null };
+  const detail = rest ? decoded(rest) : null;
+  switch (head) {
+    case "fleet":
+    case "agents":
+    case "sessions":
+      return { view: head, detail };
+    case "features":
+      return { view: "features", detail: FEATURE_TABS.find((tab) => tab === detail) ?? null };
+    default: {
+      const view = PLAIN_VIEWS.find((entry) => entry === head);
+      return view ? { view, detail: null } : { view: "fleet", detail: null };
+    }
   }
-  if (head === "features") return { view: "features", detail: rest === "coverage" ? "coverage" : null };
-  const view = PLAIN_VIEWS.find((entry) => entry === head);
-  return view ? { view, detail: null } : { view: "fleet", detail: null };
 }
 
-/** The hash a route is written as; `current` keeps the Show view's options
- * (`?present`, `?replay`). */
+/** The hash a route is written as, every view named (an exhaustive
+ * switch); a sub-path is URI-encoded. `current` keeps the Show view's
+ * options (`?present`, `?replay`). */
 export function hashFor(route: Route, current = ""): string {
-  if (route.view === "show") return current.startsWith("#/show") ? current : "#/show";
-  if (route.detail === null) return `#/${route.view}`;
-  if (route.view === "features") return "#/features/coverage";
-  return `#/${route.view}/${encodeURIComponent(route.detail)}`;
+  switch (route.view) {
+    case "show":
+      return current.startsWith("#/show") ? current : "#/show";
+    case "fleet":
+    case "agents":
+    case "sessions":
+    case "features":
+      return route.detail === null ? `#/${route.view}` : `#/${route.view}/${encodeURIComponent(route.detail)}`;
+    case "missions":
+    case "cost":
+    case "hardware":
+    case "scorecard":
+    case "grading":
+      return `#/${route.view}`;
+    default: {
+      const unreachable: never = route.view;
+      return unreachable;
+    }
+  }
 }

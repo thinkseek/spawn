@@ -684,19 +684,25 @@ export interface SnapshotFreshnessView {
 
 const AGENT_LIVENESS_META: Record<
   AgentLivenessState,
-  { label: string; tone: AgentLivenessView["tone"]; pulse: boolean }
+  { label: Record<Locale, string>; tone: AgentLivenessView["tone"]; pulse: boolean }
 > = {
-  active_heartbeat: { label: "实时推进", tone: "success", pulse: true },
-  quiet_working: { label: "静默运行", tone: "info", pulse: false },
-  loop_stalled: { label: "疑似停滞", tone: "warning", pulse: false },
-  waiting_idle: { label: "待命", tone: "muted", pulse: false },
-  blocked: { label: "已阻塞", tone: "warning", pulse: false },
-  offline: { label: "已休眠", tone: "muted", pulse: false },
+  active_heartbeat: { label: { zh: "实时推进", en: "Active" }, tone: "success", pulse: true },
+  quiet_working: { label: { zh: "静默运行", en: "Quiet" }, tone: "info", pulse: false },
+  loop_stalled: { label: { zh: "疑似停滞", en: "Stalled?" }, tone: "warning", pulse: false },
+  waiting_idle: { label: { zh: "待命", en: "Idle" }, tone: "muted", pulse: false },
+  blocked: { label: { zh: "已阻塞", en: "Blocked" }, tone: "warning", pulse: false },
+  offline: { label: { zh: "已休眠", en: "Offline" }, tone: "muted", pulse: false },
+};
+
+const SNAPSHOT_LABEL: Record<SnapshotFreshnessLevel, Record<Locale, string>> = {
+  frozen: { zh: "快照冻结", en: "Frozen snapshot" },
+  aging: { zh: "快照偏旧", en: "Stale snapshot" },
+  fresh: { zh: "实时心跳", en: "Live" },
 };
 
 /** Classify an agent's true execution liveness at `now`, using real
  * execution/turn/state timestamps and never periodic `judged_at_ms` (#63). */
-export function agentLiveness(agent: FleetAgent, now = Date.now()): AgentLivenessView {
+export function agentLiveness(agent: FleetAgent, now = Date.now(), locale: Locale = "zh"): AgentLivenessView {
   const lastEventAtMs =
     agent.last_event_at_ms ??
     agent.activity.last_event_at_ms ??
@@ -737,9 +743,12 @@ export function agentLiveness(agent: FleetAgent, now = Date.now()): AgentLivenes
     state = agent.liveness_state ?? "active_heartbeat";
   }
 
+  const meta = AGENT_LIVENESS_META[state];
   return {
     state,
-    ...AGENT_LIVENESS_META[state],
+    label: meta.label[locale],
+    tone: meta.tone,
+    pulse: meta.pulse,
     lastEventAtMs,
     silenceMs,
   };
@@ -751,6 +760,7 @@ export function snapshotFreshness(
   generatedAtMs: number | null | undefined,
   now = Date.now(),
   latestNodeBeatMs: number | null = null,
+  locale: Locale = "zh",
 ): SnapshotFreshnessView {
   const at =
     typeof generatedAtMs === "number" && Number.isFinite(generatedAtMs) ? generatedAtMs : null;
@@ -764,12 +774,12 @@ export function snapshotFreshness(
     (ageMs !== null && ageMs >= LIVENESS_THRESHOLDS.snapshotFrozenMs) ||
     (driftMs !== null && driftMs >= LIVENESS_THRESHOLDS.nodeHeartbeatDriftMs)
   ) {
-    return { level: "frozen", label: "快照冻结", ageMs, driftMs };
+    return { level: "frozen", label: SNAPSHOT_LABEL.frozen[locale], ageMs, driftMs };
   }
   if (ageMs !== null && ageMs >= LIVENESS_THRESHOLDS.snapshotStaleMs) {
-    return { level: "aging", label: "快照偏旧", ageMs, driftMs };
+    return { level: "aging", label: SNAPSHOT_LABEL.aging[locale], ageMs, driftMs };
   }
-  return { level: "fresh", label: "实时心跳", ageMs, driftMs };
+  return { level: "fresh", label: SNAPSHOT_LABEL.fresh[locale], ageMs, driftMs };
 }
 
 /**
@@ -784,11 +794,12 @@ export function effectiveSnapshotFreshness(
   checkedAt: number | null | undefined,
   error: string | null,
   latestNodeBeatMs: number | null = null,
+  locale: Locale = "zh",
 ): SnapshotFreshnessView {
   if (generatedAtMs !== null && checkedAt == null && error === null) {
-    return { level: "fresh", label: "实时心跳", ageMs: null, driftMs: null };
+    return { level: "fresh", label: SNAPSHOT_LABEL.fresh[locale], ageMs: null, driftMs: null };
   }
-  return snapshotFreshness(freshnessAt, now, latestNodeBeatMs);
+  return snapshotFreshness(freshnessAt, now, latestNodeBeatMs, locale);
 }
 
 /** How long an agent's current execution has run, while it runs. */

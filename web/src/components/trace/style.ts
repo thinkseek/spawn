@@ -1,3 +1,4 @@
+import type { Locale } from "../../i18n";
 import type { SpanKind, TraceMarker } from "../../trace";
 
 /** Draw order and legend order: executions, turns and tools take the
@@ -11,11 +12,11 @@ export const KIND_COLOR: Record<SpanKind, string> = {
   command: "var(--trace-command)",
 };
 
-export const KIND_LABEL: Record<SpanKind, string> = {
-  execution: "Execution",
-  turn: "Turn",
-  tool: "Tool call",
-  command: "Command",
+export const KIND_LABEL: Record<SpanKind, Record<Locale, string>> = {
+  execution: { zh: "执行", en: "Execution" },
+  turn: { zh: "轮次", en: "Turn" },
+  tool: { zh: "工具调用", en: "Tool call" },
+  command: { zh: "指令", en: "Command" },
 };
 
 /** Point events wear a status color only when they report a state;

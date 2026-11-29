@@ -247,8 +247,8 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             data
               ? tr(
                   locale,
-                  `更新于 ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt))}`,
-                  `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt))}`,
+                  `更新于 ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
+                  `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
                 )
               : tr(locale, "连接中", "Connecting")
           }

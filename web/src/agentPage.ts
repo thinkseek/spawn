@@ -32,16 +32,26 @@ const SHORT_REASON: Record<string, string> = {
   JUDGE_UNAVAILABLE: "judge unavailable",
 };
 
+type Lang = "zh" | "en";
+
 /** "Rules", "Jev", or the judge's own name. */
-export function judgeName(judge: string): string {
+export function judgeName(judge: string, locale: Lang = "en"): string {
   const key = judge.toLowerCase();
-  if (key === "rules") return "Rules";
+  if (key === "rules") return locale === "zh" ? "规则" : "Rules";
   if (key === "jev") return "Jev";
   return judge;
 }
 
-function stateWord(state: string): string {
-  return state.toLowerCase();
+const STATE_ZH: Record<string, string> = {
+  WORKING: "工作中",
+  WAITING: "等待",
+  BLOCKED: "受阻",
+  COMPLETED: "已完成",
+  UNKNOWN: "未知",
+};
+
+function stateWord(state: string, locale: Lang = "en"): string {
+  return locale === "zh" ? (STATE_ZH[state.toUpperCase()] ?? state.toLowerCase()) : state.toLowerCase();
 }
 
 /** Whether the judgement says what the rules did not: it disagrees with
@@ -57,8 +67,9 @@ export function judgementSpeaks(judgement: JudgementLike): boolean {
 export function judgementLine(
   judgement: JudgementLike,
   reasonWords: (reason: string | null) => string | null,
+  locale: Lang = "en",
 ): string {
-  const parts = [`${judgeName(judgement.judge)}: ${stateWord(judgement.state)}`];
+  const parts = [`${judgeName(judgement.judge, locale)}: ${stateWord(judgement.state, locale)}`];
   const reason = judgement.reason
     ? (SHORT_REASON[judgement.reason] ?? reasonWords(judgement.reason))
     : null;
@@ -97,10 +108,15 @@ export function judgementRuns<R extends RecordLike>(records: readonly R[]): Judg
 
 /** A run's line: "Rules · Working ×9, 16:37–16:45"; one record has no
  * count and one time. `clock` formats a time (format.ts `clockTime`). */
-export function runLabel<R extends RecordLike>(run: JudgementRun<R>, clock: (ms: number | null) => string): string {
+export function runLabel<R extends RecordLike>(
+  run: JudgementRun<R>,
+  clock: (ms: number | null) => string,
+  locale: Lang = "en",
+): string {
   const first = run.records[0].observation;
-  const state = first.state.charAt(0) + first.state.slice(1).toLowerCase();
-  const head = `${judgeName(first.judge)} · ${state}`;
+  const state =
+    locale === "zh" ? stateWord(first.state, locale) : first.state.charAt(0) + first.state.slice(1).toLowerCase();
+  const head = `${judgeName(first.judge, locale)} · ${state}`;
   if (run.records.length === 1) return `${head}, ${clock(run.newestAt)}`;
   const span = run.oldestAt === run.newestAt ? clock(run.newestAt) : `${clock(run.oldestAt)}–${clock(run.newestAt)}`;
   return `${head} ×${run.records.length}, ${span}`;
@@ -108,14 +124,16 @@ export function runLabel<R extends RecordLike>(run: JudgementRun<R>, clock: (ms:
 
 /** How long the agent has been in its state, for the summary's headline:
  * "for 12 min", "for 3 h", "for 2 d"; null when unknown or in the future. */
-export function forHowLong(since: number | null, now: number): string | null {
+export function forHowLong(since: number | null, now: number, locale: "zh" | "en" = "en"): string | null {
   if (since === null || !Number.isFinite(since) || since > now) return null;
+  const zh = locale === "zh";
   const minutes = Math.floor((now - since) / 60_000);
-  if (minutes < 1) return "for under a minute";
-  if (minutes < 60) return `for ${minutes} min`;
+  if (minutes < 1) return zh ? "不到 1 分钟" : "for under a minute";
+  if (minutes < 60) return zh ? `已 ${minutes} 分钟` : `for ${minutes} min`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `for ${hours} h`;
-  return `for ${Math.floor(hours / 24)} d`;
+  if (hours < 48) return zh ? `已 ${hours} 小时` : `for ${hours} h`;
+  const days = Math.floor(hours / 24);
+  return zh ? `已 ${days} 天` : `for ${days} d`;
 }
 
 /** What a held task reads as in the summary when the agent has no input of
