@@ -18,10 +18,18 @@ export interface NodeRow {
   cores: number | null;
   /** The cgroup's CPU limit in cores (`cpu.max` quota / period); null when none. */
   cpu_limit: number | null;
-  /** MemTotal, or the cgroup's memory.max when it is lower. */
+  /** MemTotal, or the cgroup's memory.max when it is lower (v1: spec.resources_total.mem_mb). */
   mem_bytes: number | null;
-  /** Free disk of the node user's $HOME: the latest heartbeat's, else the join's. */
+  /** Live available memory in bytes (v1: beat.mem_available_mb; P1: heartbeat.mem_available); null when unsent. */
+  mem_available_bytes: number | null;
+  /** Free disk of the node user's $HOME (or live beat disk_free_mb); null when unsent. */
   disk_free_bytes: number | null;
+  /** Total configured disk capacity in bytes (v1: spec.resources_total.disk_mb); null when unsent. */
+  disk_total_bytes: number | null;
+  /** Free ephemeral tmpfs budget in bytes (v1: beat.tmpfs_budget_mb.free); null when unsent. */
+  tmpfs_free_bytes: number | null;
+  /** Total ephemeral tmpfs budget in bytes (v1: beat/spec tmpfs_budget_mb); null when unsent. */
+  tmpfs_total_bytes: number | null;
   /** The first GPU's name and memory, e.g. "RTX 4070 Ti SUPER 16G"; null without one. */
   gpu: string | null;
   /** When the latest heartbeat was sampled (every ten minutes while it answers). */
@@ -119,6 +127,17 @@ function gpuText(gpu: unknown): string | null {
   return mb === null ? name : `${name} ${Math.round(mb / 1024)}G`;
 }
 
+const MIB = 1024 * 1024;
+const ARCH_LABELS = new Set(["x86_64", "aarch64", "arm64"]);
+
+function inferArchFromLabels(labels: unknown): string | null {
+  if (!Array.isArray(labels)) return null;
+  for (const label of labels) {
+    if (typeof label === "string" && ARCH_LABELS.has(label)) return label;
+  }
+  return null;
+}
+
 /** Normalize an array of node payloads (from `/api/nodes` or `/api/fleet`),
  * sorted by name. Returns `[]` when `raw` is not an array; entries without a
  * name or a known state are dropped. */
@@ -131,16 +150,58 @@ export function normalizeNodeList(raw: unknown): NodeRow[] {
     const state = node ? normalizeNodeState(node) : null;
     if (!node || name === null || state === null) continue;
     const beat = object(node.heartbeat);
+    const spec = object(node.spec);
+    const resTotal = object(spec?.resources_total);
+    const beatTmpfs = object(beat?.tmpfs_budget_mb) ?? object(node.tmpfs_budget_mb);
+
     const total = number(node.mem_total);
     const max = number(node.mem_max);
+    const specMemMb = number(resTotal?.mem_mb);
+    const mem_bytes =
+      total !== null && max !== null
+        ? Math.min(total, max)
+        : (total ?? (specMemMb !== null ? specMemMb * MIB : null));
+
+    const memAvailMb = number(beat?.mem_available_mb) ?? number(node.mem_available_mb);
+    const mem_available_bytes =
+      number(beat?.mem_available) ??
+      number(node.mem_available) ??
+      (memAvailMb !== null ? memAvailMb * MIB : null);
+
+    const diskFreeMb = number(beat?.disk_free_mb) ?? number(node.disk_free_mb);
+    const disk_free_bytes =
+      number(beat?.disk_free) ??
+      number(node.disk_free) ??
+      (diskFreeMb !== null ? diskFreeMb * MIB : null);
+
+    const specDiskMb = number(resTotal?.disk_mb);
+    const disk_total_bytes =
+      number(node.disk_total) ?? (specDiskMb !== null ? specDiskMb * MIB : null);
+
+    const tmpfsFreeMb = number(beatTmpfs?.free);
+    const tmpfs_free_bytes =
+      number(beat?.tmpfs_free) ??
+      number(node.tmpfs_free) ??
+      (tmpfsFreeMb !== null ? tmpfsFreeMb * MIB : null);
+
+    const tmpfsTotalMb = number(beatTmpfs?.total) ?? number(spec?.tmpfs_budget_mb);
+    const tmpfs_total_bytes =
+      number(beat?.tmpfs_total) ??
+      number(node.tmpfs_total) ??
+      (tmpfsTotalMb !== null ? tmpfsTotalMb * MIB : null);
+
     rows.push({
       name,
       state,
-      arch: text(node.arch),
-      cores: number(node.cores),
+      arch: text(node.arch) ?? inferArchFromLabels(spec?.labels),
+      cores: number(node.cores) ?? number(resTotal?.cores),
       cpu_limit: cpuLimit(node.cpu_max),
-      mem_bytes: total !== null && max !== null ? Math.min(total, max) : total,
-      disk_free_bytes: number(beat?.disk_free) ?? number(node.disk_free),
+      mem_bytes,
+      mem_available_bytes,
+      disk_free_bytes,
+      disk_total_bytes,
+      tmpfs_free_bytes,
+      tmpfs_total_bytes,
       gpu: gpuText(node.gpu),
       sampled_ms: number(beat?.at_ms) ?? number(node.last_beat_ms),
       lost_since_ms: number(node.lost_since_ms),
@@ -182,6 +243,13 @@ export function mergeNodeRows(
     byName.delete(row.name);
     return {
       ...row,
+      cores: row.cores ?? peer.cores,
+      mem_bytes: row.mem_bytes ?? peer.mem_bytes,
+      mem_available_bytes: row.mem_available_bytes ?? peer.mem_available_bytes,
+      disk_free_bytes: row.disk_free_bytes ?? peer.disk_free_bytes,
+      disk_total_bytes: row.disk_total_bytes ?? peer.disk_total_bytes,
+      tmpfs_free_bytes: row.tmpfs_free_bytes ?? peer.tmpfs_free_bytes,
+      tmpfs_total_bytes: row.tmpfs_total_bytes ?? peer.tmpfs_total_bytes,
       build_sha: row.build_sha ?? peer.build_sha,
       node_version: row.node_version ?? peer.node_version,
     };
@@ -253,6 +321,17 @@ export function gibText(bytes: number | null): string {
   if (bytes === null) return "—";
   const gib = bytes / 1024 ** 3;
   return gib < 10 ? `${gib.toFixed(1)}G` : `${Math.round(gib)}G`;
+}
+
+/** Compact capacity formatter scaling cleanly from GiB to TiB ("7.5G", "256G", "2.0T", "12T"). */
+export function capacityText(bytes: number | null): string {
+  if (bytes === null) return "—";
+  const tib = 1024 ** 4;
+  if (bytes >= tib) {
+    const val = bytes / tib;
+    return val < 10 ? `${val.toFixed(1)}T` : `${Math.round(val)}T`;
+  }
+  return gibText(bytes);
 }
 
 /** The cores as a row says them: "16", or "16 (10 allowed)" under a cgroup limit. */

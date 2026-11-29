@@ -3993,6 +3993,68 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) ->
 }
 
 fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> Value {
+    let mib_to_bytes = |mb: u64| mb.saturating_mul(1024 * 1024);
+    let spec = node.spec.as_ref().and_then(Value::as_object);
+    let res_total = spec
+        .and_then(|s| s.get("resources_total"))
+        .and_then(Value::as_object);
+    let arch = spec
+        .and_then(|s| s.get("labels"))
+        .and_then(Value::as_array)
+        .and_then(|labels| {
+            labels
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|label| matches!(*label, "x86_64" | "aarch64" | "arm64"))
+        });
+    let cores = res_total
+        .and_then(|r| r.get("cores"))
+        .and_then(Value::as_u64);
+    let mem_total = res_total
+        .and_then(|r| r.get("mem_mb"))
+        .and_then(Value::as_u64)
+        .map(mib_to_bytes);
+    let disk_total = res_total
+        .and_then(|r| r.get("disk_mb"))
+        .and_then(Value::as_u64)
+        .map(mib_to_bytes);
+    let spec_tmpfs_total = spec
+        .and_then(|s| s.get("tmpfs_budget_mb"))
+        .and_then(Value::as_u64)
+        .map(mib_to_bytes);
+
+    let mem_available = node.mem_available_mb.map(mib_to_bytes);
+    let disk_free = node.disk_free_mb.map(mib_to_bytes);
+    let tmpfs_obj = node.tmpfs_budget_mb.as_ref().and_then(Value::as_object);
+    let tmpfs_free = tmpfs_obj
+        .and_then(|t| t.get("free"))
+        .and_then(Value::as_u64)
+        .map(mib_to_bytes);
+    let tmpfs_total = tmpfs_obj
+        .and_then(|t| t.get("total"))
+        .and_then(Value::as_u64)
+        .map(mib_to_bytes)
+        .or(spec_tmpfs_total);
+    let load1 = node.load1_milli.map(|milli| (milli as f64) / 1000.0);
+
+    let has_heartbeat = node.last_beat_ms.is_some()
+        || mem_available.is_some()
+        || disk_free.is_some()
+        || tmpfs_free.is_some()
+        || load1.is_some();
+    let heartbeat = if has_heartbeat {
+        json!({
+            "at_ms": node.last_beat_ms,
+            "load1": load1,
+            "mem_available": mem_available,
+            "disk_free": disk_free,
+            "tmpfs_free": tmpfs_free,
+            "tmpfs_total": tmpfs_total,
+        })
+    } else {
+        Value::Null
+    };
+
     json!({
         "name": node.name,
         "proto": "node-v1",
@@ -4010,6 +4072,15 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
         "power": node.power,
         "build_sha": node.build_sha,
         "node_version": node.node_version,
+        "arch": arch,
+        "cores": cores,
+        "mem_total": mem_total,
+        "mem_available": mem_available,
+        "disk_total": disk_total,
+        "disk_free": disk_free,
+        "tmpfs_free": tmpfs_free,
+        "tmpfs_total": tmpfs_total,
+        "heartbeat": heartbeat,
     })
 }
 
@@ -11520,6 +11591,10 @@ mod tests {
             power: None,
             build_sha: None,
             node_version: None,
+            mem_available_mb: None,
+            disk_free_mb: None,
+            tmpfs_budget_mb: None,
+            load1_milli: None,
         }
     }
 
@@ -11545,6 +11620,16 @@ mod tests {
         let mut n252 = sample_v1_node("n252");
         n252.build_sha = Some(sha.to_string());
         n252.node_version = Some("0.1.0".to_string());
+        n252.spec = Some(json!({
+            "v": 1,
+            "name": "n252",
+            "cell_id": "c0",
+            "labels": ["linux", "x86_64", "tier:tmpfs-bwrap"],
+            "resources_total": {"cores": 192, "mem_mb": 2_063_000, "disk_mb": 3_460_000},
+            "tmpfs_budget_mb": 262_144,
+        }));
+        n252.mem_available_mb = Some(1_500_000);
+        n252.tmpfs_budget_mb = Some(json!({"free": 200_000, "total": 262_144}));
         n252.power = Some(json!({
             "on_ac": true,
             "battery_pct": 100,
@@ -11593,6 +11678,16 @@ mod tests {
         assert_eq!(r_n252["status"], "active");
         assert_eq!(r_n252["build_sha"], sha);
         assert_eq!(r_n252["node_version"], "0.1.0");
+        assert_eq!(r_n252["arch"], "x86_64");
+        assert_eq!(r_n252["cores"], 192);
+        let mib = 1024u64 * 1024;
+        assert_eq!(r_n252["mem_total"], 2_063_000 * mib);
+        assert_eq!(r_n252["mem_available"], 1_500_000 * mib);
+        assert_eq!(r_n252["disk_total"], 3_460_000 * mib);
+        assert_eq!(r_n252["disk_free"], serde_json::Value::Null);
+        assert_eq!(r_n252["tmpfs_free"], 200_000 * mib);
+        assert_eq!(r_n252["tmpfs_total"], 262_144 * mib);
+        assert_eq!(r_n252["heartbeat"]["mem_available"], 1_500_000 * mib);
         assert_eq!(r_n252["state"], "active");
         assert_eq!(r_n252["lost"], false);
         assert_eq!(r_n252["schedulable"], true);

@@ -47,6 +47,7 @@ export interface HomeData {
   masterControl?: ReactNode;
   agents: AgentsNow;
   onOpenAgent: (session: string) => void;
+  onShowNodes?: () => void;
   onShowMissions: () => void;
   onShowAgents: () => void;
   onShowFeatures: () => void;
@@ -61,6 +62,7 @@ export function HomeView(props: HomeData) {
         missionProgress={props.missionProgress}
         freshnessLevel={props.freshnessLevel}
         freshnessLabel={props.freshnessLabel}
+        onShowNodes={props.onShowNodes}
         onShowMissions={props.onShowMissions}
         onShowAgents={props.onShowAgents}
         trustMode={props.trustMode}

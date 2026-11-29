@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   buildShaBadge,
+  capacityText,
   coresText,
   cpuLimit,
   gibText,
@@ -65,7 +66,11 @@ test("the server's nodes become rows by name, each with its state and sample as 
       cores: 16,
       cpu_limit: null,
       mem_bytes: 31 * GIB,
+      mem_available_bytes: null,
       disk_free_bytes: 74 * GIB,
+      disk_total_bytes: null,
+      tmpfs_free_bytes: null,
+      tmpfs_total_bytes: null,
       gpu: "RTX 4070 Ti SUPER 16G",
       sampled_ms: null,
       lost_since_ms: null,
@@ -86,7 +91,11 @@ test("the server's nodes become rows by name, each with its state and sample as 
       cores: 10,
       cpu_limit: 6,
       mem_bytes: 12 * GIB,
+      mem_available_bytes: 7 * GIB,
       disk_free_bytes: 200 * GIB,
+      disk_total_bytes: null,
+      tmpfs_free_bytes: null,
+      tmpfs_total_bytes: null,
       gpu: null,
       sampled_ms: 800_000,
       lost_since_ms: 900_000,
@@ -339,7 +348,10 @@ test("NodeRows and FleetDetailsSection wire build_sha monospace badge tooltip an
     assert.ok(nodeRows.includes(needle), `NodeRows.tsx includes ${needle}`);
   }
   assert.ok(fleetView.includes("<FleetDetailsSection"), "FleetView renders lazy FleetDetailsSection");
-  assert.ok(fleetDetails.includes("<NodeRows fleetNodes={data.nodes} />"), "FleetDetailsSection passes /api/fleet nodes to NodeRows");
+  assert.ok(
+    fleetDetails.includes("<NodeRows") && fleetDetails.includes("fleetNodes={data.nodes}"),
+    "FleetDetailsSection passes /api/fleet nodes to NodeRows",
+  );
 });
 
 test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, drained, and telemetry", () => {
@@ -428,4 +440,52 @@ test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, d
   assert.equal(rows["n-lost-drained"]?.effective_drained, true);
 
   assert.equal(rows["n-revoked"], undefined);
+});
+
+test("spawn-node v1 spec & heartbeat resources normalize cleanly and capacityText scales GiB/TiB", () => {
+  const MIB = 1024 * 1024;
+  const TIB = 1024 ** 4;
+  assert.equal(capacityText(null), "—");
+  assert.equal(capacityText(7.5 * GIB), "7.5G");
+  assert.equal(capacityText(512 * GIB), "512G");
+  assert.equal(capacityText(2.2 * TIB), "2.2T");
+  assert.equal(capacityText(12 * TIB), "12T");
+
+  const [v1] = normalizeNodes({
+    nodes: [
+      {
+        name: "n252",
+        proto: "node-v1",
+        state: "active",
+        spec: {
+          labels: ["linux", "x86_64"],
+          resources_total: { cores: 192, mem_mb: 2_063_000, disk_mb: 3_460_000 },
+          tmpfs_budget_mb: 262_144,
+        },
+        mem_available_mb: 1_500_000,
+        tmpfs_budget_mb: { free: 200_000, total: 262_144 },
+        last_beat_ms: 1_000_000,
+      },
+    ],
+  });
+
+  assert.equal(v1.arch, "x86_64");
+  assert.equal(v1.cores, 192);
+  assert.equal(v1.mem_bytes, 2_063_000 * MIB);
+  assert.equal(v1.mem_available_bytes, 1_500_000 * MIB);
+  assert.equal(v1.disk_total_bytes, 3_460_000 * MIB);
+  assert.equal(v1.disk_free_bytes, null);
+  assert.equal(v1.tmpfs_free_bytes, 200_000 * MIB);
+  assert.equal(v1.tmpfs_total_bytes, 262_144 * MIB);
+  assert.equal(v1.sampled_ms, 1_000_000);
+
+  const [merged] = mergeNodeRows(
+    normalizeNodeList([{ name: "n252", state: "active" }]),
+    [v1],
+  );
+  assert.equal(merged.cores, 192);
+  assert.equal(merged.mem_bytes, 2_063_000 * MIB);
+  assert.equal(merged.mem_available_bytes, 1_500_000 * MIB);
+  assert.equal(merged.disk_total_bytes, 3_460_000 * MIB);
+  assert.equal(merged.tmpfs_free_bytes, 200_000 * MIB);
 });

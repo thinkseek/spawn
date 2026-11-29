@@ -14,6 +14,7 @@ import { figureState } from "../../interventions.ts";
 import type { Missions } from "../../missions";
 import type { AgentGroup, FleetContext, Liveness } from "../../ordering";
 import { missingAlwaysOn, usualEngine } from "../../ordering";
+import type { NodeRow } from "../../nodes";
 import { CORE_LINES_POLL_MS, fetchCoreLines } from "../home/CoreLines";
 import { HomeRuntimeDetails } from "../home/HomeRuntimeDetails";
 import { AlwaysOnAgents } from "./AlwaysOnAgents";
@@ -40,6 +41,7 @@ export interface FleetDetailsSectionProps {
   liveness: Liveness;
   groups: AgentGroup<FleetAgent>[];
   engine: ReturnType<typeof usualEngine>;
+  nodesPoll?: { data: NodeRow[] | null; error: string | null };
   selectedId: string | null;
   onSelect: (sessionId: string | null) => void;
 }
@@ -60,6 +62,7 @@ export function FleetDetailsSection({
   liveness,
   groups,
   engine,
+  nodesPoll,
   selectedId,
   onSelect,
 }: FleetDetailsSectionProps) {
@@ -116,7 +119,7 @@ export function FleetDetailsSection({
         liveness={liveness}
         diagnostics={coreLines.data ? coreLinesView(coreLines.data).diagnostics : []}
       />
-      <NodeRows fleetNodes={data.nodes} />
+      <NodeRows fleetNodes={data.nodes} externalNodes={nodesPoll} />
       <FleetBoard
         groups={groups}
         total={data.agents}

@@ -1467,7 +1467,45 @@ export interface SystemLivenessInput {
 }
 
 export interface NodeStatusInput {
+  name?: string;
   state: string;
+  cores?: number | null;
+  mem_bytes?: number | null;
+  mem_available_bytes?: number | null;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
+  tmpfs_free_bytes?: number | null;
+  tmpfs_total_bytes?: number | null;
+  schedulable?: boolean | null;
+}
+
+export interface ComputeNodeBreakdown {
+  name: string;
+  cores: number | null;
+  memAvailBytes: number | null;
+  memTotalBytes: number | null;
+  diskFreeBytes: number | null;
+  diskTotalBytes: number | null;
+  tmpfsFreeBytes: number | null;
+  tmpfsTotalBytes: number | null;
+}
+
+export interface ComputeResourceSummary {
+  liveNodes: number;
+  schedulableNodes: number;
+  coresTotal: number | null;
+  memAvailBytes: number | null;
+  memTotalBytes: number | null;
+  memUsedPct: number | null;
+  diskFreeBytes: number | null;
+  tightestDiskFreeBytes: number | null;
+  tightestDiskNode: string | null;
+  diskTotalBytes: number | null;
+  tmpfsFreeBytes: number | null;
+  tmpfsTotalBytes: number | null;
+  diskLow: boolean;
+  memoryLow: boolean;
+  breakdown: ComputeNodeBreakdown[];
 }
 
 export interface SystemStatusInput {
@@ -1495,11 +1533,107 @@ export interface SystemStatusModel {
   blockedCount: number;
   memoryUsedPct: number | null;
   memoryAvailBytes: number | null;
+  primaryMemoryLow: boolean;
   tightestDiskLabel: string | null;
   tightestDiskFreeBytes: number | null;
   diskLowCount: number;
+  compute: ComputeResourceSummary;
   haltedMissions: number;
   actionCount: number;
+}
+
+const NODE_MIB = 1024 * 1024;
+const NODE_GIB = 1024 ** 3;
+const NODE_DISK_WARN_BYTES = 20 * NODE_GIB;
+
+function sumOptionalBytes(values: ReadonlyArray<number | null | undefined>): number | null {
+  let sum = 0;
+  let count = 0;
+  for (const val of values) {
+    if (typeof val === "number" && Number.isFinite(val)) {
+      sum += val;
+      count += 1;
+    }
+  }
+  return count > 0 ? sum : null;
+}
+
+function summarizeComputeNodes(nodes: readonly NodeStatusInput[]): ComputeResourceSummary {
+  const liveNodes = nodes.filter((node) => node.state === "live");
+  const schedulableNodes = liveNodes.filter((node) => node.schedulable !== false).length;
+  const coresTotal = sumOptionalBytes(liveNodes.map((node) => node.cores));
+  const memAvailBytes = sumOptionalBytes(liveNodes.map((node) => node.mem_available_bytes));
+  const memTotalBytes = sumOptionalBytes(liveNodes.map((node) => node.mem_bytes));
+
+  let pairedMemAvail = 0;
+  let pairedMemTotal = 0;
+  let memoryLow = false;
+  let diskLow = false;
+  let tightestDiskFreeBytes: number | null = null;
+  let tightestDiskNode: string | null = null;
+
+  const breakdown: ComputeNodeBreakdown[] = [];
+  for (const node of liveNodes) {
+    const avail = node.mem_available_bytes ?? null;
+    const total = node.mem_bytes ?? null;
+    const diskFree = node.disk_free_bytes ?? null;
+    const diskTotal = node.disk_total_bytes ?? null;
+    const tmpfsFree = node.tmpfs_free_bytes ?? null;
+    const tmpfsTotal = node.tmpfs_total_bytes ?? null;
+
+    if (avail !== null && total !== null && total > 0) {
+      pairedMemAvail += avail;
+      pairedMemTotal += total;
+    }
+    if (avail !== null) {
+      const memWarn =
+        total !== null && total > 0
+          ? Math.min(4 * NODE_GIB, Math.max(128 * NODE_MIB, total * 0.1))
+          : 4 * NODE_GIB;
+      if (avail < memWarn) memoryLow = true;
+    }
+    if (diskFree !== null) {
+      if (diskFree < NODE_DISK_WARN_BYTES) diskLow = true;
+      if (tightestDiskFreeBytes === null || diskFree < tightestDiskFreeBytes) {
+        tightestDiskFreeBytes = diskFree;
+        tightestDiskNode = node.name ?? null;
+      }
+    }
+
+    breakdown.push({
+      name: node.name ?? "node",
+      cores: node.cores ?? null,
+      memAvailBytes: avail,
+      memTotalBytes: total,
+      diskFreeBytes: diskFree,
+      diskTotalBytes: diskTotal,
+      tmpfsFreeBytes: tmpfsFree,
+      tmpfsTotalBytes: tmpfsTotal,
+    });
+  }
+
+  const memUsedPct =
+    pairedMemTotal > 0
+      ? Math.max(0, Math.min(100, Math.round(((pairedMemTotal - pairedMemAvail) / pairedMemTotal) * 100)))
+      : null;
+
+  return {
+    liveNodes: liveNodes.length,
+    schedulableNodes,
+    coresTotal,
+    memAvailBytes,
+    memTotalBytes,
+    memUsedPct,
+    diskFreeBytes: sumOptionalBytes(liveNodes.map((node) => node.disk_free_bytes)),
+    tightestDiskFreeBytes,
+    tightestDiskNode,
+    diskTotalBytes: sumOptionalBytes(liveNodes.map((node) => node.disk_total_bytes)),
+    tmpfsFreeBytes: sumOptionalBytes(liveNodes.map((node) => node.tmpfs_free_bytes)),
+    tmpfsTotalBytes: sumOptionalBytes(liveNodes.map((node) => node.tmpfs_total_bytes)),
+    diskLow,
+    memoryLow,
+    breakdown,
+  };
 }
 
 /**
@@ -1518,6 +1652,7 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
   } = input;
   const nodesTotal = nodes.length;
   const nodesOnline = nodes.filter((node) => node.state === "live").length;
+  const compute = summarizeComputeNodes(nodes);
   const alwaysOnTotal = liveness?.total ?? 0;
   const alwaysOnUp = liveness?.up ?? 0;
   const restarts24h = health?.ladder_24h.liveness ?? 0;
@@ -1543,7 +1678,7 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
       Math.min(100, Math.round(((memoryTotalBytes - memoryAvailBytes) / memoryTotalBytes) * 100)),
     );
   }
-  const memoryLow =
+  const primaryMemoryLow =
     health?.memory !== null &&
     health?.memory !== undefined &&
     health.memory.available_bytes !== null &&
@@ -1572,7 +1707,9 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
           alwaysOnDown ||
           blockedCount > 0 ||
           diskLowCount > 0 ||
-          memoryLow ||
+          primaryMemoryLow ||
+          compute.diskLow ||
+          compute.memoryLow ||
           actionCount > 0
         ? "attention"
         : "healthy";
@@ -1591,9 +1728,11 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
     blockedCount,
     memoryUsedPct,
     memoryAvailBytes,
+    primaryMemoryLow,
     tightestDiskLabel,
     tightestDiskFreeBytes,
     diskLowCount,
+    compute,
     haltedMissions,
     actionCount,
   };
