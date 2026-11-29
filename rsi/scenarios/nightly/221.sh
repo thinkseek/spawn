@@ -143,7 +143,7 @@ until env -u SPAWN_TEST_DATABASE_URL "$SPAWN_BIN" init-db >"$WORK/init.out" 2>&1
     [ "$tries" -lt 5 ] || harness "init-db failed $tries times: $(tail -n 3 "$WORK/init.out")"
     sleep 1
 done
-for name in SPAWN_GATE SPAWN_GATE_ENV_FILE SPAWN_INTEGRATE_GATES SPAWN_GATE_SHADOW_RUNNER \
+for name in SPAWN_GATE SPAWN_GATE_ENV_FILE SPAWN_INTEGRATE_GATES \
     SPAWN_TEST_DATABASE_LOG SPAWN_WORKSPACE_ROOT; do
     unset "$name" 2>/dev/null || true
 done
