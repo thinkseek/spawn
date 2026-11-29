@@ -68,7 +68,8 @@ pub(super) fn respond(request: Request, asset: &Asset) -> Result<(), String> {
                 Response::empty(304)
                     .with_header(tag)
                     .with_header(cache)
-                    .with_header(vary),
+                    .with_header(vary)
+                    .with_header(super::no_referrer()),
             )
             .map_err(|error| error.to_string());
     }
@@ -92,5 +93,7 @@ pub(super) fn respond(request: Request, asset: &Asset) -> Result<(), String> {
             .with_header(cache)
             .with_header(vary)
     };
-    request.respond(response).map_err(|error| error.to_string())
+    request
+        .respond(response.with_header(super::no_referrer()))
+        .map_err(|error| error.to_string())
 }

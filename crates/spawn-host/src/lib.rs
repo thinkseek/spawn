@@ -1,6 +1,7 @@
-//! Host adapters: embedded `herdr-core` (`spawn-hc`) terminals, the workspace stores (D6 CAS
-//! default and Git border under one [`LocalWorkspaceStore`]), descriptor-safe reflink primitives,
-//! the local transcript archive, and the filesystem view (`bwrap`) an engine without deny rules runs in.
+//! Host adapters: embedded `herdr-core` (`spawn-hc`) terminals, the pure D6 CAS
+//! workspace store ([`LocalWorkspaceStore`] wrapping [`D6Workspace`]),
+//! descriptor-safe reflink primitives, the local transcript archive, and the
+//! filesystem view (`bwrap`) an engine without deny rules runs in.
 //!
 //! The Herdr and git adapters wrap external binaries (`spawn-hc`, `git`) and
 //! apply uniform locale and error handling (`git` runs in the C locale via
@@ -17,11 +18,10 @@ pub mod archive_mask;
 pub mod beneath;
 pub mod cas_merkle;
 pub mod container;
-pub mod d6_cutover;
+pub mod d6_bundle;
 pub mod d6_layer0;
 pub mod d6_workspace;
 pub mod engine_view;
-pub mod git;
 pub mod git_border;
 pub mod git_process;
 pub mod herdr_core;
@@ -47,17 +47,13 @@ mod audit;
 
 pub use archive_mask::CollectorMaskConfig;
 pub use cas_merkle::{
-    CasMerkleStore, D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef, LedgerSnapshot,
-    PublishRequest, PublishedSnapshot, RefLedger, RefsJournalLock, TrackedSetPolicy,
-    format_commit_body,
+    CasMerkleStore, D6RefKind, D6StoreError, GcFenceStatus, InMemoryRefLedger, LedgerRef,
+    LedgerSnapshot, PublishRequest, PublishedSnapshot, ReconcileReport, RefLedger, RefsJournalLock,
+    TrackedSetPolicy, bind_store_gc_fence, check_gc_fence, format_commit_body,
+    reconcile_refs_journal, run_persistent_gc_for_ledger,
 };
 pub use container::{BwrapCapability, ContainerEnv, detect_container, probe_bwrap};
-pub use d6_cutover::{
-    CutoverParityReport, CutoverPhase, GcFenceStatus, ProjectCutover, ProjectStorageMode,
-    assert_zero_pending_merges, bind_store_gc_fence, check_gc_fence, is_readonly_border,
-    reconcile_refs_journal, run_persistent_gc_for_ledger, verify_bundle_snapshot_roundtrip,
-    verify_cutover_parity, verify_zero_pending_merges,
-};
+pub use d6_bundle::{BundleDrillReport, LocalOnlyLargeFile, verify_bundle_snapshot_roundtrip};
 pub use d6_layer0::{
     ExistingDestPolicy, Layer0Options, audit_export_attributes, materialize_layer0,
     materialize_workspace_from_tree,
@@ -66,7 +62,6 @@ pub use d6_workspace::D6Workspace;
 pub use engine_view::{
     BwrapView, ContainerView, ExtraMount, HomeIsolation, HostInheritMode, ViewConfig,
 };
-pub use git::GitWorkspace;
 pub use git_border::{BorderRefTarget, GitBorderAdapter};
 pub use git_process::git_command;
 #[cfg(any(test, feature = "testing"))]
@@ -87,7 +82,8 @@ pub use terminal_support::TerminalHostEnv;
 pub use transcripts::{LocalTranscriptArchive, TRANSCRIPT_DIRECTORY};
 pub use watch::InotifyWatch;
 pub use workspace::{
-    BACKEND_MARKER, LocalWorkspaceStore, WorkspaceBackend, claim_root, root_backend,
+    BACKEND_MARKER, BackendNameError, D6StoreOptions, DynRefLedger, LocalWorkspaceStore,
+    RETIRED_BACKEND_NAMES, WorkspaceBackend, claim_root, root_backend,
 };
 pub use workspace_rules::{
     DEFAULT_MAX_FILE_BYTES, ENGINE_RUNTIME_FILES, MAIN_COPIES, SET_ASIDE_FILES, SET_ASIDE_WAITS,

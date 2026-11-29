@@ -1,14 +1,19 @@
 import { CircleAlert, CircleCheck, Clock, CloudOff, LoaderCircle, SendHorizontal, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-import { live, postMaster } from "../../api";
+import { live, postMaster, subscribeAuthEpoch } from "../../api";
 import { newKey, textProblem } from "../../input";
 import type { MasterMode } from "../../master";
 import { MASTER_MODES, MODE_HELP, expired, isMode, masterBody, masterVerdict } from "../../master";
 import type { OutboxEntry, SendOutcome } from "../../outbox";
 import { Outbox, openOutboxStore } from "../../outbox";
 import { KeyCap, PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
-import { cx } from "../ui";
+import { cx, tr, useLocale, type Locale } from "../ui";
+
+export interface MasterComposerProps {
+  compact?: boolean;
+  autoFocus?: boolean;
+}
 
 /** The page's one outbox (outbox.ts): IndexedDB when it opens, else memory. */
 let outboxOpening: Promise<Outbox> | null = null;
@@ -19,19 +24,46 @@ function outbox(): Promise<Outbox> {
   return outboxOpening;
 }
 
+function localizedModeHelp(locale: Locale, mode: MasterMode): string {
+  switch (mode) {
+    case "auto":
+      return tr(
+        locale,
+        "运行中立即引导，空闲排队，主控停止时自动唤醒后送达",
+        MODE_HELP.auto,
+      );
+    case "steer":
+      return tr(locale, "立即插话引导正在运行的主控", MODE_HELP.steer);
+    case "queue":
+      return tr(locale, "排队等待主控当前回合结束后读取", MODE_HELP.queue);
+    case "restart":
+      return tr(locale, "重启主控会话并将本条消息作为新指令", MODE_HELP.restart);
+  }
+}
+
 /** One send of an outbox entry: its own key, as body and header. */
-async function sendEntry(entry: OutboxEntry): Promise<SendOutcome & { detail?: string }> {
+async function sendEntry(
+  entry: OutboxEntry,
+  locale: Locale,
+): Promise<SendOutcome & { detail?: string }> {
   const mode: MasterMode = isMode(entry.mode) ? entry.mode : "auto";
   const reply = await postMaster(masterBody(entry.text, mode, entry.key));
   const verdict = masterVerdict(reply.status, reply.body);
   if (verdict.state === "sent") {
-    const how = verdict.replayed ? "already taken" : verdict.woke ? "the supervisor was woken" : "taken";
+    const how = verdict.replayed
+      ? tr(locale, "幂等去重已接收", "already taken")
+      : verdict.woke
+        ? tr(locale, "已唤醒主控并送达", "the supervisor was woken")
+        : tr(locale, "已送达主控", "taken");
     return { state: "sent", detail: `${how}, #${verdict.command_id}` };
   }
-  return verdict.state === "retry" ? { state: "retry", error: verdict.error } : { state: "refused", error: verdict.error };
+  return verdict.state === "retry"
+    ? { state: "retry", error: verdict.error }
+    : { state: "refused", error: verdict.error };
 }
 
-const failure = (cause: unknown) => (cause instanceof Error ? cause.message : "something failed");
+const failure = (cause: unknown, locale: Locale) =>
+  cause instanceof Error ? cause.message : tr(locale, "发生未知错误", "something failed");
 
 type Shown = { key: string; text: string; state: "sent" | "refused"; detail: string };
 type Writable = { state: "checking" | "yes" } | { state: "no"; reason: string };
@@ -40,22 +72,14 @@ type Writable = { state: "checking" | "yes" } | { state: "no"; reason: string };
 const RETRY_MS = 15_000;
 
 /**
- * Master Control (issue #91 P1b, `POST /api/master/message`): a message to
- * the supervisor in one of four modes (auto, steer, queue, restart). A
- * stopped supervisor is woken first, never refused. Each message is written
- * to the outbox with its idempotency key before it is sent; one the
- * network dropped waits there (in IndexedDB, across reloads; in memory
- * when IndexedDB is missing or fails, which it says) and is sent again,
- * with the same key, when the browser is back online, the page is shown
- * again, the live stream reconnects, or every 15 s: the server types it
- * once however often it arrives. A queued steer or restart older than five
- * minutes is held instead (master.ts `expired`): the person sends it
- * anyway or discards it, as they may any waiting message. Whether this
- * page may write (the probe, `{"probe": true}`) is asked at mount and
- * again when the browser is back online, the page shows again or the
- * stream reconnects, so a tab opened offline recovers by itself.
+ * Master Control (`POST /api/master/message`): a message to the supervisor in
+ * one of four modes (auto, steer, queue, restart). A stopped supervisor is
+ * woken first, never refused. Each message is written to the durable outbox
+ * with an idempotency key before delivery and automatically re-probed on network,
+ * visibility, stream reconnect, and auth-epoch changes.
  */
-export function MasterComposer() {
+export function MasterComposer({ compact = false, autoFocus = false }: MasterComposerProps = {}) {
+  const { locale } = useLocale();
   const [text, setText] = useState("");
   const [mode, setMode] = useState<MasterMode>("auto");
   const [writable, setWritable] = useState<Writable>({ state: "checking" });
@@ -83,7 +107,7 @@ export function MasterComposer() {
       const details = new Map<string, string>();
       const result = await box.flush(
         async (entry) => {
-          const outcome = await sendEntry(entry);
+          const outcome = await sendEntry(entry, locale);
           if (outcome.detail) details.set(entry.key, outcome.detail);
           return outcome;
         },
@@ -95,7 +119,7 @@ export function MasterComposer() {
           key: entry.key,
           text: entry.text,
           state: "sent" as const,
-          detail: details.get(entry.key) ?? "taken",
+          detail: details.get(entry.key) ?? tr(locale, "已送达", "taken"),
         })),
         ...result.refused.map(({ entry, error }) => ({
           key: entry.key,
@@ -109,9 +133,11 @@ export function MasterComposer() {
       }
       await showBox(box);
     } catch (cause) {
-      if (mounted.current) setTrouble(`The outbox failed: ${failure(cause)}`);
+      if (mounted.current) {
+        setTrouble(tr(locale, `发件箱读取失败：${failure(cause, locale)}`, `The outbox failed: ${failure(cause, locale)}`));
+      }
     }
-  }, [showBox]);
+  }, [locale, showBox]);
 
   const probe = useCallback(async (signal: AbortSignal) => {
     try {
@@ -126,13 +152,17 @@ export function MasterComposer() {
             typeof body?.error === "string"
               ? body.error
               : reply.status === null
-                ? "Cannot reach the server; asked again when the network is back."
+                ? tr(
+                    locale,
+                    "暂时无法联系服务端，网络恢复后将自动重探。",
+                    "Cannot reach the server; asked again when the network is back.",
+                  )
                 : `HTTP ${reply.status}`,
         });
     } catch {
       // Aborted: the composer is gone.
     }
-  }, []);
+  }, [locale]);
 
   useEffect(() => {
     mounted.current = true;
@@ -144,10 +174,17 @@ export function MasterComposer() {
         await flush();
       })
       .catch((cause: unknown) => {
-        if (mounted.current) setTrouble(`The outbox could not be opened: ${failure(cause)}`);
+        if (mounted.current) {
+          setTrouble(
+            tr(
+              locale,
+              `未能打开离线发件箱：${failure(cause, locale)}`,
+              `The outbox could not be opened: ${failure(cause, locale)}`,
+            ),
+          );
+        }
       });
-    // Back online, shown again, reconnected: may this page write now, and
-    // send what waits.
+    // Back online, shown again, reconnected, or auth-epoch updated: re-probe & flush.
     const again = () => {
       void probe(controller.signal);
       void flush();
@@ -157,19 +194,21 @@ export function MasterComposer() {
     };
     window.addEventListener("online", again);
     document.addEventListener("visibilitychange", onVisible);
-    const unsubscribe = live.subscribe((signal) => {
+    const unsubscribeLive = live.subscribe((signal) => {
       if (signal.kind === "ready") again();
     });
+    const unsubscribeAuth = subscribeAuthEpoch(() => again());
     const timer = window.setInterval(() => void flush(), RETRY_MS);
     return () => {
       mounted.current = false;
       controller.abort();
       window.removeEventListener("online", again);
       document.removeEventListener("visibilitychange", onVisible);
-      unsubscribe();
+      unsubscribeLive();
+      unsubscribeAuth();
       window.clearInterval(timer);
     };
-  }, [flush, probe, showBox]);
+  }, [flush, locale, probe, showBox]);
 
   const send = async () => {
     if (busy || writable.state !== "yes") return;
@@ -186,7 +225,13 @@ export function MasterComposer() {
       await showBox(box);
       await flush();
     } catch (cause) {
-      setTrouble(`Not sent, and not kept: ${failure(cause)}. The text is still in the box.`);
+      setTrouble(
+        tr(
+          locale,
+          `发送与暂存均失败：${failure(cause, locale)}，原文仍保留在输入框中。`,
+          `Not sent, and not kept: ${failure(cause, locale)}. The text is still in the box.`,
+        ),
+      );
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -198,7 +243,9 @@ export function MasterComposer() {
       await box.discard(key);
       await showBox(box);
     } catch (cause) {
-      setTrouble(`Could not discard it: ${failure(cause)}`);
+      setTrouble(
+        tr(locale, `丢弃失败：${failure(cause, locale)}`, `Could not discard it: ${failure(cause, locale)}`),
+      );
     }
   };
 
@@ -208,30 +255,35 @@ export function MasterComposer() {
       await box.renew(key);
       await flush();
     } catch (cause) {
-      setTrouble(`Could not send it: ${failure(cause)}`);
+      setTrouble(
+        tr(locale, `重发失败：${failure(cause, locale)}`, `Could not send it: ${failure(cause, locale)}`),
+      );
     }
   };
 
   const ready = writable.state === "yes";
   const now = Date.now();
   return (
-    <section aria-label="Master Control" className="rounded-card bg-surface px-4 py-3 shadow-card">
+    <section
+      aria-label={tr(locale, "主控指令台", "Master Control")}
+      className={cx("rounded-card bg-surface shadow-card", compact ? "px-3 py-2.5" : "px-4 py-3")}
+    >
       <div className="mb-2 flex flex-wrap items-center gap-2 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground">
-        <label htmlFor={id}>To the supervisor</label>
+        <label htmlFor={id}>{tr(locale, "发消息给主控 (Master)", "To the supervisor")}</label>
         {writable.state === "checking" && (
           <span className="inline-flex items-center gap-1.5 normal-case tracking-normal text-muted-foreground">
             <PixelGridLoader tone="accent" size="xs" />
-            <ShimmerLabel>Probing access…</ShimmerLabel>
+            <ShimmerLabel>{tr(locale, "正在检测写入权限…", "Probing access…")}</ShimmerLabel>
           </span>
         )}
         {ready && (
           <span className="ml-auto rounded-chip bg-inset px-1.5 py-0.5 text-micro font-medium normal-case tracking-normal text-muted-foreground shadow-hairline">
-            Master prompt
+            {tr(locale, "可直达主控", "Master prompt")}
           </span>
         )}
       </div>
 
-      {/* Beautiful UI 08 Prompt Bar: unified inset composer + integrated mode & send toolbar */}
+      {/* Unified inset composer + integrated mode & send toolbar */}
       <div
         className={cx(
           "rounded-control bg-inset shadow-inset-field ring-1 ring-inset ring-line transition-[background-color,box-shadow] focus-within:bg-surface focus-within:shadow-raised focus-within:ring-ring",
@@ -240,15 +292,20 @@ export function MasterComposer() {
       >
         <textarea
           id={id}
-          rows={2}
+          rows={compact ? 2 : 3}
+          autoFocus={autoFocus}
           value={text}
           disabled={!ready}
           placeholder={
             writable.state === "checking"
-              ? "Checking whether this page may write…"
+              ? tr(locale, "正在确认当前会话是否有权限给主控发消息…", "Checking whether this page may write…")
               : ready
-                ? `Message the supervisor (${mode}): ${MODE_HELP[mode]}`
-                : "Read-only here"
+                ? tr(
+                    locale,
+                    `输入发给主控的消息（${mode}）：${localizedModeHelp(locale, mode)}`,
+                    `Message the supervisor (${mode}): ${localizedModeHelp(locale, mode)}`,
+                  )
+                : tr(locale, "当前为只读权限或无法连接主控", "Read-only here")
           }
           onChange={(event) => {
             setText(event.target.value);
@@ -264,14 +321,14 @@ export function MasterComposer() {
         />
 
         <div className="flex flex-wrap items-center gap-2 border-t border-surface-border px-2.5 py-1.5">
-          <div role="radiogroup" aria-label="Mode" className="flex flex-wrap items-center gap-1">
+          <div role="radiogroup" aria-label={tr(locale, "投递模式", "Mode")} className="flex flex-wrap items-center gap-1">
             {MASTER_MODES.map((option) => (
               <button
                 key={option}
                 type="button"
                 role="radio"
                 aria-checked={mode === option}
-                title={MODE_HELP[option]}
+                title={localizedModeHelp(locale, option)}
                 onClick={() => setMode(option)}
                 className={cx(
                   "rounded-chip px-2 py-0.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-ring",
@@ -301,7 +358,7 @@ export function MasterComposer() {
               )}
             >
               {busy ? <LoaderCircle size={13} className="animate-spin" /> : <SendHorizontal size={13} />}
-              Send
+              {tr(locale, "发送", "Send")}
             </button>
           </div>
         </div>
@@ -314,7 +371,7 @@ export function MasterComposer() {
         </p>
       )}
       {(waiting.length > 0 || shown.length > 0) && (
-        <ul className="mt-2 space-y-1.5 text-caption" aria-label="Messages to the supervisor">
+        <ul className="mt-2 space-y-1.5 text-caption" aria-label={tr(locale, "发往主控的消息状态", "Messages to the supervisor")}>
           {waiting.map((entry) => {
             const held = expired(entry.mode, entry.created_at_ms, now);
             return (
@@ -327,14 +384,20 @@ export function MasterComposer() {
               >
                 {held ? <Clock size={12} className="shrink-0" /> : <CloudOff size={12} className="shrink-0" />}
                 <span className="shrink-0 font-medium">
-                  {held ? `Expired ${entry.mode}: not sent by itself` : "Waiting to send"}
+                  {held
+                    ? tr(locale, `${entry.mode} 已过期（已暂停自动重发）`, `Expired ${entry.mode}: not sent by itself`)
+                    : tr(locale, "等待重发", "Waiting to send")}
                 </span>
                 <span className="min-w-0 truncate text-muted-foreground" title={entry.text}>
                   {entry.text.replace(/\s+/g, " ")}
                 </span>
                 {entry.last_error && !held && (
                   <span className="shrink-0 truncate text-faint-foreground" title={entry.last_error}>
-                    tried {entry.attempts}×{durable ? "" : " (kept in this tab only)"}
+                    {tr(
+                      locale,
+                      `已重试 ${entry.attempts} 次${durable ? "" : "（仅保留在当前标签页）"}`,
+                      `tried ${entry.attempts}×${durable ? "" : " (kept in this tab only)"}`,
+                    )}
                   </span>
                 )}
                 <span className="ml-auto flex shrink-0 gap-1">
@@ -343,21 +406,21 @@ export function MasterComposer() {
                       type="button"
                       disabled={!ready}
                       onClick={() => void sendAnyway(entry.key)}
-                      title={`Send this ${entry.mode} now, as if written now`}
+                      title={tr(locale, `按现在的时间立刻重发此 ${entry.mode} 消息`, `Send this ${entry.mode} now, as if written now`)}
                       className="rounded-chip bg-surface px-1.5 py-0.5 text-micro font-medium text-foreground shadow-btn hover:bg-surface-hover disabled:opacity-50"
                     >
-                      Send anyway
+                      {tr(locale, "仍然发送", "Send anyway")}
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={() => void discard(entry.key)}
-                    title="Discard: never send this message"
-                    aria-label="Discard"
+                    title={tr(locale, "丢弃此待发送消息", "Discard: never send this message")}
+                    aria-label={tr(locale, "丢弃", "Discard")}
                     className="inline-flex items-center gap-0.5 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground"
                   >
                     <Trash2 size={11} aria-hidden="true" />
-                    Discard
+                    {tr(locale, "丢弃", "Discard")}
                   </button>
                 </span>
               </li>
@@ -376,7 +439,9 @@ export function MasterComposer() {
               ) : (
                 <CircleAlert size={12} className="shrink-0 self-center" />
               )}
-              <span className="shrink-0 font-medium">{row.state === "sent" ? "Sent" : "Not sent"}</span>
+              <span className="shrink-0 font-medium">
+                {row.state === "sent" ? tr(locale, "已发送", "Sent") : tr(locale, "未送达", "Not sent")}
+              </span>
               <span className="min-w-0 truncate text-muted-foreground" title={row.text}>
                 {row.text.replace(/\s+/g, " ")}
               </span>

@@ -17,6 +17,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod d6_ops;
+
+pub(crate) use d6_ops::{USAGE, command, ensure_store_gc_fence_bound};
+
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 

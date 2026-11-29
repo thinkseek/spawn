@@ -1,10 +1,9 @@
 //! Shared workspace policy constants, locking, oversized-file tracking,
-//! conflict-marker detection, and trailer rules shared across workspace stores
-//! (`D6Workspace`, `GitWorkspace`).
+//! conflict-marker detection, and trailer rules for [`crate::D6Workspace`].
 //!
-//! Keeping these pure-Rust / descriptor-safe rules outside `crate::git` lets
-//! D6 CAS workspaces enforce identical boundaries without pulling any Git
-//! subprocess adapter dependency into `d6_workspace`.
+//! Pure-Rust / descriptor-safe rules shared between CAS Merkle layer
+//! operations and workspace lifecycle management without any Git subprocess
+//! coupling.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -24,7 +23,7 @@ use crate::tree_path::TreePath;
 /// checkpoints, its mailbox), never the project's. No checkpoint adds one,
 /// whatever the project's `.gitignore` says; the rest of `.claude/` (the
 /// settings, agents and commands a project commits) is committed as usual
-/// (`GitWorkspace::track_runtime_files`, docs/storage.md).
+/// (`docs/storage.md`).
 ///
 /// An entry that ends in `/` is a directory; any other is a file, or a
 /// directory, and everything under it. Claude Code is the only engine
@@ -51,8 +50,7 @@ pub const ENGINE_RUNTIME_FILES: [&str; 11] = [
 /// Where main's version of each file that conflicts with the branch in a
 /// way markers cannot show is copied, relative to the workspace (under
 /// `.spawn/`, never committed), for a worker that cannot run git. Every
-/// mount puts the copies back while the conflict is open
-/// (`GitWorkspace::restore_main_copies`).
+/// mount puts the copies back while the conflict is open.
 pub const MAIN_COPIES: &str = ".spawn/main";
 
 /// Where a set-aside moves a file over the cap that was in the way of a
@@ -62,7 +60,7 @@ pub const MAIN_COPIES: &str = ".spawn/main";
 pub const SET_ASIDE_FILES: &str = ".spawn/set-aside";
 
 /// The refusal code of a set-aside whose `ready` said the agent is not idle
-/// (`GitWorkspace::set_aside_when`): nothing was written, and the caller
+/// (`D6Workspace::set_aside_when`): nothing was written, and the caller
 /// asks again later.
 pub const SET_ASIDE_WAITS: &str = "SetAsideWaits";
 

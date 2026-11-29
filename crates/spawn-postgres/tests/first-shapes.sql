@@ -1,7 +1,7 @@
 -- The first shape of every table the schema has made, each as the commit
 -- that introduced it created it: spawn_events, spawn_commands and
--- spawn_grants (2d1eddb), spawn_session_state (0a7c637), the retired RSI
--- controller's rsi_* (ed108b4), and mission_* (a26b913), with the checks
+-- spawn_grants (2d1eddb), spawn_session_state (0a7c637), and mission_*
+-- (a26b913), with the checks
 -- they had then (mission_tasks' states before landing); and, at the end,
 -- the functions whose signatures the schema has since dropped. A database
 -- from any of those installs has at least these; tests/upgrade.rs migrates
@@ -55,38 +55,6 @@ create table spawn_session_state (
     observation_seq      bigint,
     observation_event_id bigint,
     observation_at_ms    bigint
-);
-
-create table rsi_state (
-    id                   integer primary key check (id = 1),
-    baseline_commit      text   not null,
-    iteration            integer not null default 0,
-    consecutive_rejected integer not null default 0
-);
-
-create table rsi_iterations (
-    iteration     integer primary key,
-    task_id       integer not null,
-    phase         text    not null,
-    agent_id      text    not null,
-    session_id    text    not null,
-    command_id    bigint,
-    patch         text,
-    candidate     text,
-    note          text,
-    updated_at_ms bigint  not null
-);
-
-create table rsi_attempts (
-    task_id       integer not null,
-    attempt       integer not null,
-    iteration     integer not null,
-    diff          text,
-    gate_log      text,
-    classifier    text,
-    accept_ok     boolean,
-    created_at_ms bigint  not null,
-    primary key (task_id, attempt)
 );
 
 create table mission_missions (

@@ -736,29 +736,37 @@ impl<L: RefLedger> D6Workspace<L> {
             .map(|(main, files)| (main, shown_paths(&files)))
     }
 
-    /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
-    pub fn resolve_snapshot(&self, rev: &str) -> Result<LedgerSnapshot, WorkspaceError> {
+    /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`],
+    /// returning `Ok(None)` solely when the commit/ref is absent from `RefLedger` and propagating real ledger errors.
+    pub fn try_resolve_snapshot(
+        &self,
+        rev: &str,
+    ) -> Result<Option<LedgerSnapshot>, WorkspaceError> {
         if let Ok(oid) = GitOid::parse_hex(rev) {
-            return self
-                .ledger
-                .get_snapshot_by_oid(&oid)
-                .map_err(map_store_err)?
-                .ok_or_else(|| {
-                    WorkspaceError::Unavailable(format!("commit {rev} missing from D6 RefLedger"))
-                });
+            return self.ledger.get_snapshot_by_oid(&oid).map_err(map_store_err);
         }
         let branch = rev.strip_prefix("refs/heads/").unwrap_or(rev);
         if let Some(snap) = self.branch_snapshot(branch)? {
-            return Ok(snap);
+            return Ok(Some(snap));
         }
         if branch != rev
             && let Some(snap) = self.branch_snapshot(rev)?
         {
-            return Ok(snap);
+            return Ok(Some(snap));
         }
-        Err(WorkspaceError::Unavailable(format!(
-            "ref {rev} missing from D6 RefLedger"
-        )))
+        Ok(None)
+    }
+
+    /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
+    pub fn resolve_snapshot(&self, rev: &str) -> Result<LedgerSnapshot, WorkspaceError> {
+        self.try_resolve_snapshot(rev)?.ok_or_else(|| {
+            let what = if GitOid::parse_hex(rev).is_ok() {
+                "commit"
+            } else {
+                "ref"
+            };
+            WorkspaceError::Unavailable(format!("{what} {rev} missing from D6 RefLedger"))
+        })
     }
 
     /// The files `commit` changes against `base` that hold a whole conflict
@@ -1611,7 +1619,7 @@ impl<L: RefLedger> D6Workspace<L> {
             )?
         } else {
             self.store
-                .scan_workspace_tree(directory, &policy)
+                .scan_workspace_tree_with_pending(directory, &policy, pending_main_tree.as_ref())
                 .map_err(map_store_err)?
         };
 
@@ -1641,12 +1649,20 @@ impl<L: RefLedger> D6Workspace<L> {
         if !simulate_unfiltered {
             let skip_leak_check = mutations.is_empty()
                 && resolved_merge_main.is_none()
+                && pending_main_tree.is_none()
                 && self.is_verified_clean(&next_tree, main_tree.as_ref());
             if !skip_leak_check {
                 self.store
-                    .verify_no_ignored_untracked_leaks(directory, &next_tree, &policy)
+                    .verify_no_ignored_untracked_leaks_with_pending(
+                        directory,
+                        &next_tree,
+                        &policy,
+                        pending_main_tree.as_ref(),
+                    )
                     .map_err(map_store_err)?;
-                self.mark_verified_clean(&next_tree, main_tree.as_ref());
+                if pending_main_tree.is_none() {
+                    self.mark_verified_clean(&next_tree, main_tree.as_ref());
+                }
             }
         }
 

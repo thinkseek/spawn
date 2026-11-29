@@ -67,7 +67,6 @@ use spawn_core::port::{BaseMerge, Commit, EventLog, MERGE_WAITS, WorkspaceError,
 use spawn_postgres::PostgresStore;
 
 use crate::dispatch::Facts;
-use crate::push::Pushed;
 use crate::sources;
 
 /// Where main's version of a file that conflicts without markers is copied,
@@ -277,29 +276,17 @@ pub(crate) fn merge_main_with_settings(
     let Some(workspace) = mounted_for_settings(Some(settings), root, agent) else {
         return Merge::NotMounted;
     };
-    let is_d6 = settings.is_d6();
-    let mirror = if is_d6 {
-        match sources::mirror_path(root, Some(&source)) {
-            Ok(mirror) => mirror,
-            Err(error) => return Merge::Failed(error.to_string()),
-        }
-    } else {
-        match sources::ensure_mirror(root, Some(&source)) {
-            Ok(mirror) => mirror,
-            Err(error) => return Merge::Failed(error.to_string()),
-        }
+    let mirror = match sources::mirror_path(root, Some(&source)) {
+        Ok(mirror) => mirror,
+        Err(error) => return Merge::Failed(error.to_string()),
     };
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
     let project = workspaces.project().to_string();
     // A merge whose record failed (here, or the Bridge's at a start) is
     // recorded from the branch now; one already recorded is a no-op.
-    let earlier = if is_d6 {
-        workspaces
-            .d6_head_clean_merge(agent)
-            .map(|(commit, files)| Merge::Merged { commit, files })
-    } else {
-        head_merge(&mirror, agent)
-    };
+    let earlier = workspaces
+        .d6_head_clean_merge(agent)
+        .map(|(commit, files)| Merge::Merged { commit, files });
     if let Some(earlier) = &earlier
         && let Err(error) = record(store, &project, agent, session, "-", earlier)
     {
@@ -320,9 +307,6 @@ pub(crate) fn merge_main_with_settings(
     // Recorded before the push: the published head has its record.
     if let Err(error) = record(store, &project, agent, session, &head, &merge) {
         eprintln!("merge main into {agent}: record (retried at its next merge): {error}");
-    }
-    if !is_d6 && (matches!(merge, Merge::Merged { .. }) || earlier.is_some()) {
-        publish_merge(&mirror, &source, agent, &head);
     }
     merge
 }
@@ -384,51 +368,22 @@ pub(crate) fn fork_from_prior_with_settings(
         Ok(_) => return Ok(Fork::NoSource),
         Err(failure) => return Err(error("its mission source", &failure)),
     };
-    let is_d6 = settings.is_d6();
-    let mirror = if is_d6 {
-        sources::mirror_path(root, Some(&source)).map_err(|e| error("mirror", &e))?
-    } else {
-        sources::ensure_mirror(root, Some(&source)).map_err(|e| error("mirror", &e))?
-    };
+    let mirror = sources::mirror_path(root, Some(&source)).map_err(|e| error("mirror", &e))?;
     let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
-    if is_d6 {
-        if !workspaces
-            .d6_prior_has_work(agent, &prior.commit)
-            .map_err(|e| error("its base with main", &e))?
-        {
-            return Ok(Fork::NoWork);
-        }
-    } else {
-        // The work is what the commit changed since its base with main: none
-        // (a checkpoint main already holds) is no work to continue.
-        sources::refresh(&mirror, &source).map_err(|e| error("refresh main", &e))?;
-        let path = mirror.to_string_lossy();
-        // No history from before a rewrite becomes the branch (objective 177).
-        if let Some(reason) = crate::rewrite_guard::why_old(store, &path, &prior.commit)
+    let routed = workspaces
+        .routed_store(agent)
+        .map_err(|e| error("workspace store", &e))?;
+    if let Some(reason) =
+        crate::rewrite_guard::why_old_d6(store, routed.d6_workspace(), &prior.commit)
             .map_err(|e| error("the commit map", &e))?
-        {
-            return Ok(Fork::Refused(reason));
-        }
-        let base = sources::git(&[
-            "--git-dir",
-            &path,
-            "merge-base",
-            "refs/heads/main",
-            &prior.commit,
-        ])
-        .map_err(|e| error("its base with main", &e))?;
-        let changed = sources::git(&[
-            "--git-dir",
-            &path,
-            "diff",
-            "--name-only",
-            &base,
-            &prior.commit,
-        ])
-        .map_err(|e| error("its changes", &e))?;
-        if changed.trim().is_empty() {
-            return Ok(Fork::NoWork);
-        }
+    {
+        return Ok(Fork::Refused(reason));
+    }
+    if !workspaces
+        .d6_prior_has_work(agent, &prior.commit)
+        .map_err(|e| error("its base with main", &e))?
+    {
+        return Ok(Fork::NoWork);
     }
     let project = workspaces.project().to_string();
     let branch = BranchName::new(agent).map_err(|e| error("branch", &e))?;
@@ -460,12 +415,6 @@ pub(crate) fn fork_from_prior_with_settings(
         .map_or_else(|| "-".to_string(), |commit| commit.as_str().to_string());
     record(store, &project, agent, session, &head, &merge)
         .map_err(|e| error("record the merge", &e))?;
-    if !is_d6
-        && let Some(Pushed::Failed(why) | Pushed::Rejected(why)) =
-            sources::publish(&mirror, &source, agent)
-    {
-        eprintln!("fork {agent}: the push of {head} failed; it stays queued and is retried: {why}");
-    }
     Ok(Fork::Forked(merge))
 }
 
@@ -608,26 +557,11 @@ pub(crate) fn fork_note(prior: &PriorWork, merge: &Merge) -> String {
     format!("{opening} {merged}")
 }
 
-/// Push the merge commit `head` of `agent`'s branch now, and say so when it
-/// did not reach the source: a failed push stays queued and is retried
-/// ([`sources::publish`]).
-fn publish_merge(mirror: &Path, source: &str, agent: &str, head: &str) {
-    match sources::publish(mirror, source, agent) {
-        None | Some(Pushed::Done) => {}
-        Some(Pushed::Failed(why)) => eprintln!(
-            "merge main into {agent}: the push of {head} failed; it stays queued and is \
-             retried: {why}"
-        ),
-        Some(Pushed::Rejected(why)) => {
-            eprintln!("merge main into {agent}: the source refused {head}: {why}");
-        }
-    }
-}
-
 /// The head of `agent`'s branch in `mirror` as a clean merge of main, when it
 /// is one (two parents, made by [`WorkspaceStore::merge_base`] or the
 /// Bridge's start merge: "spawn: merge main …"): the commit and the files it
 /// changed against the branch's own parent.
+#[cfg(test)]
 pub(crate) fn head_merge(mirror: &Path, agent: &str) -> Option<Merge> {
     let path = mirror.to_string_lossy();
     let shown = sources::git(&[
@@ -868,9 +802,11 @@ mod tests {
     use crate::sources::{ensure_mirror, fetch_pushed_into, test_git as git};
     use spawn_core::id::{BranchName, WorkspaceId};
     use spawn_core::port::{Commit, WorkspaceStore};
-    use spawn_host::GitWorkspace;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    type TestD6Store = spawn_host::d6_workspace::D6Workspace<spawn_host::workspace::DynRefLedger>;
 
     /// Audit #22: a conflict judged while the workspace is not mounted is
     /// not left to a person: once mounted, the next report's `conflict`
@@ -900,10 +836,102 @@ mod tests {
         .expect("commit");
     }
 
-    /// A bare source with README.md and notes.txt on main, this host's
-    /// mirror of it under the workspace root, and the store over the
-    /// mirror: `(base, source, root, mirror, store)`.
-    fn world(tag: &str) -> (PathBuf, String, PathBuf, PathBuf, GitWorkspace) {
+    fn materialize_tree_dir(
+        cas: &spawn_host::CasMerkleStore,
+        tree: &spawn_cas::Digest,
+        dir: &Path,
+    ) {
+        std::fs::create_dir_all(dir).expect("mkdir stage");
+        let flat = cas.flatten_tree(tree).expect("flatten_tree");
+        for (rel_bytes, entry) in flat {
+            let rel = std::str::from_utf8(&rel_bytes).expect("utf8 path");
+            let dest = dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir parent");
+            }
+            if let Some(blob_digest) = entry.digest() {
+                let bytes = cas.cas().read_blob(&blob_digest).expect("read blob");
+                std::fs::write(&dest, bytes).expect("write stage file");
+            }
+        }
+    }
+
+    fn stage_tree_dir(cas: &spawn_host::CasMerkleStore, dir: &Path) -> spawn_cas::Digest {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            let name_bytes = entry.file_name().as_encoded_bytes().to_vec();
+            let path = entry.path();
+            if entry.metadata().expect("meta").is_dir() {
+                let sub = stage_tree_dir(cas, &path);
+                entries.push(spawn_cas::TreeEntry::dir(name_bytes, &sub));
+            } else {
+                let bytes = std::fs::read(&path).expect("read blob");
+                let (digest, size) = cas.put_bytes_blob(&bytes).expect("put blob");
+                entries.push(spawn_cas::TreeEntry::file(name_bytes, &digest, size));
+            }
+        }
+        cas.put_tree_cached(&spawn_cas::Tree::from_entries(entries).expect("tree"))
+            .expect("put tree")
+    }
+
+    fn seed_main_snapshot(store: &TestD6Store) {
+        let cas = store.store();
+        let (b1, s1) = cas
+            .put_bytes_blob(b"one\ntwo\nthree\n")
+            .expect("blob readme");
+        let (b2, s2) = cas.put_bytes_blob(b"notes\n").expect("blob notes");
+        let tree = cas
+            .put_tree_cached(
+                &spawn_cas::Tree::from_entries(vec![
+                    spawn_cas::TreeEntry::file(b"README.md".to_vec(), &b1, s1),
+                    spawn_cas::TreeEntry::file(b"notes.txt".to_vec(), &b2, s2),
+                ])
+                .expect("tree"),
+            )
+            .expect("put tree");
+        let body =
+            spawn_host::format_commit_body("t <t@t> 1000 +0000", "t <t@t> 1000 +0000", "base\n");
+        let snap = spawn_cas::Snapshot {
+            tree,
+            parents: Vec::new(),
+            commit_body: body,
+        };
+        let snap_id = cas.cas().put_merkle_snapshot(&snap).expect("put snap");
+        store
+            .land_main_snapshot(None, &snap_id, None, "seed main")
+            .expect("land main");
+    }
+
+    /// A D6 workspace store with README.md and notes.txt on main:
+    /// `(base, source, root, mirror, store)`.
+    fn world(db: Option<&Db>, tag: &str) -> (PathBuf, String, PathBuf, PathBuf, Arc<TestD6Store>) {
+        let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let source = base.join("source.git").to_string_lossy().into_owned();
+        let root = base.join("host");
+        spawn_host::claim_root(&root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
+        let mirror = crate::sources::mirror_path(&root, Some(&source)).expect("mirror");
+        let cas = Arc::new(spawn_host::CasMerkleStore::open(root.join(".d6/cas")).expect("cas"));
+        let ledger: spawn_host::workspace::DynRefLedger = match db {
+            Some(db) => Arc::new(crate::sources::PostgresRefLedger::new(db.store.clone())),
+            None => Arc::new(spawn_host::InMemoryRefLedger::default()),
+        };
+        let store = Arc::new(spawn_host::d6_workspace::D6Workspace::<
+            spawn_host::workspace::DynRefLedger,
+        >::new(
+            mirror.to_string_lossy().into_owned(),
+            &root,
+            cas,
+            Arc::new(ledger),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ));
+        seed_main_snapshot(&store);
+        (base, source, root, mirror, store)
+    }
+
+    fn world_git_push(tag: &str) -> (PathBuf, String, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("spawn-merge-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let seed = base.join("seed");
@@ -922,33 +950,150 @@ mod tests {
         git(&["clone", "-q", "--bare", &seed.to_string_lossy(), &source]).expect("source");
         let root = base.join("host");
         let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
-        let store = GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
-        (base, source, root, mirror, store)
+        (base, source, root, mirror)
     }
 
-    /// Main moves on the source by `change`, and the mirror follows; main's
-    /// new commit.
-    fn main_moves(base: &Path, source: &str, mirror: &Path, change: impl Fn(&Path)) -> String {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let clone = base.join(format!("clone-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-        let clone_path = clone.to_string_lossy().to_string();
-        git(&["clone", "-q", source, &clone_path]).expect("clone");
-        change(&clone);
-        commit_in(&clone, "main moves");
-        git(&["-C", &clone_path, "push", "-q", "origin", "main"]).expect("push main");
-        crate::sources::refresh(mirror, source).expect("refresh");
-        git(&[
+    fn commit_git_branch(mirror: &Path, agent: &str, work: impl Fn(&Path)) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mirror_s = mirror.to_string_lossy().to_string();
+        let stage = mirror
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("git-stage-{agent}-{n}"));
+        let _ = std::fs::remove_dir_all(&stage);
+        let stage_s = stage.to_string_lossy().to_string();
+        let branch_ref = format!("refs/heads/{agent}");
+        let exists = git(&[
             "--git-dir",
-            &mirror.to_string_lossy(),
+            &mirror_s,
             "rev-parse",
-            "refs/heads/main",
+            "--verify",
+            "--quiet",
+            &branch_ref,
         ])
-        .expect("main")
+        .is_ok();
+        let checkout_ref = if exists {
+            format!("refs/remotes/origin/{agent}")
+        } else {
+            "refs/remotes/origin/main".to_string()
+        };
+        git(&["clone", "-q", &mirror_s, &stage_s]).expect("clone");
+        git(&["-C", &stage_s, "checkout", "-q", "-B", agent, &checkout_ref]).expect("checkout");
+        work(&stage);
+        commit_in(&stage, "work");
+        let oid = git(&["-C", &stage_s, "rev-parse", "HEAD"]).expect("oid");
+        git(&[
+            "-C",
+            &stage_s,
+            "push",
+            "-q",
+            &mirror_s,
+            &format!("HEAD:refs/heads/{agent}"),
+        ])
+        .expect("push");
+        let _ = std::fs::remove_dir_all(&stage);
+        oid
+    }
+
+    fn setup_accepted_land_task(
+        store: &spawn_postgres::PostgresStore,
+        base_oid: &str,
+        candidate_oid: &str,
+        tag: i64,
+    ) -> i64 {
+        let mission = store
+            .mission_add(
+                &format!("D6 main moves {tag}"),
+                &serde_json::json!([format!("/tmp/main-moves-{tag}.git")]),
+                "human",
+            )
+            .expect("add landing mission");
+        store
+            .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+            .expect("configure landing mission");
+        let task = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                &format!("w_land_{tag}"),
+                "land work",
+                "default",
+            )
+            .expect("assign landing task");
+        store.task_delivered(task, 1).expect("delivered");
+        assert!(store.task_reported(task, "done").expect("reported"));
+        store
+            .integrator_record(&serde_json::json!({
+                "type": "task.gated",
+                "id": task,
+                "revision": 0,
+                "verdict": "accepted",
+                "base": base_oid,
+                "candidate": candidate_oid,
+            }))
+            .expect("accepted verdict");
+        task
+    }
+
+    /// Main moves on the D6 store by `change`; main's new commit OID.
+    fn main_moves(
+        db: Option<&Db>,
+        base: &Path,
+        store: &TestD6Store,
+        change: impl Fn(&Path),
+    ) -> String {
+        static NEXT_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(2_000);
+        let at_ms = NEXT_AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let prev = store.main_snapshot().expect("main").expect("main exists");
+        let stage = base.join(format!("main-stage-{at_ms}"));
+        let _ = std::fs::remove_dir_all(&stage);
+        materialize_tree_dir(store.store(), &prev.tree, &stage);
+        change(&stage);
+        let next_tree = stage_tree_dir(store.store(), &stage);
+        let _ = std::fs::remove_dir_all(&stage);
+        let author = format!("t <t@t> {} +0000", at_ms / 1000);
+        let body = spawn_host::format_commit_body(&author, &author, "main moves\n");
+        let parents = [prev.id.clone()];
+        let snap = spawn_cas::Snapshot {
+            tree: next_tree.clone(),
+            parents: parents.to_vec(),
+            commit_body: body,
+        };
+        let cas = store.store();
+        let snap_id = cas.cas().put_merkle_snapshot(&snap).expect("put snap");
+        let git_oid = cas
+            .project_snapshot_oid(&snap, &[prev.git_oid])
+            .expect("project oid");
+        cas.cas().sync_store().expect("sync store");
+        store
+            .ledger()
+            .record_snapshot(
+                &snap_id,
+                &git_oid,
+                &next_tree,
+                &parents,
+                store.project_name(),
+                at_ms,
+            )
+            .expect("record snapshot");
+        let task_id = match db {
+            Some(db) => setup_accepted_land_task(
+                &db.store,
+                &prev.git_oid.to_hex(),
+                &git_oid.to_hex(),
+                at_ms,
+            ),
+            None => at_ms,
+        };
+        store
+            .land_main_snapshot(Some(&prev.id), &snap_id, Some(task_id), "main moves")
+            .expect("land main");
+        git_oid.to_hex()
     }
 
     /// `agent`'s branch with one checkpoint by `work`, mounted.
-    fn agent_with_work(store: &GitWorkspace, agent: &str, work: impl Fn(&Path)) -> WorkspaceId {
+    fn agent_with_work(store: &TestD6Store, agent: &str, work: impl Fn(&Path)) -> WorkspaceId {
         let branch = BranchName::new(agent).expect("valid branch");
         store.ensure_branch(&branch, None).expect("branch");
         let workspace = store.mount(&branch).expect("mount");
@@ -960,14 +1105,34 @@ mod tests {
         workspace
     }
 
-    fn head(mirror: &Path, agent: &str) -> String {
-        git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "rev-parse",
-            &format!("refs/heads/{agent}"),
-        ])
-        .expect("head")
+    fn head(store: &TestD6Store, agent: &str) -> String {
+        if agent == "main" {
+            return store
+                .main_snapshot()
+                .expect("main")
+                .expect("main present")
+                .git_oid
+                .to_hex();
+        }
+        let branch = BranchName::new(agent).expect("branch");
+        store
+            .branch_head(&branch)
+            .expect("head")
+            .expect("present")
+            .as_str()
+            .to_string()
+    }
+
+    fn branch_exists(store: &TestD6Store, agent: &str) -> bool {
+        let branch = BranchName::new(agent).expect("branch");
+        store
+            .branch_snapshot(branch.as_str())
+            .expect("snap")
+            .is_some()
+    }
+
+    fn snapshot_tree(store: &TestD6Store, commit: &str) -> spawn_cas::Digest {
+        store.resolve_snapshot(commit).expect("resolve").tree
     }
 
     /// Facts of a live worker idle at its prompt: its turn stopped, judged
@@ -1053,23 +1218,23 @@ mod tests {
     /// idle, the same call merges.
     #[test]
     fn a_merge_found_busy_changes_nothing_and_says_when_main_comes() {
-        let (base, source, root, mirror, store) = world("busy");
+        let (base, _source, root, mirror, store) = world(None, "busy");
         let agent = "agent_busy";
         agent_with_work(&store, agent, |directory| {
             std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
         });
-        let before = head(&mirror, agent);
-        let main = main_moves(&base, &source, &mirror, |clone| {
+        let before = head(&store, agent);
+        let main = main_moves(None, &base, &store, |clone| {
             std::fs::write(clone.join("added.txt"), "from main\n").expect("write");
         });
-        let merge = into_workspace_when(&store, &mirror, &root, agent, &|| {
+        let merge = into_workspace_when(&*store, &mirror, &root, agent, &|| {
             Err("its worker is not idle at its prompt (a turn may be running)".to_string())
         });
         let Merge::Busy(why) = &merge else {
             panic!("the merge waits: {merge:?}");
         };
         assert!(why.contains("not idle"), "{why}");
-        assert_eq!(head(&mirror, agent), before, "no merge commit");
+        assert_eq!(head(&store, agent), before, "no merge commit");
         assert!(!root.join(agent).join("added.txt").exists());
         let note = conflict_note(&main, &merge);
         assert!(
@@ -1082,7 +1247,7 @@ mod tests {
 
         // Idle now: the merge happens.
         assert!(matches!(
-            into_workspace_when(&store, &mirror, &root, agent, &|| Ok(())),
+            into_workspace_when(&*store, &mirror, &root, agent, &|| Ok(())),
             Merge::Merged { .. }
         ));
         assert!(root.join(agent).join("added.txt").exists());
@@ -1096,18 +1261,16 @@ mod tests {
     /// leave the task `stale` forever.
     #[test]
     fn a_merge_whose_push_fails_once_reaches_the_source_on_the_retry() {
-        let (base, source, root, mirror, store) = world("push-fails");
+        let (base, source, _root, mirror) = world_git_push("push-fails");
         let agent = "agent_push";
-        agent_with_work(&store, agent, |directory| {
+        let commit = commit_git_branch(&mirror, agent, |directory| {
             std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
         });
         assert_eq!(push_branch(&mirror, &source, agent), Pushed::Done);
-        main_moves(&base, &source, &mirror, |clone| {
-            std::fs::write(clone.join("added.txt"), "from main\n").expect("write");
+        let commit2 = commit_git_branch(&mirror, agent, |directory| {
+            std::fs::write(directory.join("added.txt"), "from main\n").expect("write");
         });
-        let Merge::Merged { commit, .. } = into_workspace(&store, &mirror, &root, agent) else {
-            panic!("a clean merge");
-        };
+        assert_ne!(commit2, commit);
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let once = std::sync::Arc::clone(&failed);
         let pusher = Pusher::with(
@@ -1130,12 +1293,12 @@ mod tests {
         let mut published = None;
         while Instant::now() < deadline {
             published = fetch_pushed_into(&mirror, &source, agent, &landing).expect("fetch");
-            if published.as_deref() == Some(commit.as_str()) {
+            if published.as_deref() == Some(commit2.as_str()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(published, Some(commit), "the retry published the merge");
+        assert_eq!(published, Some(commit2), "the retry published the merge");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1144,12 +1307,11 @@ mod tests {
     /// check; a head past the record is not.
     #[test]
     fn a_recorded_checkpoint_the_source_lacks_is_pushed_again() {
-        let (base, source, _root, mirror, store) = world("push-again");
+        let (base, source, _root, mirror) = world_git_push("push-again");
         let agent = "agent_again";
-        agent_with_work(&store, agent, |directory| {
+        let recorded = commit_git_branch(&mirror, agent, |directory| {
             std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
         });
-        let recorded = head(&mirror, agent);
         let landing = format!("refs/spawn-integrate/{agent}");
         assert_eq!(
             fetch_pushed_into(&mirror, &source, agent, &landing).expect("fetch"),
@@ -1177,15 +1339,15 @@ mod tests {
     /// (the Bridge's order: a clean-only merge, then the mount).
     #[test]
     fn the_unmarked_note_holds_after_a_resume_remounts_the_workspace() {
-        let (base, source, root, mirror, store) = world("unmarked-resume");
+        let (base, _source, root, mirror, store) = world(None, "unmarked-resume");
         let agent = "agent_unmarked";
         let workspace = agent_with_work(&store, agent, |directory| {
             std::fs::remove_file(directory.join("notes.txt")).expect("delete");
         });
-        let main = main_moves(&base, &source, &mirror, |clone| {
+        let main = main_moves(None, &base, &store, |clone| {
             std::fs::write(clone.join("notes.txt"), "notes, revised\n").expect("write");
         });
-        let merge = into_workspace(&store, &mirror, &root, agent);
+        let merge = into_workspace(&*store, &mirror, &root, agent);
         assert_eq!(
             merge,
             Merge::Unmarked {
@@ -1280,8 +1442,7 @@ mod tests {
     #[allow(clippy::type_complexity)]
     fn reassigned(
         db: &Db,
-        store: &GitWorkspace,
-        mirror: &Path,
+        store: &TestD6Store,
         source: &str,
         work: impl Fn(&Path),
     ) -> ((i64, String, String), (i64, String, String), i64) {
@@ -1340,7 +1501,7 @@ mod tests {
                     artifact: ArtifactRef {
                         project: "missions".to_string(),
                         branch: BranchName::new(first.1.clone()).expect("branch"),
-                        commit: CommitId::new(head(mirror, &first.1)).expect("commit"),
+                        commit: CommitId::new(head(store, &first.1)).expect("commit"),
                     },
                     files: vec!["work".to_string()],
                 },
@@ -1380,14 +1541,14 @@ mod tests {
         prompt
     }
 
-    fn show(mirror: &Path, commit: &str, file: &str) -> Option<String> {
-        git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "show",
-            &format!("{commit}:{file}"),
-        ])
-        .ok()
+    fn show(store: &TestD6Store, commit: &str, file: &str) -> Option<String> {
+        let snap = store.resolve_snapshot(commit).ok()?;
+        let flat = store.store().flatten_tree(&snap.tree).ok()?;
+        let entry = flat.get(file.as_bytes())?;
+        let digest = entry.digest()?;
+        let bytes = store.store().cas().read_blob(&digest).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        Some(text.trim_end_matches('\n').to_string())
     }
 
     /// The prior-work fork: a re-assigned objective's ephemeral task starts
@@ -1398,12 +1559,12 @@ mod tests {
     #[test]
     fn a_reassigned_task_starts_from_the_work_its_predecessor_left() {
         let db = Db::new("prior_fork");
-        let (base, source, root, mirror, store) = world("prior-fork");
-        let (first, second, mission) = reassigned(&db, &store, &mirror, &source, |directory| {
+        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork");
+        let (first, second, mission) = reassigned(&db, &store, &source, |directory| {
             std::fs::write(directory.join("work.txt"), "half of it\n").expect("write");
         });
-        let checkpoint = head(&mirror, &first.1);
-        main_moves(&base, &source, &mirror, |clone| {
+        let checkpoint = head(&store, &first.1);
+        main_moves(Some(&db), &base, &store, |clone| {
             std::fs::write(clone.join("added.txt"), "from main\n").expect("write");
         });
         let mut order = start(&second);
@@ -1414,13 +1575,13 @@ mod tests {
             line.contains(&format!("task #{}'s work {checkpoint}", first.0)),
             "{line}"
         );
-        let forked = head(&mirror, &second.1);
+        let forked = head(&store, &second.1);
         assert_eq!(
-            show(&mirror, &forked, "work.txt").as_deref(),
+            show(&store, &forked, "work.txt").as_deref(),
             Some("half of it")
         );
         assert_eq!(
-            show(&mirror, &forked, "added.txt").as_deref(),
+            show(&store, &forked, "added.txt").as_deref(),
             Some("from main")
         );
         assert_eq!(
@@ -1468,15 +1629,7 @@ mod tests {
         );
         assert_eq!(prompt(&order), "the task");
         assert!(
-            git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{agent}"),
-            ])
-            .is_err(),
+            !branch_exists(&store, &agent),
             "its branch forks from main at the Start"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -1489,11 +1642,11 @@ mod tests {
     #[test]
     fn a_reassigned_task_gets_main_with_its_conflicts_marked() {
         let db = Db::new("prior_fork_conflict");
-        let (base, source, root, mirror, store) = world("prior-fork-conflict");
-        let (first, second, _) = reassigned(&db, &store, &mirror, &source, |directory| {
+        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork-conflict");
+        let (first, second, _) = reassigned(&db, &store, &source, |directory| {
             std::fs::write(directory.join("README.md"), "one\ntwo (work)\nthree\n").expect("write");
         });
-        let main = main_moves(&base, &source, &mirror, |clone| {
+        let main = main_moves(Some(&db), &base, &store, |clone| {
             std::fs::write(clone.join("README.md"), "one\ntwo (main)\nthree\n").expect("write");
         });
         let mut order = start(&second);
@@ -1507,8 +1660,8 @@ mod tests {
                 && told.contains("Resolve them first"),
             "{told}"
         );
-        let forked = head(&mirror, &second.1);
-        let readme = show(&mirror, &forked, "README.md").expect("README.md");
+        let forked = head(&store, &second.1);
+        let readme = show(&store, &forked, "README.md").expect("README.md");
         assert!(
             readme.contains("<<<<<<<") && readme.contains("two (work)"),
             "{readme}"
@@ -1542,19 +1695,16 @@ mod tests {
             store.commit(&workspace, "resolved").expect("commit"),
             Commit::Created(_)
         ));
-        let parents = git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "rev-list",
-            "--parents",
-            "-n",
-            "1",
-            &format!("refs/heads/{}", second.1),
-        ])
-        .expect("parents");
-        assert!(
-            parents.ends_with(&main),
-            "main is the second parent: {parents}"
+        let head_snap = store
+            .branch_snapshot(branch.as_str())
+            .expect("branch snap")
+            .expect("branch exists");
+        let main_snap = store.resolve_snapshot(&main).expect("main snap");
+        assert_eq!(
+            head_snap.parents.last(),
+            Some(&main_snap.id),
+            "main is the second parent: {:?}",
+            head_snap.parents
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1618,7 +1768,7 @@ mod tests {
     fn a_resident_predecessors_work_is_its_checkpoint_before_its_set_aside() {
         use spawn_core::event::CheckpointReason;
         let db = Db::new("prior_fork_resident");
-        let (base, source, root, mirror, store) = world("prior-fork-resident");
+        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork-resident");
         db.store
             .resident_propose("rr", "objectives")
             .expect("propose");
@@ -1644,13 +1794,13 @@ mod tests {
             std::fs::write(directory.join("work.txt"), "the resident's\n").expect("write");
         });
         store.unmount(&workspace).expect("unmount");
-        let work = head(&mirror, &first.1);
+        let work = head(&store, &first.1);
         checkpoint_record(&db, &first, &work, CheckpointReason::ToolCompleted, None);
         db.store
             .integrator_record(&serde_json::json!({"type": "task.cancelled", "id": first.0,
                                                     "yielded": true}))
             .expect("it yields");
-        let main = head(&mirror, "main");
+        let main = head(&store, "main");
         checkpoint_record(
             &db,
             &first,
@@ -1671,7 +1821,7 @@ mod tests {
             .expect("the fork")
             .expect("it forked");
         assert_eq!(
-            show(&mirror, &head(&mirror, &second.1), "work.txt").as_deref(),
+            show(&store, &head(&store, &second.1), "work.txt").as_deref(),
             Some("the resident's")
         );
 
@@ -1687,7 +1837,7 @@ mod tests {
         assert_eq!(
             db.store.objective_fork(fourth.0).expect("fork")["task"],
             third.0,
-            "the query picks it; git finds no work in it"
+            "the query picks it; D6 finds no work in it"
         );
         let mut order = start(&fourth);
         let line = crate::dispatch::fork_before(&db.store, &root, &mut order)
@@ -1705,15 +1855,7 @@ mod tests {
             "the brief's mention of that checkpoint does not send it looking"
         );
         assert!(
-            git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{}", fourth.1),
-            ])
-            .is_err(),
+            !branch_exists(&store, &fourth.1),
             "its branch forks from main at the Start"
         );
         // Objective 177: after a history rewrite, the work by its new commit.
@@ -1744,11 +1886,11 @@ mod tests {
     fn a_commit_from_before_the_rewrite_is_never_written_into_a_ref() {
         use crate::set_aside::{Done, set_aside};
         let db = Db::new("rewrite_writers");
-        let (base, source, root, mirror, store) = world("rewrite-writers");
-        let (first, second, _) = reassigned(&db, &store, &mirror, &source, |directory| {
+        let (base, source, root, _mirror, store) = world(Some(&db), "rewrite-writers");
+        let (first, second, _) = reassigned(&db, &store, &source, |directory| {
             std::fs::write(directory.join("work.txt"), "before the rewrite\n").expect("write");
         });
-        let work = head(&mirror, &first.1);
+        let work = head(&store, &first.1);
         db.store
             .commit_map_load(&[(work.clone(), None)])
             .expect("the map drops it");
@@ -1769,15 +1911,7 @@ mod tests {
             );
         }
         assert!(
-            git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{}", second.1),
-            ])
-            .is_err(),
+            !branch_exists(&store, &second.1),
             "no branch made: it forks from main at the Start"
         );
 
@@ -1803,18 +1937,9 @@ mod tests {
         };
         let done = set_aside(&db.store, &root, &cancelled).expect("set aside");
         assert!(matches!(done, Done::SetAside { .. }), "{done:?}");
-        let tree = |commit: &str| {
-            git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "rev-parse",
-                &format!("{commit}^{{tree}}"),
-            ])
-            .expect("tree")
-        };
         assert_eq!(
-            tree(&head(&mirror, &agent)),
-            tree(&head(&mirror, "main")),
+            snapshot_tree(&store, &head(&store, &agent)),
+            snapshot_tree(&store, &head(&store, "main")),
             "set aside to main's tree, never the dropped start's"
         );
 
@@ -1850,13 +1975,13 @@ mod tests {
     fn a_set_aside_whose_record_failed_is_recorded_by_the_next_pass() {
         use crate::set_aside::{Done, set_aside};
         let db = Db::new("set_aside_retry");
-        let (base, source, root, mirror, store) = world("set-aside-retry");
+        let (base, source, root, _mirror, store) = world(Some(&db), "set-aside-retry");
         let (agent, session) = db.task_on(&source, "set-aside-retry");
         let workspace = agent_with_work(&store, &agent, |directory| {
             std::fs::write(directory.join("work.txt"), "cancelled\n").expect("write");
         });
         store.unmount(&workspace).expect("its execution ended");
-        let work = head(&mirror, &agent);
+        let work = head(&store, &agent);
         let cancelled = |session: &str| crate::deliver::Cancelled {
             id: 7,
             mission_id: 1,
@@ -1892,7 +2017,7 @@ mod tests {
         let error = set_aside(&db.store, &root, &cancelled("session_of_another"))
             .expect_err("the append is refused");
         assert!(error.contains("record the set-aside of task #7"), "{error}");
-        let aside = head(&mirror, &agent);
+        let aside = head(&store, &agent);
         assert_ne!(aside, work, "the branch moved before the record");
         assert!(recorded().is_empty());
 
@@ -1908,7 +2033,7 @@ mod tests {
         // And a pass after that (the dispatcher then reads it back) adds none.
         set_aside(&db.store, &root, &cancelled(&session)).expect("again");
         assert_eq!(recorded(), std::slice::from_ref(&aside));
-        assert_eq!(head(&mirror, &agent), aside, "no second commit");
+        assert_eq!(head(&store, &agent), aside, "no second commit");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1920,8 +2045,8 @@ mod tests {
     fn a_fork_that_keeps_failing_gives_up_and_starts_from_main() {
         use spawn_core::event::CheckpointReason;
         let db = Db::new("prior_fork_wedge");
-        let (base, source, root, mirror, store) = world("prior-fork-wedge");
-        let (first, second, _) = reassigned(&db, &store, &mirror, &source, |directory| {
+        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork-wedge");
+        let (first, second, _) = reassigned(&db, &store, &source, |directory| {
             std::fs::write(directory.join("work.txt"), "half of it\n").expect("write");
         });
         // Its newest checkpoint names a commit no repository holds.
@@ -1990,12 +2115,12 @@ mod tests {
     #[test]
     fn a_reassigned_task_gets_main_copies_for_an_unmarked_conflict() {
         let db = Db::new("prior_fork_unmarked");
-        let (base, source, root, mirror, store) = world("prior-fork-unmarked");
-        let (_, second, _) = reassigned(&db, &store, &mirror, &source, |directory| {
+        let (base, source, root, _mirror, store) = world(Some(&db), "prior-fork-unmarked");
+        let (_, second, _) = reassigned(&db, &store, &source, |directory| {
             std::fs::remove_file(directory.join("README.md")).expect("delete");
             std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
         });
-        main_moves(&base, &source, &mirror, |clone| {
+        main_moves(Some(&db), &base, &store, |clone| {
             std::fs::write(clone.join("README.md"), "one\ntwo (main)\nthree\n").expect("write");
         });
         let mut order = start(&second);
@@ -2026,19 +2151,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Issues #7, #8 and #12 through `merge_main` itself: with an input in
-    /// flight in the worker's session, main is not merged (the workspace and
-    /// the branch stay as they were); with none, every merge is recorded and
-    /// published to the source, the one whose push lost the ref lock on the
-    /// retry, and all of them run on one pusher, with one thread, for the
-    /// source.
+    /// Issue #7 through `merge_main` in pure D6: with an input in flight in
+    /// the worker's session, main is not merged (the workspace and the branch
+    /// stay as they were); with none, every merge is merged and recorded in
+    /// PG/D6.
     #[test]
-    fn merge_main_waits_for_a_busy_worker_and_publishes_every_merge_on_one_pusher() {
+    fn merge_main_waits_for_a_busy_worker_and_records_every_merge() {
         use spawn_core::command::{CommandAction, Submission};
         use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
         use spawn_core::port::CommandQueue;
         let db = Db::new("merge_main");
-        let (base, source, root, mirror, store) = world("merge-main");
+        let (base, source, root, _mirror, store) = world(Some(&db), "merge-main");
         let (busy, busy_session) = db.task_on(&source, "busy");
         let (idle, idle_session) = db.task_on(&source, "idle");
         for agent in [&busy, &idle] {
@@ -2061,50 +2184,22 @@ mod tests {
                 },
             )
             .expect("submit");
-        let landing = |agent: &str| {
-            fetch_pushed_into(
-                &mirror,
-                &source,
-                agent,
-                &format!("refs/spawn-integrate/{agent}"),
-            )
-            .expect("fetch")
-        };
-        let busy_head = head(&mirror, &busy);
-        // The first merge's push loses the source's ref lock to another
-        // push (issue #8): it is retried, and lands.
-        let lock = Path::new(&source).join(format!("refs/heads/spawn/{idle}.lock"));
-        std::fs::create_dir_all(lock.parent().expect("refs")).expect("refs");
-        std::fs::write(&lock, "").expect("lock");
+        let busy_head = head(&store, &busy);
         for round in 0..3 {
-            main_moves(&base, &source, &mirror, |clone| {
+            main_moves(Some(&db), &base, &store, |clone| {
                 std::fs::write(clone.join(format!("main-{round}.txt")), "from main\n")
                     .expect("write");
             });
             let merge = super::merge_main(&db.store, &root, &busy, &busy_session);
             assert!(matches!(merge, Merge::Busy(_)), "{merge:?}");
-            assert_eq!(head(&mirror, &busy), busy_head, "no merge while it is busy");
+            assert_eq!(head(&store, &busy), busy_head, "no merge while it is busy");
             assert!(!root.join(&busy).join(format!("main-{round}.txt")).exists());
 
             let merge = super::merge_main(&db.store, &root, &idle, &idle_session);
             let Merge::Merged { commit, .. } = &merge else {
                 panic!("an idle worker gets main: {merge:?}");
             };
-            if round == 0 {
-                assert_ne!(landing(&idle).as_deref(), Some(commit.as_str()));
-                std::fs::remove_file(&lock).expect("the other push ends");
-                let deadline = Instant::now() + Duration::from_secs(20);
-                while landing(&idle).as_deref() != Some(commit.as_str())
-                    && Instant::now() < deadline
-                {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            assert_eq!(
-                landing(&idle).as_deref(),
-                Some(commit.as_str()),
-                "published (round {round})"
-            );
+            assert_eq!(head(&store, &idle), *commit);
             assert_eq!(
                 db.store
                     .latest_checkpoint(&idle)
@@ -2114,11 +2209,6 @@ mod tests {
                 "recorded"
             );
         }
-        assert_eq!(
-            crate::push::shared(&source).threads(),
-            1,
-            "one pusher thread for the source (it retried the failed push), not one per merge"
-        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2132,13 +2222,13 @@ mod tests {
         use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
         use spawn_core::port::CommandQueue;
         let db = Db::new("delivery_hold");
-        let (base, source, root, mirror, store) = world("delivery-hold");
+        let (base, source, root, _mirror, store) = world(Some(&db), "delivery-hold");
         let (agent, session) = db.task_on(&source, "held");
         agent_with_work(&store, &agent, |directory| {
             std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
         });
-        let before = head(&mirror, &agent);
-        main_moves(&base, &source, &mirror, |clone| {
+        let before = head(&store, &agent);
+        main_moves(Some(&db), &base, &store, |clone| {
             std::fs::write(clone.join("added.txt"), "from main\n").expect("write");
         });
         db.store
@@ -2171,7 +2261,7 @@ mod tests {
             held.contains("waits") && held.contains("in flight"),
             "{held}"
         );
-        assert_eq!(head(&mirror, &agent), before, "nothing merged");
+        assert_eq!(head(&store, &agent), before, "nothing merged");
         assert!(!root.join(&agent).join("added.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -2183,8 +2273,7 @@ mod tests {
     /// head)`.
     fn live_resident(
         db: &Db,
-        store: &GitWorkspace,
-        mirror: &Path,
+        store: &TestD6Store,
         source: &str,
     ) -> (String, String, PathBuf, String) {
         use spawn_core::event::{ENGINE, EventKind, ModelProfile, Source};
@@ -2195,7 +2284,7 @@ mod tests {
         });
         let directory = PathBuf::from(workspace.path());
         std::fs::write(directory.join("wip.txt"), "half done\n").expect("write");
-        let work = head(mirror, &agent);
+        let work = head(store, &agent);
         resident_event(
             db,
             &agent,
@@ -2346,8 +2435,8 @@ mod tests {
     fn a_typed_cancel_notice_waits_and_touches_nothing_while_its_resident_is_busy() {
         use spawn_core::event::{EventKind, Source};
         let db = Db::new("typed_notice_busy");
-        let (base, source, root, mirror, store) = world("typed-notice-busy");
-        let (agent, session, directory, work) = live_resident(&db, &store, &mirror, &source);
+        let (base, source, root, _mirror, store) = world(Some(&db), "typed-notice-busy");
+        let (agent, session, directory, work) = live_resident(&db, &store, &source);
         resident_event(
             &db,
             &agent,
@@ -2374,7 +2463,7 @@ mod tests {
                 order.action,
                 typed_notice(&agent, &session, "cancel-notice-7-0").action
             );
-            assert_eq!(head(&mirror, &agent), work, "the branch as it was");
+            assert_eq!(head(&store, &agent), work, "the branch as it was");
             assert_eq!(
                 std::fs::read_to_string(directory.join("work.txt")).expect("work"),
                 "cancelled\n"
@@ -2401,8 +2490,8 @@ mod tests {
     fn a_typed_cancel_notice_to_an_idle_resident_says_where_the_work_went() {
         use spawn_core::command::CommandAction;
         let db = Db::new("typed_notice_idle");
-        let (base, source, root, mirror, store) = world("typed-notice-idle");
-        let (agent, session, directory, work) = live_resident(&db, &store, &mirror, &source);
+        let (base, source, root, _mirror, store) = world(Some(&db), "typed-notice-idle");
+        let (agent, session, directory, work) = live_resident(&db, &store, &source);
         assert_eq!(super::ready_to_merge(&db.store, &session), Ok(()));
         assert!(live_now(&db, &session), "running, at its prompt");
         let cancelled = cancelled_seven(&agent, &session, None);
@@ -2411,7 +2500,7 @@ mod tests {
             crate::dispatch::set_aside_before(&db.store, Some(&root), &cancelled, 7, &mut order)
                 .expect("idle: set aside")
                 .expect("said");
-        let aside = head(&mirror, &agent);
+        let aside = head(&store, &agent);
         assert_ne!(aside, work, "set aside");
         assert!(line.contains(&aside), "{line}");
         let CommandAction::Input { text, .. } = &order.action else {
@@ -2450,7 +2539,7 @@ mod tests {
             panic!("a resume: {:?}", resume.action);
         };
         assert!(text.contains("Its work was set aside, not lost"), "{text}");
-        assert_eq!(head(&mirror, &agent), aside, "no second set-aside");
+        assert_eq!(head(&store, &agent), aside, "no second set-aside");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2480,7 +2569,7 @@ mod tests {
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         );
         let store = LocalWorkspaceStore::d6("d6-unmarked-proj", &root, opts);
-        let d6 = store.d6_workspace().expect("d6");
+        let d6 = store.d6_workspace();
 
         // Bootstrap main at m1 with notes.txt.
         let (b1, s1) = cas.put_bytes_blob(b"original notes\n").expect("blob");
@@ -2594,7 +2683,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
+            WorkspaceBackend::D6,
             &root,
             &Probes::host(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,

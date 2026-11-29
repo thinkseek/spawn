@@ -1,0 +1,405 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  bindDeviceCookieWithFetch,
+  cookieBindWarning,
+  bindDeviceWithFetch,
+  buildDevicePairingUrl,
+  fetchAuthSessionWithFetch,
+  isDeviceTokenFormat,
+  listDevicesWithFetch,
+  logoutDeviceWithFetch,
+  normalizeAuthSession,
+  renameDeviceWithFetch,
+  revokeDeviceWithFetch,
+  sessionRoleFromAuthSession,
+  suggestDefaultDeviceLabel,
+  type AuthSessionInfo,
+} from "../src/deviceAuth.ts";
+import { takeUrlToken } from "../src/token.ts";
+
+test("isDeviceTokenFormat accepts valid sd1 tokens and rejects malformed ones", () => {
+  assert.equal(isDeviceTokenFormat("sd1.dev_abc123.secretXYZ"), true);
+  assert.equal(isDeviceTokenFormat("  sd1.d1.s1  "), true);
+  assert.equal(isDeviceTokenFormat("spw_master_secret"), false);
+  assert.equal(isDeviceTokenFormat("sd1..secret"), false);
+  assert.equal(isDeviceTokenFormat("sd1.dev."), false);
+  assert.equal(isDeviceTokenFormat("sd1.dev.sec.extra"), false);
+  assert.equal(isDeviceTokenFormat("sd1.dev with space.secret"), false);
+  assert.equal(isDeviceTokenFormat(null), false);
+});
+
+test("suggestDefaultDeviceLabel produces friendly device names", () => {
+  assert.equal(suggestDefaultDeviceLabel("Mozilla/5.0 (iPad; CPU OS 18_0)"), "iPad Browser");
+  assert.equal(suggestDefaultDeviceLabel("Mozilla/5.0 (Android 15; Mobile; rv:130)"), "Android Phone");
+  assert.equal(suggestDefaultDeviceLabel("Mozilla/5.0 (Linux; Android 15; Tablet)"), "Android Tablet");
+  assert.equal(suggestDefaultDeviceLabel("Mozilla/5.0 (Macintosh; Intel Mac OS X)"), "Mac Browser");
+  assert.equal(suggestDefaultDeviceLabel(""), "Browser device");
+});
+
+test("buildDevicePairingUrl builds an encoded root link and strips fragments/old params", () => {
+  // S1: the token is in the fragment, which no request carries to the server.
+  const link = buildDevicePairingUrl("https://spawn.example.com/#/fleet?foo=1", "sd1.dev_1.sec+2/3");
+  assert.equal(link, "https://spawn.example.com/#token=sd1.dev_1.sec%2B2%2F3");
+  assert.equal(new URL(link).search, "");
+  assert.equal(
+    buildDevicePairingUrl("https://spawn.example.com/deep/path?token=old&x=1#/agents/a", "sd1.dev_2.s"),
+    "https://spawn.example.com/#token=sd1.dev_2.s",
+  );
+  assert.throws(() => buildDevicePairingUrl("https://spawn.example.com/", "bad\ntoken"));
+});
+
+test("a pairing link's token is read back from the address and leaves it", () => {
+  const token = "sd1.dev_0123456789abcdef.AbC-_dEf+/=";
+  const taken = takeUrlToken(buildDevicePairingUrl("https://spawn.example.com/#/fleet", token));
+  assert.deepEqual(taken, { token, href: "https://spawn.example.com/" });
+});
+
+test("sessionRoleFromAuthSession maps device_operator, device_viewer, and fallback tokens cleanly", () => {
+  const opSession: AuthSessionInfo = {
+    authenticated: true,
+    principal: "device_operator",
+    role: "operator",
+    can_mutate: true,
+    persistent: true,
+    expires_at_ms: null,
+    cookie_bound: true,
+    device: { id: "dev_1", label: "iPad Pro", role: "operator" },
+  };
+  assert.deepEqual(sessionRoleFromAuthSession(opSession, null, 1_700_000_000_000), {
+    kind: "operator",
+  });
+
+  const viewerSession: AuthSessionInfo = {
+    authenticated: true,
+    principal: "device_viewer",
+    role: "viewer",
+    can_mutate: false,
+    persistent: true,
+    expires_at_ms: null,
+    cookie_bound: true,
+    device: { id: "dev_2", label: "TV", role: "viewer" },
+  };
+  const viewerRole = sessionRoleFromAuthSession(viewerSession, null, 1_700_000_000_000);
+  assert.equal(viewerRole.kind, "viewer");
+  if (viewerRole.kind === "viewer") {
+    assert.ok(viewerRole.expiresAtMs > 1_700_000_000_000);
+    assert.ok(Number.isFinite(new Date(viewerRole.expiresAtMs).getTime()));
+  }
+
+  assert.equal(normalizeAuthSession({ authenticated: true, role: "operator" }), null);
+  assert.deepEqual(sessionRoleFromAuthSession(null, "master-tok"), { kind: "operator" });
+});
+
+test("deviceAuth fetch helpers use expected endpoints, methods, credentials, and parse responses", async () => {
+  const calls: Array<{ url: string; method?: string; credentials?: RequestCredentials; body?: string }> = [];
+  const sampleDevice = {
+    id: "dev_1",
+    label: "MacBook Pro",
+    role: "operator",
+    user_agent: "Mozilla/5.0",
+    created_at_ms: 1000,
+    last_seen_at_ms: 2000,
+    revoked_at_ms: null,
+    is_current: true,
+  };
+
+  const mockFetch = async (url: string, init: RequestInit): Promise<Response> => {
+    calls.push({
+      url,
+      method: init.method,
+      credentials: init.credentials,
+      body: typeof init.body === "string" ? init.body : undefined,
+    });
+    if (url === "/api/auth/session") {
+      return new Response(
+        JSON.stringify({
+          authenticated: true,
+          principal: "device_operator",
+          role: "operator",
+          can_mutate: true,
+          persistent: true,
+          expires_at_ms: null,
+          cookie_bound: true,
+          device: { id: "dev_1", label: "MacBook Pro", role: "operator" },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === "/api/auth/device/bind") {
+      return new Response(
+        JSON.stringify({
+          device: sampleDevice,
+          token: "sd1.dev_1.secret",
+          reused: false,
+          cookie_bound: true,
+        }),
+        { status: 201 },
+      );
+    }
+    if (url === "/api/auth/devices?all=true") {
+      return new Response(JSON.stringify({ devices: [sampleDevice] }), { status: 200 });
+    }
+    if (url === "/api/auth/devices/dev_1" && init.method === "PATCH") {
+      return new Response(
+        JSON.stringify({ device: { ...sampleDevice, label: "iPad Pro" } }),
+        { status: 200 },
+      );
+    }
+    if (url === "/api/auth/devices/dev_1/revoke" && init.method === "POST") {
+      return new Response(
+        JSON.stringify({ device: { ...sampleDevice, revoked_at_ms: 3000 } }),
+        { status: 200 },
+      );
+    }
+    if (url === "/api/auth/logout" && init.method === "POST") {
+      return new Response(JSON.stringify({ signed_out: true, revoked: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: "unexpected route" }), { status: 404 });
+  };
+
+  const sess = await fetchAuthSessionWithFetch(mockFetch);
+  assert.equal(sess.ok, true);
+  if (sess.ok) {
+    assert.equal(sess.data.can_mutate, true);
+    assert.equal(sess.data.device?.id, "dev_1");
+  }
+
+  const bound = await bindDeviceWithFetch(mockFetch, { label: "MacBook Pro", set_cookie: true });
+  assert.equal(bound.ok, true);
+  if (bound.ok) {
+    assert.equal(bound.data.token, "sd1.dev_1.secret");
+    assert.equal(bound.data.cookie_bound, true);
+  }
+
+  const list = await listDevicesWithFetch(mockFetch, true);
+  assert.equal(list.ok, true);
+  if (list.ok) {
+    assert.equal(list.data.length, 1);
+    assert.equal(list.data[0].is_current, true);
+  }
+
+  const renamed = await renameDeviceWithFetch(mockFetch, "dev_1", "iPad Pro");
+  assert.equal(renamed.ok, true);
+  if (renamed.ok) {
+    assert.equal(renamed.data.label, "iPad Pro");
+  }
+
+  const revoked = await revokeDeviceWithFetch(mockFetch, "dev_1");
+  assert.equal(revoked.ok, true);
+  if (revoked.ok) {
+    assert.equal(revoked.data.revoked_at_ms, 3000);
+  }
+
+  const out = await logoutDeviceWithFetch(mockFetch, { revoke_current: true });
+  assert.equal(out.ok, true);
+  if (out.ok) {
+    assert.equal(out.data.revoked, true);
+  }
+
+  assert.equal(calls.length, 6);
+  for (const c of calls) {
+    assert.equal(c.credentials, "same-origin");
+  }
+  assert.equal(calls[3].method, "PATCH");
+  assert.equal(calls[4].method, "POST");
+  assert.equal(calls[4].url, "/api/auth/devices/dev_1/revoke");
+});
+
+test("deviceAuth propagates server error messages cleanly", async () => {
+  const errFetch = async () =>
+    new Response(JSON.stringify({ error: "device token db unavailable" }), { status: 503 });
+  const res = await bindDeviceWithFetch(errFetch, { label: "My Phone" });
+  assert.deepEqual(res, {
+    ok: false,
+    status: 503,
+    message: "device token db unavailable",
+  });
+});
+
+// S3: what a browser does with the cookie decides whether a saved token may
+// be cleared. `cookies` is the browser's choice: "kept" sends the cookie the
+// server set on the next request, "blocked" drops it.
+function bindingServer(cookies: "kept" | "blocked", caller: { reused: boolean }) {
+  const calls: Array<{ url: string; method: string; authorization: string | null; body: string | null }> = [];
+  const device = {
+    id: "dev_00000000000000a1",
+    label: "iPad",
+    role: "operator",
+    user_agent: null,
+    created_at_ms: 1000,
+    last_seen_at_ms: 1000,
+    revoked_at_ms: null as number | null,
+  };
+  let cookieSet = false;
+  const fetcher = async (url: string, init: RequestInit): Promise<Response> => {
+    const authorization = new Headers(init.headers).get("Authorization");
+    calls.push({
+      url,
+      method: init.method ?? "GET",
+      authorization,
+      body: typeof init.body === "string" ? init.body : null,
+    });
+    if (url === "/api/auth/device/bind") {
+      cookieSet = true;
+      // S2: bound into the cookie, the answer carries no token.
+      return new Response(JSON.stringify({ device, reused: caller.reused, cookie_bound: true }), {
+        status: caller.reused ? 200 : 201,
+      });
+    }
+    if (url === "/api/auth/session") {
+      const byCookie = cookieSet && cookies === "kept" && device.revoked_at_ms === null;
+      if (!byCookie && authorization === null) {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({
+          authenticated: true,
+          principal: byCookie ? "device_operator" : "admin_token",
+          role: "operator",
+          can_mutate: true,
+          persistent: true,
+          expires_at_ms: null,
+          cookie_bound: byCookie,
+          device: byCookie ? { id: device.id, label: device.label, role: "operator" } : null,
+        }),
+        { status: 200 },
+      );
+    }
+    if (url === `/api/auth/devices/${device.id}/revoke`) {
+      device.revoked_at_ms = 2000;
+      return new Response(JSON.stringify({ device }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: "unexpected route" }), { status: 404 });
+  };
+  return { calls, device, fetcher };
+}
+
+const BEARER = { Accept: "application/json", Authorization: "Bearer master-secret" };
+
+test("a cookie the browser sends back is bound, checked with no Authorization header", async () => {
+  const { calls, device, fetcher } = bindingServer("kept", { reused: false });
+  const result = await bindDeviceCookieWithFetch(fetcher, { label: "iPad" }, BEARER);
+  assert.equal(result.kind, "bound");
+  assert.deepEqual(
+    calls.map((call) => [call.method, call.url, call.authorization]),
+    [
+      ["POST", "/api/auth/device/bind", "Bearer master-secret"],
+      // The check: the cookie alone, or it would pass on the bearer.
+      ["GET", "/api/auth/session", null],
+    ],
+  );
+  assert.deepEqual(JSON.parse(calls[0].body ?? ""), { label: "iPad", set_cookie: true });
+  assert.equal(device.revoked_at_ms, null);
+});
+
+test("a cookie the browser drops is not bound, and the device minted for it is revoked", async () => {
+  const { calls, device, fetcher } = bindingServer("blocked", { reused: false });
+  const result = await bindDeviceCookieWithFetch(fetcher, { label: "iPad" }, BEARER);
+  // Not `bound`: the caller keeps its saved token (TokenGate, App, the modal).
+  assert.equal(result.kind, "cookie_not_kept");
+  assert.deepEqual(
+    calls.map((call) => [call.method, call.url, call.authorization]),
+    [
+      ["POST", "/api/auth/device/bind", "Bearer master-secret"],
+      ["GET", "/api/auth/session", null],
+      // No one holds the minted device's secret: revoked as the caller.
+      ["POST", `/api/auth/devices/${device.id}/revoke`, "Bearer master-secret"],
+    ],
+  );
+  assert.equal(device.revoked_at_ms, 2000);
+  // Revoked again: nothing left behind, nothing to warn of.
+  assert.equal(result.kind === "cookie_not_kept" && result.left_active, null);
+  assert.equal(cookieBindWarning(result), null);
+});
+
+test("a revoke that fails after a dropped cookie is reported, and the saved token stays", async () => {
+  const { calls, device, fetcher } = bindingServer("blocked", { reused: false });
+  const SECRET = "master-secret";
+  for (const failing of [
+    {
+      name: "the server refuses",
+      revoke: async () => new Response(JSON.stringify({ error: "store busy" }), { status: 503 }),
+      left: { status: 503, message: "store busy" },
+      answer: "HTTP 503: store busy",
+    },
+    {
+      name: "the request never arrives",
+      revoke: async (): Promise<Response> => {
+        throw new TypeError("Failed to fetch");
+      },
+      left: { status: 0, message: "Failed to fetch" },
+      answer: "Failed to fetch",
+    },
+  ]) {
+    calls.length = 0;
+    const revokeFails = (url: string, init: RequestInit): Promise<Response> =>
+      url.endsWith("/revoke") ? failing.revoke() : fetcher(url, init);
+    const result = await bindDeviceCookieWithFetch(revokeFails, { label: "iPad" }, BEARER);
+    // Still not `bound`: the caller keeps its saved token, exactly as when
+    // the revoke works.
+    assert.equal(result.kind, "cookie_not_kept", failing.name);
+    assert.deepEqual(
+      result,
+      { kind: "cookie_not_kept", device, left_active: failing.left },
+      failing.name,
+    );
+    assert.equal(device.revoked_at_ms, null, "the device is still active");
+    const warning = cookieBindWarning(result);
+    assert.equal(
+      warning,
+      `device ${device.id} (${device.label}) was made for a cookie this browser did not keep and could not be revoked (${failing.answer}); it is still active, revoke it in the device list`,
+      failing.name,
+    );
+    assert.ok(!warning?.includes(SECRET), "the warning carries no credential");
+  }
+});
+
+test("a dropped cookie never revokes the caller's own device token", async () => {
+  const { calls, device, fetcher } = bindingServer("blocked", { reused: true });
+  const own = { Accept: "application/json", Authorization: "Bearer sd1.dev_00000000000000a1.s" };
+  const result = await bindDeviceCookieWithFetch(fetcher, { mint_new: false }, own);
+  // The caller's own device: not revoked, and not reported as left behind.
+  assert.deepEqual(result, { kind: "cookie_not_kept", device, left_active: null });
+  assert.equal(calls.length, 2, "bind and the check, no revoke");
+  assert.equal(device.revoked_at_ms, null);
+});
+
+test("another device's cookie does not count as this bind's", async () => {
+  // The browser already holds a cookie of some other device, and drops the new one.
+  const { device, fetcher } = bindingServer("blocked", { reused: false });
+  const withOldCookie = async (url: string, init: RequestInit): Promise<Response> =>
+    url === "/api/auth/session"
+      ? new Response(
+          JSON.stringify({
+            authenticated: true,
+            principal: "device_operator",
+            role: "operator",
+            can_mutate: true,
+            persistent: true,
+            expires_at_ms: null,
+            cookie_bound: true,
+            device: { id: "dev_00000000000000ff", label: "Old", role: "operator" },
+          }),
+          { status: 200 },
+        )
+      : fetcher(url, init);
+  const result = await bindDeviceCookieWithFetch(withOldCookie, {}, BEARER);
+  assert.equal(result.kind, "cookie_not_kept");
+  assert.equal(device.revoked_at_ms, 2000);
+});
+
+test("a refused bind is reported as it was, with nothing checked or revoked", async () => {
+  let calls = 0;
+  const refusing = async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+  };
+  assert.deepEqual(await bindDeviceCookieWithFetch(refusing, {}, BEARER), {
+    kind: "refused",
+    status: 401,
+    message: "unauthorized",
+  });
+  assert.equal(calls, 1);
+});

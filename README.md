@@ -26,7 +26,7 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 | --- | --- |
 | Engines | `claude` (default) and `agy`, enabled with `SPAWN_ENGINES=claude,agy`; a start action or `spawn task assign --engine` picks one |
 | Sandbox | Engines without their own deny rules (agy) run only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`, the default); `SPAWN_CLAUDE_SANDBOX=1` puts Claude Code in it too |
-| Workspaces | Backends: `git` (default), `d6` (opt-in / cutover), `auto` (see [Storage](#storage-backends)) |
+| Workspaces | Pure-Rust `d6` (`D6Workspace`: CAS Merkle trees, PG `RefLedger`, optional bounded `tmpfs` L1; see [Storage](#storage-backends)) |
 | Missions & landing | Supervisor plans and assigns tasks; `spawn integrate` judges each candidate with `scripts/rsi/gate.sh` and lands it with a compare-and-swap push |
 | Task grading | Three tiers (`l1`/`l2`/`l3`): tasks route to the cheapest preset graded for their difficulty and step up on repeated rework ([docs/agent-grading.md](./docs/agent-grading.md)) |
 | Feature map | `spawn features` keeps `docs/feature-map/registry.json` in sync with the code; `check --deps enforce` checks declared feature dependencies against a Rust/TypeScript/Python/Go code graph |
@@ -78,7 +78,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_ENGINES` | `claude` | Enabled engines: `claude`, `agy` |
 | `SPAWN_AGY_MODEL` | unset | Model for agy; a start of agy is refused without it |
 | `SPAWN_ENGINE_VIEW` | `required` | Sandbox policy: `required`, `container` or `off` |
-| `SPAWN_WORKSPACE_BACKEND` | `git` | `git`, `d6` or `auto` |
+| `SPAWN_WORKSPACE_BACKEND` | `d6` | `d6` (or unset/empty) only; retired values (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) fail closed |
 | `SPAWN_HERDR_MODE` | `core` | `core` only (embedded sibling `spawn-hc`; `legacy` retired) |
 | `SPAWN_JUDGE_URL` | unset | Optional judge service; without it the rules judge alone |
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` bind address |
@@ -90,11 +90,9 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 
 | Backend | What it is |
 | --- | --- |
-| `git` (default) | A Git working copy per branch |
-| `d6` | Opt-in content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`) ([docs/d6-cas-v1.md](./docs/d6-cas-v1.md)) |
-| `auto` | Follows `.spawn-workspace-backend` / existing `.d6/` or `.sources/` / workspaces (`d6` or `git`), and selects `git` on clean roots |
+| `d6` (default, only backend) | Content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL + `.gc-fence`, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`), and external Git border export ([docs/d6-cas-v1.md](./docs/d6-cas-v1.md)) |
 
-A workspace root records the backend that claimed it; an incompatible backend is refused. Opt-in: `SPAWN_SHARED_BUILD_CACHES=1` shares npm, pip, uv, Go, ccache, sccache and zig caches across workspaces.
+A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start; retired backend values/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) and unmarked legacy roots fail closed ([docs/upgrading.md](./docs/upgrading.md)). Opt-in: `SPAWN_SHARED_BUILD_CACHES=1` shares npm, pip, uv, Go, ccache, sccache and zig caches across workspaces.
 
 ## Commands
 
@@ -108,7 +106,7 @@ A workspace root records the backend that claimed it; an incompatible backend is
 | Inspect | `status`, `fleet`, `tail`, `alerts`, `alert`, `scorecard` |
 | Missions | `mission`, `task` (incl. `task commits`, `task diff`, `task land`), `resident`, `objective`, `verify` |
 | Grading & code map | `grade`, `features`, `prov` |
-| Nodes & storage | `node`, `backup`, `store`, `source`, `scratch`, `commit-map`, `mask` |
+| Nodes & storage | `node`, `storage`, `gc`, `backup`, `store`, `source`, `scratch`, `commit-map`, `mask` |
 
 Node releases: `scripts/fleet-build-manifest.sh` stages a `spawn-node` (or full Spawn) build and writes its checksummed `release.manifest`; `scripts/fleet-sync-node.sh --manifest <file|url>` pulls it onto a node, verifies checksums, swaps binaries, restarts units and rolls back on a failed health check. `spawn node list` shows each node's reported version and build SHA (`--json`: `node_version`, `build_sha`).
 

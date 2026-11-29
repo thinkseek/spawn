@@ -1,6 +1,5 @@
 //! spawn-cas on disk: the layout shared with `spawn-node`'s Go `cas`
-//! package (its `cas_test.go`, case for case), verification, pins, the LRU
-//! GC and the adoption of `cas_dedup`'s legacy shards.
+//! package (its `cas_test.go`, case for case), verification, pins, and LRU GC.
 
 use std::fs;
 use std::io::Write;
@@ -422,119 +421,6 @@ fn gc_purges_stale_temporaries_by_the_store_clock() {
         scratch.join("cas/pins/owner/name").exists(),
         "a pin is no temporary"
     );
-}
-
-/// The adoption of `cas_dedup`'s `<cas>/<2 hex>/<64 hex>`: renamed, never
-/// rehashed (a blob whose bytes do not match its name is adopted as it
-/// is), and nothing foreign is touched.
-#[test]
-fn legacy_shards_are_adopted_in_place_without_rehashing() {
-    let scratch = Scratch::new("legacy");
-    let root = scratch.join("cas");
-    let real = sha256_of(b"legacy blob");
-    let unhashed = format!("ab{}", "0".repeat(62)); // its bytes are not its digest
-    fs::create_dir_all(root.join(&real.hex()[..2])).expect("mkdir");
-    fs::create_dir_all(root.join("ab")).expect("mkdir");
-    fs::create_dir_all(root.join("cd")).expect("mkdir");
-    fs::create_dir_all(root.join("tmp")).expect("mkdir");
-    fs::write(root.join(CAS_MARKER), "spawn content-addressed store 1\n").expect("marker");
-    let legacy_real = root.join(&real.hex()[..2]).join(real.hex());
-    fs::write(&legacy_real, "legacy blob").expect("write");
-    fs::set_permissions(&legacy_real, fs::Permissions::from_mode(0o644)).expect("chmod");
-    fs::write(root.join("ab").join(&unhashed), "not its digest").expect("write");
-    let foreign = [
-        root.join("ab/session.jsonl"),
-        root.join("ab").join(format!("{unhashed}.jsonl")),
-        root.join("cd").join(&unhashed),
-        root.join("cd.jsonl"),
-        root.join("index"),
-        root.join("tmp/notes.txt"),
-    ];
-    for path in &foreign {
-        fs::write(path, "foreign").expect("write");
-    }
-    std::os::unix::fs::symlink(
-        &legacy_real,
-        root.join("ab").join(format!("ab{}", "1".repeat(62))),
-    )
-    .expect("symlink");
-
-    let store = Store::open(&root).expect("open");
-    let report = store.adopt_legacy_shards().expect("adopt");
-    assert_eq!(report.adopted, 2, "{report:?}");
-    assert!(!legacy_real.exists());
-    let adopted = store.object_path(&real);
-    assert_eq!(fs::read(&adopted).expect("adopted"), b"legacy blob");
-    assert_eq!(
-        fs::metadata(&adopted).expect("meta").permissions().mode() & 0o777,
-        0o444
-    );
-    let unhashed = Digest::from_parts(Algo::Sha256, &unhashed).expect("digest");
-    assert_eq!(
-        fs::read(store.object_path(&unhashed)).expect("adopted"),
-        b"not its digest",
-        "adopted by name, not rehashed"
-    );
-    assert!(
-        store
-            .verify(&unhashed)
-            .is_err_and(|error| error.is_mismatch())
-    );
-    for path in &foreign {
-        assert_eq!(
-            fs::read(path).expect("kept"),
-            b"foreign",
-            "{}",
-            path.display()
-        );
-    }
-    assert!(
-        fs::symlink_metadata(root.join("ab").join(format!("ab{}", "1".repeat(62))))
-            .expect("link")
-            .is_symlink()
-    );
-    assert!(
-        !root.join(&real.hex()[..2]).exists(),
-        "an emptied shard goes"
-    );
-    // Once is enough: a second run finds nothing to do.
-    assert_eq!(store.adopt_legacy_shards().expect("again").adopted, 0);
-
-    // A legacy duplicate of an existing object: its name goes, the object
-    // and its emptied shard are as after a clean adoption.
-    fs::create_dir_all(root.join(&real.hex()[..2])).expect("mkdir");
-    fs::write(&legacy_real, "legacy blob").expect("write");
-    let report = store.adopt_legacy_shards().expect("again");
-    assert_eq!(report.duplicates, std::slice::from_ref(&legacy_real));
-    assert_eq!(report.shards_removed, 1, "{report:?}");
-    assert!(!legacy_real.exists());
-    assert!(!root.join(&real.hex()[..2]).exists());
-    assert_eq!(fs::read(&adopted).expect("object"), b"legacy blob");
-}
-
-/// A crash between the link and the unlink of an adoption leaves the same
-/// inode at the legacy name and at the object: the next adoption removes
-/// the legacy name and keeps the object.
-#[test]
-fn a_crash_mid_adoption_is_finished_by_the_next_one() {
-    let scratch = Scratch::new("legacy-crash");
-    let root = scratch.join("cas");
-    let store = Store::open(&root).expect("open");
-    let digest = sha256_of(b"half adopted");
-    let object = store.object_path(&digest);
-    fs::create_dir_all(object.parent().expect("shard")).expect("mkdir");
-    fs::write(&object, "half adopted").expect("write");
-    let legacy = root.join(digest.shard()).join(digest.hex());
-    fs::create_dir_all(legacy.parent().expect("shard")).expect("mkdir");
-    fs::hard_link(&object, &legacy).expect("link");
-    let report = store.adopt_legacy_shards().expect("adopt");
-    assert_eq!(report.adopted, 0, "{report:?}");
-    assert_eq!(report.duplicates, std::slice::from_ref(&legacy));
-    assert_eq!(report.shards_removed, 1, "{report:?}");
-    assert!(!legacy.exists());
-    assert!(!root.join(digest.shard()).exists());
-    assert_eq!(fs::read(&object).expect("object"), b"half adopted");
-    store.verify(&digest).expect("verify");
 }
 
 /// Namespace membership: the namespaces holding an access record of an

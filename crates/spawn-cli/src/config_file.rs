@@ -372,7 +372,7 @@ pub struct StorageD6Config {
     pub tmpfs_budget_mb: Option<u64>,
 }
 
-pub use super::workspace_backend::WorkspaceBackend;
+pub use spawn_host::WorkspaceBackend;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -537,9 +537,6 @@ pub struct AdvancedConfig {
     pub screen_quiet_ms: Option<u64>,
     #[serde(default)]
     pub message_taken_secs: Option<u64>,
-    /// SSH node watcher silence window before `node.lost` is recorded (`30..=86_400` s).
-    #[serde(default)]
-    pub node_lost_secs: Option<u64>,
     /// v1 fleet node silence window before `node.lost` is recorded (`10..=300` s).
     #[serde(default)]
     pub node_v1_lost_secs: Option<u64>,
@@ -1017,11 +1014,6 @@ impl SpawnConfig {
             return Err("[advanced].loop_interval_ms must be > 0".to_string());
         }
         Self::check_optional_range(
-            self.advanced.node_lost_secs,
-            "[advanced].node_lost_secs",
-            30..=86_400,
-        )?;
-        Self::check_optional_range(
             self.advanced.node_v1_lost_secs,
             "[advanced].node_v1_lost_secs",
             10..=300,
@@ -1376,7 +1368,7 @@ fn resolve_storage_env(cfg: &SpawnConfig, entries: &mut BTreeMap<String, String>
         "SPAWN_WORKSPACE_BACKEND".to_string(),
         cfg.storage
             .workspace_backend
-            .unwrap_or(WorkspaceBackend::Auto)
+            .unwrap_or(WorkspaceBackend::D6)
             .name()
             .to_string(),
     );
@@ -1521,7 +1513,6 @@ fn resolve_advanced_env(adv: &AdvancedConfig, entries: &mut BTreeMap<String, Str
         ("SPAWN_LOOP_INTERVAL_MS", adv.loop_interval_ms),
         ("SPAWN_SCREEN_QUIET_MS", adv.screen_quiet_ms),
         ("SPAWN_MESSAGE_TAKEN_SECS", adv.message_taken_secs),
-        ("SPAWN_NODE_LOST_SECS", adv.node_lost_secs),
         ("SPAWN_NODE_V1_LOST_SECS", adv.node_v1_lost_secs),
         ("SPAWN_NODE_LEASE_TTL_SECS", adv.node_lease_ttl_secs),
         ("SPAWN_NODE_LEASE_GRACE_SECS", adv.node_lease_grace_secs),
@@ -2327,7 +2318,7 @@ auth = "local-open"
 # token = {{ from_file = "/etc/spawn/serve.token" }}
 
 [storage]
-workspace_backend = "auto"
+workspace_backend = "d6"
 canonical_mount = "/workspace"
 
 [terminal]
@@ -2517,7 +2508,7 @@ listen = "127.0.0.1:8787"
 auth = "local-open"
 
 [storage]
-workspace_backend = "auto"
+workspace_backend = "d6"
 canonical_mount = "/workspace"
 
 [terminal]

@@ -10,7 +10,7 @@ export type RefLogAction =
   | "retired"
   | "moved";
 
-export type StorageBackend = "d6" | "cow" | "overlay" | "git";
+export type StorageBackend = "d6";
 
 export type SnapshotState = "live" | "collected";
 
@@ -202,15 +202,8 @@ function normalizeRefLogAction(value: unknown): RefLogAction {
 }
 
 function normalizeStorageBackend(value: unknown): StorageBackend {
-  switch (value) {
-    case "d6":
-    case "cow":
-    case "overlay":
-    case "git":
-      return value;
-    default:
-      return "git";
-  }
+  void value;
+  return "d6";
 }
 
 function normalizeSnapshotState(value: unknown): SnapshotState {
@@ -454,22 +447,23 @@ export function fallbackRecoveryCommands(
   const proj = project && project.length > 0 ? project : "default";
   const gitTarget = node.git_oid || shortId;
   const safeProj = shellToken(proj);
+  const safeBundlePath = shellToken(`/tmp/spawn-verify-${shortId}.bundle`);
   const safeGitTarget = shellToken(gitTarget);
   const safeRecoverBranch = shellToken(`recover/${shortId}`);
-  const safeRollbackReason = shellToken(`time-machine rollback to ${shortId}`);
   return [
     {
-      id: "verify_status",
-      label: "Inspect D6 cutover status",
-      description: "Read-only inspection of current D6/Git cutover phase and ref ledger.",
-      command: `spawn storage cutover --status --project ${safeProj} --json`,
+      id: "inspect_source",
+      label: "Inspect mission source",
+      description: "Read-only inspection of the mission source and mirror state.",
+      command: `spawn source show ${safeProj} --json`,
       risk: "read_only",
     },
     {
-      id: "verify_parity",
-      label: "Verify CAS parity",
-      description: "Read-only parity check between D6 Merkle snapshots and Git border.",
-      command: `spawn storage cutover --verify --project ${safeProj} --json`,
+      id: "verify_store",
+      label: "Verify D6 workspace store",
+      description:
+        "Verify D6 CAS store, ref ledger, and .gc-fence via bundle roundtrip (run 'spawn storage reconcile --json' after PG restore; 'spawn storage gc --json' for CAS GC).",
+      command: `spawn storage verify-bundle --bundle ${safeBundlePath} --project ${safeProj} --json`,
       risk: "read_only",
     },
     {
@@ -485,13 +479,6 @@ export function fallbackRecoveryCommands(
       description: "Non-destructive branch at this snapshot to explore or cherry-pick.",
       command: `git checkout -b ${safeRecoverBranch} ${safeGitTarget}`,
       risk: "branch",
-    },
-    {
-      id: "rollback_git",
-      label: "Rollback project to writable Git",
-      description: "Retires active D6 refs while preserving immutable audit history.",
-      command: `spawn storage cutover --rollback git --project ${safeProj} --reason ${safeRollbackReason}`,
-      risk: "rollback",
     },
   ];
 }

@@ -68,7 +68,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/features` | The feature map of every open objective mission (a mission's `--features` file), or of `?mission=`; `?limit=` (10, at most 50) | – | web (Features) |
 | GET | `/api/features/coverage` | The feature registry's file coverage (`docs/feature-map/registry.json`): wild files, stale references, features; `?mission=<id>` for that mission's project | `spawn features scan --json` | web (Coverage) |
 | GET | `/api/features/coverage/projects` | Every project the Coverage page can read, over all open objective missions | – | web (Coverage) |
-| GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry; on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
+| GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry, and a device's (`sd1.`) 5 minutes after it opens, measured on the monotonic clock, so setting the system's time does not lengthen it (the page reconnects from its cursor and is verified again, against the store itself and never the verification cache, so a revoked device receives nothing past that); the deadline is the connection's, held by the listener itself: a stream with nothing still on its way to its page at the deadline ends in order (the chunked end, then the close), and one whose page had not been handed everything by then (it had stopped reading: a frame still waits for it at the listener, or a write still waits to send one) is reset there and then, with no end in order, so no such frame reaches the page afterwards, whenever it reads again ([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)); on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
 | GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and halted missions; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | web (Home, `approvals.ts`: the approvals queue) |
 | GET | `/api/context/digest` | The fleet in one small answer: states, nodes with power and the low-battery soft drain, open missions with their last gate failure, pending approvals, the supervisor's notes for the owner, and a Markdown `digest_text` under 4000 bytes ([`serve/digest.rs`](../crates/spawn-cli/src/serve/digest.rs)) | – | web (Home, `digest.ts`: the digest line and drawer) |
 | GET | `/api/prov/who` | Who made a file as the last recorded first-parent commit of `main` that touched it left it: that `land` or `import` Change, its entry, the `edit` revision the content came from (`origin`) and the path's history, oldest first; `?path=` (required), `?source=` (the domain `git:<source>`; every domain when empty); a `line` is 400 (a line's blame needs the repository) ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./provenance.md)) | `spawn prov who <path>[:<line>] --source <source>` (file-level from git's `main`, and a line's blame) | no web page yet |
@@ -81,7 +81,7 @@ These four contract-locked read-only endpoints are dispatched directly before `R
 
 - **`GET|HEAD /api/episodes[?mission=<id>]`**: Replays `session_control` into typed `TaskEpisode`s and reports parity against SQL projections: `{mission, episodes, summary, parity_ok, warnings, drift_count}` (weak `ETag` / `304`, no wall clock in body). CLI twin: `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (`--verify-parity` exits `0` on match, `1` on drift). Read by web (`#/grading` episode replay panel).
 - **`GET|HEAD /api/features/truth[?project=<name>|?mission=<id>]`**: Evaluates real code-graph dependency and purity truth against `docs/feature-map/registry.json` (bounded LRU cache, weak `ETag`): `{root, registry_path, git_head, today, projection, counts, enforced_violations, findings, purity}`. CLI twin: `spawn features check --deps report|enforce --purity report|enforce`. Read by web (`#/features`).
-- **`GET|HEAD /api/storage/tree[?project=<name>&limit=<N>]`**: Reads the D6 CAS snapshot DAG (`spawn_snapshots`), live refs (`spawn_refs`, closed `kind`: `main | task | worker | wip | tag`), and bounded append-only transition ledger (`spawn_ref_log`, closed `action`: `created | merged | fast-forwarded | rolled-back | retired | moved`) on the `spawn_reader` login: `{projects, active_project, summary, nodes, refs, history}` (`limit` default `120`, max `500`; `400` on invalid `limit`/`project`; closed `summary.backend`: `d6 | cow | overlay | git`; closed node `state`: `live | collected`; merge status derived client/consumer-side from `parent_ids.len >= 2`; weak `ETag` / `304`, no wall clock in body). Gracefully returns `200` with empty `nodes`/`refs`/`history` and `summary.backend` + `summary.mode_note` when no D6 data is recorded, in `git` mode, or when `SPAWN_DATABASE_URL` is unset. CLI twin: `spawn storage cutover --status --json`. Read by web (`#/storage`).
+- **`GET|HEAD /api/storage/tree[?project=<name>&limit=<N>]`**: Reads the D6 CAS snapshot DAG (`spawn_snapshots`), live refs (`spawn_refs`, closed `kind`: `main | task | worker | wip | tag`), and bounded append-only transition ledger (`spawn_ref_log`, closed `action`: `created | merged | fast-forwarded | rolled-back | retired | moved`) on the `spawn_reader` login: `{projects, active_project, summary, nodes, refs, history}` (`limit` default `120`, max `500`; `400` on invalid `limit`/`project`; closed `summary.backend`: `d6`; closed node `state`: `live | collected`; merge status derived client/consumer-side from `parent_ids.len >= 2`; weak `ETag` / `304`, no wall clock in body). Gracefully returns `200` with empty `nodes`/`refs`/`history` and `summary.backend` + `summary.mode_note` when no D6 data is recorded or when `SPAWN_DATABASE_URL` is unset. Operator CLI: `spawn storage reconcile --json`, `spawn storage gc --json`, and `spawn storage verify-bundle --bundle <output-path> --project <name> --json`. Read by web (`#/storage`).
 - **`GET|HEAD /api/storage/snapshot/<id>`**: Reads one D6 snapshot by `sha256:<64 hex>` snapshot ID or `40 hex` projected `git_oid`: `{snapshot, refs, ancestors, children, history, recovery_commands}` (BFS ancestors up to depth `32`, scoped `spawn_ref_log` transitions, and POSIX shell-escaped read-only / branch / rollback CLI preview commands; `400` on malformed id, `404` when unknown or when `SPAWN_DATABASE_URL` is unset, weak `ETag` / `304`). Read by web (`#/storage` Time-Machine drawer).
 
 ### Out-of-table global Agent Runtime endpoints (Wave-AR AR-2 / AR-4A)
@@ -92,6 +92,17 @@ These four out-of-table endpoints expose zero-invasion global Herdr terminal dis
 - **`GET|HEAD /api/agents/<addr>/snapshot`**: Captures a non-invasive visible-screen `TuiSnapshot` JSON payload (including `guard`, `snapshot_hash`, `fidelity`, `live_state`, `choices`, and `plain_lines`) for `<addr>` (where `<addr>` may be `<terminal>` or `<machine>/<terminal>` / `%2F`-encoded, `400` on malformed address, `404` when not found, weak `ETag` / `304`, `405` with `Allow: GET` on non-`GET`/`HEAD`). `LocalOwner` and `AdminToken` may snapshot both `spawn_managed` and `external` terminals; `ReadOnlyViewer` may snapshot `spawn_managed` terminals only and fails closed with `403 Forbidden` on `external` non-Spawn terminals before any screen capture (anonymous/invalid/expired tokens return `401`). CLI twin: `spawn agent snapshot <addr> [--socket <path>] [--json]`.
 - **`GET|HEAD /api/agents/<addr>/events[?limit=<N>&after_key=<key>]`**: Returns a deduplicated, correlated `FusedEventsReport` JSON payload combining live `HerdrPty` screen/witness observations with zero-hardcoded auto-discovered `NativeSession` JSONL events (`session`, `fidelity`: `session_enriched` | `screen_only`, `summary` with closed `health`, `discovery_status`, `in_flight_tools`, `usage_totals`, `turn_count`, `error_count`, and `sources_observed`, optional `/proc` `process_tree`, `latest_key` cursor, `cursor_reset` flag, `count`, `truncated`, `events`; `limit` default `100`, range `1..=1000`, optional `after_key` non-empty `<= 256` bytes without control chars; `400` on malformed address, `limit`, or `after_key`; `404` when missing; weak `ETag` / `304`; `405` with `Allow: GET` on non-`GET`/`HEAD`). `LocalOwner` and `AdminToken` may inspect both `spawn_managed` and `external` terminals; `ReadOnlyViewer` may inspect `spawn_managed` terminals only and fails closed with `403 Forbidden` on `external` non-Spawn terminals before any screen capture or native session read (anonymous/invalid/expired tokens return `401`). CLI twin: `spawn agent events <addr> [--limit <n>] [--after-key <key>] [--follow] [--interval <dur>] [--socket <path>] [--json]`.
 - **`POST /api/agents/<addr>/action`**: Executes a strictly validated `TuiAction` JSON body (`send_text`, `send_keys`, `interrupt`, or `wait_settled`) via `HerdrGlobalClient::execute`, returning `TuiActionOutcome` JSON (`200`). Protected by `AuthPrincipal::can_mutate()`: `ReadOnlyViewer` is strictly rejected with `403 Forbidden` (`{"error":"read-only viewer token cannot mutate state"}`), anonymous/expired/invalid credentials receive `401 Unauthorized`, and only `LocalOwner` (same-origin + owner-uid checks) or `AdminToken` are permitted (`400` on invalid body/action/duration or contradictory policy, `404` when missing, `405` on non-`POST`, `409` on `guard_mismatch` / `unobservable_selection` / `blocked` / `finished` / `ambiguous_address`, `413`/`415` on body size/content-type). CLI twins: `spawn agent send|keys|interrupt|wait`.
+
+### Out-of-table persistent device authentication endpoints
+
+These six out-of-table endpoints implement persistent per-device authentication (`sd1.<device_id>.<secret>`) stored as SHA-256 hashes in PostgreSQL (`spawn_device_tokens`, which no restricted login selects: the reader verifies a hash through `spawn_verify_device_token(text)` and the human login manages devices through `spawn_human_device_tokens(text, jsonb)`), 10-year `HttpOnly` cookie binding (`spawn_device_token`), CSRF origin enforcement for cookie-backed mutations (including `POST /api/master/message`: the `Origin` must name the request's `Host`, and over HTTPS, as `X-Forwarded-Proto` or `Forwarded` says, it must be an `https://` origin), and single-device revocation without affecting `ROUTES` (`33 GET` + `9 POST` patterns). A revoked device is refused on its next request (a verification is cached for at most 5 s, and every device change this server makes empties the cache). Opening or reconnecting `/api/stream` always asks the store itself, so a device revoked by another process (the CLI, a second server) is refused there at once, and its open stream ends within 5 minutes of opening. A device cookie the store has refused is cleared; one the store could not be asked about (the database is down) is answered `401` and kept. Which requests are HTTPS, and what a TLS proxy in front of `serve` must do with these two headers, is [Behind a TLS proxy](#behind-a-tls-proxy). A verification that asked the store before a device was refused or changed, and got its answer afterwards, is used for its own request and never cached, so it cannot put a revoked device back for the requests after it. A pairing link carries the token in its fragment (`/#token=sd1.…`), which no request sends to the server; the page takes it out of the address at once (`/?token=…` is still read). The page, its files and every JSON answer carry `Referrer-Policy: no-referrer`.
+
+- **`GET|HEAD /api/auth/session`**: Returns `{authenticated, principal, role, can_mutate, persistent, expires_at_ms, cookie_bound, device}` (`Cache-Control: no-store`).
+- **`POST /api/auth/device/bind`**: Binds an existing `sd1.` credential (`reused: true`) or mints a new persistent `sd1.` device credential (`role` defaults to `operator`, permitting `POST /api/master/message` and all operator writes; `201`), setting `Set-Cookie: spawn_device_token=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000` (with `; Secure` over HTTPS) when `set_cookie` is omitted/`true`. The answer is `{device, reused, cookie_bound}`, `cookie_bound` saying whether `Set-Cookie` was sent; the raw token of a new device is in the cookie alone when it is bound, and in the answer (`token`, once) only when it is not (`set_cookie: false, mint_new: true` mints portable onboarding credentials). The page clears a saved bearer token only after `GET /api/auth/session` with no `Authorization` header answers as that device by its cookie; when the browser kept no cookie it revokes the device it had just minted and stays on its token. Protected against cross-origin CSRF when called with a device cookie; blocked for `sv1.` `ReadOnlyViewer` (`403`). CLI twin: `spawn serve device-token [--label <name>] [--role operator|viewer] [--json]`.
+- **`POST /api/auth/logout`**: Clears `spawn_device_token` via `Max-Age=0` even if stale/revoked; when `{revoke_current: true}` is sent with an active device credential (same-origin checked when cookie-backed), also revokes that device token immediately.
+- **`GET|HEAD /api/auth/devices[?all=true]`**: Lists active (or with `?all=true`, active + revoked) device records `{devices: [...]}` with `is_current` flagged for operator principals (`DeviceViewer`/`ReadOnlyViewer` get `403`).
+- **`PATCH /api/auth/devices/<id>`**: Renames a bound active device's label (`{"label": "..."}`) with mutation guards enforced.
+- **`POST /api/auth/devices/<id>/revoke`**: Immediately revokes one bound device and flushes server-side cache entries without invalidating any other bound devices; clears the cookie when revoking the caller's own cookie session.
 
 ## Writes
 
@@ -210,6 +221,81 @@ other address it refuses to start without `SPAWN_SERVE_TOKEN`.
 
 The full rules, and the reasons for each, are in the opening comment of
 [`crates/spawn-cli/src/serve.rs`](../crates/spawn-cli/src/serve.rs).
+
+### The listener
+
+`serve` accepts its clients itself and relays each to its HTTP engine
+(tiny_http, on a loopback port of its own) through one thread
+([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)), so it
+can end a client's connection, which the engine alone cannot: a stream at
+its deadline, above. Every rule here that reads a client's address
+(`SPAWN_SERVE_OPEN_NETWORKS`, the owner's loopback client, the 16 streams
+per address) reads the address of the socket the client itself holds. A
+request that reaches the engine's loopback port without going through the
+listener is answered `403` and served nothing: before any admission, so it
+takes no worker and no stream slot, and is `403`, never `503`, when every
+one of those is taken. In the server each client
+connection holds four file descriptors (two before this), so a unit that
+expects many clients at once raises `LimitNOFILE` accordingly.
+
+### Behind a TLS proxy
+
+`serve` speaks plain HTTP. When a TLS proxy (an ingress, a tunnel) stands in
+front of it, two things depend on the request having come over HTTPS: the
+device cookie is set and cleared with `; Secure`, and a cookie-backed write
+is its own page's only from an `https://` origin. Only the proxy knows the
+scheme, and it says so in `X-Forwarded-Proto` or `Forwarded` (RFC 7239).
+
+A client can send both headers itself. **The proxy must therefore own
+them**: it replaces `X-Forwarded-Proto` and `Forwarded` with its own values,
+or strips what the client sent before it adds its own (nginx:
+`proxy_set_header X-Forwarded-Proto $scheme;` and
+`proxy_set_header Forwarded "";`). A proxy that passes the client's values
+through, or only appends to them, lets the client write in front of the
+proxy's own words. `serve` does not rely on the proxy getting this right: it
+reads the headers to fail closed, so what a client adds can make a request
+HTTPS (the stricter handling) and never plain HTTP.
+
+- With neither header, the request is plain HTTP.
+- `X-Forwarded-Proto`: every header line and every comma-separated value
+  must be exactly `http` (in any case). One value that is empty or anything
+  else (`https`, `wss`, a typo) makes the request HTTPS.
+- `Forwarded`: every header line must be well formed as RFC 7239 writes
+  it, in every comma-separated element and every `;`-separated parameter,
+  whatever the parameter's name: `name=value`, the name a token, the value a
+  token or a quoted-string, neither empty, blanks only around a whole
+  parameter. No element may name a parameter twice, in any case (RFC 7239
+  §4). The standardized parameters must hold what RFC 7239 §§5–6 allows:
+  `for` and `by` a node (an IPv4 address, an IPv6 address in brackets,
+  `unknown`, or an obfuscated `_identifier`, with an optional `:port` of at
+  most five digits up to 65535 or an obfuscated `:_port`), and `host` a
+  host (an IPv6 address in brackets or a registered name, with an optional
+  `:port`). And every `proto` in it, at any hop, must be exactly `http` (in
+  any case). Anything else makes the request HTTPS: a parameter with no `=`
+  (`badparam`, `for;proto=http`), an empty name or value (`for=;proto=http`,
+  `=x`, `for=""`), an empty line, element or `;` segment (`proto=http;`,
+  `a=b;;c=d`, `proto=http,`), text after a closing quote (`for="a"b`), a
+  quoted-string left open or a backslash at the very end, a character a
+  token cannot hold in a bare value (a blank, `:`, `[`, `/`, `@`), a
+  parameter named twice in one element (`proto=http;Proto=http`), a `for`
+  or `by` that is no node (`for="a b"`, `for=example.com`,
+  `for="1.2.3.4:65536"`, `for=_`), a `host` that is no host
+  (`host="exa mple.com"`, `host="example.com:"`), or a `proto` of any other
+  scheme. Parameters RFC 7239 does not standardize are checked for form
+  alone. So a client's `Forwarded: for="x` in front of
+  the proxy's `, proto=https` does not hide it, and a line that is not what
+  RFC 7239 writes is never one to take plain HTTP from. A well-formed line
+  that names no `proto` says nothing about the scheme.
+- The two headers are read together: either one saying HTTPS is enough.
+
+What follows for a deployment: a proxy that terminates TLS and forwards
+`X-Forwarded-Proto: https` (or `Forwarded: proto=https`) gets `Secure`
+cookies and the `https://`-only origin rule; a plain-HTTP deployment
+(loopback, an intranet address) must forward `http` or nothing, or its
+cookie is `Secure` and a browser on `http://` will not keep it. The same
+holds for a `Forwarded` it sends that is not well formed: an address with a
+port, or an IPv6 address, is a quoted-string (`for="[2001:db8::17]:4711"`,
+`for="192.0.2.43:47011"`), never a bare value.
 
 ## Automatic answers (`spawn-resolve`)
 

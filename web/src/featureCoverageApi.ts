@@ -54,6 +54,7 @@ export async function runWildFileScan(
 ): Promise<FeatureCoverageResponse> {
   const response = await fetch(coverageUrl("/api/features/scan", mission), {
     method: "POST",
+    credentials: "same-origin",
     signal,
     cache: "no-store",
     headers: { ...apiHeaders(), "Content-Type": "application/json" },
@@ -73,6 +74,7 @@ export async function associateWildFile(
 ): Promise<FeatureCoverageResponse> {
   const response = await fetch(coverageUrl("/api/features/associate", mission), {
     method: "POST",
+    credentials: "same-origin",
     signal,
     cache: "no-store",
     headers: { ...apiHeaders(), "Content-Type": "application/json" },

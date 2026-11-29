@@ -27,7 +27,10 @@ use spawn_core::id::{AgentId, BranchName, IdempotencyKey, Principal, SessionId, 
 use spawn_core::memory::MemoryStore;
 use spawn_core::port::{CommandQueue, Commit, EventLog, TerminalHost, WorkspaceStore};
 use spawn_core::time::{ManualClock, Timestamp};
-use spawn_host::{GitWorkspace, HerdrCoreHost, Scratch};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6Workspace, HerdrCoreHost, InMemoryRefLedger, PublishRequest,
+    Scratch,
+};
 
 /// Serialize the external programs of this test binary (see api.rs: a fork
 /// inherits the write handle of a script another thread is creating).
@@ -43,7 +46,8 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 /// `link/ws`.
 struct World {
     base: PathBuf,
-    repo: PathBuf,
+    cas: Arc<CasMerkleStore>,
+    ledger: Arc<InMemoryRefLedger>,
 }
 
 impl World {
@@ -54,16 +58,41 @@ impl World {
         fs::create_dir_all(base.join("real/ws")).expect("create the root");
         let base = fs::canonicalize(&base).expect("resolve the scratch directory");
         std::os::unix::fs::symlink(base.join("real"), base.join("link")).expect("link the root");
-        let checkout = base.join("repo");
-        fs::create_dir_all(&checkout).expect("create the repository");
-        git(&checkout, &["init", "-q", "--initial-branch=main"]);
-        fs::write(checkout.join("README.md"), "base\n").expect("write");
-        git(&checkout, &["add", "-A"]);
-        git(&checkout, &["commit", "-qm", "base"]);
-        Self {
-            repo: checkout.join(".git"),
-            base,
-        }
+        let cas = Arc::new(CasMerkleStore::open(base.join("cas")).expect("cas"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let (blob, size) = cas.put_bytes_blob(b"base\n").expect("blob");
+        let tree = cas
+            .put_tree_cached(
+                &spawn_cas::Tree::from_entries(vec![spawn_cas::TreeEntry::file(
+                    b"README.md".to_vec(),
+                    &blob,
+                    size,
+                )])
+                .expect("tree"),
+            )
+            .expect("put tree");
+        let body = spawn_host::format_commit_body(
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "base\n",
+        );
+        cas.publish_snapshot(
+            ledger.as_ref(),
+            &PublishRequest {
+                project: "proj-identity",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: None,
+                tree: &tree,
+                parents: &[],
+                commit_body: &body,
+                created_at_ms: 1_000_000,
+                reason: "seed main",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish main");
+        Self { base, cas, ledger }
     }
 
     /// The root as configured: through the symlink.
@@ -76,10 +105,12 @@ impl World {
         self.base.join("real/ws")
     }
 
-    fn store(&self) -> GitWorkspace {
-        GitWorkspace::new(
-            &self.repo,
+    fn store(&self) -> D6Workspace<InMemoryRefLedger> {
+        D6Workspace::new(
+            "proj-identity",
             self.configured(),
+            Arc::clone(&self.cas),
+            Arc::clone(&self.ledger),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         )
     }
@@ -89,27 +120,6 @@ impl Drop for World {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
     }
-}
-
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args([
-            "-c",
-            "user.name=spawn-test",
-            "-c",
-            "user.email=spawn@localhost",
-        ])
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
 /// Claude Code's project directory for an engine whose working directory
