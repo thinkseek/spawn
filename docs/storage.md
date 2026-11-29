@@ -935,17 +935,23 @@ without touching immutable ledgers or active upgrades (`Part of #263`):
      each checked by device and inode before anything is unlinked.
      Directories are emptied from their own descriptor (`openat` with
      `O_NOFOLLOW`, `fstatat` with `AT_SYMLINK_NOFOLLOW`, `unlinkat`): never
-     following a symlink, never leaving the filesystem (`st_dev`) or the
-     user's own entries (`st_uid`), stopping at a transcript or a `.d6`
-     store. Each directory, the candidate included, is checked again by
-     device and inode just before `unlinkat(..., AT_REMOVEDIR)`, which
-     removes only an empty directory.
+     following a symlink, refusing any entry on another filesystem
+     (`st_dev`) or whose stated owner (`st_uid`) is not the user, stopping
+     at a transcript or a `.d6` store. Each emptied directory, the
+     candidate included, stays open while its name is opened again and
+     checked by device and inode, and until `unlinkat(..., AT_REMOVEDIR)`
+     (which removes only an empty directory) returns, so its inode number
+     cannot be reused before that check.
    - The limit: neither POSIX nor Linux has an `unlinkat` that checks the
-     inode it unlinks. Sticky tmp roots (`/tmp`, `/dev/shm`) refuse another
-     user's rename, and `AT_REMOVEDIR` refuses a directory that is not empty
-     or anything that is not a directory. A rename by the same user (or
-     root) between the last check and the unlink cannot be prevented from
-     userspace alone; a file's unlink has the same window after its check.
+     inode it unlinks, so a rename between the last check and the unlink
+     cannot be prevented from userspace alone. That window is open to
+     whoever may rename entries in the parent directory: the user, root, or
+     another user where the directory's permissions allow it. A sticky
+     directory (`/tmp`, `/dev/shm`) narrows it to the entry's owner, the
+     directory's owner and root, but only for entries directly inside it;
+     a configured root (`--tmp-root`, `--ram-root`, `--worktree-root`) and
+     the directories nested in a candidate need not be sticky. A file's
+     unlink has the same window after its check.
 
 4. **Bridge cross-host safety & systemd timer (`deploy/systemd/spawn-gc.{service,timer}`)**:
    - `Bridge::end()` ends an execution immediately when `Runner::Gone` and
