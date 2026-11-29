@@ -40,7 +40,7 @@ struct SayArgs {
     json: bool,
 }
 
-fn generate_idempotency_key(prefix: &str) -> Result<IdempotencyKey, String> {
+pub(crate) fn generate_idempotency_key(prefix: &str) -> Result<IdempotencyKey, String> {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0_u128, |duration| duration.as_millis());

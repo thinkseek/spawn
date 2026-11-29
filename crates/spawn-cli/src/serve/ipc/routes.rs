@@ -345,6 +345,48 @@ fn ipc_agent_answer_response(
     }
 }
 
+fn ipc_not_allowed(allow: &str) -> IpcResponse {
+    IpcResponse::json(
+        405,
+        &json!({ "error": format!("method not allowed: this path takes {allow} only") }),
+    )
+    .with_header("Allow", allow)
+}
+
+fn ipc_result_json(res: Result<(u16, Value), (u16, String)>) -> IpcResponse {
+    match res {
+        Ok((status, body)) => IpcResponse::json(status, &body),
+        Err((status, message)) => IpcResponse::json(status, &json!({ "error": message })),
+    }
+}
+
+fn ipc_agent_queue_pools(
+    state: &IpcState,
+) -> Result<serve::agent_queue::QueuePools<'_>, (u16, String)> {
+    match state.pools.human.as_ref() {
+        Some(human) => Ok(serve::agent_queue::QueuePools {
+            reader: &state.pools.reader,
+            human,
+        }),
+        None => Err((
+            503,
+            "agent queue storage requires human write role pool".to_string(),
+        )),
+    }
+}
+
+fn ipc_queue_target<'a>(
+    address: &'a spawn_core::tui::TerminalAddress,
+    state: &'a IpcState,
+    discovery_env: &'a spawn_host::HerdrDiscoveryEnv,
+) -> serve::agent_queue::QueueHerdrTarget<'a> {
+    serve::agent_queue::QueueHerdrTarget {
+        address,
+        agent_socket: state.agent_socket.as_deref(),
+        discovery_env,
+    }
+}
+
 fn handle_agent_ipc_route(
     agent_route: serve::AgentRoute,
     req: &IpcRequest,
@@ -364,13 +406,13 @@ fn handle_agent_ipc_route(
             400,
             &json!({ "error": format!("{BAD_REQUEST}invalid agent terminal address") }),
         ),
+        serve::AgentRoute::InvalidQueueId => IpcResponse::json(
+            400,
+            &json!({ "error": format!("{BAD_REQUEST}invalid queue item id") }),
+        ),
         serve::AgentRoute::List => {
             if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return IpcResponse::json(
-                    405,
-                    &json!({ "error": "method not allowed: this path takes GET only" }),
-                )
-                .with_header("Allow", "GET");
+                return ipc_not_allowed("GET");
             }
             ipc_agent_answer_response(
                 req,
@@ -379,11 +421,7 @@ fn handle_agent_ipc_route(
         }
         serve::AgentRoute::Snapshot { address } => {
             if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return IpcResponse::json(
-                    405,
-                    &json!({ "error": "method not allowed: this path takes GET only" }),
-                )
-                .with_header("Allow", "GET");
+                return ipc_not_allowed("GET");
             }
             ipc_agent_answer_response(
                 req,
@@ -392,11 +430,7 @@ fn handle_agent_ipc_route(
         }
         serve::AgentRoute::Events { address } => {
             if !matches!(req.method.as_str(), "GET" | "HEAD") {
-                return IpcResponse::json(
-                    405,
-                    &json!({ "error": "method not allowed: this path takes GET only" }),
-                )
-                .with_header("Allow", "GET");
+                return ipc_not_allowed("GET");
             }
             ipc_agent_answer_response(
                 req,
@@ -409,34 +443,156 @@ fn handle_agent_ipc_route(
                 ),
             )
         }
-        serve::AgentRoute::Action { address } => {
+        serve::AgentRoute::EventsSync { address } => {
             if req.method != "POST" {
-                return IpcResponse::json(
-                    405,
-                    &json!({ "error": "method not allowed: this path takes POST only" }),
-                )
-                .with_header("Allow", "POST");
-            }
-            if !access.can_mutate() {
-                return IpcResponse::json(
-                    403,
-                    &json!({ "error": serve::auth_token::READONLY_MUTATION_ERROR }),
-                );
+                return ipc_not_allowed("POST");
             }
             if req.body.len() > 16 * 1024 {
                 return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
             }
-            match serve::agent_action_checked_bytes(
+            let res = ipc_agent_queue_pools(state).and_then(|pools| {
+                serve::agent_queue::sync_events_bytes(
+                    pools.human,
+                    ipc_queue_target(&address, state, &discovery_env),
+                    &req.body,
+                )
+            });
+            ipc_result_json(res)
+        }
+        serve::AgentRoute::Action { address } => {
+            if req.method != "POST" {
+                return ipc_not_allowed("POST");
+            }
+            if req.body.len() > 16 * 1024 {
+                return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
+            }
+            ipc_result_json(serve::agent_action_checked_bytes(
                 &req.body,
                 &address,
                 agent_socket,
                 &discovery_env,
-            ) {
-                Ok((status, body)) => IpcResponse::json(status, &body),
-                Err((status, message)) => IpcResponse::json(status, &json!({ "error": message })),
-            }
+            ))
+        }
+        queue_route => {
+            handle_agent_ipc_queue_route(queue_route, req, state, access, &discovery_env)
         }
     }
+}
+
+fn handle_agent_ipc_queue_route(
+    route: serve::AgentRoute,
+    req: &IpcRequest,
+    state: &IpcState,
+    access: serve::auth_token::AuthPrincipal,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+) -> IpcResponse {
+    if !matches!(req.method.as_str(), "GET" | "HEAD") && req.body.len() > 16 * 1024 {
+        return IpcResponse::json(413, &json!({ "error": "body exceeds 16384 bytes" }));
+    }
+    match route {
+        serve::AgentRoute::Queue { address } => match req.method.as_str() {
+            "GET" | "HEAD" => ipc_agent_answer_response(
+                req,
+                serve::agent_queue::list_queue_answer(
+                    &state.pools.reader,
+                    ipc_queue_target(&address, state, discovery_env),
+                    &req.query,
+                    serve::agent_visibility(access),
+                ),
+            ),
+            "POST" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
+                serve::agent_queue::post_queue_bytes(
+                    pools,
+                    ipc_queue_target(&address, state, discovery_env),
+                    &req.body,
+                    req.idempotency_key.clone(),
+                )
+            })),
+            _ => ipc_not_allowed("GET, HEAD, POST"),
+        },
+        serve::AgentRoute::QueueDrain { address } => {
+            if req.method != "POST" {
+                return ipc_not_allowed("POST");
+            }
+            ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
+                serve::agent_queue::drain_queue_bytes(
+                    pools,
+                    ipc_queue_target(&address, state, discovery_env),
+                    &req.body,
+                )
+            }))
+        }
+        serve::AgentRoute::QueueItem { address, id } => {
+            handle_agent_ipc_queue_item(&address, id, req, state, access, discovery_env)
+        }
+        other => handle_agent_ipc_queue_item_post(other, req, state, discovery_env),
+    }
+}
+
+fn handle_agent_ipc_queue_item(
+    address: &spawn_core::tui::TerminalAddress,
+    id: i64,
+    req: &IpcRequest,
+    state: &IpcState,
+    access: serve::auth_token::AuthPrincipal,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+) -> IpcResponse {
+    let target = ipc_queue_target(address, state, discovery_env);
+    match req.method.as_str() {
+        "GET" | "HEAD" => ipc_agent_answer_response(
+            req,
+            serve::agent_queue::get_queue_item_answer(
+                &state.pools.reader,
+                target,
+                id,
+                serve::agent_visibility(access),
+            ),
+        ),
+        "PATCH" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
+            serve::agent_queue::edit_queue_item_bytes(pools.human, target, id, &req.body)
+        })),
+        "DELETE" => ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| {
+            serve::agent_queue::cancel_queue_item_bytes(pools.human, target, id)
+        })),
+        _ => ipc_not_allowed("GET, HEAD, PATCH, DELETE"),
+    }
+}
+
+fn handle_agent_ipc_queue_item_post(
+    route: serve::AgentRoute,
+    req: &IpcRequest,
+    state: &IpcState,
+    discovery_env: &spawn_host::HerdrDiscoveryEnv,
+) -> IpcResponse {
+    if req.method != "POST" {
+        return ipc_not_allowed("POST");
+    }
+    ipc_result_json(ipc_agent_queue_pools(state).and_then(|pools| match route {
+        serve::AgentRoute::QueueReorder { address, id } => {
+            serve::agent_queue::reorder_queue_item_bytes(
+                pools.human,
+                ipc_queue_target(&address, state, discovery_env),
+                id,
+                &req.body,
+            )
+        }
+        serve::AgentRoute::QueuePromote { address, id } => {
+            serve::agent_queue::promote_queue_item_bytes(
+                pools.human,
+                ipc_queue_target(&address, state, discovery_env),
+                id,
+                &req.body,
+            )
+        }
+        serve::AgentRoute::QueueCancel { address, id } => {
+            serve::agent_queue::cancel_queue_item_bytes(
+                pools.human,
+                ipc_queue_target(&address, state, discovery_env),
+                id,
+            )
+        }
+        _ => Ok((500, json!({ "error": "unreachable non-queue route" }))),
+    }))
 }
 
 fn handle_hello(state: &IpcState) -> IpcResponse {
@@ -1271,6 +1427,14 @@ mod truth_tests {
                         mutations.fetch_add(1, Ordering::SeqCst);
                         json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "status": "idle", "turn": 2 } })
                     }
+                    "terminal.send" => {
+                        mutations.fetch_add(1, Ordering::SeqCst);
+                        json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "status": "working", "turn": 2, "started": true } })
+                    }
+                    "terminal.interrupt" => {
+                        mutations.fetch_add(1, Ordering::SeqCst);
+                        json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "outcome": "stopped", "key": "esc" } })
+                    }
                     "hello" => json!({ "jsonrpc": "2.0", "id": req["id"], "result": {} }),
                     other => panic!("unexpected rpc method {other}"),
                 };
@@ -1451,5 +1615,277 @@ mod truth_tests {
         let act_resp = dispatch_buffered(&act, state);
         assert_eq!(act_resp.status, 200);
         assert_eq!(mutations.load(Ordering::SeqCst), 1);
+    }
+
+    fn assert_ipc_queue_viewer_rbac(
+        state: &IpcState,
+        ext_reads: &std::sync::atomic::AtomicUsize,
+        mutations: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        for (h_key, h_val) in [
+            ("x-spawn-role", "viewer"),
+            ("authorization", "Bearer sv1.123.sig"),
+        ] {
+            let ok_list = dispatch_buffered(
+                &ipc_request("GET", "/api/agents/t1/queue", "", vec![(h_key, h_val)]),
+                state,
+            );
+            assert_eq!(ok_list.status, 200, "viewer managed list {h_key}={h_val}");
+            for ext in ["/api/agents/t2/queue", "/api/agents/t2/queue/1"] {
+                let deny =
+                    dispatch_buffered(&ipc_request("GET", ext, "", vec![(h_key, h_val)]), state);
+                assert_eq!(deny.status, 403, "viewer ext {ext}");
+            }
+            for (method, path, body) in [
+                (
+                    "POST",
+                    "/api/agents/t1/queue",
+                    br#"{"mode":"queue","text":"hi"}"#.as_slice(),
+                ),
+                ("PATCH", "/api/agents/t1/queue/1", br#"{"text":"edit"}"#),
+                ("DELETE", "/api/agents/t1/queue/1", b""),
+                ("POST", "/api/agents/t1/queue/drain", b"{}"),
+                ("POST", "/api/agents/t1/events/sync", b"{}"),
+            ] {
+                let mut r = ipc_request(method, path, "", vec![(h_key, h_val)]);
+                r.body = body.to_vec();
+                if method == "POST" && path.ends_with("/queue") {
+                    r.idempotency_key = Some("viewer-q-key".to_string());
+                }
+                assert_eq!(
+                    dispatch_buffered(&r, state).status,
+                    403,
+                    "viewer {method} {path}"
+                );
+            }
+        }
+        assert_eq!(ext_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(mutations.load(Ordering::SeqCst), 0);
+    }
+
+    fn ipc_queue_req(method: &str, path: &str, body: &[u8], idem_key: Option<&str>) -> IpcRequest {
+        let mut req = ipc_request(method, path, "", vec![]);
+        req.body = body.to_vec();
+        req.idempotency_key = idem_key.map(str::to_string);
+        req
+    }
+
+    fn assert_ipc_queue_lifecycle_and_sync(
+        state: &IpcState,
+        mutations: &std::sync::atomic::AtomicUsize,
+    ) {
+        let (id1, id2, id3) = assert_ipc_queue_crud_and_reorder(state);
+        assert_ipc_queue_cancel_promote_drain_and_sync(state, mutations, id1, id2, id3);
+    }
+
+    fn assert_ipc_queue_crud_and_reorder(state: &IpcState) -> (i64, i64, i64) {
+        let post1 = ipc_queue_req(
+            "POST",
+            "/api/agents/t2/queue",
+            br#"{"mode":"queue","text":"ipc first"}"#,
+            Some("ipc-q-1"),
+        );
+        let r1 = dispatch_buffered(&post1, state);
+        assert_eq!(r1.status, 202);
+        let b1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let id1 = b1["item"]["id"].as_i64().unwrap();
+
+        let replay = dispatch_buffered(&post1, state);
+        assert_eq!(replay.status, 200);
+        let brep: Value = serde_json::from_slice(&replay.body).unwrap();
+        assert_eq!(brep["replayed"], true);
+        assert_eq!(brep["item"]["id"], id1);
+
+        let mismatch = ipc_queue_req(
+            "POST",
+            "/api/agents/t2/queue",
+            br#"{"mode":"queue","text":"other"}"#,
+            Some("ipc-q-1"),
+        );
+        assert_eq!(dispatch_buffered(&mismatch, state).status, 409);
+
+        let enqueue = |text: &str, key: &str| -> i64 {
+            let body = format!(r#"{{"mode":"queue","text":"{text}"}}"#);
+            let resp = dispatch_buffered(
+                &ipc_queue_req("POST", "/api/agents/t2/queue", body.as_bytes(), Some(key)),
+                state,
+            );
+            assert_eq!(resp.status, 202);
+            serde_json::from_slice::<Value>(&resp.body).unwrap()["item"]["id"]
+                .as_i64()
+                .unwrap()
+        };
+        let id2 = enqueue("ipc second", "ipc-q-2");
+        let id3 = enqueue("ipc third", "ipc-q-3");
+
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req(
+                    "PATCH",
+                    &format!("/api/agents/t2/queue/{id1}"),
+                    br#"{"text":"ipc edited"}"#,
+                    None
+                ),
+                state
+            )
+            .status,
+            200
+        );
+        let reordered: Value = serde_json::from_slice(
+            &dispatch_buffered(
+                &ipc_queue_req(
+                    "POST",
+                    &format!("/api/agents/t2/queue/{id2}/reorder"),
+                    format!(r#"{{"before_id":{id1}}}"#).as_bytes(),
+                    None,
+                ),
+                state,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(reordered["items"][0]["id"], id2);
+        (id1, id2, id3)
+    }
+
+    fn assert_ipc_queue_cancel_promote_drain_and_sync(
+        state: &IpcState,
+        mutations: &std::sync::atomic::AtomicUsize,
+        id1: i64,
+        id2: i64,
+        id3: i64,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req(
+                    "POST",
+                    &format!("/api/agents/t2/queue/{id1}/cancel"),
+                    b"",
+                    None
+                ),
+                state
+            )
+            .status,
+            200
+        );
+        let r4 = dispatch_buffered(
+            &ipc_queue_req(
+                "POST",
+                "/api/agents/t2/queue",
+                br#"{"mode":"queue","text":"ipc fourth"}"#,
+                Some("ipc-q-4"),
+            ),
+            state,
+        );
+        let id4 = serde_json::from_slice::<Value>(&r4.body).unwrap()["item"]["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req("DELETE", &format!("/api/agents/t2/queue/{id4}"), b"", None),
+                state
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            dispatch_buffered(
+                &ipc_queue_req(
+                    "POST",
+                    &format!("/api/agents/t2/queue/{id3}/promote"),
+                    b"{}",
+                    None
+                ),
+                state
+            )
+            .status,
+            200
+        );
+        let drain_val: Value = serde_json::from_slice(
+            &dispatch_buffered(
+                &ipc_queue_req("POST", "/api/agents/t2/queue/drain", b"", None),
+                state,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(drain_val["drained"], true);
+        assert_eq!(drain_val["item"]["id"], id2);
+        assert_eq!(mutations.load(Ordering::SeqCst), 2);
+
+        let sync1: Value = serde_json::from_slice(
+            &dispatch_buffered(
+                &ipc_queue_req("POST", "/api/agents/t2/events/sync", b"", None),
+                state,
+            )
+            .body,
+        )
+        .unwrap();
+        let rec = sync1["received"].as_u64().unwrap();
+        assert!(rec >= 1, "{sync1}");
+        assert_eq!(sync1["inserted"], rec);
+        assert_eq!(sync1["deduplicated"], 0);
+        let sync2: Value = serde_json::from_slice(
+            &dispatch_buffered(
+                &ipc_queue_req("POST", "/api/agents/t2/events/sync", b"{}", None),
+                state,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(sync2["inserted"], 0);
+        assert_eq!(sync2["deduplicated"], rec);
+    }
+
+    #[test]
+    fn ipc_agent_queue_and_events_sync_parity_and_viewer_rbac() {
+        use std::sync::atomic::AtomicUsize;
+
+        let Some(base_url) = crate::env_value("SPAWN_TEST_DATABASE_URL") else {
+            eprintln!("SPAWN_TEST_DATABASE_URL unset; skipping PG IPC queue parity test");
+            return;
+        };
+        let schema = spawn_postgres::testing::TestSchema::new("ipc_agent_queue");
+        let store = spawn_postgres::PostgresStore::connect_in_schema_with_options(
+            &base_url,
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("connect test schema");
+        store.migrate().expect("migrate schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let owner_in_schema = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let urls = crate::serve::ipc::RoleUrls::from_owner(&owner_in_schema).expect("role urls");
+
+        let dir = ScratchDir::new("ipc-agent-queue");
+        let mock_sock = PathBuf::from(format!("/tmp/sp-ipc-q-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&mock_sock);
+        let ext_reads = Arc::new(AtomicUsize::new(0));
+        let mutations = Arc::new(AtomicUsize::new(0));
+        let srv =
+            spawn_mock_ipc_agent_uds(&mock_sock, Arc::clone(&ext_reads), Arc::clone(&mutations));
+        let state = IpcState::with_test_wait_timeout(
+            urls,
+            dir.0.join("cas"),
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .with_test_agent_socket(mock_sock.clone());
+
+        assert_ipc_queue_viewer_rbac(&state, &ext_reads, &mutations);
+        assert_ipc_queue_lifecycle_and_sync(&state, &mutations);
+
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&mock_sock) {
+            use std::io::Write as _;
+            let _ = stream.write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"__stop\",\"params\":{}}\n",
+            );
+        }
+        srv.join().expect("join mock srv");
+        let _ = std::fs::remove_file(&mock_sock);
     }
 }

@@ -89,6 +89,22 @@ pub fn redact_event(kind: &mut EventKind) {
                 redact_strings(evidence);
             }
         }
+        EventKind::AgentObserved {
+            summary, metadata, ..
+        } => {
+            if let Some(text) = summary.as_mut() {
+                clean(text);
+            }
+            redact_strings(metadata);
+        }
+        EventKind::AgentQueueUpdated { summary, error, .. } => {
+            if let Some(text) = summary.as_mut() {
+                clean(text);
+            }
+            if let Some(text) = error.as_mut() {
+                clean(text);
+            }
+        }
         _ => {}
     }
 }
@@ -919,5 +935,45 @@ mod tests {
             started("git status"),
             "nothing to redact: still whole"
         );
+    }
+
+    #[test]
+    fn agent_observed_and_queue_updated_redact_secrets() {
+        let mut observed = EventKind::AgentObserved {
+            terminal_address: "t1".to_string(),
+            engine: Some("claude".to_string()),
+            native_session_id: None,
+            fidelity: "screen_only".to_string(),
+            origins: vec!["herdr_pty".to_string()],
+            event_kind: "error_observed".to_string(),
+            summary: Some("key sk-ant-secret1234567890abcdef failed".to_string()),
+            observed_at_ms: Some(1),
+            metadata: serde_json::json!({
+                "token": "ghp_0123456789abcdefghij012345",
+                "note": "AKIAIOSFODNN7EXAMPLE"
+            }),
+        };
+        redact_event(&mut observed);
+        let wire = serde_json::to_string(&observed).expect("serialize");
+        assert!(!wire.contains("sk-ant-secret"));
+        assert!(!wire.contains("ghp_012345"));
+        assert!(!wire.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(wire.contains(REDACTED));
+
+        let mut queued = EventKind::AgentQueueUpdated {
+            terminal_address: "t1".to_string(),
+            queue_id: 7,
+            action: "failed".to_string(),
+            mode: "steer".to_string(),
+            status: "failed".to_string(),
+            principal: "human".to_string(),
+            summary: Some("Authorization: Bearer supersecret_token_999".to_string()),
+            error: Some("curl PGPASSWORD=topsecret failed".to_string()),
+        };
+        redact_event(&mut queued);
+        let qwire = serde_json::to_string(&queued).expect("serialize");
+        assert!(!qwire.contains("supersecret_token_999"));
+        assert!(!qwire.contains("topsecret"));
+        assert!(qwire.contains(REDACTED));
     }
 }
