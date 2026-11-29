@@ -17,12 +17,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, GIT_POINTER_THRESHOLD,
-    GitOid, GitOidCache, JournalEntry, NS_BLOB, Snapshot, Store, Tree, TreeEntry, TreeEntryKind,
-    TreeMutation, empty_tree_digest, is_valid_entry_name, project_snapshot_oid, project_tree_oid,
-    sha256_of, sha256_reader,
+    GcFenceBinding, GitOid, GitOidCache, JournalEntry, NS_BLOB, PersistentGcReport, Snapshot,
+    Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,
+    project_snapshot_oid, project_tree_oid, sha256_of, sha256_reader,
 };
 
 use crate::canonical_root;
@@ -959,23 +960,38 @@ impl CasMerkleStore {
         Ok(next)
     }
 
+    fn flatten_opt_tree(
+        &self,
+        tree: Option<&Digest>,
+    ) -> Result<BTreeMap<Vec<u8>, TreeEntry>, D6StoreError> {
+        match tree {
+            Some(tree) => self.flatten_tree(tree),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
     /// Scan `workspace_dir` under `policy`, failing closed on malformed ignore files or special files.
     pub fn scan_workspace_tree(
         &self,
         workspace_dir: &Path,
         policy: &TrackedSetPolicy<'_>,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
-        let base_map = match policy.base_tree {
-            Some(tree) => self.flatten_tree(tree)?,
-            None => BTreeMap::new(),
-        };
-        let main_map = match policy.main_tree {
-            Some(tree) => self.flatten_tree(tree)?,
-            None => BTreeMap::new(),
-        };
+        self.scan_workspace_tree_with_pending(workspace_dir, policy, None)
+    }
+
+    pub(crate) fn scan_workspace_tree_with_pending(
+        &self,
+        workspace_dir: &Path,
+        policy: &TrackedSetPolicy<'_>,
+        pending_main_tree: Option<&Digest>,
+    ) -> Result<Vec<ScannedEntry>, D6StoreError> {
+        let base_map = self.flatten_opt_tree(policy.base_tree)?;
+        let pending_map = self.flatten_opt_tree(pending_main_tree)?;
+        let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
         let mut scanner = WorkspaceScanner {
             base_map: &base_map,
+            pending_map: &pending_map,
             main_map: &main_map,
             matcher,
             entries: Vec::new(),
@@ -995,14 +1011,24 @@ impl CasMerkleStore {
         candidate_tree: &Digest,
         policy: &TrackedSetPolicy<'_>,
     ) -> Result<(), D6StoreError> {
-        let base_map = match policy.base_tree {
-            Some(tree) => self.flatten_tree(tree)?,
-            None => BTreeMap::new(),
-        };
-        let main_map = match policy.main_tree {
-            Some(tree) => self.flatten_tree(tree)?,
-            None => BTreeMap::new(),
-        };
+        self.verify_no_ignored_untracked_leaks_with_pending(
+            workspace_dir,
+            candidate_tree,
+            policy,
+            None,
+        )
+    }
+
+    pub(crate) fn verify_no_ignored_untracked_leaks_with_pending(
+        &self,
+        workspace_dir: &Path,
+        candidate_tree: &Digest,
+        policy: &TrackedSetPolicy<'_>,
+        pending_main_tree: Option<&Digest>,
+    ) -> Result<(), D6StoreError> {
+        let base_map = self.flatten_opt_tree(policy.base_tree)?;
+        let pending_map = self.flatten_opt_tree(pending_main_tree)?;
+        let main_map = self.flatten_opt_tree(policy.main_tree)?;
         let matcher = IgnoreMatcher::for_workspace(workspace_dir, &policy.extra_exclude_files)?;
         let candidate_map = self.flatten_tree(candidate_tree)?;
         for rel_bytes in candidate_map.keys() {
@@ -1013,7 +1039,8 @@ impl CasMerkleStore {
                     rule: ".git internal component".to_string(),
                 });
             }
-            let in_both = base_map.contains_key(rel_bytes) && main_map.contains_key(rel_bytes);
+            let in_base = base_map.contains_key(rel_bytes) || pending_map.contains_key(rel_bytes);
+            let in_both = in_base && main_map.contains_key(rel_bytes);
             if matches_engine_runtime(rel_bytes) && !in_both {
                 return Err(D6StoreError::IgnoredLeak {
                     path: rel_str,
@@ -1026,7 +1053,7 @@ impl CasMerkleStore {
                     rule: "BUILD_OUTPUT".to_string(),
                 });
             }
-            if !base_map.contains_key(rel_bytes)
+            if !in_base
                 && let Some(rule) =
                     matcher.check_with_ancestors_on_disk(workspace_dir, rel_bytes)?
             {
@@ -1712,6 +1739,7 @@ fn contains_subpath(rel_bytes: &[u8], pat: &[u8]) -> bool {
 
 struct WorkspaceScanner<'a> {
     base_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
+    pending_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     main_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     matcher: IgnoreMatcher,
     entries: Vec<ScannedEntry>,
@@ -1763,8 +1791,10 @@ impl WorkspaceScanner<'_> {
                     continue;
                 }
 
-                let in_both_dir = has_descendant(self.base_map, &rel_path)
-                    && has_descendant(self.main_map, &rel_path);
+                let has_base_or_pending_dir = has_descendant(self.base_map, &rel_path)
+                    || has_descendant(self.pending_map, &rel_path);
+                let in_both_dir =
+                    has_base_or_pending_dir && has_descendant(self.main_map, &rel_path);
                 if (matches_engine_runtime(&rel_path) || matches_build_output(&rel_path))
                     && !in_both_dir
                 {
@@ -1772,12 +1802,13 @@ impl WorkspaceScanner<'_> {
                 }
                 let dir_ignored =
                     parent_ignored || self.matcher.is_ignored(&rel_path, true).is_some();
-                if dir_ignored && !has_descendant(self.base_map, &rel_path) {
+                if dir_ignored && !has_base_or_pending_dir {
                     continue;
                 }
                 self.walk_dir(&entry.path(), &rel_path, dir_ignored)?;
             } else if ftype.is_symlink() {
-                let in_base = self.base_map.contains_key(&rel_path);
+                let in_base = self.base_map.contains_key(&rel_path)
+                    || self.pending_map.contains_key(&rel_path);
                 let in_both = in_base && self.main_map.contains_key(&rel_path);
                 if self.should_skip_leaf(&rel_path, in_base, in_both, parent_ignored) {
                     continue;
@@ -1787,7 +1818,8 @@ impl WorkspaceScanner<'_> {
                     kind: ScannedKind::Symlink,
                 });
             } else if ftype.is_file() {
-                let in_base = self.base_map.contains_key(&rel_path);
+                let in_base = self.base_map.contains_key(&rel_path)
+                    || self.pending_map.contains_key(&rel_path);
                 let in_both = in_base && self.main_map.contains_key(&rel_path);
                 if self.should_skip_leaf(&rel_path, in_base, in_both, parent_ignored) {
                     continue;
@@ -2239,6 +2271,280 @@ pub(crate) fn is_pointer_sized(entry: &TreeEntry) -> bool {
         && entry.size > GIT_POINTER_THRESHOLD
 }
 
+/// Telemetry from [`reconcile_refs_journal`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Journal entries with `seq > pg_latest_ref_seq` inspected.
+    pub entries_considered: usize,
+    /// Journal entries applied to `ledger` during replay.
+    pub entries_replayed: usize,
+    /// Journal entries whose ref target already matched `ledger` (idempotent no-ops).
+    pub already_applied: usize,
+    /// Highest committed `seq` present in `<cas>/refs.journal` (`0` if empty).
+    pub last_journal_seq: u64,
+    /// Highest `RefLedger` log `seq` observed/committed at end of reconciliation.
+    pub last_ledger_seq: u64,
+}
+
+/// Replay `refs.journal` entries with `seq > pg_latest_ref_seq` into `ledger` cleanly using
+/// fast-forward validation (`#113` Fine Item 7.2.2). Does not re-append to `refs.journal`.
+pub fn reconcile_refs_journal<L: RefLedger + ?Sized>(
+    store: &CasMerkleStore,
+    ledger: &L,
+    pg_latest_ref_seq: u64,
+    reason_prefix: &str,
+) -> Result<ReconcileReport, D6StoreError> {
+    let _journal_lock = store.lock_refs_journal()?;
+    let all_entries = store.cas().read_ref_journal()?;
+    let last_journal_seq = all_entries.iter().map(|e| e.seq).max().unwrap_or(0);
+    let journal_ts: HashMap<Digest, i64> = all_entries
+        .into_iter()
+        .map(|e| (e.new_snapshot, e.at_ms))
+        .collect();
+
+    let suffix = store.cas().reconcile_entries_after(pg_latest_ref_seq)?;
+    if suffix.is_empty() {
+        return Ok(ReconcileReport {
+            entries_considered: 0,
+            entries_replayed: 0,
+            already_applied: 0,
+            last_journal_seq,
+            last_ledger_seq: pg_latest_ref_seq,
+        });
+    }
+
+    let mut current_refs: HashMap<(String, String), Digest> = ledger
+        .list_refs(None)?
+        .into_iter()
+        .map(|r| ((r.project, r.name), r.snapshot))
+        .collect();
+
+    let mut oid_cache: HashMap<Digest, GitOid> = HashMap::new();
+    let mut last_ledger_seq = pg_latest_ref_seq;
+    let mut entries_replayed = 0_usize;
+    let mut already_applied = 0_usize;
+
+    for entry in &suffix {
+        let kind = parse_ledger_ref_kind(&entry.kind)?;
+        let commit = store.cas().get_commit_object(&entry.new_snapshot)?;
+        let expected_oid = ensure_snapshot_recorded_in_ledger(
+            store,
+            ledger,
+            &entry.project,
+            &entry.new_snapshot,
+            Some(entry.at_ms),
+            &journal_ts,
+            &mut oid_cache,
+        )?;
+        if expected_oid != entry.git_oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "refs.journal entry",
+                expected: entry.git_oid.to_hex(),
+                actual: expected_oid.to_hex(),
+            });
+        }
+
+        let key = (entry.project.clone(), entry.name.clone());
+        let existing = current_refs.get(&key).cloned();
+        if existing.as_ref() == Some(&entry.new_snapshot) {
+            already_applied += 1;
+            continue;
+        }
+        if existing != entry.old_snapshot {
+            return Err(D6StoreError::Ledger(format!(
+                "non-fast-forward refs.journal replay on ({}, {}) seq {}: expected old={:?}, found={:?}",
+                entry.project, entry.name, entry.seq, entry.old_snapshot, existing
+            )));
+        }
+
+        let applied_seq = replay_reconcile_entry(ledger, entry, kind, &commit, reason_prefix)?;
+        current_refs.insert(key, entry.new_snapshot.clone());
+        last_ledger_seq = last_ledger_seq.max(applied_seq);
+        entries_replayed += 1;
+    }
+
+    Ok(ReconcileReport {
+        entries_considered: suffix.len(),
+        entries_replayed,
+        already_applied,
+        last_journal_seq,
+        last_ledger_seq,
+    })
+}
+
+fn replay_reconcile_entry<L: RefLedger + ?Sized>(
+    ledger: &L,
+    entry: &JournalEntry,
+    kind: D6RefKind,
+    commit: &CommitObject,
+    reason_prefix: &str,
+) -> Result<u64, D6StoreError> {
+    let reason = format!("{reason_prefix}:seq={}", entry.seq);
+    match kind {
+        D6RefKind::Main => {
+            let task_id = if entry.old_snapshot.is_some() {
+                let parsed = match commit {
+                    CommitObject::V2(v2) => v2.intent.task_id.ok_or_else(|| {
+                        D6StoreError::InvalidInput(format!(
+                            "reconciling main advance seq={} CommitV2 missing intent.task_id",
+                            entry.seq
+                        ))
+                    })?,
+                    CommitObject::V1(snap) => extract_spawn_task_trailer(&snap.commit_body)
+                        .ok_or_else(|| {
+                            D6StoreError::InvalidInput(format!(
+                                "reconciling main advance seq={} missing Spawn-Task trailer",
+                                entry.seq
+                            ))
+                        })?,
+                };
+                Some(parsed)
+            } else {
+                None
+            };
+            ledger.land_main_ref(
+                &entry.project,
+                &entry.name,
+                entry.old_snapshot.as_ref(),
+                &entry.new_snapshot,
+                task_id,
+                &reason,
+            )
+        }
+        D6RefKind::Branch | D6RefKind::Wip | D6RefKind::Tag => ledger.cas_ref(
+            &entry.project,
+            &entry.name,
+            kind,
+            entry.old_snapshot.as_ref(),
+            &entry.new_snapshot,
+            &reason,
+        ),
+    }
+}
+
+fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
+    store: &CasMerkleStore,
+    ledger: &L,
+    project: &str,
+    snapshot_id: &Digest,
+    override_at_ms: Option<i64>,
+    journal_ts: &HashMap<Digest, i64>,
+    oid_cache: &mut HashMap<Digest, GitOid>,
+) -> Result<GitOid, D6StoreError> {
+    if let Some(row) = ledger.get_snapshot(snapshot_id)? {
+        oid_cache.insert(snapshot_id.clone(), row.git_oid);
+        return Ok(row.git_oid);
+    }
+    let commit = store.cas().get_commit_object(snapshot_id)?;
+    let mut parent_oids = Vec::with_capacity(commit.parents().len());
+    for parent in commit.parents() {
+        let p_oid = ensure_snapshot_recorded_in_ledger(
+            store, ledger, project, parent, None, journal_ts, oid_cache,
+        )?;
+        parent_oids.push(p_oid);
+    }
+    let commit_oid = store.project_commit_object_oid(&commit, &parent_oids)?;
+    let at_ms = override_at_ms
+        .or_else(|| journal_ts.get(snapshot_id).copied())
+        .or_else(|| commit.created_at_ms())
+        .unwrap_or(0);
+    let _ = ledger.record_snapshot(
+        snapshot_id,
+        &commit_oid,
+        commit.tree(),
+        commit.parents(),
+        project,
+        at_ms,
+    )?;
+    oid_cache.insert(snapshot_id.clone(), commit_oid);
+    Ok(commit_oid)
+}
+
+fn parse_ledger_ref_kind(raw: &str) -> Result<D6RefKind, D6StoreError> {
+    match raw {
+        "main" => Ok(D6RefKind::Main),
+        "branch" => Ok(D6RefKind::Branch),
+        "wip" => Ok(D6RefKind::Wip),
+        "tag" => Ok(D6RefKind::Tag),
+        other => Err(D6StoreError::InvalidInput(format!(
+            "unknown refs.journal ref kind {other:?}"
+        ))),
+    }
+}
+
+fn extract_spawn_task_trailer(commit_body: &[u8]) -> Option<i64> {
+    let text = String::from_utf8_lossy(commit_body);
+    let mut parsed = None;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Spawn-Task:")
+            && let Ok(id) = rest.trim().parse::<i64>()
+        {
+            parsed = Some(id);
+        }
+    }
+    parsed
+}
+
+/// Validated GC Fence identity and log sequence alignment status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcFenceStatus {
+    /// Active database identity verified against `<cas_root>/.gc-fence`.
+    pub binding: GcFenceBinding,
+    /// Live PostgreSQL `spawn_ref_log` sequence checked against journal.
+    pub pg_latest_ref_seq: u64,
+    /// Latest committed `seq` in `<cas_root>/refs.journal`.
+    pub journal_latest_seq: u64,
+}
+
+/// Bind `store`'s CAS root to `binding` (`<cas_root>/.gc-fence`) idempotently.
+pub fn bind_store_gc_fence(
+    store: &CasMerkleStore,
+    binding: &GcFenceBinding,
+) -> Result<(), D6StoreError> {
+    store.cas().bind_gc_fence(binding)?;
+    Ok(())
+}
+
+/// Verify `<cas_root>/.gc-fence` against `live_binding` and assert `pg_latest_ref_seq >= journal_latest_seq`.
+pub fn check_gc_fence(
+    store: &CasMerkleStore,
+    live_binding: &GcFenceBinding,
+    pg_latest_ref_seq: u64,
+) -> Result<GcFenceStatus, D6StoreError> {
+    let _journal_lock = store.lock_refs_journal()?;
+    let journal_latest_seq = store.cas().latest_seq()?;
+    store
+        .cas()
+        .verify_gc_fence(live_binding, pg_latest_ref_seq, journal_latest_seq)?;
+    Ok(GcFenceStatus {
+        binding: live_binding.clone(),
+        pg_latest_ref_seq,
+        journal_latest_seq,
+    })
+}
+
+/// Collect live reachability roots across ALL projects in `ledger` and run one 2-round / grace-window
+/// [`Store::gc_persistent`] pass protected by `.gc-fence`.
+pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
+    store: &CasMerkleStore,
+    ledger: &L,
+    live_binding: &GcFenceBinding,
+    pg_latest_ref_seq: u64,
+    grace: Duration,
+) -> Result<PersistentGcReport, D6StoreError> {
+    let _journal_lock = store.lock_refs_journal()?;
+    let all_refs = ledger.list_refs(None)?;
+    let mut unique_roots = BTreeSet::new();
+    for r in all_refs {
+        unique_roots.insert(r.snapshot);
+    }
+    let roots: Vec<Digest> = unique_roots.into_iter().collect();
+    let report = store
+        .cas()
+        .gc_persistent(&roots, live_binding, pg_latest_ref_seq, grace)?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Barrier;
@@ -2285,5 +2591,14 @@ mod tests {
         symlink(&outside, &lock_path).expect("symlink lock");
         let err = store_a.lock_refs_journal().err().expect("reject symlink");
         assert!(matches!(err, D6StoreError::Cas(CasError::NotPlain(_))));
+    }
+
+    #[test]
+    fn extract_spawn_task_trailer_reads_last_valid_task_line() {
+        let body =
+            b"author a 1 +0000\ncommitter b 2 +0000\n\nmsg\n\nSpawn-Task: 42\nSpawn-Head: abcdef\n";
+        assert_eq!(extract_spawn_task_trailer(body), Some(42));
+        let none = b"author a 1 +0000\ncommitter b 2 +0000\n\nplain commit\n";
+        assert_eq!(extract_spawn_task_trailer(none), None);
     }
 }

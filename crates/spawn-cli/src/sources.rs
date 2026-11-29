@@ -49,7 +49,7 @@ use spawn_host::d6_workspace::D6Workspace;
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, LocalWorkspaceStore,
-    RefLedger, WorkspaceBackend as HostWorkspaceBackend,
+    RefLedger,
 };
 use spawn_postgres::{PostgresStore, RefKind};
 
@@ -464,123 +464,34 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
     }
 }
 
-/// Closed project storage backend classification resolved from host boundary
-/// markers, root marker, D6 ledger state, and optional environment configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectStorage {
-    Git,
-    D6,
-}
-
-impl ProjectStorage {
-    pub(crate) const fn is_d6(self) -> bool {
-        matches!(self, Self::D6)
-    }
-}
-
-/// Signals evaluated by [`project_storage`] / [`project_storage_with_env`].
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ProjectStorageQuery<'a> {
-    pub(crate) root: Option<&'a Path>,
-    pub(crate) git_dir: Option<&'a Path>,
-    pub(crate) ledger_only_d6: bool,
-}
-
-/// Single source of truth determining whether a project or workspace root uses
-/// [`ProjectStorage::D6`] or [`ProjectStorage::Git`].
-pub(crate) fn project_storage_with_env(
-    query: ProjectStorageQuery<'_>,
-    env_backend: Option<&str>,
-) -> ProjectStorage {
-    let border_ro = query
-        .git_dir
-        .is_some_and(|dir| spawn_host::is_readonly_border(dir).unwrap_or(false));
-    let root_d6 = query.root.is_some_and(|root| {
-        matches!(
-            spawn_host::root_backend(root),
-            Ok(Some(HostWorkspaceBackend::D6))
-        )
-    });
-    let env_d6 = env_backend.is_some_and(|value| value.trim().eq_ignore_ascii_case("d6"));
-    if border_ro || root_d6 || (query.git_dir.is_none() && query.ledger_only_d6) || env_d6 {
-        ProjectStorage::D6
-    } else {
-        ProjectStorage::Git
-    }
-}
-
-/// Convenience wrapper for [`project_storage_with_env`] reading `SPAWN_WORKSPACE_BACKEND`.
-pub(crate) fn project_storage(query: ProjectStorageQuery<'_>) -> ProjectStorage {
-    let env_backend = crate::config::env_value("SPAWN_WORKSPACE_BACKEND");
-    project_storage_with_env(query, env_backend.as_deref())
-}
-
 /// Resolve workspace backend settings for `root` without claiming the root on disk
 /// or caching into [`WorkspaceSettings::from_env`]'s process-global `OnceLock`.
-/// When `SPAWN_WORKSPACE_BACKEND` is unset, resolves `Auto` (following `root`'s marker
-/// or selecting `D6` on clean roots).
+/// Validates `SPAWN_WORKSPACE_BACKEND` and refuses retired markers/directories fail-closed.
 pub(crate) fn workspace_settings_readonly(
     root: &Path,
 ) -> Result<crate::config::WorkspaceSettings, String> {
-    fn marked_probe(r: &Path) -> Result<Option<HostWorkspaceBackend>, String> {
-        spawn_host::root_backend(r).map_err(|error| error.to_string())
-    }
-
     let raw_backend = crate::config::env_value("SPAWN_WORKSPACE_BACKEND");
-    let existing = spawn_host::root_backend(root)
-        .map_err(|error| format!("read workspace backend under {}: {error}", root.display()))?;
     let configured = crate::config::workspace_backend(raw_backend.as_deref())?;
     let d6 = crate::config::D6RuntimeConfig::from_env()?;
     let max_file_bytes = crate::config::workspace_max_file_bytes();
 
-    let probes = crate::config::Probes {
-        marked: &marked_probe,
-    };
-    let settings =
-        crate::config::WorkspaceSettings::resolve(configured, root, &probes, max_file_bytes)?
-            .with_d6(d6);
-    if let Some(there) = existing
-        && !spawn_host::workspace::backends_compatible(there, settings.active)
-    {
-        return Err(format!(
-            "workspace root {} is claimed by {} backend, refusing {}",
-            root.display(),
-            there.name(),
-            settings.active.name()
-        ));
-    }
-    Ok(settings)
+    Ok(crate::config::WorkspaceSettings::resolve(
+        configured,
+        root,
+        &crate::config::Probes::host(),
+        max_file_bytes,
+    )?
+    .with_d6(d6))
 }
 
-/// Construct a [`LocalWorkspaceStore`] for the legacy `git` workspace backend.
-pub(crate) fn open_non_d6_store(
-    settings: &crate::config::WorkspaceSettings,
-    repo: &Path,
-    root: &Path,
-) -> Result<LocalWorkspaceStore, String> {
-    match settings.active {
-        HostWorkspaceBackend::Git => Ok(LocalWorkspaceStore::git(
-            repo,
-            root,
-            settings.max_file_bytes,
-        )),
-        HostWorkspaceBackend::D6 => {
-            Err("workspace backend d6 requires CAS and RefLedger configuration".to_string())
-        }
-    }
-}
-
-/// Open a backend-aware [`LocalWorkspaceStore`] bound to `pg` using explicit `settings`.
+/// Open a D6 [`LocalWorkspaceStore`] bound to `pg` using explicit `settings`.
 pub(crate) fn open_store_readonly_with_settings(
     settings: &crate::config::WorkspaceSettings,
     repo: &Path,
     root: &Path,
     pg: &Arc<PostgresStore>,
 ) -> Result<LocalWorkspaceStore, String> {
-    match settings.active {
-        HostWorkspaceBackend::D6 => settings.store_with_pg(repo, root, Arc::clone(pg)),
-        HostWorkspaceBackend::Git => open_non_d6_store(settings, repo, root),
-    }
+    settings.store_with_pg(repo, root, Arc::clone(pg))
 }
 
 /// Open a read-only backend-aware [`LocalWorkspaceStore`] resolved from environment + root marker.
@@ -606,6 +517,7 @@ pub(crate) fn open_d6_workspace_borrowed<'a>(
         CasMerkleStore::open(&cas_dir)
             .map_err(|error| format!("open D6 CAS store at {}: {error}", cas_dir.display()))?,
     );
+    crate::storage::ensure_store_gc_fence_bound(&cas, pg)?;
     let ledger = Arc::new(BorrowedPgRefLedger::new(pg));
     let mut store = D6Workspace::new(
         repo.to_string_lossy().into_owned(),
@@ -620,8 +532,7 @@ pub(crate) fn open_d6_workspace_borrowed<'a>(
     Ok(store)
 }
 
-/// Read non-marker conflict `<root>/.main-copies/<agent>` directly under `root` in tests,
-/// supporting both Git hex commits and D6 `sha256:...` digests when `root` is a D6 workspace root.
+/// Read non-marker conflict `<root>/.main-copies/<agent>` directly under `root` in tests.
 #[cfg(test)]
 pub(crate) fn read_main_copies_at(root: &Path, agent: &str) -> Option<(String, Vec<String>)> {
     use spawn_host::tree_path::TreePath;
@@ -633,17 +544,7 @@ pub(crate) fn read_main_copies_at(root: &Path, agent: &str) -> Option<(String, V
     }
     let main_bytes = fields.next()?;
     let main = std::str::from_utf8(main_bytes).ok()?.to_string();
-    let valid_main = match project_storage_with_env(
-        ProjectStorageQuery {
-            root: Some(&canonical),
-            ..Default::default()
-        },
-        None,
-    ) {
-        ProjectStorage::D6 => Digest::parse(&main).is_ok(),
-        ProjectStorage::Git => !main.is_empty() && main.bytes().all(|b| b.is_ascii_hexdigit()),
-    };
-    if !valid_main {
+    if Digest::parse(&main).is_err() {
         return None;
     }
     // Trailing NUL yields one empty final slice in `.split(...)`.
@@ -658,12 +559,14 @@ pub(crate) fn read_main_copies_at(root: &Path, agent: &str) -> Option<(String, V
 /// [`PostgresStore`] is injected (resolves via `SPAWN_DATABASE_URL` on first ledger operation).
 pub(crate) struct LazyPgRefLedger {
     store: Mutex<Option<Arc<PostgresStore>>>,
+    cas: Option<Arc<CasMerkleStore>>,
 }
 
 impl LazyPgRefLedger {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new_for_cas(cas: Arc<CasMerkleStore>) -> Self {
         Self {
             store: Mutex::new(None),
+            cas: Some(cas),
         }
     }
 
@@ -680,6 +583,10 @@ impl LazyPgRefLedger {
                 Arc::clone(existing)
             } else {
                 let opened = Arc::new(crate::config::open_store().map_err(D6StoreError::Ledger)?);
+                if let Some(cas) = &self.cas {
+                    crate::storage::ensure_store_gc_fence_bound(cas, &opened)
+                        .map_err(D6StoreError::Ledger)?;
+                }
                 *guard = Some(Arc::clone(&opened));
                 opened
             }
@@ -1003,31 +910,24 @@ fn rebuild_d6_workspace_with_ledger(
     rebuilt
 }
 
-fn rebind_d6_store(local: LocalWorkspaceStore, pg: &Arc<PostgresStore>) -> LocalWorkspaceStore {
+fn rebind_d6_store(local: &LocalWorkspaceStore, pg: &Arc<PostgresStore>) -> LocalWorkspaceStore {
     let ledger: DynRefLedger = Arc::new(PostgresRefLedger::new(Arc::clone(pg)));
-    match local {
-        LocalWorkspaceStore::D6(store) => {
-            LocalWorkspaceStore::D6(rebuild_d6_workspace_with_ledger(&store, ledger))
-        }
-        other @ LocalWorkspaceStore::Git(_) => other,
-    }
+    LocalWorkspaceStore::from(rebuild_d6_workspace_with_ledger(
+        local.d6_workspace(),
+        ledger,
+    ))
 }
 
 impl MissionWorkspaces {
     pub(crate) fn new(
-        default: LocalWorkspaceStore,
+        default: &LocalWorkspaceStore,
         root: &Path,
         store: Arc<PostgresStore>,
         factory: Factory,
     ) -> Self {
-        let is_d6_family = default.backend() == HostWorkspaceBackend::D6;
         let default = rebind_d6_store(default, &store);
-        let factory: Factory = if is_d6_family {
-            let pg = Arc::clone(&store);
-            Arc::new(move |repo: &Path| rebind_d6_store(factory(repo), &pg))
-        } else {
-            factory
-        };
+        let pg = Arc::clone(&store);
+        let factory: Factory = Arc::new(move |repo: &Path| rebind_d6_store(&factory(repo), &pg));
         Self {
             default: Arc::new(default),
             root: root.to_path_buf(),
@@ -1039,7 +939,10 @@ impl MissionWorkspaces {
         }
     }
 
-    fn routed_store(&self, agent: &str) -> Result<Arc<LocalWorkspaceStore>, WorkspaceError> {
+    pub(crate) fn routed_store(
+        &self,
+        agent: &str,
+    ) -> Result<Arc<LocalWorkspaceStore>, WorkspaceError> {
         self.route(agent).map(|routed| routed.store)
     }
 
@@ -1048,11 +951,11 @@ impl MissionWorkspaces {
         routed.store.main_copies(agent)
     }
 
-    /// Inspect `agent`'s head snapshot as a clean merge of `main` when backed by D6.
+    /// Inspect `agent`'s head snapshot as a clean merge of `main` in D6.
     pub(crate) fn d6_head_clean_merge(&self, agent: &str) -> Option<(String, Vec<String>)> {
         self.routed_store(agent)
             .ok()?
-            .d6_workspace()?
+            .d6_workspace()
             .head_clean_merge(agent)
     }
 
@@ -1064,10 +967,10 @@ impl MissionWorkspaces {
         prior_commit: &str,
     ) -> Result<bool, String> {
         let routed = self.routed_store(agent).map_err(|e| e.to_string())?;
-        let Some(d6) = routed.d6_workspace() else {
-            return Err("expected D6 workspace backend".to_string());
-        };
-        d6.prior_has_work(prior_commit).map_err(|e| e.to_string())
+        routed
+            .d6_workspace()
+            .prior_has_work(prior_commit)
+            .map_err(|e| e.to_string())
     }
 
     /// A store for one change inside a process that goes on (a merge of
@@ -1076,7 +979,7 @@ impl MissionWorkspaces {
     /// publishes it ([`publish`], through the process's pusher for the
     /// source), and dropping the store pushes nothing.
     pub(crate) fn one_shot(
-        default: LocalWorkspaceStore,
+        default: &LocalWorkspaceStore,
         root: &Path,
         store: Arc<PostgresStore>,
         factory: Factory,
@@ -1170,15 +1073,10 @@ impl MissionWorkspaces {
         if let Some(routed) = mirrors.get(&key) {
             return Ok(routed.clone());
         }
-        let (repo, mirror) = if self.default.backend() == HostWorkspaceBackend::D6 {
-            (mirror_path(&self.root, source.as_deref())?, None)
-        } else {
-            let repo = ensure_mirror(&self.root, source.as_deref())?;
-            (repo.clone(), source.map(|source| (repo, source)))
-        };
+        let repo = mirror_path(&self.root, source.as_deref())?;
         let routed = Routed {
             store: Arc::new((self.factory)(&repo)),
-            mirror,
+            mirror: None,
         };
         mirrors.insert(key, routed.clone());
         Ok(routed)
@@ -1534,6 +1432,20 @@ fn commit_routed(
                 error_text(&error)
             ))
         })?;
+        if head.is_some() {
+            let d6 = routed.store.d6_workspace();
+            spawn_host::GitBorderAdapter::new()
+                .import_bare_repo(
+                    d6.store(),
+                    d6.ledger().as_ref(),
+                    d6.project_name(),
+                    repo,
+                    "take-back",
+                )
+                .map_err(|error| {
+                    unavailable(format!("import restored {agent} into D6: {error}"))
+                })?;
+        }
         *taken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = head;
@@ -1789,30 +1701,22 @@ impl WorkspaceStore for MissionWorkspaces {
     }
 }
 
-/// Resolves the repository key (and optional mission source) that backs `agent_id`,
-/// skipping bare Git mirror initialization when `backend` is [`HostWorkspaceBackend::D6`].
-fn resolve_task_repo_for_backend(
+/// Resolves the D6 project path key (and optional mission source) that backs `agent_id`.
+fn resolve_task_repo(
     store: &PostgresStore,
     default_repo: Option<&Path>,
     root: &Path,
     agent_id: &str,
-    backend: HostWorkspaceBackend,
 ) -> Result<Option<(PathBuf, Option<String>)>, String> {
     match store
         .agent_source(agent_id)
         .map_err(|error| format!("mission source of {agent_id}: {error}"))?
     {
         Some(source) => {
-            let repo = if backend == HostWorkspaceBackend::D6 {
-                mirror_path(root, source.as_deref()).map_err(|error| error.to_string())?
-            } else {
-                ensure_mirror(root, source.as_deref()).map_err(|error| error.to_string())?
-            };
+            let repo = mirror_path(root, source.as_deref()).map_err(|error| error.to_string())?;
             Ok(Some((repo, source)))
         }
-        None => Ok(default_repo
-            .filter(|repo| backend == HostWorkspaceBackend::D6 || repo.exists())
-            .map(|repo| (repo.to_path_buf(), None))),
+        None => Ok(default_repo.map(|repo| (repo.to_path_buf(), None))),
     }
 }
 
@@ -1826,85 +1730,23 @@ fn d6_pin_worker_head<L: RefLedger + Send + Sync>(
         .map_err(|error| error.to_string())
 }
 
-fn persist_worker_commits_with_store(
-    local: &LocalWorkspaceStore,
-    repo: &Path,
-    source: Option<&str>,
-    root: &Path,
-    agent_id: &str,
-    task_id: i64,
-    stage: &str,
-) -> Result<Option<String>, String> {
-    let worker_ref = spawn_host::workspace_rules::worker_head_ref(agent_id);
-    let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
-    if let Some(d6) = local.d6_workspace() {
-        return d6_pin_worker_head(d6, agent_id, &[&task_ref])
-            .map_err(|error| format!("pin {task_ref}: {error}"));
-    }
-    let workspace_dir = root.join(agent_id);
-    let dir_opt = workspace_dir.is_dir().then_some(workspace_dir.as_path());
-    let pinned = local
-        .pin_worker_head(agent_id, dir_opt, &[&task_ref])
-        .map_err(|error| format!("pin {task_ref}: {error}"))?;
-    let Some(commit) = pinned else {
-        return Ok(None);
-    };
-    if let Some(source) = source
-        && receives_branches(source)
-    {
-        for reference in [&worker_ref, &task_ref] {
-            match crate::push::push_ref(repo, source, reference, reference) {
-                Pushed::Done => {}
-                Pushed::Rejected(why) | Pushed::Failed(why) => {
-                    eprintln!("sources: push {reference}: {why}");
-                }
-            }
-        }
-    }
-    Ok(Some(commit.as_str().to_string()))
-}
-
-/// Pins worker commits for `(agent_id, task_id, stage)` through the configured workspace
-/// backend (`d6` natively in CAS/`RefLedger`; `git` via [`LocalWorkspaceStore::pin_worker_head`]).
-#[cfg(test)]
-pub(crate) fn persist_worker_commits_to_repo(
-    repo: &Path,
-    source: Option<&str>,
-    root: &Path,
-    agent_id: &str,
-    task_id: i64,
-    stage: &str,
-) -> Result<Option<String>, String> {
-    let settings = workspace_settings_readonly(root)?;
-    let local = match settings.active {
-        HostWorkspaceBackend::D6 => settings.store(repo, root),
-        HostWorkspaceBackend::Git => open_non_d6_store(&settings, repo, root)?,
-    };
-    persist_worker_commits_with_store(&local, repo, source, root, agent_id, task_id, stage)
-}
-
 pub(crate) fn task_worker_head_pinned_with_settings(
     store: &PostgresStore,
-    settings: &crate::config::WorkspaceSettings,
+    _settings: &crate::config::WorkspaceSettings,
     default_repo: Option<&Path>,
     root: &Path,
     agent_id: &str,
     task_id: i64,
     stage: &str,
 ) -> bool {
-    let Ok(Some((repo, _))) =
-        resolve_task_repo_for_backend(store, default_repo, root, agent_id, settings.active)
-    else {
+    let Ok(Some((repo, _))) = resolve_task_repo(store, default_repo, root, agent_id) else {
         return false;
     };
     let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
-    if settings.is_d6() {
-        let project = repo.to_string_lossy();
-        return store
-            .list_refs(Some(project.as_ref()))
-            .is_ok_and(|refs| refs.into_iter().any(|r| r.name == task_ref));
-    }
-    ref_commit(&repo, &task_ref).is_some()
+    let project = repo.to_string_lossy();
+    store
+        .list_refs(Some(project.as_ref()))
+        .is_ok_and(|refs| refs.into_iter().any(|r| r.name == task_ref))
 }
 
 /// Returns whether `refs/spawn/tasks/<task_id>/<stage>` is already pinned in the
@@ -1940,31 +1782,16 @@ pub(crate) fn persist_task_worker_commits_with_settings(
     task_id: i64,
     stage: &str,
 ) -> Result<Option<String>, String> {
-    let Some((repo, source)) =
-        resolve_task_repo_for_backend(store, default_repo, root, agent_id, settings.active)?
-    else {
+    let Some((repo, _source)) = resolve_task_repo(store, default_repo, root, agent_id)? else {
         return Ok(None);
     };
-    if settings.is_d6() {
-        let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
-        let d6 =
-            open_d6_workspace_borrowed(&repo, root, &settings.d6, settings.max_file_bytes, store)?;
-        return d6_pin_worker_head(&d6, agent_id, &[&task_ref])
-            .map_err(|error| format!("pin {task_ref}: {error}"));
-    }
-    let local = open_non_d6_store(settings, &repo, root)?;
-    persist_worker_commits_with_store(
-        &local,
-        &repo,
-        source.as_deref(),
-        root,
-        agent_id,
-        task_id,
-        stage,
-    )
+    let task_ref = spawn_host::workspace_rules::task_head_ref(task_id, stage);
+    let d6 = open_d6_workspace_borrowed(&repo, root, &settings.d6, settings.max_file_bytes, store)?;
+    d6_pin_worker_head(&d6, agent_id, &[&task_ref])
+        .map_err(|error| format!("pin {task_ref}: {error}"))
 }
 
-/// Current head commit of `agent`'s branch across all configured workspace backends.
+/// Current head commit of `agent`'s branch in the D6 backend.
 pub(crate) fn agent_branch_head_with_settings(
     store: &PostgresStore,
     settings: &crate::config::WorkspaceSettings,
@@ -1975,25 +1802,15 @@ pub(crate) fn agent_branch_head_with_settings(
         return None;
     };
     let branch = BranchName::new(agent).ok()?;
-    if settings.is_d6() {
-        let cas_dir = settings.d6.effective_cas_dir(root);
-        if !cas_dir.exists() {
-            return None;
-        }
-        let mirror = mirror_path(root, Some(&source)).ok()?;
-        let d6 =
-            open_d6_workspace_borrowed(&mirror, root, &settings.d6, settings.max_file_bytes, store)
-                .ok()?;
-        return d6
-            .branch_head(&branch)
-            .ok()
-            .flatten()
-            .map(|commit| commit.as_str().to_string());
+    let cas_dir = settings.d6.effective_cas_dir(root);
+    if !cas_dir.exists() {
+        return None;
     }
-    let mirror = ensure_mirror(root, Some(&source)).ok()?;
-    let local = open_non_d6_store(settings, &mirror, root).ok()?;
-    local
-        .branch_head(&branch)
+    let mirror = mirror_path(root, Some(&source)).ok()?;
+    let d6 =
+        open_d6_workspace_borrowed(&mirror, root, &settings.d6, settings.max_file_bytes, store)
+            .ok()?;
+    d6.branch_head(&branch)
         .ok()
         .flatten()
         .map(|commit| commit.as_str().to_string())
@@ -2040,9 +1857,8 @@ mod tests {
         test_git as git,
     };
     use crate::push::{Pushed, Pusher, push_branch};
-    use spawn_core::id::{BranchName, CommitId, WorkspaceId};
+    use spawn_core::id::{BranchName, CommitId};
     use spawn_core::port::{Commit, WorkspaceError, WorkspaceStore};
-    use spawn_host::GitWorkspace;
     use std::ffi::OsStr;
     use std::path::Path;
 
@@ -2065,17 +1881,60 @@ mod tests {
         }
     }
 
-    /// One host's checkpoint of `agent` in its mirror: a new file.
-    fn checkpoint(store: &GitWorkspace, agent: &str, file: &str) -> String {
-        let branch = BranchName::new(agent).expect("valid branch");
-        store.ensure_branch(&branch, None).expect("branch");
-        let workspace: WorkspaceId = store.mount(&branch).expect("mount");
-        std::fs::write(Path::new(workspace.path()).join(file), file).expect("write");
-        let Commit::Created(commit) = store.commit(&workspace, "work").expect("commit") else {
-            panic!("a change");
+    /// One bare-Git mirror checkpoint of `agent`: commits a new file and updates `refs/heads/<agent>`.
+    fn checkpoint(mirror: &Path, agent: &str, file: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mirror_s = mirror.to_string_lossy().to_string();
+        let work = mirror
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("ckpt-{agent}-{n}"));
+        let _ = std::fs::remove_dir_all(&work);
+        let work_s = work.to_string_lossy().to_string();
+        let branch_ref = format!("refs/heads/{agent}");
+        let exists = git(&[
+            "--git-dir",
+            &mirror_s,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &branch_ref,
+        ])
+        .is_ok();
+        let checkout_ref = if exists {
+            format!("refs/remotes/origin/{agent}")
+        } else {
+            "refs/remotes/origin/main".to_string()
         };
-        store.unmount(&workspace).expect("unmount");
-        commit.as_str().to_string()
+        git(&["clone", "-q", &mirror_s, &work_s]).expect("clone mirror");
+        git(&["-C", &work_s, "checkout", "-q", "-B", agent, &checkout_ref]).expect("checkout");
+        std::fs::write(work.join(file), file).expect("write");
+        git(&["-C", &work_s, "add", "-A"]).expect("add");
+        git(&[
+            "-C",
+            &work_s,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "work",
+        ])
+        .expect("commit");
+        let oid = git(&["-C", &work_s, "rev-parse", "HEAD"]).expect("oid");
+        git(&[
+            "-C",
+            &work_s,
+            "push",
+            "-q",
+            &mirror_s,
+            &format!("HEAD:{branch_ref}"),
+        ])
+        .expect("push to mirror");
+        let _ = std::fs::remove_dir_all(&work);
+        oid
     }
 
     #[test]
@@ -2105,7 +1964,6 @@ mod tests {
 
         let root = base.join("host");
         let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
-        let host = GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
         let landing = "refs/spawn-integrate/agent_x";
 
         // Nothing published yet: the integrator finds nothing.
@@ -2115,13 +1973,13 @@ mod tests {
         );
 
         // Each checkpoint, once pushed, is the candidate.
-        let first = checkpoint(&host, "agent_x", "one.txt");
+        let first = checkpoint(&mirror, "agent_x", "one.txt");
         assert_eq!(push_branch(&mirror, &source, "agent_x"), Pushed::Done);
         assert_eq!(
             fetch_pushed_into(&mirror, &source, "agent_x", landing).expect("fetched"),
             Some(first)
         );
-        let second = checkpoint(&host, "agent_x", "two.txt");
+        let second = checkpoint(&mirror, "agent_x", "two.txt");
         assert_eq!(push_branch(&mirror, &source, "agent_x"), Pushed::Done);
         assert_eq!(
             fetch_pushed_into(&mirror, &source, "agent_x", landing).expect("fetched"),
@@ -2181,11 +2039,10 @@ mod tests {
         git(&["clone", "-q", "--bare", &seed_path, &source]).expect("bare source");
         let root = base.join("host");
         let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
-        let host = GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
         let landing = "refs/spawn-integrate/agent_x";
 
         // The killed process committed and queued a push it never made.
-        let head = checkpoint(&host, "agent_x", "one.txt");
+        let head = checkpoint(&mirror, "agent_x", "one.txt");
         assert_eq!(
             fetch_pushed_into(&mirror, &source, "agent_x", landing).expect("asked"),
             None
@@ -2217,11 +2074,11 @@ mod tests {
     #[test]
     fn a_source_away_at_the_restart_is_published_when_it_is_back() {
         let base = std::env::temp_dir().join(format!("spawn-sources-away-{}", std::process::id()));
-        let (source, mirror, host) = published_source(&base);
+        let (source, mirror) = published_source(&base);
         let root = base.join("host");
         let landing = "refs/spawn-integrate/agent_x";
         // A checkpoint the killed process never pushed, and the source gone.
-        let head = checkpoint(&host, "agent_x", "two.txt");
+        let head = checkpoint(&mirror, "agent_x", "two.txt");
         let away = format!("{source}.away");
         std::fs::rename(&source, &away).expect("the source goes away");
         assert!(!receives_branches(&source), "not there now");
@@ -2295,8 +2152,8 @@ mod tests {
 
     /// A source with one commit on `main` under a new `base`, and this
     /// host's mirror of it (under `<base>/host`), with `agent_x` checkpointed
-    /// once and published: `(source, mirror, host)`.
-    fn published_source(base: &Path) -> (String, std::path::PathBuf, GitWorkspace) {
+    /// once and published: `(source, mirror)`.
+    fn published_source(base: &Path) -> (String, std::path::PathBuf) {
         let _ = std::fs::remove_dir_all(base);
         let seed = base.join("seed");
         std::fs::create_dir_all(&seed).expect("seed directory");
@@ -2320,15 +2177,14 @@ mod tests {
         git(&["clone", "-q", "--bare", &seed_path, &source]).expect("bare source");
         let root = base.join("host");
         let mirror = ensure_mirror(&root, Some(&source)).expect("mirror");
-        let host = GitWorkspace::new(&mirror, &root, spawn_host::DEFAULT_MAX_FILE_BYTES);
-        checkpoint(&host, "agent_x", "one.txt");
+        checkpoint(&mirror, "agent_x", "one.txt");
         assert_eq!(push_branch(&mirror, &source, "agent_x"), Pushed::Done);
-        (source, mirror, host)
+        (source, mirror)
     }
 
     /// `agent_x` of `mirror` moved back to `main`, under the head the
     /// source holds, and checkpointed again: a rewritten branch.
-    fn rewrite(mirror: &Path, host: &GitWorkspace) {
+    fn rewrite(mirror: &Path) {
         let path = mirror.to_string_lossy().to_string();
         let main = git(&["--git-dir", &path, "rev-parse", "refs/heads/main"]).expect("main");
         git(&[
@@ -2339,7 +2195,7 @@ mod tests {
             &main,
         ])
         .expect("rewrite");
-        checkpoint(host, "agent_x", "three.txt");
+        checkpoint(mirror, "agent_x", "three.txt");
     }
 
     /// Issue #8: a push that loses the source's ref lock to another push
@@ -2354,9 +2210,9 @@ mod tests {
     #[test]
     fn a_push_that_loses_the_ref_lock_is_retried_and_a_rewritten_branch_is_refused() {
         let base = std::env::temp_dir().join(format!("spawn-sources-lock-{}", std::process::id()));
-        let (source, mirror, host) = published_source(&base);
+        let (source, mirror) = published_source(&base);
         let landing = "refs/spawn-integrate/agent_x";
-        let head = checkpoint(&host, "agent_x", "two.txt");
+        let head = checkpoint(&mirror, "agent_x", "two.txt");
 
         // Another push holds the ref's lock.
         let lock = Path::new(&source).join("refs/heads/spawn/agent_x.lock");
@@ -2389,7 +2245,7 @@ mod tests {
 
         // A branch rewritten under its published head is refused, not
         // retried and not overwritten.
-        rewrite(&mirror, &host);
+        rewrite(&mirror);
         assert!(matches!(
             push_branch(&mirror, &source, "agent_x"),
             Pushed::Rejected(why) if why.contains("[rejected]")
@@ -2738,8 +2594,8 @@ mod tests {
         let say = |mark: &str, decision: String| {
             println!("{mark}{}", decision.replace(&shown, "<base>"));
         };
-        let (source, mirror, host) = published_source(&base);
-        checkpoint(&host, "agent_x", "two.txt");
+        let (source, mirror) = published_source(&base);
+        checkpoint(&mirror, "agent_x", "two.txt");
 
         // Another push holds the ref's lock: a failure, retried.
         let lock = Path::new(&source).join("refs/heads/spawn/agent_x.lock");
@@ -2753,7 +2609,7 @@ mod tests {
         std::fs::remove_file(&lock).expect("the other push ends");
 
         // A rewritten branch: refused.
-        rewrite(&mirror, &host);
+        rewrite(&mirror);
         let pushed = push_branch(&mirror, &source, "agent_x");
         assert!(
             matches!(&pushed, Pushed::Rejected(why) if why.contains("[rejected]")),
@@ -2910,15 +2766,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// `agent_x`'s store on `mirror`, routed as a mission's agent on
-    /// `source` is.
-    fn routed_x(mirror: &Path, root: &Path, source: &str) -> Routed {
-        Routed {
-            store: std::sync::Arc::new(
-                GitWorkspace::new(mirror, root, spawn_host::DEFAULT_MAX_FILE_BYTES).into(),
-            ),
-            mirror: Some((mirror.to_path_buf(), source.to_string())),
+    #[derive(Default)]
+    struct TestDeletableLedger {
+        inner: spawn_host::InMemoryRefLedger,
+        dropped: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+
+    impl TestDeletableLedger {
+        fn drop_ref(&self, name: &str) {
+            self.dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(name.to_string());
         }
+    }
+
+    impl spawn_host::RefLedger for TestDeletableLedger {
+        fn record_snapshot(
+            &self,
+            id: &spawn_cas::Digest,
+            git_oid: &spawn_cas::GitOid,
+            tree: &spawn_cas::Digest,
+            parents: &[spawn_cas::Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<spawn_cas::Digest, spawn_host::D6StoreError> {
+            self.inner
+                .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+
+        fn get_snapshot(
+            &self,
+            id: &spawn_cas::Digest,
+        ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+            self.inner.get_snapshot(id)
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &spawn_cas::GitOid,
+        ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+            self.inner.get_snapshot_by_oid(git_oid)
+        }
+
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: spawn_host::D6RefKind,
+            expected: Option<&spawn_cas::Digest>,
+            new_snapshot: &spawn_cas::Digest,
+            reason: &str,
+        ) -> Result<u64, spawn_host::D6StoreError> {
+            let was_dropped = self
+                .dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(name);
+            let inner_expected = if was_dropped && expected.is_none() {
+                self.inner
+                    .list_refs(Some(project))?
+                    .into_iter()
+                    .find(|r| r.name == name)
+                    .map(|r| r.snapshot)
+            } else {
+                expected.cloned()
+            };
+            self.inner.cas_ref(
+                project,
+                name,
+                kind,
+                inner_expected.as_ref(),
+                new_snapshot,
+                reason,
+            )
+        }
+
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&spawn_cas::Digest>,
+            new_snapshot: &spawn_cas::Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, spawn_host::D6StoreError> {
+            self.inner
+                .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+
+        fn list_refs(
+            &self,
+            project: Option<&str>,
+        ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
+            let dropped = self
+                .dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Ok(self
+                .inner
+                .list_refs(project)?
+                .into_iter()
+                .filter(|r| !dropped.contains(&r.name))
+                .collect())
+        }
+    }
+
+    /// `agent_x`'s D6 store imported from `mirror`, routed as a mission's agent on
+    /// `source` is.
+    fn routed_x(
+        mirror: &Path,
+        root: &Path,
+        source: &str,
+    ) -> (Routed, std::sync::Arc<TestDeletableLedger>) {
+        let cas = std::sync::Arc::new(
+            spawn_host::CasMerkleStore::open(root.join(".d6/cas")).expect("open cas"),
+        );
+        let ledger = std::sync::Arc::new(TestDeletableLedger::default());
+        let project = mirror.to_string_lossy().into_owned();
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(&cas, ledger.as_ref(), &project, mirror, "seed routed_x")
+            .expect("import bare repo");
+        let opts = spawn_host::workspace::D6StoreOptions::new(
+            cas,
+            ledger.clone(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        );
+        let routed = Routed {
+            store: std::sync::Arc::new(super::LocalWorkspaceStore::d6(project, root, opts)),
+            mirror: Some((mirror.to_path_buf(), source.to_string())),
+        };
+        (routed, ledger)
     }
 
     fn rev(mirror: &Path, reference: &str) -> Option<String> {
@@ -2953,7 +2932,7 @@ mod tests {
     fn a_branch_gone_from_the_mirror_is_taken_back_from_what_was_published() {
         let base =
             std::env::temp_dir().join(format!("spawn-sources-take-back-{}", std::process::id()));
-        let (source, mirror, _host) = published_source(&base);
+        let (source, mirror) = published_source(&base);
         let pushed = rev(&mirror, "refs/heads/agent_x").expect("the published head");
         let private = "refs/spawn-restore/agent_x";
 
@@ -3005,11 +2984,12 @@ mod tests {
     fn a_published_ref_the_source_cannot_send_is_an_error_and_reads_as_away() {
         let base =
             std::env::temp_dir().join(format!("spawn-sources-unsent-{}", std::process::id()));
-        let (source, mirror, host) = published_source(&base);
+        let (source, mirror) = published_source(&base);
         let pushed = rev(&mirror, "refs/heads/agent_x").expect("the published head");
-        let routed = routed_x(&mirror, &base.join("host"), &source);
+        let (routed, ledger) = routed_x(&mirror, &base.join("host"), &source);
+        let d6 = routed.store.d6_workspace();
         let branch = BranchName::new("agent_x").expect("valid branch");
-        let workspace = host.mount(&branch).expect("mount");
+        let workspace = d6.mount(&branch).expect("mount");
         std::fs::write(Path::new(workspace.path()).join("two.txt"), "two").expect("write");
         assert!(source_readable(&source));
 
@@ -3018,13 +2998,18 @@ mod tests {
         std::fs::create_dir_all(published.parent().expect("a parent")).expect("refs");
         std::fs::write(&published, format!("{}\n", "1".repeat(40))).expect("a broken ref");
         delete_ref(&mirror, "refs/heads/agent_x");
+        ledger.drop_ref("agent_x");
         let failed = commit_routed(&routed, &workspace, "two");
         assert!(
             matches!(&failed, Err(WorkspaceError::Unavailable(text))
                      if text.starts_with("take agent_x back from what was published: ")),
             "{failed:?}"
         );
-        assert_eq!(rev(&mirror, "refs/heads/agent_x"), None, "no branch made");
+        assert_eq!(
+            d6.branch_head(&branch).expect("head check"),
+            None,
+            "no branch made"
+        );
         assert!(!source_readable(&source), "away while the take-back fails");
 
         std::fs::write(&published, format!("{pushed}\n")).expect("mend the ref");
@@ -3033,9 +3018,15 @@ mod tests {
             panic!("taken back: {made:?}");
         };
         assert_eq!(parent.as_ref().map(CommitId::as_str), Some(pushed.as_str()));
-        assert_eq!(rev(&mirror, &format!("{commit}^")), Some(pushed));
+        let snap = d6.resolve_snapshot(commit.as_str()).expect("resolve");
+        let parent_snap = d6
+            .ledger()
+            .get_snapshot(snap.parents.first().expect("parent"))
+            .expect("get")
+            .expect("present");
+        assert_eq!(parent_snap.git_oid.to_hex(), pushed);
         assert!(source_readable(&source), "there again");
-        host.unmount(&workspace).expect("unmount");
+        d6.unmount(&workspace).expect("unmount");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3065,16 +3056,19 @@ mod tests {
     fn a_branch_deleted_on_the_way_to_the_store_is_still_taken_back() {
         let base =
             std::env::temp_dir().join(format!("spawn-sources-on-the-way-{}", std::process::id()));
-        let (source, mirror, host) = published_source(&base);
+        let (source, mirror) = published_source(&base);
         let pushed = rev(&mirror, "refs/heads/agent_x").expect("the published head");
-        let routed = routed_x(&mirror, &base.join("host"), &source);
+        let (routed, ledger) = routed_x(&mirror, &base.join("host"), &source);
+        let d6 = routed.store.d6_workspace();
         let branch = BranchName::new("agent_x").expect("valid branch");
-        let workspace = host.mount(&branch).expect("mount");
+        let workspace = d6.mount(&branch).expect("mount");
         std::fs::write(Path::new(workspace.path()).join("two.txt"), "two").expect("write");
         let deleted = mirror.clone();
+        let ledger_for_hook = ledger.clone();
         BEFORE_STORE.with(|step| {
             *step.borrow_mut() = Some(Box::new(move |agent: &str| {
                 delete_ref(&deleted, &format!("refs/heads/{agent}"));
+                ledger_for_hook.drop_ref(agent);
             }));
         });
         let made = commit_routed(&routed, &workspace, "two").expect("taken back");
@@ -3082,12 +3076,20 @@ mod tests {
             panic!("taken back: {made:?}");
         };
         assert_eq!(parent.as_ref().map(CommitId::as_str), Some(pushed.as_str()));
-        assert_eq!(rev(&mirror, &format!("{commit}^")), Some(pushed));
+        let snap = d6.resolve_snapshot(commit.as_str()).expect("resolve");
+        let parent_snap = d6
+            .ledger()
+            .get_snapshot(snap.parents.first().expect("parent"))
+            .expect("get")
+            .expect("present");
+        assert_eq!(parent_snap.git_oid.to_hex(), pushed);
         assert_eq!(
-            rev(&mirror, "refs/heads/agent_x"),
+            d6.branch_head(&branch)
+                .expect("head")
+                .map(|c| c.as_str().to_string()),
             Some(commit.as_str().to_string())
         );
-        host.unmount(&workspace).expect("unmount");
+        d6.unmount(&workspace).expect("unmount");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3132,17 +3134,28 @@ mod tests {
             std::env::temp_dir().join(format!("spawn-sources-backends-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let repo = backend_repo(&base);
-        let main = git(&["--git-dir", &repo.to_string_lossy(), "rev-parse", "main"]).expect("main");
-        let configured = WorkspaceBackend::Named(spawn_host::WorkspaceBackend::Git);
-        let root = base.join(format!("{configured:?}").to_lowercase());
+        let configured = WorkspaceBackend::D6;
+        let root = base.join("d6");
         let settings = WorkspaceSettings::resolve(
             configured,
             &root,
             &Probes::host(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
         )
-        .expect("resolve git");
+        .expect("resolve d6");
         let name = settings.active.name();
+        let cas_dir = settings.d6.effective_cas_dir(&root);
+        let cas = std::sync::Arc::new(spawn_host::CasMerkleStore::open(&cas_dir).expect("cas"));
+        let seed_ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                &cas,
+                &seed_ledger,
+                &repo.to_string_lossy(),
+                &repo,
+                "seed backend test",
+            )
+            .expect("import bare repo into d6");
         let workspaces = settings.one_shot(&repo, &root, store.clone());
         let agent = format!("agent_backend_{name}");
         let branch = BranchName::new(agent.as_str()).expect("branch");
@@ -3183,16 +3196,10 @@ mod tests {
             panic!("{name}: {made:?}");
         };
         assert_eq!(files, &["README.md", "loose.txt"], "{name}");
-        let tree = |commit: &str| {
-            git(&[
-                "--git-dir",
-                &repo.to_string_lossy(),
-                "rev-parse",
-                &format!("{commit}^{{tree}}"),
-            ])
-            .expect("tree")
-        };
-        assert_eq!(tree(commit.as_str()), tree(&main), "{name}");
+        let d6 = routed.store.d6_workspace();
+        let main_snap = d6.main_snapshot().expect("main").expect("main exists");
+        let aside_snap = d6.resolve_snapshot(commit.as_str()).expect("aside snap");
+        assert_eq!(aside_snap.tree, main_snap.tree, "{name}");
         assert_eq!(
             std::fs::read_to_string(view.join("README.md")).expect("read"),
             "base\n",
@@ -3229,25 +3236,37 @@ mod tests {
     }
 
     /// The commit of a mission's agent runs through the routed store's
-    /// commit-or-take-back: a branch gone under the mounted workspace is
-    /// taken back (or made again) under its lock.
+    /// commit-or-take-back: a branch gone from the ledger is recreated under its lock.
     #[test]
     fn a_gone_branch_is_made_again_by_every_engine_through_the_routed_commit() {
-        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
         let base = std::env::temp_dir().join(format!("spawn-sources-gone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let repo = backend_repo(&base);
-        let configured = WorkspaceBackend::Named(spawn_host::WorkspaceBackend::Git);
-        let root = base.join(format!("{configured:?}").to_lowercase());
-        let settings = WorkspaceSettings::resolve(
-            configured,
-            &root,
-            &Probes::host(),
+        let root = base.join("d6");
+        let cas = std::sync::Arc::new(
+            spawn_host::CasMerkleStore::open(root.join(".d6/cas")).expect("cas"),
+        );
+        let ledger = std::sync::Arc::new(TestDeletableLedger::default());
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                &cas,
+                ledger.as_ref(),
+                &repo.to_string_lossy(),
+                &repo,
+                "seed gone",
+            )
+            .expect("import main");
+        let opts = spawn_host::workspace::D6StoreOptions::new(
+            cas,
+            ledger.clone(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
-        )
-        .expect("resolve git");
+        );
         let routed = Routed {
-            store: std::sync::Arc::new(settings.store(&repo, &root)),
+            store: std::sync::Arc::new(super::LocalWorkspaceStore::d6(
+                repo.to_string_lossy().into_owned(),
+                &root,
+                opts,
+            )),
             // A source elsewhere: nothing to take back from this host.
             mirror: Some((repo.clone(), "https://example.invalid/r.git".to_string())),
         };
@@ -3256,136 +3275,10 @@ mod tests {
         let workspace = routed.store.mount(&branch).expect("mount");
         let view = std::path::PathBuf::from(workspace.path());
         std::fs::write(view.join("new.txt"), "new\n").expect("write");
-        git(&[
-            "--git-dir",
-            &repo.to_string_lossy(),
-            "update-ref",
-            "-d",
-            "refs/heads/agent_gone",
-        ])
-        .expect("delete the branch");
+        ledger.drop_ref("agent_gone");
         let commit = commit_routed(&routed, &workspace, "work").expect("commit");
-        assert!(
-            matches!(commit, Commit::Recreated { .. }),
-            "{}: {commit:?}",
-            settings.active.name()
-        );
+        assert!(matches!(commit, Commit::Recreated { .. }), "{commit:?}");
         routed.store.unmount(&workspace).expect("unmount");
-        git(&[
-            "--git-dir",
-            &repo.to_string_lossy(),
-            "update-ref",
-            "-d",
-            "refs/heads/agent_gone",
-        ])
-        .expect("clean up");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn worker_commits_persist_through_mirror_to_source_across_unmount_and_gc() {
-        use super::{persist_worker_commits_to_repo, ref_commit};
-        use std::path::PathBuf;
-
-        let base = std::env::temp_dir().join(format!(
-            "spawn-sources-worker-commits-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let source = base.join("source.git");
-        let work = base.join("work");
-        let seed = base.join("seed");
-        std::fs::create_dir_all(&work).expect("work");
-        std::fs::create_dir_all(&seed).expect("seed");
-        git(&["init", "--bare", "-q", &source.to_string_lossy()]).expect("init bare source");
-        git(&[
-            "-C",
-            &seed.to_string_lossy(),
-            "init",
-            "-q",
-            "--initial-branch=main",
-        ])
-        .expect("init seed");
-        std::fs::write(seed.join("README.md"), "root\n").expect("write readme");
-        git(&["-C", &seed.to_string_lossy(), "add", "-A"]).expect("add seed");
-        git(&["-C", &seed.to_string_lossy(), "commit", "-qm", "root"]).expect("commit seed");
-        git(&[
-            "-C",
-            &seed.to_string_lossy(),
-            "push",
-            "-q",
-            &source.to_string_lossy(),
-            "HEAD:refs/heads/main",
-        ])
-        .expect("push main");
-
-        let source_str = source.to_string_lossy().to_string();
-        let mirror = ensure_mirror(&work, Some(&source_str)).expect("ensure mirror");
-        let store =
-            spawn_host::GitWorkspace::new(&mirror, &work, spawn_host::DEFAULT_MAX_FILE_BYTES);
-        let branch = BranchName::new("agent_worker_m").expect("branch");
-        store.ensure_branch(&branch, None).expect("ensure branch");
-        let ws = store.mount(&branch).expect("mount");
-        let ws_dir = PathBuf::from(ws.path());
-
-        let ws_str = ws_dir.to_string_lossy().to_string();
-        git(&["-C", &ws_str, "init", "-q", "--initial-branch=main"]).expect("worker init");
-        std::fs::write(ws_dir.join("work.txt"), "one\n").expect("write work");
-        git(&["-C", &ws_str, "add", "-A"]).expect("worker add");
-        git(&["-C", &ws_str, "commit", "-qm", "authored work"]).expect("worker commit");
-        let sha = git(&["-C", &ws_str, "rev-parse", "HEAD"]).expect("worker head");
-
-        let pinned = persist_worker_commits_to_repo(
-            &mirror,
-            Some(&source_str),
-            &work,
-            branch.as_str(),
-            77,
-            "head",
-        )
-        .expect("persist head")
-        .expect("sha returned");
-        assert_eq!(pinned, sha);
-
-        store.unmount(&ws).expect("unmount");
-        assert!(!ws_dir.exists());
-
-        let accepted = persist_worker_commits_to_repo(
-            &mirror,
-            Some(&source_str),
-            &work,
-            branch.as_str(),
-            77,
-            "accepted",
-        )
-        .expect("persist accepted")
-        .expect("sha returned post unmount");
-        assert_eq!(accepted, sha);
-
-        git(&[
-            "--git-dir",
-            &source_str,
-            "gc",
-            "--prune=now",
-            "--aggressive",
-            "-q",
-        ])
-        .expect("source gc");
-        for r in [
-            spawn_host::workspace_rules::worker_head_ref(branch.as_str()),
-            spawn_host::workspace_rules::task_head_ref(77, "head"),
-            spawn_host::workspace_rules::task_head_ref(77, "accepted"),
-        ] {
-            assert_eq!(
-                ref_commit(&source, &r).as_deref(),
-                Some(sha.as_str()),
-                "{r}"
-            );
-        }
-        assert_eq!(
-            git(&["--git-dir", &source_str, "cat-file", "-t", &sha]).expect("cat-file"),
-            "commit"
-        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3411,7 +3304,7 @@ mod tests {
 
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
+            WorkspaceBackend::D6,
             &root,
             &Probes::host(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
@@ -3423,10 +3316,6 @@ mod tests {
             tmpfs_budget_mb: Some(128),
         });
         settings.claim(&root).expect("claim d6");
-        assert!(
-            spawn_host::claim_root(&root, spawn_host::WorkspaceBackend::Git).is_err(),
-            "claimed d6 root must refuse git"
-        );
 
         let mission = store
             .mission_add(
@@ -3442,7 +3331,7 @@ mod tests {
         let default_proj = base.join("nonexistent-default.git");
         let factory = settings.factory(&root);
         let workspaces =
-            super::MissionWorkspaces::new(factory(&default_proj), &root, store.clone(), factory);
+            super::MissionWorkspaces::new(&factory(&default_proj), &root, store.clone(), factory);
         let branch = BranchName::new("agent_mw_d6").expect("branch");
         workspaces
             .ensure_branch(&branch, None)
@@ -3472,15 +3361,8 @@ mod tests {
         );
         let routed = workspaces.route(branch.as_str()).expect("routed");
         assert_eq!(routed.store.backend_name(), "d6");
-        assert!(
-            routed
-                .store
-                .d6_workspace()
-                .expect("d6")
-                .l1_policy()
-                .is_some()
-        );
-        assert!(routed.store.d6_l1_reserved_bytes().is_some_and(|b| b > 0));
+        assert!(routed.store.d6_workspace().l1_policy().is_some());
+        assert!(routed.store.d6_l1_reserved_bytes() > 0);
         assert!(
             !root.join(".sources").exists(),
             "native D6 route must never clone git mirrors under .sources"
@@ -3531,7 +3413,7 @@ mod tests {
 
         let root = base.join("d6-root");
         let settings = WorkspaceSettings::resolve(
-            WorkspaceBackend::Named(spawn_host::WorkspaceBackend::D6),
+            WorkspaceBackend::D6,
             &root,
             &Probes::host(),
             spawn_host::DEFAULT_MAX_FILE_BYTES,
@@ -3562,7 +3444,7 @@ mod tests {
         let default_proj = base.join("nonexistent-default.git");
         let factory = settings.factory(&root);
         let workspaces =
-            super::MissionWorkspaces::new(factory(&default_proj), &root, store.clone(), factory);
+            super::MissionWorkspaces::new(&factory(&default_proj), &root, store.clone(), factory);
         let branch = BranchName::new(&agent_id).expect("branch");
         workspaces
             .ensure_branch(&branch, None)
@@ -3705,36 +3587,6 @@ mod tests {
         .snapshot
     }
 
-    fn run_cutover_steps(
-        cutover: &mut spawn_host::ProjectCutover,
-        cas: &spawn_host::CasMerkleStore,
-        ledger: &super::PostgresRefLedger,
-        border: &spawn_host::GitBorderAdapter,
-        reason: &str,
-    ) {
-        cutover
-            .step1_backfill_history(cas, ledger)
-            .expect("step1_backfill_history");
-        cutover
-            .step2_pause_dispatch_and_verify_clean(cas)
-            .expect("step2_pause_dispatch_and_verify_clean");
-        cutover
-            .step3_import_tail_commits(cas, ledger)
-            .expect("step3_import_tail_commits");
-        cutover
-            .step4_commit_refs_and_flip_mode(cas, ledger, border, reason)
-            .expect("step4_commit_refs_and_flip_mode");
-        cutover
-            .step5_verify_parity(cas, ledger)
-            .expect("step5_verify_parity");
-        cutover
-            .step6_configure_readonly_border(border)
-            .expect("step6_configure_readonly_border");
-        cutover
-            .step7_resume_dispatch()
-            .expect("step7_resume_dispatch");
-    }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pg_ref_ledger_adapters_retire_project_refs_audit_and_preserve_snapshots_and_other_projects()
@@ -3765,6 +3617,7 @@ mod tests {
         let pg_ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
         let lazy_ledger = super::LazyPgRefLedger {
             store: std::sync::Mutex::new(Some(std::sync::Arc::clone(&store))),
+            cas: None,
         };
         let borrowed_ledger = super::BorrowedPgRefLedger::new(&store);
 
@@ -3899,196 +3752,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn pg_ref_ledger_rollback_to_git_advance_main_and_recutover_to_d6() {
-        use spawn_host::{
-            CasMerkleStore, D6RefKind, GitBorderAdapter, ProjectCutover, RefLedger,
-            is_readonly_border, verify_cutover_parity,
-        };
-        use spawn_postgres::SnapshotState;
-
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-        );
-        let schema = spawn_postgres::testing::TestSchema::new("d6_recutover");
-        let store = std::sync::Arc::new(
-            spawn_postgres::PostgresStore::connect_in_schema_with_options(
-                &url,
-                &schema,
-                &spawn_postgres::testing::test_connect_options(),
-            )
-            .expect("connect"),
-        );
-        let ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
-
-        let scratch = std::env::temp_dir().join(format!(
-            "spawn-sources-recutover-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let bare = scratch.join("bare.git");
-        let work = scratch.join("work");
-        let ws_root = scratch.join("ws-root");
-        std::fs::create_dir_all(&ws_root).expect("ws_root");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let work_s = work.to_string_lossy().into_owned();
-
-        git(&["init", "--quiet", "--bare", &bare_s]).expect("init bare");
-        git(&[
-            "--git-dir",
-            &bare_s,
-            "symbolic-ref",
-            "HEAD",
-            "refs/heads/main",
-        ])
-        .expect("symref");
-        std::fs::create_dir_all(&work).expect("work");
-        git(&["-C", &work_s, "init", "--quiet"]).expect("init work");
-        git(&["-C", &work_s, "checkout", "-B", "main"]).expect("checkout main");
-        git(&["-C", &work_s, "config", "user.name", "Test"]).expect("cfg name");
-        git(&["-C", &work_s, "config", "user.email", "t@t"]).expect("cfg email");
-        std::fs::write(work.join("README.md"), "v1\n").expect("write v1");
-        git(&["-C", &work_s, "add", "README.md"]).expect("add v1");
-        git(&["-C", &work_s, "commit", "-q", "-m", "m1"]).expect("commit m1");
-        let m1_oid = git(&["-C", &work_s, "rev-parse", "HEAD"]).expect("m1 oid");
-        git(&["-C", &work_s, "remote", "add", "origin", &bare_s]).expect("remote");
-        git(&["-C", &work_s, "push", "-q", "-u", "origin", "main"]).expect("push m1");
-        git(&["-C", &work_s, "checkout", "-q", "-b", "feat"]).expect("checkout feat");
-        std::fs::write(work.join("FEAT.md"), "feat\n").expect("write feat");
-        git(&["-C", &work_s, "add", "FEAT.md"]).expect("add feat");
-        git(&["-C", &work_s, "commit", "-q", "-m", "feat"]).expect("commit feat");
-        git(&["-C", &work_s, "push", "-q", "origin", "feat"]).expect("push feat");
-        git(&["-C", &work_s, "checkout", "-q", "main"]).expect("back to main");
-
-        let cas = CasMerkleStore::open(ws_root.join(".d6/cas")).expect("cas");
-        let border = GitBorderAdapter::new();
-        let kept_other_snap = publish_test_ref(
-            &cas,
-            &ledger,
-            "proj-keep",
-            "main",
-            D6RefKind::Main,
-            (b"KEEP.md", b"keep\n"),
-            500_000,
-        );
-
-        let project = bare_s.clone();
-        let mut cutover1 = ProjectCutover::new(&project, &bare, &ws_root);
-        run_cutover_steps(&mut cutover1, &cas, &ledger, &border, "cutover-1");
-        assert!(is_readonly_border(&bare).expect("ro after cutover 1"));
-
-        let refs_before_rb = ledger.list_refs(Some(&project)).expect("refs before rb");
-        let main_before_rb = refs_before_rb
-            .iter()
-            .find(|r| r.name == "main")
-            .expect("main ref before rollback");
-        let main_snap_m1 = ledger
-            .get_snapshot(&main_before_rb.snapshot)
-            .expect("get m1 snap")
-            .expect("m1 snap exists");
-        assert_eq!(main_snap_m1.git_oid.to_hex(), m1_oid);
-
-        let seq_before_rb = store.latest_ref_log_seq().expect("seq before rb");
-        let rb = cutover1
-            .rollback_to_git(&cas, &ledger, &border)
-            .expect("rollback_to_git");
-        assert_eq!(rb.exported_refs, refs_before_rb.len());
-        assert!(!is_readonly_border(&bare).expect("writable after rollback"));
-        assert!(
-            ledger
-                .list_refs(Some(&project))
-                .expect("refs after rb")
-                .is_empty(),
-            "rollback must retire all active spawn_refs for project"
-        );
-        assert_eq!(
-            store
-                .get_snapshot(&main_before_rb.snapshot.to_string())
-                .expect("snap after rb")
-                .expect("snap still present")
-                .state,
-            SnapshotState::Live
-        );
-        assert_eq!(
-            ledger
-                .list_refs(Some("proj-keep"))
-                .expect("kept project")
-                .first()
-                .map(|r| r.snapshot.clone()),
-            Some(kept_other_snap)
-        );
-        let rb_logs = store
-            .list_ref_log_after(i64::try_from(seq_before_rb).expect("seq"))
-            .expect("rb log");
-        assert_eq!(rb_logs.len(), rb.exported_refs);
-        assert!(
-            rb_logs
-                .iter()
-                .all(|row| row.project == project && row.reason == "rollback to git")
-        );
-
-        // Advance `main` directly in Git while rolled back, then re-cut over to D6.
-        std::fs::write(work.join("README.md"), "v2 from git\n").expect("write v2");
-        git(&["-C", &work_s, "add", "README.md"]).expect("add v2");
-        git(&["-C", &work_s, "commit", "-q", "-m", "m2"]).expect("commit m2");
-        let m2_oid = git(&["-C", &work_s, "rev-parse", "HEAD"]).expect("m2 oid");
-        assert_ne!(m2_oid, m1_oid);
-        git(&["-C", &work_s, "push", "-q", "origin", "main"]).expect("push m2");
-
-        let mut cutover2 = ProjectCutover::new(&project, &bare, &ws_root);
-        run_cutover_steps(&mut cutover2, &cas, &ledger, &border, "cutover-2");
-        assert!(is_readonly_border(&bare).expect("ro after cutover 2"));
-        verify_cutover_parity(&cas, &ledger, &project, &bare).expect("parity after recutover");
-        let refs_after = ledger
-            .list_refs(Some(&project))
-            .expect("refs after recutover");
-        let main_after = refs_after
-            .iter()
-            .find(|r| r.name == "main")
-            .expect("main ref after recutover");
-        let main_snap_m2 = ledger
-            .get_snapshot(&main_after.snapshot)
-            .expect("get m2 snap")
-            .expect("m2 snap exists");
-        assert_eq!(main_snap_m2.git_oid.to_hex(), m2_oid);
-        assert_eq!(
-            ledger
-                .list_refs(Some("proj-keep"))
-                .expect("kept still")
-                .len(),
-            1
-        );
-
-        let _ = std::fs::remove_dir_all(&scratch);
-    }
-
-    fn init_bare_repo_with_main(scratch: &std::path::Path) -> std::path::PathBuf {
-        let bare = scratch.join("bare.git");
-        let work = scratch.join("work");
-        std::fs::create_dir_all(&bare).expect("mkdir bare");
-        std::fs::create_dir_all(&work).expect("mkdir work");
-        let bare_s = bare.to_string_lossy().into_owned();
-        let work_s = work.to_string_lossy().into_owned();
-        git(&["init", "--bare", "-q", &bare_s]).expect("init bare");
-        git(&["init", "-q", &work_s]).expect("init work");
-        git(&["-C", &work_s, "config", "user.name", "T"]).expect("u");
-        git(&["-C", &work_s, "config", "user.email", "t@t"]).expect("e");
-        std::fs::write(work.join("README.md"), "v1\n").expect("readme");
-        git(&["-C", &work_s, "add", "README.md"]).expect("add");
-        git(&["-C", &work_s, "commit", "-q", "-m", "m1"]).expect("commit");
-        git(&["-C", &work_s, "branch", "-M", "main"]).expect("branch");
-        git(&["-C", &work_s, "remote", "add", "origin", &bare_s]).expect("remote");
-        git(&["-C", &work_s, "push", "-q", "origin", "main"]).expect("push");
-        bare
-    }
-
-    #[test]
-    fn project_storage_unifies_root_ledger_and_env_signals() {
-        use super::{
-            ProjectStorage, ProjectStorageQuery, project_storage_with_env,
-            workspace_settings_readonly,
-        };
+    fn workspace_settings_readonly_accepts_d6_and_fails_closed_on_retired_roots() {
+        use super::workspace_settings_readonly;
 
         let scratch = std::env::temp_dir().join(format!(
             "spawn-project-storage-signals-{}-{:?}",
@@ -4101,108 +3766,20 @@ mod tests {
         for dir in [&git_root, &d6_root] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
-        spawn_host::claim_root(&git_root, spawn_host::WorkspaceBackend::Git).expect("claim git");
-        spawn_host::claim_root(&d6_root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
-        let bare = init_bare_repo_with_main(&scratch);
-
-        // Plain git roots without read-only border or ledger-only resolve to Git.
-        let git_q = ProjectStorageQuery {
-            root: Some(&git_root),
-            git_dir: Some(&bare),
-            ledger_only_d6: false,
-        };
-        assert_eq!(project_storage_with_env(git_q, None), ProjectStorage::Git);
-        // Plain `d6` env var triggers D6 storage even before root marker inspection.
-        assert_eq!(
-            project_storage_with_env(ProjectStorageQuery::default(), Some(" D6 ")),
-            ProjectStorage::D6
-        );
-        // `ledger_only_d6` applies only when no local Git repository exists.
-        assert_eq!(
-            project_storage_with_env(
-                ProjectStorageQuery {
-                    ledger_only_d6: true,
-                    ..git_q
-                },
-                None
-            ),
-            ProjectStorage::Git
-        );
-        assert_eq!(
-            project_storage_with_env(
-                ProjectStorageQuery {
-                    root: Some(&git_root),
-                    git_dir: None,
-                    ledger_only_d6: true
-                },
-                None,
-            ),
-            ProjectStorage::D6
-        );
-        // `d6` root marker wins even if env_backend names `git`, matching `workspace_settings_readonly`.
-        assert_eq!(
-            project_storage_with_env(
-                ProjectStorageQuery {
-                    root: Some(&d6_root),
-                    git_dir: None,
-                    ledger_only_d6: false
-                },
-                Some("git"),
-            ),
-            ProjectStorage::D6
-        );
-        if let Ok(settings) = workspace_settings_readonly(&d6_root) {
-            assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
-        }
-
-        let _ = std::fs::remove_dir_all(&scratch);
-    }
-
-    #[test]
-    fn project_storage_respects_readonly_git_border() {
-        use super::{ProjectStorage, ProjectStorageQuery, project_storage_with_env};
-
-        let scratch = std::env::temp_dir().join(format!(
-            "spawn-project-storage-border-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&scratch);
-        let git_root = scratch.join("git-root");
-        let d6_root = scratch.join("d6-root");
-        std::fs::create_dir_all(&git_root).expect("mkdir git");
-        std::fs::create_dir_all(&d6_root).expect("mkdir d6");
-        spawn_host::claim_root(&git_root, spawn_host::WorkspaceBackend::Git).expect("claim git");
-        spawn_host::claim_root(&d6_root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
-        let bare = init_bare_repo_with_main(&scratch);
-
-        let border = spawn_host::GitBorderAdapter::new();
-        let cas = spawn_host::CasMerkleStore::open(d6_root.join(".cas")).expect("open cas");
-        let schema = spawn_postgres::testing::TestSchema::new("project_storage_ro_border");
-        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
-            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
-        );
-        let pg = spawn_postgres::PostgresStore::connect_in_schema_with_options(
-            &url,
-            &schema,
-            &spawn_postgres::testing::test_connect_options(),
+        std::fs::write(
+            git_root.join(spawn_host::workspace::BACKEND_MARKER),
+            "git\n",
         )
-        .expect("test pg");
-        let ledger = super::PostgresRefLedger::new(std::sync::Arc::new(pg));
-        let mut cutover = spawn_host::ProjectCutover::new("proj-storage-border", &bare, &d6_root);
-        run_cutover_steps(&mut cutover, &cas, &ledger, &border, "storage test");
+        .expect("write git marker");
+        spawn_host::claim_root(&d6_root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
 
-        assert_eq!(
-            project_storage_with_env(
-                ProjectStorageQuery {
-                    root: Some(&git_root),
-                    git_dir: Some(&bare),
-                    ledger_only_d6: false,
-                },
-                None,
-            ),
-            ProjectStorage::D6
+        let settings = workspace_settings_readonly(&d6_root).expect("d6 settings");
+        assert_eq!(settings.active, spawn_host::WorkspaceBackend::D6);
+        assert!(
+            workspace_settings_readonly(&git_root).is_err(),
+            "retired git marker must fail closed"
         );
+
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -4394,7 +3971,6 @@ mod tests {
     fn verify_max_file_cap_on_branch(
         workspaces: &super::MissionWorkspaces,
         backend: &str,
-        repo: &Path,
         branch_name: &str,
         small_file: &str,
         big_file: &str,
@@ -4410,7 +3986,7 @@ mod tests {
         let ws_dir = std::path::PathBuf::from(ws.path());
         std::fs::write(ws_dir.join(small_file), "ok\n").expect("write small");
         std::fs::write(ws_dir.join(big_file), vec![b'B'; 2 << 20]).expect("write big");
-        let Commit::Created(commit) = workspaces.commit(&ws, "cap check").expect("commit") else {
+        let Commit::Created(_) = workspaces.commit(&ws, "cap check").expect("commit") else {
             panic!("{backend}: expected Commit::Created");
         };
 
@@ -4427,41 +4003,20 @@ mod tests {
         assert_eq!(primary_records[0].path.as_str(), Some(big_file));
         assert_eq!(primary_records[0].size, 2 << 20);
 
-        if let Some(d6) = routed.store.d6_workspace() {
-            let snap = d6
-                .branch_snapshot(branch.as_str())
-                .expect("branch_snapshot")
-                .expect("snapshot present");
-            let flat = d6.store().flatten_tree(&snap.tree).expect("flatten_tree");
-            assert!(
-                flat.contains_key(small_file.as_bytes()),
-                "{backend}: missing {small_file}"
-            );
-            assert!(
-                !flat.contains_key(big_file.as_bytes()),
-                "{backend}: committed oversized {big_file}"
-            );
-        } else {
-            let repo_str = repo.to_string_lossy().to_string();
-            let listed = git(&[
-                "--git-dir",
-                &repo_str,
-                "ls-tree",
-                "-r",
-                "--name-only",
-                commit.as_str(),
-            ])
-            .expect("ls-tree");
-            let names: Vec<&str> = listed.lines().collect();
-            assert!(
-                names.contains(&small_file),
-                "{backend}: missing {small_file} in {names:?}"
-            );
-            assert!(
-                !names.contains(&big_file),
-                "{backend}: committed oversized {big_file} in {names:?}"
-            );
-        }
+        let d6 = routed.store.d6_workspace();
+        let snap = d6
+            .branch_snapshot(branch.as_str())
+            .expect("branch_snapshot")
+            .expect("snapshot present");
+        let flat = d6.store().flatten_tree(&snap.tree).expect("flatten_tree");
+        assert!(
+            flat.contains_key(small_file.as_bytes()),
+            "{backend}: missing {small_file}"
+        );
+        assert!(
+            !flat.contains_key(big_file.as_bytes()),
+            "{backend}: committed oversized {big_file}"
+        );
 
         workspaces.unmount(&ws).expect("unmount");
     }
@@ -4477,23 +4032,22 @@ mod tests {
 
         let Ok(backend) = std::env::var(CHILD_ENV) else {
             let exe = std::env::current_exe().expect("current_exe");
-            for backend in ["git", "d6"] {
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.args(["--exact", CAP_TEST, "--nocapture"])
-                    .env(CHILD_ENV, backend)
-                    .env("SPAWN_WORKSPACE_BACKEND", backend)
-                    .env("SPAWN_MAX_FILE_MB", "1")
-                    .env_remove("SPAWN_D6_CAS_DIR")
-                    .env_remove("SPAWN_D6_TMPFS_ROOT")
-                    .env_remove("SPAWN_D6_TMPFS_BUDGET_MB");
-                let out = cmd.output().expect("spawn child cap check");
-                assert!(
-                    out.status.success(),
-                    "backend={backend} failed:\nstdout:\n{}\nstderr:\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
+            let backend = "d6";
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", CAP_TEST, "--nocapture"])
+                .env(CHILD_ENV, backend)
+                .env("SPAWN_WORKSPACE_BACKEND", backend)
+                .env("SPAWN_MAX_FILE_MB", "1")
+                .env_remove("SPAWN_D6_CAS_DIR")
+                .env_remove("SPAWN_D6_TMPFS_ROOT")
+                .env_remove("SPAWN_D6_TMPFS_BUDGET_MB");
+            let out = cmd.output().expect("spawn child cap check");
+            assert!(
+                out.status.success(),
+                "backend={backend} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             return;
         };
 
@@ -4521,27 +4075,23 @@ mod tests {
 
         let factory = settings.factory(&root);
         let workspaces =
-            super::MissionWorkspaces::new(factory(&repo), &root, store.clone(), factory);
+            super::MissionWorkspaces::new(&factory(&repo), &root, store.clone(), factory);
         verify_max_file_cap_on_branch(
             &workspaces,
             &backend,
-            &repo,
             "agent_cap_check",
             "small.txt",
             "big.bin",
         );
 
-        if backend == "d6" {
-            let one_shot = settings.one_shot(&repo, &root, store);
-            verify_max_file_cap_on_branch(
-                &one_shot,
-                "d6-one-shot",
-                &repo,
-                "agent_cap_oneshot",
-                "small2.txt",
-                "big2.bin",
-            );
-        }
+        let one_shot = settings.one_shot(&repo, &root, store);
+        verify_max_file_cap_on_branch(
+            &one_shot,
+            "d6-one-shot",
+            "agent_cap_oneshot",
+            "small2.txt",
+            "big2.bin",
+        );
     }
 
     #[test]
@@ -4578,17 +4128,13 @@ mod tests {
         let local =
             super::LocalWorkspaceStore::d6(repo.to_string_lossy().into_owned(), &root, opts);
         assert_eq!(local.max_file_bytes(), cap);
-        let spawn_host::LocalWorkspaceStore::D6(ref before) = local else {
-            panic!("expected D6");
-        };
+        let before = local.d6_workspace();
         assert_eq!(before.max_file_bytes(), cap);
         assert_eq!(before.l1_policy().map(|p| p.tmpfs_budget_mb), Some(64));
 
-        let rebound = super::rebind_d6_store(local, &pg);
+        let rebound = super::rebind_d6_store(&local, &pg);
         assert_eq!(rebound.max_file_bytes(), cap);
-        let spawn_host::LocalWorkspaceStore::D6(ref after) = rebound else {
-            panic!("expected D6");
-        };
+        let after = rebound.d6_workspace();
         assert_eq!(after.max_file_bytes(), cap);
         let policy = after.l1_policy().expect("l1_policy preserved");
         assert_eq!(policy.tmpfs_budget_mb, 64);

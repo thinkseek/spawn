@@ -190,7 +190,7 @@ From [`crates/spawn-cas/testdata/d6-cas-v1/manifest.json`](../crates/spawn-cas/t
 
 Spawn maintains strict physical and domain separation across all storage subsystems:
 
-1. **D6 Host CAS (`spawn-cas`, this document)**: Lives at `<cas>/{objects,chunk-index,pins,access,tmp}` with marker `.spawn-cas`. Owns `artifacts`, `base-cache`, `backup`, `data`, and persistent `tree`/`blob`. Adopts `<cas>/<2 hex>/<64 hex>` legacy shards via `Store::adopt_legacy_shards` while leaving legacy `<cas>/index` regular files intact.
+1. **D6 Host CAS (`spawn-cas`, this document)**: Lives at `<cas>/{objects,chunk-index,pins,access,tmp}` with marker `.spawn-cas`. Owns `artifacts`, `base-cache`, `backup`, `data`, and persistent `tree`/`blob` (pure-D6 builds since `Purge-1` do not adopt legacy `<cas>/<2 hex>` shards; migrate pre-Purge-1 roots per [`docs/upgrading.md`](./upgrading.md)).
 2. **`fm-cas/v1` Recoverable Backup CAS (`crates/spawn-cli/src/backup/recoverable.rs`, [`docs/recoverable-storage-keys.md`](./recoverable-storage-keys.md))**: Strictly namespaced under `<store_root>/fm-cas/v1/` with `spawn.cas.v1.*` domain tags and its own `.cas.lock` / `snapshots.json`. Never overlaps runtime host CAS roots; future incompatible backup versions must advance to `fm-cas/v2`.
 3. **`spawn store` Off-Host Transcript & Session Segments (`crates/spawn-cli/src/backup/store/`)**: Upload-only encrypted backup store (`transcripts/`, `sessions/`) keyed by HMAC-SHA256 of plain segments under `.json.gpg` manifests. Completely independent of D6 runtime CAS.
 4. **Tombstoned `Spawn-Large` Git Trailer (`crates/spawn-host/src/workspace_rules.rs::LARGE_FILE_TRAILER`, [`docs/provenance.md`](./provenance.md))**: Permanently tombstoned. D6 snapshots and commits must **never** reintroduce or interpret `Spawn-Large` commit trailers (large files live transparently in D6 `spawn-chunks-v1` + `chunk-index/`, projected at Git borders via `spawn-pointer-v1`).
@@ -199,13 +199,13 @@ Spawn maintains strict physical and domain separation across all storage subsyst
 
 ## 9. Runtime Configuration, Backend Compatibility & Bounded L1 `tmpfs` Tier
 
-`git` remains the default backend when `SPAWN_WORKSPACE_BACKEND` is unset/empty, and `auto` selects `git` on clean roots while preserving existing `.spawn-workspace-backend`, `.d6/`, or `.sources/` / workspace directories in both [`spawn-host`](../crates/spawn-host/src/workspace.rs) and [`spawn-cli`](../crates/spawn-cli/src/config.rs); pure-Rust `d6` is selected explicitly via `SPAWN_WORKSPACE_BACKEND=d6` or cutover (`spawn storage cutover`).
+`d6` (`D6Workspace`) is the default and only supported runtime workspace backend when `SPAWN_WORKSPACE_BACKEND` is unset, empty, or `"d6"` (trimmed, exact lowercase `"d6"`) in both [`spawn-host`](../crates/spawn-host/src/workspace.rs) and [`spawn-cli`](../crates/spawn-cli/src/config.rs). Legacy/retired backend names (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) and legacy roots fail closed; see [`docs/upgrading.md`](./upgrading.md) for clean-root and two-step historical migration instructions.
 
 ### Environment Contract (`crates/spawn-cli/src/config.rs`)
 
 | Environment Variable | Accepted Values / Type | Default | Semantics |
 | --- | --- | --- | --- |
-| `SPAWN_WORKSPACE_BACKEND` | `git`, `d6`, `auto` | `git` | Selects `LocalWorkspaceStore` backend; `git` retains the default working copy mode, `d6` opts into pure-Rust `D6Workspace` with zero `git` subprocesses or `.sources/*.git` mirror clones, and `auto` follows existing root markers/`.d6`/workspaces else `git` |
+| `SPAWN_WORKSPACE_BACKEND` | `d6` (or unset/empty) | `d6` | Selects pure-Rust `D6Workspace` (`LocalWorkspaceStore`) backed by `.d6/cas`, optional bounded `tmpfs` L1, and PostgreSQL `RefLedger` with zero per-agent `git` working trees; retired values (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) fail closed via `WorkspaceBackend::parse_strict` |
 | `SPAWN_D6_CAS_DIR` | Absolute directory path | `<root>/.d6/cas` | Overrides CAS Merkle + `refs.journal` root (`CasMerkleStore::open`) |
 | `SPAWN_D6_TMPFS_ROOT` | Absolute directory path | `None` (disk-only Layer 0) | Opts into bounded L1 `tmpfs` upperdir mounting (`<tmpfs_root>/<branch>`) |
 | `SPAWN_D6_TMPFS_BUDGET_MB` | Positive integer (`u64 > 0`) | `2048` MiB when `SPAWN_D6_TMPFS_ROOT` is set | Hard host-wide L1 RAM ceiling across admitted active branches |
@@ -216,15 +216,11 @@ Invalid paths (relative `SPAWN_D6_CAS_DIR` or `SPAWN_D6_TMPFS_ROOT`) or non-posi
 
 [`claim_root` / `root_backend` / `backends_compatible`](../crates/spawn-host/src/workspace.rs) and `WorkspaceSettings::from_env` enforce strict isolation before opening or creating `.d6/cas`:
 
-| Existing Root Marker | Requested Backend | Outcome | Notes |
+| Existing Root Marker / Contents | Requested Backend | Outcome | Notes |
 | --- | --- | --- | --- |
-| Clean / empty root | unset, `git`, or `auto` | **`git`** | Claims clean root for `GitWorkspace` (default until separate gated Wave-1 cutover) |
-| Clean / empty root | `d6` | **`d6`** | Opts clean root into native `D6Workspace` |
-| `git` (`.spawn-workspace-backend`, `.sources/`, or existing workspaces) | `auto` or `git` | **`git`** | Preserves existing `GitWorkspace` root until explicit cutover |
-| `git` (`.spawn-workspace-backend`, `.sources/`, or existing workspaces) | `d6` | **Refused** | Pure `d6` cannot share a root with `git` without explicit cutover (`WorkspaceSettings::from_env` refuses before creating `.d6/cas`) |
-| `d6` (`.spawn-workspace-backend` or `.d6/`) | `git` | **Refused** | Pure `d6` root cannot be claimed by `git` without lossless rollback |
-
-Retired markers (`cow`, `overlay`, `d6-shadow`) and unmarked legacy `.cow/`, `.overlay/`, or `.d6-shadow/` directories fail closed in `root_backend` rather than silently mapping to `git` or `d6`.
+| Clean / empty root (`.sources/` and `.transcripts/` allowed) | unset or `d6` | **`d6`** | Claims clean root (`<root>/.spawn-workspace-backend` = `d6`) and binds `.d6/cas/.gc-fence` to PG on startup |
+| `d6` (`.spawn-workspace-backend` = `d6` or `.d6/` without legacy checkouts) | unset or `d6` | **`d6`** | Opens existing `D6Workspace` root and checks `.gc-fence` against PG |
+| Retired markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) or unmarked `.cow/`, `.overlay/`, `.d6-shadow/`, or `.git` workspace checkouts | any | **Refused** | Fails closed in `root_backend` / `WorkspaceBackend::parse_strict` before touching `.d6/cas`; migrate via fresh root or two-step `5fc1aeaa` bridge ([`docs/upgrading.md`](./upgrading.md)) |
 
 ### Bounded L1 `tmpfs` Admission & Pressure Policy (`crates/spawn-host/src/d6_workspace.rs`)
 
@@ -238,33 +234,22 @@ When `L1TmpfsPolicy` is active (`SPAWN_D6_TMPFS_ROOT` set):
 
 ---
 
-## 10. Reversible Cutover, Border Mirror & Crash-Recovery Runbook
+## 10. Border Mirror, Crash-Recovery & Operational Runbook
 
-1. **7-Step Lossless Project Cutover (`crates/spawn-host/src/d6_cutover.rs::ProjectCutover`)**:
-   - **Step 1 (`step1_backfill_history`)**: Import commit DAG, trees, FastCDC chunks, and blobs into CAS + `spawn_snapshots` (`spawn_refs` untouched).
-   - **Step 2 (`step2_pause_dispatch_and_verify_clean`)**: Pause dispatch, fail closed if any `.merge/*` or pending markers remain (`assert_zero_pending_merges`), and audit `.gitattributes` (`export-ignore`, `export-subst`, `eol`) via `audit_export_attributes`.
-   - **Step 3 (`step3_import_tail_commits`)**: Import tail commits landed during drain.
-   - **Step 4 (`step4_commit_refs_and_flip_mode`)**: Commit non-WIP refs (`main`, branches, tags) to `spawn_refs`, append `refs.journal`, and switch project mode to `ProjectStorageMode::D6Cas`.
-   - **Step 5 (`step5_verify_parity`)**: Prove `RefLedger git_oid == CAS projection == git rev-parse` for every ref (`verify_cutover_parity`).
-   - **Step 6 (`step6_configure_readonly_border`)**: Install `receive.deny*` configs and `hooks/pre-receive` on the bare Git border mirror so direct Git pushes fail closed.
-   - **Step 7 (`step7_resume_dispatch`)**: Resume mission dispatch on native `d6` (`ProjectStorageMode::D6Cas`).
-3. **External Export & Lossless Rollback (`GitBorderAdapter` & `rollback_to_git`)**:
-   - At any time after cutover, `GitBorderAdapter::export_project` materializes all live `spawn_refs` (`<= 100 MiB` blobs streamed directly, `> 100 MiB` via `spawn-pointer-v1`) into an external bare repository with byte-exact tree/commit OID parity verified by `git fsck --full --strict`.
-   - `ProjectCutover::rollback_to_git` exports all post-cutover D6 refs back to the project's bare repo, lifts read-only receive locks, verifies `verify_cutover_parity`, and restores `ProjectStorageMode::Git` cleanly.
-4. **GC Fence & `refs.journal` Crash Recovery**:
-   - Bind each persistent CAS root once via `bind_store_gc_fence` (`.gc-fence` records `db_system_id`, `db_oid`, `schema_name`).
-   - Restore-drill or scratch databases fail closed with `CasError::GcFenceMismatch`; lagging PostgreSQL restores fail closed with `CasError::GcFenceBehindJournal`.
-   - After restoring PostgreSQL from backup, run `reconcile_refs_journal` (`spawn storage reconcile`) to idempotently fast-forward missing `spawn_ref_cas` / `spawn_ref_land_main` transitions (ignoring any torn trailing JSON line) until `pg_latest_ref_seq >= journal_latest_seq`, then allow 2-round / `> 24h` persistent GC (`run_persistent_gc_for_ledger` / `spawn storage gc`).
+1. **Startup `.gc-fence` Binding & Pre-Purge-1 Migration ([`docs/upgrading.md`](./upgrading.md))**:
+   - Fresh `d6` roots automatically claim `<root>/.spawn-workspace-backend` (`d6`), initialize `<cas>` (`.spawn-cas`), and bind `<cas>/.gc-fence` (`bind_store_gc_fence`) to PostgreSQL (`db_system_id`, `db_oid`, `schema_name`) via `ensure_store_gc_fence_bound` when opening PostgreSQL-backed stores (`WorkspaceSettings::store_with_pg`, `open_d6_workspace_borrowed`, `LazyPgRefLedger`).
+   - Subsequent opens check `.gc-fence` against PostgreSQL identity and `pg_latest_ref_seq >= journal_latest_seq`; restore drills or mismatched DB targets fail closed (`CasError::GcFenceMismatch` / `CasError::GcFenceBehindJournal`).
+   - Runtime dual-track `ProjectCutover`, `GitWorkspace`, and `rollback_to_git` are retired (`Purge-1`). Pre-Purge-1 `git` workspace roots use either a clean-slate fresh root (preserving `.sources/` mirrors and `.transcripts/`) or the two-step bridge through intermediate build `5fc1aeaa`: run `spawn storage cutover --to d6 --project <id> --repo <bare>` followed sequentially by `spawn storage cutover --verify --project <id> --repo <bare>` per active project (`--to` and `--verify` are mutually exclusive; the first `--to d6` writes the `.spawn-workspace-backend` `d6` marker), then manually remove any leftover per-agent `.git` or `.d6-shadow/` directories on that marked root before upgrading to Purge-1+.
+2. **External Border Export (`GitBorderAdapter`)**:
+   - `GitBorderAdapter::export_project` / `export_branch` materializes live `spawn_refs` (`<= 100 MiB` blobs streamed directly, `> 100 MiB` via `spawn-pointer-v1`) into an external bare repository or `git bundle` with byte-exact tree/commit OID parity verified by `git fsck --full --strict`.
+3. **GC Fence & `refs.journal` Crash Recovery**:
+   - After restoring PostgreSQL from backup (or replaying lagging writes), run `reconcile_refs_journal` (`spawn storage reconcile`) to idempotently fast-forward missing `spawn_ref_cas` / `spawn_ref_land_main` transitions (ignoring any torn trailing JSON line) until `pg_latest_ref_seq >= journal_latest_seq`, then allow 2-round / `> 24h` persistent GC (`run_persistent_gc_for_ledger` / `spawn storage gc`).
    - Run offline R2 `git bundle` export -> `git bundle verify` -> `git fsck --full --strict` -> blank-CAS import verification via `verify_bundle_snapshot_roundtrip` (`spawn storage verify-bundle --bundle <output-path>`).
-5. **Operator Storage CLI (`spawn storage`)**:
-   - `spawn storage cutover --status [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]`: Read-only inspection (never creates `.spawn-cas`) reporting `.spawn-workspace-backend`, `.merge/*` cleanliness, CAS initialization, PostgreSQL identity, `.gc-fence` alignment, bare-repo border status, `spawn_refs` count, and `<cas_dir>/.cutover-state.json`.
-   - `spawn storage cutover --to d6 [--project <name>] --repo <bare repo> [--root <dir>] [--cas-dir <dir>] [--reason <text>] [--json]`: Pre-checks clean `.merge/*`, binds/checks `.gc-fence`, executes `ProjectCutover` steps 1..7, persists `<cas_dir>/.cutover-state.json` (including partial phase on post-Step-4 failure), and atomically flips `<root>/.spawn-workspace-backend` to `d6`.
-   - `spawn storage cutover --verify [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]`: Read-only parity + border + GC-fence + `.merge/*` + workspace-marker audit; exits non-zero if any check fails or post-cutover ref state drifts.
-   - `spawn storage cutover --rollback git [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--reason <text>] [--json]`: Verifies CAS + `.gc-fence` + persisted `d6_cas` state, runs `ProjectCutover::from_state(...).rollback_to_git(...)` to export live refs and restore bare-repo writability, updates `.cutover-state.json` to `rolled_back`, and flips `<root>/.spawn-workspace-backend` back to `git` unless another project sharing `<root>` stays on `d6_cas`.
+4. **Operator Storage CLI (`spawn storage`)**:
    - `spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]`: Fails closed unless CAS is initialized and `<cas_dir>/.gc-fence` matches live PostgreSQL (`db_system_id`, `db_oid`, `schema_name`), then invokes `spawn_host::reconcile_refs_journal` to replay trailing `refs.journal` entries (`seq > pg_latest_ref_seq`) idempotently until PG catches up with `refs.journal`; exits non-zero (fail closed) if `gc_fence_aligned` remains `false`.
    - `spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]`: Fails closed unless CAS is initialized, `<cas_dir>/.gc-fence` matches live PostgreSQL, and `pg_latest_ref_seq >= journal_latest_seq`, then runs `spawn_host::run_persistent_gc_for_ledger` (defaulting grace to `DEFAULT_PERSISTENT_GC_GRACE = 86400s` = 24h; minimum `--grace-secs >= 1`, refusing `0`) across all live refs in PostgreSQL.
    - `spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]`: Fails closed unless CAS is initialized, `<cas_dir>/.gc-fence` aligns with live PostgreSQL, and `--bundle` is a non-existing output file path outside `--cas-dir` and any bare repository with zero symlinks along its full ancestor path (including `link/../x.bundle`); runs `spawn_host::verify_bundle_snapshot_roundtrip` via an exclusive random `0700` staging directory + create-new publication and reports `bundle_bytes`, `snapshots_verified`, `refs_verified`, and any `> 100 MiB` `local_only_large_files`.
-6. **Worker Head Preservation (`D6Workspace::pin_worker_head`)**:
+5. **Worker Head Preservation (`D6Workspace::pin_worker_head`)**:
    - Both `LocalWorkspaceStore::pin_worker_head` (`Self::D6`) and live CLI worker pinning (`crates/spawn-cli/src/sources.rs::d6_pin_worker_head`) route directly through pure-Rust `D6Workspace::pin_worker_head(branch, directory, target_refs)` with zero Git subprocesses under `<cas_root>/.refs-journal.lock`.
    - Validates `branch` and every `target` in `target_refs` against strict pure-Rust Git ref-name rules under `refs/spawn/...` only, refuses symlink workspace directories and symlinked `.git` entries fail-closed via the workspace scanner, and never reads through `.git` pointer files (matching `D6Workspace::checkpoint` behavior).
    - Scans working-tree files directly into CAS (`NS_BLOB` + `NS_TREE` + `spawn-snapshot-v1`), capturing any files checked out in the working tree while excluding `.git/` internal metadata and honoring `.git/info/exclude` for regular `.git` directories.

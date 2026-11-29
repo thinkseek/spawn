@@ -12,7 +12,7 @@ file whole. Measured on this host (git 2.56, btrfs):
 | Case | Cost per checkpoint |
 | --- | --- |
 | This repository's tree (5.8k files, ignored build output), index rebuilt for every checkpoint | 7–25 ms |
-| Same, index kept between checkpoints (what the Bridge does) | 2–3 ms |
+| Same, index kept between checkpoints (historical Git workspace baseline) | 2–3 ms |
 | A 200 MiB binary committed to git, with 1 MiB rewritten between checkpoints | **3.1 s** on the Bridge's loop, **+211 MiB** in the repository each time; repacking three versions still takes 622 MiB |
 
 So each kind of object goes where its shape fits, and a workspace file
@@ -25,19 +25,22 @@ for these host storage paths is in [storage-benchmark.md](storage-benchmark.md).
 | --- | --- | --- | --- | --- | --- |
 | Facts | events, commands, missions, tasks, gate verdicts, landings | small rows, append-only | no branches: one truth, folded | PostgreSQL (`spawn_events` and folds) | yes |
 | Source text | code, docs, configs, scenarios, backlog | small text files | branch per agent; three-way merge with the source's `.gitattributes` rules (read from `main`) | git: the mission's source repository | yes |
-| Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | a branch is a git commit; fork is O(1) | the agent's git branch | yes |
-| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | as git merges binary files | git blobs up to `SPAWN_MAX_FILE_MB` (default 100); a larger file stays out of the checkpoint | yes, up to the cap |
+| Workspace snapshots | the whole tree an agent works in, at every tool call | many files, few change per checkpoint | immutable D6 Merkle snapshot tracked by CAS ref; fork is O(1) | `.d6/cas` + PostgreSQL `spawn_refs` (`RefLedger`); exported at the Git border via `GitBorderAdapter` | yes |
+| Large and binary files | weights, datasets, images, archives | MB–GB, opaque | content-addressed chunked CAS; binary merge across borders | D6 CAS chunks in `.d6/cas`; Git border export streams blobs up to `SPAWN_MAX_FILE_MB` (default 100) and `spawn-pointer-v1` above the cap | yes |
 | Streams | transcripts, engine output, gate logs | append-only, read in order | none | the transcript archive beside the workspaces (below); gate logs in `task.gated` records | yes, host-local |
 | Derived caches | `target/`, `node_modules/`, the kache store | rebuildable, large, hot | none; never authoritative | local to each host (kache may share a remote) | yes |
 | Secrets | `spawn.env`, test URLs, keys | tiny | none | never stored centrally | yes |
 
 ## Branching and merging
 
-A workspace snapshot is one git commit: its tree holds every file git would
-commit, each up to the size cap ("Files over the cap", below), except build
-output, `.spawn/` and the engine's own runtime files ("The engine's runtime
-files", below). The branch head alone is the whole workspace, so everything
-below is a git operation.
+A workspace snapshot is an immutable content-addressed D6 Merkle snapshot
+stored in `.d6/cas` and tracked in PostgreSQL `RefLedger` (`spawn_refs`,
+see [d6-cas-v1.md](d6-cas-v1.md)): its tree holds every workspace file up
+to the size cap ("Files over the cap", below), except build output,
+`.spawn/` and the engine's own runtime files ("The engine's runtime
+files", below). The snapshot digest alone represents the whole workspace;
+`.sources/` mirrors, gate bundles, and `main` landings cross the external
+Git border through `GitBorderAdapter`.
 
 Every git Spawn runs, the store's and the controller's, runs in the C
 locale (`LC_ALL=C`, no `LANGUAGE`; `spawn_host::git_command`). Spawn reads
@@ -49,32 +52,35 @@ given no forced `LC_ALL=C` override: its RPC protocol is JSON rather than
 translated prose, and forcing a locale on the server would reach every
 terminal pane.
 
-Spawn's own commits never sign, whatever the host's git configuration says:
-a checkpoint is `commit-tree`, which ignores `commit.gpgSign`, and a landing
-passes `--no-gpg-sign` (a test forces signing and makes both). A test's own
-git (a seed's `init`, `add` and `commit`) runs through
-`spawn_host::test_git_command` (feature `testing`), without the user's or
-the system's git configuration, so a host whose `~/.gitconfig` signs every
+Workspace checkpoints are pure-Rust D6 CAS snapshots (no `git` subprocess);
+external Git border exports (`GitBorderAdapter` and landings) never sign,
+whatever the host's git configuration says (`commit-tree` ignores
+`commit.gpgSign`, and a landing passes `--no-gpg-sign`; a test forces signing
+and makes both). A test's own git (a seed's `init`, `add` and `commit`) runs
+through `spawn_host::test_git_command` (feature `testing`), without the user's
+or the system's git configuration, so a host whose `~/.gitconfig` signs every
 commit with a key no agent holds cannot hang or fail a test.
 
-- **Checkpoint** (every tool call, turn end, exit): the Bridge commits the
-  tree against the kept index (a stat cache: only changed files are hashed).
-  Cost is proportional to what changed. The same tree is built for the
-  workspace a set-aside keeps and for a stale workspace's snapshot.
+- **Checkpoint** (every tool call, turn end, exit): `D6Workspace` scans the
+  working tree against the previous D6 Merkle snapshot (reusing unchanged blob
+  and tree digests via stat metadata) and advances the branch ref
+  transactionally in `RefLedger`. Cost is proportional to what changed. The same
+  Merkle snapshot is recorded for the workspace a set-aside keeps and for a
+  stale workspace's snapshot.
 - **A turn's checkpoint is part of the turn's end.** When the Bridge reads a
-  turn's end from the transcript, it commits the workspace and records the
+  turn's end from the transcript, it checkpoints the workspace and records the
   `artifact.committed` first, then the `turn.stopped` (or `turn.failed`),
-  in the same tick. A commit that fails holds the line back: the end is
-  recorded only once the commit works. A turn that changed nothing has no
-  new commit and no `artifact.committed`: its checkpoint is the branch head
+  in the same tick. A checkpoint that fails holds the line back: the end is
+  recorded only once the snapshot works. A turn that changed nothing has no
+  new snapshot and no `artifact.committed`: its checkpoint is the branch head
   as it stands (the agent's latest `artifact.committed`). So whoever reads a
   turn's end from the log, wherever it runs, also finds the checkpoint of
   what the turn wrote.
-- **Branch**: `refs/heads/<agent>`, moved by compare-and-swap on the old
-  commit. A checkpoint or merge removes git's own `<index>.lock` under the
-  branch's lock before it runs git on the index: one that is there was
-  left by a git that died mid-command, and would fail every later
-  checkpoint and merge of the branch.
+- **Branch**: tracked in PostgreSQL `RefLedger` (`spawn_refs` plus append-only
+  `refs.journal`) per `(project, branch)`, advanced by compare-and-swap
+  (`spawn_ref_cas`) on the expected snapshot digest (no per-branch git
+  `<index>.lock` files), and exported at the external Git border as
+  `spawn/<agent>`.
 - **Files the agent wrote** are opened by the controller one way only
   (`spawn_host::agent_files`): parents walked through held descriptors
   without following a symlink, the file `O_NOFOLLOW | O_NONBLOCK`, its stat
@@ -348,7 +354,7 @@ commit with a key no agent holds cannot hang or fail a test.
   resolved working directory (every character but ASCII letters and digits
   replaced by `-`). So the workspace root is resolved through its symlinks
   once, where it is configured (`spawn_host::canonical_root`, from
-  spawn-cli's `workspace_root` and in `GitWorkspace::new`, the store that
+  spawn-cli's `workspace_root` and in `D6Workspace::new`, the store that
   mints workspace ids), and the mount, the pane's working directory, the
   workspace id, the runner's exit file (`.spawn/exit-<execution>`) and the
   transcript path all derive from that one id. A root reached through a
@@ -482,15 +488,13 @@ compare-and-swap). Every backend commits to the same git branches.
 
 | `SPAWN_WORKSPACE_BACKEND` | Backend | A workspace is | Where it fits |
 | --- | --- | --- | --- |
-| `git` (unset or empty) | Git | a git working copy (`GitWorkspace`) | the default |
-| `d6` | D6 (`docs/d6-cas-v1.md`) | opt-in content-addressed Merkle workspace (`D6Workspace`) backed by `.d6/cas`, optional bounded `tmpfs` L1, and PostgreSQL ref ledger (with `GitBorderAdapter` export) | isolated root / explicit cutover |
-| `auto` | follows `.spawn-workspace-backend` or existing `.d6/` / `.sources/` / workspace dirs, else `git` on clean roots | whichever backend owns the root (`git` or `d6`) | preserving existing roots |
+| `d6` (unset or empty) | D6 (`docs/d6-cas-v1.md`) | content-addressed Merkle workspace (`D6Workspace`) backed by `.d6/cas`, optional bounded `tmpfs` L1, and PostgreSQL `RefLedger` (with `GitBorderAdapter` export) | the default and only supported runtime backend |
 
-The choice is made in one place (`spawn_host::WorkspaceBackend::auto`), which the CLI uses as it is. Anything else in `SPAWN_WORKSPACE_BACKEND` (including retired `cow`, `overlay`, `d6-shadow`) is refused at start, naming the setting, never read as `git`. `spawn loop` says the backend it runs at start (`spawn loop: workspace backend git under <root> (SPAWN_WORKSPACE_BACKEND=git)`). `spawn mission show` gives it as `workspace_backend` (`configured`, `active`, `root`), or why the loop would refuse as `error`; it is read from the environment and the root's marker alone, and makes nothing (no root). With `auto` on a root no loop has claimed yet, `active` is `null`: it is decided at the first start.
+The choice is made in one place (`spawn_host::WorkspaceBackend::parse_strict`), which the CLI uses as it is. Anything else in `SPAWN_WORKSPACE_BACKEND` (including retired `git`, `auto`, `cow`, `overlay`, `d6-shadow`) is refused fail-closed at start, never falling back silently. `spawn loop` logs the active `d6` backend under `<root>`, and `spawn mission show` reports `workspace_backend` (`configured`, `active`, `root`), or `error` when startup would refuse; it reads only the environment and the root's marker without creating directories.
 
-**One backend per root.** The first process that runs workspaces on a root claims it: `<root>/.spawn-workspace-backend` names the backend, written beside and linked into place, so two racing processes see one winner. Every later process (`spawn loop`, `spawn tick`, a set-aside, a merge of main) asking for an incompatible backend is refused at start with nothing written; the refusal names the marker only when there is one. A root from before the marker is read by what it holds (`.d6/` is D6's, `.sources/` or a workspace directory Git's), and `auto` follows it: an existing root with workspaces (`owner-gates/`, `.transcripts/`, or `.sources/`, no marker) stays Git's under `auto`, as `spawn mission show` reports it, and is claimed as Git's at the first start. Retired markers (`cow`, `overlay`, `d6-shadow`) and unmarked legacy `.cow/`, `.overlay/`, or `.d6-shadow/` directories fail closed in `root_backend`. To change backends between `git` and `d6`, run the D6 cutover / rollback flow (`spawn storage cutover`) or start on a new `SPAWN_WORKSPACE_ROOT`.
+**One backend per root.** The first process that runs workspaces on a root claims it: `<root>/.spawn-workspace-backend` writes `d6`, linked atomically into place beside any `.d6/` store, and opening PostgreSQL-backed stores binds and checks `<cas>/.gc-fence`. Every later process (`spawn loop`, `spawn tick`, a set-aside, a merge of main) asking for a retired backend or opening a root with retired markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`), unmarked legacy directories (`.cow/`, `.overlay/`, `.d6-shadow/`), or unmarked legacy per-agent `.git` workspace checkouts refuses fail-closed at start with nothing written. To migrate a pre-Purge-1 `git` root, start on a fresh `SPAWN_WORKSPACE_ROOT` (preserving `.sources/` and `.transcripts/`) or run the two-step bridge through `5fc1aeaa` documented in [`docs/upgrading.md`](./upgrading.md), and use `spawn storage {reconcile,gc,verify-bundle}` for CAS/ledger recovery and backup verification.
 
-The size cap (`SPAWN_MAX_FILE_MB`, "Files over the cap" below) applies to both `git` and `d6` checkpoints.
+The size cap (`SPAWN_MAX_FILE_MB`, "Files over the cap" below) applies to `d6` checkpoints.
 
 ### Shared host build caches (`SPAWN_SHARED_BUILD_CACHES`, PR #180)
 

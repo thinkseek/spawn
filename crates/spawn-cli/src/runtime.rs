@@ -51,14 +51,13 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
     // Every agent's workspace comes from its mission's source; agents no
     // mission owns use the default repository. Every store is the one
     // engine `SPAWN_WORKSPACE_BACKEND` chose for the root.
-    let settings = WorkspaceSettings::from_env(std::path::Path::new(&root))?;
-    let factory = settings.factory(std::path::Path::new(&root));
-    let missions = sources::MissionWorkspaces::new(
-        factory(std::path::Path::new(&repo)),
-        std::path::Path::new(&root),
-        store.clone(),
-        factory,
-    );
+    let root_path = std::path::Path::new(&root);
+    let settings = WorkspaceSettings::from_env(root_path)?;
+    let default_store =
+        settings.store_with_pg(std::path::Path::new(&repo), root_path, store.clone())?;
+    let factory = settings.factory(root_path);
+    let missions =
+        sources::MissionWorkspaces::new(&default_store, root_path, store.clone(), factory);
     // A push queued by the last process and lost with it is made now.
     if let Err(error) = missions.republish() {
         eprintln!("sources: {error}; a push lost with the last process waits for its next");

@@ -4,53 +4,169 @@
 //! `.gitignore` says, while the `.claude/` files a project commits do, and
 //! a runtime file the project already tracks is never dropped by Spawn.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use spawn_core::id::{BranchName, WorkspaceId};
 use spawn_core::port::{BaseMerge, Commit, SetAside, WorkspaceStore};
-use spawn_host::{GitWorkspace, Scratch};
+use spawn_host::{
+    CasMerkleStore, D6RefKind, D6Workspace, InMemoryRefLedger, PublishRequest, Scratch,
+    merge_snapshots,
+};
 
-/// Output of git in `directory`, which must succeed.
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=spawn-test"])
-        .args(["-c", "user.email=spawn@localhost"])
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(
-        output.status.success(),
-        "git {arguments:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+fn build_tree_from_map(cas: &CasMerkleStore, files: BTreeMap<&str, &[u8]>) -> spawn_cas::Digest {
+    #[derive(Default)]
+    struct Node<'a> {
+        files: BTreeMap<Vec<u8>, &'a [u8]>,
+        dirs: BTreeMap<Vec<u8>, Node<'a>>,
+    }
+    fn insert<'a>(node: &mut Node<'a>, parts: &[&str], bytes: &'a [u8]) {
+        if parts.len() == 1 {
+            node.files.insert(parts[0].as_bytes().to_vec(), bytes);
+        } else {
+            insert(
+                node.dirs.entry(parts[0].as_bytes().to_vec()).or_default(),
+                &parts[1..],
+                bytes,
+            );
+        }
+    }
+    fn build(cas: &CasMerkleStore, node: &Node<'_>) -> spawn_cas::Digest {
+        let mut entries = Vec::new();
+        for (name, bytes) in &node.files {
+            let (digest, size) = cas.put_bytes_blob(bytes).expect("blob");
+            entries.push(spawn_cas::TreeEntry::file(name.clone(), &digest, size));
+        }
+        for (name, sub) in &node.dirs {
+            let sub_digest = build(cas, sub);
+            entries.push(spawn_cas::TreeEntry::dir(name.clone(), &sub_digest));
+        }
+        let tree = spawn_cas::Tree::from_entries(entries).expect("tree");
+        cas.put_tree_cached(&tree).expect("put tree")
+    }
+
+    let mut root = Node::default();
+    for (path, bytes) in files {
+        let parts: Vec<&str> = path.split('/').collect();
+        insert(&mut root, &parts, bytes);
+    }
+    build(cas, &root)
 }
 
-/// A project whose `main` holds `files` (no `.gitignore` unless one is
-/// among them), checked out in `<base>/repo`; the store over its `.git`;
-/// the workspace root; first, the scratch that holds them all, which the
-/// test keeps until it ends.
-fn project(tag: &str, files: &[(&str, &str)]) -> (Scratch, PathBuf, GitWorkspace, PathBuf) {
-    let base = Scratch::new(&format!("spawn-runtime-{tag}"));
-    let checkout = base.join("repo");
-    fs::create_dir_all(&checkout).expect("create the repository");
-    git(&checkout, &["init", "-q", "--initial-branch=main"]);
-    for (path, text) in files {
-        write(&checkout, path, text);
+struct Project {
+    _base: Scratch,
+    cas: Arc<CasMerkleStore>,
+    ledger: Arc<InMemoryRefLedger>,
+    store: D6Workspace<InMemoryRefLedger>,
+}
+
+impl Project {
+    fn new(tag: &str, files: &[(&str, &str)]) -> Self {
+        let base = Scratch::new(&format!("spawn-runtime-{tag}"));
+        let root = base.join("work");
+        fs::create_dir_all(&root).expect("create the workspace root");
+        let cas = Arc::new(CasMerkleStore::open(root.join(".d6/cas")).expect("cas"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let map: BTreeMap<&str, &[u8]> = files.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+        let tree = build_tree_from_map(&cas, map);
+        let body = spawn_host::format_commit_body(
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "spawn-test <spawn@localhost> 1000 +0000",
+            "base\n",
+        );
+        cas.publish_snapshot(
+            ledger.as_ref(),
+            &PublishRequest {
+                project: "proj-runtime",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: None,
+                tree: &tree,
+                parents: &[],
+                commit_body: &body,
+                created_at_ms: 1_000_000,
+                reason: "seed main",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish main");
+        let store = D6Workspace::new(
+            "proj-runtime",
+            &root,
+            Arc::clone(&cas),
+            Arc::clone(&ledger),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        );
+        Self {
+            _base: base,
+            cas,
+            ledger,
+            store,
+        }
     }
-    git(&checkout, &["add", "-A"]);
-    git(&checkout, &["commit", "-qm", "base"]);
-    let root = base.join("work");
-    fs::create_dir_all(&root).expect("create the workspace root");
-    let store = GitWorkspace::new(
-        checkout.join(".git"),
-        &root,
-        spawn_host::DEFAULT_MAX_FILE_BYTES,
-    );
-    (base, checkout, store, root)
+
+    fn mount(&self) -> (WorkspaceId, PathBuf) {
+        self.store
+            .ensure_branch(&agent(), None)
+            .expect("create the branch");
+        let workspace = self.store.mount(&agent()).expect("mount");
+        let directory = PathBuf::from(workspace.path());
+        (workspace, directory)
+    }
+
+    fn files_of(&self, reference: &str) -> Vec<String> {
+        let snap = self.store.resolve_snapshot(reference).expect("resolve ref");
+        let flat = self.cas.flatten_tree(&snap.tree).expect("flatten");
+        flat.keys()
+            .map(|bytes| String::from_utf8(bytes.clone()).expect("utf8"))
+            .collect()
+    }
+
+    fn file_text(&self, reference: &str, file: &str) -> String {
+        let snap = self.store.resolve_snapshot(reference).expect("resolve ref");
+        let flat = self.cas.flatten_tree(&snap.tree).expect("flatten");
+        let digest = flat
+            .get(file.as_bytes())
+            .expect("file present")
+            .digest()
+            .expect("blob");
+        String::from_utf8(self.cas.cas().read_blob(&digest).expect("read")).expect("utf8")
+    }
+
+    fn advance_main(&self, files: &[(&str, &str)], message: &str) -> spawn_host::LedgerSnapshot {
+        static NEXT_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(2_000);
+        let at_ms = NEXT_AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let prev = self
+            .store
+            .main_snapshot()
+            .expect("main")
+            .expect("main exists");
+        let map: BTreeMap<&str, &[u8]> = files.iter().map(|(k, v)| (*k, v.as_bytes())).collect();
+        let tree = build_tree_from_map(&self.cas, map);
+        let author = format!("spawn-test <spawn@localhost> {} +0000", at_ms / 1000);
+        let body = spawn_host::format_commit_body(&author, &author, &format!("{message}\n"));
+        let parents = [prev.id.clone()];
+        self.cas
+            .publish_snapshot(
+                self.ledger.as_ref(),
+                &PublishRequest {
+                    project: "proj-runtime",
+                    ref_name: "main",
+                    kind: D6RefKind::Main,
+                    expected_ref: Some(&prev.id),
+                    tree: &tree,
+                    parents: &parents,
+                    commit_body: &body,
+                    created_at_ms: at_ms,
+                    reason: message,
+                    landing_task_id: Some(1),
+                },
+            )
+            .expect("land main");
+        self.store.main_snapshot().expect("main").expect("updated")
+    }
 }
 
 fn write(directory: &Path, path: &str, text: &str) {
@@ -61,23 +177,6 @@ fn write(directory: &Path, path: &str, text: &str) {
 
 fn agent() -> BranchName {
     BranchName::new("agent_engine").expect("valid branch")
-}
-
-fn mount(store: &GitWorkspace) -> (WorkspaceId, PathBuf) {
-    store
-        .ensure_branch(&agent(), None)
-        .expect("create the branch");
-    let workspace = store.mount(&agent()).expect("mount");
-    let directory = PathBuf::from(workspace.path());
-    (workspace, directory)
-}
-
-/// Every path `reference` holds, one per line.
-fn files_of(checkout: &Path, reference: &str) -> Vec<String> {
-    git(checkout, &["ls-tree", "-r", "--name-only", reference])
-        .lines()
-        .map(str::to_string)
-        .collect()
 }
 
 /// The files the engine writes for itself, the ones the task names first:
@@ -91,7 +190,7 @@ fn a_checkpoint_commits_none_of_the_engines_runtime_files_and_the_projects_claud
     // The project ignores its build output only, and its negations would
     // re-include the engine's files over any lower rule: no rule of the
     // project decides what a checkpoint takes.
-    let (_scratch, checkout, store, _) = project(
+    let project = Project::new(
         "untracked",
         &[
             ("README.md", "base\n"),
@@ -101,7 +200,7 @@ fn a_checkpoint_commits_none_of_the_engines_runtime_files_and_the_projects_claud
             ),
         ],
     );
-    let (workspace, directory) = mount(&store);
+    let (workspace, directory) = project.mount();
     write(&directory, LOCK, LOCK_TEXT);
     write(&directory, WORKTREE_FILE, "fn main() {}\n");
     // The rest of the engine's own list, and its lock at any depth.
@@ -124,10 +223,10 @@ fn a_checkpoint_commits_none_of_the_engines_runtime_files_and_the_projects_claud
     write(&directory, "src/lib.rs", "pub fn f() {}\n");
 
     assert!(matches!(
-        store.commit(&workspace, "work").expect("commit"),
+        project.store.commit(&workspace, "work").expect("commit"),
         Commit::Created(_)
     ));
-    let files = files_of(&checkout, &agent().to_string());
+    let files = project.files_of(&agent().to_string());
     for committed in [
         ".claude/settings.json",
         ".claude/agents/reviewer.md",
@@ -156,48 +255,53 @@ fn a_checkpoint_commits_none_of_the_engines_runtime_files_and_the_projects_claud
     write(&directory, LOCK, "{\"sessionId\":\"another\"}");
     write(&directory, WORKTREE_FILE, "fn main() { todo!() }\n");
     assert_eq!(
-        store.commit(&workspace, "again").expect("commit"),
+        project.store.commit(&workspace, "again").expect("commit"),
         Commit::Unchanged
     );
     // The files stay in the workspace: the engine still holds them.
     assert!(directory.join(LOCK).is_file());
     assert!(directory.join(WORKTREE_FILE).is_file());
-    store.unmount(&workspace).expect("unmount");
+    project.store.unmount(&workspace).expect("unmount");
 }
 
 /// A runtime file the project already tracks (Supply PA's `main` held
 /// `.claude/scheduled_tasks.lock`) is the owner's to remove: a checkpoint
-/// treats it as any tracked file, and an index that does not know it (a
-/// fresh one after a failure) never drops it. An untracked runtime file
-/// beside it still stays out.
+/// treats it as any tracked file, and a remount after an interruption never
+/// drops it. An untracked runtime file beside it still stays out.
 #[test]
 fn a_runtime_file_the_project_tracks_is_committed_like_any_tracked_file() {
-    let (_scratch, checkout, store, root) = project(
+    let project = Project::new(
         "tracked",
         &[
             ("README.md", "base\n"),
             (LOCK, "{\"sessionId\":\"committed\"}"),
         ],
     );
-    let (workspace, directory) = mount(&store);
+    let (workspace, directory) = project.mount();
     assert!(directory.join(LOCK).is_file(), "the mount exports it");
     write(&directory, LOCK, LOCK_TEXT);
     write(&directory, WORKTREE_FILE, "fn main() {}\n");
     assert!(matches!(
-        store.commit(&workspace, "work").expect("commit"),
+        project.store.commit(&workspace, "work").expect("commit"),
         Commit::Created(_)
     ));
     let reference = agent().to_string();
-    assert_eq!(
-        git(&checkout, &["show", &format!("{reference}:{LOCK}")]),
-        LOCK_TEXT
+    assert_eq!(project.file_text(&reference, LOCK), LOCK_TEXT);
+    assert!(
+        !project
+            .files_of(&reference)
+            .contains(&WORKTREE_FILE.to_string())
     );
-    assert!(!files_of(&checkout, &reference).contains(&WORKTREE_FILE.to_string()));
 
-    // A fresh index knows nothing: the tracked file stays all the same.
-    fs::remove_file(root.join(".index").join(agent().as_str())).expect("drop the index");
+    // A fresh mount knows nothing beyond branch state: the tracked file stays all the same.
+    project.store.unmount(&workspace).expect("unmount");
+    let workspace = project.store.mount(&agent()).expect("remount");
+    let directory = PathBuf::from(workspace.path());
     assert_eq!(
-        store.commit(&workspace, "fresh index").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "fresh remount")
+            .expect("commit"),
         Commit::Unchanged
     );
 
@@ -205,40 +309,46 @@ fn a_runtime_file_the_project_tracks_is_committed_like_any_tracked_file() {
     // later lock of a new session is untracked, so it stays out.
     fs::remove_file(directory.join(LOCK)).expect("release the lock");
     assert!(matches!(
-        store.commit(&workspace, "released").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "released")
+            .expect("commit"),
         Commit::Created(_)
     ));
-    assert!(!files_of(&checkout, &reference).contains(&LOCK.to_string()));
+    assert!(!project.files_of(&reference).contains(&LOCK.to_string()));
     write(&directory, LOCK, "{\"sessionId\":\"next\"}");
     assert_eq!(
-        store.commit(&workspace, "relocked").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "relocked")
+            .expect("commit"),
         Commit::Unchanged
     );
-    store.unmount(&workspace).expect("unmount");
+    project.store.unmount(&workspace).expect("unmount");
 }
 
-/// A set-aside commits the workspace as it was against a fresh index: the
-/// engine's runtime files stay out of that commit too, and a tracked one
-/// stays in.
+/// A set-aside commits the workspace as it was: the engine's runtime files
+/// stay out of that commit too, and a tracked one stays in.
 #[test]
 fn a_set_aside_keeps_the_work_but_not_the_engines_runtime_files() {
-    let (_scratch, checkout, store, _) = project(
+    let project = Project::new(
         "set-aside",
         &[
             ("README.md", "base\n"),
             (LOCK, "{\"sessionId\":\"committed\"}"),
         ],
     );
-    let (_workspace, directory) = mount(&store);
+    let (_workspace, directory) = project.mount();
     write(&directory, "work.txt", "uncommitted work\n");
     write(&directory, WORKTREE_FILE, "fn main() {}\n");
-    let SetAside::Created { kept, .. } = store
+    let SetAside::Created { kept, .. } = project
+        .store
         .set_aside(&agent(), None, "set aside")
         .expect("set aside")
     else {
         panic!("the work is set aside");
     };
-    let files = files_of(&checkout, kept.as_str());
+    let files = project.files_of(kept.as_str());
     assert!(files.contains(&"work.txt".to_string()), "{files:?}");
     assert!(files.contains(&LOCK.to_string()), "{files:?}");
     assert!(!files.contains(&WORKTREE_FILE.to_string()), "{files:?}");
@@ -251,28 +361,28 @@ fn a_set_aside_keeps_the_work_but_not_the_engines_runtime_files() {
 /// would undo the owner's removal when the branch lands).
 #[test]
 fn a_runtime_file_main_removes_during_a_pending_merge_stays_removed() {
-    let (_scratch, checkout, store, _) = project(
+    let project = Project::new(
         "pending",
         &[
             ("notes.txt", "base\n"),
             (LOCK, "{\"sessionId\":\"committed\"}"),
         ],
     );
-    let (workspace, directory) = mount(&store);
+    let (workspace, directory) = project.mount();
     write(&directory, "notes.txt", "agent\n");
     assert!(matches!(
-        store.commit(&workspace, "agent's notes").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "agent's notes")
+            .expect("commit"),
         Commit::Created(_)
     ));
-    write(&checkout, "notes.txt", "main\n");
-    git(&checkout, &["rm", "-q", "--cached", LOCK]);
-    git(
-        &checkout,
-        &["commit", "-qam", "notes; the lock is not the project's"],
+    let main = project.advance_main(
+        &[("notes.txt", "main\n")],
+        "notes; the lock is not the project's",
     );
-    let main = git(&checkout, &["rev-parse", "main"]);
     assert!(matches!(
-        store.merge_base(&workspace).expect("merge main"),
+        project.store.merge_base(&workspace).expect("merge main"),
         BaseMerge::Conflicted { marked: true, .. }
     ));
     assert!(
@@ -283,149 +393,155 @@ fn a_runtime_file_main_removes_during_a_pending_merge_stays_removed() {
     write(&directory, LOCK, LOCK_TEXT);
     let reference = agent().to_string();
     assert!(matches!(
-        store
+        project
+            .store
             .commit(&workspace, "markers still in")
             .expect("commit"),
         Commit::Created(_)
     ));
-    assert!(!files_of(&checkout, &reference).contains(&LOCK.to_string()));
+    assert!(!project.files_of(&reference).contains(&LOCK.to_string()));
 
     write(&directory, "notes.txt", "agent and main\n");
     assert!(matches!(
-        store.commit(&workspace, "resolved").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "resolved")
+            .expect("commit"),
         Commit::Created(_)
     ));
-    let parents = git(&checkout, &["rev-list", "--parents", "-n", "1", &reference]);
+    let branch_snap = project
+        .store
+        .branch_snapshot(agent().as_str())
+        .expect("snap")
+        .expect("branch exists");
     assert!(
-        parents.ends_with(&main),
-        "the resolution is the merge: {parents}"
+        branch_snap.parents.contains(&main.id),
+        "the resolution is the merge: {:?}",
+        branch_snap.parents
     );
-    assert!(!files_of(&checkout, &reference).contains(&LOCK.to_string()));
-    store.unmount(&workspace).expect("unmount");
+    assert!(!project.files_of(&reference).contains(&LOCK.to_string()));
+    project.store.unmount(&workspace).expect("unmount");
 }
 
-/// git with the store's work tree and index, as the Bridge runs it.
-fn git_in(checkout: &Path, directory: &Path, index: &Path, arguments: &[&str]) -> String {
-    let output = spawn_host::test_git_command()
-        .arg(format!("--git-dir={}", checkout.join(".git").display()))
-        .arg(format!("--work-tree={}", directory.display()))
-        .env("GIT_INDEX_FILE", index)
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(output.status.success(), "git {arguments:?}: {output:?}");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-/// A workspace mounted and checkpointed before this version (Supply PA's
-/// `spawn checkpoint exec_212`): the branch head and the kept index hold
-/// the engine's lock and worktree. `main` never held them, so the next
-/// checkpoint takes them out of the branch; the engine keeps its files.
+/// A workspace checkpointed before runtime exclusions (holding the engine's
+/// lock and worktree while `main` never held them): the next checkpoint takes
+/// them out of the branch while the engine keeps its files on disk.
 #[test]
 fn a_runtime_file_only_a_checkpoint_from_before_put_in_the_branch_leaves_it() {
-    let (_scratch, checkout, store, root) = project("before", &[("README.md", "base\n")]);
-    let (workspace, directory) = mount(&store);
-    write(&directory, LOCK, LOCK_TEXT);
-    write(&directory, WORKTREE_FILE, "fn main() {}\n");
-    write(&directory, "src/lib.rs", "pub fn f() {}\n");
-    // The checkpoint of the version before: `add -A` against the kept
-    // index, whatever the engine wrote.
-    let index = root.join(".index").join(agent().as_str());
-    fs::create_dir_all(root.join(".index")).expect("create the index directory");
-    git_in(&checkout, &directory, &index, &["add", "-A"]);
-    let tree = git_in(&checkout, &directory, &index, &["write-tree"]);
+    let project = Project::new("before", &[("README.md", "base\n")]);
     let reference = agent().to_string();
-    let head = git(&checkout, &["rev-parse", &reference]);
-    let before = git(
-        &checkout,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            &head,
-            "-m",
-            "spawn checkpoint exec_212",
-        ],
+    let main_snap = project
+        .store
+        .main_snapshot()
+        .expect("main")
+        .expect("main exists");
+    let dirty_tree = build_tree_from_map(
+        &project.cas,
+        BTreeMap::from([
+            ("README.md", b"base\n".as_slice()),
+            (LOCK, LOCK_TEXT.as_bytes()),
+            (WORKTREE_FILE, b"fn main() {}\n".as_slice()),
+            ("src/lib.rs", b"pub fn f() {}\n".as_slice()),
+        ]),
     );
-    git(
-        &checkout,
-        &[
-            "update-ref",
-            &format!("refs/heads/{reference}"),
-            &before,
-            &head,
-        ],
+    let body = spawn_host::format_commit_body(
+        "spawn-test <spawn@localhost> 1500 +0000",
+        "spawn-test <spawn@localhost> 1500 +0000",
+        "spawn checkpoint exec_212\n",
     );
-    assert!(files_of(&checkout, &reference).contains(&LOCK.to_string()));
+    project
+        .cas
+        .publish_snapshot(
+            project.ledger.as_ref(),
+            &PublishRequest {
+                project: "proj-runtime",
+                ref_name: &reference,
+                kind: D6RefKind::Branch,
+                expected_ref: None,
+                tree: &dirty_tree,
+                parents: &[main_snap.id],
+                commit_body: &body,
+                created_at_ms: 1_500_000,
+                reason: "pre-exclusion checkpoint",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish dirty checkpoint");
+    assert!(project.files_of(&reference).contains(&LOCK.to_string()));
+
+    let workspace = project.store.mount(&agent()).expect("mount");
+    let directory = PathBuf::from(workspace.path());
+    write(&directory, "src/extra.rs", "pub fn g() {}\n");
 
     assert!(matches!(
-        store
+        project
+            .store
             .commit(&workspace, "after the deploy")
             .expect("commit"),
         Commit::Created(_)
     ));
-    let files = files_of(&checkout, &reference);
+    let files = project.files_of(&reference);
     assert!(files.contains(&"src/lib.rs".to_string()), "{files:?}");
+    assert!(files.contains(&"src/extra.rs".to_string()), "{files:?}");
     assert!(!files.contains(&LOCK.to_string()), "{files:?}");
     assert!(!files.contains(&WORKTREE_FILE.to_string()), "{files:?}");
     assert!(directory.join(LOCK).is_file() && directory.join(WORKTREE_FILE).is_file());
     assert_eq!(
-        store.commit(&workspace, "again").expect("commit"),
+        project.store.commit(&workspace, "again").expect("commit"),
         Commit::Unchanged
     );
-    store.unmount(&workspace).expect("unmount");
+    project.store.unmount(&workspace).expect("unmount");
 }
 
-/// The owner removes a tracked runtime file from `main` (Supply PA's
-/// 37641e9) while a branch holds the engine's own version of it: the
-/// branch's next checkpoint lets it go as well, so the landing is clean
-/// instead of a modify/delete conflict.
+/// The owner removes a tracked runtime file from `main` while a branch holds
+/// the engine's own version of it: the branch's next checkpoint lets it go as
+/// well, so the landing is clean instead of a modify/delete conflict.
 #[test]
 fn a_runtime_file_the_owner_removes_from_main_leaves_the_branch_and_lands_clean() {
-    let (_scratch, checkout, store, _) = project(
+    let project = Project::new(
         "removed",
         &[
             ("README.md", "base\n"),
             (LOCK, "{\"sessionId\":\"committed\"}"),
         ],
     );
-    let (workspace, directory) = mount(&store);
+    let (workspace, directory) = project.mount();
     write(&directory, LOCK, LOCK_TEXT);
     write(&directory, "work.txt", "work\n");
     assert!(matches!(
-        store.commit(&workspace, "work").expect("commit"),
+        project.store.commit(&workspace, "work").expect("commit"),
         Commit::Created(_)
     ));
     let reference = agent().to_string();
-    assert_eq!(
-        git(&checkout, &["show", &format!("{reference}:{LOCK}")]),
-        LOCK_TEXT
-    );
+    assert_eq!(project.file_text(&reference, LOCK), LOCK_TEXT);
 
-    git(&checkout, &["rm", "-q", "--cached", LOCK]);
-    git(
-        &checkout,
-        &["commit", "-qm", "the lock is not the project's"],
-    );
+    let main_snap =
+        project.advance_main(&[("README.md", "base\n")], "the lock is not the project's");
     assert!(matches!(
-        store
+        project
+            .store
             .commit(&workspace, "after the owner's removal")
             .expect("commit"),
         Commit::Created(_)
     ));
-    let files = files_of(&checkout, &reference);
+    let files = project.files_of(&reference);
     assert!(!files.contains(&LOCK.to_string()), "{files:?}");
     assert!(files.contains(&"work.txt".to_string()), "{files:?}");
     assert!(directory.join(LOCK).is_file(), "the engine keeps its lock");
-    // The landing: `main` first, as the integrator merges.
-    let landed = spawn_host::test_git_command()
-        .arg("-C")
-        .arg(&checkout)
-        .args(["merge-tree", "--write-tree", "main", &reference])
-        .output()
-        .expect("git is installed");
-    assert!(landed.status.success(), "the landing is clean: {landed:?}");
-    store.unmount(&workspace).expect("unmount");
+
+    let branch_snap = project
+        .store
+        .branch_snapshot(agent().as_str())
+        .expect("snap")
+        .expect("branch exists");
+    let (_, report) = merge_snapshots(&project.cas, &main_snap.id, &branch_snap.id, None)
+        .expect("merge snapshots");
+    assert!(
+        report.conflicts.is_empty(),
+        "the landing is clean: {:?}",
+        report.conflicts
+    );
+    project.store.unmount(&workspace).expect("unmount");
 }
 
 /// `main` adds a runtime file on purpose (a project that commits its
@@ -436,22 +552,22 @@ fn a_runtime_file_the_owner_removes_from_main_leaves_the_branch_and_lands_clean(
 #[test]
 fn a_runtime_file_main_adds_during_a_pending_merge_stays() {
     const SCHEDULE: &str = ".claude/scheduled_tasks.json";
-    let (_scratch, checkout, store, _) = project("added", &[("notes.txt", "base\n")]);
-    let (workspace, directory) = mount(&store);
+    let project = Project::new("added", &[("notes.txt", "base\n")]);
+    let (workspace, directory) = project.mount();
     write(&directory, "notes.txt", "agent\n");
     assert!(matches!(
-        store.commit(&workspace, "agent's notes").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "agent's notes")
+            .expect("commit"),
         Commit::Created(_)
     ));
-    write(&checkout, "notes.txt", "main\n");
-    write(&checkout, SCHEDULE, "{\"tasks\":[]}\n");
-    git(&checkout, &["add", "-A"]);
-    git(
-        &checkout,
-        &["commit", "-qm", "notes, and the project's schedule"],
+    project.advance_main(
+        &[("notes.txt", "main\n"), (SCHEDULE, "{\"tasks\":[]}\n")],
+        "notes, and the project's schedule",
     );
     assert!(matches!(
-        store.merge_base(&workspace).expect("merge main"),
+        project.store.merge_base(&workspace).expect("merge main"),
         BaseMerge::Conflicted { marked: true, .. }
     ));
     assert!(directory.join(SCHEDULE).is_file(), "the merge wrote it");
@@ -459,21 +575,25 @@ fn a_runtime_file_main_adds_during_a_pending_merge_stays() {
 
     let reference = agent().to_string();
     assert!(matches!(
-        store
+        project
+            .store
             .commit(&workspace, "markers still in")
             .expect("commit"),
         Commit::Created(_)
     ));
-    let files = files_of(&checkout, &reference);
+    let files = project.files_of(&reference);
     assert!(files.contains(&SCHEDULE.to_string()), "{files:?}");
     assert!(!files.contains(&LOCK.to_string()), "{files:?}");
     write(&directory, "notes.txt", "agent and main\n");
     assert!(matches!(
-        store.commit(&workspace, "resolved").expect("commit"),
+        project
+            .store
+            .commit(&workspace, "resolved")
+            .expect("commit"),
         Commit::Created(_)
     ));
-    let files = files_of(&checkout, &reference);
+    let files = project.files_of(&reference);
     assert!(files.contains(&SCHEDULE.to_string()), "{files:?}");
     assert!(!files.contains(&LOCK.to_string()), "{files:?}");
-    store.unmount(&workspace).expect("unmount");
+    project.store.unmount(&workspace).expect("unmount");
 }

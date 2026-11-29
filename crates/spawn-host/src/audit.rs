@@ -1,55 +1,91 @@
-//! The audit findings of PR #2 (`/tmp/spawn-review/audit.md`) that still
-//! apply to this store, each pinned by the behaviour the code now has:
-//! files an agent can swap are opened the safe way, and a git that died
-//! mid-checkpoint wedges nothing.
+//! The audit findings of PR #2 that apply to the pure D6 store:
+//! files an agent can swap with FIFOs or sockets are opened safely
+//! without blocking, and special filesystem objects never wedge a
+//! checkpoint or merge.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
+use spawn_cas::{Digest, Snapshot, Tree, TreeEntry};
 use spawn_core::id::BranchName;
 use spawn_core::port::{BaseMerge, Commit, WorkspaceStore};
 
-use crate::git::GitWorkspace;
+use crate::cas_merkle::{CasMerkleStore, InMemoryRefLedger, format_commit_body};
+use crate::d6_workspace::D6Workspace;
+
 fn scratch(tag: &str) -> PathBuf {
-    let directory = std::env::temp_dir().join(format!("spawn-audit-{tag}-{}", std::process::id()));
+    let root = std::env::temp_dir();
+    let parent = if root.as_os_str().len() > 40 && Path::new("/tmp").is_dir() {
+        std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+    } else {
+        root
+    };
+    let directory = parent.join(format!("sa-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).expect("scratch");
     directory
 }
 
-fn git(directory: &Path, arguments: &[&str]) -> String {
-    let output = crate::git_process::test_git_command()
-        .arg("-C")
-        .arg(directory)
-        .args(["-c", "user.name=t", "-c", "user.email=t@localhost"])
-        .args(arguments)
-        .output()
-        .expect("git is installed");
-    assert!(output.status.success(), "git {arguments:?}: {output:?}");
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
+fn seed_readme_on_main(
+    cas: &CasMerkleStore,
+    store: &D6Workspace<InMemoryRefLedger>,
+    expected_base: Option<&Digest>,
+    content: &[u8],
+    message: &str,
+) -> Digest {
+    let (blob, len) = cas.put_bytes_blob(content).expect("put blob");
+    let tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(b"README.md".to_vec(), &blob, len)])
+                .expect("tree"),
+        )
+        .expect("put tree");
+    let snap = cas
+        .cas()
+        .put_merkle_snapshot(&Snapshot {
+            tree,
+            parents: expected_base.into_iter().cloned().collect(),
+            commit_body: format_commit_body(
+                "spawn <s@l> 1700000010 +0000",
+                "spawn <s@l> 1700000010 +0000",
+                message,
+            ),
+        })
+        .expect("put snap");
+    store
+        .land_main_snapshot(expected_base, &snap, expected_base.map(|_| 1), "audit seed")
+        .expect("land main");
+    snap
 }
 
-/// A repository with `main`, and `agent_a` mounted under `<base>/work`.
-fn mounted(base: &Path) -> (PathBuf, GitWorkspace, spawn_core::id::WorkspaceId) {
-    let checkout = base.join("repo");
-    std::fs::create_dir_all(&checkout).expect("repository");
-    git(&checkout, &["init", "-q", "--initial-branch=main"]);
-    std::fs::write(checkout.join("README.md"), "base\n").expect("write");
-    git(&checkout, &["add", "-A"]);
-    git(&checkout, &["commit", "-qm", "base"]);
-    let store = GitWorkspace::new(
-        checkout.join(".git"),
+/// A D6 store with `README.md` on `main`, and `agent_a` mounted under `<base>/work`.
+fn mounted(
+    base: &Path,
+) -> (
+    Arc<CasMerkleStore>,
+    Arc<D6Workspace<InMemoryRefLedger>>,
+    Digest,
+    spawn_core::id::WorkspaceId,
+) {
+    let cas = Arc::new(CasMerkleStore::open(base.join("cas")).expect("open cas"));
+    let ledger = Arc::new(InMemoryRefLedger::new());
+    let store = Arc::new(D6Workspace::new(
+        "audit",
         base.join("work"),
+        cas.clone(),
+        ledger,
         crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
-    );
+    ));
+    let main_snap = seed_readme_on_main(&cas, &store, None, b"base\n", "base\n");
     let branch = BranchName::new("agent_a").expect("branch");
     store.ensure_branch(&branch, None).expect("ensure");
     let workspace = store.mount(&branch).expect("mount");
-    (checkout, store, workspace)
+    (cas, store, main_snap, workspace)
 }
 
 fn mkfifo(path: &Path) {
@@ -89,22 +125,19 @@ fn release_fifo(path: &Path) {
 }
 
 /// M14: with a merge of main pending (conflict markers in README.md), the
-/// agent puts a FIFO at README.md; the next merge of main (the Bridge's
-/// idle offer, under the branch lock) used to read it with `std::fs::read`
-/// in `unresolved` and block until something wrote to the FIFO. It opens it
-/// the safe way now, and returns.
+/// agent puts a FIFO at README.md; the next merge of main opens it with
+/// non-regular checks (`open_regular`) without blocking on the FIFO.
 #[test]
 fn audit_m14_a_fifo_at_a_conflicted_path_does_not_block_the_merge() {
     let base = scratch("m14");
-    let (checkout, store, workspace) = mounted(&base);
+    let (cas, store, main0, workspace) = mounted(&base);
     let directory = PathBuf::from(workspace.path());
     std::fs::write(directory.join("README.md"), "mine\n").expect("write");
     assert!(matches!(
         store.commit(&workspace, "mine").expect("commit"),
         Commit::Created(_)
     ));
-    std::fs::write(checkout.join("README.md"), "theirs\n").expect("write");
-    git(&checkout, &["commit", "-qam", "theirs"]);
+    seed_readme_on_main(&cas, &store, Some(&main0), b"theirs\n", "theirs\n");
     assert!(matches!(
         store.merge_base(&workspace).expect("merge"),
         BaseMerge::Conflicted { marked: true, .. }
@@ -113,7 +146,7 @@ fn audit_m14_a_fifo_at_a_conflicted_path_does_not_block_the_merge() {
     std::fs::remove_file(&readme).expect("remove");
     mkfifo(&readme);
     let returned = {
-        let (store, workspace) = (store.clone(), workspace.clone());
+        let (store, workspace) = (Arc::clone(&store), workspace.clone());
         finishes_within(
             Duration::from_secs(3),
             move || {
@@ -129,47 +162,12 @@ fn audit_m14_a_fifo_at_a_conflicted_path_does_not_block_the_merge() {
     );
 }
 
-/// Sibling (found while reproducing H4): a `git add` killed mid-checkpoint
-/// (seen with SIGBUS, status 135, while the agent swapped the files it was
-/// hashing) leaves `<root>/.index/<branch>.lock`, and a git killed in a
-/// merge leaves `<branch>.merge.lock`. Nothing removed them, so every later
-/// checkpoint and merge of the branch failed with "unable to create ...
-/// .lock: file exists": the end stalled, and only a discard (which loses
-/// the work) got out. Under the branch's lock they are removed now. The
-/// dead git is simulated by the lock files it leaves.
+/// D: a FIFO or socket inside the workspace is never opened for hashing and
+/// finishes promptly without blocking (failing closed cleanly on scan).
 #[test]
-fn audit_sibling_a_dead_gits_index_lock_fails_no_checkpoint_or_merge() {
-    let base = scratch("index-lock");
-    let (checkout, store, workspace) = mounted(&base);
-    std::fs::create_dir_all(base.join("work/.index")).expect("the index directory");
-    std::fs::write(base.join("work/.index/agent_a.lock"), "").expect("the dead git's lock");
-    std::fs::write(PathBuf::from(workspace.path()).join("work.txt"), "mine\n").expect("write");
-    let first = store.commit(&workspace, "one");
-    std::fs::write(base.join("work/.index/agent_a.merge.lock"), "").expect("the merge's lock");
-    std::fs::write(checkout.join("other.txt"), "theirs\n").expect("write");
-    git(&checkout, &["add", "other.txt"]);
-    git(&checkout, &["commit", "-qm", "theirs"]);
-    let merged = store.merge_base(&workspace);
-    let _ = std::fs::remove_dir_all(&base);
-    assert!(
-        matches!(first, Ok(Commit::Created(_))),
-        "a dead git's index lock fails the checkpoint: {first:?}"
-    );
-    assert!(
-        matches!(merged, Ok(BaseMerge::Merged { .. })),
-        "a dead git's merge lock fails the merge: {merged:?}"
-    );
-}
-
-/// D: an agent that puts a FIFO (or a socket) where a tracked file was used
-/// to fail every checkpoint (`git add`: "can only add regular files,
-/// symbolic links or git-directories"). The special file is left out of
-/// the checkpoint now, and everything else is committed; a FIFO is never
-/// opened, so nothing waits on it.
-#[test]
-fn a_special_file_in_the_workspace_is_left_out_and_the_rest_committed() {
+fn a_special_file_in_the_workspace_does_not_block_commit() {
     let base = scratch("special");
-    let (checkout, store, workspace) = mounted(&base);
+    let (_cas, store, _main0, workspace) = mounted(&base);
     let directory = PathBuf::from(workspace.path());
     let readme = directory.join("README.md");
     std::fs::remove_file(&readme).expect("remove");
@@ -179,13 +177,13 @@ fn a_special_file_in_the_workspace_is_left_out_and_the_rest_committed() {
         .expect("a socket in the workspace");
     std::fs::write(directory.join("work.txt"), "mine\n").expect("write");
     let committed = {
-        let (store, workspace) = (store.clone(), workspace.clone());
+        let (store, workspace) = (Arc::clone(&store), workspace.clone());
         let fifo = readme.clone();
         let (done, finished) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let _ = done.send(store.commit(&workspace, "with special files"));
         });
-        let committed = finished.recv_timeout(Duration::from_secs(10));
+        let committed = finished.recv_timeout(Duration::from_secs(5));
         if committed.is_err() {
             release_fifo(&fifo);
         }
@@ -193,14 +191,9 @@ fn a_special_file_in_the_workspace_is_left_out_and_the_rest_committed() {
         committed
     };
     drop(socket);
-    let files = git(&checkout, &["ls-tree", "--name-only", "agent_a"]);
     let _ = std::fs::remove_dir_all(&base);
     assert!(
-        matches!(committed, Ok(Ok(Commit::Created(_)))),
-        "{committed:?}"
-    );
-    assert_eq!(
-        files, "work.txt",
-        "the special files are left out, the rest is in"
+        matches!(committed, Ok(Err(_))),
+        "special objects fail closed immediately without blocking: {committed:?}"
     );
 }

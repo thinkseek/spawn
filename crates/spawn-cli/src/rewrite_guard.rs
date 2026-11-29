@@ -31,6 +31,130 @@ pub(crate) fn why_old(
     why_old_walked(store, git_dir, commit).map(|(reason, _)| reason)
 }
 
+fn direct_commit_map_reason(store: &PostgresStore, commit: &str) -> Result<Option<String>, String> {
+    let error = |error: spawn_core::port::StoreError| error.to_string();
+    match store.commit_map_entry(commit).map_err(error)? {
+        Some(None) => Ok(Some(format!(
+            "the commit {commit} was dropped by the history rewrite"
+        ))),
+        Some(Some(new)) if !new.eq_ignore_ascii_case(commit) => Ok(Some(format!(
+            "the commit {commit} is from before the history rewrite (now {new})"
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Pure-D6 equivalent of [`why_old`]: verifies `commit` (a 40-hex projected Git OID
+/// or `sha256:` snapshot digest) against PG `commit_map` and walks ancestor snapshots in
+/// `d6`'s `RefLedger` without invoking Git subprocesses.
+pub(crate) fn why_old_d6(
+    store: &PostgresStore,
+    d6: &spawn_host::d6_workspace::D6Workspace<spawn_host::workspace::DynRefLedger>,
+    commit: &str,
+) -> Result<Option<String>, String> {
+    let error = |error: spawn_core::port::StoreError| error.to_string();
+    if store.commit_map_size().map_err(error)? == 0 {
+        return Ok(None);
+    }
+    if let Some(reason) = direct_commit_map_reason(store, commit)? {
+        return Ok(Some(reason));
+    }
+    let root_snap = if let Ok(digest) = spawn_cas::Digest::parse(commit) {
+        d6.ledger().get_snapshot(&digest)
+    } else if let Ok(oid) = spawn_cas::GitOid::parse_hex(commit) {
+        d6.ledger().get_snapshot_by_oid(&oid)
+    } else {
+        Ok(None)
+    }
+    .map_err(|err| format!("read D6 snapshot {commit}: {err}"))?;
+    let Some(root_snap) = root_snap else {
+        return Ok(Some(format!(
+            "the commit {commit} is an unknown commit (in neither the commit map nor the \
+             D6 ledger)"
+        )));
+    };
+
+    let key = format!("d6:{}", d6.project_name());
+    let id = commit.to_ascii_lowercase();
+    let (olds, clean, proven) = with_proofs(&key, |proofs| {
+        let proven = if proofs.clean.contains(&id) {
+            Some(None)
+        } else {
+            proofs
+                .old
+                .iter()
+                .find(|(old, _)| *old == id)
+                .map(|(_, reason)| Some(reason.clone()))
+        };
+        (proofs.olds.clone(), proofs.clean.clone(), proven)
+    });
+    if let Some(proven) = proven {
+        return Ok(proven);
+    }
+    let olds = if let Some(olds) = olds {
+        olds
+    } else {
+        let olds = Arc::new(store.commit_map_olds().map_err(error)?);
+        with_proofs(&key, |proofs| proofs.olds = Some(olds.clone()));
+        olds
+    };
+    let clean_set: HashSet<String> = clean.iter().cloned().collect();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::from([root_snap.id.clone()]);
+    let mut old_hits = Vec::new();
+    while let Some(snap_id) = queue.pop_front() {
+        if !visited.insert(snap_id.clone()) {
+            continue;
+        }
+        let Some(snap) = d6
+            .ledger()
+            .get_snapshot(&snap_id)
+            .map_err(|err| format!("walk D6 snapshot {snap_id}: {err}"))?
+        else {
+            return Err(format!("missing ancestor snapshot {snap_id} for {commit}"));
+        };
+        let oid_lower = snap.git_oid.to_hex().to_ascii_lowercase();
+        if clean_set.contains(&oid_lower) || clean_set.contains(&snap.id.to_string()) {
+            continue;
+        }
+        if olds.contains(&oid_lower) {
+            old_hits.push(snap.git_oid.to_hex());
+        }
+        for parent in snap.parents {
+            if !visited.contains(&parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    let reason = old_hits.first().map(|first| {
+        format!(
+            "the commit {commit} is built on the history before the rewrite: {} commit(s) of its \
+             history were changed or dropped by it (the first: {first})",
+            old_hits.len()
+        )
+    });
+    with_proofs(&key, |proofs| match &reason {
+        None => {
+            proofs.clean.push_back(id);
+            if !root_snap.git_oid.to_hex().eq_ignore_ascii_case(commit) {
+                proofs
+                    .clean
+                    .push_back(root_snap.git_oid.to_hex().to_ascii_lowercase());
+            }
+            while proofs.clean.len() > PROOFS_KEPT {
+                proofs.clean.pop_front();
+            }
+        }
+        Some(reason) => {
+            proofs.old.push_back((id, reason.clone()));
+            while proofs.old.len() > PROOFS_KEPT {
+                proofs.old.pop_front();
+            }
+        }
+    });
+    Ok(reason)
+}
+
 /// How many proofs of each kind a repository keeps (objective 194).
 const PROOFS_KEPT: usize = 64;
 
@@ -69,24 +193,8 @@ fn why_old_walked(
     if store.commit_map_size().map_err(error)? == 0 {
         return Ok((None, 0));
     }
-    match store.commit_map_entry(commit).map_err(error)? {
-        Some(None) => {
-            return Ok((
-                Some(format!(
-                    "the commit {commit} was dropped by the history rewrite"
-                )),
-                0,
-            ));
-        }
-        Some(Some(new)) if !new.eq_ignore_ascii_case(commit) => {
-            return Ok((
-                Some(format!(
-                    "the commit {commit} is from before the history rewrite (now {new})"
-                )),
-                0,
-            ));
-        }
-        _ => {}
+    if let Some(reason) = direct_commit_map_reason(store, commit)? {
+        return Ok((Some(reason), 0));
     }
     let known = sources::git(&[
         "--git-dir",

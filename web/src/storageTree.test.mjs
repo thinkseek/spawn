@@ -14,11 +14,11 @@ import {
   shortOid,
 } from "./storageTree.ts";
 
-test("normalizeStorageTree handles null, malformed, git mode, and D6 DAG payloads", () => {
+test("normalizeStorageTree handles null, malformed, empty, and D6 DAG payloads", () => {
   const empty = normalizeStorageTree(null);
   assert.deepEqual(empty.projects, []);
   assert.equal(empty.active_project, null);
-  assert.equal(empty.summary.backend, "git");
+  assert.equal(empty.summary.backend, "d6");
   assert.deepEqual(empty.nodes, []);
   assert.deepEqual(empty.refs, []);
   assert.deepEqual(empty.history, []);
@@ -252,18 +252,24 @@ test("shortOid, refKindMeta, historyActionMeta, shellToken, and fallbackRecovery
     },
     "proj-x",
   );
-  assert.equal(cmds.length, 5);
+  assert.equal(cmds.length, 4);
   assert.ok(
-    cmds.some((c) =>
-      c.command.includes(
-        "spawn storage cutover --rollback git --project proj-x --reason 'time-machine rollback to abababababab'",
-      ),
-    ),
+    cmds.some((c) => c.command === "spawn source show proj-x --json"),
+  );
+  const verifyCmd = cmds.find((c) => c.id === "verify_store");
+  assert.ok(verifyCmd);
+  assert.equal(
+    verifyCmd.command,
+    "spawn storage verify-bundle --bundle /tmp/spawn-verify-abababababab.bundle --project proj-x --json",
+  );
+  assert.ok(
+    verifyCmd.description.includes("spawn storage reconcile --json") &&
+      verifyCmd.description.includes("spawn storage gc --json"),
   );
 
   const injectedCmds = fallbackRecoveryCommands(
     {
-      snapshot_id: "sha256:" + "ab".repeat(32),
+      snapshot_id: "sha256:αβ'$(id);abcd",
       parent_ids: [],
       tree_oid: "sha256:" + "cd".repeat(32),
       created_at_ms: 1000,
@@ -275,12 +281,19 @@ test("shortOid, refKindMeta, historyActionMeta, shellToken, and fallbackRecovery
   );
   const expectedProj = "'evil'\\''; rm -rf / # $(id)'";
   assert.ok(
-    injectedCmds.some((c) => c.command === `spawn storage cutover --status --project ${expectedProj} --json`),
+    injectedCmds.some((c) => c.command === `spawn source show ${expectedProj} --json`),
   );
   assert.ok(
-    injectedCmds.some((c) => c.command === "git checkout -b recover/abababababab '`uname`'"),
+    injectedCmds.some(
+      (c) =>
+        c.command ===
+        `spawn storage verify-bundle --bundle '/tmp/spawn-verify-αβ'\\''$(id);abc.bundle' --project ${expectedProj} --json`,
+    ),
   );
   assert.ok(
-    injectedCmds.some((c) => c.command.includes(`--project ${expectedProj} --reason 'time-machine rollback to abababababab'`)),
+    injectedCmds.some((c) => c.command === "git checkout -b 'recover/αβ'\\''$(id);abc' '`uname`'"),
+  );
+  assert.ok(
+    injectedCmds.some((c) => c.command === "git show --stat '`uname`'"),
   );
 });

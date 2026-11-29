@@ -2475,14 +2475,6 @@ impl TaskRepoContext {
             TaskRepo::D6Ledger { .. } => allowed_source,
         }
     }
-
-    fn storage(&self, has_d6_refs: bool) -> crate::sources::ProjectStorage {
-        crate::sources::project_storage(crate::sources::ProjectStorageQuery {
-            root: self.root.as_deref(),
-            git_dir: self.repo.local_git_dir(),
-            ledger_only_d6: matches!(self.repo, TaskRepo::D6Ledger { .. }) && has_d6_refs,
-        })
-    }
 }
 
 struct TempDirGuard {
@@ -2784,7 +2776,6 @@ struct ResolvedTaskRefs {
     base_sha: String,
     resolved_ref: String,
     head_sha: String,
-    storage: crate::sources::ProjectStorage,
     d6_project: Option<String>,
     base_snapshot: Option<spawn_cas::Digest>,
     head_snapshot: Option<spawn_cas::Digest>,
@@ -2973,7 +2964,6 @@ fn resolve_task_refs(
 ) -> Result<ResolvedTaskRefs, String> {
     let d6_project_refs = lookup_task_repo_d6_refs(store, ctx)?;
     let local_git_dir = ctx.repo.local_git_dir();
-    let storage = ctx.storage(d6_project_refs.is_some());
     let d6_project = d6_project_refs
         .as_ref()
         .map(|(project, _)| project.clone())
@@ -2987,18 +2977,10 @@ fn resolve_task_refs(
             let (oid, digest) = resolve_main_from_d6_ledger(store, project, rows)?;
             (oid, Some(digest))
         }
-        (Some((project, rows)), Some(dir)) if storage.is_d6() => {
+        (Some((project, rows)), Some(dir)) => {
             match resolve_main_from_d6_ledger(store, project, rows) {
                 Ok((oid, digest)) => (oid, Some(digest)),
                 Err(_) => (resolve_main_sha(dir)?, None),
-            }
-        }
-        (Some((project, rows)), Some(dir)) => {
-            if let Ok(oid) = resolve_main_sha(dir) {
-                (oid, None)
-            } else {
-                let (oid, digest) = resolve_main_from_d6_ledger(store, project, rows)?;
-                (oid, Some(digest))
             }
         }
         (None, Some(dir)) => (resolve_main_sha(dir)?, None),
@@ -3024,20 +3006,8 @@ fn resolve_task_refs(
                 ));
             }
         }
-        (Some((_, rows)), Some(dir)) if storage.is_d6() => {
-            if let Some((r, oid, digest)) =
-                resolve_preserved_ref_from_d6_ledger(store, rows, ctx.task_id, &ctx.agent_id)?
-            {
-                (r, oid, Some(digest))
-            } else {
-                let (r, oid) = resolve_preserved_ref(dir, ctx.task_id, &ctx.agent_id)?;
-                (r, oid, None)
-            }
-        }
         (Some((_, rows)), Some(dir)) => {
-            if let Ok((r, oid)) = resolve_preserved_ref(dir, ctx.task_id, &ctx.agent_id) {
-                (r, oid, None)
-            } else if let Some((r, oid, digest)) =
+            if let Some((r, oid, digest)) =
                 resolve_preserved_ref_from_d6_ledger(store, rows, ctx.task_id, &ctx.agent_id)?
             {
                 (r, oid, Some(digest))
@@ -3062,7 +3032,6 @@ fn resolve_task_refs(
         base_sha,
         resolved_ref,
         head_sha,
-        storage,
         d6_project,
         base_snapshot,
         head_snapshot,
@@ -3682,9 +3651,9 @@ fn resolve_land_target<'a>(
     ctx: &'a TaskRepoContext,
     resolved: &ResolvedTaskRefs,
 ) -> Result<LandTarget<'a>, String> {
-    if resolved.storage.is_d6()
-        || resolved.base_snapshot.is_some()
+    if resolved.base_snapshot.is_some()
         || resolved.head_snapshot.is_some()
+        || resolved.d6_project.is_some()
         || ctx.repo.local_git_dir().is_none()
     {
         let project = resolved.d6_project.clone().ok_or_else(|| {
@@ -4031,10 +4000,10 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         let marked = spawn_host::root_backend(&base).map_err(|error| error.to_string());
-        let view = WorkspaceSettings::peek_with(Ok(crate::config::WorkspaceBackend::Auto), marked);
+        let view = WorkspaceSettings::peek_with(Ok(crate::config::WorkspaceBackend::D6), marked);
         assert_eq!(
             view,
-            json!({"configured": "auto", "active": "d6", "root": "d6"})
+            json!({"configured": "d6", "active": "d6", "root": "d6"})
         );
         let _ = WorkspaceSettings::peek(&base);
         let after: Vec<_> = std::fs::read_dir(&base)
@@ -6188,7 +6157,8 @@ mod database_tests {
             assert!(self.ctx.is_landable());
             let described = self.ctx.repo.describe();
             assert!(described.starts_with("D6 ledger project "), "{described}");
-            assert_eq!(self.resolved.storage, crate::sources::ProjectStorage::D6);
+            assert!(self.resolved.base_snapshot.is_some());
+            assert!(self.resolved.head_snapshot.is_some());
             assert_eq!(self.resolved.resolved_ref, self.task_ref);
             assert_eq!(self.resolved.base_sha, self.base_pub.git_oid.to_hex());
             assert_eq!(self.resolved.head_sha, self.task_pub.git_oid.to_hex());
@@ -7128,27 +7098,10 @@ mod database_tests {
         let (bare, bare_main_v1) = init_bare_repo_with_readme(&h.guard.path, "border v1\n");
         let border = spawn_host::GitBorderAdapter::new();
         let project = bare.to_string_lossy().into_owned();
-        let mut cutover = spawn_host::ProjectCutover::new(&project, &bare, &h.root);
-        cutover
-            .step1_backfill_history(&h.cas, &h.ledger)
-            .expect("s1");
-        cutover
-            .step2_pause_dispatch_and_verify_clean(&h.cas)
-            .expect("s2");
-        cutover
-            .step3_import_tail_commits(&h.cas, &h.ledger)
-            .expect("s3");
-        cutover
-            .step4_commit_refs_and_flip_mode(&h.cas, &h.ledger, &border, "border cutover")
-            .expect("s4");
-        cutover.step5_verify_parity(&h.cas, &h.ledger).expect("s5");
-        cutover
-            .step6_configure_readonly_border(&border)
-            .expect("s6");
-        assert!(spawn_host::is_readonly_border(&bare).expect("ro border active"));
-
-        // Overwrite root marker to `git` so only the read-only Git border classifies this task as D6.
-        std::fs::write(h.root.join(".spawn-backend"), "git\n").expect("flip root marker");
+        border
+            .import_bare_repo(&h.cas, &h.ledger, &project, &bare, "border import")
+            .expect("import");
+        spawn_host::claim_root(&h.root, spawn_host::WorkspaceBackend::D6).expect("claim d6");
 
         let mission_id = h
             .store
@@ -7178,7 +7131,8 @@ mod database_tests {
         record_task_gate_acceptance(&h.store, task_id, &bare_main_v1, &cand.git_oid.to_hex());
 
         let ctx = super::load_task_repo(&h.store, task_id, Some(&h.root_str)).expect("load ctx");
-        assert_eq!(ctx.storage(true), crate::sources::ProjectStorage::D6);
+        let resolved = super::resolve_task_refs(&h.store, &ctx).expect("resolve refs");
+        assert!(resolved.d6_project.is_some());
         h.land(task_id, super::LandMode::FfOnly)
             .expect("readonly border routes land to D6 ledger");
 
