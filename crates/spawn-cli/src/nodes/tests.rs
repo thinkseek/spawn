@@ -138,7 +138,7 @@ fn the_retired_ssh_node_probe_track_stays_deleted() {
     let markers = [
         ["Command::new(", "\"ssh\")"].concat(),
         ["Strict", "HostKeyChecking"].concat(),
-        ["Proxy", "Command="].concat(),
+        ["ClearAll", "Forwardings"].concat(),
         ["ssh_", "forwarded_env"].concat(),
         ["SshForwarded", "Env"].concat(),
         ["ssh_", "command_via"].concat(),
