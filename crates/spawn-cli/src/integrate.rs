@@ -395,15 +395,8 @@
 //!
 //! A verdict a gate run gave binds what it judged and where (`inputs`:
 //! base, candidate, controller commit, scenario-set digest, task scenario;
-//! `env`: host, toolchain, runner; [`inputs`]). With
-//! `SPAWN_GATE_SHADOW_RUNNER` set, an `accepted` or `rejected` one is judged
-//! again on that gate runner in the background, and its end is recorded
-//! beside it (`task.shadow_gated`, [`shadow`]); it never decides or delays
-//! anything, and a disagreement on equal inputs is told to the supervisor
-//! once. With `SPAWN_GATE_SHADOW_NODE=1` the same verdicts are judged again
-//! on spawn-node v1 too, recorded the same way (`runner` `node:<name>`;
-//! [`remote`]), and each pass runs the nodes' level-triggered sweep
-//! (`spawn_node_sweep`).
+//! `env`: host, toolchain, runner; [`inputs`]). Each pass also runs the
+//! nodes' level-triggered sweep (`spawn_node_sweep`, [`remote`]).
 //!
 //! Every `task.gated` also names its `class` ([`verdict_class`]: `code` for
 //! a verdict on the work, `infrastructure` for one the host could not
@@ -439,8 +432,7 @@
 //! the integrator by its pid file `<root>/integrate.pid`, sends it the
 //! signal and waits until that process is gone) records
 //! `integrator.draining` {`gates`: the tasks whose gates run, `bound_s`}.
-//! From then on no gate, owner judging, shadow judging or base warm
-//! starts; the passes go
+//! From then on no gate, owner judging or base warm starts; the passes go
 //! on otherwise (holds, step 0's owner landings, budgets, assignments, the
 //! landing of a verdict that arrives). Once no judging of its runs and a
 //! pass left no landing to act on (a task to land that landed, went stale
@@ -510,7 +502,6 @@ mod landing;
 pub(crate) mod owner;
 mod remote;
 mod retained;
-mod shadow;
 mod verdicts;
 mod warm;
 
@@ -2000,25 +1991,7 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
         Ok(None) => println!("integrate: {WARM_ENV}=0: no base warm after a landing"),
         Err(error) => eprintln!("integrate: {error}; no base warm after a landing"),
     }
-    // The shadow judging on a gate runner (shadow.rs), when one is named;
-    // its directory is the integrator's own, beside the mirrors.
-    match shadow::settings(
-        crate::config::env_value(shadow::RUNNER_ENV).as_deref(),
-        crate::config::env_value(shadow::EVERY_ENV).as_deref(),
-    ) {
-        Ok(Some(settings)) => {
-            println!(
-                "integrate: judged verdicts are shadowed on {} (every {}-th)",
-                settings.runner, settings.every
-            );
-            let dir = integrator.judge.root.join(".shadow");
-            integrator = integrator.with_shadow(settings, dir);
-        }
-        Ok(None) => {}
-        Err(error) => eprintln!("integrate: {error}; no shadow judging"),
-    }
-    // The shadow judging on spawn-node v1 (shadow.rs, remote.rs) beside the
-    // runner's, and the candidates' gates on a node first (remote.rs).
+    // Primary remote gate dispatch on spawn-node v1 (remote.rs).
     integrator = integrator.with_nodes_from_env();
     if integrator.judge.host.server_log.is_none() {
         no_server_log(&format!("{TEST_DATABASE_LOG} is unset"));
@@ -2500,12 +2473,6 @@ struct Integrator {
     /// cache to the gates and the deploy (tests, and a warm directory that
     /// cannot be named).
     warms: RefCell<Option<warm::Warms>>,
-    /// The shadow judging of verdicts on a gate runner ([`shadow`]); None
-    /// when no runner is named (`SPAWN_GATE_SHADOW_RUNNER`).
-    shadows: RefCell<Option<shadow::Shadows>>,
-    /// The shadow judging of verdicts on spawn-node v1
-    /// ([`shadow::NodeShadows`]); None unless `SPAWN_GATE_SHADOW_NODE=1`.
-    node_shadows: RefCell<Option<shadow::NodeShadows>>,
     /// While a source's main is red, how long after the last red gate or
     /// probe one more gate on it runs anyway, a probe
     /// (`SPAWN_GATE_MAIN_RED_PROBE_MS`, [`main_red_probe_ms`]).
@@ -2572,10 +2539,6 @@ struct Judge {
     /// warm ([`Integrator::poll_warm`]): a thread cannot start the warm
     /// itself (its parent-death signal follows the thread that spawned it).
     landed: Arc<std::sync::Mutex<Vec<warm::Want>>>,
-    /// The verdicts the judging threads recorded that a runner may judge
-    /// again, for the main thread's shadow ([`Integrator::poll_shadow`]):
-    /// as for the warm, a thread cannot start it itself.
-    shadowed: Arc<std::sync::Mutex<Vec<shadow::Want>>>,
     /// The stop of the judging this clone runs (set on its thread's clone,
     /// [`Integrator::start_judging`]); None on the main thread's.
     stop: Option<Arc<Stop>>,
@@ -2879,7 +2842,6 @@ impl Integrator {
                 host: HostSettings::from_env(),
                 room: host_room,
                 landed: Arc::new(std::sync::Mutex::new(Vec::new())),
-                shadowed: Arc::new(std::sync::Mutex::new(Vec::new())),
                 stop: None,
                 units: false,
                 adopted: None,
@@ -2899,8 +2861,6 @@ impl Integrator {
             owner: RefCell::new(owner::Kept::default()),
             last_judged: RefCell::new(std::collections::HashMap::new()),
             warms: RefCell::new(None),
-            shadows: RefCell::new(None),
-            node_shadows: RefCell::new(None),
             red_probe_ms: main_red_probe_ms(
                 crate::config::env_value("SPAWN_GATE_MAIN_RED_PROBE_MS").as_deref(),
             ),
@@ -3406,45 +3366,10 @@ impl Integrator {
         self
     }
 
-    /// This integrator shadowing judged verdicts on a gate runner, its
-    /// scratch and pid file in `dir`; a shadow a predecessor left there is
-    /// stopped first ([`shadow::Shadows::take_over`]).
-    fn with_shadow(self, settings: shadow::Settings, dir: PathBuf) -> Self {
-        let shadows = shadow::Shadows::new(settings, dir);
-        shadows.take_over();
-        *self.shadows.borrow_mut() = Some(shadows);
-        self
-    }
-
-    /// This integrator shadowing judged verdicts on spawn-node v1 too, when
-    /// `SPAWN_GATE_SHADOW_NODE=1` ([`shadow::node_settings`]); its
-    /// snapshots beside the mirrors.
-    fn with_node_shadow_from_env(self) -> Self {
-        match shadow::node_settings(crate::config::env_value) {
-            Ok(Some(settings)) => {
-                println!(
-                    "integrate: judged verdicts are shadowed on spawn-node v1 (every {}-th)",
-                    settings.every
-                );
-                let work = self.judge.root.join(".shadow-node");
-                let gate_env = self.judge.gate_env.clone();
-                self.with_node_shadow(settings, gate_env, work)
-            }
-            Ok(None) => self,
-            Err(error) => {
-                eprintln!("integrate: {error}; no shadow judging on nodes");
-                self
-            }
-        }
-    }
-
     /// What this integrator does with spawn-node v1, from the environment:
-    /// its node shadows ([`Self::with_node_shadow_from_env`]) and the
-    /// primary path ([`Self::with_remote_primary_from_env`]), each its own
-    /// switch.
+    /// the primary path ([`Self::with_remote_primary_from_env`]).
     fn with_nodes_from_env(self) -> Self {
-        self.with_node_shadow_from_env()
-            .with_remote_primary_from_env()
+        self.with_remote_primary_from_env()
     }
 
     /// This integrator judging the candidates' gates on spawn-node v1 first
@@ -3478,71 +3403,9 @@ impl Integrator {
     /// This integrator judging the candidates' gates on spawn-node v1 first
     /// ([`remote::Primary`]), its snapshots in `work`.
     fn with_remote_primary(mut self, settings: remote::PrimarySettings, work: PathBuf) -> Self {
-        shadow::remove_tree(&work);
+        remote::remove_tree(&work);
         self.judge.remote = Some(Arc::new(remote::Primary::new(settings, work)));
         self
-    }
-
-    /// This integrator shadowing judged verdicts on spawn-node v1 too
-    /// ([`shadow::NodeShadows`]), its snapshots in `work`.
-    fn with_node_shadow(
-        self,
-        settings: shadow::NodeSettings,
-        gate_env: Vec<(String, String)>,
-        work: PathBuf,
-    ) -> Self {
-        shadow::remove_tree(&work);
-        *self.node_shadows.borrow_mut() = Some(shadow::NodeShadows::new(settings, gate_env, work));
-        self
-    }
-
-    /// The pass's shadow, after its gates were given out: the one that
-    /// ended is recorded (once: its directory is removed when the record is
-    /// written, and a record that could not be written is tried again at
-    /// the next pass), then the verdicts recorded since the last pass are
-    /// offered, in order (one runs at a time: the others are skipped).
-    /// Nothing here touches a task, a landing or a count.
-    fn poll_shadow(&self, store: &PostgresStore) {
-        let wanted: Vec<shadow::Want> = self
-            .judge
-            .shadowed
-            .lock()
-            .map(|mut wanted| wanted.drain(..).collect())
-            .unwrap_or_default();
-        let write = |shadowed: &Value| -> Result<(), String> {
-            record(store, shadowed)?;
-            println!(
-                "integrate: task {} shadowed on {}: {} (the primary's {}), agrees {}",
-                shadowed["id"],
-                shadowed["runner"].as_str().unwrap_or_default(),
-                shadowed["verdict"].as_str().unwrap_or("no verdict"),
-                shadowed["primary"].as_str().unwrap_or_default(),
-                shadowed["agrees"]
-            );
-            Ok(())
-        };
-        // A drain starts no background judging: the verdicts recorded
-        // meanwhile are not shadowed (one already running is recorded when
-        // it ends, or ends with the integrator).
-        let draining = self.draining();
-        if let Some(shadows) = self.shadows.borrow_mut().as_mut() {
-            shadows.record_ended(write);
-            if !draining {
-                for want in &wanted {
-                    shadows.offer(want.clone());
-                }
-            }
-        }
-        // The node source, beside the runner: its jobs looked at, then the
-        // same verdicts offered.
-        if let Some(nodes) = self.node_shadows.borrow_mut().as_mut() {
-            nodes.poll(store, &write);
-            if !draining {
-                for want in wanted {
-                    nodes.offer(store, want);
-                }
-            }
-        }
     }
 
     /// The nodes' level-triggered sweep (`spawn_node_sweep`: leases past
@@ -3769,7 +3632,6 @@ impl Integrator {
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);
-        self.poll_shadow(store);
         steps
     }
 
@@ -5379,14 +5241,6 @@ impl Judge {
                     "integrate: task {} rerouted to preset {} ({}) for its rework",
                     task.id, rerouted["preset_id"], rerouted["routed_difficulty"]
                 );
-            }
-            // A verdict a gate run gave may be judged again on a runner,
-            // beside it ([`shadow`]): offered to the main thread, never
-            // waited for.
-            if let Some(want) = shadow::Want::of(&record_value, mirror, scenarios)
-                && let Ok(mut shadowed) = self.shadowed.lock()
-            {
-                shadowed.push(want);
             }
             Ok(())
         };

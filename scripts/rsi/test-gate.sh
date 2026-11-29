@@ -3026,8 +3026,8 @@ expect "a harness error in base only is exit 4" \
 
 # 17c. Base keys (`--base-keys`): the key each objective's base result is
 # cached under, printed with nothing built or run, and the same key the
-# base-only run above wrote its entry as. deploy/gate-runner.sh --check
-# compares two hosts' keys before shipping gates between them.
+# base-only run above wrote its entry as. Callers can compare two hosts'
+# `--base-keys` output before shipping gates between them.
 base_keys() { # <scenarios>: the gate's exit status
     status=0
     SPAWN_GATE_VERDICT=$integrator/verdict sh "$gate" --base-keys "$repo" "$base" "$1" \

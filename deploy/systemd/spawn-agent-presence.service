@@ -3,7 +3,7 @@ Description=Spawn: sanitized agent presence for observe3 (scripts/observe3/agent
 # Reads one local URL of the page service (/api/fleet) and writes one private
 # file. It serves nothing, opens no port, starts no process and changes nothing
 # it reads. No other unit depends on it; it shares nothing with
-# spawn-shadow-observe or spawn-viz-export.
+# spawn-viz-export.
 
 [Service]
 Type=oneshot

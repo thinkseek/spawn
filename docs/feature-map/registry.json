@@ -307,7 +307,7 @@
       "id": "domain-observer-jev",
       "title": "Semantic Observer, Screen Parser & Jev Judge Relay",
       "kind": "domain",
-      "summary": "Tail-screen state parser, tiered semantic observation rules, shadow observer, and Jev/model HTTP judge relays.",
+      "summary": "Tail-screen state parser, tiered semantic observation rules, and Jev/model HTTP judge relays.",
       "files": [],
       "relations": [
         {
@@ -335,7 +335,6 @@
         ],
         "deploys": [],
         "artifacts": [
-          "docs/shadow-context.md",
           "docs/observe3-agent-presence.md"
         ],
         "discussions": []
@@ -1558,10 +1557,10 @@
     },
     {
       "id": "cap-semantic-observer",
-      "title": "Semantic Observer, Tail-Screen Parser & Shadow Context",
+      "title": "Semantic Observer & Tail-Screen Parser",
       "kind": "capability",
       "parent": "domain-observer-jev",
-      "summary": "Strict tail-window screen state parser, deterministic classification tiers, semantic Observer loop, judge context assembly, and shadow-context tooling.",
+      "summary": "Strict tail-window screen state parser, deterministic classification tiers, semantic Observer loop, and judge context assembly.",
       "files": [
         "crates/spawn-cli/src/context.rs",
         "crates/spawn-core/src/observation.rs",
@@ -1576,15 +1575,9 @@
         "crates/spawn-core/tests/observe_tiers.rs",
         "crates/spawn-core/tests/reply.rs",
         "crates/spawn-core/tests/screen_audit.rs",
-        "deploy/systemd/spawn-shadow-observe.service",
-        "deploy/systemd/spawn-shadow-observe.timer",
-        "docs/shadow-context.md",
         "rsi/backlog/010.json",
         "rsi/backlog/011.json",
-        "rsi/scenarios/check-shadow-observe.sh",
-        "rsi/scenarios/nightly/check-j04-observe.sh",
-        "scripts/shadow/shadow_observe.py",
-        "scripts/shadow/test_shadow_observe.py"
+        "rsi/scenarios/nightly/check-j04-observe.sh"
       ],
       "relations": [
         {
@@ -1605,9 +1598,7 @@
           "crates/spawn-core/tests/screen_audit.rs"
         ],
         "deploys": [],
-        "artifacts": [
-          "docs/shadow-context.md"
-        ],
+        "artifacts": [],
         "discussions": []
       }
     },
@@ -1860,23 +1851,17 @@
         "crates/spawn-cli/src/integrate/owner.rs",
         "crates/spawn-cli/src/integrate/remote.rs",
         "crates/spawn-cli/src/integrate/retained.rs",
-        "crates/spawn-cli/src/integrate/shadow.rs",
         "crates/spawn-cli/src/integrate/tests.rs",
         "crates/spawn-cli/src/integrate/verdicts.rs",
         "crates/spawn-cli/src/integrate/warm.rs",
         "crates/spawn-postgres/tests/probe.rs",
         "deploy/gate-env.sh",
-        "deploy/gate-runner.sh",
-        "deploy/gate-runner/README.md",
-        "deploy/gate-runner/remote.sh",
-        "deploy/gate-runner/setup.sh",
         "deploy/hold.sh",
         "deploy/systemd/spawn-integrate.service",
         "deploy/systemd/spawn-nightly-stale@.service",
         "deploy/systemd/spawn-nightly-stale@.timer",
         "deploy/systemd/spawn-nightly@.service",
         "deploy/systemd/spawn-nightly@.timer",
-        "deploy/test-gate-runner.sh",
         "docs/fleet-architecture.md",
         "docs/rsi.md",
         "rsi/backlog/004.json",
@@ -1889,7 +1874,6 @@
         "rsi/backlog/033.json",
         "rsi/backlog/034.json",
         "rsi/backlog/035.json",
-        "rsi/backlog/036.json",
         "rsi/backlog/037.json",
         "rsi/backlog/052.json",
         "rsi/backlog/053.json",
@@ -1916,7 +1900,6 @@
         "rsi/scenarios/check-tests.sh",
         "rsi/scenarios/nightly/034.sh",
         "rsi/scenarios/nightly/035.sh",
-        "rsi/scenarios/nightly/036.sh",
         "rsi/scenarios/nightly/037.sh",
         "rsi/scenarios/nightly/053.sh",
         "rsi/scenarios/nightly/096.sh",
@@ -2019,7 +2002,6 @@
           "4/033",
           "4/034",
           "4/035",
-          "4/036",
           "4/037",
           "4/052",
           "4/053",
@@ -2154,7 +2136,7 @@
       "title": "Fleet Node Registry, Heartbeats & Drain",
       "kind": "capability",
       "parent": "domain-missions-fleet",
-      "summary": "Owned machines as fleet nodes (M7 #555): SSH-only P1 node management (`spawn node add --ssh [--via ...]`, `list`, `probe`, `drain`, `undrain`, `remove`), the heartbeat worker, macOS (Darwin) inventory/heartbeat, battery/AC power telemetry and the low-battery soft drain (`SPAWN_NODE_LOW_BATTERY_PCT`), the PostgreSQL node store and the Fleet page's node rows (Issue #85/#87 Rust sync TCP/UDP/coordinator mesh `serve|register|coord|connect` was retired in Issue #113 Phase 2d in favor of Go `spawn-node`). spawn-node v1 (design §§2–3, §7; PR S2): the shared `spawn-node-proto` crate (signed request envelope and response, size caps, strict JSON, the heartbeat/spec/grant/result/enroll bodies, `tree_sha256_v1` behind `integrate/inputs.rs::scenarios_sha256`) and its golden fixtures `testdata/node-protocol-v1/` (Probe P6). PR S3: the synchronous `spawn-node-gateway` binary (std-only HTTP/1.1, restricted `spawn_node_gateway` login, verify-then-commit `spawn_node_gw_*` calls, 120 s key cache, per-source/per-node pacing, signed responses and grants, streamed results, ranged artifacts) and the protocol text `docs/node-protocol-v1.md`. PR S4 (M2): `integrate/remote.rs` (content-addressed artifacts for the gateway: delta/baseline git bundles, the deterministic controller pack, the registry manifest; the grant env as GATE_ENV minus node-owned names and any database URL; enqueue, lease wait and `take_local` fallback; a stored node result read back into `gate.rs::decide` and routed by the §6.2 outcomes matrix with strikes, exclusion, degraded and the poison-pill refund; the nodes' sweep from the integrator's pass), the `SPAWN_GATE_SHADOW_NODE=1` shadow source beside the runner's (`task.shadow_gated` with `runner: node:<name>`), and `nodes/v1.rs` (`spawn node enroll-token|revoke`, `list|drain|undrain` over P1 and v1 nodes). PR S5 (M3a/M3b): the primary remote gate behind `SPAWN_GATE_REMOTE=node` (inert when unset or `local`, refused otherwise): `remote.rs::Primary` publishes and queues a task's candidate gate as a `gate` job, waits `SPAWN_REMOTE_QUEUE_WAIT_SECS` for a lease and judges locally only when its fenced `take_local` wins; a node's exit-0 acceptance on the job's own five inputs is the task's verdict (M3a, `env.runner` `node:<name>`), its rejection is judged again here unless `SPAWN_GATE_REMOTE_BELIEVE_REJECT=1` (M3b); every other §6.2 outcome is settled on the ledger alone and falls back to the local gate (fallback_local), never an abort, host fault or no_room of the task; a gate on a red main (`SPAWN_GATE_BASE_CHECK`) is never queued and runs locally; an urgent owner landing discards a waiting judging and takes its queued job back; a predecessor's queued gate jobs are taken back at the first pass (`integrate/remote_primary_tests.rs`).",
+      "summary": "Owned machines as fleet nodes (M7 #555): SSH-only P1 node management (`spawn node add --ssh [--via ...]`, `list`, `probe`, `drain`, `undrain`, `remove`), the heartbeat worker, macOS (Darwin) inventory/heartbeat, battery/AC power telemetry and the low-battery soft drain (`SPAWN_NODE_LOW_BATTERY_PCT`), the PostgreSQL node store and the Fleet page's node rows (Issue #85/#87 Rust sync TCP/UDP/coordinator mesh `serve|register|coord|connect` was retired in Issue #113 Phase 2d in favor of Go `spawn-node`). spawn-node v1 (design §§2–3, §7; PR S2): the shared `spawn-node-proto` crate (signed request envelope and response, size caps, strict JSON, the heartbeat/spec/grant/result/enroll bodies, `tree_sha256_v1` behind `integrate/inputs.rs::scenarios_sha256`) and its golden fixtures `testdata/node-protocol-v1/` (Probe P6). PR S3: the synchronous `spawn-node-gateway` binary (std-only HTTP/1.1, restricted `spawn_node_gateway` login, verify-then-commit `spawn_node_gw_*` calls, 120 s key cache, per-source/per-node pacing, signed responses and grants, streamed results, ranged artifacts) and the protocol text `docs/node-protocol-v1.md`. PR S4 (M2): `integrate/remote.rs` (content-addressed artifacts for the gateway: delta/baseline git bundles, the deterministic controller pack, the registry manifest; the grant env as GATE_ENV minus node-owned names and any database URL; enqueue, lease wait and `take_local` fallback; a stored node result read back into `gate.rs::decide` and routed by the §6.2 outcomes matrix with strikes, exclusion, degraded and the poison-pill refund; the nodes' sweep from the integrator's pass), and `nodes/v1.rs` (`spawn node enroll-token|revoke`, `list|drain|undrain` over P1 and v1 nodes). PR S5 (M3a/M3b): the primary remote gate behind `SPAWN_GATE_REMOTE=node` (inert when unset or `local`, refused otherwise): `remote.rs::Primary` publishes and queues a task's candidate gate as a `gate` job, waits `SPAWN_REMOTE_QUEUE_WAIT_SECS` for a lease and judges locally only when its fenced `take_local` wins; a node's exit-0 acceptance on the job's own five inputs is the task's verdict (M3a, `env.runner` `node:<name>`), its rejection is judged again here unless `SPAWN_GATE_REMOTE_BELIEVE_REJECT=1` (M3b); every other §6.2 outcome is settled on the ledger alone and falls back to the local gate (fallback_local), never an abort, host fault or no_room of the task; a gate on a red main (`SPAWN_GATE_BASE_CHECK`) is never queued and runs locally; an urgent owner landing discards a waiting judging and takes its queued job back; a predecessor's queued gate jobs are taken back at the first pass (`integrate/remote_primary_tests.rs`).",
       "files": [
         "crates/spawn-cli/src/integrate/remote.rs",
         "crates/spawn-cli/src/integrate/remote_primary_tests.rs",
@@ -2896,7 +2878,6 @@
         "deploy/docker/Dockerfile",
         "deploy/docker/run-inherit.sh",
         "deploy/fleet-test-db.sh",
-        "deploy/gate-runner/setup.sh",
         "deploy/hold.sh",
         "deploy/on-landing.sh",
         "deploy/self-upgrade.sh",
@@ -2950,8 +2931,6 @@
         "deploy/systemd/spawn-node-gw.service",
         "deploy/systemd/spawn-node-out.service",
         "deploy/systemd/spawn-serve.service",
-        "deploy/systemd/spawn-shadow-observe.service",
-        "deploy/systemd/spawn-shadow-observe.timer",
         "deploy/systemd/spawn-upgrade-watchdog.service",
         "deploy/systemd/spawn-upgrade-watchdog.timer",
         "deploy/systemd/system/spawn-session-backup-drill.service",

@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use spawn_core::node_proto::result::{ResultMeta, Signal};
 use spawn_postgres::{FaultNext, PostgresStore, RemoteJobKind, RemoteJobState};
 
+use super::Integrator;
 use super::remote::tests::{self as fixtures, Ledger, Scratch};
 use super::remote::{
     self, GateJob, Look, Primary, PrimaryOutcome, PrimaryRequest, PrimarySettings,
 };
-use super::{Integrator, shadow};
 
 /// The boot id the ledger fixture enrolls its nodes with.
 const BOOT: &str = "00000000000000018796a5b4c3d2e1f0";
@@ -1630,34 +1630,6 @@ fn an_urgent_landing_discards_a_judging_waiting_for_a_node() {
     assert_eq!(gated[0]["found"], "discarded");
     assert_eq!(world.counts(), (0, 0, 0));
     assert_eq!(world.gate_jobs()[0].1, "fallback_local");
-}
-
-/// The node shadow stays its own switch beside the primary path: its
-/// directories are its own and its settings are untouched by it.
-#[test]
-fn the_node_shadow_is_orthogonal_to_the_primary_path() {
-    let lookup = |name: &str| match name {
-        "SPAWN_GATE_REMOTE" => Some("node".to_string()),
-        "SPAWN_NODE_ARTIFACTS" => Some("/a".to_string()),
-        "SPAWN_NODE_RESULTS" => Some("/r".to_string()),
-        "CARGO_HOME" => Some("/c".to_string()),
-        _ => None,
-    };
-    assert_eq!(shadow::node_settings(lookup), Ok(None));
-    assert!(
-        remote::primary_settings(lookup)
-            .expect("settings")
-            .is_some()
-    );
-    let both = |name: &str| {
-        if name == "SPAWN_GATE_SHADOW_NODE" {
-            Some("1".to_string())
-        } else {
-            lookup(name)
-        }
-    };
-    assert!(shadow::node_settings(both).expect("shadow").is_some());
-    assert!(remote::primary_settings(both).expect("primary").is_some());
 }
 
 /// A red main: its gate runs the red check on the base first

@@ -524,8 +524,8 @@
 # toolchain probe inside the sandbox, whose log lines precede the keys),
 # with no build, no scenario run and no verdict. Two hosts compute the same
 # key exactly when a base result taken on one is a cache hit on the other:
-# deploy/gate-runner.sh --check compares a runner's keys with this host's
-# before any gate is shipped there. Exit 0, 3 as below.
+# `--base-keys` lets callers compare two hosts' keys before shipping gates
+# between them. Exit 0, 3 as below.
 #
 # Exit status: 0 with a verdict. 5 means no room to judge now: TMPDIR has
 # less than SPAWN_GATE_MIN_FREE_GB free (scripts/disk.sh gate_room). The
@@ -554,8 +554,7 @@ set -eu
 # unreadable", the base cache key is like no other host's, and every
 # scenario runs again in every gate, silently (measured 2026-11-08: the same
 # base from /var/tmp gave 30 of 30 different keys, every tool version
-# identical; deploy/gate-runner/setup.sh refuses a runner root the same
-# way). Refuse up front, exit 3, naming the root and the reason — and no
+# identical). Refuse up front, exit 3, naming the root and the reason — and no
 # advice about where to run it instead: where a gate may run from is the
 # caller's to know.
 gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
@@ -603,8 +602,7 @@ fi
 
 # Base keys (`gate.sh --base-keys <bare-repo> <base-commit> <scenarios-dir>`):
 # the key every objective's base result would be cached under, printed and
-# nothing run (deploy/gate-runner.sh --check). The candidate is the base,
-# as in --base-only.
+# nothing run. The candidate is the base, as in --base-only.
 base_keys_only=""
 if [ "${1-}" = --base-keys ]; then
     shift
