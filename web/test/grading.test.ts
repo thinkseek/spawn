@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -260,4 +261,38 @@ test("taskGradingSummary suppresses plain unrouted historical l2 tasks while sho
   });
   assert.equal(reworkedSameTier?.steppedUp, false);
   assert.equal(reworkedSameTier?.qualityRejections, 1);
+});
+
+test("GradingView keeps Episode Replay status badges and counters wrapping cleanly without single-row header overflow", () => {
+  const view = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
+  const tierBlock = view.slice(view.indexOf("function TierSection("), view.indexOf("function PresetRow("));
+  assert.ok(tierBlock.includes("flex-wrap items-center gap-2"), "TierSection header wraps preset badge");
+
+  const episodeSection = view.slice(view.indexOf("function EpisodesTimelineSection("));
+  const cardHeaderSlice = episodeSection.slice(
+    episodeSection.indexOf("<CardHeader"),
+    episodeSection.indexOf("{error && !data", episodeSection.indexOf("<CardHeader")),
+  );
+  assert.ok(
+    !cardHeaderSlice.includes("parity drift") && !cardHeaderSlice.includes("compat skip"),
+    "EpisodesTimelineSection CardHeader keeps parity drift / compat skip badges out of the title bar",
+  );
+  assert.ok(
+    cardHeaderSlice.includes("flex-wrap"),
+    "EpisodesTimelineSection CardHeader meta wraps cleanly",
+  );
+
+  const badgeBarStart = episodeSection.indexOf("parity drift");
+  const badgeBarEnd = episodeSection.indexOf("rework {data.summary.total_rework}", badgeBarStart);
+  assert.ok(badgeBarStart > 0 && badgeBarEnd > badgeBarStart, "summary badge bar located");
+  const badgeBarRegion = episodeSection.slice(Math.max(0, badgeBarStart - 300), badgeBarEnd + 120);
+  assert.ok(badgeBarRegion.includes("flex min-w-0 flex-wrap"), "summary badge bar wraps cleanly");
+  assert.ok(badgeBarRegion.includes("compat skip"), "compat skip badge lives inside wrapping summary bar");
+  assert.ok(badgeBarRegion.includes("in flight"), "in flight badge lives inside wrapping summary bar");
+
+  const episodeRowSlice = view.slice(view.indexOf("function EpisodeRow("));
+  assert.ok(
+    episodeRowSlice.includes("ml-auto flex min-w-0 flex-wrap"),
+    "EpisodeRow right-hand metrics wrap cleanly on narrow screens",
+  );
 });
