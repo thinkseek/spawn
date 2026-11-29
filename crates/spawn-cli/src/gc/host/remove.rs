@@ -3,21 +3,25 @@
 //! and inode, and the entry is opened through that descriptor without
 //! following a symlink and checked the same way. A directory is emptied
 //! from its own descriptor: every entry stated first (no symlink followed),
-//! never leaving its filesystem or the user's own entries, stopping at a
-//! transcript or a D6 store; each subdirectory opened, checked by device,
-//! inode and owner, emptied, and checked again by name (device and inode)
-//! just before `unlinkat(AT_REMOVEDIR)`, which removes only an empty
-//! directory. The candidate's own name is checked the same way last. Below
-//! the parent no path is resolved again, no symlink is followed and nothing
-//! is renamed.
+//! refusing one on another filesystem or whose stated owner is not the
+//! user, stopping at a transcript or a D6 store; each subdirectory opened,
+//! checked by device, inode and owner, and emptied. Each emptied directory,
+//! the candidate last, stays open while its name is opened again and
+//! checked by device and inode, and until `unlinkat(AT_REMOVEDIR)` (which
+//! removes only an empty directory) returns, so its inode number cannot be
+//! reused before that check. Below the parent no path is resolved again,
+//! no symlink is followed and nothing is renamed.
 //!
 //! The limit: neither POSIX nor Linux has an `unlinkat` that checks the
 //! inode it unlinks, so a rename between the last check and the unlink
-//! cannot be refused from userspace alone. Sticky tmp roots (`/tmp`,
-//! `/dev/shm`) refuse another user's rename there, and `AT_REMOVEDIR`
-//! refuses anything but an empty directory; a rename by the same user (or
-//! root) in that window is not prevented. A file's unlink has the same
-//! window after its check.
+//! cannot be refused from userspace alone. Whoever may rename entries in
+//! the parent directory can swap the name in that window: the user, root,
+//! or another user where the directory's permissions allow it. A sticky
+//! directory (`/tmp`, `/dev/shm`) narrows that to the entry's owner, the
+//! directory's owner and root, but only for entries directly inside it: a
+//! configured root (`--tmp-root`, `--ram-root`, `--worktree-root`) and the
+//! directories nested in a candidate need not be sticky. A file's unlink
+//! has the same window after its check.
 
 use std::ffi::OsStr;
 use std::fs::{File, Permissions};
@@ -74,14 +78,17 @@ pub(super) fn remove(candidate: &Candidate, uid: u32) -> Result<(), Removal> {
     }
     let root = rustix::fs::fstat(&dir).map_err(failed)?;
     empty(&dir, &root, uid, &candidate.path).map_err(Removal::Failed)?;
-    drop(dir);
+    // `dir` stays open until the unlink returns: its inode number cannot
+    // be reused for another directory before the name is checked.
     if !open_at(&parent, name, DIR_FLAGS).is_ok_and(|again| is(&again, judged)) {
         return Err(Removal::Failed(format!(
             "{}: emptied, but its name no longer holds it: what is there now is left",
             candidate.path.display()
         )));
     }
-    rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR).map_err(failed)
+    let removed = rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR).map_err(failed);
+    drop(dir);
+    removed
 }
 
 fn open_at(dir: &File, name: &OsStr, flags: OFlags) -> rustix::io::Result<File> {
@@ -97,10 +104,10 @@ fn is(file: &File, id: (u64, u64)) -> bool {
 /// Empties the directory `dir` (shown as `shown`) from its own descriptor,
 /// each entry stated through it first (no symlink followed): a
 /// subdirectory opened through it, checked to be the entry stated and the
-/// user's, emptied, checked again by name and removed; anything else (a
-/// file, a symlink, a socket) unlinked. An entry on another filesystem
-/// than `root`'s, another user's than `uid`'s, a transcript or a D6 store
-/// stops it, as does one that cannot be stated.
+/// user's, emptied, checked again by name while still open and removed;
+/// anything else (a file, a symlink, a socket) unlinked. An entry on
+/// another filesystem than `root`'s, one whose stated owner is not `uid`,
+/// a transcript or a D6 store stops it, as does one that cannot be stated.
 fn empty(dir: &File, root: &Stat, uid: u32, shown: &Path) -> Result<(), String> {
     let failed = |error: Errno| format!("{}: {error}", shown.display());
     writable(dir).map_err(|error| format!("{}: {error}", shown.display()))?;
@@ -142,14 +149,16 @@ fn empty(dir: &File, root: &Stat, uid: u32, shown: &Path) -> Result<(), String> 
             return Err(format!("{} changed while it was removed", path.display()));
         }
         empty(&child, root, uid, &path)?;
-        drop(child);
+        // `child` stays open until the unlink returns, as in `remove`.
         if !open_at(dir, entry_name, DIR_FLAGS).is_ok_and(|again| same_entry(&again, &stat)) {
             return Err(format!(
                 "{}: emptied, but its name no longer holds it: what is there now is left",
                 path.display()
             ));
         }
-        rustix::fs::unlinkat(dir, name.as_c_str(), AtFlags::REMOVEDIR).map_err(failed)?;
+        let removed = rustix::fs::unlinkat(dir, name.as_c_str(), AtFlags::REMOVEDIR);
+        drop(child);
+        removed.map_err(failed)?;
     }
     Ok(())
 }
