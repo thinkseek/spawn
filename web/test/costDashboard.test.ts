@@ -50,14 +50,25 @@ test("a previous window of only unpriced use reads unpriced, never $0.00", () =>
   assert.equal(spendDelta(answer({ previous: before })), "previous 24 h: unpriced");
 });
 
-test("the tokens tile splits priced and unpriced, the unpriced part marked", () => {
-  const view = dashboard(answer({ total: entry(10, { input: 1_000_000, output: 200_000, cache_write: 0, cache_read: 3_000_000 }, 1_200_000) }));
+// Wave 3: the unpriced part is said once, by the page's note (costView's
+// unpriced_note), not again as a mark on the spend and tokens tiles.
+test("the tokens tile splits priced and unpriced; the page's one note says the unpriced part", () => {
+  const raw = answer({ total: entry(10, { input: 1_000_000, output: 200_000, cache_write: 0, cache_read: 3_000_000 }, 1_200_000) });
+  const view = dashboard(raw);
   assert.equal(view.tokens.value, "4.2M");
   assert.equal(view.tokens.detail, "3.0M priced");
-  assert.equal(view.tokens.unpriced_short, "+1.2M unpriced");
-  assert.equal(view.tokens.unpriced_text, "+ 1,200,000 tokens unpriced");
-  assert.equal(view.spend.unpriced_short, "+1.2M unpriced", "the spend leaves that use out");
-  assert.equal(dashboard(answer()).tokens.unpriced_short, null);
+  assert.ok(!("unpriced_short" in view.tokens) && !("unpriced_short" in view.spend), "no second unpriced mark on a tile");
+  assert.match(costView(raw).unpriced_note_compact ?? "", /^1\.2M of 4\.2M tokens \(29%\) ran on models with no price/);
+  assert.equal(costView(answer()).unpriced_note, null);
+});
+
+test("the dashboard and detail speak Chinese for the zh locale, English by default", () => {
+  const raw = answer({ previous: previous(8), missions: [{ mission: 4, landed: 2, usd_per_landing: 5, ...entry(10) }] });
+  assert.equal(spendDelta(raw, "zh"), "▲ 25% 较前 24 小时");
+  assert.equal(dashboard(raw, "zh").landing.detail, "落地 4 次");
+  assert.equal(dashboard(raw, "zh").trend_note, "按小时从现在回溯，UTC");
+  assert.equal(costView(raw, "zh").missions[0].per_landing, "每次落地 $5.00（落地 2 次）");
+  assert.equal(costView(raw).missions[0].per_landing, "$5.00 per landing (2 landed)");
 });
 
 test("the cache-read share is cache_read over cache_read plus input", () => {
@@ -148,32 +159,41 @@ test("a daily budget's gauge: over exactly when the alert fires, capped at full"
   assert.deepEqual(budgetGauges(answer()), []);
 });
 
-test("the ranked bars: the top five by share, an unpriced model never a zero-cost bar", () => {
+// Wave 3: the missions are no longer ranked on the dashboard (the page's
+// one mission breakdown is costView's); the models keep the top-five rule.
+test("the ranked models: the top five by share, an unpriced model never a zero-cost bar", () => {
   const tokens = { input: 10, output: 0, cache_write: 0, cache_read: 0 };
-  const missions = Array.from({ length: 7 }, (_, i) => ({ mission: i + 1, ...entry(i + 1, tokens) }));
+  const priced = Array.from({ length: 7 }, (_, i) => ({ model: `m${i + 1}`, usd: i + 1, tokens, unpriced_tokens: 0 }));
   const view = dashboard(
     answer({
       total: entry(28, tokens, 5000),
-      missions,
+      missions: [{ mission: 1, ...entry(28, tokens) }],
+      models: [...priced, { model: "free-looking", usd: null, tokens: { ...tokens, input: 5000 }, unpriced_tokens: 5000 }],
+    }),
+  );
+  assert.ok(!("missions" in view), "no second mission breakdown on the dashboard");
+  assert.equal(view.models.length, TOP_BARS);
+  assert.deepEqual(
+    view.models.map((bar) => [bar.key, bar.share, Math.round(bar.width)]),
+    [
+      ["m7", "25%", 25],
+      ["m6", "21%", 21],
+      ["m5", "18%", 18],
+      ["m4", "14%", 14],
+      ["m3", "11%", 11],
+    ],
+  );
+  const only = dashboard(
+    answer({
+      total: entry(28, tokens, 5000),
       models: [
         { model: "priced", usd: 28, tokens, unpriced_tokens: 0 },
         { model: "free-looking", usd: null, tokens: { ...tokens, input: 5000 }, unpriced_tokens: 5000 },
       ],
     }),
   );
-  assert.equal(view.missions.length, TOP_BARS);
-  assert.deepEqual(
-    view.missions.map((bar) => [bar.key, bar.share, Math.round(bar.width)]),
-    [
-      ["#7", "25%", 25],
-      ["#6", "21%", 21],
-      ["#5", "18%", 18],
-      ["#4", "14%", 14],
-      ["#3", "11%", 11],
-    ],
-  );
-  const [priced, unpriced] = view.models;
-  assert.deepEqual([priced.key, priced.usd, priced.share, priced.width], ["priced", "$28.00", "100%", 100]);
+  const [one, unpriced] = only.models;
+  assert.deepEqual([one.key, one.usd, one.share, one.width], ["priced", "$28.00", "100%", 100]);
   assert.deepEqual(
     [unpriced.key, unpriced.usd, unpriced.share, unpriced.width, unpriced.unpriced, unpriced.unpriced_short],
     ["free-looking", "unpriced", null, 0, true, "+5.0K unpriced"],

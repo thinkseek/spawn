@@ -5,6 +5,7 @@
 // as the whole. Pure, and loadable with node alone (relative imports).
 
 import { localDateTime } from "./format.ts";
+import type { Locale } from "./i18n.ts";
 
 /** What the note reads: a card's `tokens_short` and `tokens_from_ms`. */
 export interface TokenReachCard {
@@ -26,15 +27,23 @@ export function tokenReachOf(raw: Record<string, unknown>): TokenReachCard {
 
 /** The note under a scorecard's window, or null when the archive reaches
  * back past both windows' starts. */
-export function tokenReachNote(card: TokenReachCard): string | null {
+export function tokenReachNote(card: TokenReachCard, locale: Locale = "en"): string | null {
   const from = card.tokens_from_ms;
+  const zh = locale === "zh";
   if (card.tokens_short === "window") {
-    return from === null
-      ? "Tokens not counted: the transcript archive holds no model call."
+    if (from === null) {
+      return zh
+        ? "未计入 token：会话归档中没有任何模型调用。"
+        : "Tokens not counted: the transcript archive holds no model call.";
+    }
+    return zh
+      ? `token 仅从 ${localDateTime(from)} 起计：会话归档从那时开始，晚于本窗口起点。`
       : `Tokens counted from ${localDateTime(from)} only: the transcript archive begins there, after this window's start.`;
   }
   if (card.tokens_short === "previous" && from !== null) {
-    return `Previous window's tokens counted from ${localDateTime(from)} only: the transcript archive begins there, after that window's start.`;
+    return zh
+      ? `上一窗口的 token 仅从 ${localDateTime(from)} 起计：会话归档从那时开始，晚于该窗口起点。`
+      : `Previous window's tokens counted from ${localDateTime(from)} only: the transcript archive begins there, after that window's start.`;
   }
   return null;
 }

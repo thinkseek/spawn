@@ -34,12 +34,13 @@ export interface GradingCatalog {
   profiles: string[];
 }
 
+/** One tier of the top-down stack. Carries data only: which models sit in a
+ * tier comes from the presets the backend returns, and the tier's wording is
+ * the view's (bilingual) concern. */
 export interface TopDownTierGroup {
   id: TopDownTierId;
-  label: string;
   grade: SkillGrade | null;
   tierRole: TierRole | null;
-  subtitle: string;
   presets: GradingPreset[];
 }
 
@@ -222,44 +223,12 @@ export function groupByTopDownTier(presets: ReadonlyArray<GradingPreset>): TopDo
   }
 
   const groups: TopDownTierGroup[] = [
-    {
-      id: "t3",
-      label: "T3 · Top Decision",
-      grade: "l3",
-      tierRole: "top-decision",
-      subtitle:
-        "Major architecture, security, credentials, sandbox, schema migrations, and L2 rework escalation fallback (claude-fable-5-2).",
-      presets: sortPresets(buckets.t3),
-    },
-    {
-      id: "t2",
-      label: "T2 · Mainline",
-      grade: "l2",
-      tierRole: "mainline",
-      subtitle:
-        "Supervisor and default strong execution mainline; also absorbs L1 upward fallback when T1 is absent (gemini-pro-orchestrator-neon).",
-      presets: sortPresets(buckets.t2),
-    },
-    {
-      id: "t1",
-      label: "T1 · Mechanical Offload",
-      grade: "l1",
-      tierRole: "mechanical-offload",
-      subtitle:
-        "Opt-in strictly deterministic low-risk mechanical work only (deepseek-v4 / deepseek-v4.1-flash / kimi); escalates to T2 on first rejection.",
-      presets: sortPresets(buckets.t1),
-    },
+    { id: "t3", grade: "l3", tierRole: "top-decision", presets: sortPresets(buckets.t3) },
+    { id: "t2", grade: "l2", tierRole: "mainline", presets: sortPresets(buckets.t2) },
+    { id: "t1", grade: "l1", tierRole: "mechanical-offload", presets: sortPresets(buckets.t1) },
   ];
-
   if (buckets.ungraded.length > 0) {
-    groups.push({
-      id: "ungraded",
-      label: "Unexamined / Ungraded",
-      grade: null,
-      tierRole: null,
-      subtitle: "Registered presets without an onboarded or locked skill grade yet.",
-      presets: sortPresets(buckets.ungraded),
-    });
+    groups.push({ id: "ungraded", grade: null, tierRole: null, presets: sortPresets(buckets.ungraded) });
   }
 
   return groups;

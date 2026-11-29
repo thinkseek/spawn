@@ -495,3 +495,31 @@ export function outcomeTone(
       return "neutral";
   }
 }
+
+/** What a preset's replayed episodes add up to: how many ran, how many of the
+ * closed ones landed, how many are still out, and the rework they cost. */
+export interface PresetEpisodeStats {
+  total: number;
+  landed: number;
+  closed: number;
+  inFlight: number;
+  rework: number;
+}
+
+/** Episodes folded per final `preset_id` (episodes with no preset are skipped).
+ * `landed` counts `landed` and `accepted`; `closed` is everything not in flight,
+ * so `landed / closed` is the preset's landing rate. */
+export function episodeStatsByPreset(episodes: readonly TaskEpisode[]): Map<string, PresetEpisodeStats> {
+  const stats = new Map<string, PresetEpisodeStats>();
+  for (const ep of episodes) {
+    if (ep.preset_id === null) continue;
+    const entry = stats.get(ep.preset_id) ?? { total: 0, landed: 0, closed: 0, inFlight: 0, rework: 0 };
+    entry.total += 1;
+    entry.rework += ep.rework;
+    if (ep.outcome === "in_flight") entry.inFlight += 1;
+    else entry.closed += 1;
+    if (ep.outcome === "landed" || ep.outcome === "accepted") entry.landed += 1;
+    stats.set(ep.preset_id, entry);
+  }
+  return stats;
+}

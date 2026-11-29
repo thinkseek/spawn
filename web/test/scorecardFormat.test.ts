@@ -148,3 +148,19 @@ test("the Scorecard page's report-to-live tile shows that line; no other tile do
   assert.equal(tileNote("report_to_live", { value: null, n: 1 } as never), null);
   assert.equal(tileNote("lead_time", dimension as never), null);
 });
+
+// Wave 3: the scorecard's tile and window notes follow the page's language;
+// English stays the default every assertion above reads.
+test("tile and window notes speak Chinese on a zh page, English by default", async () => {
+  const { settlingNote } = await import("../src/settling.ts");
+  const { tokenReachNote } = await import("../src/tokenReach.ts");
+  const gate = { total_ms: 66 * 60_000, undecided_ms: 36 * 60_000 };
+  assert.equal(tileNote("gate_time", gate), "36m of 1.1 h gate time decided nothing (55%)");
+  assert.equal(tileNote("gate_time", gate, "zh"), "闸门耗时 1.1 h 中有 36m 未得出结论（55%）");
+  const live = { value: 3_600_000, n: 4, not_live: 1 } as unknown as Parameters<typeof tileNote>[1];
+  assert.equal(tileNote("report_to_live", live, "zh"), "从报告到上线 1.0 h（4 次落地；1 个尚未上线）");
+  assert.match(ownerRunsTileNote("gate_time", null, null, "zh") ?? "", /^尚未计入负责人评审/);
+  assert.match(settlingNote({ settling: true }, "zh") ?? "", /^仍在结算/);
+  assert.match(settlingNote({ settling: true }) ?? "", /^Still settling/);
+  assert.match(tokenReachNote({ tokens_short: "window", tokens_from_ms: null }, "zh") ?? "", /^未计入 token/);
+});
