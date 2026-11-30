@@ -99,10 +99,7 @@ impl Bridge {
     ) -> Result<bool, StoreError> {
         // Nothing of this session goes into the log before its waiting
         // commit records; one that keeps failing holds up only this session.
-        if let Err(error) = self.record_unrecorded_commit(session) {
-            report.warnings.push(format!(
-                "{session}: a commit record waits, its append failed: {error}"
-            ));
+        if !self.record_waiting_commits(session, report)? {
             return Ok(false);
         }
         let bound = self.native_of(agent_id, session, native, active, prefetch.newly_bound)?;
