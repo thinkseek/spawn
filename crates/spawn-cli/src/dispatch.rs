@@ -202,8 +202,10 @@ impl FailedResume {
     }
 }
 
-/// Facts about one session, as `dispatch_facts` returns them.
+/// Facts about one session, as `dispatch_facts` returns them: each field a
+/// column of that read, so each flag is its own fact of the log.
 #[derive(Debug, Clone, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Facts {
     pub(crate) session_id: String,
     pub(crate) agent_id: String,
@@ -211,6 +213,10 @@ pub(crate) struct Facts {
     pub(crate) live: bool,
     #[serde(default)]
     pub(crate) execution_id: Option<String>,
+    /// A Bridge vouches for the live execution's engine now (spawn-postgres
+    /// `spawn_watched`, as the fleet board reads it).
+    #[serde(default)]
+    pub(crate) watched: bool,
     #[serde(default)]
     pub(crate) end_cause: Option<String>,
     #[serde(default)]
@@ -1709,6 +1715,7 @@ mod tests {
             agent_id: "agent_worker_a".to_string(),
             live: true,
             execution_id: Some("exec_5".to_string()),
+            watched: true,
             end_cause: None,
             observation: Some(observation),
             observation_event_id: Some(100),
@@ -1859,6 +1866,7 @@ mod tests {
             agent_id: "agent_supervisor".to_string(),
             live: true,
             execution_id: Some("exec_2".to_string()),
+            watched: true,
             end_cause: None,
             observation: Some(observation),
             observation_event_id: Some(50),

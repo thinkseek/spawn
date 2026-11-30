@@ -27,6 +27,13 @@ pub(super) struct Counted {
     pub(super) captures: Mutex<usize>,
     pub(super) delayed: Mutex<HashSet<TerminalName>>,
     pub(super) keys: Mutex<Vec<String>>,
+    /// While true, no runner can be looked up: the terminal server fails.
+    pub(super) runner_fails: std::sync::atomic::AtomicBool,
+    /// How many of the next runner lookups fail (a transient failure: the
+    /// fleet's one call is one lookup of each terminal).
+    pub(super) runner_failures: AtomicUsize,
+    /// While true, no engine can be killed: it keeps running.
+    pub(super) kill_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Counted {
@@ -36,6 +43,9 @@ impl Counted {
             captures: Mutex::new(0),
             delayed: Mutex::new(HashSet::new()),
             keys: Mutex::new(Vec::new()),
+            runner_fails: std::sync::atomic::AtomicBool::new(false),
+            runner_failures: AtomicUsize::new(0),
+            kill_fails: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -95,6 +105,17 @@ impl TerminalHost for Counted {
         terminal: &TerminalName,
         workspace: &WorkspaceId,
     ) -> Result<crate::port::Runner, TerminalError> {
+        let transient = self
+            .runner_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if transient || self.runner_fails.load(Ordering::SeqCst) {
+            return Err(TerminalError(
+                "the terminal server did not answer".to_string(),
+            ));
+        }
         self.inner.runner(terminal, workspace)
     }
     fn capture_tail(
@@ -160,6 +181,9 @@ impl TerminalHost for Counted {
         terminal: &TerminalName,
         workspace: &WorkspaceId,
     ) -> Result<(), TerminalError> {
+        if self.kill_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(TerminalError("the engine would not die".to_string()));
+        }
         self.inner.terminate(terminal, workspace)
     }
 }

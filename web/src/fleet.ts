@@ -3,6 +3,7 @@
 // so a server that omits one renders an empty value instead of crashing.
 
 import type { SessionState } from "./api";
+import { normalizeAgentStatus, type AgentStatus } from "./agentStatus.ts";
 import type { Labels } from "./label.ts";
 import type { CommandMessage, MessageActed } from "./messages.ts";
 import { labels } from "./label.ts";
@@ -31,16 +32,6 @@ export type FleetState = (typeof FLEET_STATES)[number];
 export type Role = "supervisor" | "worker" | "rsi";
 export type JudgeKind = "rules" | "jev" | "other";
 export type Probabilities = Record<FleetState, number>;
-
-/** Server-computed execution liveness classification (#63),
- * aligned with `spawn-android` `FleetLivenessModel.kt`. */
-export type AgentLivenessState =
-  | "active_heartbeat"
-  | "quiet_working"
-  | "loop_stalled"
-  | "waiting_idle"
-  | "blocked"
-  | "offline";
 
 export interface Evidence {
   screen_tail: string | null;
@@ -127,9 +118,20 @@ export interface FleetAgent extends Labels {
   task: string | null;
   activity: Activity;
   judgement: Judgement | null;
-  last_event_at_ms?: number | null;
-  silence_ms?: number | null;
-  liveness_state?: AgentLivenessState | null;
+  /** What it is doing, the server's one closed state (agentStatus.ts):
+   * what every label reads, never the judge's `state`. Null only from a
+   * server that sends none. */
+  status: AgentStatus | null;
+  /** Its delivered task, the one a restart or reassign would move, and
+   * whether the store lets it be reassigned (`spawn_task_may_reassign`: a
+   * gated mission closed `done` keeps it, restart only); null when it
+   * holds none. */
+  delivered_task: DeliveredTask | null;
+  /** Whether a running Bridge vouches for its live execution now (the one
+   * check bound to the Bridge that took its shard and to this execution):
+   * what decides whether keys and messages reach it and whether it counts
+   * as up. False when it is not live. */
+  watched: boolean;
 }
 
 export const LADDER_STEPS = [
@@ -370,20 +372,13 @@ function normalizeJobs(value: unknown): BackgroundJob[] {
   });
 }
 
-const AGENT_LIVENESS_STATES: ReadonlySet<AgentLivenessState> = new Set([
-  "active_heartbeat",
-  "quiet_working",
-  "loop_stalled",
-  "waiting_idle",
-  "blocked",
-  "offline",
-]);
+/** An agent's delivered task as the board names it (`{id, may_reassign}`). */
+export type DeliveredTask = { id: number; may_reassign: boolean };
 
-function normalizeAgentLivenessState(value: unknown): AgentLivenessState | null {
-  if (typeof value !== "string") return null;
-  return AGENT_LIVENESS_STATES.has(value as AgentLivenessState)
-    ? (value as AgentLivenessState)
-    : null;
+function normalizeDeliveredTask(value: unknown): DeliveredTask | null {
+  const raw = object(value);
+  const id = optionalNumber(raw.id);
+  return id === null ? null : { id, may_reassign: raw.may_reassign === true };
 }
 
 function normalizeAgent(value: unknown): FleetAgent | null {
@@ -393,7 +388,6 @@ function normalizeAgent(value: unknown): FleetAgent | null {
   const activity = object(raw.activity);
   const agentRole = role(raw.role);
   const judgement = normalizeJudgement(raw.judgement);
-  const activityLastEventAtMs = optionalNumber(activity.last_event_at_ms);
   return {
     ...labels(raw),
     session_id: sessionId,
@@ -417,7 +411,7 @@ function normalizeAgent(value: unknown): FleetAgent | null {
       current_tool_summary: optionalText(activity.current_tool_summary),
       jobs: normalizeJobs(activity.jobs),
       last_event_name: optionalText(activity.last_event_name),
-      last_event_at_ms: activityLastEventAtMs,
+      last_event_at_ms: optionalNumber(activity.last_event_at_ms),
       turn_open: optionalBool(activity.turn_open),
       turn_at_ms: optionalNumber(activity.turn_at_ms),
       event_count: optionalNumber(activity.event_count),
@@ -425,14 +419,9 @@ function normalizeAgent(value: unknown): FleetAgent | null {
       executions: optionalNumber(activity.executions),
     },
     judgement,
-    last_event_at_ms:
-      optionalNumber(raw.last_event_at_ms) ??
-      activityLastEventAtMs ??
-      optionalNumber(activity.turn_at_ms) ??
-      optionalNumber(raw.state_since_ms) ??
-      optionalNumber(raw.started_at_ms),
-    silence_ms: optionalNumber(raw.silence_ms),
-    liveness_state: normalizeAgentLivenessState(raw.liveness_state),
+    status: normalizeAgentStatus(raw.status),
+    delivered_task: normalizeDeliveredTask(raw.delivered_task),
+    watched: raw.live === true && raw.watched === true,
   };
 }
 

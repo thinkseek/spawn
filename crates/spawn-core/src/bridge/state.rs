@@ -108,6 +108,16 @@ pub struct Bridge {
     /// Per session, most recent liveness recovery timestamp (`execution.cleared`
     /// or succeeded `spawn-liveness` input/resume) for cooldown gating (#109).
     pub(super) liveness_recoveries: HashMap<SessionId, i64>,
+    /// When this Bridge last recorded its engine check, and the executions
+    /// it saw running then
+    /// ([`ENGINE_CHECK_RECORD_MS`](super::config::ENGINE_CHECK_RECORD_MS)); `None` until
+    /// its first since it took its name.
+    pub(super) engine_check_recorded: Option<(i64, Vec<ExecutionId>)>,
+    /// A runner lookup failed in this [`poll`](Self::poll) pass (the
+    /// fleet's one call or one terminal's,
+    /// [`ask_runner`](Self::ask_runner)): the pass saw not every engine, so
+    /// it records no engine check and renews none.
+    pub(super) lookup_failed: std::sync::atomic::AtomicBool,
 }
 
 /// How long a Bridge that goes away waits for its kills still under way

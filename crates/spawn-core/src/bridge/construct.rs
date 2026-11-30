@@ -53,6 +53,8 @@ impl Bridge {
             kill_threads: std::sync::Mutex::new(Vec::new()),
             stray_notes: Vec::new(),
             liveness_recoveries: HashMap::new(),
+            engine_check_recorded: None,
+            lookup_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

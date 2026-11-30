@@ -57,15 +57,17 @@ const MAX_HEIGHT = 200;
 export function InputBox({
   sessionId,
   to,
-  stopped = false,
+  closed = null,
   commands: shared,
   className,
 }: {
   sessionId: string;
   /** Who reads it, in words: "the supervisor", an agent's id. */
   to: string;
-  /** The session runs no execution: an input to it fails at once. */
-  stopped?: boolean;
+  /** Why nothing typed would reach it now (no Bridge vouches for an engine
+   * of it: agentStatus.ts's reason), shown in place of the box's own
+   * verdict; null when it may be sent to. */
+  closed?: string | null;
   /** The session's commands as the enclosing view last read them; null
    * before its first reading. Absent: the box reads them itself. */
   commands?: readonly CommandState[] | null;
@@ -95,7 +97,8 @@ export function InputBox({
     element.style.height = `${Math.min(element.scrollHeight, MAX_HEIGHT)}px`;
   }, [text]);
 
-  const state: Writable = refusedBy ? { state: "no", reason: refusedBy } : writable;
+  const state: Writable =
+    closed !== null ? { state: "no", reason: closed } : refusedBy ? { state: "no", reason: refusedBy } : writable;
   const ready = state.state === "yes";
 
   const send = async () => {
@@ -133,7 +136,9 @@ export function InputBox({
       ? tr(locale, "正在检查输入权限…", "Checking whether this page may type…")
       : ready
         ? tr(locale, `发消息给 ${to}… Enter 发送，Shift+Enter 换行`, `Message ${to}… Enter sends, Shift+Enter for a new line`)
-        : tr(locale, "此处只读", "Read-only here");
+        : closed !== null
+          ? tr(locale, `现在发不到 ${to}`, `Nothing reaches ${to} now`)
+          : tr(locale, "此处只读", "Read-only here");
 
   return (
     <div className={cx("min-w-0", className)}>
@@ -188,11 +193,6 @@ export function InputBox({
         </p>
       )}
       {problem && <p className="mt-1 text-caption text-destructive">{problem}</p>}
-      {ready && stopped && (
-        <p className="mt-1 text-caption text-faint-foreground">
-          {tr(locale, `${to} 当前未运行，消息会立即失败`, `${to} is not running; a message to it fails at once`)}
-        </p>
-      )}
       {sent.length > 0 && (
         <ul className="mt-1.5 space-y-1" aria-label={tr(locale, `已发送给 ${to}`, `Sent to ${to}`)}>
           {sent.map((entry) => (

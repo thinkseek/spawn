@@ -24,11 +24,39 @@ from (
     s.engine,
     s.live,
     s.execution_id,
+    -- A Bridge vouches for its engine now (`spawn_watched`),
+    -- read in this statement: an execution row and a Bridge's check are of
+    -- one moment.
+    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
+      as watched,
     s.started_at_ms,
     s.ended_at_ms,
     -- What the latest execution was launched with (issue #79): the
     -- relay's address, its models, its Claude Code directory; no secret.
     s.launch,
+    -- How the latest execution ended, once it has: the Bridge's end record.
+    (select jsonb_build_object('cause', x.cause, 'exit_code', x.exit_code,
+                               'signal', x.signal, 'evidence', x.evidence)
+       from agent_executions x
+      where x.session_id = s.session_id and x.execution_id = s.execution_id
+        and x.ended_at_ms is not null
+      limit 1) as ended,
+    -- The running execution's end that keeps failing: its work stays
+    -- mounted until a person settles it (`execution.end_stalled`).
+    (select max(e.recorded_at_ms) from spawn_events e
+      where s.live and e.session_id = s.session_id
+        and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
+      as end_stalled_at_ms,
+    -- Its delivered task, the one a person may restart or reassign
+    -- (`spawn_human_task` takes the latest), `{id, may_reassign}`: a
+    -- delivered task may always be restarted, and reassigned only by the
+    -- rule the reassign applies (`spawn_task_may_reassign`: a gated
+    -- mission closed `done` keeps its task, which may not move). Null when
+    -- it holds none.
+    (select jsonb_build_object('id', k.id, 'may_reassign', spawn_task_may_reassign(k.id))
+       from mission_tasks k
+      where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
+      order by k.id desc limit 1) as delivered_task,
     coalesce(s.state, 'UNKNOWN') as state,
     p.observation as judgement,
     p.observation_at_ms as judged_at_ms,
@@ -61,19 +89,12 @@ from (
         and coalesce(c.action ->> 'prompt', c.action ->> 'text') is not null
       order by c.id desc limit 1) as task,
     jsonb_build_object(
-      'current_tool', (select o.tool_name from agent_open_tools o
-                        where o.session_id = s.session_id
-                          and o.execution_id = s.execution_id and s.live
-                        order by o.session_seq desc limit 1),
-      -- That call's key input in words (`tool.started`'s summary, redacted
-      -- when stored; null for a tool without one or an older event).
-      'current_tool_summary', (select e.kind -> 'detail' ->> 'summary'
-                        from agent_open_tools o
-                        join spawn_events e
-                          on e.session_id = o.session_id and e.session_seq = o.session_seq
-                        where o.session_id = s.session_id
-                          and o.execution_id = s.execution_id and s.live
-                        order by o.session_seq desc limit 1),
+      -- The active turn's open tool call ([`ot`]), when it started, and its
+      -- key input in words (`tool.started`'s summary, redacted when
+      -- stored; null for a tool without one or an older event).
+      'current_tool', ot.tool_name,
+      'current_tool_at_ms', ot.started_at_ms,
+      'current_tool_summary', ot.summary,
       -- The live execution's open background jobs, oldest first, with their
       -- age on the database's clock.
       'jobs', (select coalesce(jsonb_agg(jsonb_build_object(
@@ -82,10 +103,15 @@ from (
                  from agent_open_jobs j
                 where j.session_id = s.session_id
                   and j.execution_id = s.execution_id and s.live),
-      'last_event_name', (select e.event_name from spawn_events e
-                           where e.session_id = s.session_id and e.source <> 'observer'
-                           order by e.session_seq desc limit 1),
-      'last_event_at_ms', s.last_event_at_ms,
+      -- The session's latest record that is no judgement, and when: one
+      -- record, so a judgement moves neither.
+      'last_event_name', le.event_name,
+      'last_event_at_ms', le.recorded_at_ms,
+      -- The live execution's latest screen reading (`screen.observed`):
+      -- its state (`permission`, `ready`, `busy`, ...), where and when.
+      'screen_state', sc.state,
+      'screen_seq', sc.session_seq,
+      'screen_at_ms', sc.recorded_at_ms,
       -- The live execution's current turn, from its own records: the
       -- latest of its turn's start (`message.received`) and end
       -- (`turn.stopped`, `turn.failed`). `turn_open` is true while that is a
@@ -95,6 +121,9 @@ from (
       -- read, a notification) does not reopen it.
       'turn_open', case when s.live then coalesce(t.event_name = 'message.received', false) end,
       'turn_at_ms', t.recorded_at_ms,
+      -- Where that record is in the session: a judgement that rests on it
+      -- or a later fact is one of this turn.
+      'turn_seq', t.session_seq,
       'event_count', p.event_count,
       'tool_calls', (select count(*) from spawn_events e
                       where e.session_id = s.session_id and e.event_name = 'tool.started'),
@@ -105,10 +134,30 @@ from (
   -- The live execution's latest turn record, newest first along
   -- (session_id, session_seq): a waiting session's is near its end.
   left join lateral (
-    select e.event_name, e.recorded_at_ms from spawn_events e
+    select e.event_name, e.recorded_at_ms, e.session_seq from spawn_events e
      where s.live and e.session_id = s.session_id and e.execution_id = s.execution_id
        and e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
      order by e.session_seq desc limit 1) t on true
+  -- The active turn's open tool call: one opened after that turn record.
+  -- A call the turn's end (`turn.stopped`, `turn.failed`) or a newer turn
+  -- left open is closed with it.
+  left join lateral (
+    select o.tool_name, o.started_at_ms, e.kind -> 'detail' ->> 'summary' as summary
+      from agent_open_tools o
+      join spawn_events e on e.session_id = o.session_id and e.session_seq = o.session_seq
+     where s.live and o.session_id = s.session_id and o.execution_id = s.execution_id
+       and o.session_seq > coalesce(t.session_seq, 0)
+     order by o.session_seq desc limit 1) ot on true
+  left join lateral (
+    select e.event_name, e.recorded_at_ms from spawn_events e
+     where e.session_id = s.session_id and e.source <> 'observer'
+     order by e.session_seq desc limit 1) le on true
+  left join lateral (
+    select e.kind -> 'detail' ->> 'state' as state, e.session_seq, e.recorded_at_ms
+      from spawn_events e
+     where s.live and e.session_id = s.session_id and e.event_name = 'screen.observed'
+       and e.execution_id = s.execution_id
+     order by e.id desc limit 1) sc on true
 ) a";
 
 /// How the fleet and the decision ladder did over the last hour and day,
@@ -283,6 +332,9 @@ from (
     s.agent_id,
     s.live,
     s.execution_id,
+    -- A Bridge vouches for its engine now, as the fleet board reads it.
+    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
+      as watched,
     ec.cause as end_cause,
     p.observation,
     p.observation_event_id,

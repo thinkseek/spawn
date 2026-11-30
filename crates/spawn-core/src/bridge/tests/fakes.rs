@@ -155,6 +155,14 @@ impl CommandQueue for RecordedQueue {
         self.inner.shard_coverage()
     }
 
+    fn record_engine_check(
+        &self,
+        worker: &str,
+        running: &[crate::id::ExecutionId],
+    ) -> Result<(), StoreError> {
+        self.inner.record_engine_check(worker, running)
+    }
+
     fn submit(
         &self,
         principal: &Principal,

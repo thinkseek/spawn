@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import type { FleetAgent, FleetState, Role } from "../../fleet";
 import { ROLE_LABEL, jobsText, judgeKind, onOwnJob, percent, sessionState } from "../../fleet";
 import { currentToolText } from "../../home";
-import type { AgentLivenessView } from "../../ordering";
+import type { StatusWords } from "../../agentStatus";
 import { StateBadge, StateDot } from "../StateDot";
 import { cx, tr, useLocale } from "../ui";
 
@@ -102,7 +102,7 @@ export function FleetStateDot({
   return <StateDot state={sessionState(state)} size={size} pulse={pulse} />;
 }
 
-const LIVENESS_TONE: Record<AgentLivenessView["tone"], { badge: string; dot: string }> = {
+const STATUS_TONE: Record<StatusWords["tone"], { badge: string; dot: string }> = {
   success: {
     badge: "bg-ok-tint text-success ring-success/25",
     dot: "bg-success",
@@ -121,18 +121,11 @@ const LIVENESS_TONE: Record<AgentLivenessView["tone"], { badge: string; dot: str
   },
 };
 
-/** The agent's one status pill: real progress (`实时推进` / Active), quiet
- * work, a silent stall, idle, blocked or offline, in the page's locale
- * (`agentLiveness(agent, now, locale)`); the judged state and the process
- * are on its tooltip, never a second badge beside it. */
-export function AgentLivenessPill({
-  liveness,
-  title,
-}: {
-  liveness: AgentLivenessView;
-  title?: string;
-}) {
-  const tone = LIVENESS_TONE[liveness.tone];
+/** The agent's one status pill: one of the four labels in its tone
+ * (agentStatus.ts `statusWords`), pulsing while it works; its reason and
+ * next action are written beside it, never a second badge. */
+export function StatusPill({ words, pulse, title }: { words: StatusWords; pulse: boolean; title?: string }) {
+  const tone = STATUS_TONE[words.tone];
   return (
     <span
       title={title}
@@ -141,11 +134,8 @@ export function AgentLivenessPill({
         tone.badge,
       )}
     >
-      <span
-        aria-hidden="true"
-        className={cx("size-1.5 rounded-full", tone.dot, liveness.pulse && "animate-spawn-pulse")}
-      />
-      {liveness.label}
+      <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone.dot, pulse && "animate-spawn-pulse")} />
+      {words.label}
     </span>
   );
 }

@@ -511,15 +511,65 @@ create table if not exists spawn_shard_topology (
 );
 
 -- Live worker partition slot registrations verified against PG session
--- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`).
+-- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`). The worker's last
+-- engine check (`Bridge::poll`, `record_engine_check`): when
+-- (`checked_ms`), by which connection (`checked_pid` and
+-- `checked_backend_start`: the backend that holds the worker's lock, a pid
+-- PostgreSQL may give again to a later backend only with a later start),
+-- and the executions whose engines it saw
+-- running (`checked_executions`); all null from its registration until its
+-- first. What the fleet reads as watched ([`spawn_watched`]),
+-- never the lock alone, which a restarted Bridge holds before it has looked
+-- at any engine.
 create table if not exists spawn_bridge_shards (
-    worker         text    primary key,
-    shard_index    integer not null check (shard_index >= 0),
-    shard_total    integer not null check (shard_total >= 1 and shard_total <= 65535),
-    lock_key       integer not null,
-    registered_ms  bigint  not null,
+    worker              text    primary key,
+    shard_index         integer not null check (shard_index >= 0),
+    shard_total         integer not null check (shard_total >= 1 and shard_total <= 65535),
+    lock_key            integer not null,
+    registered_ms       bigint  not null,
+    checked_ms          bigint,
+    checked_pid         integer,
+    checked_backend_start timestamptz,
+    checked_executions  text[],
     check (shard_index < shard_total)
 );
+alter table spawn_bridge_shards add column if not exists checked_ms bigint;
+alter table spawn_bridge_shards add column if not exists checked_pid integer;
+alter table spawn_bridge_shards add column if not exists checked_backend_start timestamptz;
+alter table spawn_bridge_shards add column if not exists checked_executions text[];
+
+-- Whether a Bridge vouches now for execution `p_execution` of session
+-- `p_session`: its worker's latest engine check saw it running, the check is
+-- at most 2 minutes old, and its writer is the backend that holds the
+-- worker's lock in this database now, by pid and start time (a backend that
+-- died, a replacement not yet registered, one given the dead one's pid:
+-- none is its writer). Never an execution whose end is under way in the
+-- log (`execution.unmounting`, `execution.end_stalled`), whatever the
+-- check's age. The fleet board and the dispatcher's facts read it in the
+-- statement that reads the execution row. A definer: the reader sees no
+-- other login's `backend_start`; it is told only yes or no.
+drop function if exists spawn_watched_executions();
+create or replace function spawn_watched(p_session text, p_execution text) returns boolean
+language sql stable security definer as $$
+    select exists (
+             select 1
+               from spawn_bridge_shards b
+               join pg_stat_activity a
+                 on a.pid = b.checked_pid and a.backend_start = b.checked_backend_start
+              where b.checked_ms >= spawn_now_ms() - 120000
+                and p_execution = any(b.checked_executions)
+                and exists (
+                  select 1 from pg_locks l
+                   where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
+                     and l.granted and l.pid = b.checked_pid
+                     and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                     and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                                 then 4294967296 else 0 end)::integer = b.lock_key))
+       and not exists (
+             select 1 from spawn_events e
+              where e.session_id = p_session and e.execution_id = p_execution
+                and e.event_name in ('execution.unmounting', 'execution.end_stalled'))
+$$;
 
 -- A session's latest commands, finished or not: the fleet board's task.
 create index if not exists spawn_commands_session
@@ -916,7 +966,11 @@ begin
     set shard_index = excluded.shard_index,
         shard_total = excluded.shard_total,
         lock_key = excluded.lock_key,
-        registered_ms = excluded.registered_ms;
+        registered_ms = excluded.registered_ms,
+        checked_ms = null,
+        checked_pid = null,
+        checked_backend_start = null,
+        checked_executions = null;
 end
 $$;
 
@@ -3506,6 +3560,21 @@ returns boolean language sql stable as $$
           join mission_missions m on m.id = k.mission_id
           left join mission_residents r on r.agent_id = k.agent_id
          where k.id = p_task), false)
+$$;
+
+-- Whether delivered task `p_task` may be reassigned: its mission is open or
+-- active and the closure rule lets it end (`spawn_task_reassign_as` refuses
+-- with 55000 otherwise). A gated mission closed `done` keeps its delivered
+-- task, which may be restarted and not reassigned. The fleet board offers
+-- the reassign by it (spawn-postgres `fleet::FLEET_BOARD`), so the reader
+-- runs it, as its definer: the one rule, read where it is offered and
+-- applied where it is taken.
+create or replace function spawn_task_may_reassign(p_task bigint)
+returns boolean language sql stable security definer as $$
+    select exists (select 1 from mission_tasks k
+                     join mission_missions m on m.id = k.mission_id
+                    where k.id = p_task and m.state in ('open', 'active'))
+       and spawn_task_may_move(p_task, 'cancelled')
 $$;
 
 -- The control stream (docs/fleet-architecture.md §10.1). Every change to a
@@ -6264,9 +6333,7 @@ begin
     if jsonb_typeof(p_attempts) is distinct from 'array' or jsonb_array_length(p_attempts) = 0 then
         raise exception 'the re-issue of task % names no attempts of its delivery', p_task;
     end if;
-    if not exists (select 1 from mission_missions
-                    where id = v_old.mission_id and state in ('open', 'active'))
-       or not spawn_task_may_move(p_task, 'cancelled') then
+    if not spawn_task_may_reassign(p_task) then
         raise exception 'task % may not be assigned again (its mission or worker is closed)',
             p_task;
     end if;
@@ -6380,9 +6447,7 @@ begin
         raise exception 'task % is %, not delivered: only a delivered task is reassigned',
             p_task, v_old.state using errcode = '55000';
     end if;
-    if not exists (select 1 from mission_missions
-                    where id = v_old.mission_id and state in ('open', 'active'))
-       or not spawn_task_may_move(p_task, 'cancelled') then
+    if not spawn_task_may_reassign(p_task) then
         raise exception 'task % may not be assigned again (its mission or worker is closed)',
             p_task using errcode = '55000';
     end if;
@@ -10952,6 +11017,23 @@ begin
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;
+end
+$$;
+
+-- The reassign's rule, offered on the fleet board, and the executions a
+-- Bridge vouches for: the reader runs them.
+do $$
+begin
+    execute format('alter function spawn_watched(text, text) set search_path = %I, pg_temp',
+                   current_schema());
+    execute 'revoke execute on function spawn_watched(text, text) from public';
+    execute format('grant execute on function spawn_watched(text, text) to %I',
+                   spawn_login_role('spawn_reader'));
+    execute format('alter function spawn_task_may_reassign(bigint) set search_path = %I, pg_temp',
+                   current_schema());
+    execute 'revoke execute on function spawn_task_may_reassign(bigint) from public';
+    execute format('grant execute on function spawn_task_may_reassign(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
 end
 $$;
 

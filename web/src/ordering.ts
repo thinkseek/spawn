@@ -9,7 +9,7 @@
  * four sections: in flight, landed or accepted, sent back, cancelled; the
  * retries of one objective are one group, its latest attempt the row. */
 
-import type { AgentLivenessState, FleetAgent } from "./fleet";
+import type { FleetAgent } from "./fleet";
 import type { Locale } from "./i18n.ts";
 import type { Mission, MissionTask, Missions, TaskState } from "./missions";
 import type { ScorecardScope } from "./scorecard";
@@ -654,7 +654,7 @@ export function orderScopes<T extends Pick<ScorecardScope, "scope" | "mission" |
 }
 
 // ---------------------------------------------------------------------------
-// Execution liveness & snapshot freshness (#63)
+// Snapshot freshness (#63)
 
 export type SnapshotFreshnessLevel = "fresh" | "aging" | "frozen";
 
@@ -662,18 +662,7 @@ export const LIVENESS_THRESHOLDS = {
   snapshotStaleMs: 3 * 60_000,
   snapshotFrozenMs: 10 * 60_000,
   nodeHeartbeatDriftMs: 3 * 60_000,
-  agentQuietMs: 5 * 60_000,
-  agentStalledMs: 15 * 60_000,
 } as const;
-
-export interface AgentLivenessView {
-  state: AgentLivenessState;
-  label: string;
-  tone: "success" | "info" | "warning" | "muted";
-  pulse: boolean;
-  lastEventAtMs: number | null;
-  silenceMs: number | null;
-}
 
 export interface SnapshotFreshnessView {
   level: SnapshotFreshnessLevel;
@@ -682,77 +671,11 @@ export interface SnapshotFreshnessView {
   driftMs: number | null;
 }
 
-const AGENT_LIVENESS_META: Record<
-  AgentLivenessState,
-  { label: Record<Locale, string>; tone: AgentLivenessView["tone"]; pulse: boolean }
-> = {
-  active_heartbeat: { label: { zh: "实时推进", en: "Active" }, tone: "success", pulse: true },
-  quiet_working: { label: { zh: "静默运行", en: "Quiet" }, tone: "info", pulse: false },
-  loop_stalled: { label: { zh: "疑似停滞", en: "Stalled?" }, tone: "warning", pulse: false },
-  waiting_idle: { label: { zh: "待命", en: "Idle" }, tone: "muted", pulse: false },
-  blocked: { label: { zh: "已阻塞", en: "Blocked" }, tone: "warning", pulse: false },
-  offline: { label: { zh: "已休眠", en: "Offline" }, tone: "muted", pulse: false },
-};
-
 const SNAPSHOT_LABEL: Record<SnapshotFreshnessLevel, Record<Locale, string>> = {
   frozen: { zh: "快照冻结", en: "Frozen snapshot" },
   aging: { zh: "快照偏旧", en: "Stale snapshot" },
   fresh: { zh: "实时心跳", en: "Live" },
 };
-
-/** Classify an agent's true execution liveness at `now`, using real
- * execution/turn/state timestamps and never periodic `judged_at_ms` (#63). */
-export function agentLiveness(agent: FleetAgent, now = Date.now(), locale: Locale = "zh"): AgentLivenessView {
-  const lastEventAtMs =
-    agent.last_event_at_ms ??
-    agent.activity.last_event_at_ms ??
-    agent.activity.turn_at_ms ??
-    agent.state_since_ms ??
-    agent.started_at_ms;
-  const silenceMs = agent.live
-    ? lastEventAtMs !== null
-      ? Math.max(0, now - lastEventAtMs)
-      : (agent.silence_ms ?? null)
-    : null;
-  const waitingOnOwnJob =
-    agent.live &&
-    agent.judgement?.reason === "WAITING_FOR_BACKGROUND_JOB" &&
-    agent.activity.jobs.length > 0;
-
-  let state: AgentLivenessState;
-  if (!agent.live) {
-    state = "offline";
-  } else if (agent.state === "BLOCKED") {
-    state = "blocked";
-  } else if (agent.state === "WAITING" || agent.state === "COMPLETED") {
-    state = "waiting_idle";
-  } else if (waitingOnOwnJob) {
-    state =
-      silenceMs !== null && silenceMs < LIVENESS_THRESHOLDS.agentQuietMs
-        ? "active_heartbeat"
-        : "quiet_working";
-  } else if (silenceMs !== null) {
-    if (silenceMs >= LIVENESS_THRESHOLDS.agentStalledMs) {
-      state = "loop_stalled";
-    } else if (silenceMs >= LIVENESS_THRESHOLDS.agentQuietMs) {
-      state = "quiet_working";
-    } else {
-      state = "active_heartbeat";
-    }
-  } else {
-    state = agent.liveness_state ?? "active_heartbeat";
-  }
-
-  const meta = AGENT_LIVENESS_META[state];
-  return {
-    state,
-    label: meta.label[locale],
-    tone: meta.tone,
-    pulse: meta.pulse,
-    lastEventAtMs,
-    silenceMs,
-  };
-}
 
 /** Classify fleet/missions snapshot freshness at `now`, flagging stale/frozen
  * control planes when `generated_at_ms` ages or trails live node heartbeats. */

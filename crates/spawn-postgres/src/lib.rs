@@ -293,7 +293,7 @@ pub use device_tokens::{
 };
 pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanResume, HumanTask, HumanWrite, MAX_MASTER_KEY_BYTES,
-    MasterMessageMode,
+    MasterMessageMode, MoveRefusal,
 };
 pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome};
 pub use grading::RoutedTask;

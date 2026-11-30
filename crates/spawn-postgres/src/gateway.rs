@@ -185,9 +185,46 @@ pub enum HumanTask {
     /// Recorded: `{task, session_id, agent_id}` of the task and the worker
     /// that now carry the work.
     Moved(serde_json::Value),
-    /// The session holds no delivered task (or its task may not move), in
-    /// the store's words. Nothing was recorded.
-    Refused(String),
+    /// Refused, and nothing was recorded.
+    Refused(MoveRefusal),
+}
+
+/// Why a person's restart or reassign was refused ([`HumanTask::Refused`]):
+/// one of the store's two refusals, by its SQLSTATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveRefusal {
+    /// Its task cannot be moved now (SQLSTATE 55000): the session holds no
+    /// delivered task, or its task stopped being delivered or its mission
+    /// or worker closed, perhaps while the page looked.
+    NotMovable,
+    /// The idempotency key was used for another restart or reassign
+    /// (SQLSTATE 23505): the same move with a new key is taken.
+    KeyUsed,
+}
+
+impl MoveRefusal {
+    /// Its name on the wire (`POST /api/sessions/<id>/restart`'s 409
+    /// `refused`).
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::NotMovable => "not_movable",
+            Self::KeyUsed => "key_used",
+        }
+    }
+
+    /// Why, in plain words.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::NotMovable => {
+                "It cannot be restarted or reassigned now: it holds no task in progress, or its task or mission changed."
+            }
+            Self::KeyUsed => {
+                "This request was already used for another restart or reassign; send it again."
+            }
+        }
+    }
 }
 
 /// What became of a person's write from the page, an input or a key
@@ -345,8 +382,8 @@ impl PostgresStore {
     /// Restart (`restart`) or reassign (`reassign`) the delivered task of
     /// `session` as a person, through `spawn_human_task`, with `by` `human`
     /// and idempotency key `key`. Only a store connected as the `spawn_human`
-    /// login may call it. A session that holds no delivered task, or a key
-    /// already used for another move, is refused ([`HumanTask::Refused`]) and
+    /// login may call it. A session that holds no task in progress, or a key
+    /// already used for another move, is refused ([`MoveRefusal`]) and
     /// nothing is recorded.
     pub fn human_task(
         &self,
@@ -361,18 +398,15 @@ impl PostgresStore {
         );
         match answer {
             Ok(row) => Ok(HumanTask::Moved(row.get::<_, serde_json::Value>(0))),
-            Err(error)
-                if error.as_db_error().is_some_and(|db| {
-                    *db.code() == postgres::error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE
-                        || *db.code() == postgres::error::SqlState::UNIQUE_VIOLATION
-                }) =>
-            {
-                let message = error
-                    .as_db_error()
-                    .map_or_else(String::new, |db| db.message().to_string());
-                Ok(HumanTask::Refused(message))
-            }
-            Err(error) => Err(crate::backend(&error)),
+            Err(error) => match error.as_db_error().map(postgres::error::DbError::code) {
+                Some(&postgres::error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) => {
+                    Ok(HumanTask::Refused(MoveRefusal::NotMovable))
+                }
+                Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => {
+                    Ok(HumanTask::Refused(MoveRefusal::KeyUsed))
+                }
+                _ => Err(crate::backend(&error)),
+            },
         }
     }
 

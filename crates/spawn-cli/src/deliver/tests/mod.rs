@@ -95,6 +95,7 @@ pub(super) fn worker(live: bool, idle: bool) -> Facts {
         agent_id: "agent_resident_core".to_string(),
         live,
         execution_id: Some("exec_3".to_string()),
+        watched: true,
         end_cause: None,
         observation: Some(observation),
         observation_event_id: Some(9),

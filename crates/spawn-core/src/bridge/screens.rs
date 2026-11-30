@@ -1,6 +1,7 @@
 //! When a pane is captured and how its screen is recorded.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use super::active::{Active, Wanted};
 use super::pane::{Merged, merge_witness};
@@ -52,12 +53,30 @@ impl Bridge {
         if terminals.is_empty() {
             return Some(HashMap::new());
         }
-        match self.terminals.runners(&terminals) {
-            Ok(states) => Some(states.into_iter().collect()),
-            // A failing terminal server says nothing about any execution: it
-            // is asked per terminal as it is advanced, as before.
-            Err(_) => None,
+        // A failing terminal server says nothing about any execution: it is
+        // asked per terminal as it is advanced, as before, and the pass
+        // vouches for no engine.
+        if let Ok(states) = self.terminals.runners(&terminals) {
+            Some(states.into_iter().collect())
+        } else {
+            self.lookup_failed.store(true, Ordering::SeqCst);
+            None
         }
+    }
+
+    /// One terminal's runner, asked of the host. A failure marks this pass
+    /// as one that did not see every engine
+    /// ([`lookup_failed`](Self::lookup_failed)).
+    pub(super) fn ask_runner(
+        &self,
+        terminal: &TerminalName,
+        workspace: &WorkspaceId,
+    ) -> Result<Runner, TerminalError> {
+        let answer = self.terminals.runner(terminal, workspace);
+        if answer.is_err() {
+            self.lookup_failed.store(true, Ordering::SeqCst);
+        }
+        answer
     }
 
     /// Whether a command of this session is claimed and unfinished: the
