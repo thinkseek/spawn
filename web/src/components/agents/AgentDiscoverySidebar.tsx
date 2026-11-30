@@ -1,6 +1,6 @@
 import { Bot, Search, SquareTerminal } from "lucide-react";
 
-import type { Roster, RosterAgent } from "../../agentRoster.ts";
+import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
   visibleAgentsForRole,
@@ -29,6 +29,8 @@ export interface AgentDiscoverySidebarProps {
   rawAgents: readonly DiscoveredTerminal[];
   /** Every agent of the log, with this host's terminal of it (agentRoster.ts). */
   roster: Roster;
+  /** How this host's terminal discovery stands (agentRoster.ts). */
+  terminalsRead: ReadState;
   /** This host's terminals no listed agent owns, as filtered. */
   visibleAgents: readonly DiscoveredTerminal[];
   discovery: AgentDiscoveryState;
@@ -38,6 +40,24 @@ export interface AgentDiscoverySidebarProps {
   onSelectTerminal: (address: string) => void;
   /** Open an agent that has no terminal on this host (its Fleet page). */
   onOpenAgent: (sessionId: string) => void;
+}
+
+/** A failed read in plain words: why, and when the list was last read
+ * (what is shown is from then), or that it never was. */
+function ReadFailure({ read, locale }: { read: Extract<ReadState, { kind: "failed" }>; locale: Locale }) {
+  return (
+    <p role="alert" className="mb-2 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
+      {read.why}
+      {" · "}
+      {read.lastReadAtMs === null
+        ? tr(locale, "还没有读到过", "never read yet")
+        : tr(
+            locale,
+            `下面是 ${relativeTime(read.lastReadAtMs, locale)} 读到的`,
+            `what is shown was read ${relativeTime(read.lastReadAtMs, locale)}`,
+          )}
+    </p>
+  );
 }
 
 const STATUS_TONE: Record<StatusTone, BadgeTone> = {
@@ -71,13 +91,18 @@ function RosterAgents({
       {roster.agents !== null && ` (${roster.agents.length})`}
     </h2>
   );
+  const failure = roster.agentsRead.kind === "failed" ? roster.agentsRead : null;
   if (roster.agents === null) {
     return (
       <section aria-label={tr(locale, "智能体", "Agents")} className="mb-3">
         {heading}
-        <p className="px-1 text-caption text-faint-foreground">
-          {tr(locale, "正在读取智能体…", "Reading the agents…")}
-        </p>
+        {failure !== null ? (
+          <ReadFailure read={failure} locale={locale} />
+        ) : (
+          <p className="px-1 text-caption text-faint-foreground">
+            {tr(locale, "正在读取智能体…", "Reading the agents…")}
+          </p>
+        )}
       </section>
     );
   }
@@ -92,6 +117,7 @@ function RosterAgents({
   return (
     <section aria-label={tr(locale, "智能体", "Agents")} className="mb-3">
       {heading}
+      {failure !== null && <ReadFailure read={failure} locale={locale} />}
       {roster.agents.length === 0 ? (
         <p className="px-1 text-caption text-faint-foreground">
           {tr(locale, "没有匹配的智能体", "No matching agents")}
@@ -182,6 +208,7 @@ export function AgentDiscoverySidebar({
   onOriginFilterChange,
   rawAgents,
   roster,
+  terminalsRead,
   visibleAgents,
   discovery,
   selectedAddress,
@@ -283,12 +310,9 @@ export function AgentDiscoverySidebar({
           </div>
         ) : (
           <>
-            {discovery.kind === "error" && (
-              <div className="mb-2 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
-                {discovery.message}
-              </div>
-            )}
-            {visibleAgents.length === 0 && rawAgents.length === 0 && roster.agents !== null ? (
+            {terminalsRead.kind === "failed" && <ReadFailure read={terminalsRead} locale={locale} />}
+            {rawAgents.length === 0 && terminalsRead.kind !== "read" ? null : visibleAgents.length === 0 &&
+              rawAgents.length === 0 ? (
               <p className="px-1 text-caption text-faint-foreground">
                 {tr(
                   locale,

@@ -91,8 +91,7 @@ import {
   postGlobalAgentQueueReorder,
   postGlobalAgentQueueRequeue,
 } from "../../agentRuntimeApi";
-import { agentRoster } from "../../agentRoster.ts";
-import type { FleetAgent } from "../../fleet.ts";
+import { agentRoster, terminalsReadState, type FleetRead } from "../../agentRoster.ts";
 import { relativeTime } from "../../format";
 import type { SessionRole } from "../../token.ts";
 import { pageHidden } from "../../validated";
@@ -168,20 +167,22 @@ interface AgentsConsoleViewProps {
   role: SessionRole;
   selectedAddress: string | null;
   onSelectAddress: (address: string | null) => void;
-  /** Every agent of the log (`/api/fleet`'s, null until read): the list
-   * shows them whether or not this host has terminals (agentRoster.ts). */
-  fleet?: readonly FleetAgent[] | null;
+  /** The fleet poll (`/api/fleet`): every agent of the log, its error and
+   * when it last answered. The list shows them whether or not this host has
+   * terminals (agentRoster.ts). */
+  fleet?: FleetRead;
   /** Open an agent that has no terminal on this host: its Fleet page. */
   onOpenAgent?: (sessionId: string) => void;
 }
 
 const NO_AGENT_PAGE = () => undefined;
+const NO_FLEET: FleetRead = { agents: null, error: null, checkedAt: null };
 
 export function AgentsConsoleView({
   role,
   selectedAddress,
   onSelectAddress,
-  fleet = null,
+  fleet = NO_FLEET,
   onOpenAgent = NO_AGENT_PAGE,
 }: AgentsConsoleViewProps) {
   const [includeAll, setIncludeAll] = useState(false);
@@ -506,10 +507,21 @@ export function AgentsConsoleView({
 
   // The log's agents first, each with this host's terminal of it; the list
   // of terminals below holds the rest of this host's terminals.
+  const { agents: fleetAgents, error: fleetError, checkedAt: fleetCheckedAt } = fleet;
   const roster = useMemo(
-    () => agentRoster(fleet, visibleAgentsForRole(rawAgents, role), includeAll, query),
-    [fleet, rawAgents, role, includeAll, query],
+    () =>
+      agentRoster(
+        { agents: fleetAgents, error: fleetError, checkedAt: fleetCheckedAt },
+        visibleAgentsForRole(rawAgents, role),
+        includeAll,
+        locale,
+        query,
+      ),
+    [fleetAgents, fleetError, fleetCheckedAt, rawAgents, role, includeAll, locale, query],
   );
+  const terminalsRead = terminalsReadState(discovery, locale);
+  // Only a discovery that answered may say this host has no terminals.
+  const noTerminalsHere = terminalsRead.kind === "read" && rawAgents.length === 0;
 
   const visibleAgents = useMemo(() => {
     return roster.terminals.filter((agent) => {
@@ -1918,6 +1930,7 @@ export function AgentsConsoleView({
           onOriginFilterChange={setOriginFilter}
           rawAgents={rawAgents}
           roster={roster}
+          terminalsRead={terminalsRead}
           visibleAgents={visibleAgents}
           discovery={discovery}
           selectedAddress={selectedAddress}
@@ -1957,12 +1970,12 @@ export function AgentsConsoleView({
               <EmptyState
                 icon={<SquareTerminal size={20} />}
                 title={
-                  rawAgents.length === 0 && roster.agents !== null
+                  noTerminalsHere
                     ? tr(locale, "这台主机上没有终端", "No terminals on this host")
                     : tr(locale, "选择一个终端", "Pick a terminal")
                 }
                 hint={
-                  rawAgents.length === 0 && roster.agents !== null
+                  noTerminalsHere
                     ? tr(
                         locale,
                         "左侧的智能体和状态来自工厂主机写进数据库的记录；点一个打开它的详情。屏幕和输入只在工厂主机上可用。",

@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 
 import type { TuiAction, TuiSnapshot } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
+import type { FleetRead } from "../src/agentRoster.ts";
 import type { FleetAgent } from "../src/fleet.ts";
 
 // ---------------------------------------------------------------------------
@@ -671,6 +672,11 @@ function terminalHost(addresses: readonly string[]) {
     gone: new Set<string>(),
     /** Terminals whose screen answers 503 for now: there, but not readable. */
     unreadable: new Set<string>(),
+    /** While set, the terminal discovery (`/api/agents`) answers this
+     * status, with a server's raw words. */
+    discoveryFails: null as number | null,
+    /** What the discovery lists when set; else every terminal, live. */
+    listed: null as unknown[] | null,
     guard: (address: string) => guardOfTurn(turns.get(address) ?? 0),
     guardAfter: guardOfTurn,
     conflicts: () => [...host.actions, ...host.deliveries].filter((sent) => sent.status === 409).length,
@@ -697,7 +703,11 @@ function terminalHost(addresses: readonly string[]) {
     async fetch(url: string, init: RequestInit = {}) {
       const { pathname } = new URL(url, "http://console.test");
       if (pathname === "/api/agents") {
-        return answer(200, { agents: addresses.map(discoveredTerminal), count: addresses.length });
+        if (host.discoveryFails !== null) {
+          return answer(host.discoveryFails, { error: "herdr-core: connection refused (os error 111)" });
+        }
+        const agents = host.listed ?? addresses.map(discoveredTerminal);
+        return answer(200, { agents, count: agents.length });
       }
       const [, address, endpoint, rest = ""] =
         /^\/api\/agents\/([^/]+)\/([a-z]+)((?:\/[a-z0-9]+)*)$/.exec(pathname) ?? [];
@@ -895,7 +905,7 @@ interface MountedConsole {
 /** What the page hands the console besides its terminal host: the log's
  * agents (`/api/fleet`), and where an agent with no terminal here opens. */
 interface ConsoleContext {
-  fleet?: readonly FleetAgent[] | null;
+  fleet?: FleetRead;
   onOpenAgent?: (sessionId: string) => void;
 }
 
@@ -2452,7 +2462,10 @@ test("a control plane with no terminals of its own lists every agent of the log,
   // GCP's `/api/agents`: no terminal on this host, with or without `?all=true`.
   const host = terminalHost([]);
   const opened: string[] = [];
-  const view = await mountConsole(host, null, { fleet, onOpenAgent: (session) => opened.push(session) });
+  const view = await mountConsole(host, null, {
+    fleet: { agents: fleet, error: null, checkedAt: Date.now() },
+    onOpenAgent: (session) => opened.push(session),
+  });
   const rows = () =>
     view.container
       .find("the agents list", (element) => element.nodeName === "SECTION" && element.getAttribute("aria-label") === "智能体")
@@ -2483,5 +2496,59 @@ test("a control plane with no terminals of its own lists every agent of the log,
   // An agent with no terminal here opens its Fleet page.
   await view.click(rows()[0]);
   assert.deepEqual(opened, ["session_supervisor"]);
+  await view.unmount();
+});
+
+test("a failed discovery reads as a failure with its reason and age, never as a host with no terminals", async () => {
+  // PR #353 review: a discovery answered 503 rendered "No terminals on this host".
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const host = terminalHost([]);
+  host.discoveryFails = 503;
+  const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  const text = view.container.textContent;
+  assert.match(text, /这台主机的终端服务没有响应 · 还没有读到过/);
+  assert.doesNotMatch(text, /没有终端/, "no empty host");
+  assert.doesNotMatch(text, /connection refused/, "never the server's words");
+  await view.unmount();
+});
+
+test("a failed fleet read says so and how old the list is, never 'reading' forever", async () => {
+  const host = terminalHost([]);
+  const never = await mountConsole(host, null, {
+    fleet: { agents: null, error: "HTTP 500: relation spawn_x does not exist", checkedAt: null },
+  });
+  assert.match(never.container.textContent, /读不到服务器上的智能体记录 · 还没有读到过/);
+  assert.doesNotMatch(never.container.textContent, /正在读取智能体/);
+  assert.doesNotMatch(never.container.textContent, /relation spawn_x/);
+  await never.unmount();
+
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const stale = await mountConsole(terminalHost([]), null, {
+    fleet: { agents: fleet, error: "HTTP 502", checkedAt: Date.now() - 5 * 60_000 },
+  });
+  assert.match(stale.container.textContent, /读不到服务器上的智能体记录 · 下面是 .+ 读到的/);
+  assert.match(stale.container.textContent, /agent_supervisor/, "the last list stays, marked old");
+  await stale.unmount();
+});
+
+test("with 含已退出 on, a session's earlier terminal is listed beside the one its row opens", async () => {
+  // PR #353 review: an exited terminal and its live successor of one
+  // session; both addresses were dropped from the terminal list.
+  const fleet = [fleetAgent("session_worker_docs_590", { kind: "working", since_ms: Date.now() - 60_000 })];
+  const host = terminalHost([]);
+  const owned = (address: string, live: boolean) => ({
+    ...discoveredTerminal(address),
+    origin: { kind: "spawn_managed", owner_session: "session_worker_docs_590", terminal_name: `spawn-${address}`, workspace: "/repo" },
+    state: live ? { state: "live", pid: 4242 } : { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  host.listed = [owned("earlier-t1", false), owned("current-t9", true)];
+  const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  await view.click(view.button("含已退出"));
+  const terminals = view.container.find(
+    "the terminal list",
+    (element) => element.nodeName === "UL" && /earlier-t1/.test(element.textContent),
+  );
+  assert.match(terminals.textContent, /earlier-t1/);
+  assert.doesNotMatch(terminals.textContent, /current-t9/, "the live one is the row's");
   await view.unmount();
 });
