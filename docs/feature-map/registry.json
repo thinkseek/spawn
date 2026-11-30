@@ -2745,7 +2745,7 @@
       "title": "Fleet Scorecard, Core Lines & Cost Accounting",
       "kind": "capability",
       "parent": "domain-observability-ops",
-      "summary": "Eight-dimension fleet scorecard, token pricing and session/archive cost accounting, and Core-lines health & trend sampling.",
+      "summary": "Eight-dimension fleet scorecard, token pricing and session/archive cost accounting, Core-lines health & trend sampling, and the Always-On Go/No-Go gate harness (scripts/always-on).",
       "files": [
         "crates/spawn-cli/src/core_lines_sample.rs",
         "crates/spawn-cli/src/cost.rs",
@@ -2772,7 +2772,7 @@
         "crates/spawn-postgres/src/scorecard.rs",
         "crates/spawn-postgres/tests/cost.rs",
         "crates/spawn-postgres/tests/scorecard.rs",
-        "docs/always-on-benchmark.md",
+        "docs/always-on-gates.md",
         "docs/design.md",
         "rsi/backlog/017.json",
         "rsi/backlog/041.json",
@@ -2823,7 +2823,16 @@
         "rsi/scenarios/nightly/168.sh",
         "rsi/scenarios/nightly/181.sh",
         "rsi/scenarios/nightly/207.sh",
-        "scripts/bench-always-on.sh"
+        "scripts/always-on/control_plane.sh",
+        "scripts/always-on/cross_node.sh",
+        "scripts/always-on/d6.sh",
+        "scripts/always-on/lib.sh",
+        "scripts/always-on/pgprobe.py",
+        "scripts/always-on/provenance.sh",
+        "scripts/always-on/run.sh",
+        "scripts/always-on/score.py",
+        "scripts/always-on/selftest.py",
+        "scripts/always-on/thresholds.json"
       ],
       "relations": [
         {

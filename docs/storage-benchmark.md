@@ -2,7 +2,10 @@
 
 For a large, real-agent fleet case, see **Agent cluster golden benchmark** below.
 That case deliberately uses the live event log and starts model-backed agents;
-the single-process benchmark below is the isolated microbenchmark.
+the single-process benchmark below is the isolated microbenchmark. The
+Always-On gates ([always-on-gates.md](always-on-gates.md)) run its D6 mode at
+8 and 16 branches with landings and crash drills, and judge it against fixed
+thresholds.
 
 Spawn's storage benchmark is an end-to-end exercise of the host adapters, not a
 synthetic disk-speed test. It creates an isolated repository and workspace, then
