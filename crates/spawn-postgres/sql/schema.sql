@@ -2548,8 +2548,8 @@ create index if not exists mission_tasks_agent on mission_tasks (agent_id, id);
 -- this revision is its latest (spawn_coord_valid_digests): this one's, and
 -- those of the revisions it only extends with shared leases (an automatic
 -- extension answers no drift); a substantive revision starts it again. An
--- empty one (a row an older binary folded) holds its own digest only
--- (spawn_coord_held_digests).
+-- empty one (a row an older binary folded) holds what that rule gives it,
+-- walked back through such rows (spawn_coord_held_digests).
 create table if not exists coord_contracts (
     task     bigint  not null,
     revision integer not null check (revision >= 1),
@@ -2633,53 +2633,59 @@ returns boolean language sql immutable as $$
 $$;
 revoke execute on function spawn_coord_shared_extension(jsonb, jsonb) from public;
 
--- The digests a revision whose digest is `p_digest` holds, from its
--- `valid_digests`: an empty array, a row an older binary's fold wrote
--- before the column was filled, holds this revision's digest only.
-create or replace function spawn_coord_held_digests(p_valid text[], p_digest text)
-returns text[] language sql immutable as $$
-    select case when cardinality(p_valid) > 0 then p_valid else array[p_digest] end
-$$;
-revoke execute on function spawn_coord_held_digests(text[], text) from public;
-
 -- `valid_digests` of revision `p_revision` of task `p_task`'s contract
 -- (digest `p_digest`, JSON `p_contract`), as spawn_control_apply folds it:
--- the previous revision's with this digest appended when this revision
--- only extends it with shared leases (spawn_coord_shared_extension), else
--- this digest alone. A drift written under any of them stays the task's
--- until it is answered (a merge, a note, a substantive revision, the
--- task's close); spawn_task_drifted takes any of them.
+-- the digests the previous revision holds with this digest appended when
+-- this revision only extends it with shared leases
+-- (spawn_coord_shared_extension), else this digest alone. A previous
+-- revision an older binary folded with an empty `valid_digests` holds what
+-- this rule gives it, so the walk goes back through such rows to the last
+-- filled one (or a substantive revision): the rule is the same whether a
+-- row was folded now, before, or not filled at all. A drift written under
+-- any of them stays the task's until it is answered (a merge, a note, a
+-- substantive revision, the task's close); spawn_task_drifted takes any of
+-- them.
 create or replace function spawn_coord_valid_digests(p_task bigint, p_revision integer,
                                                      p_digest text, p_contract jsonb)
 returns text[] language sql stable as $$
-    select coalesce(
-        (select spawn_coord_held_digests(p.valid_digests, p.digest) || p_digest
-           from coord_contracts p
-          where p.task = p_task and p.revision = p_revision - 1
-            and spawn_coord_shared_extension(p.contract, p_contract) is true),
-        array[p_digest])
+    with recursive back (revision, digest, contract, valid, later) as (
+        select p_revision, p_digest, p_contract, array[]::text[], array[]::text[]
+        union all
+        select p.revision, p.digest, p.contract, p.valid_digests, b.digest || b.later
+          from back b
+          join coord_contracts p on p.task = p_task and p.revision = b.revision - 1
+         where cardinality(b.valid) = 0
+           and spawn_coord_shared_extension(p.contract, b.contract) is true)
+    select case when cardinality(b.valid) > 0 then b.valid else array[b.digest] end || b.later
+      from back b order by b.revision limit 1
 $$;
 revoke execute on function spawn_coord_valid_digests(bigint, integer, text, jsonb) from public;
 
--- Rows from before `valid_digests`, filled in revision order with what
--- spawn_control_apply writes for a new row (a refold writes the same);
--- a row already filled is left alone, and with none to fill (every connect
--- after the first) the chain is not walked at all.
-with recursive chain (task, revision, valid) as (
-    select c.task, c.revision, array[c.digest] from coord_contracts c
-     where c.revision = 1
-       and exists (select 1 from coord_contracts e where cardinality(e.valid_digests) = 0)
-    union all
-    select n.task, n.revision,
-           case when spawn_coord_shared_extension(p.contract, n.contract) is true
-                then ch.valid || n.digest else array[n.digest] end
-      from chain ch
-      join coord_contracts p on p.task = ch.task and p.revision = ch.revision
-      join coord_contracts n on n.task = ch.task and n.revision = ch.revision + 1)
-update coord_contracts c set valid_digests = ch.valid
-  from chain ch
- where c.task = ch.task and c.revision = ch.revision and cardinality(c.valid_digests) = 0;
-update coord_contracts set valid_digests = array[digest] where cardinality(valid_digests) = 0;
+-- The digests a drift of task `p_task` may name while revision
+-- `p_revision` is its latest: its `valid_digests`, or, for a row an older
+-- binary folded with none, what the fold's rule gives it
+-- (spawn_coord_valid_digests). Every reader of the column reads it here.
+create or replace function spawn_coord_held_digests(p_task bigint, p_revision integer)
+returns text[] language sql stable as $$
+    select case when cardinality(c.valid_digests) > 0 then c.valid_digests
+                else spawn_coord_valid_digests(c.task, c.revision, c.digest, c.contract) end
+      from coord_contracts c where c.task = p_task and c.revision = p_revision
+$$;
+revoke execute on function spawn_coord_held_digests(bigint, integer) from public;
+
+-- Rows an older binary folded with no `valid_digests`, and every later
+-- revision of their tasks (an older fold took those from the empty row, so
+-- the digests before it are missing there too), filled again by the fold's
+-- own rule (spawn_coord_valid_digests): one statement, so each walks back
+-- through the emptied rows to the last one filled. A refold writes the
+-- same. With no empty row (every connect after the first) nothing changes.
+update coord_contracts c set valid_digests = array[]::text[]
+  from (select x.task, min(x.revision) as revision from coord_contracts x
+         where cardinality(x.valid_digests) = 0 group by x.task) e
+ where c.task = e.task and c.revision > e.revision and cardinality(c.valid_digests) > 0;
+update coord_contracts c
+   set valid_digests = spawn_coord_valid_digests(c.task, c.revision, c.digest, c.contract)
+ where cardinality(c.valid_digests) = 0;
 
 -- Whether lease (`p_kind`, `p_root`) covers `p_path`: the file itself, or
 -- the directory or anything below it, component by component (`src/a`
@@ -6485,7 +6491,7 @@ declare
     v_task bigint;
     v_lock_mission bigint;
     v_digest text;
-    v_valid text[];
+    v_revision integer;
     v_cause jsonb := p_record -> 'cause';
     v_event bigint;
     v_caused jsonb;
@@ -6514,10 +6520,10 @@ begin
     -- The latest revision, or one it only extends with shared leases: an
     -- automatic extension written while the integrator judged answers no
     -- drift (coord_contracts.valid_digests).
-    select c.digest, c.valid_digests into v_digest, v_valid from coord_contracts c
+    select c.digest, c.revision into v_digest, v_revision from coord_contracts c
      where c.task = v_task order by c.revision desc limit 1;
     if v_digest is null
-       or (p_record ->> 'contract' = any(spawn_coord_held_digests(v_valid, v_digest))) is not true then
+       or (p_record ->> 'contract' = any(spawn_coord_held_digests(v_task, v_revision))) is not true then
         raise exception 'task %''s drift names contract %, not its latest (%) nor one the latest only extends with shared leases',
             v_task, p_record ->> 'contract', coalesce(v_digest, 'none') using errcode = '22023';
     end if;

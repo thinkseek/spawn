@@ -9,7 +9,7 @@
 //! canonical bytes), so the same claim with the same evidence in two
 //! packets is one fact. Which of a mission's facts a bundle names, and in
 //! what order they are kept under its cap, is the CLI's
-//! (`coord_cli::bundle::ranked_facts`).
+//! (`coord_cli::bundle::fold`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

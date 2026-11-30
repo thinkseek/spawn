@@ -95,10 +95,8 @@ pub(crate) fn plan(
     let input = &file.input;
     let protected = input.protected_bytes(&file.dir)?;
     let mission_source = store
-        .bundle_inputs(mission, 0)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("no mission {mission}"))?
-        .source;
+        .mission_source(mission)
+        .map_err(|error| error.to_string())?;
     let source = match (&input.source, prior, mission_source) {
         (Some(source), _, _) => source.clone(),
         (None, Some(prior), _) => prior.source.clone(),

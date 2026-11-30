@@ -14,6 +14,12 @@
 //! and the probe writes nothing into the store; and a holder a pending
 //! replan already asks about is not drifted again by the same sibling's
 //! next checkpoint.
+//!
+//! On a real PostgreSQL (`SPAWN_TEST_DATABASE_URL`), the judgement reads a
+//! task's facts from the bundle folded for it: a landing that changes a
+//! file only a fact its bundle leaves out cites (no room is left for facts
+//! once other tasks' leases fill it) asks nothing, while the fact is still
+//! the mission's best ranked.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -27,8 +33,10 @@ use spawn_core::id::CommitId;
 use spawn_host::CasMerkleStore;
 use spawn_postgres::PendingDrift;
 
+use super::landing::action;
 use super::sibling::{replans_asked, to_record};
 use super::{Measured, may_conflict};
+use crate::coord_cli::bundle_tests::{Mission, SOURCE, leases};
 use crate::deliver::D6Tree;
 
 /// A scratch directory of its own, removed when dropped.
@@ -245,6 +253,55 @@ fn a_landing_that_changes_only_a_cited_file_asks_a_refresh() {
             stale: spawn_core::coord::NonEmpty::new([fact].into_iter().collect()).expect("a fact"),
         })
     );
+}
+
+#[test]
+fn a_landing_asks_a_refresh_only_for_facts_the_tasks_bundle_names() {
+    let case = Case::new("bundled");
+    let mission = Mission::new("drift_bundled");
+    let target = mission.task("target");
+    mission.contract(target, [lease("src/task.rs", LeaseMode::Exclusive)]);
+    let cited = spawn_core::coord::Fact {
+        claim: spawn_core::coord::Text::new("Read from docs/cited.md.").expect("a claim"),
+        evidence: spawn_core::coord::Evidence::Blob {
+            path: RepoPath::new("docs/cited.md").expect("a path"),
+            blob: Sha256::of(b"cited 1\n"),
+        },
+    };
+    let digest = spawn_core::coord::Canonical::digest(&cited).expect("a digest");
+    mission.reporter("reporter", std::slice::from_ref(&cited), true);
+    // Main changes only the cited file; the target has no checkpoint, so it
+    // touched nothing and nothing is probed.
+    let delta = paths(&["docs/cited.md"]);
+    let main = D6Tree::of_root(&case.cas, case.base.clone());
+    let judge = |mission: &Mission| {
+        let targets = mission
+            .store
+            .drift_targets(Some(SOURCE), None)
+            .expect("the targets");
+        let target = targets
+            .iter()
+            .find(|candidate| candidate.task == target)
+            .expect("the target");
+        action(&mission.store, &case.cas, target, &delta, &main).expect("judged")
+    };
+    assert_eq!(mission.fold(target).facts.len(), 1);
+    assert_eq!(
+        judge(&mission),
+        Some(DriftAction::RefreshFacts {
+            stale: spawn_core::coord::NonEmpty::new([digest].into_iter().collect())
+                .expect("a fact"),
+        })
+    );
+    // Other tasks now hold enough leases to fill the bundle: the fact, the
+    // mission's only one and so its best ranked, is left out of it, and the
+    // same move asks nothing.
+    mission.holder("older", leases("a", 900));
+    mission.holder("newer", leases("b", 900));
+    let folded = mission.fold(target);
+    assert!(folded.facts.is_empty());
+    assert_eq!(folded.omitted.facts, 1);
+    assert_eq!(judge(&mission), None);
 }
 
 /// The drift a sibling's checkpoint `event` writes for `holder`.
