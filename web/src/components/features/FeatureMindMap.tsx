@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type { FeatureLocale, FeatureMission, RelationKind } from "../../features";
 import {
@@ -69,6 +69,33 @@ export interface FeatureMindMapProps {
 const MIN_ZOOM = 0.28;
 const MAX_ZOOM = 1.9;
 
+interface ViewportTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+interface PanGesture {
+  pointerId: number;
+  originClientX: number;
+  originClientY: number;
+  currentClientX: number;
+  currentClientY: number;
+  startX: number;
+  startY: number;
+  frame: number | null;
+}
+
+const INITIAL_VIEWPORT_TRANSFORM: ViewportTransform = { x: 24, y: 24, scale: 1 };
+
+function transformCss({ x, y, scale }: ViewportTransform): string {
+  return `translate3d(${x}px, ${y}px, 0) scale(${scale})`;
+}
+
+function backgroundPosition({ x, y }: ViewportTransform): string {
+  return `${x % 20}px ${y % 20}px`;
+}
+
 /** Interactive Mind-Map canvas with drag pan, wheel/button zoom, expand/collapse
  * branches, live search with ancestor auto-expansion, and curved directed
  * typed-relation overlay edges. */
@@ -87,24 +114,36 @@ export function FeatureMindMap({
 }: FeatureMindMapProps) {
   const { locale } = useLocale();
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const worldRef = useRef<HTMLDivElement | null>(null);
+  const zoomLabelRef = useRef<HTMLSpanElement | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => defaultExpandedIds(tree));
   const [searchQuery, setSearchQuery] = useState("");
   const [activeRelations, setActiveRelations] = useState<Set<RelationKind>>(
     () => new Set<RelationKind>(RELATION_KINDS),
   );
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [transform, setTransform] = useState<{ x: number; y: number; scale: number }>({
-    x: 24,
-    y: 24,
-    scale: 1,
-  });
+  const transformRef = useRef<ViewportTransform>({ ...INITIAL_VIEWPORT_TRANSFORM });
+  const panGestureRef = useRef<PanGesture | null>(null);
   const [dragging, setDragging] = useState(false);
-  const dragOriginRef = useRef<{
-    clientX: number;
-    clientY: number;
-    startX: number;
-    startY: number;
-  } | null>(null);
+
+  // Pan/zoom is visual viewport state, not graph state. Updating React for every
+  // pointer event re-renders every card and SVG edge, which makes dense maps
+  // unable to keep up with the pointer. Keep the transform on the canvas layer
+  // instead; unrelated React renders restore the latest value after commit.
+  const applyViewportTransform = useCallback((next: ViewportTransform) => {
+    transformRef.current = next;
+    if (worldRef.current) worldRef.current.style.transform = transformCss(next);
+    if (viewportRef.current) {
+      viewportRef.current.style.backgroundPosition = backgroundPosition(next);
+    }
+    if (zoomLabelRef.current) {
+      zoomLabelRef.current.textContent = `${Math.round(next.scale * 100)}%`;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    applyViewportTransform(transformRef.current);
+  });
 
   const graphIdentity = mindMapGraphIdentity(mission, tree);
   const prevGraphIdentityRef = useRef<string | null>(graphIdentity);
@@ -172,8 +211,8 @@ export function FeatureMindMap({
     const scale = Math.min(1, Math.max(MIN_ZOOM, Math.min(scaleX, scaleY)));
     const x = Math.max(pad, (rect.width - width * scale) / 2);
     const y = Math.max(pad, (rect.height - height * scale) / 2);
-    setTransform({ x, y, scale });
-  }, []);
+    applyViewportTransform({ x, y, scale });
+  }, [applyViewportTransform]);
 
   const handleFitClick = useCallback(() => {
     userTransformedRef.current = false;
@@ -229,17 +268,15 @@ export function FeatureMindMap({
     const el = viewportRef.current;
     if (!pos || !el) return;
     const rect = el.getBoundingClientRect();
-    setTransform((prev) => {
-      const scale = Math.max(prev.scale, 0.85);
-      const centerX = pos.x + pos.width / 2;
-      const centerY = pos.y + pos.height / 2;
-      return {
-        scale,
-        x: rect.width / 2 - centerX * scale,
-        y: rect.height / 2 - centerY * scale,
-      };
+    const scale = Math.max(transformRef.current.scale, 0.85);
+    const centerX = pos.x + pos.width / 2;
+    const centerY = pos.y + pos.height / 2;
+    applyViewportTransform({
+      scale,
+      x: rect.width / 2 - centerX * scale,
+      y: rect.height / 2 - centerY * scale,
     });
-  }, [focusTrigger, selectedNodeId, layout.nodeMap]);
+  }, [focusTrigger, selectedNodeId, layout.nodeMap, applyViewportTransform]);
 
   const activeFocusId = hoveredNodeId ?? selectedNodeId;
 
@@ -282,23 +319,28 @@ export function FeatureMindMap({
     setFitRequest((n) => n + 1);
   }, [branchIds, fullyExpanded, tree.rootId]);
 
-  const zoomBy = useCallback((factor: number) => {
-    userTransformedRef.current = true;
-    const el = viewportRef.current;
-    setTransform((prev) => {
+  const zoomBy = useCallback(
+    (factor: number) => {
+      userTransformedRef.current = true;
+      const el = viewportRef.current;
+      const prev = transformRef.current;
       const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
-      if (!el) return { ...prev, scale: nextScale };
+      if (!el) {
+        applyViewportTransform({ ...prev, scale: nextScale });
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const cx = rect.width / 2;
       const cy = rect.height / 2;
       const ratio = nextScale / prev.scale;
-      return {
+      applyViewportTransform({
         scale: nextScale,
         x: cx - (cx - prev.x) * ratio,
         y: cy - (cy - prev.y) * ratio,
-      };
-    });
-  }, []);
+      });
+    },
+    [applyViewportTransform],
+  );
 
   // Attach a non-passive wheel listener so preventDefault reliably suppresses
   // parent scrolling while zooming the mind map.
@@ -312,59 +354,104 @@ export function FeatureMindMap({
       const pointerX = event.clientX - rect.left;
       const pointerY = event.clientY - rect.top;
       const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-      setTransform((prev) => {
-        const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
-        const ratio = nextScale / prev.scale;
-        return {
-          scale: nextScale,
-          x: pointerX - (pointerX - prev.x) * ratio,
-          y: pointerY - (pointerY - prev.y) * ratio,
-        };
+      const prev = transformRef.current;
+      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
+      const ratio = nextScale / prev.scale;
+      applyViewportTransform({
+        scale: nextScale,
+        x: pointerX - (pointerX - prev.x) * ratio,
+        y: pointerY - (pointerY - prev.y) * ratio,
       });
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [applyViewportTransform]);
 
-  const handlePointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      const target = event.target as HTMLElement;
-      if (target.closest("button, input, a, [data-mindmap-node='true']")) return;
-      event.currentTarget.setPointerCapture(event.pointerId);
-      setDragging(true);
-      dragOriginRef.current = {
-        clientX: event.clientX,
-        clientY: event.clientY,
-        startX: transform.x,
-        startY: transform.y,
-      };
+  const flushPanGesture = useCallback(() => {
+    const gesture = panGestureRef.current;
+    if (!gesture) return;
+    if (gesture.frame !== null) {
+      window.cancelAnimationFrame(gesture.frame);
+      gesture.frame = null;
+    }
+    applyViewportTransform({
+      ...transformRef.current,
+      x: gesture.startX + gesture.currentClientX - gesture.originClientX,
+      y: gesture.startY + gesture.currentClientY - gesture.originClientY,
+    });
+  }, [applyViewportTransform]);
+
+  useEffect(
+    () => () => {
+      const gesture = panGestureRef.current;
+      if (gesture && gesture.frame !== null) window.cancelAnimationFrame(gesture.frame);
     },
-    [transform.x, transform.y],
+    [],
   );
 
-  const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const origin = dragOriginRef.current;
-    if (!origin) return;
-    const dx = event.clientX - origin.clientX;
-    const dy = event.clientY - origin.clientY;
-    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-      userTransformedRef.current = true;
-    }
-    setTransform((prev) => ({
-      ...prev,
-      x: origin.startX + dx,
-      y: origin.startY + dy,
-    }));
+  const handlePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || panGestureRef.current) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("button, input, a, [data-mindmap-node='true']")) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(true);
+    panGestureRef.current = {
+      pointerId: event.pointerId,
+      originClientX: event.clientX,
+      originClientY: event.clientY,
+      currentClientX: event.clientX,
+      currentClientY: event.clientY,
+      startX: transformRef.current.x,
+      startY: transformRef.current.y,
+      frame: null,
+    };
   }, []);
 
-  const handlePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (dragOriginRef.current) {
-      dragOriginRef.current = null;
+  const handlePointerMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const gesture = panGestureRef.current;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      gesture.currentClientX = event.clientX;
+      gesture.currentClientY = event.clientY;
+      const dx = gesture.currentClientX - gesture.originClientX;
+      const dy = gesture.currentClientY - gesture.originClientY;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) userTransformedRef.current = true;
+      if (gesture.frame !== null) return;
+      gesture.frame = window.requestAnimationFrame(() => {
+        if (panGestureRef.current !== gesture) return;
+        gesture.frame = null;
+        flushPanGesture();
+      });
+    },
+    [flushPanGesture],
+  );
+
+  const handlePointerUp = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const gesture = panGestureRef.current;
+      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      gesture.currentClientX = event.clientX;
+      gesture.currentClientY = event.clientY;
+      flushPanGesture();
+      panGestureRef.current = null;
       setDragging(false);
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
+    },
+    [flushPanGesture],
+  );
+
+  const handlePointerCancel = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = panGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    // Cancel events need not carry meaningful coordinates. Freeze at the last
+    // painted frame rather than adopting a spurious (0, 0) as the final point.
+    if (gesture.frame !== null) window.cancelAnimationFrame(gesture.frame);
+    panGestureRef.current = null;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
     }
   }, []);
 
@@ -542,10 +629,11 @@ export function FeatureMindMap({
             <Minus size={13} />
           </button>
           <span
+            ref={zoomLabelRef}
             className="tnum w-11 text-center text-micro text-muted-foreground"
             title={tr(locale, "当前缩放比例", "Current zoom")}
           >
-            {Math.round(transform.scale * 100)}%
+            {Math.round(INITIAL_VIEWPORT_TRANSFORM.scale * 100)}%
           </span>
           <button
             type="button"
@@ -604,7 +692,7 @@ export function FeatureMindMap({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         className={cx(
           "relative min-w-0 flex-1 overflow-hidden select-none bg-page-canvas",
           dragging ? "cursor-grabbing" : "cursor-grab",
@@ -613,15 +701,16 @@ export function FeatureMindMap({
           backgroundImage:
             "radial-gradient(circle, var(--line) 1px, transparent 1px)",
           backgroundSize: "20px 20px",
-          backgroundPosition: `${transform.x % 20}px ${transform.y % 20}px`,
+          backgroundPosition: backgroundPosition(INITIAL_VIEWPORT_TRANSFORM),
         }}
       >
         <div
-          className="absolute top-0 left-0 origin-top-left"
+          ref={worldRef}
+          className="absolute top-0 left-0 origin-top-left will-change-transform"
           style={{
             width: layout.width,
             height: layout.height,
-            transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
+            transform: transformCss(INITIAL_VIEWPORT_TRANSFORM),
           }}
         >
           {/* SVG Layer: Hierarchy curves + Typed relation arcs */}
