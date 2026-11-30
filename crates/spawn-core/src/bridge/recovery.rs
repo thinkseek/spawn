@@ -8,7 +8,8 @@ use super::state::Bridge;
 use super::steps_state::mount_released_key;
 use super::view::SessionView;
 use crate::event::{
-    ArtifactRef, CheckpointReason, CommandStep, EventKind, GlobalPosition, NewEvent, Source,
+    ArtifactRef, CheckpointReason, CommandStep, EventKind, EventRecord, GlobalPosition, NewEvent,
+    Source,
 };
 use crate::id::{AgentId, BranchName, CommitId, ExecutionId, SessionId, WorkspaceId};
 use crate::port::StoreError;
@@ -20,6 +21,20 @@ impl Bridge {
     /// With [`BridgeConfig::recover_worker_leases`](super::config::BridgeConfig::recover_worker_leases) off it takes no ownership
     /// and expires no lease.
     pub fn recover(&mut self) -> Result<(), StoreError> {
+        self.recover_beside(&mut |_| {})
+    }
+
+    /// [`Self::recover`], handing each batch of records its replay reads to
+    /// `beside`, in the log's order: a second reader of the whole log is
+    /// rebuilt from this one reading instead of a replay of its own (the
+    /// Observer's, [`crate::observe::Observer::recover_from`]). The records
+    /// the recovery itself appends after its replay (a released orphan
+    /// mount) are not handed on: that reader reads them from the log at its
+    /// next catch-up, as any later record.
+    pub fn recover_beside(
+        &mut self,
+        beside: &mut dyn FnMut(&[EventRecord]),
+    ) -> Result<(), StoreError> {
         self.validate_config()?;
         if self.config.recover_worker_leases && self.ownership.is_none() {
             let (ownership, recovered) = self
@@ -36,11 +51,21 @@ impl Bridge {
         self.cursor = GlobalPosition(0);
         self.sessions.clear();
         self.preexisting.clear();
-        self.catch_up()?;
+        self.catch_up_beside(beside)?;
         self.recover_archives();
         self.rederive_unrecorded();
         self.release_orphan_mounts()?;
         Ok(())
+    }
+
+    /// This worker's name was taken again on a new database session, as a
+    /// restart takes it (the queue's store reconnected after an outage:
+    /// spawn-postgres `PostgresStore::reconnect`). Its registration starts
+    /// with no engine check, and the engine check this Bridge recorded last
+    /// came from the old session, so its next pass records one afresh, as
+    /// the first pass after a restart does. What it folded of the log stays.
+    pub fn name_retaken(&mut self) {
+        self.engine_check_recorded = None;
     }
 
     /// A start that mounted its workspace and died before its execution was
@@ -193,10 +218,11 @@ impl Bridge {
         }
     }
 
-    /// Append the waiting commit records of every session, each on its own:
-    /// one that the log keeps refusing is warned and stays waiting, and the
-    /// other sessions go on.
-    pub(super) fn flush_unrecorded(&self, report: &mut TickReport) {
+    /// Append the waiting commit records of every session, each on its own
+    /// ([`Self::record_waiting_commits`]): one that the log keeps refusing
+    /// is warned and stays waiting, and the other sessions go on; a lost
+    /// database ends the pass.
+    pub(super) fn flush_unrecorded(&self, report: &mut TickReport) -> Result<(), StoreError> {
         let waiting: Vec<SessionId> = self
             .unrecorded_commits_lock()
             .keys()
@@ -204,11 +230,8 @@ impl Bridge {
             .cloned()
             .collect();
         for session in waiting {
-            if let Err(error) = self.record_unrecorded_commit(&session) {
-                report.warnings.push(format!(
-                    "{session}: a commit record waits, its append failed: {error}"
-                ));
-            }
+            self.record_waiting_commits(&session, report)?;
         }
+        Ok(())
     }
 }

@@ -473,9 +473,7 @@ impl PostgresStore {
     /// When the first `host.core_lines` sample carrying `key` as a number
     /// was recorded, in ms; `None` before one (`FIRST_CORE_LINES_VALUE`).
     pub fn first_core_lines_value(&self, key: &str) -> Result<Option<i64>, StoreError> {
-        Ok(self
-            .query_json_prepared(FIRST_CORE_LINES_VALUE, &[&key])?
-            .as_i64())
+        Ok(self.query_json(FIRST_CORE_LINES_VALUE, &[&key])?.as_i64())
     }
 
     /// The storage readings and the database's clock (`HOST_STORAGE_BYTES`):

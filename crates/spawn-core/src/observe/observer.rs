@@ -31,11 +31,8 @@ use super::{RECHECK_EVERY, RETRY_BASE, RETRY_MAX, SETTLE};
 use crate::event::{EventKind, EventRecord, GlobalPosition, NewEvent, SessionSeq, Source};
 use crate::id::{AgentId, SessionId, WorkspaceId};
 use crate::observation::{Ambiguity, Confidence, Observation, SemanticState, WaitReason};
-use crate::port::{EventLog, StoreError};
+use crate::port::{EventLog, READ_BATCH, StoreError};
 use crate::time::{Clock, SystemClock, Timestamp};
-
-/// Events read from the log per batch.
-const BATCH: usize = 200;
 
 /// Characters of terminal tail sent to the model and kept as evidence.
 const SCREEN_CHARS: usize = 2500;
@@ -299,9 +296,36 @@ impl Observer {
 
     /// Rebuild snapshots from the whole log.
     pub fn recover(&mut self) -> Result<(), StoreError> {
+        let log = Arc::clone(&self.log);
+        self.recover_from(|fold| {
+            let mut after = GlobalPosition(0);
+            loop {
+                let batch = log.read_global(after, READ_BATCH)?;
+                let Some(last) = batch.last() else {
+                    return Ok(());
+                };
+                after = last.position;
+                fold(&batch);
+                if batch.len() < READ_BATCH {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
+    /// Rebuild snapshots from one replay of the whole log, run by `replay`:
+    /// it reads the log from its start once, and hands each batch it reads,
+    /// in order, to the fold it is given. Another reader's replay serves
+    /// (the Bridge's recovery, [`crate::bridge::Bridge::recover_beside`]),
+    /// so a loop's start reads the log once for both, and what the Observer
+    /// holds after it is what its own replay ([`Self::recover`]) builds.
+    pub fn recover_from<T>(
+        &mut self,
+        replay: impl FnOnce(&mut dyn FnMut(&[EventRecord])) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
         self.cursor = GlobalPosition(0);
         self.sessions.clear();
-        self.catch_up()
+        replay(&mut |batch| self.fold_batch(batch))
     }
 
     /// When the loop must run [`Self::tick`] again even if the log has not
@@ -338,31 +362,36 @@ impl Observer {
 
     fn catch_up(&mut self) -> Result<(), StoreError> {
         loop {
-            let batch = self.log.read_global(self.cursor, BATCH)?;
+            let batch = self.log.read_global(self.cursor, READ_BATCH)?;
             if batch.is_empty() {
                 return Ok(());
             }
-            let seen = self.clock.now();
-            // The control stream and isolated agent ledger telemetry are not
-            // session facts for Observer classification.
-            for record in batch.iter().filter(|record| {
-                !record.event.kind.is_control()
-                    && !matches!(
-                        record.event.kind,
-                        EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
-                    )
-            }) {
-                self.sessions
-                    .entry(record.event.session_id.clone())
-                    .or_insert_with(|| Tracked::new(record.event.agent_id.clone()))
-                    .apply(record, seen);
-            }
-            if let Some(last) = batch.last() {
-                self.cursor = last.position;
-            }
-            if batch.len() < BATCH {
+            self.fold_batch(&batch);
+            if batch.len() < READ_BATCH {
                 return Ok(());
             }
+        }
+    }
+
+    /// Fold one batch of the log, read now, and move the cursor past it.
+    fn fold_batch(&mut self, batch: &[EventRecord]) {
+        let seen = self.clock.now();
+        // The control stream and isolated agent ledger telemetry are not
+        // session facts for Observer classification.
+        for record in batch.iter().filter(|record| {
+            !record.event.kind.is_control()
+                && !matches!(
+                    record.event.kind,
+                    EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
+                )
+        }) {
+            self.sessions
+                .entry(record.event.session_id.clone())
+                .or_insert_with(|| Tracked::new(record.event.agent_id.clone()))
+                .apply(record, seen);
+        }
+        if let Some(last) = batch.last() {
+            self.cursor = last.position;
         }
     }
 
@@ -374,10 +403,13 @@ impl Observer {
         let agent = tracked.agent_id.clone();
         let seq = tracked.snapshot.evidence_seq;
 
+        // A context that could not be read ends the tick here, before any
+        // judgement: the session stays due, and is judged with its context
+        // at a later tick.
         let classified = match rules(&input) {
             RulesVerdict::Certain { state } => Self::certain(state, &input, seq),
             RulesVerdict::Ambiguous { ambiguity, guess } => {
-                self.ambiguous(tracked, session, input, ambiguity, guess, seq)
+                self.ambiguous(tracked, session, input, ambiguity, guess, seq)?
             }
         };
         let Classified {
@@ -449,7 +481,8 @@ impl Observer {
     /// An ambiguous case: attach the context and ask the model, unless it
     /// was already asked about exactly this evidence. Then its answer stands
     /// for the facts through `seq`, as it was given: same state, reason,
-    /// attention and evidence, with no new call.
+    /// attention and evidence, with no new call. A context the store could
+    /// not give is the error: the model is not asked without it.
     fn ambiguous(
         &self,
         tracked: &Tracked,
@@ -458,14 +491,14 @@ impl Observer {
         ambiguity: Ambiguity,
         guess: SemanticState,
         seq: SessionSeq,
-    ) -> Classified {
+    ) -> Result<Classified, StoreError> {
         input.ambiguity = Some(ambiguity);
         attach_context(
             &mut input,
             self.context.as_deref(),
             session,
             tracked.snapshot.transcript(),
-        );
+        )?;
         let fingerprint = fingerprint_of(&input, tracked.snapshot.progress_seq);
         if tracked.failures == 0 && tracked.asked.as_deref() == Some(fingerprint.as_str()) {
             let standing = tracked
@@ -477,12 +510,12 @@ impl Observer {
                 observation.based_on_seq = seq;
                 // No model was called for this one.
                 observation.latency_ms = None;
-                return Classified {
+                return Ok(Classified {
                     observation,
                     asked: tracked.asked.clone(),
                     answered: false,
                     failures: 0,
-                };
+                });
             }
         }
         let (mut observation, failed) = self.ask_model(&input, ambiguity, guess, seq);
@@ -492,20 +525,20 @@ impl Observer {
             observation.attention_reason = Some("human_question".to_string());
         }
         if failed {
-            Classified {
+            Ok(Classified {
                 observation,
                 asked: tracked.asked.clone(),
                 answered: false,
                 failures: tracked.failures.saturating_add(1),
-            }
+            })
         } else {
             observation.fingerprint = Some(fingerprint.clone());
-            Classified {
+            Ok(Classified {
                 observation,
                 asked: Some(fingerprint),
                 answered: true,
                 failures: 0,
-            }
+            })
         }
     }
 
@@ -608,13 +641,26 @@ impl Observer {
     }
 }
 
+/// What a session shows the model judge beyond the log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    /// Tail of the session's terminal, if one runs.
+    pub screen_tail: Option<String>,
+    /// The latest task typed into the session.
+    pub task: Option<String>,
+}
+
 /// Context the model judge needs and the log does not hold.
 pub trait ObservationContext: Send + Sync {
-    /// Tail of the session's terminal, if one runs.
-    fn screen_tail(&self, session: &SessionId) -> Option<String>;
-
-    /// The latest task typed into the session.
-    fn task(&self, session: &SessionId) -> Option<String>;
+    /// The session's terminal tail and its latest task, read together: a
+    /// judged session costs the store one read, however far away it is. A
+    /// read that failed is an error, never an empty context: the judge
+    /// would be asked about a session it is not shown.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when the session's latest could not be read.
+    fn shown(&self, session: &SessionId) -> Result<Shown, StoreError>;
 
     /// The model's latest reply: the text it wrote since the last prompt,
     /// read from its transcript at `transcript` in `workspace`
@@ -634,25 +680,25 @@ pub trait ObservationContext: Send + Sync {
 
 /// Fill in what the context knows about `session`: the terminal tail and the
 /// task, truncated, and whether the session never ends. Without a context
-/// they stay empty.
+/// they stay empty; a context that could not be read is the error.
 fn attach_context(
     input: &mut JudgeInput,
     context: Option<&dyn ObservationContext>,
     session: &SessionId,
     transcript: Option<(&WorkspaceId, &str)>,
-) {
+) -> Result<(), StoreError> {
     let Some(context) = context else {
         input.perpetual = false;
-        return;
+        return Ok(());
     };
-    input.screen_tail = context
-        .screen_tail(session)
+    let shown = context.shown(session)?;
+    input.screen_tail = shown
+        .screen_tail
         .map(|text| tail_chars(text.trim_end(), SCREEN_CHARS));
-    input.task = context
-        .task(session)
-        .map(|text| head_chars(&text, TASK_CHARS));
+    input.task = shown.task.map(|text| head_chars(&text, TASK_CHARS));
     input.reply = transcript.and_then(|(workspace, path)| context.reply(workspace, path));
     input.perpetual = context.perpetual(session);
+    Ok(())
 }
 
 /// The question for a person in the model's latest reply, without the tag:

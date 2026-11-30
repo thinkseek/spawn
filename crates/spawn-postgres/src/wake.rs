@@ -106,7 +106,7 @@ impl PostgresStore {
     /// Authoritative committed event frontier (`WATERMARK`), typed as
     /// [`CommittedWatermark`].
     pub fn committed_watermark(&self) -> Result<CommittedWatermark, StoreError> {
-        let row = self.query_one_watermark_prepared(WATERMARK, &[])?;
+        let row = self.query_one_watermark(WATERMARK, &[])?;
         let xid: String = row.get("xid");
         let commit_xid = parse_commit_xid(&xid)?;
         Ok(CommittedWatermark::new(commit_xid, row.get("id")))
@@ -121,7 +121,7 @@ impl PostgresStore {
     /// The time the earliest unfinished command may be claimed
     /// (`NEXT_LEASE`): `None` when no command is unfinished.
     pub fn next_lease_ms(&self) -> Result<Option<i64>, StoreError> {
-        Ok(self.query_one_prepared(NEXT_LEASE, &[])?.get(0))
+        Ok(self.query_one(NEXT_LEASE, &[])?.get(0))
     }
 
     /// Listen for this database's event notifications on a connection of
@@ -160,8 +160,9 @@ impl PostgresStore {
         // `spawn serve`'s single shared hub in `ServePools` therefore holds 1 pooled
         // events connection + 1 private connection, staying within the default
         // `SPAWN_SERVE_EVENTS_POOL=2` budget solely because there is a single hub.
-        let config = crate::passfile::config(self.url.expose_secret(), self.passfile.as_deref())
-            .map_err(|error| crate::passfile_store_error(&error))?;
+        let config =
+            crate::passfile::config(self.url.expose_secret(), self.options.passfile.as_deref())
+                .map_err(|error| crate::passfile_store_error(&error))?;
         let mut client = config.connect(NoTls).map_err(|error| backend(&error))?;
         client
             .batch_execute(&format!("listen {channel}"))

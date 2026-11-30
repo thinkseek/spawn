@@ -16,8 +16,10 @@
 //! - `spawn_human`: `SECURITY DEFINER` human-gateway entrypoints (`spawn_human_*`).
 //! - `spawn_node_gateway`: verify-then-commit node gateway RPCs (`spawn_node_gw_*`).
 //!
-//! Read helpers run single SQL statements (or prepared index-backed reads) and
-//! map PostgreSQL errors into [`StoreError`]: privilege / exclusion checks map
+//! Read helpers run single SQL statements, each prepared once per session and
+//! reused (a database across a network pays a round trip for every statement
+//! parsed afresh), and map PostgreSQL errors into [`StoreError`]: privilege /
+//! exclusion checks map
 //! to [`StoreError::Rejected`], transient disconnects or shutdowns map to
 //! [`StoreError::Unreachable`], corrupt domain values map to
 //! [`StoreError::Corrupt`], and unexpected SQL errors map to
@@ -318,7 +320,8 @@ pub use remote_jobs::{
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
 pub use sessions::{
-    ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionState, TimelineEntry,
+    ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
+    TimelineEntry,
 };
 pub use wake::{CommittedWatermark, Listener};
 
@@ -537,21 +540,26 @@ pub struct ConnectOptions {
 /// PostgreSQL store.
 pub struct PostgresStore {
     client: Arc<Mutex<Client>>,
-    /// Workers owned on this session. PostgreSQL advisory locks are
-    /// re-entrant on one session, so this set still refuses a second Bridge.
-    workers: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Bridge workers owned on this session, with the shard each serves.
+    /// PostgreSQL advisory locks are re-entrant on one session, so this map
+    /// still refuses a second Bridge; [`Self::reconnect`] takes their locks
+    /// again on a new session. Read and changed only under the session lock
+    /// (`client`), with the locks it names taken or let go in the same
+    /// stretch.
+    workers: Arc<Mutex<std::collections::HashMap<String, spawn_core::port::BridgeShard>>>,
     /// The password in the URL this store connected with: the owner's, when
     /// it migrates, and the key the logins' passwords are derived from.
     password: SecretString,
     /// The URL this store connected with, for the server-wide migration
     /// lock ([`PostgresStore::migrate`]).
     url: SecretString,
-    /// Optional passfile path passed when constructing this store, reused by reconnects/LISTEN.
-    passfile: Option<std::path::PathBuf>,
-    /// The statements this connection has prepared, by the SQL they were
-    /// prepared from: the loop's fixed reads are parsed and planned once and
-    /// reused, not once per pass ([`PostgresStore::query_prepared`]).
-    prepared: Mutex<std::collections::HashMap<&'static str, postgres::Statement>>,
+    /// The options this store connected with (its passfile, its statement
+    /// timeout): a session it opens again ([`Self::reconnect`]) has them too,
+    /// and its own connections (LISTEN) take its passfile. Boxed: serve's
+    /// connection pool holds stores by value in its slots.
+    options: Box<ConnectOptions>,
+    /// The statements this session has prepared ([`Statements`]).
+    statements: Mutex<Statements>,
     /// The schema a test store moved into ([`Self::connect_in_schema_with_options`]),
     /// for a connection of its own made elsewhere (nodes.rs `StoreConnector`).
     schema: SchemaScope,
@@ -563,7 +571,7 @@ impl std::fmt::Debug for PostgresStore {
             .debug_struct("PostgresStore")
             .field("url", &self.url)
             .field("password", &self.password)
-            .field("passfile", &self.passfile)
+            .field("options", &self.options)
             .field("schema", &self.schema)
             .finish_non_exhaustive()
     }
@@ -586,46 +594,19 @@ const LOGINS: [&str; 4] = [
 impl PostgresStore {
     /// Connect to the database in `url` using explicit boundary [`ConnectOptions`].
     pub fn connect_with_options(url: &str, options: &ConnectOptions) -> Result<Self, StoreError> {
-        let mut config = passfile::config(url, options.passfile.as_deref())
-            .map_err(|error| passfile_store_error(&error))?;
-        if let Some(timeout) = options.statement_timeout {
-            let limit = format!("-c statement_timeout={}", timeout.as_millis().max(1));
-            let merged = match config.get_options() {
-                Some(existing) if !existing.trim().is_empty() => format!("{existing} {limit}"),
-                _ => limit,
-            };
-            config
-                .options(&merged)
-                .connect_timeout(std::time::Duration::from_secs(5));
-        }
-        Self::connect_config(config, url, options.passfile.clone())
-    }
-
-    fn connect_config(
-        mut config: postgres::Config,
-        url: &str,
-        passfile: Option<std::path::PathBuf>,
-    ) -> Result<Self, StoreError> {
+        let config = session_config(url, options)?;
         let password = config
             .get_password()
             .map(|bytes| SecretString::new(String::from_utf8_lossy(bytes)))
             .unwrap_or_default();
-        // The schema warns (`raise warning`) about what a migration left for
-        // a human, such as tables it kept. The many notices of an idempotent
-        // migration ("already exists, skipping") stay quiet.
-        config.notice_callback(|notice| {
-            if notice.parsed_severity() == Some(postgres::error::Severity::Warning) {
-                eprintln!("spawn: database: {}", notice.message());
-            }
-        });
         let client = config.connect(NoTls).map_err(|error| backend(&error))?;
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
-            workers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            workers: Arc::new(Mutex::new(std::collections::HashMap::new())),
             password,
             url: SecretString::new(url),
-            passfile,
-            prepared: Mutex::new(std::collections::HashMap::new()),
+            options: Box::new(options.clone()),
+            statements: Mutex::new(Statements::default()),
             schema: SchemaScope::Default,
         })
     }
@@ -652,17 +633,8 @@ impl PostgresStore {
     ) -> Result<Self, StoreError> {
         let validated = ValidatedSchemaName::parse(schema)?;
         let mut store = Self::connect_with_options(url, options)?;
-        store.schema = SchemaScope::Isolated(validated.clone());
-        {
-            let mut client = store.lock();
-            client
-                .batch_execute(&format!(
-                    "{}; set search_path to {}",
-                    made_schema_sql(validated.as_str()),
-                    validated.quote_ident()
-                ))
-                .map_err(|error| backend(&error))?;
-        }
+        enter_schema(&mut store.lock(), &validated)?;
+        store.schema = SchemaScope::Isolated(validated);
         store.migrate()?;
         Ok(store)
     }
@@ -671,6 +643,79 @@ impl PostgresStore {
         self.client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Open a new session in place of this store's, after the database could
+    /// not be reached: everyone holding this store goes on with it, and
+    /// nothing they built from what it read is read again.
+    ///
+    /// The new session is opened first ([`Self::open_session`]), so a
+    /// database still out of reach leaves the old one as it was, and the
+    /// store's users go on with the old one meanwhile. Then it is put in
+    /// place under the session lock ([`Self::put_session`]): the old session
+    /// lets each Bridge worker the store owns go, as the owner's guard does
+    /// when dropped, and is closed, so a session still alive (the pass
+    /// failed on another connection) frees its locks before the new one asks
+    /// for them, and one already gone refuses at once. What it held is taken
+    /// again on the new one: its schema, and each of those workers, as
+    /// [`CommandQueue::recover_worker_for_shard`] takes it (the lock, the
+    /// shard's registration, the worker's live leases claimable at once).
+    /// A worker whose lock another session holds meanwhile is refused, as a
+    /// second owner's recover is: the caller must not use the worker's queue
+    /// until a later reconnect takes it. The statements the old session
+    /// prepared went with it. An error names the step that failed.
+    ///
+    /// [`CommandQueue::recover_worker_for_shard`]: spawn_core::port::CommandQueue::recover_worker_for_shard
+    pub fn reconnect(&self) -> Result<(), StoreError> {
+        self.put_session(self.open_session()?)
+    }
+
+    /// A new session for this store, from its URL and options; the store's
+    /// own session stays in use meanwhile.
+    fn open_session(&self) -> Result<Client, StoreError> {
+        session_config(self.url.expose_secret(), &self.options)
+            .and_then(|config| config.connect(NoTls).map_err(|error| backend(&error)))
+            .map_err(|error| error.during("reconnect: connect"))
+    }
+
+    /// Put `fresh` in place of the store's session, all under the session
+    /// lock: the Bridge workers it owns are read, let go on the old session,
+    /// and taken on the new one in one stretch that no ownership guard's
+    /// drop and no other reconnect can enter, so a worker whose guard is
+    /// gone is never taken again, and no session takes a worker twice.
+    fn put_session(&self, fresh: Client) -> Result<(), StoreError> {
+        let mut client = self.lock();
+        let workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for worker in workers.keys() {
+            // Said, and the session closed all the same: closing it lets
+            // its locks go.
+            if let Err(error) = command_queue::let_worker_go(&mut client, worker) {
+                eprintln!("spawn: {}", error.during("reconnect"));
+            }
+        }
+        drop(std::mem::replace(&mut *client, fresh));
+        self.statements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+            .clear();
+        if let Some(schema) = self.schema.schema_name() {
+            enter_schema(&mut client, schema)
+                .map_err(|error| error.during("reconnect: enter the schema"))?;
+        }
+        for (worker, shard) in workers {
+            let taken = self
+                .take_worker(&mut client, &worker, shard)
+                .map_err(|error| error.during("reconnect"))?;
+            if let command_queue::Taken::ElsewhereHeld = taken {
+                return Err(command_queue::still_owned(&worker).during("reconnect"));
+            }
+        }
+        Ok(())
     }
 
     /// A store over a connection of its own, in this store's schema and as
@@ -706,7 +751,7 @@ impl PostgresStore {
         let mut store = PostgresStore::connect_with_options(
             self.url.expose_secret(),
             &ConnectOptions {
-                passfile: self.passfile.clone(),
+                passfile: self.options.passfile.clone(),
                 statement_timeout: None,
             },
         )?;
@@ -734,7 +779,8 @@ impl PostgresStore {
         // Invalid URL/passfile config or fatal SQL errors fail closed at once;
         // transient maintenance-DB unavailability retries boundedly and then
         // falls back to the idempotent catalog-race retry loop below.
-        let _server = server_migration_lock(self.url.expose_secret(), self.passfile.as_deref())?;
+        let _server =
+            server_migration_lock(self.url.expose_secret(), self.options.passfile.as_deref())?;
         let mut attempt: u32 = 0;
         loop {
             match self.migrate_once() {
@@ -1372,82 +1418,146 @@ fn probe_error(error: &postgres::Error) -> String {
 /// Statement parameters, as the driver takes them.
 type Params<'a> = [&'a (dyn ToSql + Sync)];
 
-/// One statement under the connection lock, with driver errors converted.
-/// A method that needs several statements without interleaving takes
-/// [`PostgresStore::lock`] itself.
+/// The statements one session has prepared, by their SQL text. The loop
+/// runs the same few dozen statements on every pass, and a statement parsed
+/// afresh costs a round trip of its own before it runs: over a database a
+/// network away that is half of every pass. The texts are the build's own
+/// (values are always parameters), so the cache stays small; past
+/// [`Statements::BOUND`] it starts over.
+#[derive(Default)]
+struct Statements(std::collections::HashMap<Box<str>, postgres::Statement>);
+
+impl Statements {
+    /// More distinct statements than this build has: never reached unless
+    /// something builds its SQL from values.
+    const BOUND: usize = 1024;
+}
+
+/// Whether the server refused a prepared statement it would have run
+/// parsed afresh: one the session no longer has (`26000`), or one prepared
+/// before a migration changed what it returns (`0A000` from the plan cache's
+/// `RevalidateCachedQuery`, "cached plan must not change result type").
+/// Both are refused before the statement runs. Told by code and the
+/// server's routine, never by the message, which the server translates
+/// (`lc_messages`).
+fn stale_statement(error: &postgres::Error) -> bool {
+    error.as_db_error().is_some_and(|db| {
+        *db.code() == postgres::error::SqlState::INVALID_SQL_STATEMENT_NAME
+            || (*db.code() == postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+                && db.routine() == Some("RevalidateCachedQuery"))
+    })
+}
+
+/// One session's configuration for the database at `url` with `options`:
+/// the passfile's password when the URL has none, the statement timeout,
+/// and the notices it prints. A store's first session and each it opens
+/// again ([`PostgresStore::reconnect`]) are made from it.
+fn session_config(url: &str, options: &ConnectOptions) -> Result<postgres::Config, StoreError> {
+    let mut config = passfile::config(url, options.passfile.as_deref())
+        .map_err(|error| passfile_store_error(&error))?;
+    if let Some(timeout) = options.statement_timeout {
+        let limit = format!("-c statement_timeout={}", timeout.as_millis().max(1));
+        let merged = match config.get_options() {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing} {limit}"),
+            _ => limit,
+        };
+        config
+            .options(&merged)
+            .connect_timeout(std::time::Duration::from_secs(5));
+    }
+    // The schema warns (`raise warning`) about what a migration left for
+    // a human, such as tables it kept. The many notices of an idempotent
+    // migration ("already exists, skipping") stay quiet.
+    config.notice_callback(|notice| {
+        if notice.parsed_severity() == Some(postgres::error::Severity::Warning) {
+            eprintln!("spawn: database: {}", notice.message());
+        }
+    });
+    Ok(config)
+}
+
+/// Make `client`'s session work in `schema`, as a test store does from its
+/// start ([`PostgresStore::connect_in_schema_with_options`]): the schema made
+/// when absent, the session named after it, and the `search_path` set.
+fn enter_schema(client: &mut Client, schema: &ValidatedSchemaName) -> Result<(), StoreError> {
+    client
+        .batch_execute(&format!(
+            "{}; set search_path to {}",
+            made_schema_sql(schema.as_str()),
+            schema.quote_ident()
+        ))
+        .map_err(|error| backend(&error))
+}
+
+/// One statement under the connection lock, prepared once per session
+/// ([`Statements`]), with driver errors converted. A method that needs
+/// several statements without interleaving takes [`PostgresStore::lock`]
+/// itself.
 impl PostgresStore {
+    /// Run `sql` on `client` with this session's statement for it, prepared
+    /// the first time. A statement the server refuses as stale
+    /// ([`stale_statement`]) is prepared again and run once more, as it
+    /// would have run parsed afresh.
+    fn with_statement<T>(
+        &self,
+        client: &mut Client,
+        sql: &str,
+        run: impl Fn(&mut Client, &postgres::Statement) -> Result<T, postgres::Error>,
+    ) -> Result<T, StoreError> {
+        let statement = self.statement(client, sql)?;
+        match run(client, &statement) {
+            Err(error) if stale_statement(&error) => {
+                self.statements
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .remove(sql);
+                let statement = self.statement(client, sql)?;
+                run(client, &statement).map_err(|error| backend(&error))
+            }
+            result => result.map_err(|error| backend(&error)),
+        }
+    }
+
+    /// This session's statement for `sql`, prepared now if it has none.
+    fn statement(&self, client: &mut Client, sql: &str) -> Result<postgres::Statement, StoreError> {
+        let mut statements = self
+            .statements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(statement) = statements.0.get(sql) {
+            return Ok(statement.clone());
+        }
+        let statement = client.prepare(sql).map_err(|error| backend(&error))?;
+        if statements.0.len() >= Statements::BOUND {
+            statements.0.clear();
+        }
+        statements.0.insert(sql.into(), statement.clone());
+        Ok(statement)
+    }
+
     fn query(&self, sql: &str, params: &Params<'_>) -> Result<Vec<Row>, StoreError> {
-        self.lock()
-            .query(sql, params)
-            .map_err(|error| backend(&error))
+        self.with_statement(&mut self.lock(), sql, |client, statement| {
+            client.query(statement, params)
+        })
     }
 
     fn query_opt(&self, sql: &str, params: &Params<'_>) -> Result<Option<Row>, StoreError> {
-        self.lock()
-            .query_opt(sql, params)
-            .map_err(|error| backend(&error))
+        self.with_statement(&mut self.lock(), sql, |client, statement| {
+            client.query_opt(statement, params)
+        })
     }
 
     fn query_one(&self, sql: &str, params: &Params<'_>) -> Result<Row, StoreError> {
-        self.lock()
-            .query_one(sql, params)
-            .map_err(|error| backend(&error))
+        self.with_statement(&mut self.lock(), sql, |client, statement| {
+            client.query_one(statement, params)
+        })
     }
 
     /// The single value of a query that returns one row with one column,
     /// typically a `jsonb` aggregate.
     fn query_json(&self, sql: &str, params: &Params<'_>) -> Result<serde_json::Value, StoreError> {
         Ok(self.query_one(sql, params)?.get(0))
-    }
-
-    /// A fixed statement, prepared on this connection the first time and
-    /// reused after: the loop runs the same reads on every pass, and parsing
-    /// and planning them again each time is work with no decision in it.
-    /// `sql` is `'static` so the statement cache is keyed by the SQL text
-    /// this build ships, never by a string built at run time.
-    fn query_prepared(
-        &self,
-        sql: &'static str,
-        params: &Params<'_>,
-    ) -> Result<Vec<Row>, StoreError> {
-        let mut client = self.lock();
-        let mut prepared = self
-            .prepared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let statement = if let Some(statement) = prepared.get(sql) {
-            statement.clone()
-        } else {
-            let statement = client.prepare(sql).map_err(|error| backend(&error))?;
-            prepared.insert(sql, statement.clone());
-            statement
-        };
-        drop(prepared);
-        client
-            .query(&statement, params)
-            .map_err(|error| backend(&error))
-    }
-
-    /// One row from a fixed statement (prepared once, [`Self::query_prepared`]).
-    fn query_one_prepared(
-        &self,
-        sql: &'static str,
-        params: &Params<'_>,
-    ) -> Result<Row, StoreError> {
-        let mut rows = self.query_prepared(sql, params)?;
-        rows.pop().ok_or_else(|| {
-            StoreError::Backend(format!("a prepared statement returned no row: {sql}"))
-        })
-    }
-
-    /// The single `jsonb` value of a fixed statement (prepared once,
-    /// [`Self::query_prepared`]).
-    fn query_json_prepared(
-        &self,
-        sql: &'static str,
-        params: &Params<'_>,
-    ) -> Result<serde_json::Value, StoreError> {
-        Ok(self.query_one_prepared(sql, params)?.get(0))
     }
 
     /// [`Self::query_json`] for a query that may return no row.
@@ -1461,9 +1571,9 @@ impl PostgresStore {
 
     /// Rows changed.
     fn execute(&self, sql: &str, params: &Params<'_>) -> Result<u64, StoreError> {
-        self.lock()
-            .execute(sql, params)
-            .map_err(|error| backend(&error))
+        self.with_statement(&mut self.lock(), sql, |client, statement| {
+            client.execute(statement, params)
+        })
     }
 
     /// Execute a query carrying `commit_watermark_cte!()` (`wm_raced` column)
@@ -1477,22 +1587,6 @@ impl PostgresStore {
         loop {
             attempt += 1;
             let row = self.query_one(sql, params)?;
-            if !row.get::<_, bool>("wm_raced") || attempt >= WATERMARK_RACE_ATTEMPTS {
-                return Ok(row);
-            }
-        }
-    }
-
-    /// Prepared variant of [`Self::query_one_watermark`].
-    pub(crate) fn query_one_watermark_prepared(
-        &self,
-        sql: &'static str,
-        params: &Params<'_>,
-    ) -> Result<Row, StoreError> {
-        let mut attempt = 0usize;
-        loop {
-            attempt += 1;
-            let row = self.query_one_prepared(sql, params)?;
             if !row.get::<_, bool>("wm_raced") || attempt >= WATERMARK_RACE_ATTEMPTS {
                 return Ok(row);
             }
@@ -1633,6 +1727,356 @@ mod tests {
                 .query_one("select pg_sleep(0.5)::text", &[])
                 .is_ok()
         );
+    }
+
+    /// The `&str` helpers prepare a statement once per session and run it
+    /// again from the cache; one the server no longer takes as prepared (a
+    /// table changed under it, or the session lost it) is prepared again and
+    /// run as it would have run parsed afresh; and a reconnected store
+    /// prepares on its new session, in its schema. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_session_prepares_each_statement_once() {
+        const SUM: &str = "select $1::int + 1";
+        const READ: &str = "select * from prepared_probe";
+        // Dropped after the store (declared before it).
+        let schema = crate::testing::TestSchema::new("prepared_once");
+        let store = schema.store();
+        let prepared = |store: &super::PostgresStore, sql: &str| -> i64 {
+            store
+                .lock()
+                .query_one(
+                    "select count(*) from pg_prepared_statements where statement = $1",
+                    &[&sql],
+                )
+                .expect("the session's statements")
+                .get(0)
+        };
+        for n in 0..3 {
+            let sum: i32 = store.query_one(SUM, &[&n]).expect("sum").get(0);
+            assert_eq!(sum, n + 1);
+        }
+        assert_eq!(prepared(&store, SUM), 1, "prepared once, run three times");
+
+        // A table that changed under its statement.
+        store
+            .lock()
+            .batch_execute(
+                "create table prepared_probe (a int); insert into prepared_probe values (1)",
+            )
+            .expect("a table");
+        assert_eq!(store.query(READ, &[]).expect("read")[0].len(), 1);
+        store
+            .lock()
+            .batch_execute("alter table prepared_probe add column b text")
+            .expect("a column more");
+        assert_eq!(store.query(READ, &[]).expect("read again")[0].len(), 2);
+
+        // A session that lost its statements.
+        store
+            .lock()
+            .batch_execute("deallocate all")
+            .expect("deallocate");
+        let sum: i32 = store.query_one(SUM, &[&41]).expect("sum").get(0);
+        assert_eq!(sum, 42);
+        assert_eq!(prepared(&store, SUM), 1);
+
+        // A reconnected store's new session has none until it runs one.
+        store.reconnect().expect("reconnect");
+        assert_eq!(prepared(&store, SUM), 0);
+        assert_eq!(store.statements.lock().expect("statements").0.len(), 0);
+        let sum: i32 = store.query_one(SUM, &[&1]).expect("sum").get(0);
+        assert_eq!(sum, 2);
+        assert_eq!(prepared(&store, SUM), 1);
+        assert_eq!(
+            store.query(READ, &[]).expect("read in its schema")[0].len(),
+            2
+        );
+    }
+
+    /// An owner connection in `schema`, beside the stores a case runs.
+    fn admin_in(schema: &crate::testing::TestSchema) -> postgres::Client {
+        let mut client =
+            postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin connection");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("enter the schema");
+        client
+    }
+
+    /// The sessions holding `worker`'s Bridge lock in `client`'s schema
+    /// (`pg_locks` shows a two-key advisory lock's keys as unsigned).
+    fn worker_holders(client: &mut postgres::Client, worker: &str) -> Vec<i32> {
+        client
+            .query(
+                "select pid from pg_locks
+                  where locktype = 'advisory' and granted and objsubid = 2
+                    and classid::bigint = 1399957338
+                    and objid::bigint
+                        = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
+                &[&worker],
+            )
+            .expect("the lock's holders")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// A reconnect reads the Bridge workers its store owns, lets them go on
+    /// the old session and takes them on the new one in one stretch under
+    /// the session lock (PR #356 review, round 2): an ownership guard
+    /// dropped while a reconnect is under way, its new session open and not
+    /// yet in place, is gone from what the reconnect takes, so no session
+    /// is left holding a worker with no guard to let it go. Reconnects in
+    /// turn, and from two threads at once, hold the worker once each: the
+    /// guard dropped after them lets it go. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_reconnect_never_takes_a_worker_whose_guard_was_dropped() {
+        use spawn_core::port::{CommandQueue, StoreError};
+        const WORKER: &str = "guard-dropped";
+        // Dropped after the stores (declared before them).
+        let schema = crate::testing::TestSchema::new("reconnect_guard");
+        let store = schema.store();
+        let other = schema.store();
+        let mut admin = admin_in(&schema);
+        let refused = |taken: Result<(), StoreError>| matches!(taken, Err(StoreError::Rejected(why)) if why.contains("still owned"));
+
+        let (guard, _) = store.recover_worker(WORKER).expect("own the worker");
+        for _ in 0..2 {
+            store.reconnect().expect("reconnect");
+            assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+            assert!(refused(other.recover_worker(WORKER).map(drop)));
+        }
+        // Reconnects from two threads at once: each puts its session in
+        // place and takes the worker on it in turn, never on another's.
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        store.reconnect().expect("reconnect");
+                    }
+                });
+            }
+        });
+        assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+        assert!(refused(other.recover_worker(WORKER).map(drop)));
+        drop(guard);
+        assert!(worker_holders(&mut admin, WORKER).is_empty(), "held once");
+
+        // The guard drops while a reconnect is under way, and the worker
+        // is taken and let go elsewhere meanwhile.
+        let (guard, _) = store.recover_worker(WORKER).expect("own the worker again");
+        let fresh = store.open_session().expect("the reconnect's new session");
+        drop(guard);
+        let (meanwhile, _) = other
+            .recover_worker(WORKER)
+            .expect("the guard let the worker go");
+        drop(meanwhile);
+        store.put_session(fresh).expect("the new session in place");
+        assert!(
+            worker_holders(&mut admin, WORKER).is_empty(),
+            "the reconnect took a worker whose guard was dropped"
+        );
+        let (taken, _) = other.recover_worker(WORKER).expect("the worker is free");
+        assert!(refused(store.recover_worker(WORKER).map(drop)));
+        drop(taken);
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
+    }
+
+    /// The server's refusal of a stale plan is told by its code and the
+    /// routine that raised it, never by its words, which the server writes
+    /// in the session's language (PR #356 review, round 2): under French
+    /// messages, a statement prepared before its table changed is prepared
+    /// again and run, as in English; and a function that raises the same
+    /// code with the English words of a stale plan runs once, its error
+    /// returned. The French part needs a server with French messages (an
+    /// `fr_FR` locale, translations, a login that may set `lc_messages`);
+    /// without one it says so, and the rest runs in the server's language.
+    /// Needs `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_stale_plan_is_told_by_its_code_and_routine_not_its_words() {
+        const READ: &str = "select * from stale_probe";
+        const STALE_WORDS: &str = "cached plan must not change result type";
+        // Dropped after the store (declared before it).
+        let schema = crate::testing::TestSchema::new("stale_words");
+        let store = schema.store();
+        store
+            .lock()
+            .batch_execute(&format!(
+                "create table stale_probe (a int); insert into stale_probe values (1);
+                 create sequence stale_like_runs;
+                 create function stale_like() returns int language plpgsql as $$
+                 begin
+                     perform nextval('stale_like_runs');
+                     raise exception using errcode = '0A000', message = '{STALE_WORDS}';
+                 end $$"
+            ))
+            .expect("the probe's table and function");
+        let french = ["fr_FR.UTF-8", "fr_FR.utf8"].into_iter().any(|locale| {
+            store
+                .lock()
+                .batch_execute(&format!("set lc_messages to '{locale}'"))
+                .is_ok()
+        });
+        assert_eq!(store.query(READ, &[]).expect("read")[0].len(), 1);
+
+        // What the server says to a statement prepared before the change.
+        let mut client = store.lock();
+        let before = client.prepare(READ).expect("prepare");
+        client
+            .batch_execute("alter table stale_probe add column b text")
+            .expect("a column more");
+        let stale = client.query(&before, &[]).expect_err("a stale plan");
+        drop(client);
+        let said = stale.as_db_error().expect("the server's refusal");
+        assert_eq!(
+            said.code(),
+            &postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(said.routine(), Some("RevalidateCachedQuery"));
+        let in_french = french && said.message() != STALE_WORDS;
+        if !in_french {
+            eprintln!(
+                "a_stale_plan_is_told_by_its_code_and_routine_not_its_words: \
+                 no French messages on this server; the stale plan was read in English"
+            );
+        }
+
+        assert_eq!(
+            store
+                .query(READ, &[])
+                .expect("prepared again and run, whatever the words")[0]
+                .len(),
+            2
+        );
+        let raised = store
+            .query("select stale_like()", &[])
+            .expect_err("the function's own error");
+        assert!(raised.to_string().contains("0A000"), "{raised}");
+        let runs: i64 = store
+            .lock()
+            .query_one(
+                "select case when is_called then last_value else 0 end from stale_like_runs",
+                &[],
+            )
+            .expect("the runs")
+            .get(0);
+        assert_eq!(runs, 1, "an error worded like a stale plan was run again");
+    }
+
+    /// A live session that cannot let its worker go says so, naming the
+    /// worker and the step, and still lets the lock go (PR #356 review,
+    /// round 2: the failure was dropped unsaid); the registration left
+    /// behind is read as absent, its lock gone. A session already gone has
+    /// nothing to let go: that is no failure. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_worker_a_live_session_cannot_let_go_is_reported_by_name() {
+        use spawn_core::port::CommandQueue;
+        const WORKER: &str = "cannot-let-go";
+        // Dropped after the store (declared before it).
+        let schema = crate::testing::TestSchema::new("let_go_report");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+        let mut blocker = admin_in(&schema);
+        blocker
+            .batch_execute("begin; lock table spawn_bridge_shards in share mode")
+            .expect("hold the registrations still");
+        store
+            .lock()
+            .batch_execute("set lock_timeout to '40ms'")
+            .expect("a short wait");
+        let failed = super::command_queue::let_worker_go(&mut store.lock(), WORKER)
+            .expect_err("the unregistration waited past its timeout");
+        let said = failed.to_string();
+        assert!(
+            said.contains(&format!("Bridge worker {WORKER}: unregister: ")),
+            "{said}"
+        );
+        assert!(
+            worker_holders(&mut admin, WORKER).is_empty(),
+            "the lock is let go all the same"
+        );
+        blocker.batch_execute("rollback").expect("let go");
+        let left: i64 = admin
+            .query_one(
+                "select count(*) from spawn_bridge_shards where worker = $1",
+                &[&WORKER],
+            )
+            .expect("the registrations")
+            .get(0);
+        assert_eq!(left, 1, "the registration is left behind");
+        let coverage = store
+            .shard_coverage()
+            .expect("the coverage")
+            .expect("a registered cluster");
+        assert_eq!(coverage.missing, [0], "read as absent: its lock is gone");
+
+        // A session already gone.
+        let pid: i32 = store
+            .lock()
+            .query_one("select pg_backend_pid()", &[])
+            .expect("the store's session")
+            .get(0);
+        let ended: bool = admin
+            .query_one("select pg_terminate_backend($1, 5000)", &[&pid])
+            .expect("end the store's session")
+            .get(0);
+        assert!(ended);
+        super::command_queue::let_worker_go(&mut store.lock(), WORKER)
+            .expect("nothing to let go on a session already gone");
+        drop(owned);
+    }
+
+    /// A reconnect that fails says which step failed (PR #356 review, round
+    /// 2): one whose new session cannot register its worker's shard names
+    /// the reconnect, the worker and the step, and leaves the worker's lock
+    /// free; the next reconnect takes the worker. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_failed_reconnect_names_its_step() {
+        use spawn_core::port::{CommandQueue, StoreError};
+        const WORKER: &str = "reconnect-step";
+        // Dropped after the stores (declared before them).
+        let schema = crate::testing::TestSchema::new("reconnect_step");
+        let store = super::PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            schema.name(),
+            &ConnectOptions {
+                passfile: crate::testing::test_passfile(),
+                statement_timeout: Some(std::time::Duration::from_secs(1)),
+            },
+        )
+        .expect("a store whose statements give up after a second");
+        let other = schema.store();
+        let mut admin = admin_in(&schema);
+        let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+        let mut blocker = admin_in(&schema);
+        blocker
+            .batch_execute("begin; lock table spawn_bridge_shards in share mode")
+            .expect("hold the registrations still");
+        let failed = store
+            .reconnect()
+            .expect_err("the new session could not register the shard");
+        let said = failed.to_string();
+        assert!(
+            said.contains(&format!(
+                "reconnect: Bridge worker {WORKER}: register its shard: "
+            )),
+            "{said}"
+        );
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
+        blocker.batch_execute("rollback").expect("let go");
+        store.reconnect().expect("the next reconnect");
+        assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+        assert!(matches!(
+            other.recover_worker(WORKER),
+            Err(StoreError::Rejected(why)) if why.contains("still owned")
+        ));
+        drop(owned);
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
     }
 
     /// [`a_migration_without_the_owner_password_turns_the_logins_off`]'s check

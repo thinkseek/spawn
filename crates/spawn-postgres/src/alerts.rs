@@ -342,20 +342,43 @@ select jsonb_build_object(
   from wm"
 );
 
-/// Every alert row, and the newest transition event id: the loop reads its
-/// alerts back after a restart, and fires nothing twice.
-pub(crate) const ROWS: &str = r"
-select jsonb_build_object(
-  'cursor', coalesce((select greatest(coalesce(max(fired_event_id), 0),
-                                      coalesce(max(cleared_event_id), 0))
-                        from spawn_alerts), 0),
-  'rows', coalesce((select jsonb_agg(jsonb_build_object(
+/// SQL: one alert row `a` of `spawn_alerts` as a JSON object, aggregated in
+/// the order the alerts were fired (the `jsonb_agg` argument of `ROWS` and
+/// `ROWS_OF`).
+macro_rules! alert_rows {
+    () => {
+        r"jsonb_build_object(
         'key', a.key, 'kind', a.kind, 'subject', a.subject, 'state', a.state,
         'notice', a.notice, 'text', a.text, 'evidence', a.evidence,
         'fired_event_id', a.fired_event_id, 'fired_at_ms', a.fired_at_ms,
         'cleared_event_id', a.cleared_event_id, 'cleared_at_ms', a.cleared_at_ms,
         'cleared_evidence', a.cleared_evidence)
-      order by a.fired_at_ms, a.key) from spawn_alerts a), '[]'::jsonb))";
+      order by a.fired_at_ms, a.key"
+    };
+}
+
+/// Every alert row, and the newest transition event id: the loop reads its
+/// alerts back after a restart, and fires nothing twice.
+pub(crate) const ROWS: &str = concat!(
+    r"
+select jsonb_build_object(
+  'cursor', coalesce((select greatest(coalesce(max(fired_event_id), 0),
+                                      coalesce(max(cleared_event_id), 0))
+                        from spawn_alerts), 0),
+  'rows', coalesce((select jsonb_agg(",
+    alert_rows!(),
+    r") from spawn_alerts a), '[]'::jsonb))"
+);
+
+/// The alert rows of the kinds `$1` names, each and in the order `ROWS`
+/// gives them: what a reader of a few kinds reads, not every alert ever
+/// fired.
+pub(crate) const ROWS_OF: &str = concat!(
+    r"
+select coalesce(jsonb_agg(",
+    alert_rows!(),
+    r"), '[]'::jsonb) from spawn_alerts a where a.kind = any($1)"
+);
 
 /// The committed control records after `$1` (in `(commit_xid, id)` order) below
 /// the `xid8` watermark, at most `$2`, optionally excluding transactions already
@@ -549,11 +572,20 @@ from (select e.id, e.commit_xid, e.recorded_at_ms, e.kind -> 'detail' -> 'record
 /// and each session's latest start or end, joined once. (The live log's ten
 /// judgements cost 21 scans a pass read as correlated subqueries, one per
 /// judgement and one per end.)
+///
+/// The judgement's `evidence` comes without the session's `screen_tail`
+/// and `task`, which the model was shown: they are most of a judgement's
+/// bytes, this is read every pass the log moves, and the alert reads only
+/// the evidence's durations (`progress_ms`, `quiet_ms`).
 pub(crate) const OBSERVATIONS: &str = r"
 with latest as (
   select distinct on (e.session_id)
          e.session_id, e.agent_id, e.id, e.recorded_at_ms,
-         e.kind -> 'detail' -> 'observation' as observation
+         case when jsonb_typeof(e.kind -> 'detail' -> 'observation' -> 'evidence') = 'object'
+              then jsonb_set(e.kind -> 'detail' -> 'observation', '{evidence}',
+                             (e.kind -> 'detail' -> 'observation' -> 'evidence')
+                               - 'screen_tail'::text - 'task'::text)
+              else e.kind -> 'detail' -> 'observation' end as observation
     from spawn_events e
    where e.event_name = 'observation.recorded'
    order by e.session_id, e.id desc),
@@ -761,7 +793,7 @@ impl PostgresStore {
     /// The newest committed frontier event (`CommittedWatermark`) and the
     /// database's clock, in one statement (`CLOCK`).
     pub fn alert_clock_watermark(&self) -> Result<(crate::CommittedWatermark, i64), StoreError> {
-        let row = self.query_one_watermark_prepared(CLOCK, &[])?;
+        let row = self.query_one_watermark(CLOCK, &[])?;
         let xid: String = row.get("xid");
         let commit_xid = crate::wake::parse_commit_xid(&xid)?;
         Ok((
@@ -801,6 +833,17 @@ impl PostgresStore {
     /// Every alert row and the newest transition's event id (`ROWS`).
     pub fn alert_rows(&self) -> Result<Value, StoreError> {
         self.query_json(ROWS, &[])
+    }
+
+    /// The alert rows of `kinds` only, as [`Self::alert_rows`] gives each
+    /// (`ROWS_OF`).
+    pub fn alert_rows_of(&self, kinds: &[&str]) -> Result<Vec<Value>, StoreError> {
+        match self.query_json(ROWS_OF, &[&kinds])? {
+            Value::Array(rows) => Ok(rows),
+            other => Err(StoreError::Corrupt(format!(
+                "alert rows of {kinds:?} are not a list: {other}"
+            ))),
+        }
     }
 
     /// The control records after `after` (`CONTROL`).
@@ -904,7 +947,7 @@ impl PostgresStore {
         open: &[i64],
         since_ms: i64,
     ) -> Result<Value, StoreError> {
-        self.query_json_prepared(MESSAGES_SINCE, &[&bound_ms, &after, &due, &open, &since_ms])
+        self.query_json(MESSAGES_SINCE, &[&bound_ms, &after, &due, &open, &since_ms])
     }
 
     /// Commands that finished failed after `since_ms` (`FAILED_COMMANDS`).

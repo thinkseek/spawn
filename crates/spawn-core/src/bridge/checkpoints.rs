@@ -297,6 +297,28 @@ impl Bridge {
         }
     }
 
+    /// [`Self::record_unrecorded_commit`] for a pass that goes on past one
+    /// session: true once nothing of `session` waits. A record the log
+    /// refuses is warned and holds up only this session (false). A lost
+    /// database is no refusal: it ends the pass, and the records wait for
+    /// the reconnected Bridge.
+    pub(super) fn record_waiting_commits(
+        &self,
+        session: &SessionId,
+        report: &mut TickReport,
+    ) -> Result<bool, StoreError> {
+        match self.record_unrecorded_commit(session) {
+            Ok(()) => Ok(true),
+            Err(lost @ StoreError::Unreachable(_)) => Err(lost),
+            Err(error) => {
+                report.warnings.push(format!(
+                    "{session}: a commit record waits, its append failed: {error}"
+                ));
+                Ok(false)
+            }
+        }
+    }
+
     pub(super) fn unrecorded_commits_lock(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<SessionId, Vec<NewEvent>>> {

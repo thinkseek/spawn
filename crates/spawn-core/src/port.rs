@@ -44,6 +44,22 @@ pub enum StoreError {
     Unreachable(String),
 }
 
+impl StoreError {
+    /// The same error, its message led by `what` was being done: the kind
+    /// stays, so an unreachable database is still read as one
+    /// ([`is_unreachable`]). A lost lease names its command already.
+    #[must_use]
+    pub fn during(self, what: &str) -> Self {
+        match self {
+            Self::Rejected(message) => Self::Rejected(format!("{what}: {message}")),
+            Self::Corrupt(message) => Self::Corrupt(format!("{what}: {message}")),
+            Self::Backend(message) => Self::Backend(format!("{what}: {message}")),
+            Self::Unreachable(message) => Self::Unreachable(format!("{what}: {message}")),
+            lost @ Self::LeaseLost { .. } => lost,
+        }
+    }
+}
+
 /// The prefix of every [`StoreError::Unreachable`]: what a caller holding
 /// only the error's text reads to tell "the database is not there" from
 /// "the database said no" (`is_unreachable`).
@@ -55,6 +71,12 @@ pub const UNREACHABLE: &str = "database unreachable";
 pub fn is_unreachable(error: &str) -> bool {
     error.contains(UNREACHABLE)
 }
+
+/// Records a reader of the whole log asks for in one
+/// [`EventLog::read_global`]. A replay of a long log costs a round trip per
+/// batch to a database a network away, so a batch is large; a reader that is
+/// caught up reads the few records since its last batch whatever this is.
+pub const READ_BATCH: usize = 5_000;
 
 /// Append-only event log with per-session and global order.
 pub trait EventLog: Send + Sync {

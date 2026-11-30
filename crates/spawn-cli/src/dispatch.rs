@@ -122,8 +122,6 @@ pub(crate) struct Sent {
     #[serde(default)]
     pub(crate) id: Option<i64>,
     pub(crate) key: String,
-    #[serde(default)]
-    pub(crate) text: Option<String>,
     pub(crate) created_at_ms: i64,
     #[serde(default)]
     pub(crate) finished_at_ms: Option<i64>,
@@ -892,8 +890,9 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 /// The digest items the host's and the integrator's records name, each read
 /// once a pass ([`read_plan`]): the gate's room, host faults and base
 /// disagreements, red and green mains, sources away, overruns, objective
-/// yields, closes and orders, expired holds and drains, and the recovery's
-/// final model records.
+/// yields, closes and orders, expired holds and drains, the recovery's
+/// final model records, and main's external moves (the main-movement alert
+/// rows only, [`digest::MAIN_NOTICE_KINDS`]).
 fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
     let mut host = Vec::new();
     host.extend(crate::disk::gate_room_escalations(&records(
@@ -944,11 +943,8 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
         store.model_finals(),
         "final model records",
     )?));
-    match store.alert_rows() {
-        Ok(value) => {
-            let rows = value["rows"].as_array().map_or(&[][..], Vec::as_slice);
-            host.extend(digest::main_advanced_news(rows));
-        }
+    match store.alert_rows_of(&digest::MAIN_NOTICE_KINDS) {
+        Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
         Err(spawn_core::port::StoreError::Rejected(_)) => {}
         Err(error) => return Err(format!("alert rows: {error}")),
     }
@@ -1755,7 +1751,6 @@ mod tests {
         let sent = |id: i64, key: &str, finished: i64, error: Option<&str>| Sent {
             id: Some(id),
             key: key.to_string(),
-            text: None,
             created_at_ms: finished - 1,
             finished_at_ms: Some(finished),
             succeeded: Some(error.is_none()),
@@ -1810,7 +1805,6 @@ mod tests {
         resident.dispatched = vec![Sent {
             id: Some(31),
             key: "deliver-25-0".to_string(),
-            text: None,
             created_at_ms: NOW - 10_001,
             finished_at_ms: Some(NOW - 10_000),
             succeeded: Some(false),
@@ -1897,7 +1891,6 @@ mod tests {
         Sent {
             id: None,
             key: "dispatch-nudge-session_worker_a-7".to_string(),
-            text: Some("continue".to_string()),
             created_at_ms: finished_at_ms - 500,
             finished_at_ms: Some(finished_at_ms),
             succeeded: Some(true),
@@ -2978,7 +2971,6 @@ mod tests {
         lost.dispatched.push(Sent {
             id: None,
             key: "dispatch-resume-exec_5".to_string(),
-            text: None,
             created_at_ms: NOW - 10,
             finished_at_ms: Some(NOW - 5),
             succeeded: Some(false),
@@ -3067,7 +3059,6 @@ mod tests {
                 lost.dispatched.push(Sent {
                     id: Some(command),
                     key: order.key.clone(),
-                    text: None,
                     created_at_ms: now,
                     finished_at_ms: failed.ended_at_ms,
                     succeeded: Some(false),
@@ -3116,7 +3107,6 @@ mod tests {
         lost.dispatched.push(Sent {
             id: Some(6),
             key: "dispatch-resume-exec_5".to_string(),
-            text: None,
             created_at_ms: NOW - 50_000,
             finished_at_ms: Some(NOW - 45_000),
             succeeded: Some(true),
@@ -3158,7 +3148,6 @@ mod tests {
             facts.dispatched.push(Sent {
                 id: None,
                 key: format!("dispatch-nudge-session_worker_a-{episode}"),
-                text: Some("continue".to_string()),
                 created_at_ms: NOW - 60_000,
                 finished_at_ms: Some(NOW - 59_000),
                 succeeded: Some(true),
@@ -3511,7 +3500,6 @@ mod tests {
             sup.dispatched.push(Sent {
                 id: Some(i64::try_from(idx).expect("small") + 1),
                 key: format!("dispatch-digest-50-{idx:016x}"),
-                text: None,
                 created_at_ms: t - 50,
                 finished_at_ms: Some(t),
                 succeeded: Some(false),

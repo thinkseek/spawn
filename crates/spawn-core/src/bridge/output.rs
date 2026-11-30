@@ -306,15 +306,14 @@ impl Bridge {
         let Some(watch) = &self.config.watch else {
             return;
         };
-        let key = watch_key(&active.execution_id);
-        if self.touched.contains(&key) {
-            active.follow.watch.dirty = true;
-        } else if !active.follow.watch.dirty {
-            // Nothing new and the watch is set: no system call at all. A
-            // dirty execution calls again, so a watch the kernel dropped
-            // (its directory went) is carried again or falls back.
+        // Nothing new and the watch is set: no system call at all. A dirty
+        // execution ([`Self::mark_changed_files`]) calls again, so a watch
+        // the kernel dropped (its directory went) is carried again or falls
+        // back.
+        if !active.follow.watch.dirty {
             return;
         }
+        let key = watch_key(&active.execution_id);
         let mut paths = vec![exit_file(active)];
         if let Some(native) = native {
             paths.push(self.transcript_of(

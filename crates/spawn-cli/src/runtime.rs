@@ -18,27 +18,72 @@ use crate::config::{
 };
 use crate::{context, sources, supervise};
 
+/// The Bridge and the Observer, and the database session they read and
+/// write through.
+pub(crate) struct Runtime {
+    pub(crate) bridge: Bridge,
+    pub(crate) observer: Observer,
+    /// The one store the two hold: the Bridge's log and queue, the
+    /// Observer's log and context, the workspaces and the judge's watch.
+    store: Arc<spawn_postgres::PostgresStore>,
+}
+
+impl Runtime {
+    /// The Bridge and the Observer rebuilt from one replay of the log: the
+    /// Observer folds each batch the Bridge's recovery reads, so a start
+    /// reads the log once, not once each.
+    pub(crate) fn recovered(
+        mut bridge: Bridge,
+        mut observer: Observer,
+        store: Arc<spawn_postgres::PostgresStore>,
+    ) -> Result<Self, String> {
+        observer
+            .recover_from(|fold| bridge.recover_beside(fold))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            bridge,
+            observer,
+            store,
+        })
+    }
+
+    /// After a pass that could not reach the database: the store opens a
+    /// new session in place of its old one, the Bridge's worker taken again
+    /// on it ([`spawn_postgres::PostgresStore::reconnect`]). The Bridge and
+    /// the Observer keep what they folded of the log, which is still the
+    /// log: an outage costs no replay. The worker's new registration has no
+    /// engine check yet (`spawn_watched` trusts only the lock holder's own),
+    /// so the Bridge's next pass records one from the new session
+    /// ([`Bridge::name_retaken`]).
+    pub(crate) fn reconnect(&mut self) -> Result<(), String> {
+        self.store.reconnect().map_err(|error| error.to_string())?;
+        self.bridge.name_retaken();
+        Ok(())
+    }
+}
+
 /// Build the Bridge and the Observer over one store.
 ///
 /// Both keep the event-log cursor in memory, so the resident loop builds
-/// them once. Rebuilding them per step would replay the whole log on every
-/// tick, and that cost grows with the log.
+/// them once, from one replay of the log the two fold together. Rebuilding
+/// them per step would replay the whole log on every tick, and that cost
+/// grows with the log.
 ///
 /// The resident loop's Bridge owns its worker and makes its previous
 /// process's unfinished leases claimable at once
 /// ([`BridgeConfig::recover_worker_leases`]).
-pub(crate) fn runtime(flags: &Flags) -> Result<(Bridge, Observer), String> {
+pub(crate) fn runtime(flags: &Flags) -> Result<Runtime, String> {
     runtime_with(flags, true)
 }
 
 /// The runtime of one `spawn tick`: its Bridge takes no ownership of the
 /// worker and expires no lease, so a tick beside a live holder (a loop, or a
 /// claim made without the ownership protocol) leaves that lease to run out.
-pub(crate) fn tick_runtime(flags: &Flags) -> Result<(Bridge, Observer), String> {
+pub(crate) fn tick_runtime(flags: &Flags) -> Result<Runtime, String> {
     runtime_with(flags, false)
 }
 
-fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, Observer), String> {
+fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, String> {
     // The Bridge merges main into branches with `git --attr-source`.
     crate::config::require_git()?;
     let store = Arc::new(open_store()?);
@@ -137,7 +182,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
     if let Err(error) = store.host_record(&marked) {
         eprintln!("spawn: host.messages_marked: {error}");
     }
-    let mut bridge = Bridge::new(
+    let bridge = Bridge::new(
         Arc::clone(&log),
         queue,
         workspaces,
@@ -147,9 +192,8 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
     .with_transcript_archive(Arc::new(transcripts))
     .with_archive_mask(Arc::new(archive_mask))
     .with_start_workspace_hook(context_start_hook(&store, root_path)?);
-    bridge.recover().map_err(|error| error.to_string())?;
 
-    let context = context::HostContext::new(open_store()?, terminals);
+    let context = context::HostContext::new(Arc::clone(&store), terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
     if let Some(judge) = judge(flags) {
         // Every call watched: its crossings between answering and failing
@@ -157,8 +201,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
         let watched = crate::judge_watch::WatchedJudge::new(judge, store.clone());
         observer = observer.with_judge(Arc::new(watched));
     }
-    observer.recover().map_err(|error| error.to_string())?;
-    Ok((bridge, observer))
+    Runtime::recovered(bridge, observer, store)
 }
 
 /// The Bridge's workspace hook: a contracted task's context is written
@@ -3001,5 +3044,250 @@ mod tests {
         assert!(resolve_shared_build_cache(&no_ws, None).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A log that counts the records its readers are handed.
+    struct Counted {
+        store: Arc<spawn_postgres::PostgresStore>,
+        records: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Counted {
+        /// Records read since the last call.
+        fn take(&self) -> usize {
+            self.records.swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl spawn_core::port::EventLog for Counted {
+        fn append(
+            &self,
+            event: spawn_core::event::NewEvent,
+        ) -> Result<spawn_core::event::Appended, spawn_core::port::StoreError> {
+            self.store.append(event)
+        }
+
+        fn read_global(
+            &self,
+            after: spawn_core::event::GlobalPosition,
+            limit: usize,
+        ) -> Result<Vec<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
+            let batch = self.store.read_global(after, limit)?;
+            self.records
+                .fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(batch)
+        }
+
+        fn open_execution(
+            &self,
+            session: &spawn_core::id::SessionId,
+        ) -> Result<Option<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
+            self.store.open_execution(session)
+        }
+    }
+
+    /// The backends holding `worker`'s Bridge lock in `client`'s schema.
+    fn bridge_lock_holders(client: &mut postgres::Client, worker: &str) -> Vec<i32> {
+        client
+            .query(
+                "select pid from pg_locks
+                  where locktype = 'advisory' and granted and objsubid = 2
+                    and classid::bigint = 1399957338
+                    and objid::bigint
+                        = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
+                &[&worker],
+            )
+            .expect("the lock's holders")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// End the server session `pid`, as a lost connection does, and wait
+    /// until it is gone.
+    fn drop_session(client: &mut postgres::Client, pid: i32) {
+        client
+            .execute("select pg_terminate_backend($1)", &[&pid])
+            .expect("terminate");
+        for _ in 0..500 {
+            let alive: bool = client
+                .query_one(
+                    "select exists (select 1 from pg_stat_activity where pid = $1)",
+                    &[&pid],
+                )
+                .expect("the session")
+                .get(0);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("session {pid} outlived its termination");
+    }
+
+    /// After an outage the loop's runtime opens a new session in place of
+    /// the one the database dropped (`Runtime::reconnect`) and keeps what
+    /// the Bridge and the Observer folded: no replay, only what was appended
+    /// since is read, and the Bridge's worker is owned on the new session.
+    #[test]
+    fn a_runtime_reconnects_without_a_replay() {
+        use spawn_core::event::{EventKind, NewEvent, Source};
+        use spawn_core::id::{AgentId, SessionId};
+        use spawn_core::port::EventLog;
+
+        const WORKER: &str = "spawn-loop-reconnect";
+        let schema = spawn_postgres::testing::TestSchema::new("runtime_reconnect");
+        let store = Arc::new(schema.store());
+        let append = |count: usize| {
+            for _ in 0..count {
+                store
+                    .append(NewEvent {
+                        agent_id: AgentId::new("agent_reconnect").expect("agent"),
+                        session_id: SessionId::new("session_reconnect").expect("session"),
+                        execution_id: None,
+                        source: Source::Observer,
+                        source_event_id: None,
+                        kind: EventKind::MessageReceived,
+                    })
+                    .expect("append");
+            }
+        };
+        append(300);
+        let log = Arc::new(Counted {
+            store: store.clone(),
+            records: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let shared: Arc<dyn EventLog> = log.clone();
+        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
+            "spawn",
+            Arc::new(spawn_core::time::SystemClock),
+        ));
+        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
+        config.recover_worker_leases = true;
+        let bridge = spawn_core::bridge::Bridge::new(
+            shared.clone(),
+            store.clone(),
+            memory.clone(),
+            memory,
+            config,
+        );
+        let observer = spawn_core::observe::Observer::new(shared);
+        let mut runtime =
+            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
+        assert!(log.take() >= 300, "the start replays the log once");
+        let folded = (
+            runtime.bridge.session_count(),
+            runtime.observer.session_count(),
+        );
+        assert!(folded.1 >= 1, "{folded:?}");
+
+        // The database drops the runtime's session: the pass fails.
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("the schema");
+        let lost = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        drop_session(&mut client, lost[0]);
+        assert!(runtime.bridge.work().is_err(), "the pass fails");
+
+        runtime.reconnect().expect("reconnect");
+        let held = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_ne!(held, lost, "the new session owns the worker");
+        append(2);
+        runtime
+            .bridge
+            .work()
+            .expect("the Bridge works on the new session");
+        runtime.observer.tick().expect("the Observer reads on");
+        let read = log.take();
+        assert!(
+            (2..20).contains(&read),
+            "only what was appended since is read, not the log again: {read}"
+        );
+        assert_eq!(
+            (
+                runtime.bridge.session_count(),
+                runtime.observer.session_count()
+            ),
+            folded
+        );
+    }
+
+    /// PR #352's engine check across a reconnect: the reconnected session
+    /// is a new backend, so the worker is registered afresh, without the
+    /// check the old backend wrote, and the Bridge's next pass writes its
+    /// check from the new backend (the lock holder `spawn_watched` matches
+    /// by pid and start time). It does so even though the engines it sees
+    /// are unchanged and the renewal interval has not run out. Both after a
+    /// session still alive and after one the database ended.
+    #[test]
+    fn a_reconnected_runtime_writes_its_engine_check_from_the_new_backend() {
+        const WORKER: &str = "spawn-loop-checked";
+        let schema = spawn_postgres::testing::TestSchema::new("runtime_checked");
+        let store = Arc::new(schema.store());
+        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
+            "spawn",
+            Arc::new(spawn_core::time::SystemClock),
+        ));
+        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
+        config.recover_worker_leases = true;
+        let bridge = spawn_core::bridge::Bridge::new(
+            store.clone(),
+            store.clone(),
+            memory.clone(),
+            memory,
+            config,
+        );
+        let observer = spawn_core::observe::Observer::new(store.clone());
+        let mut runtime =
+            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("the schema");
+        // The worker's check: the backend that wrote it, and whether that
+        // backend is the one alive with that pid (same start time).
+        let checked = |client: &mut postgres::Client| -> (Option<i32>, bool) {
+            let row = client
+                .query_one(
+                    "select b.checked_pid,
+                            coalesce(b.checked_backend_start = (
+                                select a.backend_start from pg_stat_activity a
+                                 where a.pid = b.checked_pid), false)
+                       from spawn_bridge_shards b where b.worker = $1",
+                    &[&WORKER],
+                )
+                .expect("the registration");
+            (row.get(0), row.get(1))
+        };
+        runtime.bridge.poll().expect("the first pass");
+        let first = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(checked(&mut client), (Some(first[0]), true));
+
+        for cut in [false, true] {
+            let before = bridge_lock_holders(&mut client, WORKER);
+            if cut {
+                drop_session(&mut client, before[0]);
+                assert!(runtime.bridge.work().is_err(), "the pass fails");
+            }
+            runtime.reconnect().expect("reconnect");
+            let holder = bridge_lock_holders(&mut client, WORKER);
+            assert_eq!(holder.len(), 1, "{holder:?}");
+            assert_ne!(holder, before, "a new backend holds the worker");
+            assert_eq!(
+                checked(&mut client),
+                (None, false),
+                "registered afresh: no check is inherited"
+            );
+            runtime.bridge.poll().expect("the next pass");
+            assert_eq!(
+                checked(&mut client),
+                (Some(holder[0]), true),
+                "the next pass writes its check from the new backend"
+            );
+        }
     }
 }

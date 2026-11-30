@@ -754,7 +754,6 @@ impl History {
                         .push(Sent {
                             id: Some(command.id),
                             key: command.key.clone(),
-                            text: None,
                             created_at_ms: command.created_at_ms,
                             finished_at_ms: command.finished_at_ms,
                             succeeded: command.succeeded,
