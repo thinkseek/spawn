@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { readFileSync } from "node:fs";
+
 import {
   featureTruthSummaryFor,
   filterPurityFindings,
@@ -9,7 +11,9 @@ import {
   normalizeFeatureTruth,
   parseFeatureTruthResponse,
   truthUrl,
+  truthVerdict,
 } from "../src/featureCoverage.ts";
+import { readFeatureTruth } from "../src/featuresApi.ts";
 
 function sampleTruthPayload(overrides: Record<string, unknown> = {}) {
   return {
@@ -255,4 +259,108 @@ test("featureTruthSummaryFor summarizes findings for one feature and degrades cl
   const summaryClean = featureTruthSummaryFor(data, "cap-unrelated");
   assert.ok(summaryClean);
   assert.equal(summaryClean.status, "clean");
+});
+
+/** `/api/features/truth` as gcp-edge answered it on 11-30: no source tree, so
+ * 0 code units analysed, 262 files, every relation `unverifiable` (info). */
+function vacuousTruthPayload() {
+  const unverifiable = (from: string, to: string) => ({
+    code: "unverifiable",
+    severity: "info",
+    waived: false,
+    from_any_of: [from],
+    to_any_of: [to],
+    evidence: [],
+    evidence_total: 0,
+    fix: "one side owns no analyzed source file: give the relation a basis (runtime, data, build or process) and a note",
+  });
+  return sampleTruthPayload({
+    counts: {
+      error: 0,
+      warn: 0,
+      info: 2,
+      waived: 0,
+      enforced_violations: 0,
+      under_declared: 0,
+      implied_only: 0,
+      test_only_undeclared: 0,
+      ghost: 0,
+      inverted: 0,
+      unverifiable: 2,
+      static_cycle: 0,
+      basis_without_note: 0,
+      kernel_leak: 0,
+      entrypoint_imported: 0,
+      waiver_unused: 0,
+      by_code: { unverifiable: 2 },
+    },
+    enforced_violations: [],
+    findings: [
+      unverifiable("cap-agent-grading", "cap-bridge-events"),
+      unverifiable("cap-agent-grading", "cap-mission-dispatch"),
+    ],
+    purity: { schema_version: 1, clean: true, counts: { error: 0, warn: 0, by_code: {} }, findings: [] },
+    graph: { units: 0, files: 262, edges: 1230, diagnostics: 0 },
+  });
+}
+
+test("a report over zero code units checked nothing: never a match, and no per-card summary", () => {
+  const vacuous = parseFeatureTruthResponse(vacuousTruthPayload());
+  assert.deepEqual(truthVerdict(vacuous), { kind: "unchecked" });
+  assert.equal(featureTruthSummaryFor(vacuous, "cap-agent-grading"), null);
+
+  // The same counts over analysed code are a match.
+  const analysed = parseFeatureTruthResponse({
+    ...vacuousTruthPayload(),
+    findings: [],
+    counts: { ...vacuousTruthPayload().counts, info: 0, unverifiable: 0, by_code: {} },
+    graph: { units: 40, files: 262, edges: 1230, diagnostics: 0 },
+  });
+  assert.deepEqual(truthVerdict(analysed), { kind: "match" });
+
+  // Violations and warnings stand whatever was analysed.
+  const sample = parseFeatureTruthResponse(sampleTruthPayload());
+  assert.deepEqual(truthVerdict(sample), { kind: "violations", count: 1 });
+  const warned = parseFeatureTruthResponse(
+    sampleTruthPayload({
+      counts: { ...sampleTruthPayload().counts, enforced_violations: 0 },
+      enforced_violations: [],
+      graph: { units: 0, files: 3, edges: 2, diagnostics: 0 },
+    }),
+  );
+  assert.deepEqual(truthVerdict(warned), { kind: "warnings", count: 2 });
+});
+
+test("the Coverage tab's badge is the verdict's, so zero analysed units never read green", () => {
+  const panel = readFileSync(
+    new URL("../src/components/features/DependencyTruthPanel.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(panel, /const verdict = truthVerdict\(data\);/);
+  assert.match(panel, /Not checked: 0 code units analysed/);
+  assert.doesNotMatch(panel, /counts\.enforced_violations === 0 && counts\.warn === 0/);
+});
+
+test("the map's truth read says why it is unavailable instead of dropping it, and rethrows an abort", async () => {
+  const signal = new AbortController().signal;
+  const refused: typeof import("../src/api.ts").readApi = () =>
+    Promise.reject(
+      new Error(
+        "HTTP 409: the feature registry on this deployment is read-only, so the association was not saved",
+      ),
+    );
+  assert.deepEqual(await readFeatureTruth(signal, 4, refused), {
+    kind: "unavailable",
+    reason:
+      "HTTP 409: the feature registry on this deployment is read-only, so the association was not saved",
+  });
+  const served: typeof import("../src/api.ts").readApi = (url, _signal, normalize) => {
+    assert.equal(url, "/api/features/truth?mission=4");
+    return Promise.resolve(normalize(vacuousTruthPayload()));
+  };
+  const loaded = await readFeatureTruth(signal, 4, served);
+  assert.equal(loaded.kind, "loaded");
+  const aborted: typeof import("../src/api.ts").readApi = () =>
+    Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+  await assert.rejects(readFeatureTruth(signal, 4, aborted), { name: "AbortError" });
 });

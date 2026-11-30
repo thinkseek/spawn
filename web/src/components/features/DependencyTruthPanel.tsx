@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   CheckCircle2,
+  CircleDashed,
   GitBranch,
   RefreshCw,
   ShieldAlert,
@@ -14,6 +15,7 @@ import {
   isEnforcedTruthFinding,
   purityCodeLabel,
   truthCodeLabel,
+  truthVerdict,
   type FeatureTruthResponse,
   type PurityFinding,
   type TruthFinding,
@@ -106,7 +108,7 @@ export function DependencyTruthPanel({
   }
 
   const { counts, purity, projection, graph } = data;
-  const truthClean = counts.enforced_violations === 0 && counts.warn === 0;
+  const verdict = truthVerdict(data);
   const presentCodes = TRUTH_CODES.filter((known) => (counts.by_code[known] ?? 0) > 0);
 
   return (
@@ -114,27 +116,35 @@ export function DependencyTruthPanel({
       <Card className="px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <span
+            data-testid="truth-status-badge"
+            data-verdict={verdict.kind}
             className={cx(
               "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium",
-              counts.enforced_violations > 0
+              verdict.kind === "violations"
                 ? "bg-fail-tint text-destructive"
-                : truthClean
-                  ? "bg-ok-tint text-success"
-                  : "bg-wait-tint text-warning",
+                : verdict.kind === "warnings"
+                  ? "bg-wait-tint text-warning"
+                  : verdict.kind === "unchecked"
+                    ? "bg-muted text-muted-foreground"
+                    : "bg-ok-tint text-success",
             )}
           >
-            {counts.enforced_violations > 0 ? (
+            {verdict.kind === "violations" ? (
               <ShieldAlert size={12} />
-            ) : truthClean ? (
-              <ShieldCheck size={12} />
-            ) : (
+            ) : verdict.kind === "warnings" ? (
               <AlertTriangle size={12} />
+            ) : verdict.kind === "unchecked" ? (
+              <CircleDashed size={12} />
+            ) : (
+              <ShieldCheck size={12} />
             )}
-            {counts.enforced_violations > 0
-              ? tr(locale, `${counts.enforced_violations} 项强制违规`, `${counts.enforced_violations} enforced violation${counts.enforced_violations === 1 ? "" : "s"}`)
-              : counts.warn > 0
-                ? tr(locale, `${counts.warn} 项警告`, `${counts.warn} warning${counts.warn === 1 ? "" : "s"}`)
-                : tr(locale, "依赖声明一致", "Dependencies match")}
+            {verdict.kind === "violations"
+              ? tr(locale, `${verdict.count} 项强制违规`, `${verdict.count} enforced violation${verdict.count === 1 ? "" : "s"}`)
+              : verdict.kind === "warnings"
+                ? tr(locale, `${verdict.count} 项警告`, `${verdict.count} warning${verdict.count === 1 ? "" : "s"}`)
+                : verdict.kind === "unchecked"
+                  ? tr(locale, "未校验：分析了 0 个代码单元", "Not checked: 0 code units analysed")
+                  : tr(locale, "依赖声明一致", "Dependencies match")}
           </span>
           <span
             data-testid="purity-status-badge"

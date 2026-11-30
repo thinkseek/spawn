@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::main_landings::CardCommits;
 use super::owner_landings::GatedFileLanding;
 
 /// One capability as the mapping (or the backlog fallback) names it.
@@ -92,4 +93,10 @@ pub(super) struct Facts<'a> {
     /// ([`owner_file_landings_of`](super::owner_landings::owner_file_landings_of)), keyed by mission id: what a capability
     /// that names no objective has landed.
     pub(super) owner_file_landings: &'a BTreeMap<i64, BTreeMap<String, GatedFileLanding>>,
+    /// Each card's first-parent commits of main from the release-built
+    /// `feature-landings.json`, for the missions it speaks for
+    /// ([`MainFacts`](super::main_landings::MainFacts)),
+    /// keyed by mission id: the other way a capability that names no
+    /// objective lands.
+    pub(super) main_landings: &'a BTreeMap<i64, &'a CardCommits>,
 }

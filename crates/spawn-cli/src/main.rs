@@ -84,6 +84,7 @@ mod disk;
 mod dispatch;
 mod drift;
 mod feature_inventory;
+mod feature_landings;
 mod follow_up_cli;
 mod follow_up_files;
 mod gate;

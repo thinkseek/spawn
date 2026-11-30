@@ -5,21 +5,26 @@
 #           --bin-dir <dir> --out-dir <dir> [--web-dir <dir>] \
 #           [--artifacts-url <http(s) url>] [--mode node|full] \
 #           [--feature-root <dir>] [--feature-registry <file>] \
-#           [--feature-coverage <file>] [--spawn-bin <path>]
+#           [--feature-coverage <file> --feature-landings <file>] [--spawn-bin <path>]
 #   - Control-plane self-upgrade release (deploy/self-upgrade.sh --role control-plane):
 #       scripts/fleet-build-manifest.sh --mode control-plane --bin-dir <dir> \
 #           --web-dir <dir> --out-dir <dir> \
-#           (--feature-root <dir> | --feature-coverage <file> --feature-registry <file>) \
-#           [--feature-registry <file>] [--spawn-bin <path>]
+#           (--feature-root <dir> | --feature-coverage <file> --feature-registry <file> \
+#            --feature-landings <file>) [--feature-registry <file>] [--spawn-bin <path>]
 #
 # Steps, each one stops the build on failure:
 #   1. check the arguments: SHAs (when node|full) 40 lowercase hex, every input present;
 #   2. stage the artifacts in --out-dir:
 #      - node: spawn-node;
 #      - full: spawn-node, spawn, spawn-hc, deterministic web.tar.gz (plus optional
-#        feature-coverage.json + registry.json when --feature-root or --feature-coverage given);
+#        feature-coverage.json + registry.json + feature-landings.json when
+#        --feature-root or --feature-coverage given);
 #      - control-plane: spawn, spawn-node-gateway, optional spawn-hc, web.tar.gz,
-#        feature-coverage.json (0644), registry.json (0644);
+#        feature-coverage.json (0644), registry.json (0644), feature-landings.json (0644);
+#      feature-landings.json lists each card's first-parent commits of main
+#      (`spawn features landings`): --feature-root must then be a full clone, not
+#      a shallow one; a prebuilt --feature-coverage comes with its prebuilt
+#      --feature-landings, written the same way from the same commit;
 #   3. hash every staged artifact (SHA-256) and write <out-dir>/release.manifest
 #      (node|full) or <out-dir>/SHA256SUMS (control-plane), atomic temp+rename;
 #   4. hash the staged files again and compare them with the published checksums.
@@ -61,6 +66,7 @@ artifacts_url=""
 feature_root=""
 feature_registry=""
 feature_coverage=""
+feature_landings=""
 spawn_bin=""
 
 need_arg() { if [ "$#" -lt 2 ] || [ -z "$2" ]; then warn "$1 needs a value"; exit 2; fi; }
@@ -75,6 +81,7 @@ while [ "$#" -gt 0 ]; do
     --feature-root) need_arg "$@"; feature_root=$2; shift ;;
     --feature-registry) need_arg "$@"; feature_registry=$2; shift ;;
     --feature-coverage) need_arg "$@"; feature_coverage=$2; shift ;;
+    --feature-landings) need_arg "$@"; feature_landings=$2; shift ;;
     --spawn-bin) need_arg "$@"; spawn_bin=$2; shift ;;
     --mode) need_arg "$@"; mode=$2; shift ;;
     -h | --help) usage ;;
@@ -114,11 +121,22 @@ else
     fi
   else
     [ -z "$web_dir" ] || { warn "--web-dir is only used with --mode full or control-plane"; exit 2; }
-    [ -z "$feature_root" ] && [ -z "$feature_registry" ] && [ -z "$feature_coverage" ] && [ -z "$spawn_bin" ] || {
+    [ -z "$feature_root" ] && [ -z "$feature_registry" ] && [ -z "$feature_coverage" ] && [ -z "$feature_landings" ] && [ -z "$spawn_bin" ] || {
       warn "--feature-* and --spawn-bin are not used with --mode node"
       exit 2
     }
   fi
+fi
+
+# A prebuilt coverage snapshot ships with the landings of the same commit;
+# a --feature-root build writes both itself.
+if [ -n "$feature_coverage" ] && [ -z "$feature_landings" ]; then
+  warn "--feature-coverage requires --feature-landings (spawn features landings, on the same commit)"
+  exit 2
+fi
+if [ -n "$feature_landings" ] && [ -z "$feature_coverage" ]; then
+  warn "--feature-landings goes with --feature-coverage (a --feature-root build writes its own)"
+  exit 2
 fi
 
 if [ -n "$spawn_sha" ]; then
@@ -150,6 +168,7 @@ if [ "$mode" = control-plane ] || [ -n "$feature_root" ] || [ -n "$feature_cover
   [ -f "$feature_registry" ] && [ -s "$feature_registry" ] || die "feature registry missing or empty: $feature_registry"
   if [ -n "$feature_coverage" ]; then
     [ -f "$feature_coverage" ] && [ -s "$feature_coverage" ] || die "feature coverage snapshot missing or empty: $feature_coverage"
+    [ -f "$feature_landings" ] && [ -s "$feature_landings" ] || die "feature landings missing or empty: $feature_landings"
   else
     snap_bin=${spawn_bin:-$bin_dir/spawn}
     [ -x "$snap_bin" ] || die "spawn binary for coverage snapshot not executable: $snap_bin (pass --spawn-bin or --feature-coverage)"
@@ -335,8 +354,31 @@ validate_feature_coverage_json() {
   ' "$cov_file" >/dev/null 2>&1
 }
 
+# The format `spawn features landings` writes (crates/spawn-cli/src/feature_landings.rs):
+# exactly these fields, commit ids of 40 or 64 lowercase hex, a pull request
+# a positive integer or null.
+validate_feature_landings_json() {
+  local landings_file=$1
+  jq -e '
+    def is_commit: type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$");
+    def is_int: type == "number" and . == floor;
+    type == "object"
+    and (keys == ["cards", "head", "schema_version"])
+    and .schema_version == 1
+    and (.head | is_commit)
+    and (.cards | type == "object" and all(.[];
+          type == "array" and all(.[];
+            type == "object"
+            and (keys == ["at_ms", "pr", "sha"])
+            and (.sha | is_commit)
+            and (.at_ms | is_int)
+            and (.pr == null or (.pr | is_int and . > 0)))))
+  ' "$landings_file" >/dev/null 2>&1
+}
+
 if [ "$want_features" = 1 ]; then
-  rm -f -- "$out_dir/registry.json.tmp" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json.raw"
+  rm -f -- "$out_dir/registry.json.tmp" "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json.raw" \
+    "$out_dir/feature-landings.json.tmp"
   cp -- "$feature_registry" "$out_dir/registry.json.tmp" || die "could not copy $feature_registry"
   chmod 0644 "$out_dir/registry.json.tmp"
   [ -s "$out_dir/registry.json.tmp" ] || {
@@ -353,6 +395,7 @@ if [ "$want_features" = 1 ]; then
 
   if [ -n "$feature_coverage" ]; then
     cp -- "$feature_coverage" "$out_dir/feature-coverage.json.tmp" || die "could not copy $feature_coverage"
+    cp -- "$feature_landings" "$out_dir/feature-landings.json.tmp" || die "could not copy $feature_landings"
   else
     abs_feature_root=$(cd -- "$feature_root" && pwd -P)
     reg_dir=$(cd -- "$(dirname -- "$feature_registry")" && pwd -P)
@@ -383,19 +426,35 @@ if [ "$want_features" = 1 ]; then
       die "failed to normalize generated feature-coverage.json portable metadata"
     }
     rm -f -- "$out_dir/feature-coverage.json.raw"
+    (
+      cd -- "$abs_feature_root"
+      "$abs_snap_bin" features landings --root . --registry "$scan_reg" --out "$out_dir/feature-landings.json.tmp"
+    ) || {
+      rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
+      die "failed to generate feature-landings.json via $snap_bin features landings (the feature root must be a full git clone)"
+    }
   fi
   chmod 0644 "$out_dir/feature-coverage.json.tmp"
   [ -s "$out_dir/feature-coverage.json.tmp" ] || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
     die "staged feature-coverage.json is empty"
   }
   validate_feature_coverage_json "$out_dir/feature-coverage.json.tmp" || {
-    rm -f -- "$out_dir/feature-coverage.json.tmp"
+    rm -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-landings.json.tmp"
     die "staged feature-coverage.json failed schema/portable-path validation (requires root=\".\", registry_path=\"docs/feature-map/registry.json\", registry_writable=false, complete report & features)"
   }
   mv -f -- "$out_dir/feature-coverage.json.tmp" "$out_dir/feature-coverage.json"
   artifacts+=(feature-coverage.json)
   say "staged feature-coverage.json"
+
+  chmod 0644 "$out_dir/feature-landings.json.tmp"
+  validate_feature_landings_json "$out_dir/feature-landings.json.tmp" || {
+    rm -f -- "$out_dir/feature-landings.json.tmp"
+    die "staged feature-landings.json failed schema validation (schema_version 1, a commit head, cards of {sha, at_ms, pr})"
+  }
+  mv -f -- "$out_dir/feature-landings.json.tmp" "$out_dir/feature-landings.json"
+  artifacts+=(feature-landings.json)
+  say "staged feature-landings.json"
 fi
 
 declare -A sums=()

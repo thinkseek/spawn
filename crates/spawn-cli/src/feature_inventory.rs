@@ -719,9 +719,10 @@ usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]
        additional subcommands:
          generate [--root <dir>] [--registry <file>] [--apply] [--force] [--json]
-         sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]";
+         sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]
+         landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)";
 
-/// Entrypoint for `spawn features <scan|associate|check|graph|generate|sync>`.
+/// Entrypoint for `spawn features <scan|associate|check|graph|generate|sync|landings>`.
 pub fn command(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(USAGE.to_string());
@@ -733,10 +734,44 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "graph" => cmd_graph(rest),
         "generate" => cmd_generate(rest),
         "sync" => cmd_sync(rest),
+        "landings" => cmd_landings(rest),
         other => Err(format!(
-            "unknown features subcommand {other:?}; expected scan, check, associate, graph, generate, or sync"
+            "unknown features subcommand {other:?}; expected scan, check, associate, graph, generate, sync, or landings"
         )),
     }
+}
+
+/// `spawn features landings`: write `feature-landings.json`
+/// ([`crate::feature_landings`]) for the release built from `--root`'s
+/// HEAD, to `--out` (mode 0644, atomically) or standard output.
+fn cmd_landings(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut registry: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let slot = match flag.as_str() {
+            "--root" => &mut root,
+            "--registry" => &mut registry,
+            "--out" => &mut out,
+            other => return Err(format!("unexpected argument {other:?}")),
+        };
+        let value = rest
+            .next()
+            .ok_or_else(|| format!("{flag} requires a path"))?;
+        *slot = Some(PathBuf::from(value));
+    }
+    let root = root.unwrap_or_else(default_root);
+    let registry = registry.unwrap_or_else(|| default_registry_path(&root));
+    let landings = crate::feature_landings::build(&root, &load_registry(&registry)?)?;
+    let mut text = serde_json::to_string(&landings)
+        .map_err(|error| format!("serialize feature landings: {error}"))?;
+    text.push('\n');
+    match out {
+        Some(out) => write_text_atomic(&out, &text, Some(0o644), "feature landings")?,
+        None => print!("{text}"),
+    }
+    Ok(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

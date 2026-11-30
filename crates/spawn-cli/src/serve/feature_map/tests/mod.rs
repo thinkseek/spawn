@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 
 use super::ControlPlaneFallback;
 use super::answer::{
-    NO_OWNER_FILE_LANDINGS, build, build_with_owner_landings,
+    NO_MAIN_LANDINGS, NO_OWNER_FILE_LANDINGS, build, build_with_owner_landings,
     build_with_owner_landings_and_fallback, read_map,
 };
+use super::main_landings::{CardCommits, MainFacts, MainLandings};
 use super::mapping::parse_mapping;
 use super::model::{Facts, Native, Source, Spec};
 use super::owner_landings::{
@@ -26,6 +27,7 @@ mod control_plane;
 mod deploys;
 mod first_parent;
 mod graph;
+mod main_landings;
 mod mapping;
 mod owner_landings;
 mod records;
@@ -99,6 +101,15 @@ fn mission() -> serde_json::Value {
     })
 }
 
+/// No mission's release landings.
+static NO_MAIN_BY_MISSION: std::collections::BTreeMap<i64, &CardCommits> =
+    std::collections::BTreeMap::new();
+
+/// The main landings of a host that serves no release.
+fn no_main() -> MainFacts<'static> {
+    MainFacts::of(&[], &NO_MAIN_LANDINGS, None)
+}
+
 fn facts_of<'a>(
     landings: &'a [serde_json::Value],
     verifications: &'a [serde_json::Value],
@@ -115,6 +126,7 @@ fn facts_of<'a>(
         anchor,
         blockers,
         owner_file_landings: &NO_OWNER_FILE_LANDINGS,
+        main_landings: &NO_MAIN_BY_MISSION,
     }
 }
 
@@ -134,6 +146,7 @@ fn facts_anchored<'a>(
         anchor: Some(anchor),
         blockers,
         owner_file_landings: &NO_OWNER_FILE_LANDINGS,
+        main_landings: &NO_MAIN_BY_MISSION,
     }
 }
 

@@ -58,6 +58,19 @@ Two consequences worth stating:
   live sibling. If one landed objective is unverified (or failed), a live
   sibling does not make the capability verified. The gaps name the objective
   that is behind.
+- **A capability that names no objective lands by its files.** Its
+  deliverable files are its code, configuration and scripts; its
+  documentation counts only when documentation is all it lists. It is
+  implemented once a change to one of them reached main: a gated owner
+  landing of its mission (`spawn mission push`), or a first-parent commit of
+  main that the release lists in `feature-landings.json` (§5), a GitHub merge
+  with its pull request. The newer of the two is its landing, and the deploy
+  rule above decides live. No objective verifies it, so it is never verified.
+- **A domain is only as far as its direct capabilities.** Every domain
+  takes the lowest state among its direct deliverable children (research
+  initiatives and sub-domains aside) and, when it names objectives, its own
+  objectives; one planned child holds it at planned. The answer names the
+  children it rolled up (`rollup`).
 
 ## 3. The mapping (identity only)
 
@@ -167,7 +180,7 @@ The map never shows a percentage. It names what is missing:
 | `not_deployed` | landed after the newest successful deploy |
 | `no_deploy_record` | the mission is shipped by a deploy and none has been recorded |
 | `live_not_observable` | no deploy ships this mission's source |
-| `no_task` | planned, and no task has ever been assigned |
+| `no_task` | planned, no task has ever been assigned, and the provenance names none |
 | `accepted_without_landing` | an accepted task of a mission with no gate: it never lands |
 | `objective_missing` | the mapping names an objective the backlog does not hold |
 | `no_objective` | the mapping names no objective at all |
@@ -189,6 +202,8 @@ default 10) answers:
   "generated_at_ms": 1795...,
   "deploy": {"event": 17, "at_ms": ..., "ok": false, "head": "eee...", "by": "owner", "reason": "..."} | null,
   "live_anchor": {"event": 8, "at_ms": ..., "ok": true, "head": "bbb...", "by": "landing", "reason": ""} | null,
+  "main_landings": {"state": "read", "path": "/.../current/feature-landings.json", "head": "fff...", "cards": 50}
+                 | {"state": "not_in_release" | "unreadable" | "no_release", ...},
   "missions": [{
     "id": 4, "text": "...", "state": "active", "halted": null, "baseline": "...",
     "sources": ["/.../missions/spawn.git"], "gate": "/...", "accept": "gate",
@@ -230,7 +245,16 @@ negation) are separate evidence. `state` is the furthest one every named
 objective supports; it does not rewrite the others. `deploy` is the newest
 deploy of any outcome (read within a bounded window for display);
 `live_anchor` is the newest successful deploy over the whole log, so a run of
-failures never hides the one that shipped the source. `backlog_error` names a
+failures never hides the one that shipped the source. `main_landings` says
+what the files-only landings stand on: the release's `feature-landings.json`
+beside the coverage snapshot the host serves (`read`, with the commit it was
+built from), none in that release (`not_in_release`), a file that failed its
+checks (`unreadable`, with the error), or a host serving a source tree
+(`no_release`). The release build writes it (`spawn features landings`, from a
+full clone, in `scripts/fleet-build-manifest.sh`); it speaks only for the
+missions tracking Spawn's own repository, and only for capabilities that name
+no objective. A merge's evidence row is `{"kind": "main_commit", "commit",
+"pr", "commits", "at_ms"}`. `backlog_error` names a
 backlog that could not be read — a directory that was moved or deleted is an
 error, not an empty backlog: the mission has no backlog objectives then, a
 readable mapping may still supply its capabilities, and the page says why

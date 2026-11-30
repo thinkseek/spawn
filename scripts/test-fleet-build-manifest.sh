@@ -224,6 +224,29 @@ if [ "${1-}" = "features" ] && [ "${2-}" = "scan" ]; then
   printf '{"root":"%s","registry_path":"%s","registry_writable":false,"read_only_reason":"precomputed snapshot","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":0,"in_scope":0,"covered":0,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{},"file_to_features":{}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[]}\n' "$seen_root" "$seen_registry" > "$out_file"
   exit 0
 fi
+# `features landings` as the real one answers: FAKE_LANDINGS=shallow refuses
+# like a shallow clone, =bad writes a file of the wrong shape.
+if [ "${1-}" = "features" ] && [ "${2-}" = "landings" ]; then
+  shift 2
+  out_file=""
+  args=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --out) out_file=$2; shift 2 ;;
+      *) args="$args $1"; shift ;;
+    esac
+  done
+  [ -n "$out_file" ] || exit 1
+  case "${FAKE_LANDINGS-}" in
+    shallow) echo "features landings: . is a shallow clone" >&2; exit 1 ;;
+    bad) printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1,"pr":0}]}}\n' \
+      "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
+    *) printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304}],"cap-b":[]}}\n' \
+      "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" > "$out_file" ;;
+  esac
+  printf 'landings in %s:%s\n' "$PWD" "$args" >> "${FAKE_LOG:-/dev/null}"
+  exit 0
+fi
 [ "${1-}" = --version ] && { echo "v3-spawn"; exit 0; }
 exit 0
 EOF
@@ -233,16 +256,29 @@ make_bin "$cp_bins/spawn-hc" v3-hc
 printf '{"schema_version":1,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"features":[]}\n' > "$cp_repo/docs/feature-map/registry.json"
 
 out_cp="$root/out-control-plane"
+export FAKE_LOG="$root/fake-spawn.log"
 run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo" --out-dir "$out_cp"
 check "control-plane: build exits 0" '[ "$rc" = 0 ]'
 check "control-plane: SHA256SUMS written and no release.manifest" '[ -f "$out_cp/SHA256SUMS" ] && [ ! -e "$out_cp/release.manifest" ] && [ ! -e "$out_cp/SHA256SUMS.tmp" ]'
 check "control-plane: exactly expected artifacts staged" \
-  '[ "$(ls -A "$out_cp" | LC_ALL=C sort | tr "\n" " ")" = "SHA256SUMS feature-coverage.json registry.json spawn spawn-hc spawn-node-gateway web.tar.gz " ]'
+  '[ "$(ls -A "$out_cp" | LC_ALL=C sort | tr "\n" " ")" = "SHA256SUMS feature-coverage.json feature-landings.json registry.json spawn spawn-hc spawn-node-gateway web.tar.gz " ]'
+check "control-plane: feature-landings.json is written by spawn features landings over the feature root" \
+  'grep -qxF "landings in $(cd "$cp_repo" && pwd -P): --root . --registry docs/feature-map/registry.json" "$FAKE_LOG"'
+check "control-plane: feature-landings.json is non-empty, non-executable 0644 and listed in SHA256SUMS" \
+  '[ -s "$out_cp/feature-landings.json" ] && [ ! -x "$out_cp/feature-landings.json" ] && [ "$(manifest_sum "$out_cp/SHA256SUMS" feature-landings.json)" = "$(sum "$out_cp/feature-landings.json")" ]'
 check "control-plane: JSON artifacts are non-empty and non-executable 0644" \
   '[ -s "$out_cp/feature-coverage.json" ] && [ ! -x "$out_cp/feature-coverage.json" ] && [ -s "$out_cp/registry.json" ] && [ ! -x "$out_cp/registry.json" ]'
 check "control-plane: feature-coverage.json uses portable relative root and registry paths" \
   'grep -q "\"root\":\"\\.\"" "$out_cp/feature-coverage.json" && grep -q "\"registry_path\":\"docs/feature-map/registry.json\"" "$out_cp/feature-coverage.json"'
 check "control-plane: SHA256SUMS verifies cleanly" '(cd "$out_cp" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+
+# The landings are main's history: a shallow clone, or a file of another shape, is no release.
+FAKE_LANDINGS=shallow refused "control-plane landings from a shallow clone" 1 \
+  --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo"
+check "refuse: a failed landings run names the full clone it needs" 'grep -q "must be a full git clone" <<<"$out"'
+FAKE_LANDINGS=bad refused "control-plane landings of the wrong shape" 1 \
+  --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-root "$cp_repo"
+check "refuse: the wrong shape is named" 'grep -q "feature-landings.json failed schema validation" <<<"$out"'
 
 # Live scan with external --feature-registry normalizes portable paths and leaks zero host paths.
 cp "$cp_repo/docs/feature-map/registry.json" "$root/ext-registry.json"
@@ -253,6 +289,8 @@ check "control-plane external registry: build exits 0" '[ "$rc" = 0 ]'
 check "control-plane external registry: normalized to portable root/registry_path with zero host paths" \
   'grep -q "\"root\":\"\\.\"" "$out_cp_ext/feature-coverage.json" && grep -q "\"registry_path\":\"docs/feature-map/registry.json\"" "$out_cp_ext/feature-coverage.json" && ! grep -qF "$root" "$out_cp_ext/feature-coverage.json"'
 check "control-plane external registry: SHA256SUMS verifies cleanly" '(cd "$out_cp_ext" && sha256sum -c SHA256SUMS >/dev/null 2>&1)'
+check "control-plane external registry: landings read the same registry" \
+  'grep -qxF "landings in $(cd "$cp_repo" && pwd -P): --root . --registry $(cd "$root" && pwd -P)/ext-registry.json" "$FAKE_LOG"'
 
 # Prebuilt coverage snapshot cross-compile path without running $bin_dir/spawn.
 out_cp_pre="$root/out-control-plane-prebuilt"
@@ -260,20 +298,47 @@ printf '#!/bin/sh\necho "should not execute target binary" >&2; exit 99\n' > "$c
 cat > "$root/pre-cov.json" <<'EOF'
 {"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":0,"in_scope":0,"covered":0,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{},"file_to_features":{}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[]}
 EOF
+printf '{"schema_version":1,"head":"%s","cards":{"cap-a":[{"sha":"%s","at_ms":1700000000000,"pr":304},{"sha":"%s","at_ms":1690000000000,"pr":null}],"cap-b":[]}}\n' \
+  "$(printf 'a%.0s' {1..40})" "$(printf 'b%.0s' {1..40})" "$(printf 'e%.0s' {1..64})" > "$root/pre-landings.json"
+pre_landings=(--feature-landings "$root/pre-landings.json")
 run_build --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
   --feature-coverage "$root/pre-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" \
-  --out-dir "$out_cp_pre"
+  "${pre_landings[@]}" --out-dir "$out_cp_pre"
 check "control-plane prebuilt: valid portable snapshot exits 0" '[ "$rc" = 0 ] && cmp -s "$out_cp_pre/feature-coverage.json" "$root/pre-cov.json"'
+check "control-plane prebuilt: the prebuilt landings are staged as they are and listed" \
+  'cmp -s "$out_cp_pre/feature-landings.json" "$root/pre-landings.json" && (cd "$out_cp_pre" && sha256sum -c SHA256SUMS >/dev/null 2>&1) && grep -q "  feature-landings.json$" "$out_cp_pre/SHA256SUMS"'
+refused "control-plane prebuilt coverage without its landings" 2 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-coverage "$root/pre-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane --feature-landings beside a --feature-root build" 2 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-root "$cp_repo" "${pre_landings[@]}"
+refused "--feature-landings in node mode" 2 --spawn-sha "$spawn_sha" --node-sha "$node_sha" --bin-dir "$bins" "${pre_landings[@]}"
+: > "$root/empty-landings.json"
+refused "control-plane prebuilt empty landings" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+  --feature-coverage "$root/pre-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" \
+  --feature-landings "$root/empty-landings.json"
+for bad_landings in \
+  '.cards["cap-a"][0].extra = 1' \
+  '.cards["cap-a"][0].pr = 0' \
+  '.cards["cap-a"][0].sha |= ascii_upcase' \
+  '.cards["cap-a"][1] |= del(.pr)' \
+  '.head = "abc1234"' \
+  '.schema_version = 2' \
+  '.cards["cap-b"] = {}'; do
+  jq -c "$bad_landings" "$root/pre-landings.json" > "$root/bad-landings.json"
+  refused "control-plane prebuilt landings with $bad_landings" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" \
+    --feature-coverage "$root/pre-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" \
+    --feature-landings "$root/bad-landings.json"
+done
 
 # Blocker 5 regressions: prebuilt inputs with host absolute paths or incomplete schema MUST fail closed.
 printf '{"root":"/pre","registry_path":"/pre/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1,"scanned_at_ms":1700000000000,"initiative_id":"spawn","boundary":{"project_name":"Spawn","description":"d","included_categories":[],"exclusions":[]},"counts":{"total_seen":0,"in_scope":0,"covered":0,"unassociated_wild":0,"stale_references":0,"explicit_exclusions":0,"multi_feature_files":0,"orphan_features":0,"invalid_relations":0},"unassociated_files":[],"stale_references":[],"excluded_files":[],"bidirectional_index":{"feature_to_files":{},"file_to_features":{}},"consistency":{"orphan_features":[],"dangling_relations":[],"self_links":[],"cycle_errors":[],"duplicate_feature_ids":[],"invalid_paths":[]}},"features":[]}\n' > "$root/pre-cov-abs.json"
-refused "control-plane prebuilt absolute paths" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-abs.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane prebuilt absolute paths" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-abs.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
 printf '{"root":".","registry_path":"docs/feature-map/registry.json","registry_writable":false,"read_only_reason":"precomputed","report":{"schema_version":1},"features":[]}\n' > "$root/pre-cov-incomplete.json"
-refused "control-plane prebuilt incomplete report schema" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-incomplete.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane prebuilt incomplete report schema" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-incomplete.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
 sed 's/"registry_writable":false/"registry_writable":true/' "$root/pre-cov.json" > "$root/pre-cov-writable.json"
-refused "control-plane prebuilt writable flag" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-writable.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane prebuilt writable flag" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-writable.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
 sed 's/"schema_version":1/"schema_version":2/' "$root/pre-cov.json" > "$root/pre-cov-badver.json"
-refused "control-plane prebuilt wrong schema_version" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-badver.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane prebuilt wrong schema_version" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/pre-cov-badver.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
 
 # Control-plane error paths fail closed.
 refused "control-plane missing feature-root/coverage" 2 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web"
@@ -283,7 +348,7 @@ cp "$cp_bins/spawn" "$root/cp-no-gw/spawn"
 chmod 0755 "$root/cp-no-gw/spawn"
 refused "control-plane missing spawn-node-gateway" 1 --mode control-plane --bin-dir "$root/cp-no-gw" --web-dir "$web" --feature-root "$cp_repo"
 : > "$root/empty-cov.json"
-refused "control-plane empty coverage file" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/empty-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json"
+refused "control-plane empty coverage file" 1 --mode control-plane --bin-dir "$cp_bins" --web-dir "$web" --feature-coverage "$root/empty-cov.json" --feature-registry "$cp_repo/docs/feature-map/registry.json" "${pre_landings[@]}"
 
 # Native deploy/self-upgrade.sh compatibility check (SHA256SUMS + current/{feature-coverage,registry}.json + unit drop-ins).
 upgrade_sh="$here/../deploy/self-upgrade.sh"
@@ -296,7 +361,9 @@ if [ -x "$upgrade_sh" ]; then
   up_out=$(SPAWN_RSI_DIR="$rsi_cp" SPAWN_UNIT_DIR="$cp_units" bash "$upgrade_sh" --role control-plane --version v1-cp --rsi-dir "$rsi_cp" --allow-no-active-units 2>&1)
   up_rc=$?
   set -e
-  check "control-plane self-upgrade accepts feature-coverage.json + registry.json (rc=$up_rc)" '[ "$up_rc" = 0 ]'
+  check "control-plane self-upgrade accepts feature-coverage.json + registry.json + feature-landings.json (rc=$up_rc)" '[ "$up_rc" = 0 ]'
+  check "control-plane self-upgrade serves feature-landings.json beside the coverage snapshot, never as a binary" \
+    '[ -f "$rsi_cp/current/feature-landings.json" ] && cmp -s "$rsi_cp/current/feature-landings.json" "$out_cp/feature-landings.json" && [ ! -e "$rsi_cp/bin/feature-landings.json" ]'
   check "control-plane self-upgrade exposes current JSONs, excludes from bin/, and enables snapshot drop-ins" \
     '[ -f "$rsi_cp/current/feature-coverage.json" ] && [ -f "$rsi_cp/current/registry.json" ] && [ -L "$rsi_cp/bin/spawn" ] && [ -L "$rsi_cp/bin/spawn-node-gateway" ] && [ ! -e "$rsi_cp/bin/feature-coverage.json" ] && [ ! -e "$rsi_cp/bin/registry.json" ] && grep -qxF "Environment=SPAWN_FEATURE_COVERAGE_SNAPSHOT=$rsi_cp/current/feature-coverage.json" "$cp_units/spawn-serve.service.d/50-feature-coverage-snapshot.conf" && grep -qxF "Environment=SPAWN_FEATURE_REGISTRY=$rsi_cp/current/registry.json" "$cp_units/spawn-core.service.d/50-feature-coverage-snapshot.conf"'
   echo 'tamper' >> "$rsi_cp/releases/v1-cp/feature-coverage.json"
