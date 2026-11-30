@@ -60,22 +60,22 @@ pub(super) const PATH: &str = "/api/actions";
 /// a shared one: longer than the page's slowest poll of the boards while
 /// its stream is live (the missions summary, 15 s, stretched four times),
 /// so the list never reads a board the page reads itself.
-pub(super) const INPUT_AGE: Duration = Duration::from_secs(90);
+const INPUT_AGE: Duration = Duration::from_secs(90);
 
 /// The five boards as read, and the ones that could not be.
-pub(super) struct Read {
-    pub(super) attention: Option<Attention>,
-    pub(super) missions: Option<Missions>,
-    pub(super) alerts: Option<Vec<Alert>>,
-    pub(super) fleet: Option<Fleet>,
-    pub(super) approvals: Option<Vec<Approval>>,
+struct Read {
+    attention: Option<Attention>,
+    missions: Option<Missions>,
+    alerts: Option<Vec<Alert>>,
+    fleet: Option<Fleet>,
+    approvals: Option<Vec<Approval>>,
     /// Each board not read: `{board, error}`.
-    pub(super) unread: Vec<Value>,
+    unread: Vec<Value>,
 }
 
 impl Read {
     /// The boards from their answers' bodies (or why each was not read).
-    pub(super) fn from_bodies(
+    fn from_bodies(
         attention: Result<Value, String>,
         missions: Result<Value, String>,
         alerts: Result<Value, String>,
@@ -117,7 +117,7 @@ impl Read {
 }
 
 /// The answer from the boards as read, as of `now`.
-pub(super) fn compose(read: &Read, now: f64, locale: Locale) -> Value {
+fn compose(read: &Read, now: f64, locale: Locale) -> Value {
     let boards = Boards {
         attention: read.attention.as_ref(),
         missions: read.missions.as_ref(),

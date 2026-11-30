@@ -20,9 +20,13 @@ const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
 const GIB: i64 = 1024 * 1024 * 1024;
 
+/// `base` with `fields` (an object) set over it: each value moves in.
 fn with(mut base: Value, fields: Value) -> Value {
-    for (key, value) in fields.as_object().expect("fields are an object") {
-        base[key] = value.clone();
+    let Value::Object(fields) = fields else {
+        panic!("fields are an object, not {fields}");
+    };
+    for (key, value) in fields {
+        base[key] = value;
     }
     base
 }
@@ -846,139 +850,83 @@ fn each_thing_is_said_once_a_halted_mission_and_a_waiting_session_are_the_needs_
     assert_eq!(fold(&[], &queue).approvals.len(), queue.len());
 }
 
-#[test]
-fn home_keeps_critical_outage_and_owner_alerts_and_halted_missions_and_quiets_the_noisy_ones() {
-    let now = NOW;
-    let at = |ago: i64| json!({ "fired_at_ms": now - ago });
-    let alerts = json!([
+/// The open alerts of a busy day, each fired minutes ago: an outage, the
+/// integrator down, an owner's landing waiting, a stuck session, a stuck
+/// session judged since without a score, and every kind Home quiets.
+fn busy_alerts() -> Value {
+    let fired = |ago: i64, key: &str, kind: &str, subject: &str, evidence: Value| {
+        let fields = json!({ "fired_at_ms": NOW - ago, "evidence": evidence });
+        alert(key, kind, subject, fields)
+    };
+    let bare = |key: &str, kind: &str, subject: &str| fired(MIN, key, kind, subject, Value::Null);
+    json!([
         with(
-            alert(
-                "deploy_failed:abc",
-                "deploy_failed",
-                "deploy",
-                json!({ "text": "deploy failed on v1", "evidence": null })
-            ),
-            at(60_000)
+            bare("deploy_failed:abc", "deploy_failed", "deploy"),
+            json!({ "text": "deploy failed on v1" })
         ),
-        with(
-            alert(
-                "integrator_down",
-                "integrator_down",
-                "integrator",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
+        bare("integrator_down", "integrator_down", "integrator"),
+        fired(
+            MIN,
+            "owner_request_waiting:7",
+            "owner_request_waiting",
+            "landing #7",
+            json!({ "withdraw": "spawn mission push --withdraw 7" })
         ),
-        with(
-            alert(
-                "owner_request_waiting:7",
-                "owner_request_waiting",
-                "landing #7",
-                json!({ "evidence": { "withdraw": "spawn mission push --withdraw 7" } })
-            ),
-            at(60_000)
+        fired(
+            2 * MIN,
+            "agent_stuck:s1",
+            "agent_stuck",
+            "s1",
+            json!({ "stuck": 0.9, "command": "spawn task restart --id 12" })
         ),
-        with(
-            alert(
-                "agent_stuck:s1",
-                "agent_stuck",
-                "s1",
-                json!({ "evidence": { "stuck": 0.9, "command": "spawn task restart --id 12" } })
-            ),
-            at(120_000)
+        fired(
+            3 * MIN,
+            "agent_stuck:s_stale",
+            "agent_stuck",
+            "s_stale",
+            json!({ "stuck": 0.7 })
         ),
-        with(
-            alert(
-                "agent_stuck:s_stale",
-                "agent_stuck",
-                "s_stale",
-                json!({ "evidence": { "stuck": 0.7 } })
-            ),
-            at(180_000)
+        bare("mission_idle:6:40", "mission_idle", "mission #6"),
+        bare("backup_stale:pg", "backup_stale", "pg"),
+        bare("admission_wait:w", "admission_wait", "pool"),
+        bare("validator_defect:1", "validator_defect", "main"),
+        bare("message_not_taken:s1", "message_not_taken", "s1"),
+        bare("source_away:4", "source_away", "mission #4"),
+        bare(
+            "guardrail_out_of_range:disk",
+            "guardrail_out_of_range",
+            "disk"
         ),
-        with(
-            alert(
-                "mission_idle:6:40",
-                "mission_idle",
-                "mission #6",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "backup_stale:pg",
-                "backup_stale",
-                "pg",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "admission_wait:w",
-                "admission_wait",
-                "pool",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "validator_defect:1",
-                "validator_defect",
-                "main",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "message_not_taken:s1",
-                "message_not_taken",
-                "s1",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "source_away:4",
-                "source_away",
-                "mission #4",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-        with(
-            alert(
-                "guardrail_out_of_range:disk",
-                "guardrail_out_of_range",
-                "disk",
-                json!({ "evidence": null })
-            ),
-            at(60_000)
-        ),
-    ]);
+    ])
+}
+
+/// The answer, asked for in Chinese, on a busy day: [`busy_alerts`], a
+/// mission halted, the two sessions the stuck alerts are about judged (one
+/// without a score since its alert fired), and the dispatcher's view down.
+fn busy_day() -> Value {
     let agents = json!([
-        { "session_id": "s1", "agent_id": "w1", "live": true, "judged_at_ms": now - 10_000, "judgement": { "stuck": 0.9, "reason": "looping" } },
-        { "session_id": "s_stale", "agent_id": "w_stale", "live": true, "judged_at_ms": now - 5_000, "judgement": { "stuck": null, "reason": "judge skipped" } },
+        { "session_id": "s1", "agent_id": "w1", "live": true, "judged_at_ms": NOW - 10_000, "judgement": { "stuck": 0.9, "reason": "looping" } },
+        { "session_id": "s_stale", "agent_id": "w_stale", "live": true, "judged_at_ms": NOW - 5_000, "judgement": { "stuck": null, "reason": "judge skipped" } },
     ]);
     let missions = json!({ "missions": [{
         "id": 4, "text": "Mission Four", "state": "active", "halted": "scenario failed",
-        "halt": { "event": 99, "at_ms": now - 30_000, "gone": null }, "tasks": [],
+        "halt": { "event": 99, "at_ms": NOW - 30_000, "gone": null }, "tasks": [],
     }], "residents": [], "holds": [] });
     let read = Read::from_bodies(
         Err("HTTP 503: busy".to_string()),
         Ok(missions),
-        Ok(alerts),
+        Ok(busy_alerts()),
         Ok(json!({ "agents": agents })),
         Ok(json!({ "items": [] })),
     );
-    let answer = compose(&read, ms(now), Locale::Zh);
-    let needs = answer["needs"].as_array().expect("needs");
+    compose(&read, ms(NOW), Locale::Zh)
+}
+
+#[test]
+fn home_keeps_critical_outage_and_owner_alerts_and_halted_missions_and_quiets_the_noisy_ones() {
+    let answer = busy_day();
     assert_eq!(
-        keys(needs),
+        keys(answer["needs"].as_array().expect("needs")),
         [
             "alert:agent_stuck:s1",
             "alert:deploy_failed:abc",
@@ -987,18 +935,45 @@ fn home_keeps_critical_outage_and_owner_alerts_and_halted_missions_and_quiets_th
             "halted:4"
         ]
     );
-    assert_eq!(needs[1]["title"], "部署失败");
-    assert_eq!(needs[0]["command"], "spawn task restart --id 12");
+}
+
+#[test]
+fn an_item_is_titled_in_the_asked_language() {
+    let answer = busy_day();
+    let needs = answer["needs"].as_array().expect("needs");
+    assert_eq!(find(needs, "alert:deploy_failed:abc")["title"], "部署失败");
+}
+
+#[test]
+fn a_stuck_alert_names_the_command_its_evidence_carries() {
+    let answer = busy_day();
+    let needs = answer["needs"].as_array().expect("needs");
     assert_eq!(
-        answer["counts"],
+        find(needs, "alert:agent_stuck:s1")["command"],
+        "spawn task restart --id 12"
+    );
+}
+
+#[test]
+fn the_counts_are_the_needs_to_act_on_and_the_outages_among_them() {
+    assert_eq!(
+        busy_day()["counts"],
         json!({ "act": 5, "know": 0, "needs_act": 5, "outages": 2 }),
         "deploy_failed and integrator_down count as outages"
     );
+}
+
+#[test]
+fn a_board_that_could_not_be_read_is_named_in_unread() {
     assert_eq!(
-        answer["unread"],
+        busy_day()["unread"],
         json!([{ "board": "attention", "error": "HTTP 503: busy" }])
     );
-    assert_eq!(answer["generated_at_ms"], json!(now));
+}
+
+#[test]
+fn the_answer_says_when_it_was_made() {
+    assert_eq!(busy_day()["generated_at_ms"], json!(NOW));
 }
 
 #[test]

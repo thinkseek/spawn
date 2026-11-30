@@ -86,7 +86,7 @@ fn missing_always_on(boards: &Boards<'_>) -> usize {
     let present = |id: &str| {
         agents
             .iter()
-            .any(|agent| agent.session_id == id || agent.agent_id == id)
+            .any(|agent| agent.session_id == id || agent.id == id)
     };
     let residents = boards
         .missions
