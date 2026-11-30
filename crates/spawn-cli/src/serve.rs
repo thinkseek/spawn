@@ -2137,7 +2137,7 @@ fn handle(request: Request, shared: &Shared) -> Result<(), String> {
     // The PWA shell is the binary's own (serve/pwa.rs), whatever the
     // built directory holds.
     if let Some(asset) = pwa::asset(path) {
-        return pwa::respond(request, asset);
+        return pwa::respond(request, asset, &shared.web);
     }
     if reader(path, query).is_none() {
         return static_file(request, &shared.web, path);
