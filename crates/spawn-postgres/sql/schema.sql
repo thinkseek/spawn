@@ -12025,14 +12025,11 @@ create trigger spawn_ref_log_untruncated
 -- `spawn_ref_land_main`). Returns `p_id` when newly inserted. When a row is
 -- already recorded (also by a concurrent writer: `on conflict do nothing`
 -- covers both the `id` primary key and `spawn_snapshots_git_oid_key`):
---   * same `id`: returns it when `(git_oid, tree, parents)` match. The
---     content is the identity, so another project importing the same
---     history records nothing and names this row from its refs;
---     `project` and `created_at_ms` are first-writer-wins provenance, as
---     are concurrent writers' stamps of the same content-addressed
---     snapshot;
+--   * same `id`: returns it when `(git_oid, tree, parents, project)` match.
+--     `created_at_ms` is first-writer-wins metadata: concurrent writers of
+--     the same content-addressed snapshot stamp it with their own clocks;
 --   * same `git_oid`, other `id`: returns the existing (canonical) id when
---     `(tree, parents)` match: the same Git commit content recorded
+--     `(tree, parents, project)` match: the same Git commit content recorded
 --     concurrently under another digest.
 -- Anything else raises `23505`.
 create or replace function spawn_snapshot_record(
@@ -12069,12 +12066,10 @@ begin
 
     select * into v_existing from spawn_snapshots where id = p_id;
     if found then
-        -- The content is the identity: a second project importing the same
-        -- history records nothing, and its refs name this row. `project`
-        -- and `created_at_ms` are first-writer-wins provenance.
         if v_existing.git_oid = p_git_oid
            and v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents then
+           and v_existing.parents is not distinct from v_parents
+           and v_existing.project = p_project then
             return v_existing.id;
         end if;
         raise exception 'snapshot % is recorded already with different content', p_id
@@ -12084,7 +12079,8 @@ begin
     select * into v_existing from spawn_snapshots where git_oid = p_git_oid;
     if found then
         if v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents then
+           and v_existing.parents is not distinct from v_parents
+           and v_existing.project = p_project then
             return v_existing.id;
         end if;
         raise exception 'git_oid % is recorded already as snapshot % with different content',
@@ -12309,6 +12305,17 @@ begin
            ) then
             raise exception 'task % has no accepted gate verdict matching base % and candidate %',
                             p_task_id, v_base_snap.git_oid, v_new_snap.git_oid
+                using errcode = '42501';
+        end if;
+
+        -- A task lands only on the project that recorded its snapshots:
+        -- base and candidate are that project's work. Without this,
+        -- mission A's accepted task could advance mission B's main when B
+        -- names A's snapshots (content-addressed rows are shared storage).
+        if v_base_snap.project <> p_project or v_new_snap.project <> p_project then
+            raise exception 'task % does not belong to project %: base % is %''s, candidate % is %''s',
+                            p_task_id, p_project, p_expected_base, v_base_snap.project,
+                            p_new_snapshot, v_new_snap.project
                 using errcode = '42501';
         end if;
 

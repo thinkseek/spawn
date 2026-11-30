@@ -561,24 +561,32 @@ board | jq -e --argjson id "$t2" '.missions[].tasks[] | select(.id == $id) | .re
   fail "a mission without sources saw the default repository"
 pass "a mission without sources works in a scratch workspace"
 
-# A mission sourced from another repository, whose default branch is not main.
+# A mission sourced from another repository. Its branch is main (D6), even
+# while the repository's HEAD is on another branch.
 other=$work/other
-git init -q --initial-branch=trunk "$other"
+git init -q --initial-branch=main "$other"
 printf 'x\n' >"$other/OTHER_MARKER.txt"
 git -C "$other" add -A
 git -C "$other" -c user.name=e2e -c user.email=e2e@localhost commit -qm other
+git -C "$other" checkout -q -b trunk
+printf 'z\n' >"$other/TRUNK_ONLY_MARKER.txt"
+git -C "$other" add -A
+git -C "$other" -c user.name=e2e -c user.email=e2e@localhost commit -qm trunk-only
 sourced=$("$bin" mission add --text "E2E sourced mission" --source "$other" | jq -r .mission)
 t3=$(sup task assign --mission "$sourced" --kind ephemeral --worker probe --brief "E2E:REPORT probe" | jq -r .task)
 probe=$(board | jq -r --argjson id "$t3" '.missions[].tasks[] | select(.id == $id) | .session_id')
 wait_for 60 "the ephemeral report" state_is "$t3" reported
 board | jq -e --argjson id "$t3" '.missions[].tasks[] | select(.id == $id) | .report | test("OTHER_MARKER")' >/dev/null ||
   fail "the sourced mission's worker did not get its repository"
+board | jq -e --argjson id "$t3" '.missions[].tasks[] | select(.id == $id) | .report | test("TRUNK_ONLY_MARKER") | not' >/dev/null ||
+  fail "the sourced mission followed the source's HEAD, not its main"
 sup task accept --id "$t3" >/dev/null
 gone() { ! live "$probe"; }
 wait_for 60 "the ephemeral worker to be stopped" gone
 pass "an ephemeral worker got its mission's repository, reported, and was stopped once accepted"
 
 # The source moves on (a merge lands); the next new worker starts from it.
+git -C "$other" checkout -q main
 printf 'y\n' >"$other/NEWER_MARKER.txt"
 git -C "$other" add -A
 git -C "$other" -c user.name=e2e -c user.email=e2e@localhost commit -qm newer

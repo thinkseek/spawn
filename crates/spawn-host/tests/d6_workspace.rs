@@ -2516,18 +2516,17 @@ fn publish_test_v2_main(
         transcript_ref: None,
         message: "land main doc".to_string(),
     };
+    let at_ms = clock_ms.fetch_add(1_000, Ordering::Relaxed);
+    let candidate = spawn_cas::CommitV2 {
+        tree: next_main_tree.clone(),
+        parents: vec![main0.id.clone()],
+        at_ms,
+        actor: main_actor.clone(),
+        intent: main_intent.clone(),
+        git_compat_body: None,
+    };
     let pre_main_oid = cas
-        .project_commit_object_oid(
-            &CommitObject::V2(spawn_cas::CommitV2 {
-                tree: next_main_tree.clone(),
-                parents: vec![main0.id.clone()],
-                at_ms: clock_ms.load(Ordering::Relaxed),
-                actor: main_actor.clone(),
-                intent: main_intent.clone(),
-                git_compat_body: None,
-            }),
-            &[main0.git_oid],
-        )
+        .project_commit_object_oid(&CommitObject::V2(candidate.clone()), &[main0.git_oid])
         .expect("project oid");
     let task_id = setup_accepted_task(
         &ledger.pg,
@@ -2545,7 +2544,7 @@ fn publish_test_v2_main(
                 expected_ref: Some(&main0.id),
                 tree: &next_main_tree,
                 parents: std::slice::from_ref(&main0.id),
-                created_at_ms: clock_ms.fetch_add(1_000, Ordering::Relaxed),
+                created_at_ms: at_ms,
                 actor: &main_actor,
                 intent: &main_intent,
                 git_compat_body: None,

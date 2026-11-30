@@ -110,8 +110,9 @@ pub struct SnapshotRow {
     pub tree: String,
     /// Parent snapshot `sha256:<64 hex>` digests in first-parent order.
     pub parents: Vec<String>,
-    /// The project whose import recorded this content first; any project's
-    /// refs may name the snapshot (the content is the identity).
+    /// The project whose import recorded this content. The row is shared
+    /// storage: it grants nothing, and each caller is authorized against
+    /// its own project (refs, source history, task binding).
     pub project: String,
     /// Lifecycle state (`live` or `collected`).
     pub state: SnapshotState,

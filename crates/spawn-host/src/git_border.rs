@@ -22,8 +22,8 @@ use spawn_cas::{
 };
 
 use crate::cas_merkle::{
-    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, RefLedger, is_pointer_sized,
-    project_commit_git_body,
+    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
+    is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
 use crate::tree_path::nul_fields;
@@ -236,11 +236,17 @@ impl GitBorderAdapter {
             self.init_bare_mirror(mirror_dir)?;
         }
 
-        let plan = build_export_plan(store, ledger, targets)?;
+        let plan = build_export_plan(store, ledger, mirror_dir, targets)?;
         // A checkpoint exports on every commit: only the commits the mirror
         // does not have yet are streamed, and an existing parent is named by
-        // its OID. One probe for the whole ancestry.
-        let existing = self.existing_commits(mirror_dir, &plan.expected_commits)?;
+        // its OID. The ledger planned the walk when it could (one probe per
+        // ancestry level, stopping at the mirror's commits); a plan built
+        // from the CAS is probed once for the whole ancestry.
+        let existing = if plan.fully_planned {
+            plan.held.clone()
+        } else {
+            self.existing_commits(mirror_dir, &plan.expected_commits)?
+        };
         let marks_path = temp_marks_path();
         let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_prefix = format!("refs/d6-stage/run-{}-{run_id}", std::process::id());
@@ -332,21 +338,34 @@ impl GitBorderAdapter {
         mirror_dir: &Path,
         snapshot: &Digest,
     ) -> Result<(), D6StoreError> {
-        const STAGE_REF: &str = "refs/spawn/border/materialized";
+        // Fast-import names a ref for every commit. Give this
+        // materialization one of its own and drop it at once: an
+        // interrupted run cannot leave a shared ref behind that a later
+        // materialization would overwrite or a reader would take for a
+        // branch.
+        let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_ref = format!("refs/d6-stage/materialize-{}-{run_id}", std::process::id());
         self.export_refs(
             store,
             ledger,
             mirror_dir,
             &[BorderRefTarget {
-                git_ref: STAGE_REF.to_string(),
+                git_ref: stage_ref.clone(),
                 snapshot: snapshot.clone(),
             }],
         )?;
         let out = run_with_stdin(
             self.git_bare(mirror_dir).args(["update-ref", "--stdin"]),
-            format!("delete {STAGE_REF}\n").as_bytes(),
+            format!("delete {stage_ref}\n").as_bytes(),
         )?;
-        ensure_git_ok("update-ref delete", &out)
+        ensure_git_ok("update-ref delete", &out)?;
+        // An interrupted materialization of an older build could have left
+        // this fixed ref behind; it names nothing anyone started.
+        let _ = self
+            .git_bare(mirror_dir)
+            .args(["update-ref", "-d", "refs/spawn/border/materialized"])
+            .output();
+        Ok(())
     }
 
     /// The commits of `expected` the mirror already holds: one
@@ -386,6 +405,42 @@ impl GitBorderAdapter {
             .filter(|(_, oid)| present.contains(*oid))
             .map(|(digest, oid)| (digest.clone(), *oid))
             .collect())
+    }
+
+    /// The OIDs among `oids` the mirror already holds: one
+    /// `git cat-file --batch-check` for the whole level (the answer stream
+    /// is drained while the request is written).
+    fn mirror_has_commits(
+        &self,
+        mirror_dir: &Path,
+        oids: &[GitOid],
+    ) -> Result<HashSet<GitOid>, D6StoreError> {
+        if oids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut input = String::with_capacity(oids.len() * 41);
+        for oid in oids {
+            let _ = writeln!(input, "{oid}");
+        }
+        let out = run_with_stdin(
+            self.git_bare(mirror_dir)
+                .args(["cat-file", "--batch-check"]),
+            input.as_bytes(),
+        )?;
+        ensure_git_ok("cat-file --batch-check", &out)?;
+        let mut present = HashSet::with_capacity(oids.len());
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(hex), Some(kind)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if kind != "missing"
+                && let Ok(oid) = GitOid::parse_hex(hex)
+            {
+                present.insert(oid);
+            }
+        }
+        Ok(present)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -815,7 +870,15 @@ impl GitBorderAdapter {
         // Durability barrier before publishing snapshots/refs to PG ledger & refs.journal.
         store.cas().sync_store()?;
 
-        Self::record_imported_snapshots(ledger, project, &commit_order, &reused, &mut commit_map)?;
+        Self::record_imported_snapshots(
+            store,
+            ledger,
+            project,
+            &raw_refs,
+            &commit_order,
+            &reused,
+            &mut commit_map,
+        )?;
 
         let imported_refs = self.publish_imported_refs(
             store,
@@ -837,9 +900,20 @@ impl GitBorderAdapter {
     /// Record in `ledger` the commits this import built (not the ones it
     /// reused), under the canonical id the ledger answers, so the refs that
     /// follow name the row that exists.
+    ///
+    /// The canonical id can be another digest than the v1 snapshot this
+    /// import built (a native `spawn-commit-v2` recorded earlier for the
+    /// same Git commit). That row is usable only when this root's CAS
+    /// holds its envelope: the v1 object built here is a different,
+    /// content-addressed object, and substituting the id silently would
+    /// leave every later export reading a missing envelope. When the CAS
+    /// has the canonical object, use it; otherwise fail here, naming the
+    /// project, ref, Git OID and missing digest.
     fn record_imported_snapshots(
+        store: &CasMerkleStore,
         ledger: &dyn RefLedger,
         project: &str,
+        raw_refs: &[SourceRef],
         commit_order: &[GitOid],
         reused: &HashSet<GitOid>,
         commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
@@ -859,9 +933,23 @@ impl GitBorderAdapter {
                     *at_ms,
                 )?
             };
-            if let Some(entry) = commit_map.get_mut(commit_oid)
-                && entry.0 != canonical_id
-            {
+            let Some(entry) = commit_map.get_mut(commit_oid) else {
+                continue;
+            };
+            if entry.0 != canonical_id {
+                if !store.cas().has(&canonical_id) {
+                    let reference = raw_refs
+                        .iter()
+                        .find(|raw| raw.commit_oid == *commit_oid)
+                        .or_else(|| raw_refs.first())
+                        .map_or_else(|| project.to_string(), |raw| raw.git_ref.clone());
+                    return Err(D6StoreError::MissingSnapshotObject {
+                        project: project.to_string(),
+                        reference,
+                        git_oid: commit_oid.to_hex(),
+                        snapshot: canonical_id.to_string(),
+                    });
+                }
                 entry.0 = canonical_id;
             }
         }
@@ -912,12 +1000,21 @@ impl GitBorderAdapter {
             }
 
             let seq = match raw.kind {
-                // `main` belongs to the gate: an import bootstraps it when
-                // the project has none, and never advances it (a source
-                // that moved on is imported as commits; work that starts
-                // from them forks their OID). The source's ref is still
-                // verified below; `ref_seq = 0` says nothing was published.
-                D6RefKind::Main if expected.is_some() => 0,
+                // An existing ref is D6's truth. `main` belongs to the gate:
+                // an import bootstraps it when the project has none, and
+                // never advances it (a source that moved on is imported as
+                // commits; work that starts from them forks their OID). A
+                // worker's branch, tag or wip ref was advanced durably
+                // before any export, so the mirror copy is stale whenever
+                // the two differ and importing it back would rewind a
+                // checkpoint the agent already made. The source's ref is
+                // still verified below; `ref_seq = 0` says nothing was
+                // published.
+                D6RefKind::Main | D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip
+                    if expected.is_some() =>
+                {
+                    0
+                }
                 D6RefKind::Main => {
                     let _journal_lock = store.lock_refs_journal()?;
                     let seq = ledger.land_main_ref(
@@ -940,6 +1037,8 @@ impl GitBorderAdapter {
                     })?;
                     seq
                 }
+                // An import hydrates history and creates the refs D6
+                // lacks.
                 D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip => {
                     let _journal_lock = store.lock_refs_journal()?;
                     let seq = ledger.cas_ref(
@@ -1268,6 +1367,9 @@ impl GitBorderAdapter {
     }
 }
 
+/// Held snapshot ids and the ledger rows the plan was classified from.
+type MirrorClassification = (HashSet<Digest>, HashMap<Digest, LedgerSnapshot>);
+
 struct ExportPlan {
     topo: Vec<Digest>,
     commits: HashMap<Digest, CommitObject>,
@@ -1275,9 +1377,156 @@ struct ExportPlan {
     expected_trees: HashMap<Digest, GitOid>,
     expected_commits: HashMap<Digest, GitOid>,
     tree_leaves: HashMap<Digest, BTreeMap<Vec<u8>, TreeEntry>>,
+    /// Ancestors the mirror already holds, from the ledger and one
+    /// `cat-file --batch-check` per level: the export stops there.
+    held: HashMap<Digest, GitOid>,
+    /// `held` is the complete answer: no `existing_commits` probe is owed.
+    fully_planned: bool,
+}
+
+/// Classify the targets' ancestry into commits the mirror already holds and
+/// commits to export, from the ledger's rows alone: no CAS object is opened
+/// for an ancestor the mirror holds, and the walk stops at each held
+/// commit, so a long exported history costs one level, not one query per
+/// ancestor. `None`: a target or ancestor has no ledger row, so the plan is
+/// not derivable here and the caller walks the CAS.
+fn classify_against_mirror(
+    adapter: &GitBorderAdapter,
+    ledger: &dyn RefLedger,
+    mirror_dir: &Path,
+    targets: &[BorderRefTarget],
+) -> Result<Option<MirrorClassification>, D6StoreError> {
+    let mut rows: HashMap<Digest, LedgerSnapshot> = HashMap::new();
+    let mut held: HashSet<Digest> = HashSet::new();
+    let mut seen: HashSet<Digest> = HashSet::new();
+    let mut frontier: Vec<Digest> = Vec::new();
+    for target in targets {
+        if seen.insert(target.snapshot.clone()) {
+            frontier.push(target.snapshot.clone());
+        }
+    }
+    while !frontier.is_empty() {
+        let level = std::mem::take(&mut frontier);
+        for id in &level {
+            match ledger.get_snapshot(id)? {
+                Some(row) => {
+                    rows.insert(id.clone(), row);
+                }
+                None => return Ok(None),
+            }
+        }
+        let oids: Vec<GitOid> = level.iter().map(|id| rows[id].git_oid).collect();
+        let present = adapter.mirror_has_commits(mirror_dir, &oids)?;
+        for id in &level {
+            let row = &rows[id];
+            if present.contains(&row.git_oid) {
+                held.insert(id.clone());
+            } else {
+                for parent in &row.parents {
+                    if seen.insert(parent.clone()) {
+                        frontier.push(parent.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some((held, rows)))
 }
 
 fn build_export_plan(
+    store: &CasMerkleStore,
+    ledger: Option<&dyn RefLedger>,
+    mirror_dir: &Path,
+    targets: &[BorderRefTarget],
+) -> Result<ExportPlan, D6StoreError> {
+    let classified = match ledger {
+        Some(ledger) => {
+            classify_against_mirror(&GitBorderAdapter::new(), ledger, mirror_dir, targets)?
+        }
+        None => None,
+    };
+    let Some((held, rows)) = classified else {
+        return build_export_plan_from_cas(store, ledger, targets);
+    };
+    let held_oids: HashMap<Digest, GitOid> = held
+        .iter()
+        .map(|id| (id.clone(), rows[id].git_oid))
+        .collect();
+
+    let mut visited = HashMap::<Digest, CommitObject>::new();
+    let mut stack = targets
+        .iter()
+        .map(|t| t.snapshot.clone())
+        .collect::<VecDeque<_>>();
+    while let Some(id) = stack.pop_front() {
+        if held.contains(&id) || visited.contains_key(&id) {
+            continue;
+        }
+        let commit = store.cas().get_commit_object(&id)?;
+        for parent in commit.parents() {
+            if !held.contains(parent) && !visited.contains_key(parent) {
+                stack.push_back(parent.clone());
+            }
+        }
+        visited.insert(id, commit);
+    }
+
+    let mut topo = Vec::with_capacity(visited.len());
+    let mut perm = HashMap::<Digest, u8>::new();
+    for t in targets {
+        dfs_topo(&t.snapshot, &visited, &held, &mut perm, &mut topo)?;
+    }
+
+    let mut projected_bodies = HashMap::with_capacity(visited.len());
+    let mut expected_trees = HashMap::new();
+    let mut expected_commits = HashMap::new();
+    let mut tree_leaves = HashMap::new();
+    for id in &topo {
+        let commit = &visited[id];
+        let tree_digest = commit.tree();
+        if !tree_leaves.contains_key(tree_digest) {
+            let leaves = store.flatten_tree(tree_digest)?;
+            tree_leaves.insert(tree_digest.clone(), leaves);
+        }
+        let tree_oid = store.project_tree_oid(tree_digest)?;
+        let mut p_oids = Vec::with_capacity(commit.parents().len());
+        for p in commit.parents() {
+            let p_oid = expected_commits
+                .get(p)
+                .or_else(|| held_oids.get(p))
+                .ok_or_else(|| D6StoreError::InvalidInput(format!("missing planned parent {p}")))?;
+            p_oids.push(*p_oid);
+        }
+        let git_body = project_commit_git_body(commit);
+        let commit_oid = store.project_commit_object_oid(commit, &p_oids)?;
+
+        if let Some(row) = rows.get(id)
+            && (row.tree != *tree_digest || row.git_oid != commit_oid)
+        {
+            return Err(D6StoreError::OidMismatch {
+                what: "ledger_snapshot",
+                expected: commit_oid.to_hex(),
+                actual: row.git_oid.to_hex(),
+            });
+        }
+        projected_bodies.insert(id.clone(), git_body);
+        expected_trees.insert(id.clone(), tree_oid);
+        expected_commits.insert(id.clone(), commit_oid);
+    }
+
+    Ok(ExportPlan {
+        topo,
+        commits: visited,
+        projected_bodies,
+        expected_trees,
+        expected_commits,
+        tree_leaves,
+        held: held_oids,
+        fully_planned: true,
+    })
+}
+
+fn build_export_plan_from_cas(
     store: &CasMerkleStore,
     ledger: Option<&dyn RefLedger>,
     targets: &[BorderRefTarget],
@@ -1301,10 +1550,11 @@ fn build_export_plan(
         visited.insert(id, commit);
     }
 
+    let no_terminal = HashSet::new();
     let mut topo = Vec::with_capacity(visited.len());
     let mut perm = HashMap::<Digest, u8>::new();
     for t in targets {
-        dfs_topo(&t.snapshot, &visited, &mut perm, &mut topo)?;
+        dfs_topo(&t.snapshot, &visited, &no_terminal, &mut perm, &mut topo)?;
     }
 
     let mut projected_bodies = HashMap::with_capacity(visited.len());
@@ -1348,15 +1598,21 @@ fn build_export_plan(
         expected_trees,
         expected_commits,
         tree_leaves,
+        held: HashMap::new(),
+        fully_planned: false,
     })
 }
 
 fn dfs_topo(
     id: &Digest,
     commits: &HashMap<Digest, CommitObject>,
+    terminal: &HashSet<Digest>,
     state: &mut HashMap<Digest, u8>,
     out: &mut Vec<Digest>,
 ) -> Result<(), D6StoreError> {
+    if terminal.contains(id) {
+        return Ok(());
+    }
     match state.get(id).copied() {
         Some(2) => return Ok(()),
         Some(1) => {
@@ -1371,7 +1627,7 @@ fn dfs_topo(
         .get(id)
         .ok_or_else(|| D6StoreError::InvalidInput(format!("missing snapshot {id}")))?;
     for parent in commit.parents() {
-        dfs_topo(parent, commits, state, out)?;
+        dfs_topo(parent, commits, terminal, state, out)?;
     }
     state.insert(id.clone(), 2);
     out.push(id.clone());
@@ -1786,11 +2042,31 @@ fn run_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(stdin_bytes)?;
-        stdin.flush()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| D6StoreError::InvalidInput("child stdin was not piped".to_string()))?;
+    // The child's stdout is drained by `wait_with_output` while this thread
+    // writes stdin. Writing all of stdin first deadlocks as soon as the
+    // child fills its stdout pipe (`cat-file --batch-check` on a large
+    // history: one answer line per input line).
+    let bytes = stdin_bytes.to_vec();
+    let writer = std::thread::Builder::new()
+        .name("spawn-git-stdin".to_string())
+        .spawn(move || {
+            stdin.write_all(&bytes)?;
+            stdin.flush()
+        })?;
+    let out = child.wait_with_output()?;
+    let written = writer
+        .join()
+        .map_err(|_| D6StoreError::InvalidInput("git stdin writer panicked".to_string()))?;
+    // A failing child already explains itself on stderr (its reader may have
+    // stopped reading); a successful one must have consumed all input.
+    if out.status.success() {
+        written?;
     }
-    Ok(child.wait_with_output()?)
+    Ok(out)
 }
 
 fn ensure_git_ok(action: &str, out: &std::process::Output) -> Result<(), D6StoreError> {
@@ -1815,4 +2091,114 @@ struct ParsedGitCommit {
     parent_oids: Vec<GitOid>,
     commit_body: Vec<u8>,
     committer_ms: i64,
+}
+
+#[cfg(test)]
+mod stdin_drain_tests {
+    use super::{ensure_git_ok, run_with_stdin};
+    use crate::Scratch;
+    use std::fmt::Write as _;
+    use std::process::Stdio;
+
+    /// Review probe (D2): the presence probe writes one request line per
+    /// ancestor. On a 5,731-commit history that is 234,971 bytes, more than
+    /// a pipe holds; writing it all before reading deadlocks. The probe must
+    /// answer every OID without hanging.
+    #[test]
+    fn a_large_presence_probe_drains_its_answers() {
+        const COMMITS: usize = 5_731;
+        let scratch = Scratch::new("stdin-drain");
+        let repo = scratch.join("big.git");
+        let out = crate::test_git_command()
+            .args(["init", "--quiet", "--bare"])
+            .arg(&repo)
+            .output()
+            .expect("init bare");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut stream = String::new();
+        for i in 0..COMMITS {
+            let message = format!("commit {i}");
+            let payload = format!("{i}\n");
+            let _ = writeln!(stream, "commit refs/heads/main\nmark :{}", i + 1);
+            let _ = writeln!(
+                stream,
+                "committer Spawn Test <test@example.invalid> {} +0000",
+                1_700_000_000 + i
+            );
+            let _ = writeln!(stream, "data {}", message.len());
+            let _ = writeln!(stream, "{message}");
+            if i > 0 {
+                let _ = writeln!(stream, "from :{i}");
+            }
+            let _ = writeln!(stream, "M 100644 inline file.txt\ndata {}", payload.len());
+            let _ = writeln!(stream, "{payload}");
+        }
+        stream.push_str("done\n");
+        let mut import = crate::test_git_command()
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["fast-import", "--quiet", "--force", "--done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("fast-import");
+        let stdout = {
+            use std::io::Write as _;
+            let mut stdin = import.stdin.take().expect("stdin");
+            stdin.write_all(stream.as_bytes()).expect("write stream");
+            stdin.flush().expect("flush");
+            drop(stdin);
+            import.wait_with_output().expect("wait")
+        };
+        assert!(
+            stdout.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stdout.stderr)
+        );
+
+        let revs = crate::test_git_command()
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["rev-list", "refs/heads/main"])
+            .output()
+            .expect("rev-list");
+        assert!(revs.status.success());
+        let oids: Vec<&str> = std::str::from_utf8(&revs.stdout)
+            .expect("utf8")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(oids.len(), COMMITS);
+        let mut probe = String::with_capacity(COMMITS * 41);
+        for oid in &oids {
+            let _ = writeln!(probe, "{oid}");
+        }
+        assert!(probe.len() > 234_000, "the probe is the reviewer's volume");
+
+        let out = run_with_stdin(
+            crate::test_git_command()
+                .arg("--git-dir")
+                .arg(&repo)
+                .args(["cat-file", "--batch-check"]),
+            probe.as_bytes(),
+        )
+        .expect("the probe must not deadlock");
+        ensure_git_ok("cat-file --batch-check", &out).expect("probe succeeds");
+        let answers = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            answers
+                .lines()
+                .filter(|line| line.split(' ').nth(1) == Some("commit"))
+                .count(),
+            COMMITS,
+            "every OID is answered"
+        );
+    }
 }
