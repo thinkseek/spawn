@@ -60,6 +60,13 @@ ring = "0.17"
 zeroize = "1"
 base64 = "0.22"
 sha1 = "0.11"
+# SIGTERM drains and SIGHUP reloads in place (`spawn loop`, `spawn integrate`,
+# `spawn serve`, `spawn-node-gateway`): the handlers only set flags.
+signal-hook = { version = "0.3", default-features = false }
+# The listening socket systemd passes a socket-activated unit (`LISTEN_FDS`,
+# deploy/systemd/*.socket), taken without unsafe code; only the binaries that
+# serve (`spawn-cli`, `spawn-node-gateway`) use it.
+listenfd = "1"
 
 [profile.dev]
 debug = "line-tables-only"

@@ -135,6 +135,270 @@ systemctl --user enable --now spawn-node-gateway
 journalctl --user -u spawn-node-gateway -n 5   # listen address, cells, public primary key
 ```
 
+### Socket activation, drain and reload (opt-in per host)
+
+`spawn-serve`, `spawn-node-gateway` and `spawn-core` stop gracefully and
+reload in place:
+
+- **SIGTERM drains** (a stop, a restart, a deploy). Streams are told
+  `retry: 250` then `event: restart`, so the page reconnects within a
+  quarter second with its `Last-Event-ID` (nothing is lost up to 500
+  events). The answers under way get up to 10 s, then the process exits 0
+  (`KillMode=mixed`, `TimeoutStopSec=20`). Each connection already taken,
+  one still waiting for a worker included, gets one answer, saying
+  `Connection: close`; no later request on it is read. A connection not
+  yet taken stays in the socket's queue for the next process.
+- **SIGHUP reloads** (`systemctl --user reload <unit>`). It reads the
+  unit's environment file again (`SPAWN_RELOAD_FILE`) and changes these
+  limits in place:
+  - serve: `SPAWN_SERVE_SSE_SLOTS` and `SPAWN_SERVE_STREAMS_PER_PEER`;
+  - gateway: `SPAWN_NODE_GATEWAY_API_PER_WINDOW` and
+    `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW`.
+
+  Changing anything only a restart can apply (a database URL, the
+  address, a socket path, the token, a pool size, the workers) refuses
+  the whole reload, and the settings in force stay. The file is read as
+  one `NAME=value` per line, a value bare or in one pair of quotes on its
+  line, spaces and tabs around the name and the value dropped as systemd
+  drops them: a quoted value over several lines, a line (a comment's too)
+  ending in `\`, a backslash, a carriage return inside a line, or an
+  `export NAME=value` line fails the whole reload (systemd could read
+  those lines otherwise; it drops `export NAME` as no name, so a reload
+  taking it would set what a restart ignores). The journal says `config.reloaded`, `config.reload_refused`
+  or `config.reload_failed`, with the keys' names and the rule broken,
+  never their values or the file's path. A reload runs on a thread of its
+  own: one that stalls reading its file never holds a stop.
+- **The `.socket` units hold the port across restarts.** With one
+  installed, systemd keeps the port (`spawn-serve.socket`: 8787,
+  `spawn-node-gateway.socket`: 18096, `spawn-core.socket`: `core.sock`) and
+  passes it to each new process. A connection made during a restart waits
+  in the socket's queue instead of being refused, so a node keeps beating
+  through a gateway restart and its leases are not fenced. Without a
+  `.socket` unit each service binds its port itself, as before (the
+  services only `Wants=` their socket).
+- **`READY=1` without `Type=notify`.** Each of the three services tells
+  systemd `READY=1` once it serves (its socket bound or taken, its signal
+  and reload threads up), and `RELOADING=1`, `STOPPING=1` and `STATUS=`.
+  The units stay `Type=simple` with `NotifyAccess=main`, so systemd
+  takes those notices but never waits for `READY=1`: an automated
+  rollback (`deploy/self-upgrade.sh`, `deploy/upgrade-watchdog.sh`, which
+  restart the installed units) or a manual one to a binary older than
+  this, which never says it, does not hang its restart. Whether a front
+  serves is checked by its caller instead (`deploy/deploy.sh` below,
+  `self-upgrade.sh`'s health probes). `Type=notify` can follow once every
+  rollback target says `READY=1`.
+
+`deploy/sync-units.sh` never installs a new unit, so enable each socket
+once by hand. Check first that its listen address matches the service:
+
+- `spawn-serve.socket` must listen on `SPAWN_SERVE_ADDRESS`;
+- `spawn-node-gateway.socket` must listen on `SPAWN_NODE_GATEWAY_LISTEN`.
+
+If they differ, the service refuses the socket and exits 78, and its unit
+does not restart. A LAN host overrides `ListenStream=` in the drop-in
+named in `host-local`:
+
+```sh
+# Only where SPAWN_SERVE_ADDRESS is not 127.0.0.1:8787 (e.g. 0.0.0.0:8787):
+mkdir -p ~/.config/systemd/user/spawn-serve.socket.d
+printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:8787\n' \
+  >~/.config/systemd/user/spawn-serve.socket.d/50-listen.conf
+# The same for the gateway: spawn-node-gateway.socket.d/50-listen.conf.
+
+cp deploy/systemd/spawn-serve.socket deploy/systemd/spawn-node-gateway.socket ~/.config/systemd/user/
+systemctl --user daemon-reload
+# A running service holds its port: stop it, let the socket take the port,
+# then start the service on the socket.
+systemctl --user stop spawn-serve.service
+systemctl --user enable --now spawn-serve.socket
+systemctl --user start spawn-serve.service
+journalctl --user -u spawn-serve -n 3     # "on the socket systemd passed"
+# The same three steps for spawn-node-gateway, and on a go-uds host for
+# spawn-core (spawn-core.socket).
+```
+
+Stop a socket with its service, in one call (`systemctl --user stop
+spawn-serve.socket spawn-serve.service`), never the service first: a
+connection queued on the socket in between starts the service again.
+
+A `spawn serve --ipc` started without `spawn-core.socket` never removes
+what is at its `core.sock` path: it refuses to start over a path that is
+not a socket, one a socket listens on, or a socket file left behind
+(removing that could race `spawn-core.socket` replacing it). It sets up
+everything that can fail (its pools, its signal handlers, its reload
+thread) before it publishes its socket, so a start that fails leaves no
+socket behind. A core removes the socket it bound when it exits, but one
+killed first (past `TimeoutStopSec=`) leaves it: stop the socket unit, or
+remove the file left behind (`rm "$XDG_RUNTIME_DIR/spawn/core.sock"`),
+then start it again.
+
+`spawn-core.socket` and a core that binds the socket itself never publish
+at one path. The socket unit's `ExecStartPre=` takes `core.sock.lock` with
+`flock -n` (the lock a core holds while it serves) and leaves
+`core.sock.systemd` before systemd binds the socket; its `ExecStopPost=`
+removes that marker. A core refuses to bind while the marker is there,
+and at its exit removes its own socket only while it holds the lock and
+the marker is absent. So start the socket unit with no core running (stop
+the service first, as above): while a core holds the lock, the socket
+unit fails to start. A marker left by a socket unit that never stopped
+(its user manager killed) is removed by hand: `rm
+"$XDG_RUNTIME_DIR/spawn/core.sock.systemd"`.
+
+An automated rollback (`deploy/self-upgrade.sh --rollback`,
+`deploy/upgrade-watchdog.sh`) brings its units back one at a time. Where
+a unit's socket unit is installed (neither not found nor masked) and it,
+or the gateway's credential watcher `spawn-node-gateway.path`, is not
+inactive, the watcher, the socket and the unit stop in one call
+(`systemctl --user stop spawn-node-gateway.path spawn-node-gateway.socket
+spawn-node-gateway.service`), so a release older than the handover can
+bind its port itself, and the rollback says so; then the unit restarts
+(`--job-mode=ignore-requirements`, which does not start the socket
+again). A failed stop or restart fails the rollback there, every unit
+before it already back; so does a socket or watcher whose `LoadState`
+cannot be read (`systemctl show` fails, or answers nothing usable), before
+the unit restarts. A unit stopped this way and not yet back verified
+healthy is named in `rollback-stopped-units` in the RSI dir, one
+`<role> <state> <unit>` line each (by its full name: `--units
+spawn-node-gateway` means `spawn-node-gateway.service`). `stopped` (its
+restart not done, or failed) means still down from the rollback's own
+stop: a retried rollback (or the next upgrade) of that role brings it
+back instead of taking it for one its owner stopped. A stop call that
+fails records `stopped` only when the unit ran before the call and no
+longer runs after it (its stop took effect though another unit named in
+the call did not stop); a unit that did not run before (crashed, say), or
+still runs, gets back the line it had before (none, `restarted` or
+`stopped`). `stopping` (written just before the stop; left by a run
+killed during it, or by a failed stop call when the unit's `ActiveState`
+could not be read) counts as down while the unit does not run, and is
+dropped once it runs. A `stopped` unit found running (its owner started
+it) is recorded `restarted`. `restarted` (restarted by a rollback or an
+upgrade, or started by its owner, not yet verified) means an ordinary
+unit again: brought back if it crashed, left stopped, and its line
+dropped, if its owner stopped it cleanly since. A start and a clean stop
+both made between two runs, of a `stopped` unit or of a `stopping` one a
+killed run left, are not seen: the unit is brought back. A run reads and changes only its own role's lines, and
+removes only the units it restarted and verified; a run with `--units`
+that leaves a recorded unit out keeps it there, and a later run of its
+role without `--units` brings it back. A unit stopped cleanly by its
+owner is not restarted, and its socket and watcher are left as they
+are. The socket and the watcher
+stay stopped, but a plain restart of the service (its `Wants=`), a
+credential written once the watcher runs again, or a reboot starts the
+socket again: put the socket away as below until a release with the
+handover is back, then start the watcher again. Where the release rolled
+back to takes the socket, hand the port back as above (stop the service,
+start the socket, start the service).
+
+Before a rollback to a binary older than the socket handover, take the
+sockets away for good. `disable --now` alone is not enough: the services
+installed now say `Wants=<name>.socket`, so starting one starts its
+socket again, and an old binary, which binds the port itself, finds it
+taken. A mask stops that, but `systemctl --user mask` makes its link to
+`/dev/null` at the unit's own name in `~/.config/systemd/user/`, and fails
+("File exists") while the regular file copied there above is in its place.
+So move that file out of systemd's search path first. For each socket
+installed:
+
+```sh
+systemctl --user stop spawn-serve.socket spawn-serve.service
+systemctl --user disable spawn-serve.socket
+mkdir -p ~/.config/spawn/sockets-off      # not a directory systemd reads
+mv ~/.config/systemd/user/spawn-serve.socket ~/.config/spawn/sockets-off/
+systemctl --user daemon-reload
+systemctl --user mask spawn-serve.socket  # Wants= can no longer start it
+# The same for spawn-node-gateway and spawn-core. Then install the old
+# binary and its own service files (deploy/sync-units.sh from that commit,
+# which have no Wants= line), daemon-reload, and start the services.
+```
+
+Coming back to a binary with the handover, for each socket put away:
+
+```sh
+systemctl --user unmask spawn-serve.socket  # removes the /dev/null link
+mv ~/.config/spawn/sockets-off/spawn-serve.socket ~/.config/systemd/user/
+systemctl --user daemon-reload
+# Then hand it the port as above: stop the service, enable --now the
+# socket, start the service.
+```
+
+On a go-uds host (Phase 2 below) the Go fronts bind 8787 and 18096
+themselves. A switch stops each outgoing front with every way systemd
+has to start it, in one call: its `.path` credential watcher (it starts
+the service when Keep writes the credential), its `.socket` and its
+`.service`, each one installed. The cutover stops `spawn-serve.socket`
+with `spawn-serve.service`, `spawn-node-gateway.path` and
+`spawn-node-gateway.socket` with `spawn-node-gateway.service`, and
+`spawn-jev-relay.path` with `spawn-jev-relay.service`, then starts an
+installed `spawn-node-edge.path` again. A rollback stops
+`spawn-node-edge.path` with `spawn-node-edge.service`, and
+`spawn-core.socket` with `spawn-core.service`, then restarts
+`spawn-node-gateway.path` and the jev relay. The cutover stops the
+legacy fronts only once spawn-core answers a request on `core.sock`
+(`GET /ipc/v1/hello`, with `curl`): the socket file alone is no sign the
+core is up, since `spawn-core.socket` makes it first.
+
+A switch then waits, within the same `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS`
+(default 15 s), for each front it starts to serve, not only to be
+active: the cutover for spawn-core (`GET /ipc/v1/hello` on `core.sock`),
+`spawn-node-edge` and `spawn-node-gw` (any HTTP answer, on
+`SPAWN_SERVE_ADDRESS` and `SPAWN_NODE_GATEWAY_LISTEN`, a wildcard address
+asked on loopback) and `spawn-node-out` (`GET /out/v1/health` on
+`out.sock`); the rollback for `spawn-serve`, `spawn-node-gateway` (any
+HTTP answer) and `spawn-jev-relay` (`GET /healthz`, 200). The answer
+counts only from the unit itself: systemd must say it is active and
+running, and its main process must hold the socket listening there
+(`/proc`), before the probe and again after it, with the same main
+process. For a Unix socket that is the very file at the path, by inode,
+whatever name it was bound at (the kernel's socket table, unix_diag, read
+with `python3`; a core binds at a temporary name and hard-links it into
+place); where unix_diag cannot be asked, only the listener's
+`SO_PEERCRED` naming the main process counts (so a socket systemd bound
+and passed fails there), never the socket's bound name, which outlives an
+unlink and a replacement; without `python3` it fails. Another process answering on the port or
+the path, or a front still retrying its bind, does not count. Each
+address is the one the unit runs with, read from its installed files,
+never from the deploy's shell: its `EnvironmentFile=` files over its
+drop-ins' `Environment=` over its own `Environment=` over the default,
+words quoted and C-escaped as systemd (v257) reads them, an
+`EnvironmentFile=` path never unquoted and ignored unless absolute. An IPv6 address is written in
+brackets (`[fd00::1]:18096`); an unspecified one (`[::]`) is asked on
+`[::1]`. A front that fails, stops, or does not
+serve in time fails the deploy there. From the first front a switch
+stops until every front it starts serves, `phase2-rollback.pending` in
+the live directory says a rollback is pending: a legacy deploy run then,
+after a cutover or a rollback that failed midway, brings every legacy
+front back even with every Phase 2 unit already stopped.
+
+A deploy stops units; it does not change what starts at boot. Every
+front's service and watcher says `WantedBy=default.target`, so after a
+switch take the outgoing mode out of boot too, or a reboot starts the
+old fronts beside the new ones and one of them takes the shared port:
+
+- **go-uds host:** disable the legacy fronts, those installed:
+
+  ```sh
+  systemctl --user disable spawn-serve.service spawn-node-gateway.service \
+    spawn-node-gateway.path spawn-jev-relay.service spawn-jev-relay.path
+  ```
+
+  and put away `spawn-serve.socket` and `spawn-node-gateway.socket`;
+- **legacy host:** disable the Phase 2 units, those installed:
+
+  ```sh
+  systemctl --user disable spawn-node-edge.service spawn-node-edge.path \
+    spawn-node-gw.service spawn-node-out.service spawn-core.service
+  ```
+
+  and put away `spawn-core.socket`.
+
+Put a socket away the same way as for a rollback above (stop with the
+service, disable, move the file out, daemon-reload, mask), so neither a
+reboot nor a service's `Wants=` starts it. Switching back: `enable` the
+incoming mode's services and `.path` units again (the same lists), and
+bring each of its sockets back as above (unmask, move the file back,
+daemon-reload, enable). `systemctl --user disable` fails on a unit that
+is not installed: name only those that are.
+
 ### Smooth self-upgrade and external watchdog
 
 Because `deploy/sync-units.sh` only updates units already present in
@@ -471,7 +735,7 @@ itself has no hold to take (the live binary predates it): stop
    ```sh
    SPAWN_DEPLOY_EDGE_MODE=go-uds bash deploy/deploy.sh <verdict-file>   # or --main / --landed
    ```
-   The deploy runs in strict sequence: preflight check (before backup/stop) -> `sync-units.sh --apply` (installs/updates the 4 Phase 2 units) -> restarts `spawn-core.service` and waits up to `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (default 15 s) for `$XDG_RUNTIME_DIR/spawn/core.sock` (`-S`) -> if `core.sock` is not ready in time, **aborts fail-closed without stopping any legacy unit** -> once `core.sock` is ready, stops active legacy units (`spawn-serve`, `spawn-node-gateway`, `spawn-jev-relay.path`, `spawn-jev-relay`) -> starts `spawn-node-edge`, `spawn-node-gw`, `spawn-node-out`, restarts `spawn-loop` / `spawn-integrate`, and verifies all 4 Phase 2 units are `active`.
+   The deploy runs in strict sequence: preflight check (before backup/stop) -> `sync-units.sh --apply` (installs/updates the 4 Phase 2 units) -> restarts `spawn-core.service` and waits up to `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (default 15 s) for the core to answer `GET /ipc/v1/hello` on `$XDG_RUNTIME_DIR/spawn/core.sock` (`curl --unix-socket`; the socket file alone is not enough, `spawn-core.socket` makes it before the core is up) -> if the core does not answer in time, **aborts fail-closed without stopping any legacy unit** -> once it answers, stops the legacy fronts, each with its installed `.path` and `.socket` in one call whatever state the units are in, an activating service too (`spawn-serve.socket spawn-serve.service`, `spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service`, `spawn-jev-relay.path spawn-jev-relay.service`; a unit never installed is left out and said) -> starts `spawn-node-edge`, `spawn-node-gw`, `spawn-node-out`, restarts `spawn-loop` / `spawn-integrate`, and waits until each of the 4 Phase 2 fronts serves, not only is `active` ("Socket activation" above; a failure keeps `phase2-rollback.pending`, so the next legacy deploy rolls back).
 
 3. **Post-cutover verification**:
    ```sh
@@ -482,13 +746,16 @@ itself has no hold to take (the live binary predates it): stop
    ```
 
 4. **Reversible rollback (`go-uds` -> `legacy`)**:
-   Running a normal deploy (or omitting `SPAWN_DEPLOY_EDGE_MODE`) with `SPAWN_DEPLOY_EDGE_MODE=legacy` automatically detects active Phase 2 units, stops `spawn-node-{edge,gw,out}.service` and `spawn-core.service` **before** restarting `spawn-loop`, `spawn-integrate`, `spawn-serve`, `spawn-node-gateway`, and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts):
+   Running a normal deploy (or omitting `SPAWN_DEPLOY_EDGE_MODE`) with `SPAWN_DEPLOY_EDGE_MODE=legacy` automatically detects running Phase 2 units (activating ones too), stops `spawn-node-{edge,gw,out}.service` (the edge with `spawn-node-edge.path`, in one call) and `spawn-core.service` (with `spawn-core.socket`, in one call) **before** restarting `spawn-loop`, `spawn-integrate`, `spawn-serve`, `spawn-node-gateway` (and its `.path`), and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts), each waited for until it serves, and clears `phase2-rollback.pending` only then (a rollback that fails keeps it, and the next legacy deploy finishes it); then disable the Phase 2 units for boot ("Socket activation" above):
    ```sh
    SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict-file>   # or --main
    ```
    For immediate manual unit rollback without rebuilding:
    ```sh
    systemctl --user stop spawn-node-edge spawn-node-gw spawn-node-out spawn-core
+   # With spawn-node-edge.path or spawn-core.socket installed, name each in
+   # that same call (... spawn-node-edge.path spawn-core.socket ...), or a
+   # Keep token write or a connection starts its service again.
    systemctl --user restart spawn-loop spawn-integrate spawn-serve spawn-node-gateway spawn-jev-relay.path spawn-jev-relay
    ```
 

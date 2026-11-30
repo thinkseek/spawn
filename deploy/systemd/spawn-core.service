@@ -1,6 +1,10 @@
 [Unit]
 Description=Spawn: local UDS IPC control core (spawn serve --ipc) on core.sock
-After=network-online.target
+After=network-online.target spawn-core.socket
+# With spawn-core.socket installed (README.md, "Socket activation") systemd
+# holds core.sock and passes it (LISTEN_FDS): a request made while the core
+# restarts waits; without it the core binds the socket itself, as before.
+Wants=spawn-core.socket
 
 [Service]
 # Not the owner's checkout: nothing live reads it (deploy/deploy.sh).
@@ -13,12 +17,35 @@ Environment=SPAWN_WEB_DIR=%h/.local/share/spawn-rsi/web
 # the controller, the deployed commit's, not the working directory.
 Environment=SPAWN_FEATURE_ROOT=%h/.local/share/spawn-rsi/controllers/spawn
 Environment=SPAWN_CAS_ROOT=%h/.local/share/spawn-rsi/cas
-RuntimeDirectory=spawn
-RuntimeDirectoryMode=0700
+# What SIGHUP reads again (ExecReload); a setting only a restart changes
+# refuses the reload (journal: config.*).
+Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env
+# No RuntimeDirectory=: it removes %t/spawn at every stop, and with it the
+# socket spawn-core.socket holds (and spawn-node-out's out.sock). The socket
+# unit makes the directory 0700; without it the core makes it 0700 itself,
+# and removes the socket it bound when it exits.
 UMask=0077
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn serve --ipc --ipc-sock %t/spawn/core.sock --cas %h/.local/share/spawn-rsi/cas
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM drains: no new connection, each ends after the request it answers,
+# streams told `event: restart`, at most 10 s, then exit 0.
+KillMode=mixed
+TimeoutStopSec=20
+# Type=simple (the default) with NotifyAccess=main: the process says
+# READY=1 once it serves, and RELOADING=1, STOPPING=1 and STATUS=, but
+# systemd does not wait for READY=1, so a rollback to a binary older than
+# this (self-upgrade.sh, upgrade-watchdog.sh, by hand), which never says
+# it, does not hang its restart. deploy/deploy.sh checks that the front
+# itself serves. Type=notify can follow once every rollback target says
+# READY=1.
+NotifyAccess=main
+StandardOutput=journal
+StandardError=journal
 Restart=always
 RestartSec=3
+# 78 = a Keep credential refused, or the socket systemd passed is not at
+# --ipc-sock: do not retry-loop.
+RestartPreventExitStatus=78 243
 
 [Install]
 WantedBy=default.target

@@ -8,8 +8,10 @@
 #
 # SPAWN_DEPLOY_EDGE_MODE=legacy (default) | go-uds (opt-in Phase 2 split UDS+Go
 # front cutover: spawn-core.service + spawn-node-{edge,gw,out}.service). Any
-# other value is refused fail-closed. In legacy mode, any active Phase 2 units
-# are stopped before restarting legacy units to prevent :8787/:18096 conflicts.
+# other value is refused fail-closed. In legacy mode, any running Phase 2 units
+# (the edge with its .path watcher, spawn-core with its socket) are stopped
+# before restarting legacy units to prevent :8787/:18096 conflicts. Neither
+# mode changes what starts at boot (deploy/systemd/README.md).
 #
 # The live system runs only what a deploy installed: the binary and UI in
 # $live, and the controller ($live/controllers/spawn, deploy/controller.sh),
@@ -269,7 +271,8 @@ cd "$repo"
 say() { printf 'deploy: %s\n' "$*"; }
 
 # validate_edge_mode: Fail-Closed mode check for SPAWN_DEPLOY_EDGE_MODE and
-# SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS (when go-uds).
+# SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS, in both modes: a cutover waits that
+# long for each Phase 2 front to serve, a rollback for each legacy one.
 validate_edge_mode() {
   case $edge_mode in
   legacy | go-uds) ;;
@@ -277,10 +280,8 @@ validate_edge_mode() {
     die "SPAWN_DEPLOY_EDGE_MODE must be 'legacy' or 'go-uds', not '$edge_mode'; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"
     ;;
   esac
-  if [ "$edge_mode" = go-uds ]; then
-    [[ $core_sock_timeout_secs =~ ^[1-9][0-9]*$ ]] && [ "${#core_sock_timeout_secs}" -le 3 ] && [ "$core_sock_timeout_secs" -le 300 ] ||
-      die "SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS must be a whole number of seconds from 1 to 300, not '$core_sock_timeout_secs'"
-  fi
+  [[ $core_sock_timeout_secs =~ ^[1-9][0-9]*$ ]] && [ "${#core_sock_timeout_secs}" -le 3 ] && [ "$core_sock_timeout_secs" -le 300 ] ||
+    die "SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS must be a whole number of seconds from 1 to 300, not '$core_sock_timeout_secs'"
 }
 
 # node_edge_env_path: host environment file read optionally by spawn-node-edge.service.
@@ -568,79 +569,978 @@ check_phase2_cutover() {
   return 0
 }
 
-wait_for_core_sock() {
-  local sock_path=$1 timeout_secs=$2 max_attempts elapsed=0
-  max_attempts=$((timeout_secs * 5))
-  while [ "$elapsed" -le "$max_attempts" ]; do
-    [ -S "$sock_path" ] && return 0
-    [ "$elapsed" -lt "$max_attempts" ] || break
-    sleep 0.2
-    elapsed=$((elapsed + 1))
+# loopback_http_url <address> <path>: the URL that reaches, from this host,
+# a front listening on <address>: a wildcard (0.0.0.0, the unspecified IPv6
+# address however written: `[::]`, `[::0]`, `[0:0:0:0:0:0:0:0]`; an empty
+# host or a bare port, which jev-relay takes for loopback) is asked on
+# loopback; any other address as it is written.
+loopback_http_url() {
+  local addr=$1 host
+  case $addr in
+  0.0.0.0:*) addr=127.0.0.1:${addr#0.0.0.0:} ;;
+  "["*"]:"*)
+    host=${addr%%]:*}
+    host=${host#\[}
+    [ "$(ipv6_proc_hex "$host" 2>/dev/null)" != 00000000000000000000000000000000 ] || addr="[::1]:${addr##*]:}"
+    ;;
+  :*) addr=127.0.0.1$addr ;;
+  "" | *[!0-9]*) ;;
+  *) addr=127.0.0.1:$addr ;;
+  esac
+  printf 'http://%s%s\n' "$addr" "$2"
+}
+
+# systemd_words <string> <out-array>: <string> split into words as systemd
+# (v257) splits an Environment= value, extract_first_word() with
+# EXTRACT_CUNESCAPE|EXTRACT_UNQUOTE: on unquoted space, tab, newline or
+# carriage return; a single- or double-quoted part, anywhere in a word,
+# keeps its whitespace and loses its quotes; a backslash, quoted or not,
+# starts a C escape ([systemd_cunescape]). An escape it rejects, a quote
+# never closed, or a lone backslash at the end ends the line there: that
+# word and every one after it are dropped, the words before it kept.
+# Bytes, whatever the locale.
+systemd_words() {
+  local LC_ALL=C
+  local sw_s=$1 sw_out=$2 sw_word="" sw_in=0 sw_q="" sw_c sw_i=0 sw_n=${#1} sw_e sw_len
+  local sw_words=()
+  while [ "$sw_i" -lt "$sw_n" ]; do
+    sw_c=${sw_s:sw_i:1}
+    sw_i=$((sw_i + 1))
+    if [ "$sw_c" = "\\" ]; then
+      if ! systemd_cunescape "${sw_s:sw_i:9}"; then
+        sw_in=0 sw_q=""
+        break
+      fi
+      sw_word+=$sw_e
+      sw_i=$((sw_i + sw_len))
+      sw_in=1
+    elif [ -n "$sw_q" ]; then
+      if [ "$sw_c" = "$sw_q" ]; then sw_q=""; else sw_word+=$sw_c; fi
+    else
+      case $sw_c in
+      " " | $'\t' | $'\n' | $'\r')
+        [ "$sw_in" = 0 ] || sw_words+=("$sw_word")
+        sw_word="" sw_in=0
+        ;;
+      \" | \') sw_q=$sw_c sw_in=1 ;;
+      *) sw_word+=$sw_c sw_in=1 ;;
+      esac
+    fi
   done
-  return 1
+  [ -n "$sw_q" ] || [ "$sw_in" = 0 ] || sw_words+=("$sw_word")
+  eval "$sw_out=(\${sw_words[@]+\"\${sw_words[@]}\"})"
+}
+
+# systemd_cunescape <text after a backslash>: the escape it starts, as
+# systemd's cunescape_one() (v257) decodes it, in sw_e (bytes), and its
+# length after the backslash in sw_len; fails on any other escape. `\a`
+# `\b` `\f` `\n` `\r` `\t` `\v` `\\` `\"` `\'`, `\s` (a space); `\xHH` and
+# `\OOO` (three octal digits, at most 255) a byte, never NUL; `\uHHHH` and
+# `\UHHHHHHHH` a code point in UTF-8, never NUL, `\U` also a valid one
+# only (no surrogate, noncharacter or one past 0x10FFFF).
+systemd_cunescape() {
+  local ce_h ce_v
+  sw_len=1
+  case ${1:0:1} in
+  a) sw_e=$'\a' ;;
+  b) sw_e=$'\b' ;;
+  f) sw_e=$'\f' ;;
+  n) sw_e=$'\n' ;;
+  r) sw_e=$'\r' ;;
+  t) sw_e=$'\t' ;;
+  v) sw_e=$'\v' ;;
+  \\) sw_e=\\ ;;
+  \") sw_e=\" ;;
+  \') sw_e=\' ;;
+  s) sw_e=" " ;;
+  x)
+    ce_h=${1:1:2}
+    [[ $ce_h =~ ^[0-9A-Fa-f]{2}$ ]] && [ "$((16#$ce_h))" -ne 0 ] || return 1
+    printf -v sw_e '%b' "\\x$ce_h"
+    sw_len=3
+    ;;
+  [0-7])
+    ce_h=${1:0:3}
+    [[ $ce_h =~ ^[0-7]{3}$ ]] || return 1
+    ce_v=$((8#$ce_h))
+    [ "$ce_v" -ne 0 ] && [ "$ce_v" -le 255 ] || return 1
+    printf -v ce_h '%02x' "$ce_v"
+    printf -v sw_e '%b' "\\x$ce_h"
+    sw_len=3
+    ;;
+  u)
+    ce_h=${1:1:4}
+    [[ $ce_h =~ ^[0-9A-Fa-f]{4}$ ]] && [ "$((16#$ce_h))" -ne 0 ] || return 1
+    utf8_bytes "$((16#$ce_h))"
+    sw_len=5
+    ;;
+  U)
+    ce_h=${1:1:8}
+    [[ $ce_h =~ ^[0-9A-Fa-f]{8}$ ]] || return 1
+    ce_v=$((16#$ce_h))
+    [ "$ce_v" -ne 0 ] && unichar_is_valid "$ce_v" || return 1
+    utf8_bytes "$ce_v"
+    sw_len=9
+    ;;
+  *) return 1 ;;
+  esac
+}
+
+# unichar_is_valid <code point>: as systemd's unichar_is_valid(): below
+# 0x110000, no UTF-16 surrogate, no noncharacter (U+FDD0..U+FDEF, U+xFFFE,
+# U+xFFFF).
+unichar_is_valid() {
+  [ "$1" -lt 1114112 ] && [ "$(($1 & 0xFFFFF800))" -ne 55296 ] &&
+    { [ "$1" -lt 64976 ] || [ "$1" -gt 65007 ]; } && [ "$(($1 & 0xFFFE))" -ne 65534 ]
+}
+
+# utf8_bytes <code point>: its UTF-8 encoding in sw_e, whatever the locale
+# (systemd's utf8_encode_unichar(), which checks nothing).
+utf8_bytes() {
+  local ub_c=$1 ub_f
+  if [ "$ub_c" -lt 128 ]; then
+    printf -v ub_f '\\x%02x' "$ub_c"
+  elif [ "$ub_c" -lt 2048 ]; then
+    printf -v ub_f '\\x%02x\\x%02x' "$((0xC0 | ub_c >> 6))" "$((0x80 | (ub_c & 63)))"
+  elif [ "$ub_c" -lt 65536 ]; then
+    printf -v ub_f '\\x%02x\\x%02x\\x%02x' "$((0xE0 | ub_c >> 12))" "$((0x80 | (ub_c >> 6 & 63)))" "$((0x80 | (ub_c & 63)))"
+  else
+    printf -v ub_f '\\x%02x\\x%02x\\x%02x\\x%02x' "$((0xF0 | ub_c >> 18))" "$((0x80 | (ub_c >> 12 & 63)))" \
+      "$((0x80 | (ub_c >> 6 & 63)))" "$((0x80 | (ub_c & 63)))"
+  fi
+  printf -v sw_e '%b' "$ub_f"
+}
+
+# utf8_valid <string>: whether <string> is valid UTF-8 as systemd's
+# utf8_is_valid() takes it (no overlong form, every code point
+# [unichar_is_valid]); an assignment that is not, systemd ignores.
+utf8_valid() {
+  local LC_ALL=C
+  local uv_s=$1 uv_i=0 uv_n=${#1} uv_b uv_need uv_cp uv_min
+  while [ "$uv_i" -lt "$uv_n" ]; do
+    printf -v uv_b '%d' "'${uv_s:uv_i:1}"
+    uv_i=$((uv_i + 1))
+    [ "$uv_b" -ge 0 ] || uv_b=$((uv_b + 256))
+    if [ "$uv_b" -lt 128 ]; then
+      continue
+    elif [ "$uv_b" -ge 194 ] && [ "$uv_b" -le 223 ]; then
+      uv_need=1 uv_cp=$((uv_b & 31)) uv_min=128
+    elif [ "$uv_b" -ge 224 ] && [ "$uv_b" -le 239 ]; then
+      uv_need=2 uv_cp=$((uv_b & 15)) uv_min=2048
+    elif [ "$uv_b" -ge 240 ] && [ "$uv_b" -le 244 ]; then
+      uv_need=3 uv_cp=$((uv_b & 7)) uv_min=65536
+    else
+      return 1
+    fi
+    while [ "$uv_need" -gt 0 ]; do
+      [ "$uv_i" -lt "$uv_n" ] || return 1
+      printf -v uv_b '%d' "'${uv_s:uv_i:1}"
+      uv_i=$((uv_i + 1))
+      [ "$uv_b" -ge 0 ] || uv_b=$((uv_b + 256))
+      [ "$uv_b" -ge 128 ] && [ "$uv_b" -le 191 ] || return 1
+      uv_cp=$((uv_cp << 6 | (uv_b & 63)))
+      uv_need=$((uv_need - 1))
+    done
+    [ "$uv_cp" -ge "$uv_min" ] && unichar_is_valid "$uv_cp" || return 1
+  done
+}
+
+# unit_file_logical_lines <file> <out-array>: <file>'s lines as systemd
+# (v257, config_parse()) joins them before it parses any, in its order: a
+# line whose first character past whitespace is `#` or `;` is skipped,
+# inside a continuation too (which stays open), checked on the line as
+# read (a UTF-8 BOM before the `#` is no whitespace: not a comment); then
+# the first line found to start with a UTF-8 BOM (EF BB BF, at its very
+# first byte) loses it, and no later BOM is dropped (bom_seen); a line
+# ending in an odd number of backslashes continues on the next one, that
+# backslash replaced by a space; a continuation still open at the end of
+# the file is a line of its own. A trailing carriage return is dropped.
+# Bytes, whatever the locale.
+unit_file_logical_lines() {
+  local LC_ALL=C
+  local ufl_raw ufl_lead ufl_tail ufl_cont="" ufl_open=0 ufl_bom=0 ufl_ws=$' \t\n\r'
+  local ufl_lines=()
+  while IFS= read -r ufl_raw || [ -n "$ufl_raw" ]; do
+    ufl_raw=${ufl_raw%$'\r'}
+    ufl_lead=${ufl_raw#"${ufl_raw%%[!"$ufl_ws"]*}"}
+    case $ufl_lead in [#\;]*) continue ;; esac
+    if [ "$ufl_bom" = 0 ] && [ "${ufl_raw:0:3}" = $'\xef\xbb\xbf' ]; then
+      ufl_raw=${ufl_raw:3} ufl_bom=1
+    fi
+    ufl_raw=$ufl_cont$ufl_raw
+    ufl_tail=${ufl_raw##*[!\\]}
+    if [ $((${#ufl_tail} % 2)) -eq 1 ]; then
+      ufl_cont="${ufl_raw%?} " ufl_open=1
+      continue
+    fi
+    ufl_lines+=("$ufl_raw")
+    ufl_cont="" ufl_open=0
+  done <"$1"
+  [ "$ufl_open" = 0 ] || ufl_lines+=("$ufl_cont")
+  eval "$2=(\${ufl_lines[@]+\"\${ufl_lines[@]}\"})"
+}
+
+# read_unit_env_setting <unit> <env-file> <key> <default> <out-var>: the
+# value of <key> that <unit> runs with, composed as systemd composes it from
+# the unit installed in $SPAWN_UNIT_DIR (never from this shell's environment:
+# no unit inherits it), without sourcing a file or printing a value; an
+# empty value counts as unset. Each over the one before: <default>; the
+# `[Service]` Environment= lines of the unit file, then of its drop-ins in
+# name order (an empty `Environment=` drops every assignment before it);
+# then the EnvironmentFile= files, which systemd applies over every
+# Environment=: the unit file's (<env-file> when the unit file is not
+# installed), then the drop-ins' (an empty `EnvironmentFile=` drops the
+# files before it), each path read as systemd reads it
+# ([unit_env_file_path]: specifiers, `-`, absolute or ignored, never
+# unquoted). Each file is read in systemd's logical lines, continuations
+# joined and comments skipped ([unit_file_logical_lines]), before any
+# directive is parsed. A directive may have spaces around its `=`; Environment=
+# words are split, unquoted and unescaped as systemd does
+# ([systemd_words]), and one that is not valid UTF-8 is ignored.
+read_unit_env_setting() {
+  local rues_unit=$1 rues_fallback=$2 rues_key=$3 rues_default=$4 rues_out=$5
+  local rues_dir rues_conf rues_line rues_word rues_val=$4 rues_found rues_file rues_section rues_name
+  local rues_words=() rues_files=() rues_sources=() rues_lines=()
+  rues_dir=${SPAWN_UNIT_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user}
+  if [ -f "$rues_dir/$rues_unit" ]; then
+    rues_sources=("$rues_dir/$rues_unit")
+  elif [ -n "$rues_fallback" ]; then
+    rues_files=("$rues_fallback")
+  fi
+  for rues_conf in "$rues_dir/$rues_unit.d"/*.conf; do
+    [ ! -f "$rues_conf" ] || rues_sources+=("$rues_conf")
+  done
+  for rues_conf in ${rues_sources[@]+"${rues_sources[@]}"}; do
+    [ -r "$rues_conf" ] || continue
+    rues_section=""
+    unit_file_logical_lines "$rues_conf" rues_lines
+    for rues_line in ${rues_lines[@]+"${rues_lines[@]}"}; do
+      rues_line=${rues_line#"${rues_line%%[![:space:]]*}"}
+      rues_line=${rues_line%"${rues_line##*[![:space:]]}"}
+      case $rues_line in
+      "["*"]")
+        rues_section=$rues_line
+        continue
+        ;;
+      esac
+      [ "$rues_section" = "[Service]" ] || continue
+      case $rues_line in *=*) ;; *) continue ;; esac
+      rues_name=${rues_line%%=*}
+      rues_name=${rues_name%"${rues_name##*[![:space:]]}"}
+      rues_line=${rues_line#*=}
+      rues_line=${rues_line#"${rues_line%%[![:space:]]*}"}
+      case $rues_name in
+      Environment)
+        if [ -z "$rues_line" ]; then
+          rues_val=$rues_default
+          continue
+        fi
+        systemd_words "$rues_line" rues_words
+        for rues_word in ${rues_words[@]+"${rues_words[@]}"}; do
+          # An assignment that is not valid UTF-8, systemd ignores.
+          case $rues_word in "$rues_key="*) utf8_valid "$rues_word" || continue ;; esac
+          case $rues_word in
+          "$rues_key="?*) rues_val=${rues_word#*=} ;;
+          "$rues_key=") rues_val=$rues_default ;;
+          esac
+        done
+        ;;
+      EnvironmentFile)
+        if [ -z "$rues_line" ]; then
+          rues_files=()
+          continue
+        fi
+        unit_env_file_path "$rues_line" rues_file || continue
+        rues_files+=("$rues_file")
+        ;;
+      esac
+    done
+  done
+  for rues_file in ${rues_files[@]+"${rues_files[@]}"}; do
+    if [ ! -f "$rues_file" ] || [ ! -r "$rues_file" ]; then continue; fi
+    rues_found=""
+    read_env_var_from_file "$rues_file" "$rues_key" rues_found
+    [ -z "$rues_found" ] || rues_val=$rues_found
+  done
+  printf -v "$rues_out" '%s' "$rues_val"
+}
+
+# unit_env_file_path <value> <out-var>: the file an `EnvironmentFile=<value>`
+# names, as systemd (v257, config_parse_unit_env_file) reads it: the
+# specifiers expanded in one pass (`%%`, `%h`, `%t`; any other, which this
+# cannot resolve, fails), then one leading `-` dropped (the file may be
+# missing); nothing unquoted. Fails unless the path is absolute and
+# normalized (no `..` component), where systemd ignores the line.
+unit_env_file_path() {
+  local uef_in=$1 uef_out="" uef_c uef_i=0
+  while [ "$uef_i" -lt "${#uef_in}" ]; do
+    uef_c=${uef_in:uef_i:1}
+    uef_i=$((uef_i + 1))
+    if [ "$uef_c" != % ]; then
+      uef_out+=$uef_c
+      continue
+    fi
+    uef_c=${uef_in:uef_i:1}
+    uef_i=$((uef_i + 1))
+    case $uef_c in
+    %) uef_out+=% ;;
+    h) uef_out+=$HOME ;;
+    t) uef_out+=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} ;;
+    *) return 1 ;;
+    esac
+  done
+  uef_out=${uef_out#-}
+  case $uef_out in
+  /*) ;;
+  *) return 1 ;;
+  esac
+  case /$uef_out/ in */../*) return 1 ;; esac
+  printf -v "$2" '%s' "$uef_out"
+}
+
+# http_front_answers <url> <max-time> [<code>]: whether a front answers HTTP
+# at <url> within <max-time> seconds, with any status, or with <code>.
+# `--disable` first: no ~/.curlrc (a retry, say) may stretch the probe past
+# its `--max-time`; and no proxy: the probe goes to the front itself.
+http_front_answers() {
+  local code
+  code=$(curl --disable --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time "$2" "$1") || true
+  if [ -n "${3-}" ]; then
+    [ "$code" = "$3" ]
+  else
+    [[ $code =~ ^[1-5][0-9][0-9]$ ]]
+  fi
+}
+
+# uds_front_answers <socket> <path> <max-time>: whether a front answers
+# <path> with a success on the Unix socket <socket> (a socket, not a
+# symlink to one) within <max-time> seconds.
+uds_front_answers() {
+  [ -S "$1" ] && [ ! -L "$1" ] &&
+    curl --disable --noproxy '*' --silent --fail --max-time "$3" --unix-socket "$1" -o /dev/null "http://localhost$2"
+}
+
+# unit_runtime_state <unit>: `<LoadState> <ActiveState> <SubState>
+# <MainPID>` of <unit>, in one question to systemd (fails when it cannot be
+# asked).
+unit_runtime_state() {
+  local out line load="" active="" sub="" pid=""
+  out=$(systemctl --user show --property=LoadState --property=ActiveState \
+    --property=SubState --property=MainPID "$1") || return 1
+  while IFS= read -r line; do
+    case $line in
+    LoadState=*) load=${line#*=} ;;
+    ActiveState=*) active=${line#*=} ;;
+    SubState=*) sub=${line#*=} ;;
+    MainPID=*) pid=${line#*=} ;;
+    esac
+  done <<<"$out"
+  printf '%s %s %s %s\n' "${load:-not-found}" "${active:-inactive}" "${sub:-dead}" "${pid:-0}"
+}
+
+# little_endian: whether this host keeps a word's low byte first; the
+# kernel prints each address word of /proc/net/tcp{,6} in host order.
+little_endian() {
+  [ "$(printf '\001\000' | od -An -tu2 | tr -d ' ')" = 1 ]
+}
+
+# ipv4_proc_hex <a.b.c.d>: that address as /proc/net/tcp prints it.
+ipv4_proc_hex() {
+  local a b c d part
+  IFS=. read -r a b c d <<<"$1"
+  for part in "$a" "$b" "$c" "$d"; do
+    [[ $part =~ ^[0-9]{1,3}$ ]] && [ "$((10#$part))" -le 255 ] || return 1
+  done
+  if little_endian; then
+    printf '%02X%02X%02X%02X\n' "$((10#$d))" "$((10#$c))" "$((10#$b))" "$((10#$a))"
+  else
+    printf '%02X%02X%02X%02X\n' "$((10#$a))" "$((10#$b))" "$((10#$c))" "$((10#$d))"
+  fi
+}
+
+# ipv6_proc_hex <address>: an IPv6 address (RFC 4291 text: hex groups of
+# one to four digits in either case, one `::` for a run of zero groups, an
+# IPv4 tail `a.b.c.d`; no zone `%...`) as /proc/net/tcp6 prints it: four
+# 32-bit words, each of 8 upper-case hex digits in host byte order. Fails
+# on anything else.
+ipv6_proc_hex() {
+  local addr=$1 head tail v4 a b c d part g k hi lo order
+  local groups=() head_groups=() tail_groups=()
+  [[ $addr =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+  case $addr in *:*) ;; *) return 1 ;; esac
+  if [[ $addr == *.* ]]; then
+    v4=${addr##*:}
+    [ "$v4" != "$addr" ] || return 1
+    IFS=. read -r a b c d part <<<"$v4"
+    [ -z "$part" ] && [[ $v4 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    for part in "$a" "$b" "$c" "$d"; do
+      [[ $part =~ ^(0|[1-9][0-9]{0,2})$ ]] && [ "$part" -le 255 ] || return 1
+    done
+    addr=${addr%:*}:$(printf '%x:%x' "$((a * 256 + b))" "$((c * 256 + d))")
+  fi
+  case $addr in
+  *::*::* | *:::*) return 1 ;;
+  *::*)
+    head=${addr%%::*}
+    tail=${addr#*::}
+    [ -z "$head" ] || IFS=: read -r -a head_groups <<<"$head:"
+    [ -z "$tail" ] || IFS=: read -r -a tail_groups <<<"$tail:"
+    [ "$head" = "${head%:}" ] && [ "$tail" = "${tail%:}" ] && [ "$head" = "${head#:}" ] && [ "$tail" = "${tail#:}" ] || return 1
+    [ "$((${#head_groups[@]} + ${#tail_groups[@]}))" -le 7 ] || return 1
+    groups=(${head_groups[@]+"${head_groups[@]}"})
+    for ((k = ${#head_groups[@]} + ${#tail_groups[@]}; k < 8; k++)); do groups+=(0); done
+    groups+=(${tail_groups[@]+"${tail_groups[@]}"})
+    ;;
+  *)
+    [ "$addr" = "${addr%:}" ] && [ "$addr" = "${addr#:}" ] || return 1
+    IFS=: read -r -a groups <<<"$addr:"
+    [ "${#groups[@]}" -eq 8 ] || return 1
+    ;;
+  esac
+  for g in "${groups[@]}"; do
+    [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+  done
+  if little_endian; then order=le; else order=be; fi
+  for k in 0 2 4 6; do
+    hi=$((16#${groups[k]}))
+    lo=$((16#${groups[k + 1]}))
+    if [ "$order" = le ]; then
+      printf '%02X%02X%02X%02X' "$((lo & 255))" "$((lo >> 8))" "$((hi & 255))" "$((hi >> 8))"
+    else
+      printf '%04X%04X' "$hi" "$lo"
+    fi
+  done
+  printf '\n'
+}
+
+# tcp_listen_keys <address>: the local addresses (`<hex ip>:<hex port>`)
+# /proc/net/tcp{,6} shows for a socket listening at <address>: an IPv4
+# host as written; `[<IPv6>]` (bracketed, any address [ipv6_proc_hex]
+# reads) as written, an IPv4-mapped one (`[::ffff:a.b.c.d]`) also as that
+# IPv4 address (a Go front listens there with an IPv4 socket); `0.0.0.0`
+# as 0.0.0.0 or the dual-stack `[::]`; an empty host (`:port`, a bare
+# port) as those or 127.0.0.1 (a Go front takes it for every interface,
+# jev-relay for loopback); `localhost` as either loopback.
+# Fails on an address it cannot read (an unbracketed IPv6 host, a zone, a
+# name).
+tcp_listen_keys() {
+  local addr=$1 host port ph h4 h6 v6any=00000000000000000000000000000000 v6lo bracketed=0
+  case $addr in
+  "["*"]:"*)
+    host=${addr%%]:*}
+    host=${host#\[}
+    port=${addr##*]:}
+    bracketed=1
+    ;;
+  *:*)
+    host=${addr%:*}
+    port=${addr##*:}
+    case $host in *:* | *"["* | *"]"*) return 1 ;; esac
+    ;;
+  *)
+    host=""
+    port=$addr
+    ;;
+  esac
+  [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ] || return 1
+  ph=$(printf '%04X' "$((10#$port))")
+  if [ "$bracketed" = 1 ]; then
+    h6=$(ipv6_proc_hex "$host") || return 1
+    if little_endian; then
+      case $h6 in 0000000000000000FFFF0000*) h4=${h6:24:8} ;; *) h4="" ;; esac
+    else
+      case $h6 in 00000000000000000000FFFF*) h4=${h6:24:8} ;; *) h4="" ;; esac
+    fi
+    printf '%s\n' "$h6:$ph${h4:+ $h4:$ph}"
+    return 0
+  fi
+  if little_endian; then
+    v6lo=00000000000000000000000001000000
+  else
+    v6lo=00000000000000000000000000000001
+  fi
+  case $host in
+  0.0.0.0) printf '%s\n' "00000000:$ph $v6any:$ph" ;;
+  "")
+    h4=$(ipv4_proc_hex 127.0.0.1) || return 1
+    printf '%s\n' "00000000:$ph $v6any:$ph $h4:$ph"
+    ;;
+  localhost)
+    h4=$(ipv4_proc_hex 127.0.0.1) || return 1
+    printf '%s\n' "$h4:$ph $v6lo:$ph"
+    ;;
+  *)
+    h4=$(ipv4_proc_hex "$host") || return 1
+    printf '%s\n' "$h4:$ph"
+    ;;
+  esac
+}
+
+# pid_socket_inodes <pid>: the inode of each socket process <pid> holds open
+# (`socket:[<inode>]` in /proc/<pid>/fd); fails when that is unreadable.
+pid_socket_inodes() {
+  local fd link
+  [ -d "/proc/$1/fd" ] && [ -r "/proc/$1/fd" ] && [ -x "/proc/$1/fd" ] || return 1
+  for fd in "/proc/$1/fd"/*; do
+    link=$(readlink "$fd" 2>/dev/null) || continue
+    case $link in
+    "socket:["*"]")
+      link=${link#socket:\[}
+      printf '%s\n' "${link%\]}"
+      ;;
+    esac
+  done
+}
+
+# pid_listens_tcp <pid> <address>: whether process <pid> holds a TCP socket
+# listening (`0A`) at <address> ([tcp_listen_keys]); fails closed when
+# /proc cannot tell.
+pid_listens_tcp() {
+  local keys inodes files=(/proc/net/tcp)
+  keys=$(tcp_listen_keys "$2") || return 1
+  [ -r /proc/net/tcp ] || return 1
+  [ ! -r /proc/net/tcp6 ] || files+=(/proc/net/tcp6)
+  inodes=$(pid_socket_inodes "$1") || return 1
+  [ -n "$inodes" ] || return 1
+  # shellcheck disable=SC2086 # inode numbers, split on purpose
+  awk -v keys=" $keys " -v inodes=" $(printf '%s ' $inodes)" '
+    FNR > 1 && $4 == "0A" && index(keys, " " $2 " ") && index(inodes, " " $10 " ") { found = 1 }
+    END { exit !found }' "${files[@]}"
+}
+
+# pid_listens_uds <pid> <socket>: whether process <pid> holds the stream
+# socket listening at <socket> (a socket, not a symlink to one), asked
+# without connecting where the kernel can tell ([uds_owner_diag]): the
+# listening socket <pid> holds must be the very file the path names now, by
+# its inode, whatever name it was bound at. So the core's socket, bound at a
+# temporary name and hard-linked into place, counts; a socket systemd bound
+# at the path and passed to the unit counts (its main process holds it);
+# another process's socket at the path does not, nor one <pid> bound there
+# that was since unlinked and replaced. Without python3 it fails closed.
+pid_listens_uds() {
+  [ -S "$2" ] && [ ! -L "$2" ] && command -v python3 >/dev/null 2>&1 || return 1
+  uds_owner_diag "$1" "$2"
+}
+
+# uds_owner_diag <pid> <socket>: 0 when the kernel's socket table
+# (NETLINK_SOCK_DIAG, unix_diag with UDIAG_SHOW_VFS) has a listening stream
+# socket that <pid> holds (`socket:[<inode>]` in /proc/<pid>/fd) and whose
+# bound file is <socket>'s (inode, and the device of its filesystem's
+# superblock: `major<<20 | minor` of its st_dev, or of its mount in
+# /proc/self/mountinfo where a btrfs subvolume reports another). Where
+# unix_diag cannot be asked (EPROTONOSUPPORT, EPERM, ENOENT and the like):
+# 0 when <pid> holds a listening stream socket at all (/proc/net/unix) and
+# the listener at <socket>, connected to with a 1s timeout, says <pid>
+# called listen() (SO_PEERCRED); so a socket systemd bound and passed,
+# whose listener is systemd, fails there. 1 in every other case, and on
+# any error: a socket's bound name in /proc/net/unix is never asked, since
+# it outlives an unlink and a replacement.
+uds_owner_diag() {
+  python3 -I - "$1" "$2" <<'PY'
+import errno, os, re, socket, stat, struct, sys
+
+UNAVAILABLE = {errno.EPROTONOSUPPORT, errno.EPERM, errno.ENOENT, errno.EAFNOSUPPORT, errno.EACCES, errno.EOPNOTSUPP}
+
+
+def kernel_dev(major, minor):
+    return (major << 20) | minor
+
+
+def held_sockets(pid):
+    held = set()
+    fds = "/proc/%d/fd" % pid
+    for name in os.listdir(fds):
+        try:
+            link = os.readlink(fds + "/" + name)
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link.endswith("]"):
+            held.add(int(link[8:-1]))
+    return held
+
+
+def mount_dev(path):
+    real, best, best_len = os.path.realpath(os.path.dirname(path) or "."), None, -1
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            fields = line.split()
+            point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4])
+            if (real == point or real.startswith(point.rstrip("/") + "/")) and len(point) >= best_len:
+                best, best_len = fields[2], len(point)
+    if best is None:
+        return None
+    major, minor = best.split(":")
+    return kernel_dev(int(major), int(minor))
+
+
+def owned_by_diag(held, ino, devs):
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, 4) as s:
+        s.settimeout(2)
+        # unix_diag_req: AF_UNIX, every state, UDIAG_SHOW_VFS.
+        req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, 0, 0x02, 0, 0)
+        # SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP.
+        s.sendto(struct.pack("=IHHII", 16 + len(req), 20, 0x301, 1, 0) + req, (0, 0))
+        found = False
+        while True:
+            data = s.recv(1 << 17)
+            if not data:
+                raise ValueError("netlink: no answer")
+            off = 0
+            while off + 16 <= len(data):
+                length, kind = struct.unpack_from("=IH", data, off)
+                if length < 16 or off + length > len(data):
+                    raise ValueError("netlink: bad message")
+                if kind == 3:  # NLMSG_DONE
+                    return found
+                if kind == 2:  # NLMSG_ERROR
+                    err = -struct.unpack_from("=i", data, off + 16)[0]
+                    raise OSError(err, os.strerror(err))
+                if kind == 20 and length >= 32:
+                    _, utype, ustate, _, uino = struct.unpack_from("=BBBBI", data, off + 16)
+                    at = off + 32
+                    while at + 4 <= off + length:
+                        alen, atype = struct.unpack_from("=HH", data, at)
+                        if alen < 4:
+                            break
+                        # UNIX_DIAG_VFS of a SOCK_STREAM socket in TCP_LISTEN.
+                        if atype == 1 and alen >= 12 and utype == 1 and ustate == 10 and uino in held:
+                            vino, vdev = struct.unpack_from("=II", data, at + 4)
+                            found = found or (vino == ino & 0xFFFFFFFF and vdev in devs)
+                        at += (alen + 3) & ~3
+                off += (length + 3) & ~3
+
+
+def listens_at_all(held):
+    with open("/proc/net/unix") as f:
+        next(f)
+        for line in f:
+            x = line.split()
+            if len(x) >= 7 and x[4] == "0001" and x[5] == "01" and int(x[3], 16) & 0x10000 and int(x[6]) in held:
+                return True
+    return False
+
+
+def peer_pid(path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as c:
+        c.settimeout(1)
+        c.connect(path)
+        return struct.unpack("=iII", c.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+
+
+def main():
+    pid, path = int(sys.argv[1]), sys.argv[2]
+    st = os.lstat(path)
+    held = held_sockets(pid)
+    if not stat.S_ISSOCK(st.st_mode) or not held:
+        return 1
+    devs = {kernel_dev(os.major(st.st_dev), os.minor(st.st_dev))}
+    try:
+        dev = mount_dev(path)
+    except (OSError, ValueError, IndexError):
+        dev = None
+    if dev is not None:
+        devs.add(dev)
+    try:
+        return 0 if owned_by_diag(held, st.st_ino, devs) else 1
+    except OSError as e:
+        if e.errno not in UNAVAILABLE:
+            return 1
+    try:
+        return 0 if listens_at_all(held) and peer_pid(path) == pid else 1
+    except (OSError, ValueError, StopIteration, struct.error):
+        return 1
+
+
+try:
+    code = main()
+except BaseException:
+    code = 1
+sys.exit(code)
+PY
+}
+
+# wait_for_unit_ready <unit> <timeout> http <address> <path> [<code>] | uds
+# <socket> <path>: wait at most <timeout> seconds for <unit> itself to
+# serve. systemd says it is active and running, with a main process; that
+# process holds a socket listening at the endpoint (/proc), so another
+# process answering on the port, or a socket file someone else bound, does
+# not count, nor does a front still retrying its bind; the endpoint answers
+# (any HTTP status, <code> alone, or a success over the socket), given the
+# time left, at most 2s; and after the answer the same main process still
+# runs and still listens. A unit failed, inactive, deactivating, not found
+# or masked fails at once: it exited (78 and 243 do not restart it), and
+# asking could start it again through its socket. Anything else
+# (activating, reloading, not listening yet) is waited for.
+wait_for_unit_ready() {
+  local unit=$1 timeout_secs=$2 kind=$3 where=$4 path=$5 code=${6-} probe_max=2 deadline left url=""
+  local load active sub pid active2 sub2 pid2
+  if ! command -v curl >/dev/null 2>&1; then
+    printf 'deploy: checking that %s serves needs curl\n' "$unit" >&2
+    return 1
+  fi
+  [ "$kind" = uds ] || url=$(loopback_http_url "$where" "$path")
+  deadline=$((SECONDS + timeout_secs))
+  while :; do
+    read -r load active sub pid <<<"$(unit_runtime_state "$unit")" || return 1
+    [ -n "$load" ] || return 1
+    case "$load $active" in
+    "not-found "* | "masked "* | *" failed" | *" inactive" | *" deactivating")
+      printf 'deploy: %s is %s (%s), not serving (systemctl --user status %s)\n' "$unit" "$active" "$load" "$unit" >&2
+      return 1
+      ;;
+    esac
+    if [ "$active $sub" = "active running" ] && [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+      unit_pid_listens "$kind" "$pid" "$where"; then
+      left=$((deadline - SECONDS))
+      [ "$left" -le "$probe_max" ] || left=$probe_max
+      if [ "$left" -gt 0 ] && front_answers "$kind" "$where" "$path" "$url" "$code" "$left"; then
+        read -r _ active2 sub2 pid2 <<<"$(unit_runtime_state "$unit")" || return 1
+        if [ "$active2 $sub2 $pid2" = "active running $pid" ] && unit_pid_listens "$kind" "$pid" "$where"; then
+          say "$unit serves at $where (main process $pid)"
+          return 0
+        fi
+      fi
+    fi
+    if [ "$((deadline - SECONDS))" -le 0 ]; then
+      printf 'deploy: %s did not serve at %s within %ss (systemctl --user status %s)\n' "$unit" "$where" "$timeout_secs" "$unit" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+# unit_pid_listens http|uds <pid> <address|socket>
+unit_pid_listens() {
+  case $1 in
+  http) pid_listens_tcp "$2" "$3" ;;
+  *) pid_listens_uds "$2" "$3" ;;
+  esac
+}
+
+# front_answers http|uds <address|socket> <path> <url> <code> <max-time>
+front_answers() {
+  case $1 in
+  http) http_front_answers "$4" "$6" "$5" ;;
+  *) uds_front_answers "$2" "$3" "$6" ;;
+  esac
+}
+
+# wait_for_unit_http_ready <unit> <address> <path> <timeout> [<code>]
+wait_for_unit_http_ready() { wait_for_unit_ready "$1" "$4" http "$2" "$3" "${5-}"; }
+# wait_for_unit_uds_ready <unit> <socket> <path> <timeout>
+wait_for_unit_uds_ready() { wait_for_unit_ready "$1" "$4" uds "$2" "$3"; }
+
+# What systemd says of unit `$1`: `<LoadState> <ActiveState>` (`not-found
+# inactive` for a unit that was never installed). Fails when systemd cannot
+# be asked.
+unit_state() {
+  local load active
+  load=$(systemctl --user show --property=LoadState --value "$1") || return 1
+  active=$(systemctl --user show --property=ActiveState --value "$1") || return 1
+  printf '%s %s\n' "${load:-not-found}" "${active:-inactive}"
+}
+
+# Whether unit `$1` runs in any way: active, activating, deactivating or
+# reloading (`is-active` says yes to the first alone). One systemd cannot be
+# asked about counts as running.
+unit_running() {
+  local state
+  state=$(unit_state "$1") || return 0
+  case $state in
+  *" inactive" | *" failed") return 1 ;;
+  *) return 0 ;;
+  esac
+}
+
+# Stop the units named, the ways systemd has to start one front (its
+# `.path` credential watcher, its `.socket`, its `.service`), in one call
+# (README.md, "Socket activation"), whatever state each is in: stopped
+# apart, or one left out because it was sampled inactive, a connection
+# queued on the socket or a credential written meanwhile would start (or
+# finish starting) the service again. A unit is left out only when systemd
+# has never heard of it and runs nothing under its name: the socket and
+# path units are optional, installed by hand. A unit systemd cannot be
+# asked about is named, so the stop says what is wrong.
+stop_together() {
+  local unit state units=() absent=() masked=()
+  for unit in "$@"; do
+    if ! state=$(unit_state "$unit"); then
+      units+=("$unit")
+      continue
+    fi
+    case $state in
+    "not-found inactive" | "not-found failed") absent+=("$unit") ;;
+    "masked inactive" | "masked failed") masked+=("$unit") ;;
+    *) units+=("$unit") ;;
+    esac
+  done
+  [ "${#absent[@]}" -eq 0 ] || say "not installed, nothing to stop: ${absent[*]}"
+  [ "${#masked[@]}" -eq 0 ] || say "masked and not running, nothing to stop: ${masked[*]}"
+  [ "${#units[@]}" -gt 0 ] || return 0
+  say "stopping ${units[*]}"
+  systemctl --user stop "${units[@]}"
+}
+
+# Restart the optional unit `$1` (a credential watcher) where it is in use:
+# one never installed, or masked by the owner, is skipped and said. A
+# restart that fails otherwise, or systemd that cannot be asked, fails.
+restart_if_installed() {
+  local state
+  state=$(unit_state "$1") || return
+  case $state in
+  "not-found inactive" | "not-found failed")
+    say "$1 is not installed (not restarted)"
+    return 0
+    ;;
+  "masked "*)
+    say "$1 is masked (not restarted)"
+    return 0
+    ;;
+  esac
+  say "restarting $1"
+  systemctl --user restart "$1"
+}
+
+# The pending rollback (go-uds -> legacy): written before the first unit a
+# switch stops (a cutover's first legacy front, a rollback's first Phase 2
+# unit) and removed only once the fronts of the mode switched to serve, so
+# a switch that fails between the two is finished by a legacy deploy, even
+# though Phase 2 is stopped by then.
+phase2_rollback_marker() {
+  printf '%s/phase2-rollback.pending\n' "$live"
+}
+
+write_phase2_rollback_marker() {
+  local marker
+  marker=$(phase2_rollback_marker)
+  mkdir -p "$live" || return
+  : >"$marker" || return
+  say "phase2 rollback pending until the legacy fronts serve again ($marker)"
 }
 
 phase2_stopped=0
 stop_phase2_units_if_active() {
   local u
   phase2_stopped=0
-  for u in spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.service; do
-    if systemctl --user is-active --quiet "$u"; then
-      say "stopping active Phase 2 unit $u before legacy restart"
-      systemctl --user stop "$u"
+  [ ! -f "$(phase2_rollback_marker)" ] || phase2_stopped=1
+  for u in spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service \
+    spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do
+    if unit_running "$u"; then
       phase2_stopped=1
     fi
   done
+  # A host that never ran Phase 2 (nothing running, no marker) leaves its
+  # legacy units as they are, an intentionally stopped one too.
+  # Each step returns its failure itself: no unit is stopped unless the
+  # marker is written, whether or not errexit holds where this is called.
+  if [ "$phase2_stopped" = 1 ]; then
+    write_phase2_rollback_marker || return
+  fi
+  # The Go edge with its credential watcher: an installed
+  # spawn-node-edge.path would start it again when Keep writes the token.
+  stop_together spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service || return
+  for u in spawn-node-gw.service spawn-node-out.service; do
+    if unit_running "$u"; then
+      say "stopping running Phase 2 unit $u before legacy restart"
+      systemctl --user stop "$u" || return
+    fi
+  done
+  # The core with its socket: an enabled spawn-core.socket would start the
+  # core again this rollback stops.
+  stop_together spawn-core.socket spawn-core.service || return
 }
 
+# The legacy fronts a rollback brings back, each one serving before the
+# next is started: spawn-serve (restarted by restart_legacy) answers HTTP,
+# then each service restarted here does, unless it is not installed (5);
+# any other failure, a masked service's included, fails the deploy. Then
+# each optional credential watcher is restarted where it is in use
+# (restart_if_installed).
 restart_legacy_rollback_units() {
-  local u rc
-  for u in spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
-    rc=0
-    systemctl --user restart "$u" || rc=$?
-    case $rc in
-    0) say "restarted legacy unit $u" ;;
-    5) say "legacy unit $u is not installed (skipped on rollback)" ;;
-    *) return "$rc" ;;
-    esac
-  done
+  local serve_addr gw_addr jev_addr rc
+  read_unit_env_setting spawn-serve.service "$live/spawn.env" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 serve_addr
+  wait_for_unit_http_ready spawn-serve.service "$serve_addr" / "$core_sock_timeout_secs" || return
+  rc=0
+  systemctl --user restart spawn-node-gateway.service || rc=$?
+  case $rc in
+  0)
+    say "restarted legacy unit spawn-node-gateway.service"
+    read_unit_env_setting spawn-node-gateway.service "$HOME/.config/spawn/node-gateway.env" \
+      SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
+    wait_for_unit_http_ready spawn-node-gateway.service "$gw_addr" / "$core_sock_timeout_secs" || return
+    ;;
+  5) say "legacy unit spawn-node-gateway.service is not installed (skipped on rollback)" ;;
+  *) return "$rc" ;;
+  esac
+  rc=0
+  systemctl --user restart spawn-jev-relay.service || rc=$?
+  case $rc in
+  0)
+    say "restarted legacy unit spawn-jev-relay.service"
+    read_unit_env_setting spawn-jev-relay.service "" JEV_RELAY_ADDRESS 127.0.0.1:8790 jev_addr
+    wait_for_unit_http_ready spawn-jev-relay.service "$jev_addr" /healthz "$core_sock_timeout_secs" 200 || return
+    ;;
+  5) say "legacy unit spawn-jev-relay.service is not installed (skipped on rollback)" ;;
+  *) return "$rc" ;;
+  esac
+  restart_if_installed spawn-node-gateway.path || return
+  restart_if_installed spawn-jev-relay.path || return
 }
 
 restart_legacy() {
-  stop_phase2_units_if_active
-  systemctl --user restart spawn-loop spawn-integrate spawn-serve
+  stop_phase2_units_if_active || return
+  systemctl --user restart spawn-loop spawn-integrate spawn-serve || return
   if [ "$phase2_stopped" = 1 ]; then
-    restart_legacy_rollback_units
+    restart_legacy_rollback_units || return
+    rm -f "$(phase2_rollback_marker)" || return
   fi
 }
 
+# The cutover (legacy -> go-uds). Each step returns its failure itself (it
+# may run where errexit does not hold): a step that fails stops the
+# cutover there, with the rollback marker kept once a legacy front may be
+# stopped, so the next legacy deploy brings the legacy fronts back.
 restart_go_uds() {
-  local runtime_dir core_sock legacy_u p2_u
-  sync_node_edge_env
+  local runtime_dir core_sock out_sock edge_addr gw_addr
+  sync_node_edge_env || return
   runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
   core_sock=${SPAWN_CORE_SOCK:-$runtime_dir/spawn/core.sock}
-  say "phase2 cutover: starting spawn-core.service and waiting for $core_sock (timeout ${core_sock_timeout_secs}s)"
-  systemctl --user restart spawn-core.service
-  if ! wait_for_core_sock "$core_sock" "$core_sock_timeout_secs"; then
+  # The unit's own --out-sock (%t/spawn/out.sock).
+  out_sock=$runtime_dir/spawn/out.sock
+  say "phase2 cutover: starting spawn-core.service and waiting for it to answer on $core_sock (timeout ${core_sock_timeout_secs}s)"
+  systemctl --user restart spawn-core.service || return
+  if ! wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs"; then
     if [ "${stopped-0}" = 1 ]; then
       systemctl --user restart spawn-loop spawn-integrate ||
         printf 'deploy: warning: could not restart spawn-loop/spawn-integrate after core.sock timeout\n' >&2
       stopped=0
     fi
-    die "phase2 cutover aborted: core.sock ($core_sock) did not become ready within ${core_sock_timeout_secs}s; legacy units were left untouched"
+    die "phase2 cutover aborted: spawn-core did not answer on core.sock ($core_sock) within ${core_sock_timeout_secs}s; legacy units were left untouched"
   fi
-  for legacy_u in spawn-serve.service spawn-node-gateway.service spawn-jev-relay.path spawn-jev-relay.service; do
-    if systemctl --user is-active --quiet "$legacy_u"; then
-      say "phase2 cutover: stopping legacy unit $legacy_u"
-      systemctl --user stop "$legacy_u"
-    fi
-  done
-  systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service
-  systemctl --user restart spawn-loop spawn-integrate
-  for p2_u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
-    systemctl --user is-active --quiet "$p2_u" ||
-      die "phase2 cutover failed: $p2_u is not active after restart"
-  done
+  # From the first legacy front stopped until every Phase 2 front serves.
+  write_phase2_rollback_marker || return
+  # Each legacy front with every way systemd has to start it (README.md,
+  # "Socket activation"): an active spawn-serve.socket or
+  # spawn-node-gateway.socket keeps its port, and spawn-node-gateway.path
+  # starts the gateway when Keep writes its URL, beside the Go fronts.
+  stop_together spawn-serve.socket spawn-serve.service || return
+  stop_together spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service || return
+  stop_together spawn-jev-relay.path spawn-jev-relay.service || return
+  systemctl --user restart spawn-node-edge.service spawn-node-gw.service spawn-node-out.service || return
+  # The Go edge's credential watcher, when installed, watches again (a
+  # rollback stopped it).
+  restart_if_installed spawn-node-edge.path || return
+  systemctl --user restart spawn-loop spawn-integrate || return
+  # Each Phase 2 front serving, not merely started.
+  read_unit_env_setting spawn-node-edge.service "$(node_edge_env_path)" SPAWN_SERVE_ADDRESS 127.0.0.1:8787 edge_addr
+  read_unit_env_setting spawn-node-gw.service "$HOME/.config/spawn/node-gw.env" \
+    SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 gw_addr
+  wait_for_unit_uds_ready spawn-core.service "$core_sock" /ipc/v1/hello "$core_sock_timeout_secs" || return
+  wait_for_unit_http_ready spawn-node-edge.service "$edge_addr" / "$core_sock_timeout_secs" || return
+  wait_for_unit_http_ready spawn-node-gw.service "$gw_addr" / "$core_sock_timeout_secs" || return
+  wait_for_unit_uds_ready spawn-node-out.service "$out_sock" /out/v1/health "$core_sock_timeout_secs" || return
+  # Phase 2 serves: the rollback left pending is moot.
+  rm -f "$(phase2_rollback_marker)" || return
 }
 
 restart() {

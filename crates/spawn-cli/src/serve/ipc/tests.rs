@@ -35,6 +35,18 @@ impl Scratch {
     }
 }
 
+/// A socket file left at the path is refused: as left behind where
+/// `/proc/net/unix` shows nothing listens on it, else (off Linux) as
+/// listening, since nothing else tells a live socket from a dead one.
+fn assert_leftover_socket_refused(refused: &str) {
+    let expected = if std::fs::read_to_string("/proc/net/unix").is_ok() {
+        "never removes it"
+    } else {
+        "a socket listens on"
+    };
+    assert!(refused.contains(expected), "{refused}");
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -126,7 +138,7 @@ fn canonical_ipc_routes_match_golden_routes_json_and_never_allow_privileged_role
 fn bind_uds_atomic_sets_0600_and_verifies_peercred() {
     let dir = Scratch::new("bind");
     let sock_path = dir.0.join("nested").join("core.sock");
-    let (listener, _lock) = bind_uds(&sock_path).unwrap();
+    let (listener, _lock, _, ()) = bind_uds(&sock_path, |_| Ok(())).unwrap();
     let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     assert!(dir.0.join("nested").join("core.sock.lock").exists());
@@ -1067,4 +1079,505 @@ fn uds_four_concurrent_streams_under_reads_one_events_two_do_not_starve_reads() 
         0,
         "idle shared hub listener must release events pool slot"
     );
+}
+
+/// A client taken before a drain is owed one answer: its request, read
+/// after the stop, is answered with `Connection: close`, a request after
+/// it is not read, and the drain's wait sees the client until then.
+#[test]
+fn a_client_taken_before_the_drain_is_answered_once_with_connection_close() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::admit::Admissions;
+
+    let dir = Scratch::new("drain-owed");
+    let nowhere = "postgres://nobody@127.0.0.1:1/none".to_string();
+    let state = Arc::new(IpcState::with_config(
+        RoleUrls::from_explicit(nowhere.clone(), nowhere.clone(), nowhere),
+        dir.0.join("cas"),
+        None,
+        super::PoolConfig::default(),
+    ));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (mut client, taken) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let owed = Admissions::owe(&state.admissions);
+    // The stop lands after the accept, before the request is read.
+    shutdown.store(true, Ordering::Release);
+    let (serving, stop) = (Arc::clone(&state), Arc::clone(&shutdown));
+    let connection = std::thread::spawn(move || super::handle_client(taken, &serving, &stop, owed));
+    assert!(
+        !state.admissions.wait_idle(Duration::from_millis(50)),
+        "the owed answer is waited for"
+    );
+    client
+        .write_all(
+            b"GET /ipc/v1/no-such-route HTTP/1.1\r\nHost: core\r\n\r\n\
+              GET /ipc/v1/after-the-stop HTTP/1.1\r\nHost: core\r\n\r\n",
+        )
+        .unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+    assert!(
+        answer.starts_with("HTTP/1.1 404 ") && answer.contains("\r\nConnection: close\r\n"),
+        "{answer}"
+    );
+    connection.join().expect("no panic");
+    assert!(state.admissions.wait_idle(Duration::from_secs(1)));
+}
+
+/// One core per socket path: a core serving the socket systemd passed
+/// holds the path's lock, so one started beside it without `LISTEN_FDS`
+/// binds nothing and publishes nothing over the path; the socket file left
+/// once both are gone stays until removed; and a core that bound the path
+/// refuses the lock to an inherited start.
+#[test]
+fn one_core_owns_a_socket_path_whether_it_bound_it_or_systemd_passed_it() {
+    use std::os::unix::net::UnixListener;
+
+    use super::own_socket_path;
+
+    let dir = Scratch::new("owner");
+    let sock_path = dir.0.join("core.sock");
+    let systemd = UnixListener::bind(&sock_path).unwrap();
+    let inherited = own_socket_path(&sock_path).expect("the inherited core's lock");
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("a second core beside it");
+    assert!(refused.contains("another spawn core holds"), "{refused}");
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    systemd.set_nonblocking(true).unwrap();
+    assert!(
+        systemd.accept().is_ok(),
+        "the path is still the socket systemd passed"
+    );
+    drop(inherited);
+    drop(systemd);
+    // The socket file left behind is never removed by a core: it stays until
+    // the owner removes it.
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("a socket file left behind");
+    assert_leftover_socket_refused(&refused);
+    assert!(sock_path.exists(), "the file left behind stays");
+    std::fs::remove_file(&sock_path).unwrap();
+    let (_bound, _held, _, ()) =
+        bind_uds(&sock_path, |_| Ok(())).expect("free once the first core is gone");
+    let refused = own_socket_path(&sock_path).expect_err("held by the core that bound it");
+    assert!(refused.contains("another spawn core holds"), "{refused}");
+}
+
+/// Between two cores systemd's socket unit listens on the path and nobody
+/// holds its lock: a core started then without `LISTEN_FDS` takes the lock
+/// but binds and publishes nothing over the path, which stays the socket
+/// unit's (it connected to nothing to find out). Once nobody listens, the
+/// file left behind still stays until the owner removes it.
+#[test]
+fn a_socket_listening_on_the_path_without_its_lock_is_never_bound_over() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = Scratch::new("listening");
+    let sock_path = dir.0.join("core.sock");
+    let systemd = UnixListener::bind(&sock_path).unwrap();
+    systemd.set_nonblocking(true).unwrap();
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("the socket unit listens there");
+    assert!(refused.contains("a socket listens on"), "{refused}");
+    assert!(systemd.accept().is_err(), "the check connected to nothing");
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    assert!(
+        systemd.accept().is_ok(),
+        "the path is still the socket unit's"
+    );
+    let files: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !files
+            .iter()
+            .any(|file| file.to_string_lossy().contains(".tmp.")),
+        "nothing bound beside it: {files:?}"
+    );
+    drop(systemd);
+    let refused =
+        bind_uds(&sock_path, |_| Ok(())).expect_err("the file left behind is not removed");
+    assert_leftover_socket_refused(&refused);
+    assert!(sock_path.exists(), "the file left behind stays");
+    std::fs::remove_file(&sock_path).unwrap();
+    let (_bound, _held, _, ()) =
+        bind_uds(&sock_path, |_| Ok(())).expect("bound once the owner removed it");
+}
+
+/// Another spelling of the same path (a `./` in it, a `..` in it, or a
+/// symlink to its directory) finds the socket listening there: the
+/// self-bound start refuses, and the listener keeps its path.
+#[test]
+fn a_listening_socket_is_found_under_another_spelling_of_its_path() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = Scratch::new("alias");
+    let real = dir.0.join("run");
+    std::fs::create_dir_all(&real).unwrap();
+    let sock_path = real.join("core.sock");
+    let systemd = UnixListener::bind(&sock_path).unwrap();
+    systemd.set_nonblocking(true).unwrap();
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for alias in [
+        real.join(".").join("core.sock"),
+        dir.0.join("run").join("..").join("run").join("core.sock"),
+        link.join("core.sock"),
+    ] {
+        let refused = bind_uds(&alias, |_| Ok(())).expect_err("the same path, spelled otherwise");
+        assert!(
+            refused.contains("a socket listens on"),
+            "{alias:?}: {refused}"
+        );
+    }
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    assert!(systemd.accept().is_ok(), "the path is still the listener's");
+}
+
+/// A socket bound at the path after the check, before this start publishes
+/// its own (as systemd may bind it, taking no lock), is kept: the start
+/// publishes with a hard link, which fails rather than replace it, and its
+/// temporary socket goes.
+#[test]
+fn a_socket_bound_at_the_path_during_a_start_is_never_replaced() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = Scratch::new("race");
+    let sock_path = dir.0.join("core.sock");
+    let mut late = None;
+    let refused = bind_uds(&sock_path, |_| {
+        late = Some(UnixListener::bind(&sock_path).unwrap());
+        Ok(())
+    })
+    .expect_err("a socket bound meanwhile");
+    assert!(refused.contains("during this start"), "{refused}");
+    let late = late.expect("bound before publication");
+    late.set_nonblocking(true).unwrap();
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    assert!(
+        late.accept().is_ok(),
+        "the path is still the late listener's"
+    );
+    let files: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !files
+            .iter()
+            .any(|file| file.to_string_lossy().contains(".tmp.")),
+        "the temporary socket is gone: {files:?}"
+    );
+}
+
+/// An `--ipc` core with no database, for the drain tests.
+fn drain_state(dir: &Scratch) -> std::sync::Arc<IpcState> {
+    let nowhere = "postgres://nobody@127.0.0.1:1/none".to_string();
+    std::sync::Arc::new(IpcState::with_config(
+        RoleUrls::from_explicit(nowhere.clone(), nowhere.clone(), nowhere),
+        dir.0.join("cas"),
+        None,
+        super::PoolConfig::default(),
+    ))
+}
+
+/// A request the parser refuses, keep-alive by itself (no
+/// `Idempotency-Key`), as a connection's owed first one during a drain: it
+/// is answered once, with `Connection: close`, counted while it is.
+#[test]
+fn an_unreadable_first_request_during_a_drain_is_answered_with_connection_close() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::admit::Admissions;
+
+    let dir = Scratch::new("drain-owed-error");
+    let state = drain_state(&dir);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (mut client, taken) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let owed = Admissions::owe(&state.admissions);
+    shutdown.store(true, Ordering::Release);
+    let (serving, stop) = (Arc::clone(&state), Arc::clone(&shutdown));
+    let connection = std::thread::spawn(move || super::handle_client(taken, &serving, &stop, owed));
+    assert!(
+        !state.admissions.wait_idle(Duration::from_millis(50)),
+        "the owed answer is waited for"
+    );
+    client
+        .write_all(
+            b"POST /ipc/v1/anything HTTP/1.1\r\nHost: core\r\nContent-Length: 0\r\n\r\n\
+              GET /ipc/v1/after-the-stop HTTP/1.1\r\nHost: core\r\n\r\n",
+        )
+        .unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+    assert!(
+        answer.starts_with("HTTP/1.1 400 ") && answer.contains("\r\nConnection: close\r\n"),
+        "{answer}"
+    );
+    connection.join().expect("no panic");
+    assert!(state.admissions.wait_idle(Duration::from_secs(1)));
+}
+
+/// On a kept-alive connection, a request the parser refuses that comes
+/// while the connection waits for it, after the stop, is not admitted:
+/// nothing is written, and the connection closes.
+#[test]
+fn an_unreadable_request_on_a_kept_alive_connection_after_the_stop_is_not_answered() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::admit::Admissions;
+
+    let dir = Scratch::new("drain-kept-error");
+    let state = drain_state(&dir);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (client, taken) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let owed = Admissions::owe(&state.admissions);
+    let (serving, stop) = (Arc::clone(&state), Arc::clone(&shutdown));
+    let connection = std::thread::spawn(move || super::handle_client(taken, &serving, &stop, owed));
+    let mut writer = client.try_clone().unwrap();
+    let mut reader = BufReader::new(client);
+    writer
+        .write_all(b"GET /ipc/v1/no-such-route HTTP/1.1\r\nHost: core\r\n\r\n")
+        .unwrap();
+    let mut head = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse::<usize>().unwrap();
+        }
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 404 ") && head.contains("\r\nConnection: keep-alive\r\n"),
+        "kept alive before the stop: {head}"
+    );
+    // The connection now waits for its next request; the stop lands, then
+    // a request the parser refuses.
+    std::thread::sleep(Duration::from_millis(200));
+    shutdown.store(true, Ordering::Release);
+    let _ = writer
+        .write_all(b"POST /ipc/v1/anything HTTP/1.1\r\nHost: core\r\nContent-Length: 0\r\n\r\n");
+    let mut rest = Vec::new();
+    let _ = reader.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+    connection.join().expect("no panic");
+    assert!(state.admissions.wait_idle(Duration::from_secs(1)));
+}
+
+/// What is at the path and is not a socket (a regular file, a symlink) is
+/// refused and left exactly as it is.
+#[test]
+fn a_path_that_is_not_a_socket_is_refused_and_left_as_it_is() {
+    let dir = Scratch::new("not-a-socket");
+    let file = dir.0.join("core.sock");
+    std::fs::write(&file, "the owner's notes\n").unwrap();
+    let refused = bind_uds(&file, |_| Ok(())).expect_err("a regular file");
+    assert!(refused.contains("is not a socket"), "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the owner's notes\n"
+    );
+    let target = dir.0.join("elsewhere");
+    std::fs::write(&target, "kept\n").unwrap();
+    let link = dir.0.join("link.sock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let refused = bind_uds(&link, |_| Ok(())).expect_err("a symlink");
+    assert!(refused.contains("is not a socket"), "{refused}");
+    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept\n");
+}
+
+/// A listener bound at a relative name (its directory unknown to this core)
+/// at the path is refused as listening, and keeps accepting.
+#[test]
+fn a_listener_bound_at_a_relative_name_is_refused_and_keeps_accepting() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = Scratch::new("relative");
+    // A name of its own: a relative name counts by its file name alone, and
+    // the tests beside this one bind `core.sock`.
+    let sock_path = dir.0.join("relative-core.sock");
+    // The same file, named relative to this process's directory (`..`
+    // follows the real parent, hence the resolved directory): up to the
+    // root, then down, with no change of directory, which the tests share.
+    let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+    let mut relative = PathBuf::new();
+    for _ in cwd.components().skip(1) {
+        relative.push("..");
+    }
+    relative.push(sock_path.strip_prefix("/").unwrap());
+    let systemd = UnixListener::bind(&relative).unwrap();
+    systemd.set_nonblocking(true).unwrap();
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("listened on, by a relative name");
+    assert!(refused.contains("a socket listens on"), "{refused}");
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    assert!(systemd.accept().is_ok(), "the listener keeps its path");
+}
+
+/// A socket file nobody listens on is never removed by a start: not one
+/// there before it, and not one put there during it (the hard link fails
+/// rather than replace it).
+#[test]
+fn a_socket_file_left_at_the_path_is_never_removed_by_a_start() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let id = |path: &std::path::Path| {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        (meta.dev(), meta.ino())
+    };
+    let dir = Scratch::new("left-behind");
+    let sock_path = dir.0.join("core.sock");
+    drop(UnixListener::bind(&sock_path).unwrap());
+    let before = id(&sock_path);
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("a socket file left behind");
+    assert_leftover_socket_refused(&refused);
+    assert_eq!(id(&sock_path), before, "the same file stays");
+
+    let during = dir.0.join("during.sock");
+    let refused = bind_uds(&during, |_| {
+        drop(UnixListener::bind(&during).unwrap());
+        Ok(())
+    })
+    .expect_err("a socket file put there during the start");
+    assert!(refused.contains("during this start"), "{refused}");
+    let after = id(&during);
+    let refused = bind_uds(&during, |_| Ok(())).expect_err("still left alone");
+    assert_leftover_socket_refused(&refused);
+    assert_eq!(id(&during), after, "the same file stays");
+}
+
+/// A start whose setup fails (`before_publish`: a thread that would not
+/// start, say) publishes nothing: no socket at the path, no temporary one
+/// beside it, and the next start binds.
+#[test]
+fn a_start_whose_setup_fails_leaves_no_socket_behind() {
+    let dir = Scratch::new("setup-fails");
+    let sock_path = dir.0.join("core.sock");
+    let refused = bind_uds(&sock_path, |_| {
+        Err::<(), _>("watcher thread failed".to_string())
+    })
+    .expect_err("the setup failed");
+    assert_eq!(refused, "watcher thread failed");
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_err(),
+        "nothing published"
+    );
+    let files: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        !files
+            .iter()
+            .any(|file| file.to_string_lossy().contains(".tmp.")),
+        "the temporary socket is gone: {files:?}"
+    );
+    let (_bound, _held, _, ()) = bind_uds(&sock_path, |_| Ok(())).expect("the next start binds");
+}
+
+/// While `<sock>.systemd` says `spawn-core.socket` owns the path, a start
+/// binds nothing there, and a core at its exit removes nothing there; nor
+/// does it remove a socket that replaced its own.
+#[test]
+fn a_path_its_socket_unit_owns_is_never_bound_or_emptied() {
+    use std::os::unix::net::UnixListener;
+
+    use super::{remove_published, socket_unit_marker};
+
+    let dir = Scratch::new("unit-marker");
+    let sock_path = dir.0.join("core.sock");
+    let marker = dir.0.join("core.sock.systemd");
+    assert_eq!(
+        socket_unit_marker(&sock_path).unwrap(),
+        std::fs::canonicalize(&dir.0)
+            .unwrap()
+            .join("core.sock.systemd")
+    );
+    std::fs::write(&marker, "").unwrap();
+    let refused = bind_uds(&sock_path, |_| Ok(())).expect_err("the socket unit's path");
+    assert!(
+        refused.contains("spawn-core.socket owns") && refused.contains("core.sock.systemd"),
+        "{refused}"
+    );
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_err(),
+        "nothing bound there"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    let (listener, held, published, ()) = bind_uds(&sock_path, |_| Ok(())).expect("no marker");
+    std::fs::write(&marker, "").unwrap();
+    remove_published(&sock_path, published);
+    assert!(sock_path.exists(), "the socket unit owns the path now");
+    std::fs::remove_file(&marker).unwrap();
+
+    std::fs::remove_file(&sock_path).unwrap();
+    let replacement = UnixListener::bind(&sock_path).unwrap();
+    remove_published(&sock_path, published);
+    assert!(sock_path.exists(), "another socket at the path stays");
+    replacement.set_nonblocking(true).unwrap();
+    let _client = UnixStream::connect(&sock_path).unwrap();
+    assert!(replacement.accept().is_ok(), "and keeps its listener");
+    drop((listener, held));
+}
+
+/// A core removes its socket at exit while it still holds `<sock>.lock`:
+/// `spawn-core.socket`'s `ExecStartPre=` (`flock -n` on that lock) fails
+/// until the core is gone, so the socket unit never publishes its socket
+/// while a core may still remove one.
+#[test]
+fn the_socket_units_lock_is_refused_until_a_core_has_removed_its_socket() {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+
+    use super::remove_published;
+
+    let dir = Scratch::new("exit-lock");
+    let sock_path = dir.0.join("core.sock");
+    let (listener, held, published, ()) = bind_uds(&sock_path, |_| Ok(())).unwrap();
+    let unit = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.0.join("core.sock.lock"))
+        .unwrap();
+    let try_lock = || flock(&unit, FlockOperation::NonBlockingLockExclusive);
+    assert_eq!(try_lock(), Err(Errno::WOULDBLOCK), "the core holds it");
+    remove_published(&sock_path, published);
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_err(),
+        "its own socket removed"
+    );
+    assert_eq!(
+        try_lock(),
+        Err(Errno::WOULDBLOCK),
+        "held until the core exits"
+    );
+    drop((listener, held));
+    try_lock().expect("free once the core is gone");
+    flock(&unit, FlockOperation::Unlock).unwrap();
+    let (_bound, _held, _, ()) = bind_uds(&sock_path, |_| Ok(())).expect("a new core binds");
 }

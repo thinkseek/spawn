@@ -1,6 +1,10 @@
 [Unit]
 Description=Spawn: UI and API on the LAN (port 8787): reads, and a person's input to a session
-After=network-online.target
+After=network-online.target spawn-serve.socket
+# With spawn-serve.socket installed (README.md, "Socket activation") systemd
+# holds the port and passes it to serve (LISTEN_FDS), so a restart refuses no
+# connection; without it serve binds the port itself, as before.
+Wants=spawn-serve.socket
 
 [Service]
 # Not the owner's checkout: nothing live reads it (deploy/deploy.sh).
@@ -12,10 +16,29 @@ Environment=SPAWN_WEB_DIR=%h/.local/share/spawn-rsi/web
 # The feature map's tree (/api/features, docs/feature-map/registry.json):
 # the controller, the deployed commit's, not the working directory.
 Environment=SPAWN_FEATURE_ROOT=%h/.local/share/spawn-rsi/controllers/spawn
+# What SIGHUP reads again (ExecReload): the stream limits change in place,
+# and a setting only a restart changes refuses the reload (journal: config.*).
+Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn serve
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM drains: each stream is told `event: restart`, the answers under way
+# get 10 s, and serve exits 0; what is left in the cgroup is killed after it.
+KillMode=mixed
+TimeoutStopSec=20
+# Type=simple (the default) with NotifyAccess=main: the process says
+# READY=1 once it serves, and RELOADING=1, STOPPING=1 and STATUS=, but
+# systemd does not wait for READY=1, so a rollback to a binary older than
+# this (self-upgrade.sh, upgrade-watchdog.sh, by hand), which never says
+# it, does not hang its restart. deploy/deploy.sh checks that the front
+# itself serves. Type=notify can follow once every rollback target says
+# READY=1.
+NotifyAccess=main
+StandardOutput=journal
+StandardError=journal
 Restart=always
 RestartSec=3
-# 78/243 = Keep LoadCredential file missing or invalid (Wave K4): do not retry-loop.
+# 78/243 = Keep LoadCredential file missing or invalid (Wave K4), or the
+# socket systemd passed is not on SPAWN_SERVE_ADDRESS: do not retry-loop.
 RestartPreventExitStatus=78 243
 
 [Install]

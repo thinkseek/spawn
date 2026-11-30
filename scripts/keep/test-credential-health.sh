@@ -392,9 +392,10 @@ core_unit=$repo_root/deploy/systemd/spawn-core.service
   grep -q '^EnvironmentFile=%h/\.local/share/spawn-rsi/spawn\.env$' "$core_unit" &&
   grep -q '^Environment=SPAWN_WEB_DIR=' "$core_unit" &&
   grep -q '^Environment=SPAWN_FEATURE_ROOT=' "$core_unit" &&
-  grep -q '^RuntimeDirectory=spawn$' "$core_unit" &&
-  grep -q '^RuntimeDirectoryMode=0700$' "$core_unit" &&
+  ! grep -q '^RuntimeDirectory' "$core_unit" &&
   grep -q '^UMask=0077$' "$core_unit" &&
+  ! grep -q '^Type=notify$' "$core_unit" &&
+  grep -q '^NotifyAccess=main$' "$core_unit" &&
   grep -q 'spawn serve --ipc --ipc-sock %t/spawn/core\.sock' "$core_unit" &&
   pass "deploy/systemd/spawn-core.service matches Phase 2 IPC & runtime permissions contract" || fail "spawn-core.service static audit"
 

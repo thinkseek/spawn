@@ -161,10 +161,219 @@ chmod 755 "$p2_live/bin/spawn-node"
 P2_SYSTEMCTL_LOG=$p2/systemctl.log
 P2_CORE_SOCK=$p2_runtime/spawn/core.sock
 P2_CORE_PID=$p2/core.pid
+# The fronts' addresses: free loopback ports (never a host's 8787, 18096 or
+# 8790), and the out.sock of the sandbox's runtime directory. deploy.sh
+# reads each from the units' drop-ins (p2_front_dropins), as it reads a
+# host's; the mock starts its stand-ins from P2_* in its environment.
+p2_ports=$(python3 -c '
+import socket
+held = [socket.socket() for _ in range(3)]
+for s in held:
+    s.bind(("127.0.0.1", 0))
+print(" ".join(str(s.getsockname()[1]) for s in held))
+')
+read -r p2_serve_port p2_gw_port p2_jev_port <<<"$p2_ports"
+P2_SERVE_ADDR=127.0.0.1:$p2_serve_port P2_GW_ADDR=127.0.0.1:$p2_gw_port P2_JEV_ADDR=127.0.0.1:$p2_jev_port
+P2_OUT_SOCK=$p2_runtime/spawn/out.sock
+# A stand-in front, started by the mock systemctl for each front service it
+# restarts: it listens on a TCP address or a Unix socket and answers every
+# request (200 for /, /healthz and /out/v1/health; or the status given
+# third, for every path), for at most a minute.
+P2_FRONT_PY=$p2/front.py
+cat >"$P2_FRONT_PY" <<'EOF'
+import os, socket, sys, time
+kind, where = sys.argv[1], sys.argv[2]
+every = {"200": "200 OK", "404": "404 Not Found"}.get(sys.argv[3]) if len(sys.argv) > 3 else None
+deadline = time.time() + 60
+if kind == "uds":
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        os.unlink(where)
+    except FileNotFoundError:
+        pass
+    s.bind(where)
+else:
+    host, _, port = where.rpartition(":")
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # The front stopped just before may still hold the port a moment.
+    for attempt in range(100):
+        try:
+            s.bind((host, int(port)))
+            break
+        except OSError:
+            if attempt == 99:
+                raise
+            time.sleep(0.05)
+s.listen(16)
+s.settimeout(0.5)
+while time.time() < deadline:
+    try:
+        c, _ = s.accept()
+    except socket.timeout:
+        continue
+    try:
+        c.settimeout(2)
+        words = c.recv(65536).split(b"\r\n", 1)[0].split(b" ")
+        path = words[1].decode("latin-1") if len(words) > 1 else "/"
+        status = every or ("200 OK" if path in ("/", "/healthz", "/out/v1/health") else "404 Not Found")
+        c.sendall(("HTTP/1.1 %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" % status).encode())
+    except OSError:
+        pass
+    c.close()
+EOF
+
+# A stand-in core (`<core.sock> <pid file> <answers 1|0> <mode>`), started
+# by the mock systemctl for spawn-core.service: it listens on a Unix socket
+# and answers each request 200 (answers=1), or answers nothing, as
+# spawn-core.socket holds the path while the core is not up (0), for at
+# most 20s; its pid in <pid file> once its socket is where <mode> leaves
+# it. <mode>: `link` binds as the core does (at `.core.sock.tmp.<pid>.0`,
+# mode 0600, hard-linked to <core.sock>, the temporary name removed);
+# `direct` binds <core.sock> itself, as spawn-core.socket does;
+# `tmp-rogue` binds the temporary name alone, and a child process of its
+# own binds <core.sock> and answers there; `link-replaced` and
+# `direct-replaced` bind as `link` and `direct`, then a child removes
+# <core.sock> and binds its own socket there; `inherited` binds <core.sock>
+# in a socket manager that forks the core, which inherits the listening
+# socket (the manager lives while the core does, so SO_PEERCRED names it,
+# as it names systemd for spawn-core.socket's), and `inherited-replaced`
+# has a child of the core replace it then. A child lives while the core
+# does. A peer gone mid-request never ends either.
+P2_CORE_PY=$p2/core.py
+cat >"$P2_CORE_PY" <<'EOF'
+import os, socket, sys, time
+sock_path, pid_file, answers, mode = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+time.sleep(0.25)
+here = os.path.dirname(sock_path)
+os.makedirs(here, exist_ok=True)
+deadline = time.time() + 20
+core = os.getpid()
+
+
+def listen(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(path)
+    s.listen(4)
+    s.settimeout(0.5)
+    return s
+
+
+def serve(s, alive):
+    while alive() and time.time() < deadline:
+        try:
+            c, _ = s.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        try:
+            c.settimeout(2)
+            c.recv(65536)
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        except OSError:
+            pass
+        c.close()
+
+
+if mode.startswith("inherited"):
+    s = listen(sock_path)
+    manager_child = os.fork()
+    if manager_child:
+        os.waitpid(manager_child, 0)
+        os._exit(0)
+    core = os.getpid()
+elif mode.startswith("direct"):
+    s = listen(sock_path)
+else:
+    tmp = os.path.join(here, ".core.sock.tmp.%d.0" % core)
+    s = listen(tmp)
+    os.chmod(tmp, 0o600)
+    if mode != "tmp-rogue":
+        os.link(tmp, sock_path)
+        os.unlink(tmp)
+if mode in ("tmp-rogue", "link-replaced", "direct-replaced", "inherited-replaced"):
+    ready_r, ready_w = os.pipe()
+    if os.fork() == 0:
+        try:
+            os.unlink(sock_path)
+        except FileNotFoundError:
+            pass
+        rogue = listen(sock_path)
+        os.write(ready_w, b"1")
+        serve(rogue, lambda: os.getppid() == core)
+        os._exit(0)
+    os.read(ready_r, 1)
+open(pid_file, "w").write(str(core))
+if answers:
+    serve(s, lambda: True)
+time.sleep(max(0, deadline - time.time()))
+EOF
 
 cat >"$p2_bin/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >>"$P2_SYSTEMCTL_LOG"
+# A unit named without a type is a service, as systemd reads it.
+norm() {
+  case $1 in
+  *.service | *.socket | *.path | *.timer | *.target) printf '%s' "$1" ;;
+  *) printf '%s.service' "$1" ;;
+  esac
+}
+# A front service's stand-in (P2_FRONT_PY), one per front, its pid in
+# <front>.front.pid: the unit's main process.
+front_stop() {
+  f=$P2_STATE_DIR/${1%.service}.front.pid
+  [ -f "$f" ] || return 0
+  kill "$(cat "$f")" >/dev/null 2>&1 || true
+  rm -f "$f"
+}
+front_start() {
+  case ${1%.service} in
+  spawn-serve | spawn-node-edge) kind=tcp where=${P2_SERVE_ADDR-} ;;
+  spawn-node-gateway | spawn-node-gw) kind=tcp where=${P2_GW_ADDR-} ;;
+  spawn-jev-relay) kind=tcp where=${P2_JEV_ADDR-} ;;
+  spawn-node-out) kind=uds where=${P2_OUT_SOCK-} ;;
+  *) return 0 ;;
+  esac
+  [ -n "$where" ] && [ -n "${P2_FRONT_PY-}" ] || return 0
+  front_stop "$1"
+  python3 "$P2_FRONT_PY" "$kind" "$where" </dev/null >/dev/null 2>&1 &
+  echo "$!" >"$P2_STATE_DIR/${1%.service}.front.pid"
+}
+# A main process that runs and never listens.
+front_deaf() {
+  front_stop "$1"
+  sleep 60 </dev/null >/dev/null 2>&1 &
+  echo "$!" >"$P2_STATE_DIR/${1%.service}.front.pid"
+}
+load_state() {
+  if [ -e "$P2_STATE_DIR/$1.masked" ]; then
+    echo masked
+  elif [ -e "$P2_STATE_DIR/$1.active" ] || [ -e "$P2_STATE_DIR/$1.activating" ] ||
+    [ -e "$P2_STATE_DIR/$1.failed" ] || [ -e "$P2_STATE_DIR/$1.installed" ] ||
+    [ -f "${SPAWN_UNIT_DIR:-/nonexistent}/$1" ]; then
+    echo loaded
+  else
+    echo not-found
+  fi
+}
+active_state() {
+  if [ -e "$P2_STATE_DIR/$1.active" ]; then
+    echo active
+  elif [ -e "$P2_STATE_DIR/$1.activating" ]; then
+    echo activating
+  elif [ -e "$P2_STATE_DIR/$1.failed" ]; then
+    echo failed
+  else
+    echo inactive
+  fi
+}
+main_pid() {
+  if [ "$1" = spawn-core.service ]; then f=$P2_CORE_PID; else f=$P2_STATE_DIR/${1%.service}.front.pid; fi
+  p=$(cat "$f" 2>/dev/null || true)
+  if [ -e "$P2_STATE_DIR/$1.active" ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "$p"; else echo 0; fi
+}
 [ "${1-}" = "--user" ] && shift || exit 0
 cmd=${1-}
 [ -n "$cmd" ] && shift || exit 0
@@ -174,12 +383,50 @@ daemon-reload)
   ;;
 is-active)
   [ "${1-}" = "--quiet" ] && shift || true
-  u=${1-}
+  u=$(norm "${1-}")
   [ -e "$P2_STATE_DIR/$u.active" ] && exit 0 || exit 3
   ;;
+show)
+  # `<u>.active` / `<u>.activating` / `<u>.failed`: that state; `<u>.masked`: masked;
+  # `<u>.installed` or a unit file in SPAWN_UNIT_DIR: loaded and inactive;
+  # else never installed. MainPID: its stand-in's, while that runs. Each
+  # property asked, in order, as `Key=value`, or its value alone (--value).
+  props='' u='' value=0
+  for a in "$@"; do
+    case $a in --property=*) props="$props ${a#--property=}" ;; --value) value=1 ;; *) u=$(norm "$a") ;; esac
+  done
+  for prop in $props; do
+    case $prop in
+    LoadState) v=$(load_state "$u") ;;
+    ActiveState) v=$(active_state "$u") ;;
+    SubState)
+      case $(active_state "$u") in
+      active) v=running ;;
+      activating) v=start ;;
+      failed) v=failed ;;
+      *) v=dead ;;
+      esac
+      ;;
+    MainPID) v=$(main_pid "$u") ;;
+    *) v= ;;
+    esac
+    if [ "$value" = 1 ]; then echo "$v"; else echo "$prop=$v"; fi
+  done
+  exit 0
+  ;;
 stop)
+  # As systemd: naming a unit it never heard of fails the whole call
+  # ("Unit ... not loaded", status 5) and stops nothing; so does one named
+  # in P2_FAIL_STOP_UNITS (status 1).
   for u in "$@"; do
-    rm -f "$P2_STATE_DIR/$u.active"
+    u=$(norm "$u")
+    [ "$(load_state "$u")" != not-found ] || exit 5
+    case " ${P2_FAIL_STOP_UNITS-} " in *" $u "*) exit 1 ;; esac
+  done
+  for u in "$@"; do
+    u=$(norm "$u")
+    rm -f "$P2_STATE_DIR/$u.active" "$P2_STATE_DIR/$u.activating" "$P2_STATE_DIR/$u.failed"
+    front_stop "$u"
     if [ "$u" = "spawn-core.service" ] && [ -f "$P2_CORE_PID" ]; then
       pid=$(cat "$P2_CORE_PID" 2>/dev/null || true)
       [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
@@ -190,22 +437,39 @@ stop)
   ;;
 restart | try-restart)
   for u in "$@"; do
+    u=$(norm "$u")
     case " ${P2_ABSENT_UNITS-} " in *" $u "*) exit 5 ;; esac
     case " ${P2_FAIL_UNITS-} " in *" $u "*) exit 1 ;; esac
+    # As systemd: "Unit ... is masked."
+    [ ! -e "$P2_STATE_DIR/$u.masked" ] || exit 1
+    rm -f "$P2_STATE_DIR/$u.activating" "$P2_STATE_DIR/$u.failed"
     : >"$P2_STATE_DIR/$u.active"
+    if [ "$u" = "spawn-core.service" ]; then
+      [ ! -f "$P2_CORE_PID" ] || kill "$(cat "$P2_CORE_PID" 2>/dev/null)" >/dev/null 2>&1 || true
+      rm -f "$P2_CORE_PID"
+    fi
+    # The job succeeds, as a Type=simple service's does once it is forked,
+    # and then: it exits at once (P2_FAIL_AFTER_START_UNITS), or runs and
+    # never listens (P2_NO_BIND_UNITS); else its stand-in serves.
+    case " ${P2_FAIL_AFTER_START_UNITS-} " in *" $u "*)
+      front_stop "$u"
+      rm -f "$P2_STATE_DIR/$u.active"
+      : >"$P2_STATE_DIR/$u.failed"
+      continue
+      ;;
+    esac
+    case " ${P2_NO_BIND_UNITS-} " in *" $u "*)
+      front_deaf "$u"
+      continue
+      ;;
+    esac
+    front_start "$u"
     if [ "$u" = "spawn-core.service" ] && [ "${P2_CREATE_CORE_SOCK-1}" = 1 ]; then
       rm -f "$P2_CORE_SOCK"
-      python3 -c '
-import os, socket, sys, time
-sock_path, pid_file = sys.argv[1], sys.argv[2]
-time.sleep(0.25)
-os.makedirs(os.path.dirname(sock_path), exist_ok=True)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sock_path)
-s.listen(4)
-open(pid_file, "w").write(str(os.getpid()))
-time.sleep(20)
-' "$P2_CORE_SOCK" "$P2_CORE_PID" </dev/null >/dev/null 2>&1 &
+      # The stand-in core (core.py next to front.py), bound as
+      # P2_CORE_BIND says (link, as the core binds, by default).
+      python3 "${P2_FRONT_PY%/*}/core.py" "$P2_CORE_SOCK" "$P2_CORE_PID" "${P2_CORE_ANSWERS-1}" "${P2_CORE_BIND-link}" \
+        </dev/null >/dev/null 2>&1 &
     fi
   done
   exit 0
@@ -213,13 +477,49 @@ time.sleep(20)
 esac
 EOF
 chmod 755 "$p2_bin/systemctl"
+# The real curl, each call's first argument logged: the readiness probe
+# passes `--disable` first, so no ~/.curlrc can stretch it.
+P2_CURL_ARGS=$p2/curl-first-args.log
+p2_real_curl=$(command -v curl || true)
+if [ -n "$p2_real_curl" ]; then
+  cat >"$p2_bin/curl" <<EOF
+#!/bin/sh
+printf '%s\\n' "\${1-}" >>"$P2_CURL_ARGS"
+exec "$p2_real_curl" "\$@"
+EOF
+  chmod 755 "$p2_bin/curl"
+fi
 
+P2_MARKER=$p2_live/phase2-rollback.pending
+# Each front's address in a drop-in of its unit, where deploy.sh reads it
+# (an installed unit's own Environment= is under it).
+p2_front_dropins() {
+  local spec u key addr
+  for spec in spawn-serve.service:SPAWN_SERVE_ADDRESS:$P2_SERVE_ADDR \
+    spawn-node-edge.service:SPAWN_SERVE_ADDRESS:$P2_SERVE_ADDR \
+    spawn-node-gateway.service:SPAWN_NODE_GATEWAY_LISTEN:$P2_GW_ADDR \
+    spawn-node-gw.service:SPAWN_NODE_GATEWAY_LISTEN:$P2_GW_ADDR \
+    spawn-jev-relay.service:JEV_RELAY_ADDRESS:$P2_JEV_ADDR; do
+    u=${spec%%:*}
+    key=${spec#*:}
+    addr=${key#*:}
+    key=${key%%:*}
+    mkdir -p "$p2_units/$u.d"
+    printf '[Service]\nEnvironment=%s=%s\n' "$key" "$addr" >"$p2_units/$u.d/90-p2-front.conf"
+  done
+}
 p2_reset_state() {
-  rm -rf "$p2_state"/* "$P2_SYSTEMCTL_LOG" "$p2_units"/*
+  local front
+  for front in "$p2_state"/*.front.pid; do
+    [ ! -f "$front" ] || kill "$(cat "$front")" >/dev/null 2>&1 || true
+  done
+  rm -f "$P2_OUT_SOCK"
+  rm -rf "$p2_state"/* "$P2_SYSTEMCTL_LOG" "$p2_units"/* "$P2_MARKER"
+  p2_front_dropins
   if [ -f "$P2_CORE_PID" ]; then
     kill "$(cat "$P2_CORE_PID" 2>/dev/null || true)" >/dev/null 2>&1 || true
   fi
-  rm -f "$P2_CORE_PID" "$P2_CORE_SOCK"
+  rm -f "$P2_CORE_PID" "$P2_CORE_SOCK" "$p2_runtime/spawn"/.core.sock.tmp.*
 }
 
 # 1. Invalid SPAWN_DEPLOY_EDGE_MODE fails closed before deploy.lock or systemctl.
@@ -303,7 +603,8 @@ set +e
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK
   unset SPAWN_DEPLOY_EDGE_MODE
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -317,17 +618,20 @@ check "legacy mode restarts spawn-loop spawn-integrate spawn-serve without stopp
   bash -c 'grep -qx -- "--user restart spawn-loop spawn-integrate spawn-serve" "$1" && ! grep -q " stop " "$1"' _ "$P2_SYSTEMCTL_LOG"
 check "legacy mode does not install absent Phase 2 units" [ ! -e "$p2_units/spawn-core.service" ]
 
-# 4. go-uds cutover strict restart order (precheck -> sync -> spawn-core -> wait core.sock -> stop legacy -> start Go fronts).
+# 4. go-uds cutover strict restart order (precheck -> sync -> spawn-core -> wait for core to answer -> stop legacy, each with its socket -> start Go fronts).
 p2_reset_state
-for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
+for u in spawn-loop spawn-integrate spawn-serve.socket spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
   : >"$p2_state/$u.active"
 done
+# A rollback left pending by an earlier run: moot once Phase 2 is up.
+: >"$P2_MARKER"
 set +e
 (
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
     P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -345,6 +649,7 @@ set +e
 p2_status=$?
 set -e
 check "go-uds cutover succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "a cutover that brought Phase 2 up clears a pending rollback marker" [ ! -e "$P2_MARKER" ]
 check "go-uds core.sock was live during cutover" grep -q "SOCKET_READY=1" "$p2/cutover.out"
 for u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
   check "go-uds cutover installed and activated $u" \
@@ -357,10 +662,9 @@ check "go-uds cutover follows strict sequence: daemon-reload -> spawn-core -> st
   bash -c 'awk "
     /^--user daemon-reload$/ { reload=NR }
     /^--user restart spawn-core\.service$/ { core=NR }
-    /^--user stop spawn-serve\.service$/ { s_serve=NR }
+    /^--user stop spawn-serve\.socket spawn-serve\.service$/ { s_serve=NR }
     /^--user stop spawn-node-gateway\.service$/ { s_gw=NR }
-    /^--user stop spawn-jev-relay\.path$/ { s_path=NR }
-    /^--user stop spawn-jev-relay\.service$/ { s_jev=NR }
+    /^--user stop spawn-jev-relay\.path spawn-jev-relay\.service$/ { s_path=NR; s_jev=NR }
     /^--user restart spawn-node-edge\.service spawn-node-gw\.service spawn-node-out\.service$/ { fronts=NR }
     /^--user restart spawn-loop spawn-integrate$/ { loops=NR }
     END {
@@ -369,8 +673,14 @@ check "go-uds cutover follows strict sequence: daemon-reload -> spawn-core -> st
              fronts > s_serve && fronts > s_gw && fronts > s_path && fronts > s_jev &&
              loops > fronts)
     }" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "go-uds cutover stopped spawn-serve.socket with its service, in one call" \
+  bash -c '! grep -qx -- "--user stop spawn-serve.socket" "$1" && ! grep -qx -- "--user stop spawn-serve.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "go-uds cutover stopped spawn-serve.socket" [ ! -e "$p2_state/spawn-serve.socket.active" ]
+check "the readiness probe passes --disable to curl first, every call" \
+  bash -c '[ -s "$1" ] && ! grep -vqx -- --disable "$1"' _ "$P2_CURL_ARGS"
 
-# 5. go-uds Fail-Closed when core.sock times out: legacy units untouched, Go fronts never started.
+# 5a. go-uds Fail-Closed when core.sock exists but the core never answers
+# (spawn-core.socket holds the file before the core is up): legacy untouched.
 p2_reset_state
 for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
   : >"$p2_state/$u.active"
@@ -380,7 +690,40 @@ set +e
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    P2_CREATE_CORE_SOCK=1 P2_CORE_ANSWERS=0 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=2
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  stopped=1
+  restart
+  rc=$?
+  if [ -f "$P2_CORE_PID" ]; then
+    kill "$(cat "$P2_CORE_PID" 2>/dev/null || true)" >/dev/null 2>&1 || true
+    rm -f "$P2_CORE_PID"
+  fi
+  exit "$rc"
+) >"$p2/silent-core.out" 2>&1
+p2_status=$?
+set -e
+check "go-uds cutover fails closed when the core never answers (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "silent core: the message says the core did not answer" grep -q "spawn-core did not answer on core.sock" "$p2/silent-core.out"
+check "silent core: zero legacy units stopped, zero Go fronts started" \
+  bash -c '! grep -q " stop " "$1" && ! grep -q "spawn-node-edge\.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+
+# 5. go-uds Fail-Closed when core.sock times out: legacy units untouched, Go fronts never started.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
+  : >"$p2_state/$u.active"
+done
+: >"$P2_MARKER"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
     P2_CREATE_CORE_SOCK=0 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=1
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -391,6 +734,7 @@ p2_status=$?
 set -e
 check "go-uds core.sock timeout fails closed (status $p2_status)" [ "$p2_status" -ne 0 ]
 check "timeout message says legacy units were left untouched" grep -q "legacy units were left untouched" "$p2/timeout.out"
+check "an aborted cutover keeps a pending rollback marker" [ -e "$P2_MARKER" ]
 check "timeout stopped zero legacy units and started zero Go fronts" \
   bash -c '! grep -q " stop " "$1" && ! grep -q "spawn-node-edge\.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
 for u in spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
@@ -399,17 +743,141 @@ done
 check "spawn-loop and spawn-integrate recovered on timeout" \
   grep -qx -- "--user restart spawn-loop spawn-integrate" "$P2_SYSTEMCTL_LOG"
 
-# 6. Reversible rollback (go-uds -> legacy): stops all 4 Phase 2 units before restarting legacy units.
+# p2_go <out> [VAR=value...]: one go-uds deploy restart (precheck, units,
+# restart) against the sandbox as it stands, with deploy.sh or the copy
+# P2_DEPLOY_SH names; its status in p2_status.
+p2_go() {
+  local out=$1
+  shift
+  set +e
+  (
+    cd "$repo"
+    # shellcheck disable=SC2163 # "$@": VAR=value assignments to export
+    export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+      XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+      P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+      P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+      P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5 "$@"
+    # shellcheck source=deploy/deploy.sh
+    . "${P2_DEPLOY_SH:-$repo/deploy/deploy.sh}"
+    check_phase2_cutover "$repo/deploy/systemd" &&
+      sync_units_for_deploy "$repo/deploy/systemd" &&
+      restart
+  ) >"$out" 2>&1
+  p2_status=$?
+  set -e
+}
+
+# 5b. Whose socket core.sock is (pid_listens_uds): the stream socket the
+# core's main process listens on must be the very file at the path, by
+# inode, whatever name it was bound at, asked of the kernel (unix_diag),
+# never by connecting. (a) the core's own binding (a temporary name,
+# hard-linked into place, then removed) counts; (b) a socket bound at the
+# path itself (spawn-node-out's) counts; (c) another process's socket at
+# the path, while the core listens on its unpublished temporary one, does
+# not; (d) nor does another's socket put at the path after the core's was
+# published there and removed, hard-linked or bound at the path. Where
+# unix_diag cannot be asked (a deploy.sh copy asking a netlink family that
+# does not exist), only SO_PEERCRED of the listener at the path, naming
+# the core: (a) and (b) count, (c) and (d) do not; nor does a socket a
+# manager bound and the core inherited (spawn-core.socket's), which counts
+# through unix_diag, replaced or not; nor anything without python3.
+p2_uds=$p2/uds-owner
+mkdir -p "$p2_uds"
+sed 's/socket.SOCK_RAW | socket.SOCK_CLOEXEC, 4)/socket.SOCK_RAW | socket.SOCK_CLOEXEC, 31)/' "$repo/deploy/deploy.sh" >"$p2/deploy-no-diag.sh"
+check "the no-unix_diag copy of deploy.sh asks netlink family 31" \
+  bash -c '[ "$(grep -c "SOCK_CLOEXEC, 31)" "$1")" -eq 1 ]' _ "$p2/deploy-no-diag.sh"
+# p2_uds_owns <deploy.sh> <pid> <socket> [<PATH>]: yes or no.
+p2_uds_owns() {
+  if (
+    cd "$repo"
+    # shellcheck source=deploy/deploy.sh
+    . "$1"
+    [ -z "${4-}" ] || PATH=$4
+    pid_listens_uds "$2" "$3"
+  ) >/dev/null 2>&1; then echo yes; else echo no; fi
+}
+# p2_uds_core <mode>: a stand-in core in <mode> at $p2_uds/core.sock; its
+# pid (the core's, from its pid file) in p2_uds_pid, the process started
+# in p2_uds_proc.
+p2_uds_core() {
+  rm -f "$p2_uds/core.sock" "$p2_uds/core.pid" "$p2_uds"/.core.sock.tmp.*
+  python3 "$P2_CORE_PY" "$p2_uds/core.sock" "$p2_uds/core.pid" 1 "$1" </dev/null >/dev/null 2>&1 &
+  p2_uds_proc=$!
+  for _ in $(seq 1 50); do
+    [ ! -s "$p2_uds/core.pid" ] || break
+    sleep 0.1
+  done
+  p2_uds_pid=$(cat "$p2_uds/core.pid" 2>/dev/null || echo 0)
+}
+p2_uds_stop() {
+  kill "$p2_uds_pid" "$p2_uds_proc" >/dev/null 2>&1 || true
+  wait "$p2_uds_proc" 2>/dev/null || true
+}
+for p2_spec in link:yes:yes direct:yes:yes tmp-rogue:no:no link-replaced:no:no direct-replaced:no:no \
+  inherited:yes:no inherited-replaced:no:no; do
+  IFS=: read -r p2_mode p2_want_diag p2_want_peercred <<<"$p2_spec"
+  p2_uds_core "$p2_mode"
+  check "($p2_mode) the stand-in core is up, a socket at core.sock" \
+    bash -c '[ "$2" != 0 ] && kill -0 "$2" && [ -S "$1/core.sock" ]' _ "$p2_uds" "$p2_uds_pid"
+  check "($p2_mode) the core's socket counts: $p2_want_diag (unix_diag)" \
+    [ "$(p2_uds_owns "$repo/deploy/deploy.sh" "$p2_uds_pid" "$p2_uds/core.sock")" = "$p2_want_diag" ]
+  check "($p2_mode) without unix_diag it counts: $p2_want_peercred (SO_PEERCRED alone)" \
+    [ "$(p2_uds_owns "$p2/deploy-no-diag.sh" "$p2_uds_pid" "$p2_uds/core.sock")" = "$p2_want_peercred" ]
+  check "($p2_mode) no other process's socket counts as the core's, either way" \
+    bash -c '[ "$1" = no ] && [ "$2" = no ]' _ "$(p2_uds_owns "$repo/deploy/deploy.sh" "$$" "$p2_uds/core.sock")" \
+    "$(p2_uds_owns "$p2/deploy-no-diag.sh" "$$" "$p2_uds/core.sock")"
+  [ "$p2_mode" != link ] ||
+    check "(link) without python3 the core's socket does not count" \
+      [ "$(p2_uds_owns "$repo/deploy/deploy.sh" "$p2_uds_pid" "$p2_uds/core.sock" /nonexistent)" = no ]
+  p2_uds_stop
+done
+check "a symlink to the core's socket is not the socket" \
+  bash -c 'python3 "$1" "$2/core.sock" "$2/core.pid" 1 link </dev/null >/dev/null 2>&1 & core=$!
+    for _ in $(seq 1 50); do [ ! -s "$2/core.pid" ] || break; sleep 0.1; done
+    ln -sf core.sock "$2/link.sock"
+    cd "$3" && . "$3/deploy/deploy.sh" >/dev/null 2>&1; rc=0; pid_listens_uds "$core" "$2/link.sock" || rc=$?
+    kill "$core"; [ "$rc" -ne 0 ]' _ "$P2_CORE_PY" "$p2_uds" "$repo"
+# The same through a go-uds cutover: (a) and (b) bring it up, (c) and (d)
+# fail it closed before any legacy unit stops; without unix_diag too, a
+# replaced directly bound socket included.
+for p2_spec in link:0:diag direct:0:diag tmp-rogue:1:diag link-replaced:1:diag direct-replaced:1:diag \
+  link:0:no-diag direct-replaced:1:no-diag; do
+  IFS=: read -r p2_mode p2_bad p2_how <<<"$p2_spec"
+  p2_deploy_sh=$repo/deploy/deploy.sh
+  [ "$p2_how" = diag ] || p2_deploy_sh=$p2/deploy-no-diag.sh
+  p2_reset_state
+  for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service; do
+    : >"$p2_state/$u.active"
+  done
+  p2_go "$p2/core-$p2_mode-$p2_how.out" P2_CORE_BIND="$p2_mode" P2_DEPLOY_SH="$p2_deploy_sh" \
+    SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=$((p2_bad ? 3 : 5))
+  if [ "$p2_bad" = 0 ]; then
+    check "($p2_mode, $p2_how) the cutover finds the core serving on core.sock and succeeds (status $p2_status)" \
+      bash -c '[ "$1" -eq 0 ] && grep -q "spawn-core.service serves at $2 (main process" "$3"' _ "$p2_status" "$P2_CORE_SOCK" "$p2/core-$p2_mode-$p2_how.out"
+  else
+    check "($p2_mode, $p2_how) another process answering on core.sock fails the cutover closed (status $p2_status)" \
+      bash -c '[ "$1" -ne 0 ] && grep -q "spawn-core did not answer on core.sock" "$2"' _ "$p2_status" "$p2/core-$p2_mode-$p2_how.out"
+    check "($p2_mode, $p2_how) no legacy unit stopped, no Go front started" \
+      bash -c '! grep -q " stop " "$1" && ! grep -q "spawn-node-edge\.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+  fi
+done
+
+# 6. Reversible rollback (go-uds -> legacy): stops all 4 Phase 2 units (the core with its socket, in one call) before restarting legacy units.
 p2_reset_state
-for u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-loop spawn-integrate; do
+for u in spawn-core.socket spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-loop spawn-integrate; do
   : >"$p2_state/$u.active"
+done
+for u in spawn-node-gateway.path spawn-jev-relay.path; do
+  : >"$p2_state/$u.installed"
 done
 set +e
 (
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
     SPAWN_DEPLOY_EDGE_MODE=legacy
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -418,7 +886,8 @@ set +e
 p2_status=$?
 set -e
 check "go-uds -> legacy rollback succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
-for u in spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
+check "a rollback that brought the legacy fronts back leaves no marker" [ ! -e "$P2_MARKER" ]
+for u in spawn-core.socket spawn-core.service spawn-node-edge.service spawn-node-gw.service spawn-node-out.service; do
   check "rollback stopped Phase 2 $u" [ ! -e "$p2_state/$u.active" ]
 done
 for u in spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
@@ -429,7 +898,7 @@ check "rollback stopped fronts/core before restarting legacy services" \
     /^--user stop spawn-node-edge\.service$/ { s_edge=NR }
     /^--user stop spawn-node-gw\.service$/ { s_gw=NR }
     /^--user stop spawn-node-out\.service$/ { s_out=NR }
-    /^--user stop spawn-core\.service$/ { s_core=NR }
+    /^--user stop spawn-core\.socket spawn-core\.service$/ { s_core=NR }
     /^--user restart spawn-loop spawn-integrate spawn-serve$/ { r_srv=NR }
     /^--user restart spawn-node-gateway\.service$/ { r_gw=NR }
     /^--user restart spawn-jev-relay\.service$/ { r_jev=NR }
@@ -439,6 +908,669 @@ check "rollback stopped fronts/core before restarting legacy services" \
              r_srv > s_edge && r_srv > s_gw && r_srv > s_out && r_srv > s_core &&
              r_gw > r_srv && r_jev > r_srv && r_path > r_srv)
     }" "$1"' _ "$P2_SYSTEMCTL_LOG"
+
+# 6a. A service still activating (its socket queued a start) is stopped with
+# its active socket in one call, never left to finish starting: in the
+# cutover (spawn-serve) and in the rollback (spawn-core). An installed but
+# inactive service is named too; a socket unit never installed is not
+# (naming it would fail the stop) and is said.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.socket; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-serve.service.activating"
+: >"$p2_state/spawn-node-gateway.service.installed"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  check_phase2_cutover "$repo/deploy/systemd" &&
+    sync_units_for_deploy "$repo/deploy/systemd" &&
+    restart
+  rc=$?
+  if [ -f "$P2_CORE_PID" ]; then
+    kill "$(cat "$P2_CORE_PID" 2>/dev/null || true)" >/dev/null 2>&1 || true
+    rm -f "$P2_CORE_PID"
+  fi
+  exit "$rc"
+) >"$p2/cutover-activating.out" 2>&1
+p2_status=$?
+set -e
+check "go-uds cutover with spawn-serve.service activating succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "activating spawn-serve.service is stopped with its active socket, in one call and no other" \
+  bash -c '[ "$(grep -c -- "^--user stop .*spawn-serve" "$1")" -eq 1 ] && grep -qx -- "--user stop spawn-serve.socket spawn-serve.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "activating spawn-serve.service did not finish starting" \
+  bash -c '[ ! -e "$1/spawn-serve.service.activating" ] && [ ! -e "$1/spawn-serve.service.active" ] && [ ! -e "$1/spawn-serve.socket.active" ]' _ "$p2_state"
+check "an inactive installed spawn-node-gateway.service is still stopped, without the socket unit never installed" \
+  grep -qx -- "--user stop spawn-node-gateway.service" "$P2_SYSTEMCTL_LOG"
+check "the absent spawn-node-gateway.socket is said, not named to systemctl" \
+  bash -c 'grep -q "not installed, nothing to stop: .*spawn-node-gateway\.socket" "$1" && ! grep -q -- "--user stop .*spawn-node-gateway\.socket" "$2"' _ "$p2/cutover-activating.out" "$P2_SYSTEMCTL_LOG"
+
+p2_reset_state
+for u in spawn-core.socket spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-core.service.activating"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    SPAWN_DEPLOY_EDGE_MODE=legacy
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  restart
+) >"$p2/rollback-activating.out" 2>&1
+p2_status=$?
+set -e
+check "rollback with spawn-core.service activating succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "activating spawn-core.service is stopped with its active socket, in one call" \
+  bash -c '[ "$(grep -c -- "^--user stop .*spawn-core" "$1")" -eq 1 ] && grep -qx -- "--user stop spawn-core.socket spawn-core.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "an activating core counts as Phase 2 running: the legacy gateway is restarted" \
+  [ -e "$p2_state/spawn-node-gateway.service.active" ]
+
+# 6b. Each front's Keep credential watcher goes with it, in the same stop:
+# the cutover stops spawn-node-gateway.path with the legacy gateway (a URL
+# Keep writes would start it beside the Go fronts) and starts the installed
+# spawn-node-edge.path again; the rollback stops spawn-node-edge.path with
+# the Go edge, and restarts spawn-node-gateway.path.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.path spawn-node-gateway.service; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-node-edge.path.installed"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  check_phase2_cutover "$repo/deploy/systemd" &&
+    sync_units_for_deploy "$repo/deploy/systemd" &&
+    restart
+  rc=$?
+  if [ -f "$P2_CORE_PID" ]; then
+    kill "$(cat "$P2_CORE_PID" 2>/dev/null || true)" >/dev/null 2>&1 || true
+    rm -f "$P2_CORE_PID"
+  fi
+  exit "$rc"
+) >"$p2/cutover-watcher.out" 2>&1
+p2_status=$?
+set -e
+check "go-uds cutover with spawn-node-gateway.path installed succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "the cutover stops spawn-node-gateway.path with the gateway, in one call and no other" \
+  bash -c '[ "$(grep -c -- "^--user stop .*spawn-node-gateway" "$1")" -eq 1 ] && grep -qx -- "--user stop spawn-node-gateway.path spawn-node-gateway.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "the legacy gateway's watcher is stopped" [ ! -e "$p2_state/spawn-node-gateway.path.active" ]
+check "the installed spawn-node-edge.path watches again, after the Go fronts start" \
+  bash -c 'awk "
+    /^--user restart spawn-node-edge\.service spawn-node-gw\.service spawn-node-out\.service$/ { fronts=NR }
+    /^--user restart spawn-node-edge\.path$/ { path=NR }
+    END { exit !(fronts && path > fronts) }" "$1"' _ "$P2_SYSTEMCTL_LOG"
+
+p2_reset_state
+for u in spawn-node-edge.path spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-node-gateway.path.installed"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    SPAWN_DEPLOY_EDGE_MODE=legacy
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  restart
+) >"$p2/rollback-watcher.out" 2>&1
+p2_status=$?
+set -e
+check "rollback with spawn-node-edge.path installed succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "the rollback stops spawn-node-edge.path with the Go edge, in one call and no other" \
+  bash -c '[ "$(grep -c -- "^--user stop .*spawn-node-edge" "$1")" -eq 1 ] && grep -qx -- "--user stop spawn-node-edge.path spawn-node-edge.service" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "the Go edge and its watcher are stopped before legacy serve restarts" \
+  bash -c '[ ! -e "$2/spawn-node-edge.path.active" ] && awk "
+    /^--user stop spawn-node-edge\.path spawn-node-edge\.service$/ { edge=NR }
+    /^--user restart spawn-loop spawn-integrate spawn-serve$/ { serve=NR }
+    END { exit !(edge && serve > edge) }" "$1"' _ "$P2_SYSTEMCTL_LOG" "$p2_state"
+check "the rollback restarts the legacy gateway's watcher spawn-node-gateway.path" \
+  grep -qx -- "--user restart spawn-node-gateway.path" "$P2_SYSTEMCTL_LOG"
+
+# p2_legacy <out> [VAR=value...]: one legacy-mode restart against the
+# sandbox as it stands; its status in p2_status.
+p2_legacy() {
+  local out=$1
+  shift
+  set +e
+  (
+    cd "$repo"
+    # shellcheck disable=SC2163 # "$@": VAR=value assignments to export
+    export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+      XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+      P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+      SPAWN_DEPLOY_EDGE_MODE=legacy "$@"
+    # shellcheck source=deploy/deploy.sh
+    . "$repo/deploy/deploy.sh"
+    restart
+  ) >"$out" 2>&1
+  p2_status=$?
+  set -e
+}
+
+# 6c. A rollback that stops Phase 2 and then fails to start the legacy
+# gateway keeps its marker; run again, it finds Phase 2 stopped and still
+# brings every legacy front back, then clears the marker. A later legacy
+# deploy leaves a gateway the owner stopped on purpose alone.
+p2_reset_state
+for u in spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+for u in spawn-node-gateway.service spawn-node-gateway.path spawn-jev-relay.service spawn-jev-relay.path; do
+  : >"$p2_state/$u.installed"
+done
+p2_legacy "$p2/rollback-fails.out" P2_FAIL_UNITS=spawn-node-gateway.service
+check "a rollback whose legacy gateway fails to start fails (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "the failed rollback stopped Phase 2 and kept its marker" \
+  bash -c '[ -e "$1" ] && [ ! -e "$2/spawn-core.service.active" ] && [ ! -e "$2/spawn-node-edge.service.active" ]' _ "$P2_MARKER" "$p2_state"
+: >"$P2_SYSTEMCTL_LOG"
+p2_legacy "$p2/rollback-retry.out"
+check "the retried rollback succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+for u in spawn-node-gateway.service spawn-node-gateway.path spawn-jev-relay.service spawn-jev-relay.path; do
+  check "the retry, with Phase 2 already stopped, restarts legacy $u" \
+    bash -c 'grep -qx -- "--user restart $3" "$1" && [ -e "$2/$3.active" ]' _ "$P2_SYSTEMCTL_LOG" "$p2_state" "$u"
+done
+check "the retry clears the marker" [ ! -e "$P2_MARKER" ]
+rm -f "$p2_state/spawn-node-gateway.service.active"
+: >"$P2_SYSTEMCTL_LOG"
+p2_legacy "$p2/legacy-after.out"
+check "a later legacy deploy succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "a later legacy deploy leaves the gateway stopped on purpose alone" \
+  bash -c '! grep -q -- "--user restart spawn-node-gateway" "$1" && [ ! -e "$2/spawn-node-gateway.service.active" ]' _ "$P2_SYSTEMCTL_LOG" "$p2_state"
+
+# 6c-async. A legacy front whose restart job succeeds and which then fails,
+# or never listens, is not taken for back: the rollback fails there and
+# keeps its marker, and starts nothing after it. The retry brings the
+# gateway up serving HTTP, then clears the marker.
+p2_reset_state
+for u in spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.service spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+for u in spawn-node-gateway.service spawn-jev-relay.service; do
+  : >"$p2_state/$u.installed"
+done
+p2_legacy "$p2/rollback-gw-dies.out" P2_FAIL_AFTER_START_UNITS=spawn-node-gateway.service
+check "a rollback whose gateway dies after its restart job succeeded fails (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "the dead gateway is said at once, and the marker kept" \
+  bash -c 'grep -q "spawn-node-gateway.service is failed (loaded), not serving" "$1" && [ -e "$2" ]' _ "$p2/rollback-gw-dies.out" "$P2_MARKER"
+check "nothing is started after the dead gateway" \
+  bash -c '! grep -q -- "--user restart spawn-jev-relay" "$1"' _ "$P2_SYSTEMCTL_LOG"
+: >"$P2_SYSTEMCTL_LOG"
+# The budget bounds each wait in turn (spawn-serve's first) and $SECONDS
+# counts whole seconds, so a 1s budget can end well within a second, before
+# spawn-serve's stand-in listens: 3s leaves every serving front 2s at least.
+p2_legacy "$p2/rollback-gw-deaf.out" P2_NO_BIND_UNITS=spawn-node-gateway.service SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=3
+check "a rollback whose gateway never listens fails (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "the deaf gateway is said once the timeout passes, and the marker kept" \
+  bash -c 'grep -q "spawn-node-gateway.service did not serve at .* within 3s" "$1" && [ -e "$2" ] &&
+    grep -q "spawn-serve.service serves at" "$1"' _ "$p2/rollback-gw-deaf.out" "$P2_MARKER"
+: >"$P2_SYSTEMCTL_LOG"
+p2_legacy "$p2/rollback-gw-retry.out"
+check "the retry succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "the retry brings the gateway and the relay up serving, then clears the marker" \
+  bash -c '[ "$(curl --disable --noproxy "*" -s -o /dev/null -w "%{http_code}" "http://$1/")" = 200 ] &&
+    [ "$(curl --disable --noproxy "*" -s -o /dev/null -w "%{http_code}" "http://$2/healthz")" = 200 ] && [ ! -e "$3" ]' \
+  _ "$P2_GW_ADDR" "$P2_JEV_ADDR" "$P2_MARKER"
+
+# 6d. A masked optional credential watcher is honoured, never a failure:
+# the cutover with spawn-node-edge.path masked goes on to restart the loop
+# and the integrator; the rollback with spawn-node-gateway.path masked
+# still restarts the gateway, the relay and the relay's watcher. A masked
+# legacy service still fails the rollback.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-node-edge.path.masked"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  check_phase2_cutover "$repo/deploy/systemd" &&
+    sync_units_for_deploy "$repo/deploy/systemd" &&
+    restart
+  rc=$?
+  if [ -f "$P2_CORE_PID" ]; then
+    kill "$(cat "$P2_CORE_PID" 2>/dev/null || true)" >/dev/null 2>&1 || true
+    rm -f "$P2_CORE_PID"
+  fi
+  exit "$rc"
+) >"$p2/cutover-masked.out" 2>&1
+p2_status=$?
+set -e
+check "go-uds cutover with spawn-node-edge.path masked succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "the masked watcher is said and not restarted; loop and integrate are" \
+  bash -c 'grep -q "spawn-node-edge.path is masked" "$1" && ! grep -qx -- "--user restart spawn-node-edge.path" "$2" && grep -qx -- "--user restart spawn-loop spawn-integrate" "$2"' _ "$p2/cutover-masked.out" "$P2_SYSTEMCTL_LOG"
+
+p2_reset_state
+for u in spawn-node-edge.service spawn-core.service spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+for u in spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
+  : >"$p2_state/$u.installed"
+done
+: >"$p2_state/spawn-node-gateway.path.masked"
+p2_legacy "$p2/rollback-masked.out"
+check "rollback with spawn-node-gateway.path masked succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+for u in spawn-node-gateway.service spawn-jev-relay.service spawn-jev-relay.path; do
+  check "with the gateway's watcher masked, the rollback still restarts $u" \
+    grep -qx -- "--user restart $u" "$P2_SYSTEMCTL_LOG"
+done
+check "the masked gateway watcher is said and not restarted" \
+  bash -c 'grep -q "spawn-node-gateway.path is masked" "$1" && ! grep -qx -- "--user restart spawn-node-gateway.path" "$2"' _ "$p2/rollback-masked.out" "$P2_SYSTEMCTL_LOG"
+
+p2_reset_state
+for u in spawn-node-edge.service spawn-core.service spawn-loop spawn-integrate; do
+  : >"$p2_state/$u.active"
+done
+: >"$p2_state/spawn-jev-relay.service.masked"
+p2_legacy "$p2/rollback-masked-service.out"
+check "a masked legacy service still fails the rollback (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "a rollback failed on a masked service keeps its marker" [ -e "$P2_MARKER" ]
+
+# 6e. The first cutover (no marker, no Phase 2 unit running) writes the
+# marker once the core answers and before it stops the first legacy front.
+# A Go front whose restart job succeeds but which never listens fails the
+# cutover, which keeps the marker; with every Phase 2 unit stopped since, a
+# legacy deploy still finds the marker and brings every legacy front, and
+# its watchers, back serving, then clears it.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.path spawn-node-gateway.service spawn-jev-relay.path spawn-jev-relay.service; do
+  : >"$p2_state/$u.active"
+done
+for u in spawn-node-gateway.path spawn-jev-relay.path; do
+  : >"$p2_state/$u.installed"
+done
+p2_go "$p2/cutover-gw-deaf.out" P2_NO_BIND_UNITS=spawn-node-gw.service SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=2
+check "a cutover whose Go gateway never listens fails (status $p2_status)" [ "$p2_status" -ne 0 ]
+check "the cutover marked the rollback pending once the core answered, before stopping spawn-serve" \
+  bash -c 'awk "
+    /phase2 rollback pending/ && !marked { marked=NR }
+    /stopping spawn-serve/ && !stop { stop=NR }
+    END { exit !(marked && stop > marked) }" "$1"' _ "$p2/cutover-gw-deaf.out"
+check "the failed cutover stopped the legacy fronts and kept the marker" \
+  bash -c '[ -e "$1" ] && [ ! -e "$2/spawn-serve.service.active" ] && [ ! -e "$2/spawn-node-gateway.service.active" ]' _ "$P2_MARKER" "$p2_state"
+check "the deaf Go gateway is said" grep -q "spawn-node-gw.service did not serve at .* within 2s" "$p2/cutover-gw-deaf.out"
+(
+  export P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID SPAWN_UNIT_DIR=$p2_units
+  "$p2_bin/systemctl" --user stop spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.service
+)
+check "every Phase 2 unit is stopped before the legacy deploy" \
+  bash -c 'for u in spawn-node-edge.path spawn-node-edge.socket spawn-node-edge.service spawn-node-gw.service spawn-node-out.service spawn-core.socket spawn-core.service; do [ ! -e "$1/$u.active" ] || exit 1; done' _ "$p2_state"
+: >"$P2_SYSTEMCTL_LOG"
+p2_legacy "$p2/rollback-after-cutover.out"
+check "the legacy deploy after the failed cutover succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+for u in spawn-node-gateway.service spawn-node-gateway.path spawn-jev-relay.service spawn-jev-relay.path; do
+  check "the legacy deploy after the failed cutover restarts $u" \
+    bash -c 'grep -qx -- "--user restart $3" "$1" && [ -e "$2/$3.active" ]' _ "$P2_SYSTEMCTL_LOG" "$p2_state" "$u"
+done
+check "the legacy fronts serve HTTP, and the marker is cleared" \
+  bash -c 'for url in "http://$1/" "http://$2/" "http://$3/healthz"; do
+      [ "$(curl --disable --noproxy "*" -s -o /dev/null -w "%{http_code}" "$url")" = 200 ] || exit 1
+    done; [ ! -e "$4" ]' _ "$P2_SERVE_ADDR" "$P2_GW_ADDR" "$P2_JEV_ADDR" "$P2_MARKER"
+
+# 6e-occupied. Another process answering HTTP on the Go gateway's port
+# (404, then 200) while spawn-node-gw.service runs and never listens: the
+# answer is not the unit's (its main process holds no socket there), so
+# the cutover fails and keeps the marker. Once that process is gone and the
+# gateway listens itself, the cutover succeeds and clears the marker.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service; do
+  : >"$p2_state/$u.active"
+done
+for p2_other_status in 404 200; do
+  python3 "$P2_FRONT_PY" tcp "$P2_GW_ADDR" "$p2_other_status" </dev/null >/dev/null 2>&1 &
+  p2_other=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    [ "$(curl --disable --noproxy "*" -s -o /dev/null -w "%{http_code}" "http://$P2_GW_ADDR/")" != "$p2_other_status" ] || break
+    sleep 0.2
+  done
+  check "an unrelated process answers $p2_other_status on the Go gateway's port" \
+    [ "$(curl --disable --noproxy "*" -s -o /dev/null -w "%{http_code}" "http://$P2_GW_ADDR/")" = "$p2_other_status" ]
+  : >"$P2_SYSTEMCTL_LOG"
+  p2_go "$p2/cutover-occupied-$p2_other_status.out" P2_NO_BIND_UNITS=spawn-node-gw.service SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=2
+  check "with another process answering $p2_other_status there, the cutover fails (status $p2_status)" [ "$p2_status" -ne 0 ]
+  check "with another process answering $p2_other_status there, the marker is kept and the gateway is said" \
+    bash -c '[ -e "$1" ] && grep -q "spawn-node-gw.service did not serve at" "$2"' _ "$P2_MARKER" "$p2/cutover-occupied-$p2_other_status.out"
+  kill "$p2_other" >/dev/null 2>&1 || true
+  wait "$p2_other" 2>/dev/null || true
+done
+: >"$P2_SYSTEMCTL_LOG"
+p2_go "$p2/cutover-owned.out"
+check "once the gateway listens itself, the cutover succeeds (status $p2_status)" [ "$p2_status" -eq 0 ]
+check "the cutover that brought every front up clears the marker" [ ! -e "$P2_MARKER" ]
+
+# 6f. restart_go_uds where errexit does not hold (`if restart_go_uds`): a
+# legacy front that does not stop fails it there; no Go front, loop or
+# integrator is started, and the marker stays.
+p2_reset_state
+for u in spawn-loop spawn-integrate spawn-serve.service spawn-node-gateway.service spawn-jev-relay.service; do
+  : >"$p2_state/$u.active"
+done
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
+    XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
+    P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5 \
+    P2_FAIL_STOP_UNITS=spawn-node-gateway.service
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  if restart_go_uds; then echo "GO_UDS_STATUS=0"; else echo "GO_UDS_STATUS=$?"; fi
+) >"$p2/cutover-stop-fails.out" 2>&1
+set -e
+check "restart_go_uds fails when a legacy front does not stop, errexit off" \
+  grep -qE "^GO_UDS_STATUS=[1-9]" "$p2/cutover-stop-fails.out"
+check "no Go front, loop or integrator started after the failed stop" \
+  bash -c '! grep -q -- "--user restart spawn-node-" "$1" && ! grep -q -- "--user restart spawn-loop" "$1"' _ "$P2_SYSTEMCTL_LOG"
+check "the failed stop keeps the marker" [ -e "$P2_MARKER" ]
+
+# 6g. The address a readiness probe asks is the one the unit runs with,
+# from its installed files alone: <default>, under the unit file's
+# Environment=, under drop-in 50-, under drop-in 60-, under its
+# EnvironmentFile= (`-%h/...`); with no unit file, the fallback env file;
+# an empty Environment= / EnvironmentFile= drops what came before; a
+# variable exported in the deploy's shell never counts (no unit inherits
+# it); no value of a file is printed. A wildcard address is asked on
+# loopback.
+p2_env_units=$p2/env-units p2_env_home=$p2/env-home
+mkdir -p "$p2_env_units/spawn-node-gw.service.d" "$p2_env_home"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.3:1005\n' >"$p2/fallback.env"
+set +e
+(
+  cd "$repo"
+  export HOME=$p2_env_home XDG_CONFIG_HOME=$p2_env_home/.config SPAWN_LIVE=$p2_live SPAWN_UNIT_DIR=$p2_env_units \
+    SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:29096
+  # shellcheck source=deploy/deploy.sh
+  . "$repo/deploy/deploy.sh"
+  ask() { read_unit_env_setting spawn-node-gw.service "$1" SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 addr; }
+  ask "$p2/no-such.env"
+  echo "DEFAULT=$addr"
+  ask "$p2/fallback.env"
+  echo "FALLBACK=$addr"
+  printf '[Unit]\nDescription=x\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.9:9\n[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18097\nEnvironmentFile=-%%h/gw.env\n' \
+    >"$p2_env_units/spawn-node-gw.service"
+  ask "$p2/fallback.env"
+  echo "UNIT=$addr"
+  printf '[Service]\nEnvironment="OTHER=1" "SPAWN_NODE_GATEWAY_LISTEN=0.0.0.0:1002"\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/50-listen.conf"
+  ask "$p2/fallback.env"
+  echo "DROPIN=$addr"
+  printf '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=0.0.0.0:1003\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/60-later.conf"
+  ask "$p2/fallback.env"
+  echo "LATER=$addr"
+  printf 'OTHER=P2_ENV_LEAK_SENTINEL\nSPAWN_NODE_GATEWAY_LISTEN=127.0.0.2:1004\n' >"$p2_env_home/gw.env"
+  ask "$p2/fallback.env"
+  echo "FILE=$addr"
+  printf '[Service]\nEnvironmentFile=\nEnvironment=\n' >"$p2_env_units/spawn-node-gw.service.d/70-reset.conf"
+  ask "$p2/fallback.env"
+  echo "RESET=$addr"
+  printf "[Service]\nEnvironment='SPAWN_NODE_GATEWAY_LISTEN=[fd00::1]:18096'\n" \
+    >"$p2_env_units/spawn-node-gw.service.d/80-single.conf"
+  ask "$p2/fallback.env"
+  echo "SINGLE=$addr"
+  printf '[Service]\nEnvironment = "OTHER=a b" '"'"'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096'"'"'\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/81-mixed.conf"
+  ask "$p2/fallback.env"
+  echo "MIXED=$addr"
+  printf '[Service]\nEnvironment="OTHER=say \\"hi\\" \\\\" SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19098\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/82-escaped.conf"
+  ask "$p2/fallback.env"
+  echo "ESCAPED=$addr"
+  # systemd never unquotes an EnvironmentFile= path, and ignores one that
+  # is not absolute: these three are ignored.
+  printf 'SPAWN_NODE_GATEWAY_LISTEN=[2001:db8::42]:18096\n' >"$p2_env_home/gw2.env"
+  printf 'SPAWN_NODE_GATEWAY_LISTEN=[::ffff:127.0.0.1]:18096\n' >"$p2_env_home/gw3.env"
+  printf '[Service]\nEnvironmentFile="-%%h/gw2.env"\n' >"$p2_env_units/spawn-node-gw.service.d/83-qfile.conf"
+  printf "[Service]\nEnvironmentFile='%%h/gw3.env'\n" >"$p2_env_units/spawn-node-gw.service.d/84-qfile.conf"
+  printf '[Service]\nEnvironmentFile=gw2.env\n' >"$p2_env_units/spawn-node-gw.service.d/85-relative.conf"
+  ask "$p2/fallback.env"
+  echo "QUOTED_OR_RELATIVE=$addr"
+  # C escapes, as systemd decodes them, in and out of quotes.
+  for p2_esc in 'X:\x311096' 'OCT:\0612096' 'U16:\u00313096' 'U32:\U000000314096' "SQ:'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:\\x317096'"; do
+    case ${p2_esc#*:} in
+    "'"*) printf '[Service]\nEnvironment=%s\n' "${p2_esc#*:}" ;;
+    *) printf '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:%s\n' "${p2_esc#*:}" ;;
+    esac >"$p2_env_units/spawn-node-gw.service.d/86-escape.conf"
+    ask "$p2/fallback.env"
+    echo "${p2_esc%%:*}=$addr"
+  done
+  printf '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=a\\sb OTHER=c\\sSPAWN_NODE_GATEWAY_LISTEN=d\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/86-escape.conf"
+  ask "$p2/fallback.env"
+  echo "S=<$addr>"
+  # An escape systemd rejects drops its word and the rest of the line,
+  # keeping the words before it.
+  p2_n=1
+  for p2_bad in '\q' '\ ' '\x00' '\400' '\x0g' '\u0000' '\U0000D800' '\U00110000'; do
+    printf '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:1800%s OTHER=%s SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18999\n' \
+      "$p2_n" "$p2_bad" >"$p2_env_units/spawn-node-gw.service.d/86-escape.conf"
+    ask "$p2/fallback.env"
+    echo "BAD $p2_bad $addr"
+    p2_n=$((p2_n + 1))
+  done
+  # An assignment that is not valid UTF-8 is ignored, the line read on.
+  printf '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19001 SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:\\xff SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19003 SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:\\xc3\n' \
+    >"$p2_env_units/spawn-node-gw.service.d/86-escape.conf"
+  ask "$p2/fallback.env"
+  echo "UTF8=$addr"
+  p2_words=()
+  for p2_line in "A=1 B=2\\" "A=1 'B=2" 'A=\u00e9'; do
+    systemd_words "$p2_line" p2_words
+    printf 'WORDS %s' "$p2_line"
+    printf ' <%s>' "$(printf '%s' "${p2_words[@]}" | od -An -tx1 | tr -d ' \n')"
+    echo
+  done
+  # An unquoted absolute path is read, `-` and specifiers as systemd reads
+  # them (`%%` a literal %); one with a `..` component is not.
+  printf '[Service]\nEnvironmentFile=-%%h/gw2.env\n' >"$p2_env_units/spawn-node-gw.service.d/90-file.conf"
+  ask "$p2/fallback.env"
+  echo "QFILE=$addr"
+  printf '[Service]\nEnvironmentFile=%%h/gw3.env\n' >"$p2_env_units/spawn-node-gw.service.d/91-file.conf"
+  ask "$p2/fallback.env"
+  echo "QFILE2=$addr"
+  printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18444\n' >"$p2_env_home/gw%4.env"
+  printf '[Service]\nEnvironmentFile=%%h/gw%%%%4.env\n' >"$p2_env_units/spawn-node-gw.service.d/92-percent.conf"
+  ask "$p2/fallback.env"
+  echo "PERCENT=$addr"
+  mkdir -p "$p2_env_home/sub"
+  printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18555\n' >"$p2_env_home/gw5.env"
+  printf '[Service]\nEnvironmentFile=-%%h/sub/../gw5.env\n' >"$p2_env_units/spawn-node-gw.service.d/93-dotdot.conf"
+  ask "$p2/fallback.env"
+  echo "DOTDOT=$addr"
+  for addr in 0.0.0.0:9 "[::]:9" "[::0]:9" "[0:0:0:0:0:0:0:0]:9" :9 9 10.1.2.3:9 "[::1]:9" \
+    "[fd00::1]:18096" "[2001:db8::42]:18096" "[::ffff:127.0.0.1]:18096"; do
+    echo "URL $addr $(loopback_http_url "$addr" /p)"
+  done
+  for addr in "[fd00::1]:18096" "[2001:db8::42]:18096" "[::ffff:127.0.0.1]:18096" "[::0]:18096" "[::1]:18096" "[::]:18096"; do
+    echo "KEYS $addr $(tcp_listen_keys "$addr")"
+  done
+  for addr in "::1:18096" "fd00::1:18096" "[fe80::1%lo]:18096" "[1::2::3]:18096" "[12345::1]:18096" "[::1.2.3]:18096" \
+    "[::1]" "[::1]:0" "[::1]:65536" "[localhost]:18096" "[::1]:x"; do
+    if keys=$(tcp_listen_keys "$addr"); then echo "ACCEPTED $addr $keys"; else echo "REJECTED $addr"; fi
+  done
+) >"$p2/env-setting.out" 2>&1
+set -e
+# /proc/net/tcp6's text of an IPv6 address, from Python's inet_pton.
+p2_v6hex() {
+  python3 -I -c 'import socket, struct, sys; print("".join("%08X" % w for w in struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, sys.argv[1]))))' "$1"
+}
+p2_v4hex() {
+  python3 -I -c 'import socket, struct, sys; print("%08X" % struct.unpack("=I", socket.inet_aton(sys.argv[1]))[0])' "$1"
+}
+for want in DEFAULT=127.0.0.1:18096 FALLBACK=127.0.0.3:1005 UNIT=127.0.0.1:18097 DROPIN=0.0.0.0:1002 \
+  LATER=0.0.0.0:1003 FILE=127.0.0.2:1004 RESET=127.0.0.1:18096 \
+  "SINGLE=[fd00::1]:18096" MIXED=127.0.0.1:19096 ESCAPED=127.0.0.1:19098 \
+  QUOTED_OR_RELATIVE=127.0.0.1:19098 X=127.0.0.1:11096 OCT=127.0.0.1:12096 U16=127.0.0.1:13096 U32=127.0.0.1:14096 \
+  SQ=127.0.0.1:17096 "S=<a b>" "BAD \q 127.0.0.1:18001" "BAD \  127.0.0.1:18002" "BAD \x00 127.0.0.1:18003" \
+  "BAD \400 127.0.0.1:18004" "BAD \x0g 127.0.0.1:18005" "BAD \u0000 127.0.0.1:18006" "BAD \U0000D800 127.0.0.1:18007" \
+  "BAD \U00110000 127.0.0.1:18008" UTF8=127.0.0.1:19003 "WORDS A=1 B=2\ <413d31>" "WORDS A=1 'B=2 <413d31>" \
+  "WORDS A=\u00e9 <413dc3a9>" \
+  "QFILE=[2001:db8::42]:18096" "QFILE2=[::ffff:127.0.0.1]:18096" PERCENT=127.0.0.1:18444 DOTDOT=127.0.0.1:18444 \
+  "URL 0.0.0.0:9 http://127.0.0.1:9/p" "URL [::]:9 http://[::1]:9/p" "URL [::0]:9 http://[::1]:9/p" \
+  "URL [0:0:0:0:0:0:0:0]:9 http://[::1]:9/p" "URL :9 http://127.0.0.1:9/p" \
+  "URL 9 http://127.0.0.1:9/p" "URL 10.1.2.3:9 http://10.1.2.3:9/p" "URL [::1]:9 http://[::1]:9/p" \
+  "URL [fd00::1]:18096 http://[fd00::1]:18096/p" "URL [2001:db8::42]:18096 http://[2001:db8::42]:18096/p" \
+  "URL [::ffff:127.0.0.1]:18096 http://[::ffff:127.0.0.1]:18096/p" \
+  "KEYS [fd00::1]:18096 $(p2_v6hex fd00::1):46B0" "KEYS [2001:db8::42]:18096 $(p2_v6hex 2001:db8::42):46B0" \
+  "KEYS [::ffff:127.0.0.1]:18096 $(p2_v6hex ::ffff:127.0.0.1):46B0 $(p2_v4hex 127.0.0.1):46B0" \
+  "KEYS [::0]:18096 $(p2_v6hex ::):46B0" "KEYS [::1]:18096 $(p2_v6hex ::1):46B0" "KEYS [::]:18096 $(p2_v6hex ::):46B0" \
+  "REJECTED ::1:18096" "REJECTED fd00::1:18096" "REJECTED [fe80::1%lo]:18096" "REJECTED [1::2::3]:18096" \
+  "REJECTED [12345::1]:18096" "REJECTED [::1.2.3]:18096" "REJECTED [::1]" "REJECTED [::1]:0" "REJECTED [::1]:65536" \
+  "REJECTED [localhost]:18096" "REJECTED [::1]:x"; do
+  check "read_unit_env_setting / loopback_http_url / tcp_listen_keys: $want" grep -qxF -- "$want" "$p2/env-setting.out"
+done
+check "tcp_listen_keys accepts no malformed address" bash -c '! grep -q "^ACCEPTED" "$1"' _ "$p2/env-setting.out"
+
+# 6g-continued. A unit file's line ending in an odd number of backslashes
+# continues on the next one (the backslash a space) before any directive
+# is parsed, as systemd v257's config_parse() joins it; a `#` or `;` line
+# inside a continuation is skipped and keeps it open; an even number of
+# backslashes ends the line; a continuation open at the end of the file
+# is a line too; a comment line never continues; a UTF-8 BOM is dropped
+# where systemd drops it. In the C locale and in a UTF-8 one, with a
+# non-ASCII byte on the continued line.
+p2_utf8_loc=$(locale -a 2>/dev/null | grep -ixE 'c\.utf-?8|en_US\.utf-?8' | head -n 1 || true)
+check "6g-continued: a UTF-8 locale is available (${p2_utf8_loc:-none})" [ -n "$p2_utf8_loc" ]
+p2_cont_units=$p2/cont-units p2_cont_home=$p2/cont-home
+mkdir -p "$p2_cont_units" "$p2_cont_home"
+printf 'SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19105\n' >"$p2_cont_home/gwc.env"
+# p2_cont_case <name> <unit file text (printf format)>
+# shellcheck disable=SC2059
+p2_cont_case() { printf "$2" >"$p2_cont_units/$1.service"; }
+{
+  p2_cont_case basic '[Service]\nEnvironment=OTHER=\303\251 \\\n  SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096\n'
+  p2_cont_case comments '[Service]\nEnvironment=OTHER=1 \\\n# a comment \\\n; another\n  SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19097\n'
+  p2_cont_case even '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111 OTHER=a\\\\\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19102\n'
+  p2_cont_case odd '[Service]\nEnvironment=OTHER=a\\\\\\\n SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19098\n'
+  # The format ends in one backslash, no newline (a continuation open at EOF).
+  # shellcheck disable=SC1003
+  p2_cont_case eof '[Service]\nEnvironment=OTHER=1 \\\nSPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19099 \\'
+  p2_cont_case swallow '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19103 OTHER=1 \\\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111\n'
+  p2_cont_case cfirst '[Service]\n# Environment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111 \\\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19104\n'
+  p2_cont_case file '[Service]\nEnvironmentFile=\\\n-%%h/gwc.env\n'
+  p2_cont_case crlf '[Service]\r\nEnvironment=OTHER=1 \\\r\n SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19106\r\n'
+  # A UTF-8 BOM, as v257's config_parse() (conf-parser.c 358-371) drops it:
+  # the comment check runs first, on the line as read; then the first line
+  # starting with a BOM at its very first byte loses it, wherever that line
+  # is (bom_seen is set only once one is found), and no later BOM is
+  # dropped.
+  p2_cont_case bom '\357\273\277[Service]\nEnvironment=OTHER=1 \\\n SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096\n'
+  p2_cont_case bomcrlf '\357\273\277[Service]\r\nEnvironment=OTHER=1 \\\r\n SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096\r\n'
+  p2_cont_case bomws '\357\273\277  [Service]\nEnvironment=OTHER=1 \\\n SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096\n'
+  p2_cont_case wsbom ' \357\273\277[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111\n'
+  p2_cont_case combom '# comment\n\357\273\277[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19096\n'
+  p2_cont_case bomcomcont '\357\273\277# note \\\n[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111\n'
+  p2_cont_case bom2 '\357\273\277[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19098\n\357\273\277Environment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111\n'
+  p2_cont_case bomlate '[Service]\nEnvironment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19111\n\357\273\277Environment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:19099\n'
+}
+for p2_loc in C ${p2_utf8_loc:+"$p2_utf8_loc"}; do
+  set +e
+  (
+    cd "$repo"
+    export HOME=$p2_cont_home XDG_CONFIG_HOME=$p2_cont_home/.config SPAWN_LIVE=$p2_live SPAWN_UNIT_DIR=$p2_cont_units LC_ALL=$p2_loc
+    # shellcheck source=deploy/deploy.sh
+    . "$repo/deploy/deploy.sh"
+    for p2_case in basic comments even odd eof swallow cfirst file crlf bom bomcrlf bomws wsbom combom bomcomcont bom2 bomlate; do
+      read_unit_env_setting "$p2_case.service" "" SPAWN_NODE_GATEWAY_LISTEN 127.0.0.1:18096 addr
+      echo "$p2_case=$addr"
+    done
+  ) >"$p2/cont-$p2_loc.out" 2>&1
+  set -e
+  for want in basic=127.0.0.1:19096 comments=127.0.0.1:19097 even=127.0.0.1:19102 odd=127.0.0.1:19098 \
+    eof=127.0.0.1:19099 swallow=127.0.0.1:19103 cfirst=127.0.0.1:19104 file=127.0.0.1:19105 crlf=127.0.0.1:19106 \
+    bom=127.0.0.1:19096 bomcrlf=127.0.0.1:19096 bomws=127.0.0.1:19096 wsbom=127.0.0.1:18096 combom=127.0.0.1:19096 \
+    bomcomcont=127.0.0.1:18096 bom2=127.0.0.1:19098 bomlate=127.0.0.1:19099; do
+    check "6g-continued ($p2_loc): $want" grep -qxF -- "$want" "$p2/cont-$p2_loc.out"
+  done
+done
+
+# 6h. Whose TCP socket a configured IPv6 address is (pid_listens_tcp):
+# listeners of this host on [::1], on [::ffff:127.0.0.1] (an IPv6 socket,
+# and an IPv4 socket on 127.0.0.1, as a Go front listens there) and on a
+# global or unique-local IPv6 address of the host, where it has one and
+# IPv6 at all; each counts for its own process and not for another.
+# p2_listen <4|6> <host> <port file>: a listener on a free port (pid $!).
+p2_listen() {
+  python3 -I -c '
+import os, socket, sys, time
+s = socket.socket(socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET, socket.SOCK_STREAM)
+s.bind((sys.argv[2], 0))
+s.listen(4)
+open(sys.argv[3] + ".tmp", "w").write(str(s.getsockname()[1]))
+os.rename(sys.argv[3] + ".tmp", sys.argv[3])
+time.sleep(30)
+' "$1" "$2" "$3" </dev/null >/dev/null 2>&1 &
+}
+p2_owns_tcp() {
+  if (
+    cd "$repo"
+    # shellcheck source=deploy/deploy.sh
+    . "$repo/deploy/deploy.sh"
+    pid_listens_tcp "$1" "$2"
+  ) >/dev/null 2>&1; then echo yes; else echo no; fi
+}
+p2_global6=$(awk '$4 == "00" && $1 !~ /^fe80/ { a = $1; print substr(a,1,4) ":" substr(a,5,4) ":" substr(a,9,4) ":" substr(a,13,4) ":" substr(a,17,4) ":" substr(a,21,4) ":" substr(a,25,4) ":" substr(a,29,4); exit }' /proc/net/if_inet6 2>/dev/null || true)
+for p2_spec in "6 ::1 ::1" "6 ::ffff:127.0.0.1 ::ffff:127.0.0.1" "4 127.0.0.1 ::ffff:127.0.0.1" "6 ${p2_global6:-none} ${p2_global6:-none}"; do
+  read -r p2_fam p2_bind p2_conf <<<"$p2_spec"
+  rm -f "$p2/listen.port"
+  if [ "$p2_bind" = none ]; then
+    echo "skip (6h) no global or unique-local IPv6 address on this host"
+    continue
+  fi
+  p2_listen "$p2_fam" "$p2_bind" "$p2/listen.port"
+  p2_listener=$!
+  for _ in $(seq 1 30); do
+    [ ! -s "$p2/listen.port" ] || break
+    sleep 0.1
+  done
+  if [ ! -s "$p2/listen.port" ]; then
+    echo "skip (6h) no IPv$p2_fam listener on $p2_bind here"
+  else
+    p2_port=$(cat "$p2/listen.port")
+    check "(6h) an IPv$p2_fam listener on $p2_bind is its process's at [$p2_conf]:port" \
+      [ "$(p2_owns_tcp "$p2_listener" "[$p2_conf]:$p2_port")" = yes ]
+    check "(6h) and not another process's" [ "$(p2_owns_tcp "$$" "[$p2_conf]:$p2_port")" = no ]
+  fi
+  kill "$p2_listener" >/dev/null 2>&1 || true
+  wait "$p2_listener" 2>/dev/null || true
+done
+check "a deploy shell's SPAWN_NODE_GATEWAY_LISTEN never counts, nor a [Unit] Environment=" \
+  bash -c '! grep -qE "29096|127\.0\.0\.9" "$1"' _ "$p2/env-setting.out"
+check "read_unit_env_setting prints nothing of the files" \
+  bash -c '! grep -q P2_ENV_LEAK_SENTINEL "$1"' _ "$p2/env-setting.out"
 
 # 7. Read-only --check-phase2-cutover with SPAWN_SERVE_TOKEN in spawn.env creates no node-edge.env and leaks zero secrets.
 mkdir -p "$p2_home/.config/spawn"
@@ -520,7 +1652,8 @@ set +e
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
     P2_CREATE_CORE_SOCK=1 SPAWN_DEPLOY_EDGE_MODE=go-uds SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS=5
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -600,7 +1733,8 @@ set +e
   cd "$repo"
   export HOME=$p2_home XDG_CONFIG_HOME=$p2_home/.config XDG_CACHE_HOME=$p2_home/.cache XDG_DATA_HOME=$p2_home/.local/share \
     XDG_RUNTIME_DIR=$p2_runtime SPAWN_UNIT_DIR=$p2_units SPAWN_LIVE=$p2_live PATH="$p2_bin:$PATH" \
-    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID \
+    P2_STATE_DIR=$p2_state P2_SYSTEMCTL_LOG=$P2_SYSTEMCTL_LOG P2_CORE_SOCK=$P2_CORE_SOCK P2_CORE_PID=$P2_CORE_PID P2_FRONT_PY=$P2_FRONT_PY \
+    P2_SERVE_ADDR=$P2_SERVE_ADDR P2_GW_ADDR=$P2_GW_ADDR P2_JEV_ADDR=$P2_JEV_ADDR P2_OUT_SOCK=$P2_OUT_SOCK \
     SPAWN_DEPLOY_EDGE_MODE=go-uds
   # shellcheck source=deploy/deploy.sh
   . "$repo/deploy/deploy.sh"
@@ -633,6 +1767,7 @@ set -e
 check "sync_node_edge_env is a no-op when spawn.env has no SPAWN_SERVE_TOKEN (status $p2_status)" \
   bash -c '[ "$1" -eq 0 ] && [ ! -e "$2" ]' _ "$p2_status" "$p2_home/.config/spawn/node-edge.env"
 
+p2_reset_state
 rm -rf "$p2"
 
 # SPAWN_DEPLOY_TEST_URL_FILE names another file holding the test server's URL

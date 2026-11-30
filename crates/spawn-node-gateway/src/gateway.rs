@@ -49,7 +49,7 @@ use spawn_postgres::{NodeEnroll, PostgresStore};
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
 use crate::http::{self, Request, Response};
-use crate::limits::{Class, Limiter};
+use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
 use crate::span;
 
@@ -243,6 +243,17 @@ impl Gateway {
             in_flight: InFlight::default(),
             db_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Swap the pacing allowances in place (at start, and on a SIGHUP
+    /// reload: [`crate::reload`]).
+    pub fn set_rates(&self, rates: Rates) {
+        self.limiter.set_rates(rates);
+    }
+
+    /// The pacing allowances in force.
+    pub fn rates(&self) -> Rates {
+        self.limiter.rates()
     }
 
     /// The primary's public key.
@@ -975,12 +986,13 @@ impl http::Handler for Worker {
     }
 }
 
-/// Serve `listener` with `workers` threads; returns the address.
+/// Serve `listener` with `workers` threads; returns the running server (its
+/// address, and its drain).
 pub fn spawn(
     listener: TcpListener,
     gateway: &Arc<Gateway>,
     workers: usize,
-) -> std::io::Result<std::net::SocketAddr> {
+) -> std::io::Result<http::Server> {
     spawn_with(listener, gateway, workers, http::Timeouts::default())
 }
 
@@ -990,7 +1002,7 @@ pub fn spawn_with(
     gateway: &Arc<Gateway>,
     workers: usize,
     timeouts: http::Timeouts,
-) -> std::io::Result<std::net::SocketAddr> {
+) -> std::io::Result<http::Server> {
     http::spawn(listener, workers, timeouts, || Worker {
         gateway: Arc::clone(gateway),
         store: None,

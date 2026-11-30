@@ -121,6 +121,22 @@ On larger database servers, any of these variables can be raised explicitly.
 Values must parse as integers `>= 1`; empty strings, `0`, negative numbers,
 or non-integer values fail closed at process startup before binding sockets.
 
+### Limits a SIGHUP reload changes in place
+
+`systemctl --user reload <unit>` reads the unit's environment file again
+(`SPAWN_RELOAD_FILE`, set by each unit). It swaps these limits and nothing
+else. Changing any other setting refuses the whole reload, and the
+settings in force stay. Details: deploy/systemd/README.md, "Socket
+activation, drain and reload".
+
+| Variable | Default | Component | Role / purpose |
+| --- | --- | --- | --- |
+| `SPAWN_SERVE_SSE_SLOTS` | `64` | `spawn serve` | `/api/stream` streams at once (1 to 4096) |
+| `SPAWN_SERVE_STREAMS_PER_PEER` | `16` | `spawn serve` | Streams from one address that is not loopback (1 to the slots) |
+| `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | `spawn-node-gateway` | API requests per 10 s, per source address and per node |
+| `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | `spawn-node-gateway` | Artifact and manifest GETs per 10 s |
+| `SPAWN_RELOAD_FILE` | unset | all three | The environment file a SIGHUP reads again; unset, a reload fails and changes nothing |
+
 ## 4. Bridge throughput, session scanning, and horizontal sharding
 
 The Bridge event loop and `spawn-host` directory scanner expose bounded scaling

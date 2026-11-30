@@ -1,0 +1,27 @@
+[Unit]
+Description=Spawn: the core's Unix socket (core.sock), held for spawn serve --ipc across its restarts
+# Installed and enabled by hand, once (deploy/systemd/README.md, "Socket
+# activation"): deploy/sync-units.sh never installs a new unit.
+
+[Socket]
+# Must be the path spawn-core.service passes as --ipc-sock: the core refuses a
+# socket at any other and exits 78.
+ListenStream=%t/spawn/core.sock
+# The owner's alone, as the core's own bind makes it.
+SocketMode=0600
+DirectoryMode=0700
+# Requests made while the core restarts wait here, none refused.
+Backlog=4096
+RemoveOnStop=yes
+# The path's owner, said under its lock: before systemd binds core.sock,
+# take core.sock.lock (the lock a core holds while it serves) and leave
+# core.sock.systemd. A core that binds the socket itself refuses the path
+# while that marker is there, and at its exit removes its socket only under
+# the lock and without the marker; while such a core runs, `flock -n` fails
+# and so does this unit's start, so the two never publish at one path.
+# `$$` is a literal `$` here (systemd would expand `$1` to nothing).
+ExecStartPre=/bin/sh -eu -c 'umask 077 && mkdir -p -m 700 "$$1" && chmod 700 "$$1" && exec flock -n "$$2" touch "$$3"' _ %t/spawn %t/spawn/core.sock.lock %t/spawn/core.sock.systemd
+ExecStopPost=/bin/sh -eu -c 'rm -f "$$1"' _ %t/spawn/core.sock.systemd
+
+[Install]
+WantedBy=sockets.target
