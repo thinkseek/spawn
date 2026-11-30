@@ -3748,6 +3748,22 @@ fn a_d6_landing_candidate_is_in_the_mirror_when_the_gate_starts() {
         &format!("{candidate}^{{commit}}"),
     ])
     .expect("the D6 candidate is in the mirror the gate read");
+    // Materializing a D6-only candidate names its work with temporary refs
+    // that belong to that one run: none stays behind for a later reader to
+    // take for a branch, nor a shared one an interrupted run could leave.
+    let temporary = git(&[
+        "--git-dir",
+        &mirror,
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/d6-stage",
+        "refs/spawn/border",
+    ])
+    .expect("the mirror's temporary refs");
+    assert!(
+        temporary.trim().is_empty(),
+        "materializing the candidate left temporary refs behind: {temporary}"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 

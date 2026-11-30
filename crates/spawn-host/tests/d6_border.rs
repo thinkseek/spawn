@@ -239,12 +239,9 @@ impl RefLedger for PgRefLedger {
     }
 }
 
-fn setup_accepted_task(
-    store: &PostgresStore,
-    source: &str,
-    base_oid: &GitOid,
-    candidate_oid: &GitOid,
-) -> i64 {
+/// Assign and deliver a mission task, returning it with the agent id the
+/// ledger gave it: the worker branch a landing is bound to is named by it.
+fn setup_mission_task(store: &PostgresStore, source: &str) -> (i64, String) {
     let mission = store
         .mission_add("D6 border landing", &json!([source]), "human")
         .expect("mission_add");
@@ -262,6 +259,11 @@ fn setup_accepted_task(
         .expect("task_assign");
     store.task_delivered(task, 1).expect("task_delivered");
     assert!(store.task_reported(task, "done").expect("task_reported"));
+    let agent = task_agent(store, task);
+    (task, agent)
+}
+
+fn accept_task(store: &PostgresStore, task: i64, base_oid: &GitOid, candidate_oid: &GitOid) {
     store
         .integrator_record(&json!({
             "type": "task.gated",
@@ -272,7 +274,25 @@ fn setup_accepted_task(
             "candidate": candidate_oid.to_hex(),
         }))
         .expect("integrator_record accepted");
-    task
+}
+
+fn task_agent(store: &PostgresStore, task: i64) -> String {
+    let mission = store
+        .task_mission(task)
+        .expect("task mission")
+        .expect("task has a mission");
+    let detail = store
+        .mission_by_id(mission)
+        .expect("mission detail")
+        .expect("mission exists");
+    detail["tasks"]
+        .as_array()
+        .expect("tasks array")
+        .iter()
+        .find(|row| row["id"].as_i64() == Some(task))
+        .and_then(|row| row["agent_id"].as_str())
+        .expect("task agent id")
+        .to_owned()
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Vec<u8> {
@@ -547,6 +567,7 @@ fn merkle_mutations_and_atomic_publish_roundtrip_with_live_pg16_and_gc_fence() {
         .expect("beta subtree");
     assert_eq!(beta_entry_1.id, beta_entry_2.id);
 
+    let (task_id, agent) = setup_mission_task(&ledger.pg, "/tmp/proj-step2-land.git");
     let body2 = format_commit_body(
         "Bob <bob@spawn.local> 1700000200 +0000",
         "Bob <bob@spawn.local> 1700000200 +0000",
@@ -557,7 +578,7 @@ fn merkle_mutations_and_atomic_publish_roundtrip_with_live_pg16_and_gc_fence() {
             &ledger,
             &PublishRequest {
                 project: "proj-step2",
-                ref_name: "feat/work",
+                ref_name: &agent,
                 kind: D6RefKind::Branch,
                 expected_ref: None,
                 tree: &tree2,
@@ -586,7 +607,7 @@ fn merkle_mutations_and_atomic_publish_roundtrip_with_live_pg16_and_gc_fence() {
     let oid3 = cas_store
         .project_snapshot_oid(&snap3_candidate, &[pub1.git_oid, pub2.git_oid])
         .expect("project merge oid");
-    let task_id = setup_accepted_task(&ledger.pg, "/tmp/proj-step2-land.git", &pub1.git_oid, &oid3);
+    accept_task(&ledger.pg, task_id, &pub1.git_oid, &oid3);
     let pub3 = cas_store
         .publish_snapshot(
             &ledger,
@@ -1337,8 +1358,10 @@ fn a_second_import_asks_the_ledger_once_for_the_whole_history() {
     );
 }
 
-/// Two D6 projects that import the same history share its snapshots: the
-/// content is the identity, and `project` only says who recorded it first.
+/// Two D6 projects that import the same history share its rows, because a
+/// row is content-addressed storage; `project` says which project recorded
+/// it. Sharing the row is not cross-project access: each project may name
+/// it only through its own refs or source history.
 /// Stage 16 of `scripts/e2e.sh` imports two clones of one seed, and the
 /// second import used to fail on the ledger's project column (#355).
 #[test]
@@ -1590,4 +1613,219 @@ fn commit_v2_native_export_passes_git_fsck_and_matches_oid() {
         "git fsck failed on CommitV2 export: {}",
         String::from_utf8_lossy(&fsck.stderr)
     );
+}
+
+/// D3: a native `spawn-commit-v2` checkpoint and its native descendant sit on
+/// top of imported v1 history. A second import of the mirror in the same
+/// root reuses the canonical v2 rows and imports nothing, so the exported
+/// OIDs stay bit-for-bit.
+#[test]
+#[allow(clippy::too_many_lines)] // the v1 import, two native rows, re-import
+fn native_v2_checkpoints_and_descendants_roundtrip_over_imported_v1_history() {
+    let scratch = Scratch::new("v2_over_v1");
+    let source_repo = chain_repo(&scratch, 2);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = InMemoryRefLedger::new();
+    let adapter = GitBorderAdapter::new();
+    let imported = adapter
+        .import_bare_repo(
+            &cas,
+            &ledger,
+            "v2-over-v1",
+            &source_repo,
+            "import v1 history",
+        )
+        .expect("import v1 history");
+    let main = imported
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("main ref");
+    let main_row = ledger
+        .get_snapshot(&main.snapshot)
+        .expect("ledger")
+        .expect("main row");
+
+    let actor = CommitActor::Agent {
+        id: "worker-v2".to_string(),
+        execution_id: None,
+        model_label: None,
+        preset_id: None,
+    };
+    let intent = CommitIntent {
+        origin: CommitOrigin::Work {
+            change: WorkChange::Edit,
+            boundary: WorkBoundary::Checkpoint,
+        },
+        task_id: Some(9),
+        transcript_ref: None,
+        message: "native checkpoint".to_string(),
+    };
+    let checkpoint = cas
+        .publish_commit_v2(
+            &ledger,
+            &PublishCommitV2Request {
+                project: "v2-over-v1",
+                ref_name: "feat-v2",
+                kind: D6RefKind::Branch,
+                expected_ref: None,
+                tree: &main_row.tree,
+                parents: std::slice::from_ref(&main_row.id),
+                created_at_ms: 1_700_020_000_000,
+                actor: &actor,
+                intent: &intent,
+                git_compat_body: None,
+                reason: "native checkpoint",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish native checkpoint");
+    let (blob, size) = cas.put_bytes_blob(b"descendant\n").expect("blob");
+    let tree = cas
+        .apply_mutations(
+            &main_row.tree,
+            &[spawn_cas::TreeMutation::Upsert {
+                path: vec![b"descendant.txt".to_vec()],
+                kind: TreeEntryKind::File,
+                id: blob.as_bytes(),
+                size,
+            }],
+        )
+        .expect("descendant tree");
+    let descendant = cas
+        .publish_commit_v2(
+            &ledger,
+            &PublishCommitV2Request {
+                project: "v2-over-v1",
+                ref_name: "feat-v2",
+                kind: D6RefKind::Branch,
+                expected_ref: Some(&checkpoint.snapshot),
+                tree: &tree,
+                parents: std::slice::from_ref(&checkpoint.snapshot),
+                created_at_ms: 1_700_030_000_000,
+                actor: &actor,
+                intent: &intent,
+                git_compat_body: None,
+                reason: "native descendant",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish native descendant");
+
+    let mirror = scratch.join("mirror.git");
+    let report = adapter
+        .export_refs(
+            &cas,
+            Some(&ledger),
+            &mirror,
+            &[BorderRefTarget {
+                git_ref: "refs/heads/feat-v2".to_string(),
+                snapshot: descendant.snapshot.clone(),
+            }],
+        )
+        .expect("export the native chain");
+    assert_eq!(
+        report.refs["refs/heads/feat-v2"], descendant.git_oid,
+        "the descendant's projected OID is Git's"
+    );
+
+    let again = adapter
+        .import_bare_repo(&cas, &ledger, "v2-over-v1", &mirror, "re-import")
+        .expect("re-import the mirror");
+    assert_eq!(again.snapshots_imported, 0, "canonical v2 rows are reused");
+    let back = again
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/feat-v2")
+        .expect("feat-v2");
+    assert_eq!(
+        back.snapshot, descendant.snapshot,
+        "the ref still names the native v2 snapshot, not a v1 substitute"
+    );
+    assert_eq!(back.git_oid, descendant.git_oid);
+}
+
+/// D3: when a fresh root shares the ledger but not the native v2 envelope,
+/// the import refuses to substitute the canonical id: it names the project,
+/// the ref, the Git OID and the missing digest.
+#[test]
+fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
+    let scratch = Scratch::new("v2_fresh_root");
+    let source_repo = chain_repo(&scratch, 1);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = InMemoryRefLedger::new();
+    let adapter = GitBorderAdapter::new();
+    let imported = adapter
+        .import_bare_repo(&cas, &ledger, "v2-fresh", &source_repo, "import v1")
+        .expect("import v1");
+    let main = imported
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("main ref");
+    let main_row = ledger
+        .get_snapshot(&main.snapshot)
+        .expect("ledger")
+        .expect("row");
+    let actor = CommitActor::System {
+        id: "v2 <s@l>".to_string(),
+    };
+    let intent = CommitIntent {
+        origin: CommitOrigin::Import,
+        task_id: None,
+        transcript_ref: None,
+        message: "native v2".to_string(),
+    };
+    let native = cas
+        .publish_commit_v2(
+            &ledger,
+            &PublishCommitV2Request {
+                project: "v2-fresh",
+                ref_name: "feat-v2",
+                kind: D6RefKind::Branch,
+                expected_ref: None,
+                tree: &main_row.tree,
+                parents: std::slice::from_ref(&main_row.id),
+                created_at_ms: 1_700_040_000_000,
+                actor: &actor,
+                intent: &intent,
+                git_compat_body: None,
+                reason: "native v2",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish native v2");
+    let mirror = scratch.join("mirror.git");
+    adapter
+        .export_refs(
+            &cas,
+            Some(&ledger),
+            &mirror,
+            &[BorderRefTarget {
+                git_ref: "refs/heads/feat-v2".to_string(),
+                snapshot: native.snapshot.clone(),
+            }],
+        )
+        .expect("export");
+
+    let fresh = CasMerkleStore::open(scratch.join("cas-fresh")).expect("fresh cas");
+    let error = adapter
+        .import_bare_repo(&fresh, &ledger, "v2-fresh", &mirror, "fresh root")
+        .expect_err("the missing envelope is refused");
+    let D6StoreError::MissingSnapshotObject {
+        project,
+        git_oid,
+        snapshot,
+        ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(project, "v2-fresh");
+    assert_eq!(git_oid, &native.git_oid.to_hex());
+    assert_eq!(snapshot, &native.snapshot.to_string());
+    let message = error.to_string();
+    assert!(message.contains("v2-fresh"), "{message}");
+    assert!(message.contains(&native.git_oid.to_hex()), "{message}");
+    assert!(message.contains(&native.snapshot.to_string()), "{message}");
 }

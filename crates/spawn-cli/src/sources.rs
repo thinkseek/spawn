@@ -1039,8 +1039,15 @@ impl MissionWorkspaces {
     ) -> Result<SetAside, WorkspaceError> {
         let routed = self.route(branch.as_str())?;
         let set_aside = routed.store.set_aside_when(branch, start, message, ready)?;
-        if let (SetAside::Created { .. }, Some((repo, source))) = (&set_aside, &routed.mirror) {
-            self.publish_branch(&routed, repo, source, branch.as_str())?;
+        // The set-aside is recorded; its publication is not part of the
+        // answer. A source that is absent now is a "retry later" (its
+        // pusher is told by `host_directory`, never given a silent None),
+        // and one that cannot be cloned is retried from the D6 head.
+        if let (SetAside::Created { .. }, Some((repo, source))) = (&set_aside, &routed.mirror)
+            && let Err(error) = self.publish_branch(&routed, repo, source, branch.as_str())
+        {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(&self.root, &routed, repo, source, branch.as_str());
         }
         Ok(set_aside)
     }
@@ -1048,7 +1055,7 @@ impl MissionWorkspaces {
     /// Queue a push of an agent's branch, to a source that receives them
     /// (a one-shot store's caller publishes instead).
     fn mark(&self, mirror: &Path, source: &str, agent: &str) {
-        if !self.one_shot && receives_branches(source) {
+        if !self.one_shot && host_directory(source) {
             crate::push::shared(source).mark(mirror, source, agent);
         }
     }
@@ -1110,13 +1117,14 @@ impl MissionWorkspaces {
         if let Some(routed) = mirrors.get(&key) {
             return Ok(routed.clone());
         }
-        // A mission's Git source is cloned on first use and stays this
-        // project's Git border: every checkpoint is exported to its mirror,
-        // and the pusher sends it on to the source. A mission without one
-        // works in a scratch project and never touches `.sources`.
+        // The mirror is the project's Git border, but it is lazy: routing
+        // only names its path. `ensure_branch` clones/refreshes it when D6
+        // needs history it does not have, so a merge or a fork D6 can serve
+        // never depends on the source being reachable. A mission without a
+        // source works in a scratch project and never touches `.sources`.
         let (repo, mirror) = match &source {
             Some(source) => {
-                let repo = ensure_mirror(&self.root, Some(source))?;
+                let repo = mirror_path(&self.root, Some(source))?;
                 (repo.clone(), Some((repo, source.clone())))
             }
             None => (mirror_path(&self.root, None)?, None),
@@ -1160,6 +1168,31 @@ impl MissionWorkspaces {
         Ok(ref_commit(repo, "refs/heads/main"))
     }
 
+    /// Whether the routed project already has a D6 `main` to start from.
+    fn d6_has_main(routed: &Routed) -> bool {
+        routed
+            .store
+            .d6_workspace()
+            .main_snapshot()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Make sure the mission mirror exists before anything writes into it:
+    /// routing only names its path ([`Self::route`]), so the border is
+    /// cloned here, when an export first needs it. A source that cannot be
+    /// reached fails this, and the caller says so and retries later; it
+    /// never turns into an empty bare repository git would accept writes
+    /// into.
+    fn ensure_border(root: &Path, repo: &Path, source: &str) -> Result<(), WorkspaceError> {
+        if repo.join("HEAD").is_file() {
+            return Ok(());
+        }
+        ensure_mirror(root, Some(source))?;
+        Ok(())
+    }
+
     /// Write `agent`'s D6 checkpoint into the mission mirror as
     /// `refs/heads/<agent>`, where the pusher reads it.
     fn export_branch(
@@ -1168,6 +1201,13 @@ impl MissionWorkspaces {
         source: &str,
         agent: &str,
     ) -> Result<(), WorkspaceError> {
+        if !repo.join("HEAD").is_file() {
+            return Err(unavailable(format!(
+                "the mission mirror {} is not a repository yet (source {source}): the export \
+                 waits for the clone",
+                repo.display()
+            )));
+        }
         let d6 = routed.store.d6_workspace();
         let Some(snap) = d6.branch_snapshot(agent).map_err(|error| {
             unavailable(format!("read {agent} of mission {source} in D6: {error}"))
@@ -1208,9 +1248,58 @@ impl MissionWorkspaces {
         source: &str,
         agent: &str,
     ) -> Result<(), WorkspaceError> {
+        Self::ensure_border(&self.root, repo, source)?;
         Self::export_branch(routed, repo, source, agent)?;
         self.mark(repo, source, agent);
         Ok(())
+    }
+
+    /// Export `agent`'s D6 head again, a few times, after a checkpoint's
+    /// export failed: the commit is already durable, and the mirror must
+    /// catch up from the D6 head rather than from a stale copy. A few
+    /// attempts cover a transient ref lock; after them the next checkpoint
+    /// (which exports its own head) is the retry. A mirror a failed clone
+    /// never made is cloned on the first attempt that reaches its source.
+    fn retry_export_in_background(
+        root: &Path,
+        routed: &Routed,
+        repo: &Path,
+        source: &str,
+        agent: &str,
+    ) {
+        let root = root.to_path_buf();
+        let routed = routed.clone();
+        let repo = repo.to_path_buf();
+        let source = source.to_string();
+        let agent = agent.to_string();
+        let retry_agent = agent.clone();
+        let spawned = std::thread::Builder::new()
+            .name("spawn-export-retry".to_string())
+            .spawn(move || {
+                let agent = retry_agent;
+                for attempt in 0..5u32 {
+                    std::thread::sleep(std::time::Duration::from_secs(1 << attempt.min(4)));
+                    let exported = Self::ensure_border(&root, &repo, &source)
+                        .and_then(|()| Self::export_branch(&routed, &repo, &source, &agent));
+                    match exported {
+                        Ok(()) => {
+                            if host_directory(&source) {
+                                crate::push::shared(&source).mark(&repo, &source, &agent);
+                            }
+                            return;
+                        }
+                        Err(error) if attempt == 4 => {
+                            eprintln!(
+                                "sources: {error}; the next checkpoint of {agent} publishes it"
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            eprintln!("sources: no export retry thread for {agent}: {error}");
+        }
     }
 
     /// Publish a one-shot change ([`Self::one_shot`]) now: its caller
@@ -1220,7 +1309,12 @@ impl MissionWorkspaces {
         let Some((repo, source)) = routed.mirror.clone() else {
             return Ok(None);
         };
-        Self::export_branch(&routed, &repo, &source, agent)?;
+        let exported = Self::ensure_border(&self.root, &repo, &source)
+            .and_then(|()| Self::export_branch(&routed, &repo, &source, agent));
+        if let Err(error) = exported {
+            Self::retry_export_in_background(&self.root, &routed, &repo, &source, agent);
+            return Err(error);
+        }
         if self.one_shot {
             Ok(publish(&repo, &source, agent))
         } else {
@@ -1247,33 +1341,49 @@ pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf
     // a source stored before the check is refused here, not run.
     let source = MissionSource::parse(source).map_err(unavailable)?;
     let source = source.as_str();
-    if !mirror.exists() {
-        git(&[
+    if !mirror.exists()
+        && let Err(error) = git(&[
             "clone",
             "--quiet",
             "--bare",
             "--",
             source,
             &mirror.to_string_lossy(),
-        ])?;
-        let path = mirror.to_string_lossy().to_string();
-        // Workspaces branch from `main`; a repository whose default
-        // branch is called otherwise gets `main` at its HEAD.
-        if git(&[
-            "--git-dir",
-            &path,
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            "refs/heads/main",
         ])
-        .is_err()
-        {
-            let head = git(&["--git-dir", &path, "rev-parse", "HEAD"])?;
-            git(&["--git-dir", &path, "update-ref", "refs/heads/main", &head])?;
+    {
+        // A clone that failed leaves the directory it began in; the
+        // mirror is then absent, not an empty repository a reader
+        // would take for the source. `.sources` itself goes too when
+        // this mission was its only user.
+        let _ = std::fs::remove_dir_all(&mirror);
+        if std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
+            let _ = std::fs::remove_dir(&directory);
         }
+        return Err(error);
+    }
+    // The mission's branch is its source's `refs/heads/main`, in the clone
+    // as on the source (D6). A source that has none is refused here, and
+    // nothing falls back to its `HEAD`, which is only whichever branch
+    // someone last checked out. The refused clone leaves no mirror behind,
+    // so every later read clones and refuses again rather than writing
+    // into a repository that lacks the mission's branch.
+    if ref_commit(&mirror, "refs/heads/main").is_none() {
+        let _ = std::fs::remove_dir_all(&mirror);
+        if std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
+            let _ = std::fs::remove_dir(&directory);
+        }
+        return Err(no_source_main(source));
     }
     Ok(mirror)
+}
+
+/// The refusal of a source that has no `refs/heads/main` (D6): a mission's
+/// branch is its source's main, never its `HEAD`.
+fn no_source_main(source: &str) -> WorkspaceError {
+    unavailable(format!(
+        "the source {source} has no refs/heads/main: a mission's branch is its source's main, \
+         never its HEAD"
+    ))
 }
 
 /// Queue a push of each `(agent, source)` branch that this host's mirror
@@ -1305,9 +1415,11 @@ fn republish(
 
 /// Push `agent`'s branch from `mirror` to `source` now, through the
 /// process's pusher for `source` ([`Pusher::push_now`]): what a one-shot
-/// store changed (a merge of main) is published before its caller goes on.
-/// A push that failed is not dropped: the branch stays queued on that
-/// pusher, which retries it. `None`: `source` receives no branches.
+/// store changed (a set-aside, a merge of main) is published before its
+/// caller goes on. A source that is a local path but not there now still
+/// counts ([`host_directory`]): its push fails at once and the pusher
+/// queues it, retrying until the source is back. `None`: `source` is not a
+/// local target that ever receives branches (a remote URL).
 pub(crate) fn publish(mirror: &Path, source: &str, agent: &str) -> Option<Pushed> {
     publish_with(&crate::push::shared(source), mirror, source, agent)
 }
@@ -1319,7 +1431,7 @@ pub(crate) fn publish_with(
     source: &str,
     agent: &str,
 ) -> Option<Pushed> {
-    receives_branches(source).then(|| pusher.push_now(mirror, source, agent))
+    host_directory(source).then(|| pusher.push_now(mirror, source, agent))
 }
 
 /// Push `agent`'s branch from this host's mirror again when its head is
@@ -1343,24 +1455,36 @@ pub(crate) fn push_recorded(
     publish(mirror, source, agent)
 }
 
-/// Bring a mirror's `main` up to its source's default branch. A source that
-/// cannot be reached leaves the mirror as it was, and says so: the mirror's
-/// `main` is then only the last copy, not the source's main. A workspace
-/// may start from it; the integrator may not judge or halt by it.
+/// Bring a mirror's `main` up to its source's `refs/heads/main`. The source
+/// branch is explicit everywhere (fork, merge, landing, refresh): remote
+/// `HEAD` is a default that may name another branch, and following it put a
+/// topic branch where main was. A source that cannot be reached leaves the
+/// mirror as it was, and says so: the mirror's `main` is then only the last
+/// copy, not the source's main. A workspace may start from it; the
+/// integrator may not judge or halt by it.
 pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), String> {
     let path = mirror.to_string_lossy();
     MissionSource::parse(source).map_err(|error| format!("not refreshing {path}: {error}"))?;
-    git(&[
+    if let Err(error) = git(&[
         "--git-dir",
         &path,
         "fetch",
         "--quiet",
         "--",
         source,
-        "+HEAD:refs/heads/main",
-    ])
-    .map(|_| ())
-    .map_err(|error| format!("could not refresh {path} from {source}: {error}"))
+        "+refs/heads/main:refs/heads/main",
+    ]) {
+        // A source that has no `refs/heads/main` is refused by name, as at
+        // the clone; anything else (an unreachable source, a broken mirror)
+        // keeps git's own words.
+        if let Ok(listed) = git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])
+            && listed.trim().is_empty()
+        {
+            return Err(no_source_main(source).to_string());
+        }
+        return Err(format!("could not refresh {path} from {source}: {error}"));
+    }
+    Ok(())
 }
 
 /// The commit a ref of a bare repository points at, if it exists.
@@ -1697,18 +1821,52 @@ impl WorkspaceStore for MissionWorkspaces {
         let Some((repo, source)) = routed.mirror.clone() else {
             return routed.store.ensure_branch(branch, from);
         };
-        if !has_branch(&repo, branch.as_str()) {
-            self.refresh_main(&repo, &source, true);
-        }
+        // A branch the mirror already has is an existing D6 branch too:
+        // nothing about it changes here, and its checkpoint pushes are the
+        // ones that matter (a lost push is re-published just below, and
+        // re-queued at a restart: `republish`). Only a branch born now needs
+        // the source's history imported, so the all-ref import no longer
+        // runs on every mount and start of every existing worker.
+        let existing = has_branch(&repo, branch.as_str());
         // D6 knows a source's history only once it is imported: the mirror
         // is the border, and a new branch starts from the main the source
-        // has now, even when D6's gate-owned `main` is behind it.
-        let source_main = Self::import_source(&routed, &repo, &source)?;
+        // has now, even when D6's gate-owned `main` is behind it. The
+        // mirror is cloned/refreshed only here, for a branch born now; an
+        // unreachable source never fails a fork D6 can serve, and the
+        // failure is said because the source's newest commits were not
+        // available to it.
+        let source_main = if existing {
+            None
+        } else {
+            match ensure_mirror(&self.root, Some(&source)) {
+                Ok(repo) => {
+                    self.refresh_main(&repo, &source, true);
+                    match Self::import_source(&routed, &repo, &source) {
+                        Ok(main) => main,
+                        Err(error) if Self::d6_has_main(&routed) => {
+                            eprintln!("sources: {error}; starting from D6's main");
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) if Self::d6_has_main(&routed) => {
+                    eprintln!("sources: {error}; starting from D6's main");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let from = from.or(source_main.as_deref());
         let made = routed.store.ensure_branch(branch, from)?;
         // A new branch publishes its fork point; an existing one is pushed
         // again (a lost push is also re-queued at a restart: `republish`).
-        self.publish_branch(&routed, &repo, &source, branch.as_str())?;
+        // Publication never fails the branch: it is durable in D6, and a
+        // missing source is retried from the D6 head.
+        if let Err(error) = self.publish_branch(&routed, &repo, &source, branch.as_str()) {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(&self.root, &routed, &repo, &source, branch.as_str());
+        }
         Ok(made)
     }
 
@@ -1742,8 +1900,21 @@ impl WorkspaceStore for MissionWorkspaces {
     fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError> {
         let routed = self.route(workspace.sandbox())?;
         let commit = commit_routed(&routed, workspace, message)?;
-        if let Some((repo, source)) = &routed.mirror {
-            self.publish_branch(&routed, repo, source, workspace.sandbox())?;
+        // The D6 checkpoint is durable now: the commit stands even when
+        // its export to the mirror (a locked ref, a full disk) fails. The
+        // failure is said and retried from the D6 head in the background;
+        // every later checkpoint exports its own head anyway.
+        if let Some((repo, source)) = &routed.mirror
+            && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
+        {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(
+                &self.root,
+                &routed,
+                repo,
+                source,
+                workspace.sandbox(),
+            );
         }
         Ok(commit)
     }
@@ -1772,8 +1943,21 @@ impl WorkspaceStore for MissionWorkspaces {
                     }
                 }
             }
-            if has_branch(repo, workspace.sandbox()) {
-                self.publish_branch(&routed, repo, source, workspace.sandbox())?;
+            // The unmount stands whatever the publication does: the D6
+            // head is durable, and an export that cannot land (a locked
+            // mirror ref, an unreachable source) is said and retried from
+            // that head rather than failing the unmount.
+            if has_branch(repo, workspace.sandbox())
+                && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
+            {
+                eprintln!("sources: {error}");
+                Self::retry_export_in_background(
+                    &self.root,
+                    &routed,
+                    repo,
+                    source,
+                    workspace.sandbox(),
+                );
             }
         }
         Ok(())
@@ -1803,8 +1987,17 @@ impl WorkspaceStore for MissionWorkspaces {
             self.refresh_main(repo, source, false);
         }
         let merged = routed.store.merge_base_when(workspace, ready)?;
-        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
-            self.publish_branch(&routed, repo, source, workspace.sandbox())?;
+        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror)
+            && let Err(error) = self.publish_branch(&routed, repo, source, workspace.sandbox())
+        {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(
+                &self.root,
+                &routed,
+                repo,
+                source,
+                workspace.sandbox(),
+            );
         }
         Ok(merged)
     }
@@ -1844,8 +2037,14 @@ impl WorkspaceStore for MissionWorkspaces {
             self.refresh_main(repo, source, false);
         }
         let merged = routed.store.merge_main_clean(branch)?;
-        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
-            self.publish_branch(&routed, repo, source, branch.as_str())?;
+        // The merge is durable in D6: publication never fails it. An
+        // unreachable source or a missing mirror is said and retried from
+        // the D6 head.
+        if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror)
+            && let Err(error) = self.publish_branch(&routed, repo, source, branch.as_str())
+        {
+            eprintln!("sources: {error}");
+            Self::retry_export_in_background(&self.root, &routed, repo, source, branch.as_str());
         }
         Ok(merged)
     }
@@ -3256,6 +3455,247 @@ mod tests {
         let repo = base.join("default.git");
         git(&["clone", "-q", "--bare", &seed_path, &repo.to_string_lossy()]).expect("bare");
         repo
+    }
+
+    /// D6 (one source-branch rule): the source branch is always
+    /// `refs/heads/main`, never the source's remote `HEAD`. A source whose
+    /// default branch is a topic branch must still give workers `main`, on
+    /// the first clone and on every refresh.
+    #[test]
+    fn the_source_branch_is_refs_heads_main_never_the_sources_head() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-default-head-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let repo_path = repo.to_string_lossy().to_string();
+        let seed = base.join("seed");
+        let seed_path = seed.to_string_lossy().to_string();
+        git(&["-C", &seed_path, "checkout", "-q", "-b", "topic"]).expect("topic branch");
+        std::fs::write(seed.join("TOPIC.md"), "topic\n").expect("write topic");
+        git(&["-C", &seed_path, "add", "-A"]).expect("add");
+        git(&["-C", &seed_path, "commit", "-qm", "topic work"]).expect("commit");
+        git(&["-C", &seed_path, "push", "-q", &repo_path, "topic"]).expect("push topic");
+        git(&[
+            "--git-dir",
+            &repo_path,
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/topic",
+        ])
+        .expect("the source's default branch is topic");
+        let main_before = rev(&repo, "refs/heads/main").expect("source main");
+        let topic = rev(&repo, "refs/heads/topic").expect("source topic");
+        assert_ne!(main_before, topic);
+
+        let root = base.join("root");
+        let mirror = ensure_mirror(&root, Some(&repo_path)).expect("clone the source");
+        assert_eq!(
+            rev(&mirror, "refs/heads/main").as_deref(),
+            Some(main_before.as_str()),
+            "the mirror's main is the source's refs/heads/main, not HEAD"
+        );
+        assert_eq!(
+            rev(&mirror, "refs/heads/topic").as_deref(),
+            Some(topic.as_str())
+        );
+
+        // The source's main moves while its HEAD stays on topic.
+        git(&["-C", &seed_path, "checkout", "-q", "main"]).expect("seed main");
+        std::fs::write(seed.join("AFTER.md"), "after\n").expect("write");
+        git(&["-C", &seed_path, "add", "-A"]).expect("add");
+        git(&["-C", &seed_path, "commit", "-qm", "main moves"]).expect("commit");
+        git(&["-C", &seed_path, "push", "-q", &repo_path, "main"]).expect("push main");
+        let main_after = rev(&repo, "refs/heads/main").expect("new source main");
+        assert_ne!(main_after, main_before);
+        super::refresh(&mirror, &repo_path).expect("refresh follows main");
+        assert_eq!(
+            rev(&mirror, "refs/heads/main").as_deref(),
+            Some(main_after.as_str()),
+            "refresh fetches +refs/heads/main:refs/heads/main, never +HEAD"
+        );
+        assert_eq!(
+            rev(&mirror, "refs/heads/topic").as_deref(),
+            Some(topic.as_str()),
+            "a refresh leaves the topic branch alone"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// D6: a source that has no `refs/heads/main` is refused at the clone
+    /// and at the refresh, by name; nothing follows its `HEAD`.
+    #[test]
+    fn a_source_without_main_is_refused_never_followed_at_head() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-no-main-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let seed = base.join("trunk-only");
+        std::fs::create_dir_all(&seed).expect("seed directory");
+        let seed_path = seed.to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=trunk", &seed_path]).expect("init");
+        std::fs::write(seed.join("TRUNK_ONLY_MARKER.txt"), "z\n").expect("write");
+        git(&["-C", &seed_path, "add", "-A"]).expect("add");
+        git(&[
+            "-C",
+            &seed_path,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "trunk only",
+        ])
+        .expect("commit");
+
+        let root = base.join("root");
+        let error =
+            ensure_mirror(&root, Some(&seed_path)).expect_err("a source with no main is refused");
+        let message = error.to_string();
+        assert!(message.contains(&seed_path), "{message}");
+        assert!(message.contains("refs/heads/main"), "{message}");
+        let mirror = mirror_path(&root, Some(&seed_path)).expect("mirror path");
+        assert!(
+            !mirror.exists(),
+            "the refused clone leaves no mirror behind: {}",
+            mirror.display()
+        );
+
+        // A source read again by a refresh is refused the same way.
+        let error = super::refresh(&mirror, &seed_path).expect_err("refresh refuses too");
+        assert!(error.contains(&seed_path), "{error}");
+        assert!(error.contains("refs/heads/main"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// D4: a locked worker ref in the mirror fails the export only. The D6
+    /// commit stands, and opening the same agent again (an import from the
+    /// mirror, which is behind) never rewinds the D6 branch to it.
+    #[test]
+    #[allow(clippy::too_many_lines)] // the commit, the lock, the second open
+    fn a_locked_mirror_ref_never_rewinds_the_d6_branch() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("locked_mirror_ref");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-locked-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let source = repo.to_string_lossy().to_string();
+        let mission = store
+            .mission_add(
+                "a mission whose mirror ref stays locked",
+                &serde_json::json!([source.clone()]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let workspaces = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let mirror = mirror_path(&root, Some(source.as_str())).expect("mirror path");
+        let task = store
+            .task_assign(mission, "ephemeral", "lock_agent", "work", "default")
+            .expect("task_assign");
+        let agent = store
+            .mission_by_id(mission)
+            .expect("mission detail")
+            .expect("mission exists")["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .find(|row| row["id"].as_i64() == Some(task))
+            .and_then(|row| row["agent_id"].as_str())
+            .expect("the task's agent")
+            .to_string();
+        let branch = BranchName::new(agent.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&branch, None)
+            .expect("branch from main");
+        let routed = workspaces.route(&agent).expect("routed");
+        let d6 = routed.store.d6_workspace();
+        let workspace = workspaces.mount(&branch).expect("mount");
+        let view = std::path::PathBuf::from(workspace.path());
+        std::fs::write(view.join("one.txt"), "one\n").expect("write");
+        assert!(matches!(
+            workspaces.commit(&workspace, "one").expect("commit"),
+            Commit::Created(_)
+        ));
+        let first = d6
+            .branch_head(&branch)
+            .expect("head")
+            .map(|commit| commit.as_str().to_string())
+            .expect("first commit");
+        assert_eq!(
+            rev(&mirror, &format!("refs/heads/{agent}")).as_deref(),
+            Some(first.as_str()),
+            "the first checkpoint reached the mirror"
+        );
+
+        // The mirror's worker ref is locked: the export cannot land there.
+        let lock = mirror.join("refs/heads").join(format!("{agent}.lock"));
+        std::fs::write(&lock, "").expect("lock the mirror's worker ref");
+        std::fs::write(view.join("two.txt"), "two\n").expect("write");
+        let made = workspaces
+            .commit(&workspace, "two")
+            .expect("the durable commit stands though the export failed");
+        assert!(matches!(made, Commit::Created(_)), "{made:?}");
+        let second = d6
+            .branch_head(&branch)
+            .expect("head")
+            .map(|commit| commit.as_str().to_string())
+            .expect("second commit");
+        assert_ne!(second, first);
+        assert_eq!(
+            rev(&mirror, &format!("refs/heads/{agent}")).as_deref(),
+            Some(first.as_str()),
+            "the mirror could not take the second checkpoint"
+        );
+
+        // A second worker opens the same agent: importing the mirror (which
+        // still holds the first commit) must not move D6's branch back.
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                &mirror,
+                "second worker opens",
+            )
+            .expect("import the mirror");
+        assert_eq!(
+            d6.branch_head(&branch)
+                .expect("head")
+                .map(|commit| commit.as_str().to_string())
+                .as_deref(),
+            Some(second.as_str()),
+            "the D6 worker ref is the truth, not the mirror copy"
+        );
+        workspaces.unmount(&workspace).expect("unmount");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The Git backend through [`MissionWorkspaces`], for an agent no mission

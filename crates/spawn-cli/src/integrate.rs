@@ -1870,25 +1870,21 @@ fn git(arguments: &[&str]) -> Result<String, String> {
     sources::git(arguments).map_err(|error| error.to_string())
 }
 
-/// The source's default branch and its commit, as `git ls-remote` sees it.
+/// The source's branch (`refs/heads/main`, the one rule every path uses)
+/// and its commit, as `git ls-remote` sees it. Never remote `HEAD`: its
+/// default may name another branch.
 pub(crate) fn source_head(source: &str) -> Result<(String, String), String> {
     let source = sources::MissionSource::parse(source)?;
-    let listing = git(&["ls-remote", "--symref", "--", source.as_str(), "HEAD"])?;
-    let mut branch = "refs/heads/main".to_string();
-    let mut commit = String::new();
-    for line in listing.lines() {
-        if let Some(rest) = line.strip_prefix("ref: ") {
-            if let Some(name) = rest.split_whitespace().next() {
-                branch = name.to_string();
-            }
-        } else if let Some(id) = line.split_whitespace().next() {
-            commit = id.to_string();
-        }
-    }
+    let listing = git(&["ls-remote", "--", source.as_str(), "refs/heads/main"])?;
+    let commit = listing
+        .lines()
+        .find_map(|line| line.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string();
     if commit.is_empty() {
-        return Err(format!("{} has no HEAD", source.as_str()));
+        return Err(format!("{} has no refs/heads/main", source.as_str()));
     }
-    Ok((branch, commit))
+    Ok(("refs/heads/main".to_string(), commit))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

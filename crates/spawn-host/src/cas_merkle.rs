@@ -118,6 +118,18 @@ pub enum D6StoreError {
         /// Captured stderr or diagnostic.
         detail: String,
     },
+    /// A recorded snapshot's CAS object is absent (a fresh root sharing a
+    /// ledger, a native `spawn-commit-v2` Git cannot rebuild).
+    MissingSnapshotObject {
+        /// Project whose import or use needs the object.
+        project: String,
+        /// Git ref or revision that names the commit.
+        reference: String,
+        /// Deterministic 40-hex Git commit OID.
+        git_oid: String,
+        /// Recorded `sha256:<64 hex>` snapshot digest with no CAS envelope.
+        snapshot: String,
+    },
 }
 
 impl fmt::Display for D6StoreError {
@@ -141,6 +153,17 @@ impl fmt::Display for D6StoreError {
             Self::GitBorder { command, detail } => {
                 write!(f, "git border {command} failed: {detail}")
             }
+            Self::MissingSnapshotObject {
+                project,
+                reference,
+                git_oid,
+                snapshot,
+            } => write!(
+                f,
+                "snapshot {snapshot} recorded for {project} (Git commit {git_oid}, reached by \
+                 {reference}) has no CAS object; the original object must be recovered before \
+                 that history can be used"
+            ),
         }
     }
 }
@@ -203,8 +226,9 @@ pub struct LedgerSnapshot {
     pub tree: Digest,
     /// Parent snapshot digests in Git first-parent order.
     pub parents: Vec<Digest>,
-    /// The project whose import recorded this content first; any project's
-    /// refs may name the snapshot (the content is the identity).
+    /// The project whose import recorded this content. The row is shared
+    /// storage: it grants nothing, and each caller is authorized against
+    /// its own project (refs, source history, task binding).
     pub project: String,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
@@ -353,10 +377,11 @@ impl RefLedger for InMemoryRefLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.snapshots.get(id) {
-            // `created_at_ms` and `project` are first-writer-wins metadata
-            // (mirrors SQL): a second project reusing the content records
-            // nothing, and its refs name the existing row.
-            if existing.git_oid == *git_oid && existing.tree == *tree && existing.parents == parents
+            // `created_at_ms` is first-writer-wins metadata (mirrors SQL).
+            if existing.git_oid == *git_oid
+                && existing.tree == *tree
+                && existing.parents == parents
+                && existing.project == project
             {
                 return Ok(existing.id.clone());
             }
@@ -368,6 +393,7 @@ impl RefLedger for InMemoryRefLedger {
             if let Some(existing) = guard.snapshots.get(other)
                 && existing.tree == *tree
                 && existing.parents == parents
+                && existing.project == project
             {
                 return Ok(existing.id.clone());
             }
