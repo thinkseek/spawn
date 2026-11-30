@@ -130,9 +130,10 @@ RENAMED = {".config/spawn/backup.key": ".config/spawn/backup.key.k1"}
 MOVED_TO_KEEP = {rel: KEEP_DIR + "/" + k for k, rel in KEEP.items() if rel}
 
 # Settings that are not secrets (reviewed): a private LAN range, the tmux socket name, local listen
-# and relay addresses, the judge model name.
+# and relay addresses, the judge model name, and the workspace engine's name (a word from the fixed
+# set in docs/storage.md; commit subjects and docs quote it, and each quote made a file a "hit").
 NOT_SECRET = {"SPAWN_SERVE_OPEN_NETWORKS", "SPAWN_TMUX_SOCKET", "SPAWN_SERVE_ADDRESS",
-              "SPAWN_JUDGE_MODEL", "SPAWN_JUDGE_URL", "SPAWN_MODEL_RELAY"}
+              "SPAWN_JUDGE_MODEL", "SPAWN_JUDGE_URL", "SPAWN_MODEL_RELAY", "SPAWN_WORKSPACE_BACKEND"}
 # Bucket names are not secrets (they are literals in docs on main and in the queue); a value under
 # one of these keys is skipped only while every element has a bucket name's shape.
 BUCKET_KEYS = {"SPAWN_R2_BUCKET", "R2_BUCKETS"}

@@ -8,7 +8,8 @@
 # Covered: Keep's file alone (the plaintext file deleted) is no refusal; both there load both;
 # the plaintext file alone (Keep not delivered) is no refusal; both gone, or one gone and the other
 # empty (a plaintext file with no value: empty, comments only, KEY=), refuse; locate() places a Keep value; the module still has no command and its lists name
-# the live Keep pair; and credentials.manifest's rows agree with KEEP.
+# the live Keep pair; a setting in NOT_SECRET (the workspace engine's name) is no value while another
+# key's value in the same spawn.env still is; and credentials.manifest's rows agree with KEEP.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -94,6 +95,19 @@ case("locate() places the Keep value and gives the plaintext's accepted path",
      and os.path.join(home, PLAIN) in where["accepted_paths"] and KEEP_VALUE not in repr(where))
 case("the lists keep the live shape: WHOLE_ABSOLUTE ends with Keep's file, MOVED_TO_KEEP maps typesafe.env to it",
      sv.WHOLE_ABSOLUTE[-1] == KEEP and sv.MOVED_TO_KEEP == {PLAIN: KEEP} and callable(sv.credential_name))
+
+# SPAWN_WORKSPACE_BACKEND names a workspace engine from a fixed set of documented words (docs/storage.md).
+# Commit subjects and docs quote it, and every quote made the file that held it a "hit": it is a setting,
+# not a credential. A made-up other key in the same spawn.env is still a value (the list stays fail-closed).
+SETTING, OTHER = "synthetic-engine-0003", "synthetic-other-setting-0004"
+setup(keep=KEEP_VALUE)
+env_file = os.path.join(home, ".local/share/spawn-rsi/spawn.env")
+os.makedirs(os.path.dirname(env_file), exist_ok=True)
+with open(env_file, "w") as f:
+    f.write("SPAWN_WORKSPACE_BACKEND=" + SETTING + "\nSPAWN_SYNTHETIC_OTHER=" + OTHER + "\n")
+vals = sv.read(home, root)[0]
+case("SPAWN_WORKSPACE_BACKEND's value is a setting, not a value; another key's value in spawn.env still is",
+     SETTING not in vals and OTHER in vals)
 
 rows = {}
 for line in open(manifest):
