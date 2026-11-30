@@ -24,6 +24,11 @@ source /data00/spawn-toolchain/env
 export PATH=$pgbin:/data00/spawn-toolchain/opt/git-2.52.0/bin:/data00/spawn-toolchain/cargo/bin:$PATH
 export CARGO_TARGET_DIR=$root/target
 export CARGO_TERM_COLOR=never
+# A short TMPDIR of the run's own outside HOME: an agent runner's TMPDIR is
+# long (Unix socket paths) and inside the real home (tests refuse that).
+TMPDIR=$(mktemp -d /tmp/prb2t.XXXXXX) || exit 2
+export TMPDIR
+say "tmpdir=$TMPDIR home_is_outside=$(case $TMPDIR in "$HOME"/*) echo NO ;; *) echo yes ;; esac)"
 say "tools: $(cargo --version) | $(git --version) | $(postgres --version)"
 
 # step <name> <command...>: runs it with its log in out/<name>.log.
@@ -172,6 +177,7 @@ else
   SPAWN_TEST_DEPLOY_OFFLINE_ONLY=1 step test_deploy bash deploy/test-deploy.sh
 fi
 grep -E '^(skip|test-deploy:)' "$out/test_deploy.log" | sed 's/^/  /' >>"$summary"
+grep -q '^skip: full PG/build E2E' "$out/test_deploy.log" && e2e=no
 say "  test_deploy checks: $(grep -c '^ok' "$out/test_deploy.log") ok, $(grep -c '^FAIL' "$out/test_deploy.log") FAIL"
 grep '^FAIL' "$out/test_deploy.log" | head -20 | sed 's/^/    /' >>"$summary"
 
@@ -195,10 +201,18 @@ PY
   local rc
   if [ "$1" = deploy ]; then
     SPAWN_DEPLOY_TEST_URL_FILE=$urlfile timeout "$limit" bash deploy/test-deploy.sh >"$out/mutant.$name.log" 2>&1
+    rc=$?
+    # Killed only by a check that ran and failed (or the stop it would
+    # have drained hanging to the limit), never by a refusal to start.
+    if [ "$rc" != 124 ] && ! grep -q '^FAIL' "$out/mutant.$name.log"; then
+      say "MUTANT $name INCONCLUSIVE (rc=$rc, no check failed; $(tail -1 "$out/mutant.$name.log"))"
+      git checkout -q -- .
+      return
+    fi
   else
     timeout "$limit" cargo test --locked "$@" >"$out/mutant.$name.log" 2>&1
+    rc=$?
   fi
-  rc=$?
   if [ "$rc" = 0 ]; then
     say "MUTANT $name SURVIVED"
   else
@@ -219,6 +233,10 @@ mutant d2-lock-before-runtime "$(edits d2 '[["'$m'","    pub(super) runtime: R,\
 m=crates/spawn-postgres/src/loop_fence.rs
 mutant d3-one-scope-per-schema "$(edits d3 '[["'$m'","format!(\"{}:{}/{}\", self.oid, self.index, self.total)","format!(\"{}:0/1\", self.oid)"]]')" 900 \
   -p spawn-postgres --test loop_leader
+m=crates/spawn-postgres/src/lib.rs
+mutant d1-new-connection-unfenced "$(edits d1b '[["'$m'","        match self.carried_fence()? {","        match None::<String> {"]]')" 900 \
+  -p spawn-postgres --test loop_leader
+m=crates/spawn-postgres/src/loop_fence.rs
 mutant d4-current-schema "$(edits d4 '[["'$m'","where c.oid = to_regclass('"'"'spawn_events'"'"')","where c.relname = '"'"'spawn_events'"'"' and n.nspname = current_schema()"]]')" 900 \
   -p spawn-postgres --test loop_leader
 m=crates/spawn-cli/src/commands/loops/term.rs
@@ -262,7 +280,7 @@ unset PGPASSWORD SPAWN_TEST_DATABASE_URL pw
 cd / || exit 2
 python3 -I -c 'import shutil, sys
 for p in sys.argv[1:]:
-    shutil.rmtree(p, ignore_errors=True)' "$repo" "$root/base" "$root/target" "$root/target-base" "$pgdata" "$sock"
+    shutil.rmtree(p, ignore_errors=True)' "$repo" "$root/base" "$root/target" "$root/target-base" "$pgdata" "$sock" "$TMPDIR"
 rm -f "$pwfile" "$urlfile"
 say "left_in_root: $(ls "$root" | tr '\n' ' ')"
 say "disk_after /data00=$(df_kib /data00)KiB /=$(df_kib /)KiB"
