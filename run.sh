@@ -55,6 +55,10 @@ suite() {
     return 0
   fi
   say "  $name: $(tally "$out/$name.log")"
+  if grep -q '^error: could not compile' "$out/$name.log"; then
+    grep -m3 -E '^error(\[E[0-9]+\])?:' "$out/$name.log" | sed 's/^/    COMPILE /' >>"$summary"
+    return 1
+  fi
   failed_names "$out/$name.log" | sed 's/^/    FAILED /' >>"$summary"
   step "$name.retry" cargo test --locked "$@"
   say "  $name.retry: $(tally "$out/$name.retry.log")"
@@ -165,24 +169,74 @@ say "  db after stress: $(db_state)"
 # ---- deploy suites ---------------------------------------------------------
 step sync_units bash deploy/test-sync-units.sh
 tail -1 "$out/sync_units.log" | sed 's/^/  /' >>"$summary"
+# The full test-deploy E2E (a release build per deploy, about 6 minutes
+# each here) runs four times at once, each in a tree and TMPDIR of its own:
+# the head, origin/main as the baseline its pre-existing checks are judged
+# against, and the head with each D6 fix undone (committed: the E2E deploys
+# its checkout's HEAD).
 e2e=no
 if command -v pnpm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
-  (cd web && step pnpm_install pnpm install --frozen-lockfile) && e2e=yes
+  e2e=yes
 else
   say "  deploy E2E: no pnpm/node on PATH; offline part only"
-fi
-if [ "$e2e" = yes ]; then
-  SPAWN_DEPLOY_TEST_URL_FILE=$urlfile step test_deploy bash deploy/test-deploy.sh
-else
   SPAWN_TEST_DEPLOY_OFFLINE_ONLY=1 step test_deploy bash deploy/test-deploy.sh
+  tail -1 "$out/test_deploy.log" | sed 's/^/  /' >>"$summary"
 fi
-grep -E '^(skip|test-deploy:)' "$out/test_deploy.log" | sed 's/^/  /' >>"$summary"
-grep -q '^skip: full PG/build E2E' "$out/test_deploy.log" && e2e=no
-say "  test_deploy checks: $(grep -c '^ok' "$out/test_deploy.log") ok, $(grep -c '^FAIL' "$out/test_deploy.log") FAIL"
-grep '^FAIL' "$out/test_deploy.log" | head -20 | sed 's/^/    /' >>"$summary"
+e2e_tree() { # e2e_tree <name> <commit> [<python edits file>]: a worktree for one E2E
+  local tree=$root/e2e-$1
+  git worktree add -q --detach "$tree" "$2" || return 1
+  if [ -n "${3-}" ]; then
+    (cd "$tree" && python3 -I - "$3" <<'PY' && git add -A && git -c user.name=t -c user.email=t@localhost commit -q -m "mutant $1"
+import json, sys
+for path, old, new in json.loads(open(sys.argv[1]).read()):
+    text = open(path).read()
+    if text.count(old) != 1:
+        sys.exit(f"{path}: target found {text.count(old)} times")
+    open(path, "w").write(text.replace(old, new))
+PY
+    ) >"$out/e2e-$1.apply" 2>&1 || return 1
+  fi
+  (cd "$tree/web" && pnpm install --frozen-lockfile) >"$out/e2e-$1.pnpm.log" 2>&1 || return 1
+  printf '%s' "$tree"
+}
+e2e_run() { # e2e_run <name> <tree>: the E2E in the background, its status in out/e2e-<name>.rc
+  local tmp
+  tmp=$(mktemp -d "$TMPDIR/e2e-$1.XXXXXX")
+  (cd "$2" && TMPDIR=$tmp SPAWN_DEPLOY_TEST_URL_FILE=$urlfile timeout 28800 bash deploy/test-deploy.sh \
+    >"$out/e2e-$1.log" 2>&1; echo $? >"$out/e2e-$1.rc") &
+}
+e2e_fails() { grep '^FAIL' "$out/e2e-$1.log" 2>/dev/null | sed 's/ ([0-9]* s in all)$//' | sort -u; }
+if [ "$e2e" = yes ]; then
+  e2e_start=$SECONDS
+  m=deploy/deploy.sh
+  edits_d6a=$out/e2e-d6-no-hold.json
+  printf '%s' '[["'$m'","\n  hold_landings\n","\n  true\n"],["'$m'","\nhold_landings\n","\ntrue\n"]]' >"$edits_d6a"
+  edits_d6b=$out/e2e-d6-stop-drains.json
+  printf '%s' '[["'$m'","  systemctl --user kill --kill-whom=main --signal=SIGKILL spawn-integrate 2>/dev/null || true\n",""]]' >"$edits_d6b"
+  for spec in "head HEAD" "main origin/main" "d6-no-hold HEAD $edits_d6a" "d6-stop-drains HEAD $edits_d6b"; do
+    # shellcheck disable=SC2086
+    set -- $spec
+    if tree=$(e2e_tree "$@"); then
+      e2e_run "$1" "$tree"
+    else
+      say "  e2e $1: setup failed ($(tail -1 "$out/e2e-$1.apply" "$out/e2e-$1.pnpm.log" 2>/dev/null | tail -1))"
+    fi
+  done
+  wait
+  say "STEP e2e (4 at once) secs=$((SECONDS - e2e_start))"
+  for name in head main d6-no-hold d6-stop-drains; do
+    say "  e2e $name: rc=$(cat "$out/e2e-$name.rc" 2>/dev/null || echo none) $(grep -c '^ok' "$out/e2e-$name.log" 2>/dev/null) ok, $(grep -c '^FAIL' "$out/e2e-$name.log" 2>/dev/null) FAIL; $(grep -E '^(skip|test-deploy:)' "$out/e2e-$name.log" 2>/dev/null | tr '\n' ' ')"
+  done
+  say "  FAIL on head and on main (pre-existing):"
+  comm -12 <(e2e_fails head) <(e2e_fails main) | sed 's/^/    /' >>"$summary"
+  say "  FAIL on head only:"
+  comm -23 <(e2e_fails head) <(e2e_fails main) | sed 's/^/    /' >>"$summary"
+  say "  FAIL on main only:"
+  comm -13 <(e2e_fails head) <(e2e_fails main) | sed 's/^/    /' >>"$summary"
+fi
 
 # ---- mutants: each fix undone must turn its test red -----------------------
-# mutant <name> <python edits file> <timeout s> <cargo test args or "deploy">
+# mutant <name> <python edits file> <timeout s> <cargo test args...>
 mutant() {
   local name=$1 edits=$2 limit=$3
   shift 3
@@ -199,21 +253,11 @@ PY
     return
   fi
   local rc
-  if [ "$1" = deploy ]; then
-    SPAWN_DEPLOY_TEST_URL_FILE=$urlfile timeout "$limit" bash deploy/test-deploy.sh >"$out/mutant.$name.log" 2>&1
-    rc=$?
-    # Killed only by a check that ran and failed (or the stop it would
-    # have drained hanging to the limit), never by a refusal to start.
-    if [ "$rc" != 124 ] && ! grep -q '^FAIL' "$out/mutant.$name.log"; then
-      say "MUTANT $name INCONCLUSIVE (rc=$rc, no check failed; $(tail -1 "$out/mutant.$name.log"))"
-      git checkout -q -- .
-      return
-    fi
-  else
-    timeout "$limit" cargo test --locked "$@" >"$out/mutant.$name.log" 2>&1
-    rc=$?
-  fi
-  if [ "$rc" = 0 ]; then
+  timeout "$limit" cargo test --locked "$@" >"$out/mutant.$name.log" 2>&1
+  rc=$?
+  if grep -q '^error: could not compile' "$out/mutant.$name.log"; then
+    say "MUTANT $name DOES NOT COMPILE (proves nothing)"
+  elif [ "$rc" = 0 ]; then
     say "MUTANT $name SURVIVED"
   else
     say "MUTANT $name killed (rc=$rc; $(failed_names "$out/mutant.$name.log" | head -3 | tr '\n' ' '))"
@@ -256,13 +300,19 @@ mutant m8-prepared-relay-kept "$(edits m8c '[["'$m'","            prepared.relay
   -p spawn-core relay_reload
 mutant m9-claim-errors-end-loop "$(edits m9 '[["crates/spawn-cli/src/commands/loops/leader.rs","matches!(self, Self::Unscoped)","true"]]')" 1500 \
   -p spawn-cli -- --test-threads=4 commands::loops::leader::
-if [ "$e2e" = yes ]; then
-  m=deploy/deploy.sh
-  mutant d6-no-hold "$(edits d6a '[["'$m'","\n  hold_landings\n","\n  true\n"],["'$m'","\nhold_landings\n","\ntrue\n"]]')" 2400 deploy
-  mutant d6-stop-drains "$(edits d6b '[["'$m'","  systemctl --user kill --kill-whom=main --signal=SIGKILL spawn-integrate 2>/dev/null || true\n",""]]')" 2400 deploy
-else
-  say "MUTANT d6-* not run (no deploy E2E)"
-fi
+# The D6 mutants ran as E2Es above: killed when the check that pins the
+# undone fix fails there and not on the head.
+d6_verdict() { # d6_verdict <name> <check text>
+  if [ "$e2e" != yes ]; then
+    say "MUTANT $1 not run (no deploy E2E)"
+  elif e2e_fails "$1" | grep -qF "FAIL $2" && ! e2e_fails head | grep -qF "FAIL $2"; then
+    say "MUTANT $1 killed (FAIL $2)"
+  else
+    say "MUTANT $1 SURVIVED or INCONCLUSIVE (rc=$(cat "$out/e2e-$1.rc" 2>/dev/null || echo none); no FAIL \"$2\" on it alone)"
+  fi
+}
+d6_verdict d6-no-hold "held landings before the drain"
+d6_verdict d6-stop-drains "the drain's bound was the whole wait: the unit's stop never drained again"
 say "tree_clean_after_mutants=$([ -z "$(git status --porcelain)" ] && echo yes || echo NO)"
 
 # ---- cleanup ---------------------------------------------------------------
@@ -280,7 +330,7 @@ unset PGPASSWORD SPAWN_TEST_DATABASE_URL pw
 cd / || exit 2
 python3 -I -c 'import shutil, sys
 for p in sys.argv[1:]:
-    shutil.rmtree(p, ignore_errors=True)' "$repo" "$root/base" "$root/target" "$root/target-base" "$pgdata" "$sock" "$TMPDIR"
+    shutil.rmtree(p, ignore_errors=True)' "$repo" "$root/base" "$root/e2e-main" "$root/e2e-d6-no-hold" "$root/e2e-d6-stop-drains" "$root/target" "$root/target-base" "$pgdata" "$sock" "$TMPDIR"
 rm -f "$pwfile" "$urlfile"
 say "left_in_root: $(ls "$root" | tr '\n' ' ')"
 say "disk_after /data00=$(df_kib /data00)KiB /=$(df_kib /)KiB"
