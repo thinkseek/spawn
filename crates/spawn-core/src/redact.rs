@@ -330,20 +330,21 @@ enum Beyond {
 }
 
 /// What a lone marker takes of its own line, counted from the marker, and
-/// what the line holds past that ([`Beyond`]). Its tokens, split at spaces and
-/// tabs, go from the marker out while they are full rows ([`KEY_ROW`], padding
-/// included), and so does the key's short last row next to one: touching the
-/// `END`, or after the `BEGIN`'s full tokens. A token is bare base64
-/// ([`bare_base64`]): with a gutter or line number of its own, as in
-/// `42:Permissions`, it is other text. The first other token stays, with the
-/// rest of the line. So a short token alone beside a marker stays: prose
-/// shares that line more often than a key's last row does.
+/// what the line holds past that ([`Beyond`]). Its tokens, split at spaces,
+/// tabs and CRs (`paste` leaves a CRLF file's CRs between them), go from the
+/// marker out while they are full rows ([`KEY_ROW`], padding included), and
+/// so does the key's short last row next to one: touching the `END`, or after
+/// the `BEGIN`'s full tokens. A token is bare base64 ([`bare_base64`]): with a
+/// gutter or line number of its own, as in `42:Permissions`, it is other
+/// text. The first other token stays, with the rest of the line. So a short
+/// token alone beside a marker stays: prose shares that line more often than
+/// a key's last row does.
 fn beside_marker(line: &str, before_end: bool) -> (usize, Beyond) {
     let line = if before_end { unnumbered(line) } else { line };
     let pieces: Vec<&str> = if before_end {
-        line.rsplit([' ', '\t']).collect()
+        line.rsplit([' ', '\t', '\r']).collect()
     } else {
-        line.split([' ', '\t']).collect()
+        line.split([' ', '\t', '\r']).collect()
     };
     // Each token's length as a key row, and how far from the marker it ends.
     let mut tokens = Vec::new();
@@ -1739,6 +1740,16 @@ mod tests {
             (
                 format!("{begin} # mine\n{full}\nQQ==\nnext line"),
                 format!("{r} # mine\n{r}\nnext line"),
+            ),
+            // A key file with CRLF line ends, its rows joined by `paste`: a CR
+            // splits the tokens like a space, before an END and after a BEGIN.
+            (
+                format!("out:\r\n{full}\r {last}\r {end}\r\n"),
+                format!("out:\r\n{r}\r\n"),
+            ),
+            (
+                format!("{begin}\r {full}\r {next}\r\nnext line\r\n"),
+                format!("{r}\r\nnext line\r\n"),
             ),
         ] {
             assert_eq!(redact(&text), stored);
