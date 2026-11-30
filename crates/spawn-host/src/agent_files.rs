@@ -320,13 +320,9 @@ fn unnamed_file(_parent: &HeldDirectory) -> Result<OwnedFd, Errno> {
 /// Write `bytes` as the regular file `relative` under `top`, replacing what
 /// is there (a regular file or a symlink, never followed: the entry is
 /// unlinked first), its missing parents made the way [`create_new`] makes
-/// them, and the file created exclusively.
-/// Replace `relative` atomically through a held parent directory descriptor.
-pub(crate) fn replace_with(
-    top: &Path,
-    relative: &TreePath,
-    bytes: &[u8],
-) -> Result<(), AgentFileError> {
+/// them, and the file created exclusively, through a held parent directory
+/// descriptor.
+pub fn replace_with(top: &Path, relative: &TreePath, bytes: &[u8]) -> Result<(), AgentFileError> {
     use std::io::Write;
     checked(relative)?;
     let parent = HeldDirectory::parent_of(top, relative).map_err(AgentFileError::NotRegular)?;

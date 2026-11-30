@@ -8,7 +8,11 @@ use spawn_host::tree_path::TreePath;
 use spawn_postgres::PostgresStore;
 
 use super::REPORT;
+use super::handoffs::collect_handoff;
+use super::mounts::Mounts;
 use super::rows::TaskRow;
+pub(super) use super::taken::delivery_mark;
+use super::taken::taken;
 use super::unfinished;
 use super::unfinished_note::refuse_unfinished;
 use super::work::Work;
@@ -16,10 +20,6 @@ use crate::dispatch::{Facts, Order};
 
 /// Where collected reports are kept, relative to the workspace.
 const KEPT_REPORTS: &str = ".spawn/reports";
-
-/// Where delivery leaves one empty file per delivery it sends, named by the
-/// delivery's key, relative to the workspace ([`mark_delivery`]).
-const DELIVERY_MARKS: &str = ".spawn/deliveries";
 
 /// Move a collected report to `.spawn/reports/task-<id>.md` under the
 /// workspace, or delete it if it cannot be moved, so the next task starts
@@ -34,12 +34,8 @@ pub(super) fn put_aside(workspace: &Path, task: i64) {
     }
 }
 
-/// The mark of the delivery `key`, relative to the workspace.
-pub(super) fn delivery_mark(key: &str) -> TreePath {
-    TreePath::from(format!("{DELIVERY_MARKS}/{key}").as_str())
-}
-
-/// Mark in the worker's workspace under `root` that `order`, which carries
+/// Mark in the worker's workspace, where `mounts` finds it mounted, that
+/// `order`, which carries
 /// a task, is about to be sent: an empty file named by the delivery's key
 /// (a retry's too), written once (a delivery planned or tried again keeps
 /// its first mark). Its
@@ -49,9 +45,11 @@ pub(super) fn delivery_mark(key: &str) -> TreePath {
 ///
 /// A worker with no workspace yet gets no mark: the start or resume that
 /// delivers the task mounts a fresh one, with no report in it.
-pub(crate) fn mark_delivery(root: &Path, order: &Order) -> Result<(), String> {
-    let workspace = root.join(&order.agent_id);
-    if order.task.is_none() || !workspace.is_dir() {
+pub(crate) fn mark_delivery(mounts: &Mounts, order: &Order) -> Result<(), String> {
+    let Some(workspace) = mounts.dir(&order.agent_id) else {
+        return Ok(());
+    };
+    if order.task.is_none() {
         return Ok(());
     }
     // Made inside the workspace only: no directory or mark is followed
@@ -193,6 +191,11 @@ pub(super) fn report_due<'a>(task: &TaskRow, rows: &'a [Facts]) -> Option<&'a Fa
         .filter(|facts| facts.report_due())
 }
 
+/// A contracted task's report is its handoff (`.spawn/handoff.json`),
+/// sealed, checked and recorded ([`collect_handoff`]); its prose report is
+/// never taken, so every change of a contracted task is checked against
+/// its contract before any gate.
+///
 /// A report with a mark of a draft ([`unfinished::markers`]) is not taken
 /// ([`refuse_unfinished`]). `now_ms` is this host's clock, for the wait
 /// before a note refused untyped goes again.
@@ -200,7 +203,7 @@ pub(crate) fn collect_reports(
     store: &PostgresStore,
     work: &Work,
     rows: &[Facts],
-    root: &Path,
+    mounts: &Mounts,
     now_ms: i64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -212,9 +215,32 @@ pub(crate) fn collect_reports(
         let Some(facts) = report_due(task, rows) else {
             continue;
         };
-        let workspace = root.join(&task.agent_id);
+        // Where its worker's workspace is mounted, under the root or in L1;
+        // a worker mounted nowhere has nothing to collect.
+        let Some(workspace) = mounts.dir(&task.agent_id) else {
+            continue;
+        };
         let key = task.delivery_key();
-        match inspect_report(&workspace, &key) {
+        let inspected = inspect_report(&workspace, &key);
+        if task.contract.is_some() {
+            let prose = match &inspected {
+                InspectedReport::Collectible(text) | InspectedReport::Draft { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            };
+            lines.extend(collect_handoff(
+                store,
+                task,
+                facts,
+                mounts,
+                prose,
+                &work.waits,
+                now_ms,
+            ));
+            continue;
+        }
+        match inspected {
             InspectedReport::Absent
             | InspectedReport::Unreadable
             | InspectedReport::OlderThanDelivery
@@ -232,29 +258,8 @@ pub(crate) fn collect_reports(
                 match store.task_reported_with(task.id, report.trim(), facts.checkpoint.as_deref())
                 {
                     Ok(true) => {
-                        let default_repo = crate::config::env_value("SPAWN_GIT_REPO")
-                            .map(std::path::PathBuf::from);
-                        match crate::sources::persist_task_worker_commits(
-                            store,
-                            default_repo.as_deref(),
-                            root,
-                            &task.agent_id,
-                            task.id,
-                            "head",
-                        ) {
-                            Ok(Some(sha)) => lines.push(format!(
-                                "deliver: task #{} preserved worker HEAD {sha} in {}",
-                                task.id,
-                                spawn_host::workspace_rules::task_head_ref(task.id, "head")
-                            )),
-                            Ok(None) => {}
-                            Err(error) => lines.push(format!(
-                                "deliver: task #{} worker HEAD preserve: {error}",
-                                task.id
-                            )),
-                        }
+                        taken(store, mounts.root(), task, &key, &mut lines);
                         put_aside(&workspace, task.id);
-                        let _ = spawn_host::agent_files::remove(&workspace, &delivery_mark(&key));
                         lines.push(format!("deliver: task #{} reported", task.id));
                     }
                     Ok(false) => {}

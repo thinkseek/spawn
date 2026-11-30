@@ -1,0 +1,129 @@
+//! The commands of the shared context plane (`spawn_core::coord`): a
+//! task's contract (`spawn task assign --contract-file`, `spawn task
+//! contract`), a decision (`spawn decide`) and any record by its digest
+//! (`spawn context show`).
+//!
+//! The log is the truth: every record is written through its SQL function,
+//! which keeps it inline. The `context` namespace of the D6 store
+//! ([`cas`]) is how workers and nodes read a record by digest without the
+//! database; an open task's records are pinned there, and a record that was
+//! evicted is rebuilt from the log ([`show`]). Nothing here reads or writes
+//! the D6 `tree` or `blob` namespaces.
+
+pub(crate) mod cas;
+mod contracted;
+mod decide;
+mod input;
+pub(crate) mod protected;
+mod revision;
+mod show;
+
+#[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
+mod tests;
+
+use serde_json::json;
+use spawn_core::coord::Invariant;
+
+pub(crate) use contracted::assign_contracted;
+pub(crate) use revision::ContractFile;
+
+/// `spawn decide`'s usage.
+pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]
+      (records a decision of the supervisor or the owner, decision.recorded: at most 2 KiB of
+       text, about a mission or a task that exists, or the fleet; --supersedes names a recorded
+       decision still in force, which it replaces. Its canonical spawn-context-v1 bytes go into
+       the D6 store's context namespace (--cas-dir: that store, else SPAWN_D6_CAS_DIR or
+       <SPAWN_WORKSPACE_ROOT>/.d6/cas). The same decision again is the record already made.
+       Prints {digest, event})";
+
+/// `spawn context`'s usage.
+pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--cas-dir <dir>]
+      (prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1 bytes: from
+       the D6 store's context namespace, or, when it is not there, rebuilt from the log (a
+       contract, a decision or a sealed handoff) and written back. The bytes are checked
+       against the digest before they are printed; a digest nothing holds is an error)";
+
+/// `spawn context ...`
+pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
+    match rest.split_first() {
+        Some((verb, tail)) if verb == "show" => show::show(tail),
+        _ => Err(CONTEXT_USAGE.to_string()),
+    }
+}
+
+/// `spawn decide ...`
+pub(crate) fn decide_command(rest: &[String]) -> Result<i32, String> {
+    decide::command(rest)
+}
+
+/// `spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]`:
+/// the task's latest contract, written back into the context store and
+/// pinned for the task; with `--contract-file`, its next revision written
+/// first (its source and base kept unless the file names its own, its
+/// context bundle folded again).
+pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
+    let Some((word, tail)) = rest.split_first() else {
+        return Err(
+            "usage: spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]".into(),
+        );
+    };
+    let task: i64 = word
+        .parse()
+        .ok()
+        .filter(|task| *task > 0)
+        .ok_or_else(|| format!("spawn task contract: <id> is a task id, not {word}"))?;
+    let flags = crate::Flags::parse(tail)?;
+    let file = ContractFile::from_flags(&flags)?;
+    let store = crate::open_store()?;
+    let cas = contracted::open_cas(&flags)?;
+    let held = store
+        .task_contract_held(task)
+        .map_err(|error| error.to_string())?;
+    let answer = match (file, held) {
+        (Some(file), held) => {
+            let (mission, revision, prior) = if let Some(held) = &held {
+                (
+                    held.contract.mission,
+                    held.revision
+                        .checked_add(1)
+                        .ok_or("no revision follows the last")?,
+                    Some(&held.contract),
+                )
+            } else {
+                let mission = store
+                    .task_mission(task)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("no task {task}"))?;
+                (mission, 1, None)
+            };
+            let plan = revision::plan(&store, mission, &file, prior)?;
+            let written = contracted::write_revision(&store, &cas, task, revision, &file, &plan)
+                .map_err(revision::Refusal::message)?;
+            json!({ "task": task, "contract": written.view() })
+        }
+        (None, Some(held)) => {
+            let mut pinned = vec![cas.put(&held.contract)?, held.contract.context.bundle];
+            pinned.extend(held.contract.invariants.iter().filter_map(
+                |invariant| match invariant {
+                    Invariant::ProtectedPathsUntouched { list } => Some(*list),
+                    _ => None,
+                },
+            ));
+            cas.pin_task(task, &pinned)?;
+            json!({
+                "task": task,
+                "revision": held.revision,
+                "digest": held.digest.to_string(),
+                "contract": held.contract,
+            })
+        }
+        (None, None) => return Err(format!("task {task} has no contract")),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&answer).unwrap_or_default()
+    );
+    Ok(0)
+}

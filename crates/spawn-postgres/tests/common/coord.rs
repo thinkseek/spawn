@@ -4,8 +4,9 @@
 
 use postgres::Client;
 use spawn_core::coord::{
-    Canonical, FileLockLease, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
+    Canonical, FileLockLease, HandoffPacket, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
 };
+use spawn_postgres::PostgresStore;
 
 const CONTRACT: &[u8] = include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 
@@ -46,6 +47,26 @@ pub fn contract(
     contract.source = Text::new(source).expect("a source");
     contract.leases = leases.iter().cloned().collect();
     contract
+}
+
+/// The golden packet, rebound: task `task`'s handoff sealed under `under`.
+pub fn sealed(task: i64, under: &TaskContract) -> HandoffPacket {
+    let mut packet = HandoffPacket::decode(PACKET).expect("the golden packet");
+    packet.task = task;
+    packet.contract = under.digest().expect("a digest");
+    packet
+}
+
+/// Report the delivered `task` as its worker's turn would: a handoff
+/// sealed under its latest contract, or prose when it has none (a task
+/// with a contract is never reported by prose). Whether it was taken.
+pub fn report(store: &PostgresStore, task: i64) -> bool {
+    match store.task_contract_held(task).expect("its contract") {
+        Some(held) => store
+            .task_reported_handoff(&sealed(task, &held.contract))
+            .expect("a sealed report"),
+        None => store.task_reported(task, "done").expect("a report"),
+    }
 }
 
 /// `record`'s canonical text, as the SQL writers take it.

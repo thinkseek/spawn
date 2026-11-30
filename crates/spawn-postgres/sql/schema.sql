@@ -2402,6 +2402,11 @@ alter table mission_tasks add column if not exists first_preset_id text;
 alter table mission_tasks add column if not exists quality_rejections integer not null default 0;
 alter table mission_tasks add column if not exists engine text;
 alter table mission_tasks add column if not exists model_label text;
+-- The contract digest the task's latest report was sealed under (its
+-- handoff's `contract`, `task.reported`); null for a prose report. A
+-- gated read compares it with the latest contract: a candidate is judged
+-- only under the contract it passed.
+alter table mission_tasks add column if not exists report_contract text;
 -- A record's id as the fold reads it: PostgreSQL's own bigint cast
 -- (`(record ->> 'id')::bigint`), so every spelling it takes ("0001", " +1 ",
 -- "1_000", "0x3e9", 19 digits) is the same id here; null, never an error,
@@ -3923,6 +3928,7 @@ begin
          where gate_room_task = v_id;
     when 'task.reported' then
         update mission_tasks set state = 'reported', report = p_record ->> 'report',
+                                 report_contract = p_record -> 'handoff' ->> 'contract',
                                  updated_at_ms = p_at
          where id = v_id;
     when 'task.reviewed' then
@@ -4710,7 +4716,9 @@ end $$;
 -- its canonical text (spawn_coord_canonical_handoff), and the digest is of
 -- that text; it is of this task, its summary is the report and its commit
 -- the report's. Anything else is refused with 22023 and moves nothing. A
--- report without them is recorded as it always was.
+-- report without them is recorded as it always was, for a task with no
+-- contract only: under the mission's lock, a task with a contract takes a
+-- handoff sealed under its latest revision, and prose is refused (22023).
 drop function if exists spawn_task_reported(bigint, text, text);
 create or replace function spawn_task_reported(p_task bigint, p_report text, p_commit text,
                                                p_handoff jsonb default null,
@@ -4719,6 +4727,7 @@ returns boolean language plpgsql security definer as $$
 declare
     v_lock_mission bigint;
     v_canonical text;
+    v_latest text;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -4737,12 +4746,29 @@ begin
         raise exception 'the handoff is not task %''s report: its task, summary and commit are the report''s, its digest a sha256',
             p_task using errcode = '22023';
     end if;
+    -- Compare and record, under the mission's lock that every contract
+    -- revision takes too: a task with a contract is reported by a handoff
+    -- sealed under its latest revision only, never by prose, however
+    -- recently the contract came (a first contract attached after the
+    -- writer read the task included).
+    select c.digest into v_latest
+      from coord_contracts c where c.task = p_task order by c.revision desc limit 1;
+    if p_handoff is null and v_latest is not null then
+        raise exception 'task % has contract %: its report is a handoff sealed under it, never prose',
+            p_task, v_latest using errcode = '22023';
+    end if;
     if p_handoff is not null then
         v_canonical := spawn_coord_canonical_handoff(p_handoff);
         if substr(v_canonical, length(E'spawn-context-v1\n') + 1)::jsonb <> p_handoff
            or p_handoff_digest <> 'sha256:' || encode(sha256(convert_to(v_canonical, 'UTF8')), 'hex') then
             raise exception 'the handoff of task % is not the sealed packet its digest % names',
                 p_task, p_handoff_digest using errcode = '22023';
+        end if;
+        -- A handoff sealed under a contract the task has since revised is
+        -- not taken.
+        if v_latest is not null and p_handoff ->> 'contract' is distinct from v_latest then
+            raise exception 'the handoff of task % was sealed under contract %, not its latest %',
+                p_task, p_handoff ->> 'contract', v_latest using errcode = '22023';
         end if;
     end if;
     -- A report of work the closure rule dropped is not taken.
@@ -5294,6 +5320,28 @@ revoke execute on function spawn_coord_refuse(text, text), spawn_coord_fields(js
     spawn_coord_outcome(jsonb), spawn_coord_fact(jsonb), spawn_coord_artifact(jsonb),
     spawn_coord_canonical_handoff(jsonb) from public;
 
+-- The repository task `p_task`'s worker mounts, by the workspace router's
+-- rule (`AGENT_SOURCE`): the first source of the mission behind its
+-- agent's first task, unless the agent ran before that task; `default`
+-- otherwise (the default repository, or a mission with no source). A
+-- source is an absolute path or a URL, never `default`; the two
+-- repositories `default` stands for share one lease namespace, which only
+-- ever adds collisions. A contract's source must be this: its leases are
+-- taken where its worker works.
+create or replace function spawn_coord_task_repo(p_task bigint) returns text
+language sql stable as $$
+    select coalesce((select m.sources ->> 0
+                       from mission_tasks k join mission_missions m on m.id = k.mission_id
+                      where k.agent_id = t.agent_id
+                        and not exists (select 1 from spawn_events e
+                                         where e.agent_id = t.agent_id
+                                           and e.event_name = 'execution.started'
+                                           and e.recorded_at_ms < k.created_at_ms)
+                      order by k.id limit 1), 'default')
+      from mission_tasks t where t.id = p_task
+$$;
+revoke execute on function spawn_coord_task_repo(bigint) from public;
+
 -- Record a task's contract (`task.contracted`). `p_contract` is the
 -- contract's canonical spawn-context-v1 text, byte for byte
 -- (spawn_coord_canonical_contract; anything else is refused with 22023
@@ -5306,7 +5354,11 @@ revoke execute on function spawn_coord_refuse(text, text), spawn_coord_fields(js
 -- task a continuation takes over from, spawn_coord_handover_predecessor,
 -- holds nothing against it). The same revision again with the same bytes
 -- is the record already made (key `contract-<task>-<revision>`); with
--- other bytes it is refused.
+-- other bytes it is refused. Its source must be the repository its
+-- task's worker mounts (spawn_coord_task_repo), refused with 22023
+-- otherwise; and it is written only while the task is assigned, delivered
+-- or sent back (revise): a reported task, or one its gate judges or lands,
+-- keeps the contract its report passed (22023).
 create or replace function spawn_task_contract(p_contract text)
 returns bigint language plpgsql security definer as $$
 declare
@@ -5321,6 +5373,8 @@ declare
     v_next integer;
     v_predecessor bigint;
     v_holders text;
+    v_repo text;
+    v_state text;
 begin
     perform spawn_lock_migrate_shared();
     if spawn_mission_caller() is null then
@@ -5355,10 +5409,23 @@ begin
     if not spawn_coord_task_open(v_task) then
         raise exception 'task % is closed: it takes no contract', v_task using errcode = '22023';
     end if;
+    -- A report waits for its gate under the contract it was sealed under
+    -- (or under none, for prose): the contract changes only while the task
+    -- is worked on, so a candidate is never judged under another one.
+    select k.state into v_state from mission_tasks k where k.id = v_task;
+    if v_state not in ('assigned', 'delivered', 'revise') then
+        raise exception 'task % is %: its contract changes only while it is assigned, delivered or sent back (revise); send it back first',
+            v_task, v_state using errcode = '22023';
+    end if;
     v_next := coalesce((select max(c.revision) from coord_contracts c where c.task = v_task), 0) + 1;
     if v_revision <> v_next then
         raise exception 'task % takes contract revision %, not %', v_task, v_next, v_revision
             using errcode = '22023';
+    end if;
+    v_repo := spawn_coord_task_repo(v_task);
+    if v_source is distinct from v_repo then
+        raise exception 'task %''s worker mounts %, so its contract''s source is that, not %',
+            v_task, v_repo, v_source using errcode = '22023';
     end if;
     v_predecessor := spawn_coord_handover_predecessor(v_task);
     select array_to_string(array_agg(distinct h.task order by h.task), ', ') into v_holders
@@ -6338,7 +6405,11 @@ $$;
 -- in one pool; the taker idle (no open task of its own, no cancel notice
 -- not yet told); the task in its worker's queue, never the one delivery
 -- gives its worker now. Then one `task.stolen`, folded onto the task's
--- session and agent. Returns {task, from_session, to_session, agent_id}.
+-- session and agent; a contracted task moves only to a taker that mounts
+-- the repository its contract and leases are on (spawn_coord_task_repo,
+-- read after the fold, with the taker as its worker), or the move is
+-- refused with 22023 and undone. Returns {task, from_session, to_session,
+-- agent_id}.
 create or replace function spawn_task_steal(p_task bigint, p_to text, p_by text,
                                             p_reason text default null)
 returns jsonb language plpgsql security definer as $$
@@ -6349,6 +6420,8 @@ declare
     v_worker mission_residents;
     v_taker mission_residents;
     v_open record;
+    v_source text;
+    v_repo text;
 begin
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957402, 0);
@@ -6445,6 +6518,15 @@ begin
         'to_session', v_taker.session_id, 'to_agent', v_taker.agent_id,
         'pool', v_taker.pool, 'by', p_by, 'reason', nullif(trim(coalesce(p_reason, '')), ''),
         'queued_since_ms', v_task.created_at_ms));
+    -- A contracted task's leases are booked on its contract's source, the
+    -- repository its worker mounts: the taker must mount that one too.
+    select c.source into v_source
+      from coord_contracts c where c.task = p_task order by c.revision desc limit 1;
+    v_repo := spawn_coord_task_repo(p_task);
+    if v_source is not null and v_source is distinct from v_repo then
+        raise exception 'task % cannot go to % (it mounts %; the task''s contract and leases are on %)',
+            p_task, p_to, v_repo, v_source using errcode = '22023';
+    end if;
     return jsonb_build_object('task', p_task, 'from_session', v_task.session_id,
                               'to_session', v_taker.session_id, 'agent_id', v_taker.agent_id);
 end $$;

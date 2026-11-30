@@ -142,19 +142,51 @@
 //! retries are spent is re-issued or was escalated as delivery failed, and
 //! gets no stall.
 //!
+//! **A contracted task** (one with a `task.contracted` record,
+//! `spawn task assign --contract-file`) is delivered, at a start, a resume
+//! or typed in, by a text of at most 2 KiB in all that names its contract
+//! ([`stub`]) instead of the mission text and the brief. Right before that
+//! text is sent, its contract and the records it names are written into
+//! `.spawn/context/` of its worker's workspace, where it is mounted (under
+//! the root, or in D6's L1 tier, [`mounts`]), or the delivery waits
+//! ([`before_send`]); a workspace a start or a resume mounts gets them
+//! from the Bridge's start hook, before its engine is launched, for the
+//! contract its prompt was rendered under ([`start_hook`]), and every pass
+//! writes them again for the one task each worker holds
+//! ([`context_files`]). Its records
+//! are unpinned from the context store once it closes. Its worker hands
+//! off in `.spawn/handoff.json`: the draft is sealed against the turn's
+//! checkpoint ([`seal`], over the D6 tree, [`seal_d6`]), its touched paths
+//! are checked against the contract's protected paths, registry and
+//! leases before any gate runs ([`invariants`]), and it is recorded as the
+//! task's report, or its worker told why not ([`handoffs`]). Its prose
+//! report is never taken in its place.
+//!
 //! [`orders`](orders()) is pure; [`collect_reports`] is the one step with side effects
 //! (the report file and the task row).
 
 mod attempts;
+mod before_send;
+mod binding;
 mod cancel;
+mod context_files;
 mod engines;
+mod handoffs;
+mod invariants;
+mod lines;
+mod mounts;
 mod news;
 mod orders;
 mod pause;
 mod prompts;
 mod reports;
 mod rows;
+mod seal;
+mod seal_d6;
+mod start_hook;
 mod status;
+mod stub;
+mod taken;
 mod unfinished;
 mod unfinished_note;
 mod waits;
@@ -164,13 +196,18 @@ mod work;
 mod tests;
 
 pub(crate) use attempts::{delivered, delivery_of, delivery_spent, reissues};
+pub(crate) use before_send::{prepare, text_len};
+pub(crate) use binding::under_held_contract;
 pub(crate) use cancel::{Cancelled, notice_task};
+pub(crate) use context_files::{context_store, materialize_contexts};
 pub(crate) use engines::{EngineReady, Engines};
+pub(crate) use mounts::{Mount, Mounts};
 pub(crate) use news::news_items;
 pub(crate) use orders::{next_due, next_up, orders};
 pub(crate) use prompts::{one_line, resident_role, task_prompt};
 pub(crate) use reports::{collect_reports, mark_delivery, report_status};
 pub(crate) use rows::{Reissue, Resident, TaskRow};
+pub(crate) use start_hook::context_start_hook;
 pub(crate) use status::delivery_status;
 pub(crate) use waits::{
     DELIVERY_RETRIES, NOT_READY_WARN_THRESHOLD, NotReadyStreak, Waits, env_not_ready_ms,

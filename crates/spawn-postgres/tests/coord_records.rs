@@ -21,7 +21,7 @@ mod common;
 use common::coord::{PACKET, contract, lease, refusal, text};
 use common::{admin, store};
 
-const SOURCE: &str = "spawn";
+const SOURCE: &str = "/tmp/spawn-coord-repo";
 
 fn mission(store: &PostgresStore) -> i64 {
     store
@@ -88,14 +88,9 @@ fn drive(store: &PostgresStore) -> i64 {
         ))
         .expect("closed, revision 1");
     store.task_cancel(closed).expect("cancel");
+    let sealed_under = contract(sealed, m, SOURCE, 1, &[lease("docs/registry.json", Shared)]);
     store
-        .task_contract(&contract(
-            sealed,
-            m,
-            SOURCE,
-            1,
-            &[lease("docs/registry.json", Shared)],
-        ))
+        .task_contract(&sealed_under)
         .expect("sealed, revision 1");
     let first = decision(
         Subject::Mission { id: m },
@@ -113,11 +108,10 @@ fn drive(store: &PostgresStore) -> i64 {
         .decision_record(&decision(Subject::Fleet, "One host.", Supersedes::Nothing))
         .expect("a fleet decision");
     store.task_delivered(sealed, 1).expect("deliver");
-    assert!(
-        store
-            .task_reported_handoff(&packet(sealed))
-            .expect("report")
-    );
+    // Sealed under its latest contract, as `spawn_task_reported` requires.
+    let mut handoff = packet(sealed);
+    handoff.contract = sealed_under.digest().expect("a digest");
+    assert!(store.task_reported_handoff(&handoff).expect("report"));
     m
 }
 

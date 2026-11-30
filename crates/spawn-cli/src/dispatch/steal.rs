@@ -225,6 +225,7 @@ mod tests {
             preset_id: None,
             preset_engine: None,
             preset_model_label: None,
+            contract: None,
         }
     }
 

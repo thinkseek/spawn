@@ -350,7 +350,9 @@ impl One<'_> {
 
     /// Submit one command as the recovery; the engine runs on under the disk
     /// floor, but no new execution starts there (the supervisor's own start
-    /// excepted: someone must be able to act).
+    /// excepted: someone must be able to act). A start or resume of a worker
+    /// holding a contracted task opens with its contract's binding and where
+    /// its context is ([`crate::deliver::under_held_contract`]).
     fn submit(&mut self, key: &str, action: CommandAction, note: &str) -> Result<(), String> {
         let starts = matches!(
             action,
@@ -366,6 +368,9 @@ impl One<'_> {
             ));
             return Ok(());
         }
+        // A worker holding a contracted task is revived under its contract
+        // as it is now: the start's hook holds the text to it.
+        let action = crate::deliver::under_held_contract(self.store, &self.row.session_id, action)?;
         let submission = spawn_core::command::Submission {
             agent_id: AgentId::new(&self.row.agent_id).map_err(|error| error.to_string())?,
             session_id: SessionId::new(&self.row.session_id).map_err(|error| error.to_string())?,
