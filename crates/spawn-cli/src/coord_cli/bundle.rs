@@ -184,7 +184,7 @@ impl Room {
 /// Every row `page(offset, limit)` gives, `size` at a time from the first,
 /// read only as far as they are taken: a page shorter than `size` is the
 /// last.
-fn pages<T>(
+pub(super) fn pages<T>(
     size: usize,
     mut page: impl FnMut(usize, usize) -> Result<Vec<T>, StoreError>,
 ) -> impl Iterator<Item = Result<T, String>> {
