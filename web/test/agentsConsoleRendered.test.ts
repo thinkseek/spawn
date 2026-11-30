@@ -2478,19 +2478,23 @@ test("a control plane with no terminals of its own lists every agent of the log,
     "agent_resident_rsi",
     "agent_worker_tests_599",
   ]);
-  // Each in the server's words, none of them "waiting" on the judge's word.
+  // Each in the server's words, none of them "waiting" on the judge's
+  // word: one of four labels, its reason and its next action on the row.
   const words = rows().map((row) => row.textContent);
-  assert.match(words[0], /空闲/);
-  assert.match(words[2], /失联/);
-  assert.match(words[3], /工作中/);
+  assert.match(words[0], /空闲它这一轮已结束，没有待办给它安排工作/);
+  assert.match(words[2], /离线近 2 分钟没有 Bridge 确认它的引擎在运行.*检查工厂循环/);
+  assert.match(words[3], /工作中.*看它在做什么/);
   assert.ok(words.every((text) => !/等待/.test(text)), words.join(" | "));
+  assert.ok(words.every((text) => !/没有它的终端/.test(text)), "no row repeats the host's terminals");
   assert.match(view.container.textContent, /另有 2 个已退出的智能体/);
   assert.match(view.container.textContent, /这台主机上没有终端/);
 
   await view.click(view.button("含已退出"));
   assert.deepEqual(listed(), fleet.map((agent) => agent.agent_id));
-  assert.match(rows()[4].textContent, /已停止/);
-  assert.match(rows()[5].textContent, /未启动/);
+  assert.match(rows()[4].textContent, /离线它被停止了查看它做过什么/);
+  assert.match(rows()[5].textContent, /离线它从未启动查看它做过什么/);
+  const labels = new Set(rows().map((row) => /^agent_[a-z0-9_]+(工作中|空闲|等你处理|离线)/.exec(row.textContent)?.[1]));
+  assert.ok(!labels.has(undefined), [...labels].join(", "));
   assert.doesNotMatch(view.container.textContent, /另有 \d+ 个已退出的智能体/);
 
   // An agent with no terminal here opens its Fleet page.
@@ -2507,7 +2511,8 @@ test("a failed discovery reads as a failure with its reason and age, never as a 
   const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
   const text = view.container.textContent;
   assert.match(text, /这台主机的终端服务没有响应 · 还没有读到过/);
-  assert.doesNotMatch(text, /没有终端/, "no empty host");
+  assert.doesNotMatch(text, /没有终端|没有它的终端/, "no empty host, on no row either");
+  assert.match(text, /读不到这台主机的终端点左侧的智能体打开它的详情/, "the pane says the same");
   assert.doesNotMatch(text, /connection refused/, "never the server's words");
   await view.unmount();
 });
@@ -2550,5 +2555,32 @@ test("with 含已退出 on, a session's earlier terminal is listed beside the on
   );
   assert.match(terminals.textContent, /earlier-t1/);
   assert.doesNotMatch(terminals.textContent, /current-t9/, "the live one is the row's");
+  await view.unmount();
+});
+
+test("a refused discovery (401, 403) reads as a failure in plain words, never the server's", async () => {
+  // PR #353 review round 2: a rendered 403 showed the server's raw text.
+  for (const status of [401, 403]) {
+    const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+    const host = terminalHost([]);
+    host.discoveryFails = status;
+    const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+    const text = view.container.textContent;
+    assert.match(text, /无权查看这台主机的终端 · 还没有读到过/, `${status}`);
+    assert.doesNotMatch(text, /herdr-core|connection refused|unauthorized|forbidden/i, `${status}: never the server's words`);
+    assert.doesNotMatch(text, /没有终端|没有它的终端/, `${status}: no empty host`);
+    await view.unmount();
+  }
+});
+
+test("the Agents header counts nothing: no badge mixing the log's agents with this host's terminals", async () => {
+  // PR #353 review round 2: one number of two different lists.
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const view = await mountConsole(terminalHost(["t1", "t2"]), null, {
+    fleet: { agents: fleet, error: null, checkedAt: Date.now() },
+  });
+  const header = view.container.find("the page title", (element) => element.nodeName === "H1");
+  assert.equal(header.textContent, "Agents");
+  assert.doesNotMatch(header.parentNode?.textContent ?? "", /\d/, "no count beside the title");
   await view.unmount();
 });

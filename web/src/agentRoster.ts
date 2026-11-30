@@ -103,6 +103,32 @@ export function terminalsReadState(discovery: AgentDiscoveryState, locale: Local
   }
 }
 
+/** What the terminal pane says while no terminal is picked, by how this
+ * host's terminal list stands: still reading or with terminals, pick one;
+ * read and empty, none here; failed, not known here. Either way an agent
+ * of the list opens its details. */
+export function noTerminalPicked(
+  terminalsRead: ReadState,
+  hasTerminals: boolean,
+  locale: Locale,
+): { title: string; hint: string } {
+  const details = tr(
+    locale,
+    "点左侧的智能体打开它的详情；屏幕和输入只在运行它的主机上可用。",
+    "Open an agent on the left for its details; its screen and input are only on the host that runs it.",
+  );
+  if (terminalsRead.kind === "failed") {
+    return { title: tr(locale, "读不到这台主机的终端", "This host's terminals are unknown"), hint: details };
+  }
+  if (terminalsRead.kind === "read" && !hasTerminals) {
+    return { title: tr(locale, "这台主机上没有终端", "No terminals on this host"), hint: details };
+  }
+  return {
+    title: tr(locale, "选择一个终端", "Pick a terminal"),
+    hint: tr(locale, "从左侧列表选择终端，查看实时屏幕并向它发送指令。", "Pick a terminal on the left to watch its screen and send it messages."),
+  };
+}
+
 /** The list of `fleet` (`/api/fleet`'s agents, null until read) and this
  * host's `terminals`, with ended agents when `includeExited`, narrowed by
  * `query` (part of a session or agent id, any case). */
