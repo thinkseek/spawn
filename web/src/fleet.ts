@@ -132,9 +132,11 @@ export interface FleetAgent extends Labels {
    * what every label reads, never the judge's `state`. Null only from a
    * server that sends none. */
   status: AgentStatus | null;
-  /** Its delivered task, the one a restart or reassign would move; null
-   * when it holds none. */
-  delivered_task: number | null;
+  /** Its delivered task, the one a restart or reassign would move, and
+   * whether the store lets it be reassigned (`spawn_task_may_reassign`: a
+   * gated mission closed `done` keeps it, restart only); null when it
+   * holds none. */
+  delivered_task: DeliveredTask | null;
   last_event_at_ms?: number | null;
   silence_ms?: number | null;
   liveness_state?: AgentLivenessState | null;
@@ -394,6 +396,15 @@ function normalizeAgentLivenessState(value: unknown): AgentLivenessState | null 
     : null;
 }
 
+/** An agent's delivered task as the board names it (`{id, may_reassign}`). */
+export type DeliveredTask = { id: number; may_reassign: boolean };
+
+function normalizeDeliveredTask(value: unknown): DeliveredTask | null {
+  const raw = object(value);
+  const id = optionalNumber(raw.id);
+  return id === null ? null : { id, may_reassign: raw.may_reassign === true };
+}
+
 function normalizeAgent(value: unknown): FleetAgent | null {
   const raw = object(value);
   const sessionId = text(raw.session_id);
@@ -434,7 +445,7 @@ function normalizeAgent(value: unknown): FleetAgent | null {
     },
     judgement,
     status: normalizeAgentStatus(raw.status),
-    delivered_task: optionalNumber(raw.delivered_task),
+    delivered_task: normalizeDeliveredTask(raw.delivered_task),
     last_event_at_ms:
       optionalNumber(raw.last_event_at_ms) ??
       activityLastEventAtMs ??

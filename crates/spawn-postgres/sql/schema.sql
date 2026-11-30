@@ -511,15 +511,21 @@ create table if not exists spawn_shard_topology (
 );
 
 -- Live worker partition slot registrations verified against PG session
--- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`).
+-- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`). `checked_ms`: when
+-- the worker last finished a pass over its engines (`Bridge::poll`), null
+-- from its registration until its first: the fleet's `watched` reads it
+-- (spawn-postgres `fleet::BRIDGE_WATCH`), never the lock alone, which a
+-- restarted Bridge holds before it has looked at any engine.
 create table if not exists spawn_bridge_shards (
     worker         text    primary key,
     shard_index    integer not null check (shard_index >= 0),
     shard_total    integer not null check (shard_total >= 1 and shard_total <= 65535),
     lock_key       integer not null,
     registered_ms  bigint  not null,
+    checked_ms     bigint,
     check (shard_index < shard_total)
 );
+alter table spawn_bridge_shards add column if not exists checked_ms bigint;
 
 -- A session's latest commands, finished or not: the fleet board's task.
 create index if not exists spawn_commands_session
@@ -916,7 +922,8 @@ begin
     set shard_index = excluded.shard_index,
         shard_total = excluded.shard_total,
         lock_key = excluded.lock_key,
-        registered_ms = excluded.registered_ms;
+        registered_ms = excluded.registered_ms,
+        checked_ms = null;
 end
 $$;
 
@@ -3506,6 +3513,21 @@ returns boolean language sql stable as $$
           join mission_missions m on m.id = k.mission_id
           left join mission_residents r on r.agent_id = k.agent_id
          where k.id = p_task), false)
+$$;
+
+-- Whether delivered task `p_task` may be reassigned: its mission is open or
+-- active and the closure rule lets it end (`spawn_task_reassign_as` refuses
+-- with 55000 otherwise). A gated mission closed `done` keeps its delivered
+-- task, which may be restarted and not reassigned. The fleet board offers
+-- the reassign by it (spawn-postgres `fleet::FLEET_BOARD`), so the reader
+-- runs it, as its definer: the one rule, read where it is offered and
+-- applied where it is taken.
+create or replace function spawn_task_may_reassign(p_task bigint)
+returns boolean language sql stable security definer as $$
+    select exists (select 1 from mission_tasks k
+                     join mission_missions m on m.id = k.mission_id
+                    where k.id = p_task and m.state in ('open', 'active'))
+       and spawn_task_may_move(p_task, 'cancelled')
 $$;
 
 -- The control stream (docs/fleet-architecture.md §10.1). Every change to a
@@ -6264,9 +6286,7 @@ begin
     if jsonb_typeof(p_attempts) is distinct from 'array' or jsonb_array_length(p_attempts) = 0 then
         raise exception 'the re-issue of task % names no attempts of its delivery', p_task;
     end if;
-    if not exists (select 1 from mission_missions
-                    where id = v_old.mission_id and state in ('open', 'active'))
-       or not spawn_task_may_move(p_task, 'cancelled') then
+    if not spawn_task_may_reassign(p_task) then
         raise exception 'task % may not be assigned again (its mission or worker is closed)',
             p_task;
     end if;
@@ -6380,9 +6400,7 @@ begin
         raise exception 'task % is %, not delivered: only a delivered task is reassigned',
             p_task, v_old.state using errcode = '55000';
     end if;
-    if not exists (select 1 from mission_missions
-                    where id = v_old.mission_id and state in ('open', 'active'))
-       or not spawn_task_may_move(p_task, 'cancelled') then
+    if not spawn_task_may_reassign(p_task) then
         raise exception 'task % may not be assigned again (its mission or worker is closed)',
             p_task using errcode = '55000';
     end if;
@@ -10952,6 +10970,17 @@ begin
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;
+end
+$$;
+
+-- The reassign's rule, offered on the fleet board: the reader runs it.
+do $$
+begin
+    execute format('alter function spawn_task_may_reassign(bigint) set search_path = %I, pg_temp',
+                   current_schema());
+    execute 'revoke execute on function spawn_task_may_reassign(bigint) from public';
+    execute format('grant execute on function spawn_task_may_reassign(bigint) to %I',
+                   spawn_login_role('spawn_reader'));
 end
 $$;
 

@@ -191,6 +191,16 @@ impl CommandQueue for PostgresStore {
         }))
     }
 
+    fn record_engine_check(&self, worker: &str) -> Result<(), StoreError> {
+        // A direct owner-only update, as the lease recovery's: only the
+        // Bridge that holds the name records its checks.
+        self.execute(
+            "update spawn_bridge_shards set checked_ms = spawn_now_ms() where worker = $1",
+            &[&worker],
+        )?;
+        Ok(())
+    }
+
     fn submit(
         &self,
         principal: &Principal,

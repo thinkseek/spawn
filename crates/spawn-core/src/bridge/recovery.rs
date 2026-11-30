@@ -26,6 +26,9 @@ impl Bridge {
                 .queue
                 .recover_worker_for_shard(&self.config.worker, self.config.shard)?;
             self.ownership = Some(ownership);
+            // Taking the name cleared its record of checked engines: none
+            // is trusted again until this Bridge has looked at them.
+            self.engine_check_recorded = None;
             if recovered > 0 {
                 eprintln!(
                     "spawn: {} recovered {recovered} unfinished command lease(s) left by its previous process",

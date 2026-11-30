@@ -26,6 +26,7 @@ mod backoff;
 mod capture;
 mod checkpoints;
 mod credentials;
+mod engine_checks;
 mod fakes;
 mod gated;
 mod hosts;

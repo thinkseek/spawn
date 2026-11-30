@@ -101,11 +101,12 @@ test("a status says since when, and only a live, watched one is reachable", () =
 });
 
 test("a card offers restart and reassign only with a task in progress and a Bridge to carry them out", () => {
+  const open = { id: 600, may_reassign: true };
   for (const [name, status] of Object.entries(STATUSES)) {
     const without = cardMoves(status, null, "zh");
     assert.deepEqual(without.offered, [], `${name} with no task`);
     assert.ok(without.why, `${name} says why`);
-    const withTask = cardMoves(status, 600, "zh");
+    const withTask = cardMoves(status, open, "zh");
     if (status.kind === "unreachable") {
       assert.deepEqual(withTask.offered, [], "nothing carries a move out");
       assert.equal(withTask.why, "失联：没有 Bridge 在看它，重启或改派要等工厂循环恢复");
@@ -118,6 +119,26 @@ test("a card offers restart and reassign only with a task in progress and a Brid
   assert.equal(cardMoves(STATUSES.idle, null, "zh").why, "空闲：没有进行中的任务");
   assert.equal(cardMoves(STATUSES.idle, null, "en").why, "Idle: no task in progress");
   assert.equal(cardMoves(STATUSES.never_started, null, "zh").why, "未启动：没有进行中的任务");
+});
+
+test("a task the store may not reassign offers the restart alone, and says why", () => {
+  // PR #352 review: a gated mission closed `done` keeps its delivered task;
+  // the restart takes it and the reassign always answers 409. The board
+  // says so (`delivered_task.may_reassign`), and the card offers no button
+  // the store refuses.
+  const kept = { id: 612, may_reassign: false };
+  for (const [name, status] of Object.entries(STATUSES)) {
+    const moves = cardMoves(status, kept, "en");
+    assert.ok(!(moves.offered as readonly string[]).includes("reassign"), `${name}: no reassign`);
+    if (status.kind !== "unreachable") {
+      assert.deepEqual(moves.offered, ["restart"], name);
+      assert.equal(moves.why, "Its mission is closed: it can be restarted, not reassigned to another worker");
+    }
+  }
+  assert.equal(
+    cardMoves(STATUSES.working, kept, "zh").why,
+    "它的任务所属的任务组已关闭：可以重启，不能改派给别的 Worker",
+  );
 });
 
 test("a refused move reads in plain words, never the server's raw text", () => {
@@ -188,4 +209,6 @@ test("the agent card shows the plain words and offers only what its status allow
   assert.match(moves, /const moves = cardMoves\(status, deliveredTask, locale\);/);
   assert.match(moves, /moves\.offered\.map\(\(move\) =>/);
   assert.match(moves, /moves\.why !== null && <span className="text-faint-foreground">\{moves\.why\}<\/span>/);
+  // A form open for a move no longer offered closes, and sends nothing.
+  assert.match(moves, /const asking = chosen !== null && \(moves\.offered as readonly Move\[\]\)\.includes\(chosen\) \? chosen : null;/);
 });
