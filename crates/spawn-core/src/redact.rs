@@ -152,6 +152,9 @@ fn starts_with_ignoring_case(bytes: &[u8], at: usize, word: &str) -> bool {
 const KEY_ROW: usize = 8;
 /// A key's last row can be this short, padding included: `QQ==`.
 const KEY_LAST_ROW: usize = 2;
+/// Past other text on a lone marker's line, the key's rows beside it go only
+/// this many or more together: a word alone beside prose stays.
+const KEY_RUN: usize = 2;
 /// A row of both cases this long only a key explains, marker or not.
 const STRAY_KEY_ROW: usize = 60;
 
@@ -161,13 +164,14 @@ const STRAY_KEY_ROW: usize = 60;
 /// beside it ([`key_row`]): full rows, and the key's last row, which may be
 /// short, touching the `END` or ending the rows after the `BEGIN`. Rows go
 /// whole, gutter and all. On the marker's own line only key tokens go
-/// ([`beside_marker`]); other text there stays, and past it only full rows
-/// go, in a cut of their own. Each text is redacted on its own, so the middle
-/// of a key read in three parts has no marker: a row only a key explains
-/// ([`stray_rows`]) goes wherever it is. Unlike the node's rule: on a lone
-/// marker's own line the key's tokens go and other text stays, past which
-/// only full rows go, and an OpenPGP checksum line does not stop the rows
-/// above an `END`.
+/// ([`beside_marker`]); other text there stays, and past it the rows go only
+/// [`KEY_RUN`] or more together, in a cut of their own. Each text is redacted
+/// on its own, so the middle of a key read in three parts has no marker: a
+/// row only a key explains ([`stray_rows`]) goes wherever it is. Unlike the
+/// node's rule: on a lone marker's own line the key's tokens go and other
+/// text stays, past which the rows go only two or more together, and an
+/// OpenPGP checksum line does not stop the rows above a `PRIVATE KEY BLOCK`'s
+/// `END`.
 /// Limit: a terminal narrower than its gutter plus a key row splits rows (#359).
 fn private_keys(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
@@ -195,7 +199,8 @@ fn private_keys(text: &str) -> Cow<'_, str> {
                 [(start, stop + inline), (stop + rows.start, stop + rows.end)]
             }
             (false, _) => {
-                let (inline, rows) = rows_above(&text[at..start]);
+                let block = text[..stop].ends_with(" BLOCK-----");
+                let (inline, rows) = rows_above(&text[at..start], block);
                 [(at + rows.start, at + rows.end), (start - inline, stop)]
             }
         };
@@ -251,69 +256,65 @@ fn pem_marker(text: &str, from: usize, words: &[&str]) -> Option<(usize, usize, 
 /// its line ([`beside_marker`]), then, unless the key ends there, the rows
 /// below, each with the newline before it: full rows and a last row that may
 /// be short. Past gutter alone the rows join the marker's cut, the rest of the
-/// line too; past other text, which stays, only full rows go, in their own
-/// cut (the range).
+/// line too; past other text, which stays, they go only [`KEY_RUN`] or more
+/// together, in their own cut (the range).
 fn rows_below(below: &str) -> (usize, Range<usize>) {
     let mut rows = below.split('\n');
     let line = rows.next().unwrap_or_default();
     let (inline, beyond) = beside_marker(line, false);
-    let least = match beyond {
-        Beyond::Gutter => KEY_LAST_ROW,
-        Beyond::Text => KEY_ROW,
-        Beyond::End => return (inline, 0..0),
-    };
-    let mut taken = 0;
+    let (mut taken, mut count) = (0, 0);
     for row in rows {
         let length = key_row(row).map_or(0, str::len);
-        if length >= least {
+        if length >= KEY_LAST_ROW {
             taken += 1 + row.len();
+            count += 1;
         }
         if length < KEY_ROW {
             break;
         }
     }
-    if taken == 0 {
-        (inline, 0..0)
-    } else if matches!(beyond, Beyond::Gutter) {
-        (line.len() + taken, 0..0)
-    } else {
-        (inline, line.len() + 1..line.len() + taken)
+    match beyond {
+        Beyond::Gutter if taken > 0 => (line.len() + taken, 0..0),
+        Beyond::Text if count >= KEY_RUN => (inline, line.len() + 1..line.len() + taken),
+        _ => (inline, 0..0),
     }
 }
 
 /// What an `END` without its `BEGIN` takes before its dashes, in `above` (the
 /// text since the last cut): the key tokens on its line ([`beside_marker`]),
 /// then the full rows above, each with the newline after it. The row touching
-/// the `END` may be the key's short last row, and an OpenPGP checksum line, `=`
-/// and a CRC-24's four base64 characters, may sit between them. Past gutter
-/// alone the rows join the marker's cut, the line's gutter too; past other
-/// text, which stays, only full rows go, in their own cut (the range).
-fn rows_above(above: &str) -> (usize, Range<usize>) {
+/// the `END` may be the key's short last row, and directly above a `PRIVATE
+/// KEY BLOCK`'s `END` (`block`) an OpenPGP checksum line may sit between them:
+/// `=` and a CRC-24's four base64 characters, nothing else but gutter. Past
+/// gutter alone the rows join the marker's cut, the line's gutter too; past
+/// other text, which stays, they go only [`KEY_RUN`] or more together, in
+/// their own cut (the range).
+fn rows_above(above: &str, block: bool) -> (usize, Range<usize>) {
     let (rows, line) = above.rsplit_once('\n').unwrap_or(("", above));
     let (inline, beyond) = beside_marker(line, true);
-    let touching = inline == 0 && matches!(beyond, Beyond::Gutter);
     let mut rows = rows.rsplit('\n').peekable();
     let checksum = |row: &&str| {
-        unnumbered(row.trim_end_matches(gutter))
-            .strip_prefix('=')
-            .and_then(key_row)
-            .is_some_and(|crc| crc.len() == 4)
+        block
+            && unnumbered(row.trim_end_matches(gutter))
+                .strip_prefix('=')
+                .and_then(bare_base64)
+                .is_some_and(|crc| crc.len() == 4)
     };
     let mut taken = rows.next_if(checksum).map_or(0, |row| row.len() + 1);
+    let mut count = 0;
     for (index, row) in rows.enumerate() {
         let length = key_row(row).map_or(0, str::len);
-        if length < KEY_ROW && (index > 0 || !touching || length < KEY_LAST_ROW) {
+        if length < KEY_ROW && (index > 0 || inline > 0 || length < KEY_LAST_ROW) {
             break;
         }
         taken += row.len() + 1;
+        count += 1;
     }
     let first = above.len() - line.len() - taken;
-    if taken == 0 {
-        (inline, 0..0)
-    } else if matches!(beyond, Beyond::Gutter) {
-        (line.len() + taken, 0..0)
-    } else {
-        (inline, first..first + taken - 1)
+    match beyond {
+        Beyond::Gutter if taken > 0 => (line.len() + taken, 0..0),
+        Beyond::Text if count >= KEY_RUN => (inline, first..first + taken - 1),
+        _ => (inline, 0..0),
     }
 }
 
@@ -321,7 +322,8 @@ fn rows_above(above: &str) -> (usize, Range<usize>) {
 enum Beyond {
     /// Gutter alone: the key's rows go on past the line, in the marker's cut.
     Gutter,
-    /// Other text, which stays: full rows past the line go in a cut of their own.
+    /// Other text, which stays: the rows past the line go only [`KEY_RUN`] or
+    /// more together, in a cut of their own.
     Text,
     /// The key's short last token: the key ends on the line.
     End,
@@ -331,9 +333,11 @@ enum Beyond {
 /// what the line holds past that ([`Beyond`]). Its tokens, split at spaces and
 /// tabs, go from the marker out while they are full rows ([`KEY_ROW`], padding
 /// included), and so does the key's short last row next to one: touching the
-/// `END`, or after the `BEGIN`'s full tokens. The first other token stays,
-/// with the rest of the line. So a short token alone beside a marker stays:
-/// prose shares that line more often than a key's last row does.
+/// `END`, or after the `BEGIN`'s full tokens. A token is bare base64
+/// ([`bare_base64`]): with a gutter or line number of its own, as in
+/// `42:Permissions`, it is other text. The first other token stays, with the
+/// rest of the line. So a short token alone beside a marker stays: prose
+/// shares that line more often than a key's last row does.
 fn beside_marker(line: &str, before_end: bool) -> (usize, Beyond) {
     let line = if before_end { unnumbered(line) } else { line };
     let pieces: Vec<&str> = if before_end {
@@ -347,7 +351,7 @@ fn beside_marker(line: &str, before_end: bool) -> (usize, Beyond) {
     for piece in pieces {
         edge += piece.len();
         if !piece.is_empty() {
-            tokens.push((key_row(piece).map_or(0, str::len), edge));
+            tokens.push((bare_base64(piece).map_or(0, str::len), edge));
         }
         edge += 1;
     }
@@ -393,14 +397,18 @@ fn stray_rows(text: &str, from: usize, to: usize, cut: &mut impl FnMut(usize, us
     }
 }
 
-/// The base64 a row holds once its gutter is off: `A-Za-z0-9+/`, then at most
-/// two `=` (PEM pads the end only), or `None`. The gutter is what a terminal
-/// draws around a file's rows, a closed set so other text behind it stays:
-/// spaces, a bar (`│`, `┃`, `║`, `|`) or `⎿` on either side, and a line number
-/// followed by `→`, `:` or one of those (`cat -n`, `less -N`, `bat`, `grep -n`,
-/// a file-read tool).
+/// The base64 a row holds once its gutter is off ([`bare_base64`]), or `None`.
+/// The gutter is what a terminal draws around a file's rows, a closed set so
+/// other text behind it stays: spaces, a bar (`│`, `┃`, `║`, `|`) or `⎿` on
+/// either side, and a line number followed by `→`, `:` or one of those
+/// (`cat -n`, `less -N`, `bat`, `grep -n`, a file-read tool).
 fn key_row(row: &str) -> Option<&str> {
-    let token = unnumbered(row.trim_end_matches(gutter));
+    bare_base64(unnumbered(row.trim_end_matches(gutter)))
+}
+
+/// `token` if it is base64 and nothing else: `A-Za-z0-9+/`, then at most two
+/// `=` (PEM pads the end only).
+fn bare_base64(token: &str) -> Option<&str> {
     let data = token.trim_end_matches('=');
     let base64 = data
         .bytes()
@@ -1476,6 +1484,7 @@ mod tests {
     fn beside_a_marker_a_key_row_has_eight_characters_and_its_last_row_two() {
         let r = REDACTED;
         let (begin, end) = markers("RSA PRIVATE KEY");
+        let (_, pgp) = markers("PGP PRIVATE KEY BLOCK");
         // Two 12-character rows and the short last row.
         let rows = "MIIBOg+BAA/B\nAKj34GkxFhD9\nQQ==";
         for (text, stored) in [
@@ -1513,13 +1522,17 @@ mod tests {
             // On a marker's own line a token of 8 with its padding is full.
             (format!("AKj34G== {end}"), r.to_string()),
             (format!("{begin} AKj34G=="), r.to_string()),
-            // OpenPGP's checksum line, `=` and four characters, sits between
-            // the key's rows and its END; `=` and five is no checksum.
+            // OpenPGP's checksum line, `=` and four characters (digits too),
+            // sits between the key's rows and its END; `=` and five is no
+            // checksum, nor `=` and a space, nor a line above an RSA key's END.
             (
-                format!("Done\nAKj34Gkx\nQQ==\n=HCeX\n{end}"),
+                format!("Done\nAKj34Gkx\nQQ==\n=HCeX\n{pgp}"),
                 format!("Done\n{r}"),
             ),
-            (format!("Done\n=HCeXY\n{end}"), format!("Done\n=HCeXY\n{r}")),
+            (format!("Done\nQQ==\n=2026\n{pgp}"), format!("Done\n{r}")),
+            (format!("Done\n=HCeXY\n{pgp}"), format!("Done\n=HCeXY\n{r}")),
+            (format!("Done\n= 2026\n{pgp}"), format!("Done\n= 2026\n{r}")),
+            (format!("Done\n=2026\n{end}"), format!("Done\n=2026\n{r}")),
         ] {
             assert_eq!(redact(&text), stored);
         }
@@ -1560,6 +1573,9 @@ mod tests {
                 format!("{begin} {full}\n{next}\n{last}\nDone"),
                 format!("{r}\nDone"),
             ),
+            // Two spaces between tokens; a 1-character token is no key's.
+            (format!("Done\n{full}  {last} {end}"), format!("Done\n{r}")),
+            (format!("{full} x {end}"), format!("{full} x {r}")),
         ] {
             assert_eq!(redact(&text), stored);
         }
@@ -1718,6 +1734,10 @@ mod tests {
             ),
             (
                 format!("{begin} # mine\n{full}\n{next}\n{last}\nnext line"),
+                format!("{r} # mine\n{r}\nnext line"),
+            ),
+            (
+                format!("{begin} # mine\n{full}\nQQ==\nnext line"),
                 format!("{r} # mine\n{r}\nnext line"),
             ),
         ] {
