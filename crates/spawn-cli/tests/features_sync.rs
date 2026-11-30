@@ -1,6 +1,6 @@
 //! Black-box integration tests for `spawn features check --deps/--purity`,
-//! `spawn features generate`, and `spawn features sync` (Issue #100 PR 5).
-//! No store is opened (`env_clear()` + `PATH`).
+//! `spawn features generate`, `spawn features sync` (Issue #100 PR 5) and
+//! `spawn features landings`. No store is opened (`env_clear()` + `PATH`).
 
 #![allow(clippy::disallowed_methods)]
 
@@ -581,5 +581,140 @@ fn scan_snapshot_exports_api_compatible_read_only_payload_atomically() {
         payload["features"]
             .as_array()
             .is_some_and(|features| !features.is_empty())
+    );
+}
+
+/// The test's own `git <args>` in `dir` (no host configuration) with a
+/// fixed clock, so commit times are what the test says: `@<seconds>`,
+/// which git reads as seconds since the epoch however small.
+fn git_at(dir: &Path, at: i64, args: &[&str]) -> String {
+    let date = format!("@{at} +0000");
+    let output = spawn_host::test_git_command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+const LANDINGS_REGISTRY: &str = r#"{
+  "schema_version": 1,
+  "initiative_id": "custom",
+  "boundary": {"project_name": "custom", "description": "fixture",
+               "included_categories": ["tracked-source", "docs"], "exclusions": []},
+  "features": [
+    {"id": "cap-a", "title": "A", "kind": "capability", "parent": null, "summary": "",
+     "files": ["crates/a/src/lib.rs", "docs/a.md"], "relations": [], "provenance": {}},
+    {"id": "cap-never", "title": "Never", "kind": "capability", "parent": null, "summary": "",
+     "files": ["crates/never/src/lib.rs"], "relations": [], "provenance": {}}
+  ]
+}
+"#;
+
+/// `spawn features landings` writes, for every card, the first-parent
+/// commits of HEAD that touched its deliverable files (newest first, each
+/// with its time and the pull request its subject names), atomically and
+/// 0644, or prints it; it refuses a stray argument, a flag without its path
+/// and a shallow clone, whose history is cut short.
+#[test]
+fn landings_lists_each_cards_first_parent_commits_and_refuses_a_shallow_clone() {
+    let project = Project::new(
+        "landings",
+        &[
+            ("crates/a/src/lib.rs", "a\n"),
+            ("docs/feature-map/registry.json", LANDINGS_REGISTRY),
+        ],
+    );
+    let repo = &project.0;
+    git_at(repo, 1_000, &["init", "-q", "-b", "main"]);
+    git_at(repo, 1_000, &["add", "-A"]);
+    git_at(repo, 1_000, &["commit", "-q", "-m", "init"]);
+    let init = git_at(repo, 1_000, &["rev-parse", "HEAD"]);
+    write_file(repo, "docs/a.md", "only a doc\n");
+    git_at(repo, 2_000, &["add", "-A"]);
+    git_at(repo, 2_000, &["commit", "-q", "-m", "docs: a (#11)"]);
+    write_file(repo, "crates/a/src/lib.rs", "a2\n");
+    git_at(repo, 3_000, &["commit", "-q", "-am", "a: second (#12)"]);
+    let second = git_at(repo, 3_000, &["rev-parse", "HEAD"]);
+    let root_s = repo.to_string_lossy().into_owned();
+
+    let out_dir = Project::new("landings-out", &[]);
+    let out_file = out_dir.0.join("release/feature-landings.json");
+    let out_s = out_file.to_string_lossy().into_owned();
+    let written = spawn_features(&["landings", "--root", &root_s, "--out", &out_s]);
+    assert_eq!(
+        written.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(written.stdout.is_empty(), "written to --out, not printed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out_file)
+            .expect("stat landings")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_file).expect("read landings"))
+            .expect("parse landings json");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "schema_version": 1,
+            "head": second,
+            "cards": {
+                // The doc-only commit (#11) touched no deliverable file of cap-a.
+                "cap-a": [
+                    {"sha": second, "at_ms": 3_000_000, "pr": 12},
+                    {"sha": init, "at_ms": 1_000_000, "pr": null},
+                ],
+                "cap-never": [],
+            },
+        })
+    );
+
+    let printed = spawn_features(&["landings", "--root", &root_s]);
+    assert_eq!(printed.status.code(), Some(0));
+    let printed: serde_json::Value =
+        serde_json::from_slice(&printed.stdout).expect("printed landings json");
+    assert_eq!(printed, payload, "the same history prints the same file");
+
+    for args in [
+        vec!["landings", "--root", root_s.as_str(), "--what"],
+        vec!["landings", "--root"],
+    ] {
+        let refused = spawn_features(&args);
+        assert_ne!(refused.status.code(), Some(0), "{args:?}");
+        assert!(!refused.stderr.is_empty(), "{args:?} says why");
+    }
+
+    let shallow = Project::new("landings-shallow", &[]);
+    std::fs::create_dir_all(&shallow.0).expect("mkdir shallow");
+    let source = format!("file://{root_s}");
+    git_at(
+        &shallow.0,
+        4_000,
+        &["clone", "-q", "--depth", "1", &source, "clone"],
+    );
+    let clone_s = shallow.0.join("clone").to_string_lossy().into_owned();
+    let cut_short = spawn_features(&["landings", "--root", &clone_s]);
+    assert_ne!(cut_short.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&cut_short.stderr).contains("shallow"),
+        "{}",
+        String::from_utf8_lossy(&cut_short.stderr)
     );
 }

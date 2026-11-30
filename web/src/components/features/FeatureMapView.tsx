@@ -21,8 +21,14 @@ import {
   stateBlurb,
   stateLabel,
 } from "../../features";
-import type { FeatureTruthResponse } from "../../featureCoverage";
-import { fetchFeatureMap, fetchOptionalFeatureTruth, peekFeatureMap, peekFeatureTruth } from "../../featuresApi";
+import { truthVerdict, type FeatureTruthResponse } from "../../featureCoverage";
+import {
+  fetchFeatureMap,
+  peekFeatureMap,
+  peekFeatureTruth,
+  readFeatureTruth,
+  type TruthRead,
+} from "../../featuresApi";
 import type {
   FeatureMindMapTree,
   FileIndex,
@@ -85,7 +91,8 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusTrigger, setFocusTrigger] = useState(0);
-  const [truthData, setTruthData] = useState<FeatureTruthResponse | null>(null);
+  const [truthRead, setTruthRead] = useState<TruthRead | null>(null);
+  const truthData = truthRead?.kind === "loaded" ? truthRead.truth : null;
   const [mindMapFullscreen, setMindMapFullscreen] = useState(false);
   const onOpenCoverage = useCallback(() => onCoverageChange(true), [onCoverageChange]);
   const showMap = useCallback(
@@ -100,18 +107,20 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const mission =
     data?.missions.find((entry) => entry.id === chosen) ?? data?.missions[0] ?? null;
 
-  // Non-blocking read-only enrichment from `/api/features/truth`.
+  // Non-blocking read-only enrichment from `/api/features/truth`: the map
+  // renders without it, and the header says when it is missing or vacuous.
   const missionId = mission?.id ?? null;
   useEffect(() => {
     const controller = new AbortController();
-    // The last read for this mission shows while it is read again.
+    // The last read for this mission shows while it is read again. #378's
+    // peek cache seeds #354's richer TruthRead (loaded/unavailable).
     const kept = peekFeatureTruth(missionId);
-    if (kept !== null) setTruthData(kept);
+    if (kept !== null) setTruthRead({ kind: "loaded", truth: kept });
     // An abort (mission changed, view left) is no failure: swallow it so it
     // never surfaces as an unhandled rejection.
-    fetchOptionalFeatureTruth(controller.signal, missionId).then(
+    readFeatureTruth(controller.signal, missionId).then(
       (next) => {
-        if (!controller.signal.aborted) setTruthData(next);
+        if (!controller.signal.aborted) setTruthRead(next);
       },
       () => {},
     );
@@ -279,6 +288,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
             ))}
           </select>
         )}
+        {!coverage && <TruthNote read={truthRead} />}
         {!coverage && (
         <LiveStatus
           error={poll.error}
@@ -855,5 +865,29 @@ function OwnerLine({
         </button>
       )}
     </p>
+  );
+}
+
+/** The header's word on the dependency checks behind the map: shown only
+ * when there is no report to stand on (the read failed) or the report
+ * checked nothing (zero code units analysed). */
+function TruthNote({ read }: { read: TruthRead | null }) {
+  const { locale } = useLocale();
+  if (read === null) return null;
+  const text =
+    read.kind === "unavailable"
+      ? tr(locale, `依赖校验不可用：${read.reason}`, `Dependency checks unavailable: ${read.reason}`)
+      : truthVerdict(read.truth).kind === "unchecked"
+        ? tr(locale, "依赖未校验：本部署分析了 0 个代码单元", "Dependencies not checked: 0 code units analysed here")
+        : null;
+  if (text === null) return null;
+  return (
+    <span
+      data-testid="feature-truth-note"
+      title={text}
+      className="max-w-[18rem] truncate rounded-chip bg-muted px-2 py-0.5 text-micro text-muted-foreground"
+    >
+      {text}
+    </span>
   );
 }

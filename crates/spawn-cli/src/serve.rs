@@ -3865,11 +3865,12 @@ pub(super) fn feature_coverage_source_for_query(
     )
 }
 
-/// The writable project root and feature registry for mutation routes
-/// (`POST /api/features/associate` and mission-scoped truth). Precomputed
-/// snapshots refuse mutation with a structured 409 (`registry_read_only`)
-/// before resolving any mission path.
-pub(super) fn feature_paths(query: &str) -> Result<(PathBuf, PathBuf), (u16, Value)> {
+/// The writable project root and feature registry for the mutation route
+/// (`POST /api/features/associate`; reads resolve through
+/// [`feature_coverage_source_for_query`]). Precomputed snapshots refuse
+/// mutation with a structured 409 (`registry_read_only`) before resolving
+/// any mission path.
+fn feature_paths(query: &str) -> Result<(PathBuf, PathBuf), (u16, Value)> {
     refuse_if_precomputed_snapshot(SnapshotReadOnlyOp::Associate)?;
     match feature_coverage_source_for_query(query)? {
         crate::config::FeatureCoverageSource::LiveRepo { root, registry } => Ok((root, registry)),

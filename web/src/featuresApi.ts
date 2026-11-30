@@ -38,3 +38,25 @@ export async function fetchOptionalFeatureTruth(
     return null;
   }
 }
+
+/** The map's read of `/api/features/truth`: the report, or why there is
+ * none. An unavailable report is said on the page, never dropped. */
+export type TruthRead =
+  | { kind: "loaded"; truth: FeatureTruthResponse }
+  | { kind: "unavailable"; reason: string };
+
+/** GET /api/features/truth (read-only enrichment for `#/features`): the
+ * map keeps rendering without it, and says why it is missing. An abort is
+ * rethrown, not a reason. */
+export async function readFeatureTruth(
+  signal: AbortSignal,
+  mission: number | null = null,
+  read: typeof readApi = readApi,
+): Promise<TruthRead> {
+  try {
+    return { kind: "loaded", truth: await read(truthUrl({ mission }), signal, parseFeatureTruthResponse) };
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    return { kind: "unavailable", reason: cause instanceof Error ? cause.message : String(cause) };
+  }
+}

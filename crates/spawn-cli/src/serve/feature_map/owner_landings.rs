@@ -290,12 +290,3 @@ pub(super) fn attribute_gated_file_landings(
     }
     newest
 }
-
-/// Documentation only: a doc tree, Markdown or plain text. A capability
-/// whose files are all documentation has nothing a landing could ship.
-pub(super) fn is_documentation_only_path(path: &str) -> bool {
-    path.starts_with("docs/")
-        || Path::new(path)
-            .extension()
-            .is_some_and(|extension| extension == "md" || extension == "txt")
-}
