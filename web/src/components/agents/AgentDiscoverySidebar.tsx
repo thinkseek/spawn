@@ -1,15 +1,17 @@
-import { Search, SquareTerminal } from "lucide-react";
+import { Bot, Search, SquareTerminal } from "lucide-react";
 
+import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
   visibleAgentsForRole,
-  type AgentDiscoveryState,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
+import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
+import { relativeTime } from "../../format.ts";
 import type { Locale } from "../../i18n.ts";
 import type { SessionRole } from "../../token.ts";
 import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, chip, cx, tr } from "../ui";
-import { Badge } from "../ui/badge";
+import { Badge, type BadgeTone } from "../ui/badge";
 import {
   terminalStatusPill,
   type OriginFilter,
@@ -24,12 +26,172 @@ export interface AgentDiscoverySidebarProps {
   originFilter: OriginFilter;
   onOriginFilterChange: (next: OriginFilter) => void;
   rawAgents: readonly DiscoveredTerminal[];
+  /** Every agent of the log, with this host's terminal of it (agentRoster.ts). */
+  roster: Roster;
+  /** How this host's terminal discovery stands (agentRoster.ts). */
+  terminalsRead: ReadState;
+  /** This host's terminals no listed agent owns, as filtered. */
   visibleAgents: readonly DiscoveredTerminal[];
-  discovery: AgentDiscoveryState;
   selectedAddress: string | null;
   includeAll: boolean;
   isReadOnly: boolean;
   onSelectTerminal: (address: string) => void;
+  /** Open an agent that has no terminal on this host (its Fleet page). */
+  onOpenAgent: (sessionId: string) => void;
+}
+
+/** A failed read in plain words: why, and when the list was last read
+ * (what is shown is from then), or that it never was. */
+function ReadFailure({ read, locale }: { read: Extract<ReadState, { kind: "failed" }>; locale: Locale }) {
+  return (
+    <p role="alert" className="mb-2 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
+      {read.why}
+      {" · "}
+      {read.lastReadAtMs === null
+        ? tr(locale, "还没有读到过", "never read yet")
+        : read.shown
+          ? tr(
+              locale,
+              `下面是 ${relativeTime(read.lastReadAtMs, locale)} 读到的`,
+              `what is shown was read ${relativeTime(read.lastReadAtMs, locale)}`,
+            )
+          : tr(
+              locale,
+              `上次读到是 ${relativeTime(read.lastReadAtMs, locale)}`,
+              `last read ${relativeTime(read.lastReadAtMs, locale)}`,
+            )}
+    </p>
+  );
+}
+
+const STATUS_TONE: Record<StatusTone, BadgeTone> = {
+  success: "success",
+  info: "info",
+  warning: "warning",
+  muted: "neutral",
+};
+
+/** The log's agents: each with its one status, as the Fleet page words it.
+ * One with a terminal on this host opens that terminal; one without opens
+ * its Fleet page. */
+function RosterAgents({
+  roster,
+  locale,
+  includeAll,
+  selectedAddress,
+  onSelectTerminal,
+  onOpenAgent,
+}: {
+  roster: Roster;
+  locale: Locale;
+  includeAll: boolean;
+  selectedAddress: string | null;
+  onSelectTerminal: (address: string) => void;
+  onOpenAgent: (sessionId: string) => void;
+}) {
+  const heading = (
+    <h2 className="px-1 pb-1 text-micro font-semibold tracking-wide text-faint-foreground uppercase">
+      {tr(locale, "智能体", "Agents")}
+      {roster.agents !== null && ` (${roster.agents.length})`}
+    </h2>
+  );
+  const failure = roster.agentsRead.kind === "failed" ? roster.agentsRead : null;
+  if (roster.agents === null) {
+    return (
+      <section aria-label={tr(locale, "智能体", "Agents")} className="mb-3">
+        {heading}
+        {failure !== null ? (
+          <ReadFailure read={failure} locale={locale} />
+        ) : (
+          <p className="px-1 text-caption text-faint-foreground">
+            {tr(locale, "正在读取智能体…", "Reading the agents…")}
+          </p>
+        )}
+      </section>
+    );
+  }
+  const hidden =
+    roster.exitedHidden > 0 && !includeAll
+      ? tr(
+          locale,
+          `另有 ${roster.exitedHidden} 个已退出的智能体，打开「含已退出」查看`,
+          `${roster.exitedHidden} exited agent(s) more: turn on “Include exited” to see them`,
+        )
+      : null;
+  return (
+    <section aria-label={tr(locale, "智能体", "Agents")} className="mb-3">
+      {heading}
+      {failure !== null && <ReadFailure read={failure} locale={locale} />}
+      {roster.agents.length === 0 ? (
+        <p className="px-1 text-caption text-faint-foreground">
+          {tr(locale, "没有匹配的智能体", "No matching agents")}
+        </p>
+      ) : (
+        <ul className="space-y-1">
+          {roster.agents.map((entry) => (
+            <RosterAgentRow
+              key={entry.agent.session_id}
+              entry={entry}
+              locale={locale}
+              selected={entry.terminal !== null && entry.terminal.address === selectedAddress}
+              onOpen={() =>
+                entry.terminal !== null
+                  ? onSelectTerminal(entry.terminal.address)
+                  : onOpenAgent(entry.agent.session_id)
+              }
+            />
+          ))}
+        </ul>
+      )}
+      {hidden !== null && <p className="px-1 pt-1 text-micro text-faint-foreground">{hidden}</p>}
+    </section>
+  );
+}
+
+function RosterAgentRow({
+  entry,
+  locale,
+  selected,
+  onOpen,
+}: {
+  entry: RosterAgent;
+  locale: Locale;
+  selected: boolean;
+  onOpen: () => void;
+}) {
+  const { agent, terminal } = entry;
+  const words = statusWords(agent.status, locale);
+  const since = statusSince(agent.status);
+  return (
+    <li>
+      <button
+        type="button"
+        onClick={onOpen}
+        aria-current={selected ? "true" : undefined}
+        className={cx(
+          "flex min-h-11 w-full flex-col gap-1 rounded-control px-2.5 py-2 text-left transition-colors",
+          FOCUS_RING_INSET,
+          selected ? "bg-surface-selected shadow-hairline" : "hover:bg-surface-hover",
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Bot size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
+          <span className="truncate font-mono text-label font-semibold text-foreground">{agent.agent_id}</span>
+          <Badge tone={STATUS_TONE[words.tone]} dot className="ml-auto shrink-0" title={agent.session_id}>
+            {words.label}
+          </Badge>
+        </div>
+        <div className="line-clamp-2 text-caption text-muted-foreground">{words.reason}</div>
+        <div className="flex min-w-0 items-center gap-1.5 text-micro">
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{words.action}</span>
+          {terminal !== null && (
+            <span className="shrink-0 truncate font-mono text-faint-foreground">{terminal.address}</span>
+          )}
+          {since !== null && <span className="tnum shrink-0 text-faint-foreground">{relativeTime(since, locale)}</span>}
+        </div>
+      </button>
+    </li>
+  );
 }
 
 export function AgentDiscoverySidebar({
@@ -41,12 +203,14 @@ export function AgentDiscoverySidebar({
   originFilter,
   onOriginFilterChange,
   rawAgents,
+  roster,
+  terminalsRead,
   visibleAgents,
-  discovery,
   selectedAddress,
   includeAll,
   isReadOnly,
   onSelectTerminal,
+  onOpenAgent,
 }: AgentDiscoverySidebarProps) {
   return (
     <section
@@ -116,26 +280,30 @@ export function AgentDiscoverySidebar({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
-        {discovery.kind === "loading" && rawAgents.length === 0 ? (
+        <RosterAgents
+          roster={roster}
+          locale={locale}
+          includeAll={includeAll}
+          selectedAddress={selectedAddress}
+          onSelectTerminal={onSelectTerminal}
+          onOpenAgent={onOpenAgent}
+        />
+        <h2 className="px-1 pb-1 text-micro font-semibold tracking-wide text-faint-foreground uppercase">
+          {tr(locale, "这台主机的终端", "This host's terminals")}
+        </h2>
+        {terminalsRead.kind === "reading" && rawAgents.length === 0 ? (
           <div className="grid h-40 place-items-center text-caption text-faint-foreground">
             {tr(locale, "正在发现终端…", "Discovering terminals…")}
           </div>
-        ) : discovery.kind === "unauthorized" ? (
-          <div className="rounded-control bg-fail-tint p-3 text-caption text-destructive">
-            {discovery.message}
-          </div>
-        ) : discovery.kind === "forbidden" ? (
-          <div className="rounded-control bg-fail-tint p-3 text-caption text-destructive">
-            {discovery.message}
-          </div>
         ) : (
           <>
-            {discovery.kind === "error" && (
-              <div className="mb-2 rounded-control bg-fail-tint px-3 py-2 text-caption text-destructive">
-                {discovery.message}
-              </div>
-            )}
-            {visibleAgents.length === 0 ? (
+            {terminalsRead.kind === "failed" && <ReadFailure read={terminalsRead} locale={locale} />}
+            {rawAgents.length === 0 && terminalsRead.kind !== "read" ? null : visibleAgents.length === 0 &&
+              rawAgents.length === 0 ? (
+              <p className="px-1 text-caption text-faint-foreground">
+                {tr(locale, "这台主机上没有终端", "No terminals on this host")}
+              </p>
+            ) : visibleAgents.length === 0 ? (
               <EmptyState
                 icon={<SquareTerminal size={18} />}
                 title={tr(locale, "未发现匹配的终端", "No matching terminals")}

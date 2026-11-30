@@ -2622,13 +2622,19 @@ export type AgentDiscoveryState =
       agents: DiscoveredTerminal[];
       refreshedAtMs: number;
     }
-  | { kind: "unauthorized"; includeAll: boolean; message: string }
-  | { kind: "forbidden"; includeAll: boolean; message: string }
+  /** Refused (401, or any 403): no earlier list is shown, and when it was
+   * last read is kept (null when never). */
+  | { kind: "unauthorized"; includeAll: boolean; lastReadAtMs: number | null }
+  | { kind: "forbidden"; includeAll: boolean; lastReadAtMs: number | null }
   | {
       kind: "error";
       includeAll: boolean;
-      message: string;
+      /** The failure's kind: what the page words it by, never the server's
+       * text. */
+      cause: AgentHttpError["kind"];
       previous: DiscoveredTerminal[] | null;
+      /** When `previous` was read; null when nothing was. */
+      lastReadAtMs: number | null;
     };
 
 export type DiscoveryEvent =
@@ -2651,9 +2657,13 @@ export function reduceDiscovery(
       : state.kind === "error"
         ? state.previous
         : null;
+  const lastReadAtMs =
+    state.kind === "ready" ? state.refreshedAtMs : state.kind === "loading" ? null : state.lastReadAtMs;
   switch (event.type) {
     case "fetch_started":
-      if (state.kind === "ready" && state.includeAll === event.includeAll) {
+      // A read again of the same list keeps what is known of it: its last
+      // answer, or its failure and when it was last read.
+      if (state.includeAll === event.includeAll) {
         return state;
       }
       return { kind: "loading", includeAll: event.includeAll };
@@ -2666,27 +2676,21 @@ export function reduceDiscovery(
       };
     case "fetch_failed":
       if (event.error.kind === "unauthorized") {
-        return {
-          kind: "unauthorized",
-          includeAll: event.includeAll,
-          message: event.error.message,
-        };
+        return { kind: "unauthorized", includeAll: event.includeAll, lastReadAtMs };
       }
       if (
         event.error.kind === "forbidden_origin" ||
-        event.error.kind === "forbidden_readonly"
+        event.error.kind === "forbidden_readonly" ||
+        event.error.kind === "forbidden_external"
       ) {
-        return {
-          kind: "forbidden",
-          includeAll: event.includeAll,
-          message: event.error.message,
-        };
+        return { kind: "forbidden", includeAll: event.includeAll, lastReadAtMs };
       }
       return {
         kind: "error",
         includeAll: event.includeAll,
-        message: event.error.message,
+        cause: event.error.kind,
         previous,
+        lastReadAtMs,
       };
   }
 }

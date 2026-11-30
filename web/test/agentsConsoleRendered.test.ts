@@ -18,6 +18,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { TuiAction, TuiSnapshot } from "../src/agentRuntime.ts";
+import type { AgentStatus } from "../src/agentStatus.ts";
+import type { FleetRead } from "../src/agentRoster.ts";
+import type { FleetAgent } from "../src/fleet.ts";
 
 // ---------------------------------------------------------------------------
 // A DOM small enough to read, and just large enough for react-dom to render
@@ -669,6 +672,11 @@ function terminalHost(addresses: readonly string[]) {
     gone: new Set<string>(),
     /** Terminals whose screen answers 503 for now: there, but not readable. */
     unreadable: new Set<string>(),
+    /** While set, the terminal discovery (`/api/agents`) answers this
+     * status, with a server's raw words. */
+    discoveryFails: null as number | null,
+    /** What the discovery lists when set; else every terminal, live. */
+    listed: null as unknown[] | null,
     guard: (address: string) => guardOfTurn(turns.get(address) ?? 0),
     guardAfter: guardOfTurn,
     conflicts: () => [...host.actions, ...host.deliveries].filter((sent) => sent.status === 409).length,
@@ -695,7 +703,11 @@ function terminalHost(addresses: readonly string[]) {
     async fetch(url: string, init: RequestInit = {}) {
       const { pathname } = new URL(url, "http://console.test");
       if (pathname === "/api/agents") {
-        return answer(200, { agents: addresses.map(discoveredTerminal), count: addresses.length });
+        if (host.discoveryFails !== null) {
+          return answer(host.discoveryFails, { error: "herdr-core: connection refused (os error 111)" });
+        }
+        const agents = host.listed ?? addresses.map(discoveredTerminal);
+        return answer(200, { agents, count: agents.length });
       }
       const [, address, endpoint, rest = ""] =
         /^\/api\/agents\/([^/]+)\/([a-z]+)((?:\/[a-z0-9]+)*)$/.exec(pathname) ?? [];
@@ -890,8 +902,19 @@ interface MountedConsole {
   unmount(): Promise<void>;
 }
 
+/** What the page hands the console besides its terminal host: the log's
+ * agents (`/api/fleet`), and where an agent with no terminal here opens. */
+interface ConsoleContext {
+  fleet?: FleetRead;
+  onOpenAgent?: (sessionId: string) => void;
+}
+
 /** Render the console for `address` and wait for its first screen. */
-async function mountConsole(host: TerminalHost, address: string): Promise<MountedConsole> {
+async function mountConsole(
+  host: TerminalHost,
+  address: string | null,
+  context: ConsoleContext = {},
+): Promise<MountedConsole> {
   Object.defineProperty(globalThis, "fetch", { value: host.fetch, configurable: true, writable: true });
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container as unknown as Element);
@@ -924,6 +947,7 @@ async function mountConsole(host: TerminalHost, address: string): Promise<Mounte
           role: { kind: "operator" },
           selectedAddress: selected,
           onSelectAddress: setSelected,
+          ...context,
         });
   }
 
@@ -2379,4 +2403,216 @@ test("a queue item's editor closes on the text it saved, and stays open on one t
   assert.equal(view.field(EDITOR).value, "edited again, and more");
   assert.deepEqual(said(view, "status"), ["已保存队列项 #1关闭"], "the save itself is reported");
   await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// The list on a control plane with no terminals of its own
+// ---------------------------------------------------------------------------
+
+/** One agent of `/api/fleet` with the status the server derived. */
+function fleetAgent(session: string, status: AgentStatus): FleetAgent {
+  return {
+    label: null,
+    task_title: null,
+    mission_name: null,
+    session_id: session,
+    agent_id: session.replace(/^session_/, "agent_"),
+    role: session === "session_supervisor" ? "supervisor" : "worker",
+    role_rank: session === "session_supervisor" ? 0 : 1,
+    engine: "claude",
+    live: status.kind !== "ended",
+    execution_id: `exec_${session.length}`,
+    started_at_ms: Date.now() - 3_600_000,
+    ended_at_ms: status.kind === "ended" ? status.at_ms : null,
+    // The judge's opinion, which the page of 2026-11-30 showed as
+    // "等待输入": the list never reads it.
+    state: "WAITING",
+    state_since_ms: null,
+    attention: true,
+    judged_at_ms: null,
+    task: null,
+    judgement: null,
+    status,
+    delivered_task: null,
+    activity: {
+      current_tool: null,
+      current_tool_summary: null,
+      jobs: [],
+      last_event_name: null,
+      last_event_at_ms: null,
+      turn_open: null,
+      turn_at_ms: null,
+      event_count: null,
+      tool_calls: null,
+      executions: null,
+    },
+  };
+}
+
+test("a control plane with no terminals of its own lists every agent of the log, the exited ones under 含已退出", async () => {
+  const ago = (ms: number) => Date.now() - ms;
+  const fleet = [
+    fleetAgent("session_supervisor", { kind: "idle", since_ms: ago(98 * 60_000) }),
+    fleetAgent("session_resident_flake", { kind: "idle", since_ms: ago(95 * 60_000) }),
+    fleetAgent("session_resident_rsi", { kind: "unreachable", since_ms: ago(3_600_000) }),
+    fleetAgent("session_worker_tests_599", { kind: "working", since_ms: ago(60_000) }),
+    fleetAgent("session_worker_docs_590", { kind: "ended", at_ms: ago(86_400_000), end: { how: "stopped" } }),
+    fleetAgent("session_worker_old_12", { kind: "ended", at_ms: null, end: { how: "never_started" } }),
+  ];
+  // GCP's `/api/agents`: no terminal on this host, with or without `?all=true`.
+  const host = terminalHost([]);
+  const opened: string[] = [];
+  const view = await mountConsole(host, null, {
+    fleet: { agents: fleet, error: null, checkedAt: Date.now() },
+    onOpenAgent: (session) => opened.push(session),
+  });
+  const rows = () =>
+    view.container
+      .find("the agents list", (element) => element.nodeName === "SECTION" && element.getAttribute("aria-label") === "智能体")
+      .findAll((element) => element.nodeName === "BUTTON" && element.parentNode?.nodeName === "LI");
+  const listed = () => rows().map((row) => /^agent_[a-z0-9_]+/.exec(row.textContent)?.[0]);
+
+  assert.deepEqual(listed(), [
+    "agent_supervisor",
+    "agent_resident_flake",
+    "agent_resident_rsi",
+    "agent_worker_tests_599",
+  ]);
+  // Each in the server's words, none of them "waiting" on the judge's
+  // word: one of four labels, its reason and its next action on the row.
+  const words = rows().map((row) => row.textContent);
+  assert.match(words[0], /空闲它这一轮已结束，没有待办给它安排工作/);
+  assert.match(words[2], /离线近 2 分钟没有 Bridge 确认它的引擎在运行.*检查工厂循环/);
+  assert.match(words[3], /工作中.*看它在做什么/);
+  assert.ok(words.every((text) => !/等待/.test(text)), words.join(" | "));
+  assert.ok(words.every((text) => !/没有它的终端/.test(text)), "no row repeats the host's terminals");
+  assert.match(view.container.textContent, /另有 2 个已退出的智能体/);
+  assert.match(view.container.textContent, /这台主机上没有终端/);
+
+  await view.click(view.button("含已退出"));
+  assert.deepEqual(listed(), fleet.map((agent) => agent.agent_id));
+  assert.match(rows()[4].textContent, /离线它被停止了查看它做过什么/);
+  assert.match(rows()[5].textContent, /离线它从未启动查看它做过什么/);
+  const labels = new Set(rows().map((row) => /^agent_[a-z0-9_]+(工作中|空闲|等你处理|离线)/.exec(row.textContent)?.[1]));
+  assert.ok(!labels.has(undefined), [...labels].join(", "));
+  assert.doesNotMatch(view.container.textContent, /另有 \d+ 个已退出的智能体/);
+
+  // An agent with no terminal here opens its Fleet page.
+  await view.click(rows()[0]);
+  assert.deepEqual(opened, ["session_supervisor"]);
+  await view.unmount();
+});
+
+test("a failed discovery reads as a failure with its reason and age, never as a host with no terminals", async () => {
+  // PR #353 review: a discovery answered 503 rendered "No terminals on this host".
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const host = terminalHost([]);
+  host.discoveryFails = 503;
+  const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  const text = view.container.textContent;
+  assert.match(text, /这台主机的终端服务没有响应 · 还没有读到过/);
+  assert.doesNotMatch(text, /没有终端|没有它的终端/, "no empty host, on no row either");
+  assert.match(text, /打开左侧智能体的详情/, "the pane points to the agents' details");
+  assert.doesNotMatch(text, /connection refused/, "never the server's words");
+  await view.unmount();
+});
+
+test("a failed fleet read says so and how old the list is, never 'reading' forever", async () => {
+  const host = terminalHost([]);
+  const never = await mountConsole(host, null, {
+    fleet: { agents: null, error: "HTTP 500: relation spawn_x does not exist", checkedAt: null },
+  });
+  assert.match(never.container.textContent, /读不到服务器上的智能体记录 · 还没有读到过/);
+  assert.doesNotMatch(never.container.textContent, /正在读取智能体/);
+  assert.doesNotMatch(never.container.textContent, /relation spawn_x/);
+  await never.unmount();
+
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const stale = await mountConsole(terminalHost([]), null, {
+    fleet: { agents: fleet, error: "HTTP 502", checkedAt: Date.now() - 5 * 60_000 },
+  });
+  assert.match(stale.container.textContent, /读不到服务器上的智能体记录 · 下面是 .+ 读到的/);
+  assert.match(stale.container.textContent, /agent_supervisor/, "the last list stays, marked old");
+  await stale.unmount();
+});
+
+test("with 含已退出 on, a session's earlier terminal is listed beside the one its row opens", async () => {
+  // PR #353 review: an exited terminal and its live successor of one
+  // session; both addresses were dropped from the terminal list.
+  const fleet = [fleetAgent("session_worker_docs_590", { kind: "working", since_ms: Date.now() - 60_000 })];
+  const host = terminalHost([]);
+  const owned = (address: string, live: boolean) => ({
+    ...discoveredTerminal(address),
+    origin: { kind: "spawn_managed", owner_session: "session_worker_docs_590", terminal_name: `spawn-${address}`, workspace: "/repo" },
+    state: live ? { state: "live", pid: 4242 } : { state: "exited", cause: { kind: "code", code: 0 } },
+  });
+  host.listed = [owned("earlier-t1", false), owned("current-t9", true)];
+  const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  await view.click(view.button("含已退出"));
+  const terminals = view.container.find(
+    "the terminal list",
+    (element) => element.nodeName === "UL" && /earlier-t1/.test(element.textContent),
+  );
+  assert.match(terminals.textContent, /earlier-t1/);
+  assert.doesNotMatch(terminals.textContent, /current-t9/, "the live one is the row's");
+  await view.unmount();
+});
+
+test("a refused discovery (401, 403) reads as a failure in plain words, never the server's", async () => {
+  // PR #353 review round 2: a rendered 403 showed the server's raw text.
+  for (const status of [401, 403]) {
+    const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+    const host = terminalHost([]);
+    host.discoveryFails = status;
+    const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+    const text = view.container.textContent;
+    assert.match(text, /无权查看这台主机的终端 · 还没有读到过/, `${status}`);
+    assert.doesNotMatch(text, /herdr-core|connection refused|unauthorized|forbidden/i, `${status}: never the server's words`);
+    assert.doesNotMatch(text, /没有终端|没有它的终端/, `${status}: no empty host`);
+    await view.unmount();
+  }
+});
+
+test("the Agents header counts nothing: no badge mixing the log's agents with this host's terminals", async () => {
+  // PR #353 review round 2: one number of two different lists.
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const view = await mountConsole(terminalHost(["t1", "t2"]), null, {
+    fleet: { agents: fleet, error: null, checkedAt: Date.now() },
+  });
+  const header = view.container.find("the page title", (element) => element.nodeName === "H1");
+  assert.equal(header.textContent, "Agents");
+  assert.doesNotMatch(header.parentNode?.textContent ?? "", /\d/, "no count beside the title");
+  await view.unmount();
+});
+
+test("an empty host says so once; the pane points to the agents' details and their input", async () => {
+  // PR #353 round 3 review: "No terminals on this host" twice, and a hint
+  // that input needs the worker's host.
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const view = await mountConsole(terminalHost([]), null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  const text = view.container.textContent;
+  assert.equal(text.split("这台主机上没有终端").length - 1, 1, text);
+  assert.match(text, /打开左侧智能体的详情/);
+  assert.match(text, /在它的详情里可以给它发消息/);
+  assert.doesNotMatch(text, /输入只在|input .*only/);
+  await view.unmount();
+});
+
+test("a refused read again after a successful one says when the list was last read, and hides it", async () => {
+  // PR #353 round 3 review: a 403 after a read said "never read yet".
+  for (const status of [401, 403]) {
+    const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+    const host = terminalHost(["t1"]);
+    const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+    const rowsOfT1 = () =>
+      view.container.findAll((element) => element.nodeName === "LI" && /t1/.test(element.textContent)).length;
+    assert.ok(rowsOfT1() > 0, `${status}: read`);
+    host.discoveryFails = status;
+    await view.click(view.button(REFRESH));
+    const text = view.container.textContent;
+    assert.match(text, /无权查看这台主机的终端 · 上次读到是/, `${status}: ${text}`);
+    assert.doesNotMatch(text, /还没有读到过/, `${status}`);
+    assert.equal(rowsOfT1(), 0, `${status}: the refused list is hidden`);
+    await view.unmount();
+  }
 });

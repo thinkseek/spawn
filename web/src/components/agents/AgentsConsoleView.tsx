@@ -91,6 +91,7 @@ import {
   postGlobalAgentQueueReorder,
   postGlobalAgentQueueRequeue,
 } from "../../agentRuntimeApi";
+import { agentRoster, noTerminalPicked, terminalsReadState, type FleetRead } from "../../agentRoster.ts";
 import { relativeTime } from "../../format";
 import type { SessionRole } from "../../token.ts";
 import { pageHidden } from "../../validated";
@@ -166,12 +167,23 @@ interface AgentsConsoleViewProps {
   role: SessionRole;
   selectedAddress: string | null;
   onSelectAddress: (address: string | null) => void;
+  /** The fleet poll (`/api/fleet`): every agent of the log, its error and
+   * when it last answered. The list shows them whether or not this host has
+   * terminals (agentRoster.ts). */
+  fleet?: FleetRead;
+  /** Open an agent that has no terminal on this host: its Fleet page. */
+  onOpenAgent?: (sessionId: string) => void;
 }
+
+const NO_AGENT_PAGE = () => undefined;
+const NO_FLEET: FleetRead = { agents: null, error: null, checkedAt: null };
 
 export function AgentsConsoleView({
   role,
   selectedAddress,
   onSelectAddress,
+  fleet = NO_FLEET,
+  onOpenAgent = NO_AGENT_PAGE,
 }: AgentsConsoleViewProps) {
   const [includeAll, setIncludeAll] = useState(false);
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
@@ -493,9 +505,26 @@ export function AgentsConsoleView({
     return [];
   }, [discovery]);
 
+  // The log's agents first, each with this host's terminal of it; the list
+  // of terminals below holds the rest of this host's terminals.
+  const { agents: fleetAgents, error: fleetError, checkedAt: fleetCheckedAt } = fleet;
+  const roster = useMemo(
+    () =>
+      agentRoster(
+        { agents: fleetAgents, error: fleetError, checkedAt: fleetCheckedAt },
+        visibleAgentsForRole(rawAgents, role),
+        includeAll,
+        locale,
+        query,
+      ),
+    [fleetAgents, fleetError, fleetCheckedAt, rawAgents, role, includeAll, locale, query],
+  );
+  const terminalsRead = terminalsReadState(discovery, locale);
+  // Only a discovery that answered may say this host has no terminals.
+  const unpicked = noTerminalPicked(rawAgents.length > 0, locale);
+
   const visibleAgents = useMemo(() => {
-    const roleAgents = visibleAgentsForRole(rawAgents, role);
-    return roleAgents.filter((agent) => {
+    return roster.terminals.filter((agent) => {
       if (
         originFilter === "spawn_managed" &&
         agent.origin.kind !== "spawn_managed"
@@ -507,7 +536,7 @@ export function AgentsConsoleView({
       }
       return matchesSearch(agent, query);
     });
-  }, [rawAgents, role, originFilter, query]);
+  }, [roster, originFilter, query]);
 
   useEffect(() => {
     if (discovery.kind !== "ready") return;
@@ -1838,7 +1867,6 @@ export function AgentsConsoleView({
             <h1 className="truncate text-body font-semibold text-foreground">
               Agents
             </h1>
-            <Badge tone="neutral" count={visibleAgents.length} />
             {isReadOnly && (
               <Badge
                 tone="info"
@@ -1870,8 +1898,8 @@ export function AgentsConsoleView({
           className={cx(chip(includeAll), "pointer-coarse:h-10", FOCUS_RING)}
           title={tr(
             locale,
-            "列表中也显示已退出的终端",
-            "Also list terminals that have exited",
+            "列表中也显示已退出的智能体和终端",
+            "Also list agents and terminals that have exited",
           )}
         >
           {tr(locale, "含已退出", "Include exited")}
@@ -1900,8 +1928,9 @@ export function AgentsConsoleView({
           originFilter={originFilter}
           onOriginFilterChange={setOriginFilter}
           rawAgents={rawAgents}
+          roster={roster}
+          terminalsRead={terminalsRead}
           visibleAgents={visibleAgents}
-          discovery={discovery}
           selectedAddress={selectedAddress}
           includeAll={includeAll}
           isReadOnly={isReadOnly}
@@ -1909,6 +1938,7 @@ export function AgentsConsoleView({
             onSelectAddress(address);
             setMobileDetailOpen(true);
           }}
+          onOpenAgent={onOpenAgent}
         />
 
         <section
@@ -1937,12 +1967,8 @@ export function AgentsConsoleView({
             <div className="grid min-h-60 flex-1 place-items-center">
               <EmptyState
                 icon={<SquareTerminal size={20} />}
-                title={tr(locale, "选择一个终端", "Pick a terminal")}
-                hint={tr(
-                  locale,
-                  "从左侧列表选择终端，查看实时屏幕并向它发送指令。",
-                  "Pick a terminal on the left to watch its screen and send it messages.",
-                )}
+                title={unpicked.title}
+                hint={unpicked.hint}
               />
             </div>
           ) : scopedSnapshotState.kind === "forbidden_external" ? (
