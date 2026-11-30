@@ -90,6 +90,25 @@ fn user_turn(content: &Value, uuid: &str) -> Vec<Normalized> {
     }
 }
 
+/// The `session.compacted` of a `compact_boundary` line, keyed by the line:
+/// what started it and the tokens before it, from its `compactMetadata`
+/// when the line names them.
+fn compacted(value: &Value, uuid: &str) -> Normalized {
+    let meta = value.get("compactMetadata");
+    keyed(
+        EventKind::SessionCompacted {
+            trigger: meta
+                .and_then(|meta| meta.get("trigger"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            pre_tokens: meta
+                .and_then(|meta| meta.get("preTokens"))
+                .and_then(Value::as_u64),
+        },
+        format!("{uuid}:compacted"),
+    )
+}
+
 /// The events in one Claude Code transcript line. Which lines are an
 /// execution's is decided by where they are in the file (the Bridge reads
 /// from the transcript's length when the execution started), never by the
@@ -106,7 +125,9 @@ fn user_turn(content: &Value, uuid: &str) -> Vec<Normalized> {
 /// - each `tool_use` block of an assistant line starts a tool, and each
 ///   `tool_result` block of a user line ends one, failed when `is_error`;
 /// - `system`/`turn_duration`, written when a turn ends, and an interrupt
-///   stop the turn; an API error line fails it.
+///   stop the turn; an API error line fails it;
+/// - `system`/`compact_boundary`, written when the engine compacts the
+///   session's context, is `session.compacted` (`compacted`).
 ///
 /// Sub-agent (`isSidechain`) lines are the sub-agent's, not the session's.
 ///
@@ -150,6 +171,9 @@ pub fn claude_line(line: &str) -> Vec<Normalized> {
             },
             uuid.to_string(),
         )],
+        Some("system") if field("subtype") == Some("compact_boundary") => {
+            vec![compacted(&value, uuid)]
+        }
         Some("assistant")
             if value.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) =>
         {

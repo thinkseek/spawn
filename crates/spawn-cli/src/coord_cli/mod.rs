@@ -10,6 +10,7 @@
 //! evicted is rebuilt from the log ([`show`]). Nothing here reads or writes
 //! the D6 `tree` or `blob` namespaces.
 
+pub(crate) mod bundle;
 pub(crate) mod cas;
 mod contracted;
 mod decide;

@@ -1,7 +1,8 @@
 #![cfg(test)]
 
 //! A report waiting for review cites a sealed handoff by its outcome and
-//! digest, its summary quoted; a prose report reads as it always did.
+//! digest, never a quote of it; a prose report (a brief-only task's) reads
+//! as it always did.
 
 use serde_json::json;
 use spawn_core::coord::Sha256;
@@ -38,9 +39,12 @@ fn a_sealed_handoff_is_cited_by_its_outcome_and_digest() {
         format!(
             "task #612 revision 2 (ephemeral, mission #7): `task accept --id 612 --revision 2` or \
              `task reject --id 612 --revision 2 --note ...`; outcome done; handoff {digest} \
-             (`spawn context show {digest}`); its summary, quoted: «Stub prompt written. Prompt \
-             tests pass.»"
+             (`spawn context show {digest}` for its summary, facts and artifacts)"
         )
+    );
+    assert!(
+        !done.contains('«'),
+        "a sealed handoff is never quoted: {done}"
     );
     let blocked = report_line(&note(&json!({
         "digest": digest.to_string(),

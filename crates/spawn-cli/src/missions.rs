@@ -1941,7 +1941,20 @@ fn episodes_cmd(store: &spawn_postgres::PostgresStore, flags: &Flags) -> Result<
         return Ok(i32::from(!parity_ok));
     }
 
-    let (episodes, summary) = store.replay_episodes(mission_id, strict).map_err(err)?;
+    // From the replay checkpoint kept in the context store, when there is
+    // one: only the records after it are read (the parity check above
+    // always folds the whole stream).
+    let (episodes, summary) = match crate::coord_cli::cas::ContextCas::locate(None)
+        .and_then(|dir| crate::coord_cli::cas::ContextCas::open(&dir))
+    {
+        Ok(cas) => {
+            let (episodes, summary, _) = store
+                .replay_episodes_cached(mission_id, strict, &cas)
+                .map_err(err)?;
+            (episodes, summary)
+        }
+        Err(_) => store.replay_episodes(mission_id, strict).map_err(err)?,
+    };
     if as_json {
         let payload = build_episodes_cli_payload(mission_id, strict, &episodes, &summary, None);
         print(&payload);

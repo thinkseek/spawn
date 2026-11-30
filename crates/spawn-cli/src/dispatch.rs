@@ -83,7 +83,9 @@
 //! keys and tags (docs/fleet-architecture.md §3, docs/design.md §14).
 
 mod charter;
+mod context_view;
 pub(crate) mod digest;
+mod drift;
 mod jobs;
 #[cfg(test)]
 mod resume_replay;
@@ -566,6 +568,12 @@ pub(crate) enum Why {
     /// `spawn integrate`'s own landing path ([`digest::main_advanced_news`],
     /// told once).
     MainAdvanced,
+    /// A move under an open task conflicts with it, or with a path it holds
+    /// exclusively (`task.drifted` with `replan`, [`drift`]): nothing more is
+    /// typed into its worker, and the supervisor writes the contract's next
+    /// revision or cancels it. A condition while the drift is the task's
+    /// latest under its contract.
+    Drift,
 }
 
 impl Why {
@@ -855,6 +863,10 @@ pub(crate) struct Reading {
     /// On this host's clock, and after this pass: a time already reached is
     /// the step's to act on now, not a wait.
     pub(crate) due_ms: Option<i64>,
+    /// The drifts of open tasks under their latest contracts ([`drift`]):
+    /// their replans are among the plan's escalations, and the step merges
+    /// or notes the rest.
+    pub(crate) drifts: Vec<spawn_postgres::PendingDrift>,
 }
 
 /// The plan for this moment, reading only: the host's news (the disk items
@@ -1002,6 +1014,17 @@ pub(crate) fn read_plan(
         Err(error) => lines.push(format!("dispatch: stalls: {error}")),
     }
     host.extend(jobs::items(&rows, bounds.job));
+    // A drift read that failed costs this pass its drift items, never its
+    // deliveries (a restricted login cannot read the control log).
+    let drifts = match store.pending_drifts() {
+        Ok(drifts) => drifts,
+        Err(spawn_core::port::StoreError::Rejected(_)) => Vec::new(),
+        Err(error) => {
+            lines.push(format!("dispatch: drifts: {error}"));
+            Vec::new()
+        }
+    };
+    host.extend(drift::escalations(&drifts));
     let mut plan = decide_with(&rows, &work, &host, supervised, now, spawn);
     // An order no task can meet is said in the log once per tag, the
     // first pass that has it untold.
@@ -1015,6 +1038,11 @@ pub(crate) fn read_plan(
     }
     if let Some(deployed) = deployed.filter(|_| supervised) {
         charter::give(&mut plan, &rows, deployed);
+        // A compacted supervisor is re-grounded at its next idle prompt,
+        // unless the charter takes that turn ([`context_view`]).
+        lines.extend(context_view::give(&mut plan, &rows, || {
+            crate::coord_view::CoordinatorView::read(store)
+        }));
     }
     Ok(Reading {
         rows,
@@ -1022,6 +1050,7 @@ pub(crate) fn read_plan(
         plan,
         lines,
         due_ms: due,
+        drifts,
     })
 }
 
@@ -1169,12 +1198,28 @@ pub(crate) fn step(
         (rows, work) = load(store, waits)?;
     }
     let watched_sources = digest::sync_external_main(store, "dispatch", &mut lines);
+    // Each contracted task's new checkpoint extends its leases, or drifts
+    // the task that holds them exclusively ([`crate::drift::checkpoints`]).
+    // An extension's contract files are written again now, not a pass
+    // later, so a handoff sealed after it names the revision its worker
+    // works under (the stale-contract refusal stays the backstop).
+    if root.is_some() {
+        let judged = crate::drift::checkpoints(store);
+        lines.extend(judged.lines);
+        if judged.extended {
+            (rows, work) = load(store, waits)?;
+            if let Some(mounts) = &mounts {
+                lines.extend(deliver::materialize_contexts(&work, mounts));
+            }
+        }
+    }
     let Reading {
+        rows,
         work,
         mut plan,
         lines: read,
         due_ms,
-        ..
+        drifts,
     } = read_plan(
         store,
         (rows, work),
@@ -1204,6 +1249,9 @@ pub(crate) fn step(
         plan.orders,
         &mut lines,
     )?;
+    // Drifts: a rebase merged and a refresh noted at the worker's idle
+    // prompt; a replan is already among the digest's items ([`drift`]).
+    drift::react(store, root, &rows, &drifts, &principal, &mut lines);
     // A `recovered` disk record stops being a digest item after its day
     // without a record of its own: that moment is a time this step waits for.
     let at = now_ms();

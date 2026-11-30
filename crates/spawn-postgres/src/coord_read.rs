@@ -327,7 +327,7 @@ fn bundle_inputs(value: &Value) -> Result<BundleInputs, String> {
 }
 
 /// One sibling lease, `{task, kind, path, mode}` as `coord_leases` holds it.
-fn sibling(value: &Value) -> Result<(i64, FileLockLease), String> {
+pub(crate) fn sibling(value: &Value) -> Result<(i64, FileLockLease), String> {
     let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
     let task = value
         .get("task")

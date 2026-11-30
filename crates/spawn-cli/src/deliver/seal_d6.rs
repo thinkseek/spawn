@@ -54,6 +54,12 @@ impl<'a> D6Tree<'a> {
         Self { cas, root }
     }
 
+    /// The tree's root digest: what a write-free merge probe
+    /// (`spawn_host::predict_conflicts`) compares.
+    pub(crate) const fn root(&self) -> &Digest {
+        &self.root
+    }
+
     /// The tree of the main that the `base_merged` commit `merge` merged
     /// into a task's branch ([`main_parent`]): what the task's changes are
     /// measured from after it, so the work the merge carried over stays in
