@@ -279,3 +279,58 @@ fn pr357_round3_preserves_prose_after_begin() {
         "42:An RSA key begins with [redacted] and ends with a matching footer."
     );
 }
+
+#[test]
+fn pr357_round5_full_row_above_short_tail() {
+    let full = "A".repeat(64);
+    let end = "-----END RSA PRIVATE KEY-----";
+    for (prefix, footer) in [
+        ("+", format!("+{end}")),
+        ("", format!("'{end}'")),
+        ("", format!("foo {end}")),
+    ] {
+        let row = format!("{prefix}{full}");
+        let tail = format!("{prefix}QQ==");
+        let excerpt = pr357_round3_excerpt(&[&row, &tail, &footer]);
+        assert!(!excerpt.contains(full.as_str()), "{excerpt:?}");
+    }
+}
+
+#[test]
+fn pr357_round5_preserves_inline_reference() {
+    for (input, expected) in [
+        (
+            "See 42:Permissions -----END RSA PRIVATE KEY----- in the example.",
+            "See 42:Permissions [redacted] in the example.",
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY----- 42:Permissions",
+            "[redacted] 42:Permissions",
+        ),
+    ] {
+        assert_eq!(crate::redact::redact(input), expected);
+    }
+}
+
+#[test]
+fn pr357_round5_preserves_non_checksum_output() {
+    let input = "= 2026\nAn RSA key ends with -----END RSA PRIVATE KEY----- here.";
+    let expected = "= 2026\nAn RSA key ends with [redacted] here.";
+    assert_eq!(crate::redact::redact(input), expected);
+}
+
+#[test]
+fn pr357_round5_preserves_heading_by_marker_prose() {
+    for (input, expected) in [
+        (
+            "Deployment\nAn RSA key ends with -----END RSA PRIVATE KEY----- here.",
+            "Deployment\nAn RSA key ends with [redacted] here.",
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY----- and more\nDeployment\nis scheduled.",
+            "[redacted] and more\nDeployment\nis scheduled.",
+        ),
+    ] {
+        assert_eq!(crate::redact::redact(input), expected);
+    }
+}
