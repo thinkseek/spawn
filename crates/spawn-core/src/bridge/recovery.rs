@@ -218,10 +218,11 @@ impl Bridge {
         }
     }
 
-    /// Append the waiting commit records of every session, each on its own:
-    /// one that the log keeps refusing is warned and stays waiting, and the
-    /// other sessions go on.
-    pub(super) fn flush_unrecorded(&self, report: &mut TickReport) {
+    /// Append the waiting commit records of every session, each on its own
+    /// ([`Self::record_waiting_commits`]): one that the log keeps refusing
+    /// is warned and stays waiting, and the other sessions go on; a lost
+    /// database ends the pass.
+    pub(super) fn flush_unrecorded(&self, report: &mut TickReport) -> Result<(), StoreError> {
         let waiting: Vec<SessionId> = self
             .unrecorded_commits_lock()
             .keys()
@@ -229,11 +230,8 @@ impl Bridge {
             .cloned()
             .collect();
         for session in waiting {
-            if let Err(error) = self.record_unrecorded_commit(&session) {
-                report.warnings.push(format!(
-                    "{session}: a commit record waits, its append failed: {error}"
-                ));
-            }
+            self.record_waiting_commits(&session, report)?;
         }
+        Ok(())
     }
 }

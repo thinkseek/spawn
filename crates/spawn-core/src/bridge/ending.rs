@@ -67,12 +67,9 @@ impl Bridge {
             active.follow.end_error = None;
             return self.finish_end(agent_id, session, active, ending, report);
         }
-        // A checkpoint whose record waits is recorded before the end.
-        if let Err(error) = self.record_unrecorded_commit(session) {
-            report.warnings.push(format!(
-                "{session}: a commit record waits, its append failed: {error}; the end is \
-                 tried again"
-            ));
+        // A checkpoint whose record waits is recorded before the end; while
+        // it waits, the end is tried again.
+        if !self.record_waiting_commits(session, report)? {
             return Ok(false);
         }
         let now = self.clock.now().0;
