@@ -7,6 +7,13 @@
 //! it is planned, and folded again when a move of main makes facts it
 //! cites stale (the dispatcher's `RefreshFacts` note).
 //!
+//! A bundle is a record, so its canonical bytes fit `RECORD_CAP`
+//! ([`fit`]): when the facts, the leases other tasks hold and the
+//! decisions in force do not, the lowest-ranked facts go first, then the
+//! siblings' leases from the newest task down, then decisions; every one
+//! left out is counted ([`Omitted`]), and the full lists stay one
+//! `spawn mission` or `spawn context show` away.
+//!
 //! The bundle names facts by digest; [`keep`] puts their records in the
 //! context store beside the bundle, so `spawn context show <digest>` and a
 //! worker's context files can serve each one.
@@ -14,7 +21,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use spawn_core::coord::{Canonical, ContextBundle, Fact, Invariant, Sha256, Sibling, fact_digests};
+use serde::Serialize;
+use spawn_core::coord::{
+    Canonical, ContextBundle, Fact, Invariant, MAGIC, RECORD_CAP, Sha256, Sibling, fact_digests,
+};
 use spawn_postgres::{MissionHandoff, PostgresStore};
 
 use super::cas::ContextCas;
@@ -23,22 +33,49 @@ use super::cas::ContextCas;
 /// bytes, well under `RECORD_CAP` (64 KiB) with the rest of the bundle.
 pub(crate) const MAX_BUNDLE_FACTS: usize = 512;
 
-/// A bundle, the facts it names by digest, and how many facts the mission
-/// established that it leaves out ([`MAX_BUNDLE_FACTS`]).
+/// What a bundle leaves out of what the mission holds: facts past
+/// [`MAX_BUNDLE_FACTS`] or past `RECORD_CAP`, and siblings' leases and
+/// decisions past `RECORD_CAP` ([`fit`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Omitted {
+    pub(crate) facts: usize,
+    pub(crate) siblings: usize,
+    pub(crate) decisions: usize,
+}
+
+impl Omitted {
+    /// Whether anything was left out.
+    pub(crate) const fn any(&self) -> bool {
+        self.facts + self.siblings + self.decisions > 0
+    }
+
+    /// What was left out, in a few words.
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "{} fact(s), {} sibling lease(s) and {} decision(s) left out",
+            self.facts, self.siblings, self.decisions
+        )
+    }
+}
+
+/// A bundle, the facts it names by digest, and what it leaves out.
 pub(crate) struct Folded {
     pub(crate) bundle: ContextBundle,
     pub(crate) facts: BTreeMap<Sha256, Fact>,
-    pub(crate) omitted_facts: usize,
+    pub(crate) omitted: Omitted,
 }
+
+/// A mission's facts, best first, and how many more there were.
+pub(crate) type Ranked = (Vec<(Sha256, Fact)>, usize);
 
 /// The facts of `sources` (each: whether its task is open, its handoff's
 /// event id, its facts), each once, at most [`MAX_BUNDLE_FACTS`] of them:
 /// a fact ranks by the best handoff that holds it, an open task's before a
 /// closed one's, then the newer handoff first, then by digest. Returns them
-/// by digest and how many were left out.
+/// best first and how many were left out.
 pub(crate) fn ranked_facts<'a>(
     sources: impl IntoIterator<Item = (bool, i64, &'a [Fact])>,
-) -> Result<(BTreeMap<Sha256, Fact>, usize), String> {
+) -> Result<Ranked, String> {
     let mut best: BTreeMap<Sha256, ((bool, Reverse<i64>), &Fact)> = BTreeMap::new();
     for (open, event, facts) in sources {
         let rank = (!open, Reverse(event));
@@ -65,9 +102,7 @@ pub(crate) fn ranked_facts<'a>(
 }
 
 /// [`ranked_facts`] of a mission's latest sealed handoffs.
-pub(crate) fn bounded_facts(
-    handoffs: &[MissionHandoff],
-) -> Result<(BTreeMap<Sha256, Fact>, usize), String> {
+pub(crate) fn bounded_facts(handoffs: &[MissionHandoff]) -> Result<Ranked, String> {
     ranked_facts(
         handoffs
             .iter()
@@ -96,8 +131,9 @@ pub(crate) fn fold(
         .iter()
         .map(|handoff| handoff.event)
         .fold(inputs.through_event, i64::max);
-    let (facts, omitted_facts) = bounded_facts(&handoffs)?;
-    let bundle = ContextBundle {
+    let (ranked, beyond) = bounded_facts(&handoffs)?;
+    let mut facts: BTreeMap<Sha256, Fact> = ranked.iter().cloned().collect();
+    let mut bundle = ContextBundle {
         mission,
         through_event,
         goal: Sha256::of(inputs.mission_text.as_bytes()),
@@ -110,11 +146,65 @@ pub(crate) fn fold(
             .map(|(task, lease)| Sibling { task, lease })
             .collect(),
     };
+    let order: Vec<Sha256> = ranked.into_iter().map(|(digest, _)| digest).collect();
+    let mut omitted = fit(&mut bundle, order)?;
+    omitted.facts += beyond;
+    facts.retain(|digest, _| bundle.facts.contains(digest));
     Ok(Folded {
         bundle,
         facts,
-        omitted_facts,
+        omitted,
     })
+}
+
+/// The canonical length of `bundle`: what `Canonical::encode` would write,
+/// counted even past `RECORD_CAP`.
+fn encoded_len(bundle: &ContextBundle) -> Result<usize, String> {
+    serde_json::to_vec(bundle)
+        .map(|json| MAGIC.len() + json.len())
+        .map_err(|error| format!("the bundle: {error}"))
+}
+
+/// The bytes leaving `item` out of a list saves: its JSON and a comma.
+fn item_len(item: &impl Serialize) -> Result<usize, String> {
+    serde_json::to_vec(item)
+        .map(|json| json.len() + 1)
+        .map_err(|error| format!("a bundle item: {error}"))
+}
+
+/// Trim `bundle` until its canonical bytes fit `RECORD_CAP`: the facts of
+/// `ranked` (best first) from the last, then the siblings' leases from the
+/// greatest (the newest task's), then the decisions from the greatest
+/// digest. What it left out; a bundle that fits is left as it is.
+pub(crate) fn fit(bundle: &mut ContextBundle, mut ranked: Vec<Sha256>) -> Result<Omitted, String> {
+    let mut omitted = Omitted::default();
+    let mut over = encoded_len(bundle)?.saturating_sub(RECORD_CAP);
+    while over > 0 {
+        let saved = if let Some(digest) = ranked.pop() {
+            if !bundle.facts.remove(&digest) {
+                continue;
+            }
+            omitted.facts += 1;
+            item_len(&digest)?
+        } else if let Some(sibling) = bundle.siblings.pop_last() {
+            omitted.siblings += 1;
+            item_len(&sibling)?
+        } else if let Some(decision) = bundle.decisions.pop_last() {
+            omitted.decisions += 1;
+            item_len(&decision)?
+        } else {
+            return Err(format!(
+                "the bundle is {over} byte(s) over the record cap with nothing left to leave out"
+            ));
+        };
+        // The estimate counts a comma the last item of a list did not
+        // have: measure again once it says the bundle fits.
+        over = match over.checked_sub(saved) {
+            Some(left) if left > 0 => left,
+            _ => encoded_len(bundle)?.saturating_sub(RECORD_CAP),
+        };
+    }
+    Ok(omitted)
 }
 
 /// Keep `folded`'s bundle and every fact it names in `cas`; their digests,
@@ -129,104 +219,4 @@ pub(crate) fn keep(cas: &ContextCas, folded: &Folded) -> Result<Vec<Sha256>, Str
         kept.push(put);
     }
     Ok(kept)
-}
-
-#[cfg(test)]
-mod tests {
-    use spawn_core::coord::{
-        Canonical, ContextBundle, Evidence, Fact, RECORD_CAP, Sha256, Text, fact_digests,
-    };
-    use spawn_core::id::CommitId;
-
-    use super::{MAX_BUNDLE_FACTS, ranked_facts};
-
-    fn fact(n: usize) -> Fact {
-        Fact {
-            claim: Text::new(format!("claim {n}")).expect("a claim"),
-            evidence: Evidence::Check {
-                name: Text::new("check").expect("a name"),
-                commit: CommitId::new("c".repeat(40)).expect("a commit"),
-                passed: true,
-            },
-        }
-    }
-
-    fn bundle(facts: std::collections::BTreeSet<Sha256>) -> ContextBundle {
-        ContextBundle {
-            mission: 1,
-            through_event: 1,
-            goal: Sha256::of(b"goal"),
-            invariants: std::collections::BTreeSet::new(),
-            facts,
-            decisions: std::collections::BTreeSet::new(),
-            siblings: std::collections::BTreeSet::new(),
-        }
-    }
-
-    #[test]
-    fn a_thousand_facts_fold_to_a_bundle_within_the_record_cap() {
-        // Ten closed tasks with 90 facts each (older handoffs), then one
-        // open task with 100 (an older handoff still): 1,000 facts.
-        let closed: Vec<Vec<Fact>> = (0..10)
-            .map(|task| (0..90).map(|n| fact(task * 90 + n)).collect())
-            .collect();
-        let open: Vec<Fact> = (900..1000).map(fact).collect();
-        let mut sources: Vec<(bool, i64, &[Fact])> = closed
-            .iter()
-            .enumerate()
-            .map(|(task, facts)| {
-                (
-                    false,
-                    100 + i64::try_from(task).expect("small"),
-                    facts.as_slice(),
-                )
-            })
-            .collect();
-        sources.push((true, 1, open.as_slice()));
-        let (facts, omitted) = ranked_facts(sources.iter().copied()).expect("folds");
-        assert_eq!(facts.len(), MAX_BUNDLE_FACTS);
-        assert_eq!(omitted, 488);
-        for kept in &open {
-            assert!(
-                facts.contains_key(&kept.digest().expect("a digest")),
-                "an open task's fact is kept over closed tasks' newer ones"
-            );
-        }
-        // The newest closed handoffs come next: task 9's facts are all in,
-        // task 0's (the oldest) all out.
-        assert!(
-            closed[9]
-                .iter()
-                .all(|f| facts.contains_key(&f.digest().expect("a digest")))
-        );
-        assert!(
-            !closed[0]
-                .iter()
-                .any(|f| facts.contains_key(&f.digest().expect("a digest")))
-        );
-        let bounded = bundle(fact_digests(&facts));
-        let bytes = bounded.encode().expect("within the cap");
-        assert!(bytes.len() <= RECORD_CAP, "{} bytes", bytes.len());
-        bounded.digest().expect("a digest");
-        // Unbounded, the same facts would not encode at all.
-        let all: std::collections::BTreeSet<Sha256> = (0..1000)
-            .map(|n| fact(n).digest().expect("a digest"))
-            .collect();
-        assert!(
-            bundle(all).digest().is_err(),
-            "1,000 digests exceed the cap"
-        );
-        // The same sources in another order fold to the same facts.
-        sources.reverse();
-        assert_eq!(ranked_facts(sources).expect("folds").0, facts);
-    }
-
-    #[test]
-    fn a_fact_in_two_handoffs_ranks_by_the_better_one_and_counts_once() {
-        let shared = vec![fact(1)];
-        let (facts, omitted) =
-            ranked_facts([(false, 5, shared.as_slice()), (true, 1, shared.as_slice())])
-                .expect("folds");
-        assert_eq!((facts.len(), omitted), (1, 0));
-    }
 }

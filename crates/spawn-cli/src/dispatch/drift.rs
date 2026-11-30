@@ -240,12 +240,14 @@ fn note(store: &PostgresStore, root: &Path, drift: &PendingDrift) -> Result<Stri
     cas.pin_task(drift.task, &kept)?;
     let bundle = kept[0];
     let shown: Vec<String> = stale.iter().take(3).map(ToString::to_string).collect();
-    let left_out = match folded.omitted_facts {
-        0 => String::new(),
-        n => format!(
-            " It names {} of the mission's facts (open tasks' and the newest first); {n} more are left out.",
-            folded.facts.len()
-        ),
+    let left_out = if folded.omitted.any() {
+        format!(
+            " It names {} of the mission's facts (open tasks' and the newest first); {}.",
+            folded.facts.len(),
+            folded.omitted.line()
+        )
+    } else {
+        String::new()
     };
     Ok(format!(
         "Spawn: {} changed file(s) that {} fact(s) your context cites were read from ({}{}). \

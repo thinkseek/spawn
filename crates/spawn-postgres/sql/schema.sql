@@ -2547,7 +2547,9 @@ create index if not exists mission_tasks_agent on mission_tasks (agent_id, id);
 -- `valid_digests`: the contract digests a drift of the task may name while
 -- this revision is its latest (spawn_coord_valid_digests): this one's, and
 -- those of the revisions it only extends with shared leases (an automatic
--- extension answers no drift); a substantive revision starts it again.
+-- extension answers no drift); a substantive revision starts it again. An
+-- empty one (a row an older binary folded) holds its own digest only
+-- (spawn_coord_held_digests).
 create table if not exists coord_contracts (
     task     bigint  not null,
     revision integer not null check (revision >= 1),
@@ -2631,6 +2633,15 @@ returns boolean language sql immutable as $$
 $$;
 revoke execute on function spawn_coord_shared_extension(jsonb, jsonb) from public;
 
+-- The digests a revision whose digest is `p_digest` holds, from its
+-- `valid_digests`: an empty array, a row an older binary's fold wrote
+-- before the column was filled, holds this revision's digest only.
+create or replace function spawn_coord_held_digests(p_valid text[], p_digest text)
+returns text[] language sql immutable as $$
+    select case when cardinality(p_valid) > 0 then p_valid else array[p_digest] end
+$$;
+revoke execute on function spawn_coord_held_digests(text[], text) from public;
+
 -- `valid_digests` of revision `p_revision` of task `p_task`'s contract
 -- (digest `p_digest`, JSON `p_contract`), as spawn_control_apply folds it:
 -- the previous revision's with this digest appended when this revision
@@ -2642,9 +2653,9 @@ create or replace function spawn_coord_valid_digests(p_task bigint, p_revision i
                                                      p_digest text, p_contract jsonb)
 returns text[] language sql stable as $$
     select coalesce(
-        (select p.valid_digests || p_digest from coord_contracts p
+        (select spawn_coord_held_digests(p.valid_digests, p.digest) || p_digest
+           from coord_contracts p
           where p.task = p_task and p.revision = p_revision - 1
-            and cardinality(p.valid_digests) > 0
             and spawn_coord_shared_extension(p.contract, p_contract) is true),
         array[p_digest])
 $$;
@@ -6505,7 +6516,8 @@ begin
     -- drift (coord_contracts.valid_digests).
     select c.digest, c.valid_digests into v_digest, v_valid from coord_contracts c
      where c.task = v_task order by c.revision desc limit 1;
-    if v_digest is null or (p_record ->> 'contract' = any(v_valid)) is not true then
+    if v_digest is null
+       or (p_record ->> 'contract' = any(spawn_coord_held_digests(v_valid, v_digest))) is not true then
         raise exception 'task %''s drift names contract %, not its latest (%) nor one the latest only extends with shared leases',
             v_task, p_record ->> 'contract', coalesce(v_digest, 'none') using errcode = '22023';
     end if;

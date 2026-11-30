@@ -22,7 +22,8 @@ with open_tasks as (
    where k.state in ('assigned', 'delivered', 'reported', 'revise', 'landing')
       or (k.state = 'accepted' and m.gate is not null)),
 latest as (
-  select distinct on (c.task) c.task, c.revision, c.digest, c.valid_digests
+  select distinct on (c.task) c.task, c.revision, c.digest,
+         spawn_coord_held_digests(c.valid_digests, c.digest) as valid_digests
     from coord_contracts c join open_tasks k on k.id = c.task
    order by c.task, c.revision desc),
 records as (

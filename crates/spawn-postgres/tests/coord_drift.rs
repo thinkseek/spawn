@@ -9,7 +9,8 @@
 //!   answers no drift: the drifts under the revision it extends stay
 //!   pending and a drift naming that revision is still taken, until a
 //!   substantive revision retires them; a refold rebuilds the same
-//!   `valid_digests`;
+//!   `valid_digests`, and a row an older binary folded with none holds its
+//!   own digest;
 //! - its keys (`drift-<task>-main-<to>`, `drift-<task>-sib-<event>`) make
 //!   the same drift one record, on another connection too (a restart);
 //! - pending drifts answer to a merge of main and to a new revision;
@@ -422,6 +423,50 @@ fn an_automatic_extension_keeps_drifts_pending_until_a_substantive_revision() {
         .batch_execute("select spawn_control_refold()")
         .expect("refold");
     assert_eq!(valid_digests(&schema, t), before);
+}
+
+#[test]
+fn a_contract_row_with_no_valid_digests_holds_its_own_digest() {
+    let (store, schema) = store("drift_no_valid");
+    let m = mission(&store, SOURCE);
+    let t = task(&store, m, "older");
+    let held = contract(t, m, SOURCE, 1, &[lease("src/a/", Exclusive)]);
+    store.task_contract(&held).expect("revision 1");
+    let one = held.digest().expect("a digest");
+    // A row as an older binary's fold writes it: the column left empty.
+    admin(&schema)
+        .execute(
+            "update coord_contracts set valid_digests = '{}' where task = $1",
+            &[&t],
+        )
+        .expect("an older row");
+    assert_eq!(valid_digests(&schema, t), [(1, Vec::<String>::new())]);
+    let cause = move_main(&store, &schema, 'a', 'b');
+    let drifted = store
+        .task_drifted(&drift(t, one, cause, rebase(&["src/a/x.rs"])))
+        .expect("a drift under its own digest");
+    assert_eq!(pending_events(&store), [drifted]);
+    let view = store.coordinator_view_inputs().expect("read");
+    assert_eq!(view["tasks"][0]["drift"]["action"], json!("rebase"));
+    // An extension of it carries its digest forward.
+    let leases = [
+        lease("src/a/", Exclusive),
+        lease("docs/feature-map/registry.json", Shared),
+    ];
+    let next = contract(t, m, SOURCE, 2, &leases);
+    store.task_contract(&next).expect("revision 2");
+    let two = next.digest().expect("a digest");
+    assert_eq!(pending_events(&store), [drifted]);
+    let chain = vec![one.to_string(), two.to_string()];
+    assert_eq!(valid_digests(&schema, t)[1], (2, chain.clone()));
+    // A refold rebuilds the rows from the log: none is empty after it.
+    admin(&schema)
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold");
+    assert_eq!(
+        valid_digests(&schema, t),
+        [(1, vec![one.to_string()]), (2, chain)]
+    );
 }
 
 #[test]
