@@ -1431,3 +1431,67 @@ fn a_finish_cut_inside_its_statement_is_undone_whole_and_done_once_after_a_recon
     assert_eq!(finished(&mut client), ("finished".to_owned(), 1));
     drop(owned);
 }
+
+/// PR #352's watched check across a reconnect: a reconnected store takes
+/// its worker again as a new backend, registered afresh, so the check the
+/// old backend wrote is not inherited (the execution reads unwatched), and
+/// the next check, written by the new backend, is trusted again. Both after
+/// a session still alive and after one the database ended.
+#[test]
+fn a_reconnected_store_is_watched_again_only_by_its_new_backends_check() {
+    use spawn_core::id::ExecutionId;
+    use spawn_core::port::CommandQueue;
+
+    const WORKER: &str = "spawn-watched";
+    let (store, schema) = store("reconnect_watched");
+    let mut client = admin(&schema);
+    let execution = ExecutionId::new("exec_watched_reconnect").expect("an execution");
+    let watched = |client: &mut Client| -> bool {
+        client
+            .query_one(
+                "select spawn_watched('session_watched_reconnect', $1)",
+                &[&execution.as_str()],
+            )
+            .expect("watched")
+            .get(0)
+    };
+    let checked_by = |client: &mut Client| -> Option<i32> {
+        client
+            .query_one(
+                "select checked_pid from spawn_bridge_shards where worker = $1",
+                &[&WORKER],
+            )
+            .expect("the registration")
+            .get(0)
+    };
+    let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+    store
+        .record_engine_check(WORKER, std::slice::from_ref(&execution))
+        .expect("a check");
+    let first = bridge_lock_holders(&mut client, WORKER);
+    assert_eq!(checked_by(&mut client), first.first().copied());
+    assert!(watched(&mut client));
+
+    for cut in [false, true] {
+        let before = bridge_lock_holders(&mut client, WORKER);
+        if cut {
+            drop_session(&mut client, before[0]);
+        }
+        store.reconnect().expect("reconnect");
+        let holder = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(holder.len(), 1, "{holder:?}");
+        assert_ne!(holder, before, "a new backend holds the worker");
+        assert_eq!(checked_by(&mut client), None, "registered afresh");
+        assert!(
+            !watched(&mut client),
+            "the old backend's check vouches for nothing"
+        );
+        store
+            .record_engine_check(WORKER, std::slice::from_ref(&execution))
+            .expect("the new backend's check");
+        assert_eq!(checked_by(&mut client), Some(holder[0]));
+        assert!(watched(&mut client), "watched again, by the new backend");
+    }
+    drop(owned);
+    assert!(!watched(&mut client));
+}

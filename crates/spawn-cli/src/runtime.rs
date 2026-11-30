@@ -51,9 +51,14 @@ impl Runtime {
     /// new session in place of its old one, the Bridge's worker taken again
     /// on it ([`spawn_postgres::PostgresStore::reconnect`]). The Bridge and
     /// the Observer keep what they folded of the log, which is still the
-    /// log: an outage costs no replay.
-    pub(crate) fn reconnect(&self) -> Result<(), String> {
-        self.store.reconnect().map_err(|error| error.to_string())
+    /// log: an outage costs no replay. The worker's new registration has no
+    /// engine check yet (`spawn_watched` trusts only the lock holder's own),
+    /// so the Bridge's next pass records one from the new session
+    /// ([`Bridge::name_retaken`]).
+    pub(crate) fn reconnect(&mut self) -> Result<(), String> {
+        self.store.reconnect().map_err(|error| error.to_string())?;
+        self.bridge.name_retaken();
+        Ok(())
     }
 }
 
@@ -3208,5 +3213,81 @@ mod tests {
             ),
             folded
         );
+    }
+
+    /// PR #352's engine check across a reconnect: the reconnected session
+    /// is a new backend, so the worker is registered afresh, without the
+    /// check the old backend wrote, and the Bridge's next pass writes its
+    /// check from the new backend (the lock holder `spawn_watched` matches
+    /// by pid and start time). It does so even though the engines it sees
+    /// are unchanged and the renewal interval has not run out. Both after a
+    /// session still alive and after one the database ended.
+    #[test]
+    fn a_reconnected_runtime_writes_its_engine_check_from_the_new_backend() {
+        const WORKER: &str = "spawn-loop-checked";
+        let schema = spawn_postgres::testing::TestSchema::new("runtime_checked");
+        let store = Arc::new(schema.store());
+        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
+            "spawn",
+            Arc::new(spawn_core::time::SystemClock),
+        ));
+        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
+        config.recover_worker_leases = true;
+        let bridge = spawn_core::bridge::Bridge::new(
+            store.clone(),
+            store.clone(),
+            memory.clone(),
+            memory,
+            config,
+        );
+        let observer = spawn_core::observe::Observer::new(store.clone());
+        let mut runtime =
+            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
+        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("the schema");
+        // The worker's check: the backend that wrote it, and whether that
+        // backend is the one alive with that pid (same start time).
+        let checked = |client: &mut postgres::Client| -> (Option<i32>, bool) {
+            let row = client
+                .query_one(
+                    "select b.checked_pid,
+                            coalesce(b.checked_backend_start = (
+                                select a.backend_start from pg_stat_activity a
+                                 where a.pid = b.checked_pid), false)
+                       from spawn_bridge_shards b where b.worker = $1",
+                    &[&WORKER],
+                )
+                .expect("the registration");
+            (row.get(0), row.get(1))
+        };
+        runtime.bridge.poll().expect("the first pass");
+        let first = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(checked(&mut client), (Some(first[0]), true));
+
+        for cut in [false, true] {
+            let before = bridge_lock_holders(&mut client, WORKER);
+            if cut {
+                drop_session(&mut client, before[0]);
+                assert!(runtime.bridge.work().is_err(), "the pass fails");
+            }
+            runtime.reconnect().expect("reconnect");
+            let holder = bridge_lock_holders(&mut client, WORKER);
+            assert_eq!(holder.len(), 1, "{holder:?}");
+            assert_ne!(holder, before, "a new backend holds the worker");
+            assert_eq!(
+                checked(&mut client),
+                (None, false),
+                "registered afresh: no check is inherited"
+            );
+            runtime.bridge.poll().expect("the next pass");
+            assert_eq!(
+                checked(&mut client),
+                (Some(holder[0]), true),
+                "the next pass writes its check from the new backend"
+            );
+        }
     }
 }
