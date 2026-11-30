@@ -64,10 +64,18 @@ impl Collectors {
     /// Start the collectors over the workspace `root` and the account's
     /// `home`.
     pub(super) fn start(root: Option<&Path>, home: Option<PathBuf>, prices: &cost::Prices) -> Self {
+        Self::over(|stop| {
+            cost::archive::start(root, prices, stop);
+            crate::serve::capabilities::start(stop);
+            cost::sessions::start(home, root, prices, stop);
+        })
+    }
+
+    /// The threads `start` begins, each given the stop this value sets
+    /// when it is dropped.
+    fn over(start: impl FnOnce(&Arc<AtomicBool>)) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        cost::archive::start(root, prices, &stop);
-        crate::serve::capabilities::start(&stop);
-        cost::sessions::start(home, root, prices, &stop);
+        start(&stop);
         Self { stop }
     }
 }

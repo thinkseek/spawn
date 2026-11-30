@@ -1190,7 +1190,12 @@ fn is_dynamic_execute(tokens: &[Token], i: usize, after_dot: bool) -> bool {
 }
 
 fn scan_dynamic_sql_text(scope: &str, text: &str, line: usize, violations: &mut Vec<Violation>) {
-    for sub in lex_sql(text, line) {
+    let subs = lex_sql(text, line);
+    let creates_trigger = creates_trigger(&subs);
+    for (idx, sub) in subs.iter().enumerate() {
+        if creates_trigger && is_trigger_event(&subs, idx) {
+            continue;
+        }
         if let Some(word) = sub.as_word()
             && (matches!(
                 word,
@@ -1204,6 +1209,33 @@ fn scan_dynamic_sql_text(scope: &str, text: &str, line: usize, violations: &mut 
             });
         }
     }
+}
+
+/// Whether dynamic SQL text is a `CREATE [OR REPLACE] [CONSTRAINT] TRIGGER`
+/// statement: DDL whose `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` name the
+/// events it fires on, never a write.
+fn creates_trigger(tokens: &[Token]) -> bool {
+    let words: Vec<&str> = tokens.iter().take(4).filter_map(Token::as_word).collect();
+    matches!(
+        words.as_slice(),
+        ["create", "trigger", ..]
+            | ["create", "constraint", "trigger", ..]
+            | ["create", "or", "replace", "trigger"]
+    )
+}
+
+/// Whether the word at `idx` is one of a trigger's events, as the static
+/// scan reads them: `insert`/`update`/`delete`/`truncate` right after
+/// `before`, `after`, `instead of` or another event's `or`.
+fn is_trigger_event(tokens: &[Token], idx: usize) -> bool {
+    let is_event = tokens[idx]
+        .as_word()
+        .is_some_and(|word| matches!(word, "insert" | "update" | "delete" | "truncate"));
+    let after_event_keyword = idx
+        .checked_sub(1)
+        .and_then(|prev| tokens[prev].as_word())
+        .is_some_and(|prev| matches!(prev, "before" | "after" | "of" | "or"));
+    is_event && after_event_keyword
 }
 
 fn concat_string_literals(tokens: &[Token]) -> Option<(String, usize)> {
@@ -3052,6 +3084,37 @@ fn mutation_rejects_dynamic_execute_dml_or_locks_and_truncate_or_merge_without_l
             "{name}: expected ForbiddenDynamicSql, got {errs:?}"
         );
     }
+
+    // A dynamic CREATE TRIGGER names its events, not a write; a write
+    // carried in the same text after it is refused all the same.
+    let trigger_ddl = wrap_with_valid_bootstrap(
+        "do $$\n\
+         declare v_table text := 'mission_tasks';\n\
+         begin\n\
+             execute format('create trigger t_fence before insert or update or delete on %I '\n\
+                            'for each statement execute function spawn_fence_check()', v_table);\n\
+         end $$;",
+        true,
+    );
+    audit_schema_sql(&trigger_ddl).expect("a dynamic CREATE TRIGGER's events are not DML");
+    let trigger_then_write = wrap_with_valid_bootstrap(
+        "do $$\n\
+         begin\n\
+             execute 'create trigger t_fence before insert on mission_tasks \
+                      for each statement execute function spawn_fence_check(); \
+                      delete from mission_tasks';\n\
+         end $$;",
+        true,
+    );
+    let errs = audit_schema_sql(&trigger_then_write)
+        .expect_err("a write after a dynamic CREATE TRIGGER must fail");
+    assert!(
+        errs.iter().any(|err| matches!(
+            err,
+            Violation::ForbiddenDynamicSql { detail, .. } if detail.contains("`delete`")
+        )),
+        "expected ForbiddenDynamicSql for the delete, got {errs:?}"
+    );
 
     let truncate_no_l0 = wrap_with_valid_bootstrap(
         "create or replace function spawn_trunc_no_l0() returns void language plpgsql as $$\n\

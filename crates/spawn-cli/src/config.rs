@@ -753,7 +753,7 @@ pub(crate) fn open_store() -> Result<PostgresStore, String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     match fence {
-        Some(fence) => store.fenced(fence).map_err(|error| error.to_string()),
+        Some(fence) => store.fenced(&fence).map_err(|error| error.to_string()),
         None => Ok(store),
     }
 }

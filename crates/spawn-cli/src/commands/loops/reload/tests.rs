@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use spawn_core::bridge::ModelRelay;
 
-use super::{Disk, Relay, Reloader, Settings};
+use super::{Check, Disk, Relay, Reloader, Settings};
 use crate::config_reload::{Lookup, Outcome};
 use crate::dispatch::Bounds;
 use crate::runtime::RelaySource;
@@ -26,9 +26,8 @@ fn environment(name: &str) -> Option<String> {
 }
 
 /// A relay check that answers: the relay as read.
-fn answers(relay: Option<ModelRelay>, _: Lookup<'_>) -> Result<Option<ModelRelay>, String> {
-    Ok(relay)
-}
+const ANSWERS: Check<'static> =
+    &|relay: Option<ModelRelay>, _: Lookup<'_>| -> Result<Option<ModelRelay>, String> { Ok(relay) };
 
 /// The settings in force at start over [`environment`].
 fn boot() -> Settings {
@@ -66,7 +65,7 @@ fn a_valid_reload_swaps_the_settings_whole_and_names_the_keys_only() {
          SPAWN_ALERT_DISK_LOW_GB=50\nSPAWN_ALERT_DISK_OK_GB = '60'\n\
          SPAWN_CHEAP_MODEL=deepseek-pro-secret-name\n"
     ));
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -111,7 +110,7 @@ fn a_valid_reload_swaps_the_settings_whole_and_names_the_keys_only() {
 #[test]
 fn a_reload_that_changes_nothing_keeps_the_boot_relay_and_names_no_key() {
     let (mut reloader, dir) = reloader_over("SPAWN_ALERT_DISK_OK_GB=45\n");
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -132,7 +131,7 @@ fn a_margin_under_its_threshold_fails_the_reload_and_keeps_the_settings_whole() 
     let (mut reloader, dir) = reloader_over(
         "SPAWN_STALL_GATE_SECS=120\nSPAWN_ALERT_DISK_LOW_GB=70\nSPAWN_ALERT_DISK_OK_GB=60\n",
     );
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Failed {
@@ -166,7 +165,7 @@ fn a_value_that_does_not_parse_fails_the_reload_naming_the_key_never_the_value()
         ),
     ] {
         let (mut reloader, dir) = reloader_over(text);
-        let outcome = reloader.reload(&environment, &answers);
+        let outcome = reloader.reload(&environment, ANSWERS);
         let line = outcome.line();
         assert!(
             matches!(&outcome, Outcome::Failed { reason } if reason.starts_with(key)),
@@ -184,7 +183,7 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_whole() {
         "SPAWN_DATABASE_URL=postgres://spawn:new-secret@127.0.0.1/spawn\n\
          SPAWN_WORKER=loop-2\nSPAWN_ENGINES=claude,agy\nSPAWN_STALL_GATE_SECS=120\n",
     );
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Refused {
@@ -210,11 +209,11 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_whole() {
 fn no_file_or_an_unreadable_line_fails_the_reload_and_names_no_path() {
     let mut reloader = Reloader::new(None, boot());
     assert!(matches!(
-        reloader.reload(&environment, &answers),
+        reloader.reload(&environment, ANSWERS),
         Outcome::Failed { reason } if reason.starts_with("SPAWN_RELOAD_FILE is not set")
     ));
     let (mut reloader, dir) = reloader_over("export SPAWN_STALL_GATE_SECS=120\n");
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     let line = outcome.line();
     assert!(
         matches!(&outcome, Outcome::Failed { reason } if reason.starts_with("SPAWN_RELOAD_FILE line 1: ")),
@@ -231,7 +230,7 @@ fn no_file_or_an_unreadable_line_fails_the_reload_and_names_no_path() {
 #[test]
 fn turning_the_relay_off_names_its_switch_alone_and_reloads_to_none() {
     let (mut reloader, dir) = reloader_over("SPAWN_MODEL_RELAY=off\n");
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -260,7 +259,7 @@ fn a_setting_outside_the_reloadable_ones_refuses_the_reload_whatever_it_is() {
         "SPAWN_STALL_GATE_SECS=120\nSPAWN_LOOP_INTERVAL_MS=250\nSPAWN_MODEL_PREFLIGHT=strict\n\
          SPAWN_WORKER=loop-1\n",
     );
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Refused {
@@ -345,7 +344,7 @@ fn a_variable_the_unit_unsets_but_the_file_holds_refuses_nothing_while_it_stays(
         "SPAWN_GATE_SANDBOX=1\n",
         "SPAWN_GATE_SANDBOX=1\nSPAWN_STALL_GATE_SECS=120\n",
     );
-    let outcome = reloader.reload(&environment, &answers);
+    let outcome = reloader.reload(&environment, ANSWERS);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -360,7 +359,7 @@ fn a_variable_the_unit_unsets_but_the_file_holds_refuses_nothing_while_it_stays(
     )
     .expect("the reload file");
     assert_eq!(
-        reloader.reload(&environment, &answers),
+        reloader.reload(&environment, ANSWERS),
         Outcome::Refused {
             keys: vec!["SPAWN_GATE_SANDBOX".to_string()]
         }

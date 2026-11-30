@@ -156,13 +156,30 @@ impl PostgresStore {
     /// from now on is checked against the scope's epoch (module doc). A
     /// connection this store makes ([`PostgresStore::new_connection`])
     /// carries it too.
-    pub fn fenced(mut self, fence: LoopFence) -> Result<Self, StoreError> {
+    pub fn fenced(self, fence: &LoopFence) -> Result<Self, StoreError> {
+        self.carrying(&fence.to_string())
+    }
+
+    /// This store with its session's `spawn.loop_fence` set to `fence`
+    /// (`<scope>@<epoch>`, as [`LoopFence`] displays).
+    pub(crate) fn carrying(self, fence: &str) -> Result<Self, StoreError> {
         self.query_one(
             "select set_config($1, $2, false)",
-            &[&FENCE_SETTING, &fence.to_string()],
+            &[&FENCE_SETTING, &fence],
         )?;
-        self.fence = Some(fence);
         Ok(self)
+    }
+
+    /// The fence this session carries, if any: the session itself is where
+    /// it is kept, so the store holds nothing more than its connection.
+    pub(crate) fn carried_fence(&self) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .query_one(
+                "select current_setting($1, true) as fence",
+                &[&FENCE_SETTING],
+            )?
+            .get::<_, Option<String>>("fence")
+            .filter(|fence| !fence.is_empty()))
     }
 
     /// The epoch `scope` is at now: `None` before any loop led it.

@@ -100,7 +100,7 @@ fn loop_fence_child() {
     let stop = dir.join("stop");
     if role == "a" {
         let runtime = child_store(&schema)
-            .fenced(fence.clone())
+            .fenced(&fence)
             .expect("fence the runtime connection");
         append(&dir.join("a.lead"), &fence.epoch().to_string());
         let log = dir.join("a.log");

@@ -410,9 +410,14 @@ hup_target() { # a stand-in main process that records a SIGHUP in <file>
   # Its own stdout and stderr, so the caller's $(...) does not wait for it.
   # SIGHUP back to its default first: a shell started with it ignored (this
   # suite under nohup) cannot trap it, as systemd's main process can.
-  local reset=
-  env --default-signal=HUP true 2>/dev/null && reset='env --default-signal=HUP'
-  $reset bash -c 'trap "echo hup >\"\$1\"; exit 0" HUP; while :; do sleep 0.1; done' _ "$1" \
+  # coreutils' env resets it from 8.31 on; an older host's perl does it.
+  local -a reset=()
+  if env --default-signal=HUP true 2>/dev/null; then
+    reset=(env --default-signal=HUP)
+  elif command -v perl >/dev/null 2>&1; then
+    reset=(perl -e '$SIG{HUP} = "DEFAULT"; exec @ARGV or die "exec: $!\n"')
+  fi
+  ${reset[@]+"${reset[@]}"} bash -c 'trap "echo hup >\"\$1\"; exit 0" HUP; while :; do sleep 0.1; done' _ "$1" \
     >/dev/null 2>&1 </dev/null &
   echo $!
 }

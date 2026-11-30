@@ -529,22 +529,15 @@ struct Pace {
     outages: u32,
 }
 
-/// The pause after a pass, and whether the pass could not reach the
-/// database at all.
-struct Paused {
-    wait: Duration,
-    unreachable: bool,
-}
-
 impl Pace {
     /// The pause before the next pass, or an error once too many passes in a
-    /// row failed.
+    /// row failed. (What the failure leaves of the term is [`Kept::after`]'s.)
     fn after(
         &mut self,
         errors: &[String],
         interval: Duration,
         recovery: &mut crate::recover::Recovery,
-    ) -> Result<Paused, String> {
+    ) -> Result<Duration, String> {
         let unreachable = errors
             .iter()
             .find(|error| spawn_core::port::is_unreachable(error));
@@ -554,7 +547,7 @@ impl Pace {
                 error,
             );
         }
-        let wait = if errors.is_empty() {
+        Ok(if errors.is_empty() {
             self.failures = 0;
             self.outages = 0;
             backoff(interval, self.failures)
@@ -572,10 +565,6 @@ impl Pace {
             // seconds of its end.
             self.outages = self.outages.saturating_add(1);
             backoff(interval, self.outages.min(MAX_OUTAGE_INTERVALS))
-        };
-        Ok(Paused {
-            wait,
-            unreachable: unreachable.is_some(),
         })
     }
 
@@ -931,8 +920,7 @@ impl Fleet<'_> {
                 Ok(())
             }
             kept => {
-                let paused = self.pace.after(errors, self.interval, &mut self.recovery)?;
-                self.pause = paused.wait;
+                self.pause = self.pace.after(errors, self.interval, &mut self.recovery)?;
                 if kept == Kept::Reopen {
                     self.leave();
                 }
@@ -1837,17 +1825,15 @@ mod tests {
         // Ten failed passes in a row would end the loop; ten passes that
         // could not reach the database do not.
         for _ in 0..(MAX_FAILURES * 3) {
-            let paused = pace
-                .after(&dark, interval, &mut recovery)
+            pace.after(&dark, interval, &mut recovery)
                 .expect("an outage never ends the loop");
-            assert!(paused.unreachable);
         }
         assert_eq!(pace.failures, 0, "no outage pass counts as a failure");
         let paused = pace
             .after(&dark, interval, &mut recovery)
             .expect("still an outage");
         assert_eq!(
-            paused.wait,
+            paused,
             interval * MAX_OUTAGE_INTERVALS,
             "the outage's pause grows to at most four intervals, so a restart is noticed in seconds"
         );

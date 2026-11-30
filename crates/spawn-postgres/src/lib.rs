@@ -582,10 +582,6 @@ pub struct PostgresStore {
     /// The schema a test store moved into ([`Self::connect_in_schema_with_options`]),
     /// for a connection of its own made elsewhere (nodes.rs `StoreConnector`).
     schema: SchemaScope,
-    /// The loop leader's term this session's writes are checked against
-    /// ([`PostgresStore::fenced`]); a connection made from this store
-    /// carries it too. None for every store but a leading loop's.
-    fence: Option<LoopFence>,
 }
 
 impl std::fmt::Debug for PostgresStore {
@@ -631,7 +627,6 @@ impl PostgresStore {
             options: Box::new(options.clone()),
             statements: Mutex::new(Statements::default()),
             schema: SchemaScope::Default,
-            fence: None,
         })
     }
 
@@ -789,8 +784,10 @@ impl PostgresStore {
                 .map_err(|error| backend(&error))?;
         }
         store.schema = resolved_scope;
-        match self.fence.clone() {
-            Some(fence) => store.fenced(fence),
+        // A leading loop's session carries its term's fence
+        // ([`PostgresStore::fenced`]): so does a connection made from it.
+        match self.carried_fence()? {
+            Some(fence) => store.carrying(&fence),
             None => Ok(store),
         }
     }

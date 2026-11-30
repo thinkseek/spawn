@@ -100,6 +100,30 @@ pub(crate) fn check_relay(
         .map(|outcome| (outcome.model_relay, outcome.warnings))
 }
 
+/// The relay a runtime is built with, through the startup preflight: the
+/// one the environment configured (`configured`), or the one a reload put
+/// in force; the preflight's warnings said.
+fn preflighted(
+    configured: Option<ModelRelay>,
+    relay: &RelaySource,
+    judge_url: Option<&str>,
+) -> Result<Option<ModelRelay>, String> {
+    let chosen = match relay {
+        RelaySource::Environment => configured,
+        RelaySource::Reloaded(reloaded) => reloaded.clone(),
+    };
+    let preflight = preflight_model_endpoints_with(
+        chosen,
+        judge_url,
+        &env_value,
+        &spawn_jev::probe_http_endpoint,
+    )?;
+    for warning in &preflight.warnings {
+        eprintln!("{warning}");
+    }
+    Ok(preflight.model_relay)
+}
+
 fn runtime_with(
     flags: &Flags,
     recover_worker_leases: bool,
@@ -133,20 +157,7 @@ fn runtime_with(
     let herdr_backend = true;
     let mut config = bridge_config_for(herdr_backend, std::path::Path::new(&root))?;
     let judge_url = resolve_judge_url(flags, env_value);
-    let configured = match relay {
-        RelaySource::Environment => config.model_relay.take(),
-        RelaySource::Reloaded(reloaded) => reloaded.clone(),
-    };
-    let preflight = preflight_model_endpoints_with(
-        configured,
-        judge_url.as_deref(),
-        &env_value,
-        &spawn_jev::probe_http_endpoint,
-    )?;
-    for warning in &preflight.warnings {
-        eprintln!("{warning}");
-    }
-    config.model_relay = preflight.model_relay;
+    config.model_relay = preflighted(config.model_relay.take(), relay, judge_url.as_deref())?;
     config.recover_worker_leases = recover_worker_leases;
     // The transcript archive's credential mask (objective 175): the
     // installed collector's places, or a stand-in honoured only in a gate's

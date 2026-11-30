@@ -190,7 +190,7 @@ fn a_connection_fenced_at_a_past_epoch_writes_nothing_and_is_refused_typed() {
     let fence = lead(&leader, &scope).expect("leads");
     let runtime = schema
         .store()
-        .fenced(fence)
+        .fenced(&fence)
         .expect("fence the runtime's store");
     let derived = runtime.new_connection().expect("a connection made from it");
     let mut client = admin(&schema);
