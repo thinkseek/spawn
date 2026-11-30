@@ -140,7 +140,11 @@ pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--repo <bare repo>] [--r
                                      send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
 
 pub(crate) fn tick(flags: &Flags) -> Result<i32, String> {
-    let (mut bridge, mut observer) = tick_runtime(flags)?;
+    let crate::runtime::Runtime {
+        mut bridge,
+        mut observer,
+        ..
+    } = tick_runtime(flags)?;
     let report = tick_bridge(&mut bridge)?;
     for warning in &report.warnings {
         eprintln!("spawn tick warning: {warning}");
@@ -494,8 +498,10 @@ impl Pace {
 ///
 /// The loop holds its connections and one in-memory cursor, so its cost does
 /// not grow with the event log. A failed pass is logged and retried with a
-/// growing pause; the store, and with it the Bridge and the Observer, are
-/// rebuilt after a pass that could not reach the database. After
+/// growing pause; after a pass that could not reach the database, the
+/// stores open new sessions ([`crate::runtime::Runtime::reconnect`]) and the
+/// Bridge and the Observer keep what they folded of the log: an outage costs
+/// no replay. After
 /// [`MAX_FAILURES`] failed passes in a row the loop exits with an error and
 /// systemd starts it again — but a pass that failed only because the
 /// database could not be reached is [`Pace`]d, never counted: the engines
@@ -538,8 +544,8 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     let monitor = disk::Monitor::new(root.as_deref());
     let sampler = crate::storage::Sampler::new(root.as_deref());
     let mut fleet = Fleet {
-        flags,
-        running: Some(runtime(flags)?),
+        runtime: runtime(flags)?,
+        sessions: Sessions::Open,
         store: None,
         listener: None,
         schedule: Schedule::new(),
@@ -574,15 +580,41 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     }
 }
 
+/// Whether the runtime's sessions can be used, or must be opened again first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sessions {
+    /// No step has failed for want of the database since they were opened.
+    Open,
+    /// A step could not reach the database: nothing later in the pass uses
+    /// the Bridge or the Observer (the Bridge's poll of its screens, its
+    /// wait on its files), and the next pass opens them again
+    /// ([`crate::runtime::Runtime::reconnect`]) and leaves both alone until
+    /// that succeeds.
+    Lost,
+}
+
+impl Sessions {
+    /// The sessions after one of the runtime's steps failed with `error`:
+    /// lost at once when it could not reach the database. Another session
+    /// may own the Bridge's worker by now, so this process must not go on
+    /// acting for it, not even on its own host.
+    fn after(self, error: &spawn_core::port::StoreError) -> Self {
+        if matches!(error, spawn_core::port::StoreError::Unreachable(_)) {
+            Self::Lost
+        } else {
+            self
+        }
+    }
+}
+
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
-struct Fleet<'a> {
-    /// The command line, for the Bridge and the Observer rebuilt after an
-    /// outage of the database.
-    flags: &'a Flags,
-    /// The Bridge and the Observer, built again after such an outage: each
-    /// holds its own connection, and the store does not reconnect.
-    running: Option<(spawn_core::bridge::Bridge, spawn_core::observe::Observer)>,
+struct Fleet {
+    /// The Bridge and the Observer, built once at the start: an outage of
+    /// the database reconnects their stores and rebuilds neither.
+    runtime: crate::runtime::Runtime,
+    /// Whether the runtime's sessions are usable ([`Sessions`]).
+    sessions: Sessions,
     /// The store's connection, reopened after a failed pass.
     store: Option<std::sync::Arc<PostgresStore>>,
     /// The connection that listens for `spawn_events`, on its own session.
@@ -646,8 +678,9 @@ struct Fleet<'a> {
     steps_at: Option<std::time::Instant>,
 }
 
-impl Fleet<'_> {
-    /// One pass: open the store and the runtime if they were closed, read
+impl Fleet {
+    /// One pass: open the runtime's sessions again if the last pass lost
+    /// them ([`Sessions::Lost`]) and the store if it was closed, read
     /// the watermark once, run the steps it names, and read the Bridge's
     /// screens and transcripts — which no append announces, so they are read
     /// every pass. The pass's failures are [`Pace`]d: one that could only
@@ -659,9 +692,9 @@ impl Fleet<'_> {
         // What the Bridge measured (each end's kill and its wait), logged.
         let mut notes: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if self.running.is_none() {
-            match runtime(self.flags) {
-                Ok(built) => self.running = Some(built),
+        if self.sessions == Sessions::Lost {
+            match self.runtime.reconnect() {
+                Ok(()) => self.sessions = Sessions::Open,
                 Err(error) => Fleet::fail(&mut errors, "runtime", &error),
             }
         }
@@ -708,13 +741,16 @@ impl Fleet<'_> {
         // The screens and transcripts the Bridge reads are not announced by
         // an append: this is what keeps them on the pass interval, and what
         // keeps an engine's turn end seen as soon as it is written.
-        if let Some((bridge, _)) = self.running.as_mut() {
-            match bridge.poll() {
+        if self.sessions == Sessions::Open {
+            match self.runtime.bridge.poll() {
                 Ok(report) => {
                     warnings.extend(report.warnings);
                     notes.extend(report.notes);
                 }
-                Err(error) => Fleet::fail(&mut errors, "bridge", &error.to_string()),
+                Err(error) => {
+                    self.sessions = self.sessions.after(&error);
+                    Fleet::fail(&mut errors, "bridge", &error.to_string());
+                }
             }
         }
         // The resolver, each pass, after the Bridge has read the screens: a
@@ -748,12 +784,12 @@ impl Fleet<'_> {
         self.pause = paused.wait;
         if !errors.is_empty() {
             // A broken connection is reopened on the next pass, and the
-            // Bridge and the Observer are built again when it was the
-            // database that could not be reached.
+            // runtime's sessions too when it was the database that could not
+            // be reached: what the Bridge and the Observer hold stays.
             self.store = None;
             self.listener = None;
             if paused.unreachable {
-                self.running = None;
+                self.sessions = Sessions::Lost;
             }
         }
         Ok(())
@@ -772,17 +808,15 @@ impl Fleet<'_> {
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
-        if !self.schedule.bridge.runs(watermark, now) || self.running.is_none() {
+        if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
             return;
         }
         let mut final_due = None;
         for round in 0..MAX_WORK_ROUNDS {
-            let Some((bridge, _)) = self.running.as_mut() else {
-                return;
-            };
-            let (report, more) = match bridge.work() {
+            let (report, more) = match self.runtime.bridge.work() {
                 Ok(worked) => worked,
                 Err(error) => {
+                    self.sessions = self.sessions.after(&error);
                     Fleet::fail(errors, "bridge", &error.to_string());
                     return;
                 }
@@ -822,15 +856,17 @@ impl Fleet<'_> {
         lines: &mut Vec<String>,
         errors: &mut Vec<String>,
     ) {
-        if self.schedule.observer.runs(watermark, now)
-            && let Some((_, observer)) = self.running.as_mut()
-        {
+        if self.schedule.observer.runs(watermark, now) && self.sessions == Sessions::Open {
+            let observer = &mut self.runtime.observer;
             match observer.tick() {
                 Ok(_) => self
                     .schedule
                     .observer
                     .ran(watermark, observer.next_due_ms()),
-                Err(error) => Fleet::fail(errors, "observer", &error.to_string()),
+                Err(error) => {
+                    self.sessions = self.sessions.after(&error);
+                    Fleet::fail(errors, "observer", &error.to_string());
+                }
             }
         }
         // The disk watch never fails a pass: a fleet must not stop because it
@@ -1054,7 +1090,7 @@ impl Fleet<'_> {
                 }
             }
         }
-        let bridge = self.running.as_ref().map(|(bridge, _)| bridge);
+        let bridge = (self.sessions == Sessions::Open).then_some(&self.runtime.bridge);
         match wait_unless_stopped(self.listener.as_mut(), bridge, pause, stopping) {
             Waited::Stopped => true,
             Waited::Notified | Waited::FilesChanged | Waited::TimedOut => false,
@@ -1691,5 +1727,96 @@ mod tests {
                     .as_deref()
                     .is_some_and(|msg| msg.contains("already runs an execution"))
         }));
+    }
+
+    /// A loop over `runtime` as `resident_loop` makes it, with the default
+    /// settings, its workspace root `root`, and no dispatching.
+    fn fleet_over(runtime: crate::runtime::Runtime, root: &std::path::Path) -> super::Fleet {
+        let (bounds, _) = super::dispatch::Bounds::from_env();
+        let (waits, _) = crate::deliver::Waits::from_env();
+        let (alerting, _) = super::alerts::Monitor::from_env();
+        let (core_lines, _) = crate::core_lines_sample::Sampler::from_env();
+        let (grading, _) = crate::grading::Upkeep::from_env();
+        let (approve, _) = crate::resolve::Mode::from_env();
+        super::Fleet {
+            runtime,
+            sessions: super::Sessions::Open,
+            store: None,
+            listener: None,
+            schedule: Schedule::new(),
+            supervised: false,
+            dispatching: false,
+            spawn: "spawn".to_string(),
+            workspace_root: Some(root.to_path_buf()),
+            disk: super::disk::Monitor::new(Some(root)),
+            storage: crate::storage::Sampler::new(Some(root)),
+            storage_bytes: crate::storage_bytes::Sampler::default(),
+            core_lines,
+            grading,
+            terminals: crate::config::terminal_host().expect("terminals"),
+            config: crate::recover::Config::from_env().expect("recover config"),
+            recovery: crate::recover::Recovery::new(),
+            pace: Pace::default(),
+            pause: crate::config::loop_interval(),
+            bounds,
+            waits,
+            alerting,
+            prices: super::cost::Prices::from_env().expect("prices"),
+            interval: crate::config::loop_interval(),
+            steps_at: None,
+            resolver: crate::resolve::Resolver::new(approve),
+        }
+    }
+
+    /// Review R1 of PR #356: a Bridge step that could not reach the database
+    /// marks the runtime's sessions lost at once, not at the end of the
+    /// pass: another session may own the worker by now, so the same pass
+    /// neither polls the Bridge's screens nor waits on its files, and the
+    /// next pass reconnects first.
+    #[test]
+    fn a_bridge_step_that_cannot_reach_the_database_loses_the_sessions_at_once() {
+        let schema = spawn_postgres::testing::TestSchema::new("loop_lost");
+        let store = Arc::new(schema.store());
+        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let mut config = BridgeConfig::new("spawn-loop-lost");
+        config.recover_worker_leases = true;
+        let bridge = Bridge::new(store.clone(), store.clone(), memory.clone(), memory, config);
+        let observer = spawn_core::observe::Observer::new(store.clone());
+        let runtime =
+            crate::runtime::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
+        let root = std::env::temp_dir().join(format!("spawn-loop-lost-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let mut fleet = fleet_over(runtime, &root);
+
+        // The database ends the runtime's session.
+        let mut admin = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+        let pid: i32 = admin
+            .query_one(
+                "select pid from pg_stat_activity where application_name = $1",
+                &[&schema.name()],
+            )
+            .expect("the runtime's session")
+            .get(0);
+        admin
+            .execute("select pg_terminate_backend($1, 2000)", &[&pid])
+            .expect("terminate");
+
+        let (mut warnings, mut notes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+        // A step that never ran runs whatever the watermark.
+        fleet.bridge_work(
+            &store,
+            0,
+            super::now_ms(),
+            (&mut warnings, &mut notes),
+            &mut errors,
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| spawn_core::port::is_unreachable(error)),
+            "{errors:?}"
+        );
+        assert_eq!(fleet.sessions, super::Sessions::Lost);
+        std::fs::remove_dir_all(&root).expect("remove the root");
     }
 }

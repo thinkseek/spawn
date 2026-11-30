@@ -255,7 +255,7 @@ impl Bridge {
         self.backstops.store(0, std::sync::atomic::Ordering::SeqCst);
         self.pass_started = self.clock.now().0;
         // Sessions with no running execution have no `advance` to do it.
-        self.flush_unrecorded(report);
+        self.flush_unrecorded(report)?;
         let mut running: Vec<RunningSession> = self
             .sessions
             .iter()

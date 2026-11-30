@@ -1160,6 +1160,12 @@ pub(crate) const SOURCE_MAIN_SYNCED_KIND: &str = "source_main_synced";
 /// `refs/heads/main` advances outside `spawn integrate`'s own landing path.
 pub(crate) const SOURCE_MAIN_ADVANCED_KIND: &str = "source_main_advanced";
 
+/// The kinds of alert row the dispatcher reads: the main-movement notices
+/// ([`sync_external_main`] anchors on both, [`main_advanced_news`] tells
+/// the second). Each reads only these, not every alert row.
+pub(crate) const MAIN_NOTICE_KINDS: [&str; 2] =
+    [SOURCE_MAIN_SYNCED_KIND, SOURCE_MAIN_ADVANCED_KIND];
+
 const EXTERNAL_MAIN_SUBJECT_LIMIT: usize = 5;
 const EXTERNAL_MAIN_SUBJECT_CHARS: usize = 120;
 const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
@@ -1520,17 +1526,14 @@ pub(crate) fn sync_external_main(
     if watched.is_empty() {
         return 0;
     }
-    let alert_rows_val = match store.alert_rows() {
+    let rows = match store.alert_rows_of(&MAIN_NOTICE_KINDS) {
         Ok(rows) => rows,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: alert_rows: {error}"));
             return watched.len();
         }
     };
-    let rows = alert_rows_val["rows"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let anchors = latest_sync_anchors(rows);
+    let anchors = latest_sync_anchors(&rows);
     let gated_states = gated_source_states(store);
 
     for (source, missions) in &watched {
@@ -1859,7 +1862,6 @@ mod tests {
         crate::dispatch::Sent {
             id: Some(id),
             key: format!("dispatch-digest-99-{idx:016x}"),
-            text: None,
             created_at_ms: finished_ms - 50,
             finished_at_ms: Some(finished_ms),
             succeeded: Some(false),
@@ -1926,7 +1928,6 @@ mod tests {
         sup.dispatched.push(crate::dispatch::Sent {
             id: Some(99),
             key: "dispatch-digest-99-delivered".to_string(),
-            text: None,
             created_at_ms: t,
             finished_at_ms: Some(t + 10),
             succeeded: Some(true),

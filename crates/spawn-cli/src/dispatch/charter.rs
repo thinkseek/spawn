@@ -267,11 +267,11 @@ mod tests {
     struct Asks(bool);
 
     impl spawn_core::observe::ObservationContext for Asks {
-        fn screen_tail(&self, _session: &spawn_core::id::SessionId) -> Option<String> {
-            None
-        }
-        fn task(&self, _session: &spawn_core::id::SessionId) -> Option<String> {
-            None
+        fn shown(
+            &self,
+            _session: &spawn_core::id::SessionId,
+        ) -> Result<spawn_core::observe::Shown, spawn_core::port::StoreError> {
+            Ok(spawn_core::observe::Shown::default())
         }
         fn reply(
             &self,

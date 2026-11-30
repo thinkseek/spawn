@@ -1,20 +1,25 @@
 //! The Observer's two tiers: rules decide what the facts settle, the model
 //! judge answers only ambiguous cases, and its answer never contradicts a fact.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use spawn_core::bridge::{Bridge, BridgeConfig};
 use spawn_core::event::EndCause;
-use spawn_core::event::{ENGINE, EventKind, GlobalPosition, ModelProfile, NewEvent, Source};
+use spawn_core::event::{
+    Appended, CommandStep, ENGINE, EventKind, EventRecord, GlobalPosition, ModelProfile, NewEvent,
+    SessionSeq, Source,
+};
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::memory::MemoryStore;
 use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState, WaitReason};
 use spawn_core::observe::{
-    ExecutionPhase, JudgeError, JudgeInput, Judgement, ObservationContext, Observer, StateJudge,
-    narrow,
+    ExecutionPhase, JudgeError, JudgeInput, Judgement, ObservationContext, Observer, Shown,
+    StateJudge, narrow,
 };
-use spawn_core::port::EventLog;
+use spawn_core::port::{EventLog, StoreError};
 use spawn_core::screen::ScreenState;
 use spawn_core::time::{ManualClock, Timestamp};
 
@@ -59,12 +64,13 @@ impl StateJudge for Scripted {
 struct Context;
 
 impl ObservationContext for Context {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        Some("claude: Should I delete the old parser? Please confirm.\n$ ".to_string())
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        Some("Speed up ingest".to_string())
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
+            screen_tail: Some(
+                "claude: Should I delete the old parser? Please confirm.\n$ ".to_string(),
+            ),
+            task: Some("Speed up ingest".to_string()),
+        })
     }
 }
 
@@ -266,6 +272,53 @@ fn an_idle_prompt_goes_to_the_model_with_screen_and_task() {
     assert_eq!(last.needs_human, Some(0.96));
     assert!(last.attention, "a blocked agent asks for attention");
     assert!(last.evidence.is_some(), "the evidence is kept for audit");
+}
+
+/// A context whose store is cut for its first read, and answers as
+/// [`Context`] after.
+struct CutOnce(AtomicUsize);
+
+impl ObservationContext for CutOnce {
+    fn shown(&self, session: &SessionId) -> Result<Shown, StoreError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(StoreError::Unreachable(
+                "the context's session was cut".into(),
+            ));
+        }
+        Context.shown(session)
+    }
+}
+
+/// A context the store could not read ends the tick before the model is
+/// asked: no judgement is written without the task and screen it rests on,
+/// and the session stays due, judged with its context at the next tick.
+#[test]
+fn a_context_that_cannot_be_read_ends_the_tick_before_any_judgement() {
+    let judge = Scripted::new(Ok(blocked_answer()));
+    let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+    let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+    let log: Arc<dyn EventLog> = store.clone();
+    let mut observer = Observer::new(log)
+        .with_judge(judge.clone())
+        .with_clock(clock)
+        .with_context(Arc::new(CutOnce(AtomicUsize::new(0))));
+    started(&store);
+    turn_stopped(&store);
+
+    let cut = observer.tick().expect_err("the context could not be read");
+    assert!(matches!(cut, StoreError::Unreachable(_)), "{cut}");
+    assert_eq!(
+        judge.calls(),
+        0,
+        "the model is not asked without its context"
+    );
+    assert!(observations(&store).is_empty(), "no judgement is written");
+
+    assert_eq!(observer.tick().expect("the context reads again"), 1);
+    assert_eq!(judge.calls(), 1);
+    let seen = judge.seen.lock().expect("lock").clone().expect("input");
+    assert_eq!(seen.task.as_deref(), Some("Speed up ingest"));
+    assert_eq!(observations(&store).len(), 1);
 }
 
 #[test]
@@ -719,15 +772,14 @@ fn a_restarted_observer_corrects_a_stale_row() {
 struct Supervisor;
 
 impl ObservationContext for Supervisor {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        Some(
-            "you: deploy it\nclaude: The build is green.\nclaude: HUMAN: which region?\n$ "
-                .to_string(),
-        )
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        None
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
+            screen_tail: Some(
+                "you: deploy it\nclaude: The build is green.\nclaude: HUMAN: which region?\n$ "
+                    .to_string(),
+            ),
+            task: None,
+        })
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -744,16 +796,15 @@ impl ObservationContext for Supervisor {
 struct ToolOutput;
 
 impl ObservationContext for ToolOutput {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        Some(
-            "you: show the notes\ntool: Bash (cat NOTES.md)\nHUMAN: ask about the region\n\
-             claude: Those are the notes.\n$ "
-                .to_string(),
-        )
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        None
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
+            screen_tail: Some(
+                "you: show the notes\ntool: Bash (cat NOTES.md)\nHUMAN: ask about the region\n\
+                 claude: Those are the notes.\n$ "
+                    .to_string(),
+            ),
+            task: None,
+        })
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -792,12 +843,8 @@ fn a_human_line_in_a_tools_output_asks_nobody() {
 struct Perpetual;
 
 impl ObservationContext for Perpetual {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        None
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        None
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown::default())
     }
 
     fn perpetual(&self, _session: &SessionId) -> bool {
@@ -920,20 +967,14 @@ fn a_session_that_can_end_stays_completed_at_its_prompt_and_on_an_exit() {
 /// A context that counts what the Observer reads from it.
 #[derive(Default)]
 struct Counting {
-    screen: AtomicUsize,
-    task: AtomicUsize,
+    shown: AtomicUsize,
     reply: AtomicUsize,
 }
 
 impl ObservationContext for Counting {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        self.screen.fetch_add(1, Ordering::SeqCst);
-        None
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        self.task.fetch_add(1, Ordering::SeqCst);
-        None
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        Ok(Shown::default())
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -964,20 +1005,19 @@ fn a_working_session_reads_no_context_and_a_prompt_reads_each_once() {
     assert_eq!(last.state, SemanticState::Working);
     let reads = |c: &Counting| {
         (
-            c.screen.load(Ordering::SeqCst),
-            c.task.load(Ordering::SeqCst),
+            c.shown.load(Ordering::SeqCst),
             c.reply.load(Ordering::SeqCst),
         )
     };
-    assert_eq!(
-        reads(&counting),
-        (0, 0, 0),
-        "a working session reads nothing"
-    );
+    assert_eq!(reads(&counting), (0, 0), "a working session reads nothing");
     tool_completed(&store, "t1");
     turn_stopped(&store);
     observer.tick().expect("tick");
-    assert_eq!(reads(&counting), (1, 1, 1), "at its prompt, each once");
+    assert_eq!(
+        reads(&counting),
+        (1, 1),
+        "at its prompt, each once: the terminal tail and the task in one read"
+    );
 }
 
 /// A session that never ends has its COMPLETED folded into WAITING when it
@@ -1032,12 +1072,8 @@ fn a_perpetual_session_is_never_completed() {
 struct ReplyOnly(String);
 
 impl ObservationContext for ReplyOnly {
-    fn screen_tail(&self, _session: &SessionId) -> Option<String> {
-        None
-    }
-
-    fn task(&self, _session: &SessionId) -> Option<String> {
-        None
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown::default())
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -1541,4 +1577,249 @@ fn a_waiting_input_is_covered_like_any_command_step_and_changes_no_verdict() {
     assert_eq!(last.based_on_seq.0, waiting, "covers the waiting step");
     fixture.clock.advance(Duration::from_secs(31));
     assert_eq!(observer.tick().expect("recheck"), 0);
+}
+
+// --- The loop's start: one replay of the log for the Bridge and the Observer -
+
+/// A log that counts the batches its readers ask for and the records it
+/// hands them.
+struct Counted {
+    inner: Arc<MemoryStore>,
+    reads: AtomicUsize,
+    records: AtomicUsize,
+}
+
+impl Counted {
+    /// Batches and records read since the last call.
+    fn take(&self) -> (usize, usize) {
+        (
+            self.reads.swap(0, Ordering::SeqCst),
+            self.records.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+impl EventLog for Counted {
+    fn append(&self, event: NewEvent) -> Result<Appended, StoreError> {
+        self.inner.append(event)
+    }
+
+    fn read_global(
+        &self,
+        after: GlobalPosition,
+        limit: usize,
+    ) -> Result<Vec<EventRecord>, StoreError> {
+        let batch = self.inner.read_global(after, limit)?;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.records.fetch_add(batch.len(), Ordering::SeqCst);
+        Ok(batch)
+    }
+
+    fn open_execution(&self, session: &SessionId) -> Result<Option<EventRecord>, StoreError> {
+        self.inner.open_execution(session)
+    }
+}
+
+/// A fleet's log too long for one batch: sessions at work, at their prompt
+/// and ended, and a mount a start left behind, which the Bridge's recovery
+/// releases after its replay.
+fn long_log(store: &MemoryStore) {
+    const SESSIONS: u64 = 40;
+    const TOOLS: u64 = 160;
+    for n in 1..=SESSIONS {
+        let agent = AgentId::new(format!("agent_{n}")).expect("valid agent");
+        let session = SessionId::new(format!("session_{n}")).expect("valid session");
+        let append = |source: Source, kind: EventKind| {
+            store
+                .append(NewEvent {
+                    agent_id: agent.clone(),
+                    session_id: session.clone(),
+                    execution_id: Some(ExecutionId::for_command(CommandId(n))),
+                    source,
+                    source_event_id: None,
+                    kind,
+                })
+                .expect("append succeeds");
+        };
+        append(
+            Source::Bridge,
+            EventKind::ExecutionStarted {
+                engine: ENGINE.to_string(),
+                workspace: WorkspaceId::new(format!("1:/workspaces/{n}")).expect("valid"),
+                command_id: CommandId(n),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: None,
+            },
+        );
+        for tool in 0..=TOOLS {
+            append(
+                Source::Claude,
+                EventKind::ToolStarted {
+                    tool_name: "Bash".to_string(),
+                    tool_use_id: format!("t{tool}"),
+                    summary: None,
+                    summary_whole: false,
+                },
+            );
+            // The last tool of every third session is still open: at work.
+            if tool < TOOLS || n % 3 != 0 {
+                append(
+                    Source::Claude,
+                    EventKind::ToolCompleted {
+                        tool_use_id: format!("t{tool}"),
+                        duration_ms: None,
+                    },
+                );
+            }
+        }
+        match n % 3 {
+            1 => append(
+                Source::Claude,
+                EventKind::TurnStopped {
+                    input_tokens: None,
+                    output_tokens: None,
+                },
+            ),
+            2 => append(
+                Source::Bridge,
+                EventKind::ExecutionEnded {
+                    cause: EndCause::Stopped,
+                    exit_code: None,
+                    signal: None,
+                    evidence: None,
+                },
+            ),
+            _ => {}
+        }
+    }
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_orphan").expect("valid agent"),
+            session_id: SessionId::new("session_orphan").expect("valid session"),
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: None,
+            kind: EventKind::CommandStepped {
+                command_id: CommandId(99),
+                step: CommandStep::Mounted,
+                workspace: Some(WorkspaceId::new("1:/workspaces/99").expect("valid")),
+            },
+        })
+        .expect("append succeeds");
+}
+
+/// A loop's Bridge and Observer over [`long_log`], before either recovers.
+struct Start {
+    clock: Arc<ManualClock>,
+    store: Arc<MemoryStore>,
+    log: Arc<Counted>,
+    bridge: Bridge,
+    observer: Observer,
+    judge: Arc<Scripted>,
+}
+
+fn start() -> Start {
+    let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+    let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+    long_log(&store);
+    let log = Arc::new(Counted {
+        inner: store.clone(),
+        reads: AtomicUsize::new(0),
+        records: AtomicUsize::new(0),
+    });
+    let shared: Arc<dyn EventLog> = log.clone();
+    let bridge = Bridge::new(
+        shared.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        BridgeConfig::new("tester"),
+    )
+    .with_clock(clock.clone());
+    let judge = Scripted::new(Ok(blocked_answer()));
+    let observer = Observer::new(shared)
+        .with_judge(judge.clone())
+        .with_clock(clock.clone())
+        .with_context(Arc::new(Context));
+    Start {
+        clock,
+        store,
+        log,
+        bridge,
+        observer,
+        judge,
+    }
+}
+
+/// Each session's judgements, in the order it was given them.
+fn judgements(store: &MemoryStore) -> BTreeMap<String, Vec<(SessionSeq, Observation)>> {
+    let mut judged: BTreeMap<String, Vec<(SessionSeq, Observation)>> = BTreeMap::new();
+    for record in store
+        .read_global(GlobalPosition(0), usize::MAX)
+        .expect("read succeeds")
+    {
+        if let EventKind::ObservationRecorded { observation } = record.event.kind {
+            judged
+                .entry(record.event.session_id.to_string())
+                .or_default()
+                .push((record.session_seq, observation));
+        }
+    }
+    judged
+}
+
+#[test]
+fn the_observer_folds_the_bridges_replay_and_judges_as_after_its_own() {
+    // Before: the Bridge replays the log, then the Observer replays it again.
+    let mut apart = start();
+    apart.bridge.recover().expect("recover");
+    let (bridge_reads, _) = apart.log.take();
+    apart.observer.recover().expect("recover");
+    let (observer_reads, _) = apart.log.take();
+    // The loop's start: the Observer folds each batch the Bridge reads.
+    let mut once = start();
+    let Start {
+        bridge, observer, ..
+    } = &mut once;
+    observer
+        .recover_from(|fold| bridge.recover_beside(fold))
+        .expect("recover");
+    let (reads, _) = once.log.take();
+    assert!(observer_reads >= 3, "a replay of {observer_reads} batches");
+    assert_eq!(
+        reads, bridge_reads,
+        "the Observer reads no batch of its own"
+    );
+
+    // The release the Bridge's recovery appended after its replay is read at
+    // the Observer's next catch-up, and only it; the Observer that replayed
+    // after the recovery had it already.
+    apart.observer.tick().expect("tick");
+    once.observer.tick().expect("tick");
+    assert_eq!(apart.log.take().1, 0);
+    assert_eq!(once.log.take().1, 1);
+
+    // What each then judges is the same, and stays so.
+    let judged = judgements(&once.store);
+    assert_eq!(judged.len(), 41, "the 40 sessions and the orphan's");
+    assert!(judged.values().all(|each| each.len() == 1), "each once");
+    assert_eq!(judged, judgements(&apart.store));
+    assert_eq!(once.judge.calls(), apart.judge.calls());
+    assert!(
+        once.judge.calls() > 0,
+        "the sessions at a prompt asked the model"
+    );
+    assert_eq!(
+        once.observer.session_count(),
+        apart.observer.session_count()
+    );
+    assert_eq!(once.observer.next_due_ms(), apart.observer.next_due_ms());
+    for start in [&once, &apart] {
+        start.clock.advance(Duration::from_secs(31));
+    }
+    once.observer.tick().expect("tick");
+    apart.observer.tick().expect("tick");
+    assert_eq!(judgements(&once.store), judgements(&apart.store));
 }

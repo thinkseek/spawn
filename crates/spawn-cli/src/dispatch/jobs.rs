@@ -393,7 +393,6 @@ mod tests {
         nudged.dispatched.push(Sent {
             id: Some(1),
             key: "dispatch-nudge-session_worker_gate-7".to_string(),
-            text: Some("continue".to_string()),
             created_at_ms: NOW - 1_300_000,
             finished_at_ms: Some(NOW - 1_299_000),
             succeeded: Some(true),

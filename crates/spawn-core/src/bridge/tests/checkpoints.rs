@@ -11,7 +11,7 @@ use super::rig::{
 };
 use super::{Bridge, BridgeConfig};
 use crate::event::{EventKind, GlobalPosition, NewEvent};
-use crate::id::{BranchName, CommandId, SessionId, WorkspaceId};
+use crate::id::{AgentId, BranchName, CommandId, CommitId, SessionId, WorkspaceId};
 use crate::memory::{MemoryStore, MemoryWatch};
 use crate::port::{EventLog, StoreError, WorkspaceStore};
 use crate::time::{ManualClock, Timestamp};
@@ -285,4 +285,259 @@ fn act_that_stops_early_keeps_the_later_sessions_precommitted_checkpoints() {
             "{session}: artifact.committed ({committed}) precedes turn.stopped ({stopped})"
         );
     }
+}
+
+/// A log over the store whose `artifact.committed` appends fail, in order,
+/// with the errors it was handed ([`Self::fail_next`]); once they are spent
+/// it is the store.
+struct FailingCommits {
+    store: Arc<MemoryStore>,
+    failures: std::sync::Mutex<std::collections::VecDeque<StoreError>>,
+}
+
+impl FailingCommits {
+    fn fail_next(&self, errors: impl IntoIterator<Item = StoreError>) {
+        self.failures.lock().expect("lock").extend(errors);
+    }
+}
+
+impl EventLog for FailingCommits {
+    fn append(&self, event: NewEvent) -> Result<crate::event::Appended, StoreError> {
+        if matches!(event.kind, EventKind::ArtifactCommitted { .. })
+            && let Some(error) = self.failures.lock().expect("lock").pop_front()
+        {
+            return Err(error);
+        }
+        self.store.append(event)
+    }
+
+    fn read_global(
+        &self,
+        after: GlobalPosition,
+        limit: usize,
+    ) -> Result<Vec<crate::event::EventRecord>, StoreError> {
+        self.store.read_global(after, limit)
+    }
+
+    fn open_execution(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<crate::event::EventRecord>, StoreError> {
+        self.store.open_execution(session)
+    }
+}
+
+/// The world's loop restarted over a log that fails the appends it is
+/// told to ([`FailingCommits`]), the running session's screen read on every
+/// pass: a pass that went on past a lost database reads it.
+fn restart_over_failing_commits(world: &mut super::rig::World) -> Arc<FailingCommits> {
+    let log = Arc::new(FailingCommits {
+        store: world.store.clone(),
+        failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+    });
+    let mut config = super::rig::World::config(&world.watch);
+    config.screen_refresh = std::time::Duration::ZERO;
+    world.bridge = Bridge::new(
+        log.clone(),
+        world.store.clone(),
+        world.store.clone(),
+        world.terminal.clone(),
+        config,
+    )
+    .with_clock(world.clock.clone());
+    world.bridge.recover().expect("recover");
+    world.bridge.poll().expect("a pass before the fault");
+    log
+}
+
+/// A checkpoint's `artifact.committed` of `agent`'s `session` whose append
+/// failed, keyed `key`.
+fn waiting_checkpoint(agent: &AgentId, session: &SessionId, key: &str) -> NewEvent {
+    NewEvent {
+        agent_id: agent.clone(),
+        session_id: session.clone(),
+        execution_id: None,
+        source: crate::event::Source::Bridge,
+        source_event_id: Some(key.to_string()),
+        kind: EventKind::ArtifactCommitted {
+            reason: crate::event::CheckpointReason::TurnStopped,
+            artifact: crate::event::ArtifactRef {
+                project: "shop".into(),
+                branch: BranchName::for_agent(agent),
+                commit: CommitId::new("0000000000000000000000000000000000000001").expect("commit"),
+            },
+            files: Vec::new(),
+        },
+    }
+}
+
+fn waiting(bridge: &Bridge, session: &SessionId) -> usize {
+    bridge
+        .unrecorded_commits_lock()
+        .get(session)
+        .map_or(0, Vec::len)
+}
+
+fn recorded(store: &MemoryStore, key: &str) -> bool {
+    store
+        .read_global(GlobalPosition(0), 2_000)
+        .expect("events")
+        .iter()
+        .any(|record| record.event.source_event_id.as_deref() == Some(key))
+}
+
+#[test]
+fn a_lost_database_under_waiting_records_ends_the_pass_and_keeps_them() {
+    let mut world = super::rig::World::new();
+    let log = restart_over_failing_commits(&mut world);
+    // No execution runs in this session: only the pass's flush of the
+    // waiting records reaches it.
+    let session = resumable_session(1);
+    world.bridge.unrecorded_commits_lock().insert(
+        session.clone(),
+        vec![waiting_checkpoint(&resumable_agent(1), &session, "waits-1")],
+    );
+    let before = world.terminal.captures();
+    log.fail_next([StoreError::Unreachable("cut".into())]);
+    let lost = world.bridge.poll();
+    assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
+    assert_eq!(
+        world.terminal.captures(),
+        before,
+        "no screen is read once the database is gone"
+    );
+    assert_eq!(
+        waiting(&world.bridge, &session),
+        1,
+        "the record still waits"
+    );
+    // The database is back: the next pass appends it.
+    world.bridge.poll().expect("the pass after the reconnect");
+    assert_eq!(waiting(&world.bridge, &session), 0);
+    assert!(recorded(&world.store, "waits-1"));
+}
+
+#[test]
+fn a_lost_database_under_a_running_sessions_waiting_record_ends_the_pass() {
+    let mut world = super::rig::World::new();
+    let log = restart_over_failing_commits(&mut world);
+    let agent = AgentId::new("agent_one").expect("agent");
+    let session = SessionId::new("session_one").expect("session");
+    world.bridge.unrecorded_commits_lock().insert(
+        session.clone(),
+        vec![waiting_checkpoint(&agent, &session, "waits-one")],
+    );
+    // A refusal holds up only its session: the flush and the session's own
+    // retry warn, the pass goes on, and nothing of the session is read.
+    log.fail_next([
+        StoreError::Backend("refused".into()),
+        StoreError::Backend("refused".into()),
+    ]);
+    let held_up = world.terminal.captures();
+    let refused = world.bridge.poll().expect("a refusal is no lost database");
+    let warned = refused
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("a commit record waits"))
+        .count();
+    assert_eq!(warned, 2, "{:?}", refused.warnings);
+    assert_eq!(waiting(&world.bridge, &session), 1);
+    assert_eq!(
+        world.terminal.captures(),
+        held_up,
+        "the session whose record the log refuses is not advanced"
+    );
+    // The flush meets a refusal, then the session's own retry meets the
+    // database gone: the pass ends there.
+    let before = world.terminal.captures();
+    log.fail_next([
+        StoreError::Backend("refused".into()),
+        StoreError::Unreachable("cut".into()),
+    ]);
+    let lost = world.bridge.poll();
+    assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
+    assert_eq!(world.terminal.captures(), before);
+    assert_eq!(
+        waiting(&world.bridge, &session),
+        1,
+        "the record still waits"
+    );
+    world.bridge.poll().expect("the pass after the reconnect");
+    assert_eq!(waiting(&world.bridge, &session), 0);
+    assert!(recorded(&world.store, "waits-one"));
+}
+
+#[test]
+fn a_lost_database_under_a_waiting_record_ends_an_end_attempt() {
+    let mut world = super::rig::World::new();
+    let log = restart_over_failing_commits(&mut world);
+    let agent = AgentId::new("agent_one").expect("agent");
+    let session = SessionId::new("session_one").expect("session");
+    let active = world
+        .bridge
+        .sessions
+        .get(&session)
+        .and_then(|view| view.active.clone())
+        .expect("session_one runs");
+    world.bridge.unrecorded_commits_lock().insert(
+        session.clone(),
+        vec![waiting_checkpoint(&agent, &session, "waits-end")],
+    );
+    let ending = (crate::event::EndCause::Exited, Some(0), None);
+    // A refusal: the end is warned and tried again.
+    log.fail_next([StoreError::Backend("refused".into())]);
+    let mut report = crate::bridge::TickReport::default();
+    let refused = world.bridge.end(
+        &agent,
+        &session,
+        &mut active.clone(),
+        ending,
+        false,
+        &mut report,
+    );
+    assert!(matches!(refused, Ok(false)), "{refused:?}");
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    // The database gone: the attempt ends there, the record still waiting.
+    log.fail_next([StoreError::Unreachable("cut".into())]);
+    let lost = world.bridge.end(
+        &agent,
+        &session,
+        &mut active.clone(),
+        ending,
+        false,
+        &mut crate::bridge::TickReport::default(),
+    );
+    assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
+    assert_eq!(waiting(&world.bridge, &session), 1);
+}
+
+#[test]
+fn a_pass_that_loses_the_database_leaves_the_watch_news_for_the_next() {
+    let mut world = super::rig::World::new();
+    let log = restart_over_failing_commits(&mut world);
+    world.engine_writes(&super::rig::call_line("before", 18));
+    world.bridge.poll().expect("a pass before the fault");
+    let before = world.engine_events().len();
+    assert!(before > 0, "the watch works before the outage");
+    let session = resumable_session(1);
+    world.bridge.unrecorded_commits_lock().insert(
+        session.clone(),
+        vec![waiting_checkpoint(
+            &resumable_agent(1),
+            &session,
+            "waits-watch",
+        )],
+    );
+    // The engine writes, the watch says so, and the pass that drains the
+    // watch loses the database at its first append.
+    world.engine_writes(&super::rig::call_line("during", 19));
+    log.fail_next([StoreError::Unreachable("cut".into())]);
+    let lost = world.bridge.poll();
+    assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
+    // The database is back and the watch says nothing more: the line is
+    // read all the same.
+    world.bridge.poll().expect("the pass after the reconnect");
+    assert!(recorded(&world.store, "waits-watch"));
+    let after = world.engine_events().len();
+    assert!(after > before, "model events {before} -> {after}");
 }

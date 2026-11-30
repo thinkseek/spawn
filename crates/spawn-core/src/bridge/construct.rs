@@ -1,6 +1,6 @@
 //! Building a Bridge and the counts it reports between ticks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +42,6 @@ impl Bridge {
             archive_keys: std::sync::atomic::AtomicU64::new(0),
             pass_started: i64::MIN,
             held: HashMap::new(),
-            touched: HashSet::new(),
             backstops: std::sync::atomic::AtomicUsize::new(0),
             runners: None,
             prepared: HashMap::new(),
