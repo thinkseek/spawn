@@ -1,0 +1,16 @@
+[Unit]
+Description=Spawn: spawn-node-gateway's port (18096), held across its restarts so no node is refused
+# Installed and enabled by hand, once (deploy/systemd/README.md, "Socket
+# activation"): deploy/sync-units.sh never installs a new unit.
+
+[Socket]
+# Must be SPAWN_NODE_GATEWAY_LISTEN: the gateway refuses a socket on any
+# other address and exits 78. A host that changes one changes both (a drop-in
+# listed in deploy/systemd/host-local).
+ListenStream=127.0.0.1:18096
+# Beats and uploads made while the gateway restarts wait here: a node sees
+# latency, never a refused connection, so its leases are not fenced.
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

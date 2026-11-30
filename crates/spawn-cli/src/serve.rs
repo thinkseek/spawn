@@ -166,6 +166,7 @@ pub(crate) mod capabilities;
 pub(crate) mod core_lines;
 mod device_auth;
 mod digest;
+mod drain;
 pub(crate) mod feature_map;
 mod gzip;
 mod hardware;
@@ -173,16 +174,18 @@ mod ipc;
 mod labels;
 mod prov;
 mod pwa;
+mod reload;
 mod storage;
 mod stream;
 mod transport;
+mod workers;
 
 use auth_token::AuthPrincipal;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 
 use serde_json::{Value, json};
@@ -294,10 +297,14 @@ fn viewer_token(flags: &Flags) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Serve the API and the built UI until the process is killed.
+/// Serve the API and the built UI until SIGTERM drains it ([`drain`]):
+/// on the socket systemd passes (`spawn-serve.socket`), else on the address
+/// it binds itself.
 fn serve(flags: &Flags) -> Result<i32, String> {
+    // First, while no thread runs: taking them unsets `LISTEN_FDS`.
+    let mut sockets = crate::config::systemd_sockets();
     if flags.switch("ipc") || flags.get("ipc-sock").is_some() {
-        return ipc::run(flags);
+        return ipc::run(flags, &mut sockets);
     }
     let address = flags
         .get("address")
@@ -315,12 +322,22 @@ fn serve(flags: &Flags) -> Result<i32, String> {
             return Ok(crate::config::CREDENTIAL_EXIT_CODE);
         }
     };
-    let token = access_token(&address, raw_token)?;
+    let listen = match listen_on(&mut sockets, &address) {
+        Ok(listen) => listen,
+        Err(refused) => {
+            eprintln!("serve: {}", refused_socket(&refused, &address));
+            return Ok(crate::config::CREDENTIAL_EXIT_CODE);
+        }
+    };
+    // The token rule reads the address listened on: a passed socket's own
+    // (`Listen::choose` holds it to the told one), else the told one.
+    let token = access_token(&listen.address(), raw_token)?;
     // The loop records costs at these prices; a page served beside a setting
     // that cannot be read would show figures nobody can trust, so it stops.
     crate::cost::Prices::from_env()?;
     // Read once, here, so a bad value is warned of at start.
     crate::config::message_taken_ms();
+    let limits = reload::StreamLimits::from_lookup(&env_value)?;
     let pool_config = ipc::PoolConfig::from_serve_pool_env(&crate::config::serve_pool_env())?;
     let owner_url = env_value("SPAWN_DATABASE_URL");
     let reader_override = env_value("SPAWN_SERVE_DATABASE_URL");
@@ -331,7 +348,8 @@ fn serve(flags: &Flags) -> Result<i32, String> {
     )?;
     drop(owner_url);
     let open = open_networks(env_value("SPAWN_SERVE_OPEN_NETWORKS").as_deref())?;
-    let server = transport::BoundServer::bind(&address)
+    let server = listen
+        .listen()
         .map_err(|error| format!("listen {address}: {error}"))?;
     let guard = guard_words(token.is_some(), &open);
     // The bound address, not the requested one: with port 0 the kernel picks.
@@ -343,6 +361,12 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         pool_config.writes,
         pool_config.events,
     );
+    if matches!(listen, transport::Listen::Inherited { .. }) {
+        println!(
+            "serve: on the socket systemd passed (spawn-serve.socket): a restart refuses no \
+             connection"
+        );
+    }
     let port = server.address().port();
     let settings = Shared {
         web,
@@ -359,13 +383,35 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         test_devices: None,
         peers: server.peers(),
     };
-    // Listen again on the bound address, so a client's port stays right.
+    // Listen again on the same socket, or on the bound address, so a
+    // client's port stays right.
     let bound = server.address().to_string();
-    let streams = Slots::with_per_peer(stream::SSE_SLOTS, Some(stream::STREAMS_PER_PEER));
+    let listen = listen.again(server.address());
+    let streams = Slots::with_per_peer(limits.slots, Some(limits.per_peer));
     let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
     hardware::start_sampler(warm_pools.as_ref().map(|pools| Arc::clone(&pools.reader)));
+    warm_core_lines(warm_pools);
+    let drain = on_signals(&settings, &streams, limits, &bound)?;
+    serve_until_drained(server, &settings, &listen, &streams, &drain, &bound)
+}
+
+/// Where serve listens: the socket systemd passed, held to `address`, else
+/// `address` itself ([`transport::Listen::choose`]).
+fn listen_on(
+    sockets: &mut listenfd::ListenFd,
+    address: &str,
+) -> Result<transport::Listen, transport::Refused> {
+    let inherited = sockets
+        .take_tcp_listener(0)
+        .map_err(|error| transport::Refused::Unreadable(error.to_string()))?;
+    transport::Listen::choose(inherited, address)
+}
+
+/// Warm the core lines on a thread of their own, through the reader pool
+/// when there is one.
+fn warm_core_lines(pools: Option<Arc<ipc::ServePools>>) {
     std::thread::spawn(move || {
-        let text = match warm_pools {
+        let text = match pools {
             Some(pools) => run_with_reader_pool_status(
                 &pools.reader,
                 false,
@@ -377,23 +423,91 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         };
         println!("serve: {text}");
     });
+}
+
+/// SIGHUP reloads `streams`' limits (in force: `limits`), SIGTERM drains
+/// ([`drain`]); the service manager is told serve is ready. Returns the
+/// drain every door serves under.
+fn on_signals(
+    settings: &Shared,
+    streams: &Arc<Slots>,
+    limits: reload::StreamLimits,
+    bound: &str,
+) -> Result<Arc<drain::Drain>, String> {
+    let drain = Arc::new(drain::Drain::new());
+    let hub = settings
+        .pools
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|pools| Arc::clone(&pools.events_hub));
+    let notify = spawn_host::systemd::Notify::new(crate::config::notify_socket().as_deref());
+    let reloader = reload::Reloader::new(
+        crate::config::reload_file(),
+        &crate::config::process_env_for_config,
+        limits,
+        Some(Arc::clone(streams)),
+    );
+    let begin = Arc::clone(&drain);
+    drain::watch(
+        "serve",
+        drain::Signals::register()?,
+        reloader,
+        notify.clone(),
+        move || begin.begin(hub.as_deref()),
+    )?;
+    notify.tell(spawn_host::systemd::Notice::Ready(&format!(
+        "serving http://{bound}"
+    )));
+    Ok(drain)
+}
+
+/// Serve `server` until `drain` is asked, listening again through
+/// `listen` each time a listener stops ([`keep_listening`]).
+fn serve_until_drained(
+    server: transport::BoundServer,
+    settings: &Shared,
+    listen: &transport::Listen,
+    streams: &Arc<Slots>,
+    drain: &drain::Drain,
+    bound: &str,
+) -> Result<i32, String> {
+    drain.watch(server.drainer());
     keep_listening(
-        Listening::over(server, &settings),
-        &bound,
+        Listening::over(server, settings),
+        bound,
         |listening| {
-            serve_requests_with_queue(
+            let error = serve_requests_with_queue(
                 &listening.server,
                 &listening.shared,
                 MAX_IN_FLIGHT,
                 MAX_REQUEST_QUEUE,
-                &streams,
-            )
+                streams,
+            );
+            if drain.asked() {
+                Stopped::Drained
+            } else {
+                Stopped::Failed(error)
+            }
         },
-        |address| {
-            transport::BoundServer::bind(address).map(|server| Listening::over(server, &settings))
+        |_address| {
+            let opened = drain.open(|| listen.listen())?;
+            Ok(opened.map(|server| Listening::over(server, settings)))
         },
-        listen_again_pause,
+        |stops| drain.wait_asked(listen_again_pause(stops)),
     )
+}
+
+/// What serve says when it does not serve the socket systemd passed (it
+/// exits 78 then: [`transport::Refused`]).
+fn refused_socket(refused: &transport::Refused, address: &str) -> String {
+    match refused {
+        transport::Refused::Elsewhere(local) => format!(
+            "spawn-serve.socket listens on {local}, but serve was told {address} (--address or \
+             SPAWN_SERVE_ADDRESS): make the two the same (deploy/systemd/README.md)"
+        ),
+        transport::Refused::Unreadable(error) => format!("the socket systemd passed: {error}"),
+    }
 }
 
 /// One listener and what its requests' handlers read. The clients are the
@@ -434,8 +548,18 @@ fn guard_words(token: bool, open: &[Network]) -> String {
     }
 }
 
+/// Why a listener stopped serving ([`keep_listening`]).
+enum Stopped {
+    /// It failed (one failed accept ends tiny_http's accept thread): it is
+    /// listened on again.
+    Failed(std::io::Error),
+    /// serve was drained (SIGTERM, [`drain`]): it exits 0.
+    Drained,
+}
+
 /// Serve from `listener` and, each time it stops, listen again on
-/// `address`. Returns only when it cannot listen again.
+/// `address`. Returns 0 once drained, and an error when it cannot listen
+/// again.
 ///
 /// One failed accept() (a connection reset before it was taken, too many
 /// open files, no memory) ends tiny_http's accept thread for good, and its
@@ -445,17 +569,30 @@ fn guard_words(token: bool, open: &[Network]) -> String {
 /// (the journal), and the same address is listened on again after a
 /// pause. If that fails, every try, serve exits with an error, so its unit
 /// restarts it and the reason is in the journal.
+///
+/// `rest(stops)` is the pause before each try, and says whether a drain was
+/// asked during it; `listen` gives none once the drain is asked. Either way
+/// serve exits 0 at once, with no listener opened after the drain: a stop
+/// is never held by the pauses (up to 5 s, five tries) past the unit's
+/// `TimeoutStopSec=`.
 fn keep_listening<L>(
     mut listener: L,
     address: &str,
-    mut serve: impl FnMut(&L) -> std::io::Error,
-    mut listen: impl FnMut(&str) -> Result<L, String>,
-    pause: impl Fn(u32) -> std::time::Duration,
+    mut serve: impl FnMut(&L) -> Stopped,
+    mut listen: impl FnMut(&str) -> Result<Option<L>, String>,
+    mut rest: impl FnMut(u32) -> bool,
 ) -> Result<i32, String> {
+    let drained = |when: &str| {
+        eprintln!("serve: drained{when}; exiting");
+        Ok(0)
+    };
     let mut stops: u32 = 0;
     loop {
         let started = std::time::Instant::now();
-        let error = serve(&listener);
+        let error = match serve(&listener) {
+            Stopped::Failed(error) => error,
+            Stopped::Drained => return drained(""),
+        };
         // A listener that served a while starts the pauses over.
         if started.elapsed() >= LISTEN_AGAIN_QUIET {
             stops = 0;
@@ -467,9 +604,12 @@ fn keep_listening<L>(
         let mut tries = 0;
         let next = loop {
             tries += 1;
-            std::thread::sleep(pause(stops));
+            if rest(stops) {
+                return drained(" before listening again");
+            }
             match listen(address) {
-                Ok(next) => break next,
+                Ok(Some(next)) => break next,
+                Ok(None) => return drained(" before listening again"),
                 Err(error) if tries < LISTEN_AGAIN_TRIES => {
                     eprintln!("serve: cannot listen again on {address} yet: {error}");
                 }
@@ -565,8 +705,9 @@ impl Shared {
 /// `limit` (unless `count_loopback`, which only a test sets).
 struct Slots {
     taken: AtomicUsize,
-    limit: usize,
-    per_peer: Option<usize>,
+    /// `limit` and `per_peer`, one snapshot; the streams' are swapped by a
+    /// reload ([`Slots::set_limits`]).
+    limits: PackedLimits,
     count_loopback: bool,
     peers: Mutex<HashMap<IpAddr, usize>>,
 }
@@ -596,11 +737,27 @@ impl Slots {
     fn with_per_peer(limit: usize, per_peer: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             taken: AtomicUsize::new(0),
-            limit,
-            per_peer,
+            limits: PackedLimits::new(limit, per_peer),
             count_loopback: false,
             peers: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Swap the limits (a reload, [`reload`]), both in one store: a slot
+    /// taken stays taken, and one past a lowered limit is refused until
+    /// enough are given back. Slots with no per-address limit keep none.
+    /// One thread reloads ([`drain::watch`]), so nothing stores between
+    /// this load and its store.
+    fn set_limits(&self, limits: reload::StreamLimits) {
+        let (_, per_peer) = self.limits.load();
+        self.limits
+            .store(limits.slots, per_peer.map(|_| limits.per_peer));
+    }
+
+    /// The limit and the per-address one, of one store.
+    #[cfg(test)]
+    fn limits(&self) -> (usize, Option<usize>) {
+        self.limits.load()
     }
 
     /// As [`Slots::with_per_peer`], loopback clients counted too: a test's
@@ -609,8 +766,7 @@ impl Slots {
     fn counting_loopback(limit: usize, per_peer: usize) -> Arc<Self> {
         Arc::new(Self {
             taken: AtomicUsize::new(0),
-            limit,
-            per_peer: Some(per_peer),
+            limits: PackedLimits::new(limit, Some(per_peer)),
             count_loopback: true,
             peers: Mutex::new(HashMap::new()),
         })
@@ -624,11 +780,14 @@ impl Slots {
     /// A slot for a request from `peer`: one of `limit`, and one of its
     /// address's `per_peer` if that is counted (a `per_peer` set, an
     /// address that is not loopback).
+    /// Both limits are read once, from one snapshot: a reload meanwhile
+    /// never pairs its slots with the old per-address limit.
     fn take_from(slots: &Arc<Self>, peer: Option<IpAddr>) -> Result<Slot, Busy> {
+        let (limit, per_peer) = slots.limits.load();
         slots
             .taken
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
-                (taken < slots.limit).then_some(taken + 1)
+                (taken < limit).then_some(taken + 1)
             })
             .map_err(|_| Busy::All)?;
         // Dropped on a refusal below, it gives the shared place back.
@@ -636,8 +795,7 @@ impl Slots {
             slots: Arc::clone(slots),
             peer: None,
         };
-        let counted = slots
-            .per_peer
+        let counted = per_peer
             .zip(peer.map(|peer| peer.to_canonical()))
             .filter(|(_, peer)| slots.count_loopback || !peer.is_loopback());
         if let Some((per_peer, peer)) = counted {
@@ -649,6 +807,36 @@ impl Slots {
             slot.peer = Some(peer);
         }
         Ok(slot)
+    }
+}
+
+/// [`Slots`]' two limits as one atomic word, so one load reads both: the
+/// limit in the high 32 bits, the per-address limit plus one in the low 32
+/// (0: no per-address limit). Each saturates at `u32::MAX` (a stream limit
+/// is at most 4096).
+struct PackedLimits(AtomicU64);
+
+impl PackedLimits {
+    fn new(limit: usize, per_peer: Option<usize>) -> Self {
+        Self(AtomicU64::new(Self::pack(limit, per_peer)))
+    }
+
+    fn pack(limit: usize, per_peer: Option<usize>) -> u64 {
+        let word = |value: usize| u64::from(u32::try_from(value).unwrap_or(u32::MAX));
+        let low = per_peer.map_or(0, |per_peer| word(per_peer.saturating_add(1)));
+        (word(limit) << 32) | low
+    }
+
+    fn store(&self, limit: usize, per_peer: Option<usize>) {
+        self.0.store(Self::pack(limit, per_peer), Ordering::Release);
+    }
+
+    /// The limit and the per-address limit, of one store.
+    fn load(&self) -> (usize, Option<usize>) {
+        let packed = self.0.load(Ordering::Acquire);
+        let wide = |word: u64| usize::try_from(word).unwrap_or(usize::MAX);
+        let low = packed & u64::from(u32::MAX);
+        (wide(packed >> 32), (low > 0).then(|| wide(low - 1)))
     }
 }
 
@@ -671,19 +859,6 @@ impl Drop for Slot {
     }
 }
 
-struct RequestQueueState {
-    queue: VecDeque<Request>,
-    active: usize,
-    closed: bool,
-}
-
-struct RequestQueue {
-    workers: usize,
-    queue_cap: usize,
-    state: Mutex<RequestQueueState>,
-    cond: Condvar,
-}
-
 #[cfg(test)]
 fn serve_requests(
     server: &transport::BoundServer,
@@ -691,60 +866,15 @@ fn serve_requests(
     slots: &Arc<Slots>,
     streams: &Arc<Slots>,
 ) -> std::io::Error {
-    serve_requests_with_queue(server, shared, slots.limit, 0, streams)
-}
-
-fn spawn_request_worker(
-    idx: usize,
-    rq: &Arc<RequestQueue>,
-    shared: &Arc<Shared>,
-) -> Option<std::thread::JoinHandle<()>> {
-    let rq_worker = Arc::clone(rq);
-    let shared_worker = Arc::clone(shared);
-    match std::thread::Builder::new()
-        .name(format!("serve-request-{idx}"))
-        .spawn(move || {
-            loop {
-                let request = {
-                    let mut guard = rq_worker
-                        .state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    loop {
-                        if let Some(req) = guard.queue.pop_front() {
-                            guard.active += 1;
-                            break req;
-                        }
-                        if guard.closed {
-                            return;
-                        }
-                        guard = rq_worker
-                            .cond
-                            .wait(guard)
-                            .unwrap_or_else(PoisonError::into_inner);
-                    }
-                };
-                if let Err(error) = handle(request, &shared_worker) {
-                    eprintln!("serve: {error}");
-                }
-                let mut guard = rq_worker
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard.active = guard.active.saturating_sub(1);
-            }
-        }) {
-        Ok(h) => Some(h),
-        Err(error) => {
-            eprintln!("serve: failed to spawn worker {idx}: {error}");
-            None
-        }
-    }
+    serve_requests_with_queue(server, shared, slots.limits.load().0, 0, streams)
 }
 
 /// Serve `server`'s requests until its listener stops: streams run on their own
 /// `streams` slots, while regular requests run on `workers` fixed worker threads
-/// fed by a bounded queue of capacity `queue_cap` (answering 503 past it).
+/// fed by a bounded queue of capacity `queue_cap` (answering 503 past it). Once
+/// it stops, no queued request is dispatched and the workers are waited for
+/// only until the door's own deadline ([`workers`]): a drain ends within its
+/// grace.
 fn serve_requests_with_queue(
     server: &transport::BoundServer,
     shared: &Arc<Shared>,
@@ -752,31 +882,24 @@ fn serve_requests_with_queue(
     queue_cap: usize,
     streams: &Arc<Slots>,
 ) -> std::io::Error {
-    let rq = Arc::new(RequestQueue {
+    let handler = Arc::clone(shared);
+    let queue = workers::Workers::start(
         workers,
         queue_cap,
-        state: Mutex::new(RequestQueueState {
-            queue: VecDeque::new(),
-            active: 0,
-            closed: false,
-        }),
-        cond: Condvar::new(),
-    });
-    let worker_handles: Vec<_> = (0..workers)
-        .filter_map(|idx| spawn_request_worker(idx, &rq, shared))
-        .collect();
+        "serve-request",
+        move |request: Request| {
+            if let Err(error) = handle(request, &handler) {
+                eprintln!("serve: {error}");
+            }
+        },
+    );
     let mut refusals = Refusals::default();
     loop {
         let request = match server.recv() {
             Ok(request) => request,
             Err(error) => {
-                {
-                    let mut guard = rq.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.closed = true;
-                    rq.cond.notify_all();
-                }
-                for h in worker_handles {
-                    let _ = h.join();
+                if !queue.close_by(server.stopped_by()) {
+                    eprintln!("serve: requests still under way past the deadline are left behind");
                 }
                 return error;
             }
@@ -818,18 +941,12 @@ fn serve_requests_with_queue(
             }
             continue;
         }
-        let mut guard = rq.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let max_outstanding = rq.workers.saturating_add(rq.queue_cap);
-        if rq.workers == 0 || guard.active + guard.queue.len() >= max_outstanding {
-            drop(guard);
+        if let Err(request) = queue.offer(request) {
             let busy = json_response(503, &json!({ "error": "busy: too many requests at once" }));
             if let Err(error) = request.respond(busy) {
                 eprintln!("serve: {error}");
             }
-            continue;
         }
-        guard.queue.push_back(request);
-        rq.cond.notify_one();
     }
 }
 
@@ -9798,17 +9915,17 @@ mod tests {
             "127.0.0.1:9",
             |listener: &u32| {
                 served.push(*listener);
-                std::io::Error::other("accept failed")
+                super::Stopped::Failed(std::io::Error::other("accept failed"))
             },
             |_address: &str| {
                 listens += 1;
                 if listens == 1 {
-                    Ok(2u32)
+                    Ok(Some(2u32))
                 } else {
                     Err("address in use".to_string())
                 }
             },
-            |_stops| std::time::Duration::ZERO,
+            |_stops| false,
         );
         assert_eq!(
             served,
@@ -9823,6 +9940,48 @@ mod tests {
                 && error.contains("address in use"),
             "{error}"
         );
+    }
+
+    /// A drain asked while serve pauses to listen again ends the pause and
+    /// serve at once (0), and no listener is opened after it: five tries of
+    /// up to 5 s each would hold the stop past `TimeoutStopSec=20`. A drain
+    /// asked as the listener would open (`listen` gives none) exits 0 too.
+    #[test]
+    fn a_drain_asked_while_pausing_to_listen_again_exits_at_once_and_opens_nothing() {
+        let drain = Arc::new(super::drain::Drain::new());
+        let asking = Arc::clone(&drain);
+        let asker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            asking.begin(None);
+        });
+        let mut listens = 0;
+        let began = std::time::Instant::now();
+        let outcome = keep_listening(
+            1u32,
+            "127.0.0.1:9",
+            |_listener: &u32| super::Stopped::Failed(std::io::Error::other("accept failed")),
+            |_address: &str| {
+                listens += 1;
+                Ok(Some(2u32))
+            },
+            |stops| drain.wait_asked(listen_again_pause(stops.max(6))),
+        );
+        asker.join().expect("no panic");
+        assert_eq!(outcome, Ok(0));
+        assert_eq!(listens, 0, "nothing listened on after the drain");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            began.elapsed()
+        );
+        let outcome = keep_listening(
+            1u32,
+            "127.0.0.1:9",
+            |_listener: &u32| super::Stopped::Failed(std::io::Error::other("accept failed")),
+            |_address: &str| Ok(None),
+            |_stops| false,
+        );
+        assert_eq!(outcome, Ok(0), "the drain asked as the listener would open");
     }
 
     #[test]
@@ -9845,14 +10004,102 @@ mod tests {
     /// port, and a request there is answered.
     #[test]
     fn a_stopped_tiny_http_listener_answers_again_on_the_same_port() {
+        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let listen = super::transport::Listen::Bound(server.address().to_string());
+        answers_again_on_the_same_port("again", server, listen);
+    }
+
+    /// The same on the socket systemd passed (`spawn-serve.socket`): it is
+    /// listened on again through a duplicate of it, never a bind (the port
+    /// stays systemd's, and a bind finds it in use), and a request is
+    /// answered.
+    #[test]
+    fn a_stopped_listener_on_the_socket_systemd_passed_answers_again_without_a_bind() {
+        let systemd = std::net::TcpListener::bind("127.0.0.1:0").expect("systemd's socket");
+        let address = systemd.local_addr().expect("its address").to_string();
+        let listen = super::transport::Listen::choose(Some(systemd), &address)
+            .expect("a socket on the told address is served");
+        assert!(
+            BoundServer::bind(&address).is_err(),
+            "the port is the socket's: a bind finds it in use"
+        );
+        let server = listen.listen().expect("a door on the socket");
+        answers_again_on_the_same_port("again-inherited", server, listen);
+    }
+
+    /// A socket systemd passed on another address than the one serve was
+    /// told is refused (serve exits 78), so the token rule is never judged
+    /// on an address serve does not listen on; with no socket, the told
+    /// address is bound as before.
+    #[test]
+    fn a_socket_systemd_passed_on_another_address_is_refused() {
+        let systemd = std::net::TcpListener::bind("127.0.0.1:0").expect("systemd's socket");
+        let local = systemd.local_addr().expect("its address");
+        let told = format!("127.0.0.1:{}", local.port().wrapping_add(1).max(1));
+        match super::transport::Listen::choose(Some(systemd), &told) {
+            Err(super::transport::Refused::Elsewhere(at)) => assert_eq!(at, local),
+            other => panic!("refused as elsewhere: {:?}", other.map(|_| ())),
+        }
+        let said = super::refused_socket(&super::transport::Refused::Elsewhere(local), &told);
+        assert!(
+            said.contains(&local.to_string()) && said.contains("SPAWN_SERVE_ADDRESS"),
+            "{said}"
+        );
+        assert!(matches!(
+            super::transport::Listen::choose(None, &told),
+            Ok(super::transport::Listen::Bound(address)) if address == told
+        ));
+    }
+
+    /// SIGTERM's drain on the socket systemd passed: the door stops taking
+    /// clients and its `recv` ends; a client that connects before the next
+    /// serve waits in the socket's queue, never refused, and the next door
+    /// on the same socket answers it (a restart under `spawn-serve.socket`).
+    #[test]
+    fn a_drained_door_leaves_new_clients_queued_for_the_next_serve() {
         use std::io::{Read, Write};
-        let web = std::env::temp_dir().join(format!("spawn-serve-again-{}", std::process::id()));
+        let systemd = std::net::TcpListener::bind("127.0.0.1:0").expect("systemd's socket");
+        let port = systemd.local_addr().expect("its address").port();
+        let listen = super::transport::Listen::choose(Some(systemd), &format!("127.0.0.1:{port}"))
+            .expect("a socket on the told address is served");
+        let first = listen.listen().expect("the first serve's door");
+        first.drainer().drain(std::time::Duration::from_secs(2));
+        assert!(
+            first.recv().is_err(),
+            "a drained door takes no more requests"
+        );
+        drop(first);
+        let mut client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("queued, not refused");
+        write!(
+            client,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send");
+        let web = std::env::temp_dir().join(format!("spawn-serve-drain-{}", std::process::id()));
         std::fs::create_dir_all(&web).expect("web");
         std::fs::write(web.join("index.html"), "<!doctype html>\n").expect("index");
-        let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+        let second = listen
+            .listen()
+            .expect("the next serve's door, on the same socket");
+        let shared = Arc::new(static_shared(&web, &second));
+        let (slots, streams) = (Slots::new(4), Slots::new(stream::SSE_SLOTS));
+        std::thread::spawn(move || serve_requests(&second, &shared, &slots, &streams));
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).expect("the answer");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        std::fs::remove_dir_all(&web).ok();
+    }
+
+    /// What a request's handler reads for a server of the built UI in `web`,
+    /// with no token and no store.
+    fn static_shared(web: &std::path::Path, server: &BoundServer) -> Shared {
         let port = server.address().port();
-        let settings = Shared {
-            web: web.clone(),
+        Shared {
+            web: web.to_path_buf(),
             token: None,
             port: Some(port),
             hosts: server_hosts("127.0.0.1:0", port),
@@ -9864,7 +10111,23 @@ mod tests {
             device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
             test_devices: None,
             peers: server.peers(),
-        };
+        }
+    }
+
+    /// `server` stops once (as a failed accept ends tiny_http's accept
+    /// thread), is listened on again through `listen` on the same port, and
+    /// a request there is answered.
+    fn answers_again_on_the_same_port(
+        tag: &str,
+        server: BoundServer,
+        listen: super::transport::Listen,
+    ) {
+        use std::io::{Read, Write};
+        let web = std::env::temp_dir().join(format!("spawn-serve-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&web).expect("web");
+        std::fs::write(web.join("index.html"), "<!doctype html>\n").expect("index");
+        let port = server.address().port();
+        let settings = static_shared(&web, &server);
         let address = format!("127.0.0.1:{port}");
         let slots = Slots::new(4);
         let streams = Slots::new(stream::SSE_SLOTS);
@@ -9878,17 +10141,26 @@ mod tests {
                 &address,
                 |listening: &super::Listening| {
                     if std::mem::take(&mut first) {
-                        // As a failed accept ends tiny_http's accept thread.
-                        return std::io::Error::other("test: the accept thread stopped");
+                        return super::Stopped::Failed(std::io::Error::other(
+                            "test: the accept thread stopped",
+                        ));
                     }
-                    serve_requests(&listening.server, &listening.shared, &slots, &streams)
+                    super::Stopped::Failed(serve_requests(
+                        &listening.server,
+                        &listening.shared,
+                        &slots,
+                        &streams,
+                    ))
                 },
-                |address| {
-                    let server = BoundServer::bind(address)?;
+                |_address| {
+                    let server = listen.listen()?;
                     bound.send(()).ok();
-                    Ok(super::Listening::over(server, &settings))
+                    Ok(Some(super::Listening::over(server, &settings)))
                 },
-                |_stops| std::time::Duration::from_millis(50),
+                |_stops| {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    false
+                },
             )
         });
         listening
@@ -11018,6 +11290,57 @@ mod tests {
         }
         let (status, body) = raw_status(no_streams, "/api/overview", "");
         assert_eq!(status, 401, "a request is still served: {body}");
+    }
+
+    /// A reload swaps both stream limits in one store, and an admission
+    /// reads them once: from (64, 1) to (4, 4) with four slots held, one
+    /// of them by the asking address, the old 64 never pairs with the new
+    /// per-address 4, so the request is refused (every slot taken).
+    #[test]
+    fn an_admission_reads_both_reloaded_limits_from_one_snapshot() {
+        use super::Busy;
+        use super::reload::StreamLimits;
+        use std::net::{IpAddr, Ipv4Addr};
+        let streams = Slots::with_per_peer(64, Some(1));
+        let far = IpAddr::V4(Ipv4Addr::new(192, 168, 31, 7));
+        let other = IpAddr::V4(Ipv4Addr::new(192, 168, 31, 8));
+        let mut held = vec![Slots::take_from(&streams, Some(far)).expect("its one")];
+        held.extend(
+            (0..3).map(|n| {
+                Slots::take_from(&streams, None).unwrap_or_else(|_| panic!("loopback {n}"))
+            }),
+        );
+        assert_eq!(
+            Slots::take_from(&streams, Some(far)).err(),
+            Some(Busy::Peer),
+            "(64, 1): the address holds its one"
+        );
+        streams.set_limits(StreamLimits {
+            slots: 4,
+            per_peer: 4,
+        });
+        assert_eq!(streams.limits(), (4, Some(4)));
+        assert_eq!(
+            Slots::take_from(&streams, Some(far)).err(),
+            Some(Busy::All),
+            "(4, 4): every slot is taken"
+        );
+        assert_eq!(
+            Slots::take_from(&streams, Some(other)).err(),
+            Some(Busy::All)
+        );
+        held.pop();
+        assert!(
+            Slots::take_from(&streams, Some(far)).is_ok(),
+            "one given back"
+        );
+        // Slots with no per-address limit keep none through a reload.
+        let requests = Slots::new(8);
+        requests.set_limits(StreamLimits {
+            slots: 2,
+            per_peer: 1,
+        });
+        assert_eq!(requests.limits(), (2, None));
     }
 
     /// Task #574: one client address that is not loopback holds at most

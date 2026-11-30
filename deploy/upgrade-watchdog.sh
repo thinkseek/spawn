@@ -211,7 +211,7 @@ main_watchdog() {
 
   # Ignore units intentionally and cleanly stopped by the owner (ActiveState=inactive, SubState=dead, Result=success).
   local -a watch_units=(${units[@]+"${units[@]}"})
-  filter_out_cleanly_stopped_units watch_units
+  filter_out_cleanly_stopped_units "$watch_role" watch_units
   if [ "${#watch_units[@]}" -eq 0 ]; then
     if [[ "$consec_fail" =~ ^[0-9]+$ ]] && [ "$consec_fail" -gt 0 ]; then
       write_upgrade_state "active" "$watch_role" "$live_cur" "$live_prev" \

@@ -180,6 +180,26 @@ pub(crate) fn serve_local_open() -> bool {
     process_var("SPAWN_SERVE_LOCAL_OPEN").is_ok_and(|value| value == "1")
 }
 
+/// The listening sockets systemd passed this process (`LISTEN_FDS`, socket
+/// activation: deploy/systemd/spawn-serve.socket, spawn-core.socket).
+/// Taken once, first thing: reading them unsets `LISTEN_PID` and
+/// `LISTEN_FDS`, so no thread may be running yet, and no child inherits
+/// them.
+pub(crate) fn systemd_sockets() -> listenfd::ListenFd {
+    listenfd::ListenFd::from_env()
+}
+
+/// The service manager's notification socket (`NOTIFY_SOCKET`), if any.
+pub(crate) fn notify_socket() -> Option<std::ffi::OsString> {
+    process_var_os("NOTIFY_SOCKET")
+}
+
+/// The environment file a SIGHUP reload reads again (`SPAWN_RELOAD_FILE`:
+/// the unit's `EnvironmentFile=`), if one is named.
+pub(crate) fn reload_file() -> Option<PathBuf> {
+    env_value("SPAWN_RELOAD_FILE").map(PathBuf::from)
+}
+
 /// Closed sum type selecting how `spawn serve` obtains feature-coverage data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FeatureCoverageSource {

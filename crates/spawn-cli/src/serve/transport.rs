@@ -86,17 +86,24 @@
 //!   so its port is free, takes no more requests from any client, and
 //!   passes on the answers still under way for at most [`STOP_GRACE`];
 //!   then every client left is closed and the table is empty.
+//! - Draining ([`Drainer::drain`], SIGTERM) stops the same way with a
+//!   grace of its own, and an answer that ended keeps its client's
+//!   [`LINGER`]. Under socket activation ([`Listen::Inherited`]) the
+//!   listener closed is this process's copy only: systemd's copy keeps the
+//!   queue, so a connection made while serve restarts waits there for the
+//!   next one, and none is refused.
 //!
 //! The wake-up is a socket pair, not a pipe: rustix's `pipe` feature is
 //! not among the workspace's, and a pair is the same thing to `poll`.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{
+    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs,
+};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -193,18 +200,55 @@ enum Ask {
     Finish(&'static [u8]),
 }
 
+/// How a door is told to stop. Set once: a drain asked first is not cut
+/// short by the drop that follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halt {
+    /// The [`BoundServer`] is dropped: [`STOP_GRACE`].
+    Stop,
+    /// Drained ([`Drainer::drain`]): the answers under way for this long.
+    Drain(Duration),
+}
+
+/// Where a stopping loop is: when it gives up on the answers under way,
+/// and whether an answer that ended keeps its client's [`LINGER`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopping {
+    /// Dropped: a client whose answer ended is closed at once.
+    Stop(Instant),
+    /// Drained: a client whose answer ended is still read for its linger,
+    /// so one still sending reads its answer instead of a reset.
+    Drain(Instant),
+}
+
+impl Stopping {
+    fn until(self) -> Instant {
+        match self {
+            Self::Stop(until) | Self::Drain(until) => until,
+        }
+    }
+}
+
 /// What the loop shares with those that ask it: its wake-up, what was
-/// asked, and whether it is to stop.
+/// asked, whether it is to stop, and, once it stops, until when it passes
+/// on the answers under way.
 struct Door {
     wake: UnixStream,
     asks: Mutex<Vec<(u64, Ask)>>,
-    stop: AtomicBool,
+    halt: OnceLock<Halt>,
+    until: OnceLock<Instant>,
 }
 
 impl Door {
     fn wake(&self) {
         // A full pair already holds a wake-up the loop has not read.
         let _ = (&self.wake).write(&[0]);
+    }
+
+    /// Stop as `halt` says, unless told already.
+    fn halt(&self, halt: Halt) {
+        let _ = self.halt.set(halt);
+        self.wake();
     }
 
     fn ask(&self, connection: u64, ask: Ask) {
@@ -348,7 +392,13 @@ impl Drop for Unblock {
 impl BoundServer {
     /// Listen on `address`.
     pub(super) fn bind(address: &str) -> Result<Self, String> {
-        let listener = TcpListener::bind(address).map_err(|error| error.to_string())?;
+        Self::over(TcpListener::bind(address).map_err(|error| error.to_string())?)
+    }
+
+    /// Serve `listener`: one bound here, or (a duplicate of) the one systemd
+    /// passed ([`Listen`]). The descriptor's blocking mode is shared with
+    /// every duplicate, so it is set here, for this loop.
+    pub(super) fn over(listener: TcpListener) -> Result<Self, String> {
         listener
             .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
@@ -366,7 +416,8 @@ impl BoundServer {
         let door = Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
+            halt: OnceLock::new(),
+            until: OnceLock::new(),
         });
         let peers = Arc::new(PeerTable::new());
         let failed = Arc::new(Mutex::new(None));
@@ -405,6 +456,19 @@ impl BoundServer {
         })
     }
 
+    /// Once the loop has stopped (`recv` ended): until when it passed on
+    /// the answers under way, the drain's grace or [`STOP_GRACE`] from when
+    /// it began to stop. The workers behind it are waited for until then
+    /// ([`super::workers`]), so serve keeps one deadline. A loop that ended
+    /// without stopping (its listener failed) gives [`STOP_GRACE`] from now.
+    pub(super) fn stopped_by(&self) -> Instant {
+        self.door
+            .until
+            .get()
+            .copied()
+            .unwrap_or_else(|| Instant::now() + STOP_GRACE)
+    }
+
     /// The address listened on: with port 0 asked, the one the kernel chose.
     pub(super) fn address(&self) -> SocketAddr {
         self.address
@@ -413,6 +477,11 @@ impl BoundServer {
     /// Whose request each is.
     pub(super) fn peers(&self) -> Arc<PeerTable> {
         Arc::clone(&self.peers)
+    }
+
+    /// The way to drain this door from another thread (SIGTERM's).
+    pub(super) fn drainer(&self) -> Drainer {
+        Drainer(Arc::clone(&self.door))
     }
 
     /// The next request; an error once the listener has failed or the
@@ -449,10 +518,103 @@ impl BoundServer {
 
 impl Drop for BoundServer {
     fn drop(&mut self) {
-        self.door.stop.store(true, Ordering::Release);
-        self.door.wake();
+        self.door.halt(Halt::Stop);
         if let Some(relay) = self.relay.take() {
             let _ = relay.join();
+        }
+    }
+}
+
+/// A door's drain, held apart from its [`BoundServer`] (whose thread waits
+/// in `recv`).
+#[derive(Clone)]
+pub(super) struct Drainer(Arc<Door>);
+
+impl Drainer {
+    /// Stop taking clients and requests, and pass on the answers under way
+    /// for at most `grace` (module doc). It does not wait: `recv` ends once
+    /// the last answer is passed on, or at `grace`.
+    pub(super) fn drain(&self, grace: Duration) {
+        self.0.halt(Halt::Drain(grace));
+    }
+}
+
+/// Where `spawn serve` listens: the socket systemd holds for it
+/// (`spawn-serve.socket`), or an address it binds itself.
+pub(super) enum Listen {
+    /// The listener systemd passed (`LISTEN_FDS`), and its address. Each
+    /// [`BoundServer`] serves a duplicate of it, so one that stops is
+    /// listened on again without a bind: the port is systemd's, and a bind
+    /// would only find it in use.
+    Inherited {
+        listener: TcpListener,
+        local: SocketAddr,
+    },
+    /// No socket was passed: bind this address, as before socket
+    /// activation.
+    Bound(String),
+}
+
+/// Why the socket systemd passed is not served. serve then does not start
+/// (78, which its unit does not restart), so the guards judged on the
+/// address it was told (the token off loopback, the `Host`s that name this
+/// server) never guard another.
+#[derive(Debug)]
+pub(super) enum Refused {
+    /// The socket listens on this address, not on the one serve was told.
+    Elsewhere(SocketAddr),
+    /// The socket's address, or the told one, cannot be read.
+    Unreadable(String),
+}
+
+impl Listen {
+    /// Where to listen: `inherited`, the socket systemd passed, if there is
+    /// one, else `address`, the one serve was told (`--address`,
+    /// `SPAWN_SERVE_ADDRESS`). A passed socket must be on an address the
+    /// told one resolves to ([`Refused`]).
+    pub(super) fn choose(inherited: Option<TcpListener>, address: &str) -> Result<Self, Refused> {
+        let Some(listener) = inherited else {
+            return Ok(Self::Bound(address.to_string()));
+        };
+        let local = listener
+            .local_addr()
+            .map_err(|error| Refused::Unreadable(error.to_string()))?;
+        let mut told = address
+            .to_socket_addrs()
+            .map_err(|error| Refused::Unreadable(format!("{address}: {error}")))?;
+        if told.any(|candidate| candidate == local) {
+            Ok(Self::Inherited { listener, local })
+        } else {
+            Err(Refused::Elsewhere(local))
+        }
+    }
+
+    /// The address the guards judge (the token off loopback): the passed
+    /// socket's own, else the told one.
+    pub(super) fn address(&self) -> String {
+        match self {
+            Self::Inherited { local, .. } => local.to_string(),
+            Self::Bound(address) => address.clone(),
+        }
+    }
+
+    /// A door on this socket, or on this address.
+    pub(super) fn listen(&self) -> Result<BoundServer, String> {
+        match self {
+            Self::Inherited { listener, .. } => {
+                BoundServer::over(listener.try_clone().map_err(|error| error.to_string())?)
+            }
+            Self::Bound(address) => BoundServer::bind(address),
+        }
+    }
+
+    /// Where to listen again once `bound` stopped: the same socket, or the
+    /// address the first bind got (with port 0 asked, the kernel's choice),
+    /// so a client's port stays right.
+    pub(super) fn again(self, bound: SocketAddr) -> Self {
+        match self {
+            Self::Bound(_) => Self::Bound(bound.to_string()),
+            inherited @ Self::Inherited { .. } => inherited,
         }
     }
 }
@@ -725,7 +887,7 @@ struct Relay {
     accept_after: Option<Instant>,
     said_paused: bool,
     /// Stopping, and when the answers under way are given up on.
-    stopping: Option<Instant>,
+    stopping: Option<Stopping>,
 }
 
 impl Drop for Relay {
@@ -744,11 +906,13 @@ impl Drop for Relay {
 impl Relay {
     fn run(mut self) -> io::Result<()> {
         loop {
-            if self.stopping.is_none() && self.door.stop.load(Ordering::Acquire) {
-                self.stop(Instant::now());
+            if self.stopping.is_none()
+                && let Some(&halt) = self.door.halt.get()
+            {
+                self.stop(Instant::now(), halt);
             }
-            if let Some(until) = self.stopping
-                && (self.connections.is_empty() || until <= Instant::now())
+            if let Some(stopping) = self.stopping
+                && (self.connections.is_empty() || stopping.until() <= Instant::now())
             {
                 return Ok(());
             }
@@ -793,10 +957,16 @@ impl Relay {
     }
 
     /// Begin to stop (module doc): no new client, no further request of
-    /// those there are, and the answers under way for [`STOP_GRACE`] more.
-    fn stop(&mut self, now: Instant) {
+    /// those there are, and the answers under way for [`STOP_GRACE`] (or
+    /// the drain's grace) more.
+    fn stop(&mut self, now: Instant, halt: Halt) {
         self.listener = None;
-        self.stopping = Some(now + STOP_GRACE);
+        let stopping = match halt {
+            Halt::Stop => Stopping::Stop(now + STOP_GRACE),
+            Halt::Drain(grace) => Stopping::Drain(now + grace),
+        };
+        let _ = self.door.until.set(stopping.until());
+        self.stopping = Some(stopping);
         let ids: Vec<u64> = self.connections.keys().copied().collect();
         for id in ids {
             if let Some(Connection::Open(open)) = self.connections.get_mut(&id) {
@@ -816,7 +986,7 @@ impl Relay {
         let mut fds = vec![PollFd::new(&self.woken, PollFlags::IN)];
         let mut connecting = 0;
         let paused = self.accept_after.filter(|after| *after > now);
-        let mut deadline = match (paused, self.stopping) {
+        let mut deadline = match (paused, self.stopping.map(Stopping::until)) {
             (Some(one), Some(other)) => Some(one.min(other)),
             (one, other) => one.or(other),
         };
@@ -1042,8 +1212,9 @@ impl Relay {
     }
 
     fn tail(&mut self, tail: Tail, now: Instant) -> Option<Connection> {
-        // A stopping door does not wait for a client to close.
-        if self.stopping.is_some() || tail.until <= now {
+        // A stopped door does not wait for a client to close; a drained one
+        // keeps the linger (module doc).
+        if matches!(self.stopping, Some(Stopping::Stop(_))) || tail.until <= now {
             return None;
         }
         match (&tail.client).read(&mut self.scratch) {

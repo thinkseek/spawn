@@ -446,6 +446,10 @@ fn stream_sse_live(
             }
         }
     }
+    // The core drains (SIGTERM, its stop flag): the page comes back to the
+    // next core in a quarter second, and its `Last-Event-ID` replays from
+    // `sent`.
+    let _ = writer.emit_raw(crate::serve::stream::restart(sent).as_bytes());
 }
 
 /// Serve `GET /api/stream` over UDS via the shared `events_hub` (`EVENTS_POOL`),

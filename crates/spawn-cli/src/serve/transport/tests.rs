@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -611,7 +611,8 @@ fn relay_of(open: Open) -> Relay {
         door: Arc::new(Door {
             wake,
             asks: Mutex::new(Vec::new()),
-            stop: AtomicBool::new(false),
+            halt: OnceLock::new(),
+            until: OnceLock::new(),
         }),
         peers: Arc::new(PeerTable::new()),
         connections: HashMap::from([(0, Connection::Open(open))]),
@@ -754,5 +755,22 @@ fn a_client_writable_only_after_its_deadline_is_reset_and_never_handed_what_wait
     assert!(
         !holds(&rest, b"<queued>"),
         "what waited at the door was handed over after the deadline"
+    );
+}
+
+/// A drained door gives its workers its own deadline (the drain's grace
+/// from when it began to stop), not a fresh one from when it ended.
+#[test]
+fn a_drained_door_keeps_its_own_deadline_for_the_workers_behind_it() {
+    let server = door();
+    let asked = Instant::now();
+    server.drainer().drain(Duration::from_millis(300));
+    assert!(server.recv().is_err(), "a drained door takes no request");
+    let until = server.stopped_by();
+    assert!(
+        until >= asked + Duration::from_millis(300)
+            && until <= Instant::now() + Duration::from_millis(300),
+        "the drain's deadline: {:?} after the ask",
+        until.saturating_duration_since(asked)
     );
 }

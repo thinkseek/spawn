@@ -2,12 +2,27 @@
 //! and unified bounded PostgreSQL role connection pools shared with TCP `spawn serve`.
 //!
 //! Binds `$XDG_RUNTIME_DIR/spawn/core.sock` (or `--ipc-sock <path>`) atomically
-//! (`flock` on `<sock>.lock` -> bind temp socket -> `chmod 0600` -> `rename`),
+//! (`flock` on `<sock>.lock` -> bind temp socket -> `chmod 0600` -> hard-link),
 //! verifies Linux `SO_PEERCRED` (`peer_uid == geteuid()`), derives role-scoped
 //! PostgreSQL URLs for `spawn_reader` / `spawn_human` / `spawn_node_gateway`
 //! once at startup, drops the owner URL immediately, and isolates the four
 //! admission pools with 1C/1G safe defaults: `reads(6)`, `writes(2)`, `node(6)`, `events(2)`.
+//!
+//! Under `spawn-core.socket` it serves the socket systemd passes
+//! (`LISTEN_FDS`, at the same path, else it exits 78) instead of binding
+//! one, so a connection made while the core restarts waits in the socket's
+//! queue. Either way it holds `<sock>.lock` while it serves, so a second
+//! core (one started by hand without `LISTEN_FDS`) cannot link its own
+//! socket at the path; nor can one while `<sock>.systemd` says the socket
+//! unit owns the path ([`socket_unit_marker`]). SIGTERM drains
+//! ([`crate::serve::drain`]): the accept loop stops, each client taken is
+//! answered once ([`admit`]) and no later request is, a stream says
+//! `event: restart`, the requests under way get at most
+//! [`crate::serve::drain::GRACE`], the service manager is told
+//! `STOPPING=1`, and it exits 0 (a socket it bound itself is removed).
+//! SIGHUP reloads ([`crate::serve::reload`]).
 
+mod admit;
 mod events;
 mod http;
 mod node;
@@ -19,7 +34,8 @@ mod tests;
 
 use std::fs::{self, File};
 use std::io::BufReader;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -33,10 +49,14 @@ use spawn_core::port::StoreError;
 use spawn_postgres::{PostgresStore, role_url_with_passfile};
 use zeroize::Zeroizing;
 
+use self::admit::{Admissions, Answering};
 use self::http::{ReadOutcome, read_request, write_json_error};
 use self::routes::handle_connection_request;
 use crate::serve::STATEMENT_TIMEOUT;
+use crate::serve::drain;
+use crate::serve::reload::{Reloader, StreamLimits};
 use crate::{Flags, env_value};
+use spawn_host::systemd::{Notice, Notify};
 
 pub(crate) const ENV_READS_POOL: &str = "SPAWN_SERVE_READS_POOL";
 pub(crate) const ENV_WRITES_POOL: &str = "SPAWN_SERVE_WRITES_POOL";
@@ -639,6 +659,8 @@ pub(super) struct IpcState {
     pub(super) cas_root: PathBuf,
     pub(super) epoch: String,
     pub(super) agent_socket: Option<PathBuf>,
+    /// Requests being answered now ([`admit`]): a drain waits for them.
+    admissions: Arc<Admissions>,
 }
 
 impl IpcState {
@@ -686,6 +708,7 @@ impl IpcState {
             cas_root,
             epoch,
             agent_socket: None,
+            admissions: Arc::new(Admissions::default()),
         }
     }
 }
@@ -727,9 +750,33 @@ pub(crate) fn default_cas_root() -> PathBuf {
     PathBuf::from("/var/lib/spawn/cas")
 }
 
-/// Atomically bind `sock_path`: take exclusive `flock` on sibling `.lock`,
-/// bind temporary socket, set mode `0600`, then `rename` onto `sock_path`.
-pub(super) fn bind_uds(sock_path: &Path) -> Result<(UnixListener, File), String> {
+/// A file's device and inode: which file a path names now.
+type FileId = (u64, u64);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Bind `sock_path` under its directory resolved ([`canonical_socket_path`])
+/// and publish it, removing nothing that is there: take the exclusive
+/// `flock` on sibling `.lock` ([`own_socket_path`]); refuse a path its
+/// socket unit owns ([`socket_unit_marker`]), one that is not a socket, one
+/// a socket listens on ([`listened_on`]), and a socket file left behind
+/// (removing it could race `spawn-core.socket` replacing it, or take the
+/// name of a listener this core cannot see); bind a temporary socket, set
+/// mode `0600`, run `before_publish` on the listener (every setup of the
+/// core's that can fail: one that fails publishes nothing), then publish
+/// the socket with a hard link, which fails rather than replace a socket
+/// bound at the path meanwhile. The temporary socket always goes. Gives
+/// the listener, the lock, the published file, which the core removes at
+/// its exit only while the path still names it ([`remove_published`]), and
+/// what `before_publish` made.
+pub(super) fn bind_uds<T>(
+    sock_path: &Path,
+    before_publish: impl FnOnce(&UnixListener) -> Result<T, String>,
+) -> Result<(UnixListener, File, FileId, T), String> {
     let parent = sock_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -737,12 +784,144 @@ pub(super) fn bind_uds(sock_path: &Path) -> Result<(UnixListener, File), String>
     fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 {}: {e}", parent.display()))?;
-
+    let sock_path = canonical_socket_path(sock_path)?;
+    let lock_file = own_socket_path(&sock_path)?;
+    let marker = socket_unit_marker(&sock_path)?;
+    if fs::symlink_metadata(&marker).is_ok() {
+        return Err(format!(
+            "spawn-core.socket owns {} ({} exists): start the core through its socket unit, or \
+             stop spawn-core.socket first (it removes the marker; one left by a socket unit that \
+             never stopped is removed by hand)",
+            sock_path.display(),
+            marker.display()
+        ));
+    }
+    let existing = fs::symlink_metadata(&sock_path).ok();
+    if existing
+        .as_ref()
+        .is_some_and(|meta| !meta.file_type().is_socket())
+    {
+        return Err(format!(
+            "{} exists and is not a socket: left as it is and not bound over (check --ipc-sock \
+             or SPAWN_IPC_SOCK)",
+            sock_path.display()
+        ));
+    }
+    // spawn-core.socket listens on the path while spawn-core.service is
+    // stopped, and nobody holds the lock then: the path stays the socket
+    // unit's, which hands its listener to the next core it starts.
+    if listened_on(&sock_path) {
+        return Err(format!(
+            "a socket listens on {} already (spawn-core.socket, with spawn-core.service \
+             stopped?): not bound over; start the core through its socket unit, or stop that \
+             unit first",
+            sock_path.display()
+        ));
+    }
+    if existing.is_some() {
+        return Err(format!(
+            "a socket file is at {} already, with no listener this core can see: a core never \
+             removes it (spawn-core.socket may be replacing it); stop spawn-core.socket, or \
+             remove the file left behind, then start again",
+            sock_path.display()
+        ));
+    }
     let sock_name = sock_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid socket filename {}", sock_path.display()))?;
-    let lock_path = parent.join(format!("{sock_name}.lock"));
+    let seq = BIND_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path =
+        sock_path.with_file_name(format!(".{sock_name}.tmp.{}.{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let listener =
+        UnixListener::bind(&tmp_path).map_err(|e| format!("bind {}: {e}", tmp_path.display()))?;
+    let published = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 {}: {e}", tmp_path.display()))
+        .and_then(|()| file_id(&tmp_path).ok_or_else(|| format!("stat {}", tmp_path.display())))
+        .and_then(|published| {
+            let made = before_publish(&listener)?;
+            fs::hard_link(&tmp_path, &sock_path)
+                .map(|()| (published, made))
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!(
+                            "a socket was bound at {} during this start: not replaced",
+                            sock_path.display()
+                        )
+                    } else {
+                        format!(
+                            "link {} -> {}: {e}",
+                            tmp_path.display(),
+                            sock_path.display()
+                        )
+                    }
+                })
+        });
+    let _ = fs::remove_file(&tmp_path);
+    published.map(|(published, made)| (listener, lock_file, published, made))
+}
+
+/// Remove the socket this core published at `sock_path` ([`bind_uds`]),
+/// called while its lock is still held, and only while the path still names
+/// that file and its socket unit does not own the path: one put there since
+/// stays, and so does whatever is there once `spawn-core.socket` has said
+/// it owns the path ([`socket_unit_marker`]).
+fn remove_published(sock_path: &Path, published: FileId) {
+    let Ok(sock_path) = canonical_socket_path(sock_path) else {
+        return;
+    };
+    let Ok(marker) = socket_unit_marker(&sock_path) else {
+        return;
+    };
+    if fs::symlink_metadata(&marker).is_err() && file_id(&sock_path) == Some(published) {
+        let _ = fs::remove_file(&sock_path);
+    }
+}
+
+/// `<sock>.systemd` beside `sock_path` in its resolved directory: present
+/// while `spawn-core.socket` owns the path. The socket unit's
+/// `ExecStartPre=` makes it under the path's lock, before systemd binds the
+/// socket, and its `ExecStopPost=` removes it, so a core that holds the lock
+/// sees it before it binds, and before it removes its socket at exit.
+fn socket_unit_marker(sock_path: &Path) -> Result<PathBuf, String> {
+    sibling(&canonical_socket_path(sock_path)?, "systemd")
+}
+
+/// `<sock>.<suffix>` beside `sock_path`.
+fn sibling(sock_path: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let sock_name = sock_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid socket filename {}", sock_path.display()))?;
+    Ok(sock_path.with_file_name(format!("{sock_name}.{suffix}")))
+}
+
+/// `sock_path` with its directory resolved (`fs::canonicalize`: no `.`,
+/// `..` or symlink left), so its lock and a listener's name are one path
+/// whatever spelling the core was given. The directory must exist.
+fn canonical_socket_path(sock_path: &Path) -> Result<PathBuf, String> {
+    let name = sock_path
+        .file_name()
+        .ok_or_else(|| format!("invalid socket filename {}", sock_path.display()))?;
+    let parent = sock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent =
+        fs::canonicalize(parent).map_err(|e| format!("resolve {}: {e}", parent.display()))?;
+    Ok(parent.join(name))
+}
+
+/// Hold `sock_path`'s owner lock, the exclusive `flock` on its sibling
+/// `<sock>.lock` in its resolved directory ([`canonical_socket_path`]), for
+/// as long as the file returned is open: one core per path, however
+/// spelled, whether it bound the socket ([`bind_uds`]) or serves the one
+/// systemd passed. It does not wait: a path another core holds is refused
+/// at once, and nothing is bound or published over it.
+pub(super) fn own_socket_path(sock_path: &Path) -> Result<File, String> {
+    let sock_path = canonical_socket_path(sock_path)?;
+    let lock_path = sibling(&sock_path, "lock")?;
     let lock_file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -750,24 +929,71 @@ pub(super) fn bind_uds(sock_path: &Path) -> Result<(UnixListener, File), String>
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
-    flock(&lock_file, FlockOperation::LockExclusive)
-        .map_err(|e| format!("flock {}: {e}", lock_path.display()))?;
-
-    let seq = BIND_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{sock_name}.tmp.{}.{seq}", std::process::id()));
-    let _ = fs::remove_file(&tmp_path);
-    let listener =
-        UnixListener::bind(&tmp_path).map_err(|e| format!("bind {}: {e}", tmp_path.display()))?;
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod 0600 {}: {e}", tmp_path.display()))?;
-    fs::rename(&tmp_path, sock_path).map_err(|e| {
-        format!(
-            "rename {} -> {}: {e}",
-            tmp_path.display(),
+    match flock(&lock_file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(lock_file),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(format!(
+            "another spawn core holds {} and serves {}: not started beside it",
+            lock_path.display(),
             sock_path.display()
-        )
-    })?;
-    Ok((listener, lock_file))
+        )),
+        Err(e) => Err(format!("flock {}: {e}", lock_path.display())),
+    }
+}
+
+/// Whether a socket listens on `sock_path` (its directory resolved) now,
+/// looked at without connecting (a connect would start spawn-core.service
+/// through spawn-core.socket): a listening stream socket bound at a name
+/// for that path in `/proc/net/unix` ([`names`]), whatever the path's file
+/// is now. Where that table cannot be read (off Linux, no `/proc`), any
+/// socket file at the path counts as listening: nothing else tells a live
+/// one from one left behind.
+fn listened_on(sock_path: &Path) -> bool {
+    match fs::read_to_string("/proc/net/unix") {
+        Ok(table) => table
+            .lines()
+            .skip(1)
+            .filter_map(listening_path)
+            .any(|bound| names(Path::new(bound), sock_path)),
+        Err(_) => fs::symlink_metadata(sock_path).is_ok_and(|meta| meta.file_type().is_socket()),
+    }
+}
+
+/// The name one `/proc/net/unix` line (`Num RefCount Protocol Flags Type St
+/// Inode Path`) gives a listening stream socket bound at a path, absolute or
+/// relative: `Flags` holds `__SO_ACCEPTCON` (`0x10000`) once it listens, and
+/// `Type` is `0001`. None for any other socket, one bound nowhere, or one at
+/// an abstract name (`@...`).
+fn listening_path(line: &str) -> Option<&str> {
+    let mut rest = line;
+    let mut fields = [""; 7];
+    for field in &mut fields {
+        rest = rest.trim_start_matches(' ');
+        let end = rest.find(' ')?;
+        (*field, rest) = rest.split_at(end);
+    }
+    let listening = u32::from_str_radix(fields[3], 16).is_ok_and(|flags| flags & 0x0001_0000 != 0);
+    if !listening || fields[4] != "0001" {
+        return None;
+    }
+    rest.strip_prefix(' ')
+        .filter(|path| !path.is_empty() && !path.starts_with('@'))
+}
+
+/// Whether `bound`, the name a listener was bound at, names `sock_path` (its
+/// directory resolved): the same path, or the same file name in a directory
+/// that resolves to the same one. A relative name is resolved against its
+/// binder's directory, which is not known here: the same file name counts
+/// (fail-closed).
+fn names(bound: &Path, sock_path: &Path) -> bool {
+    if bound.is_relative() {
+        return bound.file_name() == sock_path.file_name();
+    }
+    bound == sock_path
+        || (bound.file_name() == sock_path.file_name()
+            && bound
+                .parent()
+                .and_then(|dir| fs::canonicalize(dir).ok())
+                .is_some_and(|dir| Some(dir.as_path()) == sock_path.parent()))
 }
 
 #[cfg(target_os = "linux")]
@@ -787,7 +1013,7 @@ pub(super) fn verify_peer_uid(stream: &UnixStream) -> Result<(), String> {
 
 /// Off Linux there is no `SO_PEERCRED` in rustix, and this crate reads no
 /// peer credential through unsafe code: the peer is not checked, and the
-/// socket's mode (0600, set by [`bind_uds`] before it is renamed into
+/// socket's mode (0600, set by [`bind_uds`] before it is linked into
 /// place) is what keeps other users out.
 #[cfg(not(target_os = "linux"))]
 #[expect(
@@ -818,10 +1044,11 @@ pub(crate) fn spawn_ipc_server_with_config(
     schema: Option<&str>,
     config: PoolConfig,
 ) -> Result<(IpcServer, Arc<ServePools>), String> {
-    let (listener, lock_file) = bind_uds(&sock_path)?;
-    listener
-        .set_nonblocking(false)
-        .map_err(|e| format!("set blocking: {e}"))?;
+    let (listener, lock_file, _, ()) = bind_uds(&sock_path, |listener| {
+        listener
+            .set_nonblocking(false)
+            .map_err(|e| format!("set blocking: {e}"))
+    })?;
     let state = Arc::new(IpcState::with_config(urls, cas_root, schema, config));
     let pools = Arc::clone(&state.pools);
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -841,11 +1068,36 @@ pub(crate) fn spawn_ipc_server_with_config(
     ))
 }
 
+/// How long the accept loop waits for a client before it looks at its stop
+/// flag again: a drain (SIGTERM) is seen within this.
+const ACCEPT_LOOK: Duration = Duration::from_millis(250);
+
 fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
+        match spawn_host::systemd::readable(listener.as_fd(), ACCEPT_LOOK) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                eprintln!("serve ipc: accept stopped: {err}");
+                return;
+            }
+        }
+        // A drain begun during the wait leaves a queued client in the
+        // socket's queue (systemd's, under socket activation) for the next
+        // process, not taken here and dropped.
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
             Err(err) => {
                 if !shutdown.load(Ordering::Acquire) {
                     eprintln!("serve ipc: accept stopped: {err}");
@@ -853,18 +1105,30 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
                 return;
             }
         };
-        if shutdown.load(Ordering::Acquire) {
-            return;
+        // Taken: owed its first answer whatever the stop flag now says,
+        // counted here, on the thread a drain's wait runs on next ([`admit`]).
+        let owed = Admissions::owe(&state.admissions);
+        // The listener's non-blocking mode is not its connections' (some
+        // systems hand it on): each connection reads with timeouts.
+        if stream.set_nonblocking(false).is_err() {
+            continue;
         }
         let state = Arc::clone(state);
         let conn_shutdown = Arc::clone(shutdown);
         let _ = std::thread::Builder::new()
             .name("ipc-conn".to_string())
-            .spawn(move || handle_client(stream, &state, &conn_shutdown));
+            .spawn(move || handle_client(stream, &state, &conn_shutdown, owed));
     }
 }
 
-fn handle_client(stream: UnixStream, state: &Arc<IpcState>, shutdown: &AtomicBool) {
+/// Serve one client: its first request is answered (`owed`, counted when
+/// it was taken), a later one only while no stop is asked ([`admit`]).
+fn handle_client(
+    stream: UnixStream,
+    state: &Arc<IpcState>,
+    shutdown: &AtomicBool,
+    owed: Answering,
+) {
     if let Err(why) = verify_peer_uid(&stream) {
         eprintln!("serve ipc: rejected peer: {why}");
         return;
@@ -875,7 +1139,13 @@ fn handle_client(stream: UnixStream, state: &Arc<IpcState>, shutdown: &AtomicBoo
         return;
     };
     let mut reader = BufReader::new(stream);
-    while !shutdown.load(Ordering::Acquire) {
+    let mut owed = Some(owed);
+    loop {
+        // A kept-alive connection idle at a drain closes: only the first
+        // request is owed.
+        if owed.is_none() && shutdown.load(Ordering::Acquire) {
+            return;
+        }
         match read_request(&mut reader) {
             ReadOutcome::Eof => return,
             ReadOutcome::Error {
@@ -884,23 +1154,50 @@ fn handle_client(stream: UnixStream, state: &Arc<IpcState>, shutdown: &AtomicBoo
                 message,
                 close,
             } => {
+                // Admitted as a request is, and the last answer once a
+                // stop is asked.
+                let Some(answering) = admitted(&mut owed, state, shutdown) else {
+                    return;
+                };
+                let close = close || shutdown.load(Ordering::Acquire);
                 let _ = write_json_error(&mut writer_stream, status, code, &message, close);
+                drop(answering);
                 if close {
                     return;
                 }
             }
             ReadOutcome::Request(req) => {
-                match handle_connection_request(&req, &mut writer_stream, state, shutdown) {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => return,
+                let Some(answering) = admitted(&mut owed, state, shutdown) else {
+                    return;
+                };
+                let kept = handle_connection_request(&req, &mut writer_stream, state, shutdown);
+                drop(answering);
+                if !matches!(kept, Ok(true)) {
+                    return;
                 }
             }
         }
     }
 }
 
-/// Entrypoint for `spawn serve --ipc [--ipc-sock <path>] [--cas <dir>]`.
-pub(crate) fn run(flags: &Flags) -> Result<i32, String> {
+/// The admission of the request (or the unreadable one) just read, counted
+/// while it is answered so a drain waits for it: the first is owed its
+/// answer; a later one is admitted only while no stop is asked, else none
+/// and the connection closes unanswered (as the gateway ends an idle
+/// connection on a drain).
+fn admitted(
+    owed: &mut Option<Answering>,
+    state: &IpcState,
+    shutdown: &AtomicBool,
+) -> Option<Answering> {
+    owed.take()
+        .or_else(|| Admissions::admit(&state.admissions, shutdown))
+}
+
+/// Entrypoint for `spawn serve --ipc [--ipc-sock <path>] [--cas <dir>]`:
+/// on the socket systemd passed (`sockets`, `spawn-core.socket`), else on
+/// one bound here; until SIGTERM drains it (module doc).
+pub(crate) fn run(flags: &Flags, sockets: &mut listenfd::ListenFd) -> Result<i32, String> {
     let sock_path = match flags.get("ipc-sock") {
         Some(path) => PathBuf::from(path),
         None => default_socket_path()?,
@@ -909,6 +1206,25 @@ pub(crate) fn run(flags: &Flags) -> Result<i32, String> {
         Some(path) => PathBuf::from(path),
         None => default_cas_root(),
     };
+    let inherited = match sockets.take_unix_listener(0) {
+        Ok(inherited) => inherited,
+        Err(error) => {
+            eprintln!("serve ipc: the socket systemd passed: {error}");
+            return Ok(crate::config::CREDENTIAL_EXIT_CODE);
+        }
+    };
+    if let Some(refused) = inherited
+        .as_ref()
+        .and_then(|listener| elsewhere(listener, &sock_path))
+    {
+        eprintln!("serve ipc: {refused}");
+        return Ok(crate::config::CREDENTIAL_EXIT_CODE);
+    }
+    // The path's owner lock, held while this process serves the socket
+    // systemd passed, so no core started beside it binds over that path.
+    let inherited = inherited
+        .map(|listener| own_socket_path(&sock_path).map(|owner| (listener, owner)))
+        .transpose()?;
     crate::cost::Prices::from_env()?;
     crate::config::message_taken_ms();
     let pool_env = crate::config::serve_pool_env();
@@ -917,9 +1233,24 @@ pub(crate) fn run(flags: &Flags) -> Result<i32, String> {
         .ok_or_else(|| "SPAWN_DATABASE_URL is required at IPC server startup".to_string())?;
     let urls = RoleUrls::from_owner(&owner_url)?;
     drop(owner_url);
+    let limits = StreamLimits::from_lookup(&env_value)?;
 
-    let (listener, lock_file) = bind_uds(&sock_path)?;
-    let _keep_lock = lock_file;
+    // Every setup that can fail, done before a socket bound here is
+    // published ([`bind_uds`]): a start that fails leaves no socket behind,
+    // and the service manager hears `READY=1` only once the core serves.
+    let setup =
+        |listener: &UnixListener| set_up(listener, urls, cas_root.clone(), pool_config, limits);
+    // The socket systemd holds (its file is the socket unit's), or one bound
+    // here; either way the path's lock is held while this process serves.
+    let ((listener, _owner), published, (state, shutdown, notify)) =
+        if let Some((listener, owner)) = inherited {
+            let serving = setup(&listener)?;
+            ((listener, owner), None, serving)
+        } else {
+            let (listener, owner, published, serving) = bind_uds(&sock_path, setup)?;
+            ((listener, owner), Some(published), serving)
+        };
+    let bound_here = published.is_some();
     println!(
         "serve ipc: unix://{} cas {} pools reads={} writes={} node={} events={}",
         sock_path.display(),
@@ -929,9 +1260,87 @@ pub(crate) fn run(flags: &Flags) -> Result<i32, String> {
         pool_config.node,
         pool_config.events
     );
-    let state = Arc::new(IpcState::with_config(urls, cas_root, None, pool_config));
+    if !bound_here {
+        println!(
+            "serve ipc: on the socket systemd passed (spawn-core.socket): a restart refuses no \
+             connection"
+        );
+    }
     crate::serve::hardware::start_sampler(Some(Arc::clone(&state.pools.reader)));
-    let shutdown = Arc::new(AtomicBool::new(false));
+    notify.tell(Notice::Ready(&format!(
+        "serving unix://{}",
+        sock_path.display()
+    )));
     accept_loop(&listener, &state, &shutdown);
+    if shutdown.load(Ordering::Acquire) {
+        // Told here as well as by the signal thread: this path exits as
+        // soon as nothing is under way, and must not race that thread.
+        notify.tell(Notice::Stopping(&format!(
+            "draining: answers under way given at most {}s",
+            drain::GRACE.as_secs()
+        )));
+        let words = if state.admissions.wait_idle(drain::GRACE) {
+            "drained: every request under way was answered"
+        } else {
+            "drained: the grace passed with requests still under way"
+        };
+        eprintln!("serve ipc: {words}; exiting");
+    }
+    if let Some(published) = published {
+        // Bound here: its file goes with it, so nothing finds a socket that
+        // nobody serves (the unit no longer removes its runtime directory);
+        // removed under the lock, and only while it is still this core's.
+        remove_published(&sock_path, published);
+    }
     Ok(0)
+}
+
+/// What the core serves with: its state, the stop flag a drain sets, and
+/// what tells the service manager.
+type Serving = (Arc<IpcState>, Arc<AtomicBool>, Notify);
+
+/// Everything [`run`] sets up that can fail, on `listener` before it is
+/// published: the listener made non-blocking, the pools, the signal
+/// handlers and the threads that answer them ([`drain::watch`]).
+fn set_up(
+    listener: &UnixListener,
+    urls: RoleUrls,
+    cas_root: PathBuf,
+    pool_config: PoolConfig,
+    limits: StreamLimits,
+) -> Result<Serving, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("serve ipc: a listener that does not block: {e}"))?;
+    let state = Arc::new(IpcState::with_config(urls, cas_root, None, pool_config));
+    let signals = drain::Signals::register()?;
+    let shutdown = signals.stop();
+    let notify = Notify::new(crate::config::notify_socket().as_deref());
+    let reloader = Reloader::new(
+        crate::config::reload_file(),
+        &crate::config::process_env_for_config,
+        limits,
+        None,
+    );
+    drain::watch("serve ipc", signals, reloader, notify.clone(), || {})?;
+    Ok((state, shutdown, notify))
+}
+
+/// Why the socket systemd passed is not served: one at another path than
+/// `sock_path`, the one the core was told (it exits 78 then, as `spawn
+/// serve` does for its TCP socket).
+fn elsewhere(listener: &UnixListener, sock_path: &Path) -> Option<String> {
+    match listener.local_addr() {
+        Ok(local) if local.as_pathname() == Some(sock_path) => None,
+        Ok(local) => Some(format!(
+            "spawn-core.socket listens on {}, but serve --ipc was told {} (--ipc-sock, \
+             SPAWN_IPC_SOCK or $XDG_RUNTIME_DIR/spawn/core.sock): make the two the same",
+            local.as_pathname().map_or_else(
+                || "an unnamed socket".to_string(),
+                |path| path.display().to_string()
+            ),
+            sock_path.display()
+        )),
+        Err(error) => Some(format!("the socket systemd passed: {error}")),
+    }
 }
