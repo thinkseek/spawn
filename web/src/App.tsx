@@ -679,6 +679,8 @@ function DashboardShell({
               role={tokenRole}
               selectedAddress={route.detail}
               onSelectAddress={selectAgentAddress}
+              fleet={fleet.data?.agents ?? null}
+              onOpenAgent={selectFleetAgent}
             />
           ) : view === "missions" ? (
             <MissionsView missions={missions} />
