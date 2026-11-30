@@ -49,11 +49,17 @@ function ReadFailure({ read, locale }: { read: Extract<ReadState, { kind: "faile
       {" · "}
       {read.lastReadAtMs === null
         ? tr(locale, "还没有读到过", "never read yet")
-        : tr(
-            locale,
-            `下面是 ${relativeTime(read.lastReadAtMs, locale)} 读到的`,
-            `what is shown was read ${relativeTime(read.lastReadAtMs, locale)}`,
-          )}
+        : read.shown
+          ? tr(
+              locale,
+              `下面是 ${relativeTime(read.lastReadAtMs, locale)} 读到的`,
+              `what is shown was read ${relativeTime(read.lastReadAtMs, locale)}`,
+            )
+          : tr(
+              locale,
+              `上次读到是 ${relativeTime(read.lastReadAtMs, locale)}`,
+              `last read ${relativeTime(read.lastReadAtMs, locale)}`,
+            )}
     </p>
   );
 }

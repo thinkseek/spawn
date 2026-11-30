@@ -521,7 +521,7 @@ export function AgentsConsoleView({
   );
   const terminalsRead = terminalsReadState(discovery, locale);
   // Only a discovery that answered may say this host has no terminals.
-  const unpicked = noTerminalPicked(terminalsRead, rawAgents.length > 0, locale);
+  const unpicked = noTerminalPicked(rawAgents.length > 0, locale);
 
   const visibleAgents = useMemo(() => {
     return roster.terminals.filter((agent) => {

@@ -2512,7 +2512,7 @@ test("a failed discovery reads as a failure with its reason and age, never as a 
   const text = view.container.textContent;
   assert.match(text, /这台主机的终端服务没有响应 · 还没有读到过/);
   assert.doesNotMatch(text, /没有终端|没有它的终端/, "no empty host, on no row either");
-  assert.match(text, /读不到这台主机的终端点左侧的智能体打开它的详情/, "the pane says the same");
+  assert.match(text, /打开左侧智能体的详情/, "the pane points to the agents' details");
   assert.doesNotMatch(text, /connection refused/, "never the server's words");
   await view.unmount();
 });
@@ -2583,4 +2583,36 @@ test("the Agents header counts nothing: no badge mixing the log's agents with th
   assert.equal(header.textContent, "Agents");
   assert.doesNotMatch(header.parentNode?.textContent ?? "", /\d/, "no count beside the title");
   await view.unmount();
+});
+
+test("an empty host says so once; the pane points to the agents' details and their input", async () => {
+  // PR #353 round 3 review: "No terminals on this host" twice, and a hint
+  // that input needs the worker's host.
+  const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+  const view = await mountConsole(terminalHost([]), null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+  const text = view.container.textContent;
+  assert.equal(text.split("这台主机上没有终端").length - 1, 1, text);
+  assert.match(text, /打开左侧智能体的详情/);
+  assert.match(text, /在它的详情里可以给它发消息/);
+  assert.doesNotMatch(text, /输入只在|input .*only/);
+  await view.unmount();
+});
+
+test("a refused read again after a successful one says when the list was last read, and hides it", async () => {
+  // PR #353 round 3 review: a 403 after a read said "never read yet".
+  for (const status of [401, 403]) {
+    const fleet = [fleetAgent("session_supervisor", { kind: "idle", since_ms: Date.now() - 60_000 })];
+    const host = terminalHost(["t1"]);
+    const view = await mountConsole(host, null, { fleet: { agents: fleet, error: null, checkedAt: Date.now() } });
+    const rowsOfT1 = () =>
+      view.container.findAll((element) => element.nodeName === "LI" && /t1/.test(element.textContent)).length;
+    assert.ok(rowsOfT1() > 0, `${status}: read`);
+    host.discoveryFails = status;
+    await view.click(view.button(REFRESH));
+    const text = view.container.textContent;
+    assert.match(text, /无权查看这台主机的终端 · 上次读到是/, `${status}: ${text}`);
+    assert.doesNotMatch(text, /还没有读到过/, `${status}`);
+    assert.equal(rowsOfT1(), 0, `${status}: the refused list is hidden`);
+    await view.unmount();
+  }
 });

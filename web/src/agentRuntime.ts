@@ -2622,8 +2622,10 @@ export type AgentDiscoveryState =
       agents: DiscoveredTerminal[];
       refreshedAtMs: number;
     }
-  | { kind: "unauthorized"; includeAll: boolean }
-  | { kind: "forbidden"; includeAll: boolean }
+  /** Refused (401, or any 403): no earlier list is shown, and when it was
+   * last read is kept (null when never). */
+  | { kind: "unauthorized"; includeAll: boolean; lastReadAtMs: number | null }
+  | { kind: "forbidden"; includeAll: boolean; lastReadAtMs: number | null }
   | {
       kind: "error";
       includeAll: boolean;
@@ -2656,7 +2658,7 @@ export function reduceDiscovery(
         ? state.previous
         : null;
   const lastReadAtMs =
-    state.kind === "ready" ? state.refreshedAtMs : state.kind === "error" ? state.lastReadAtMs : null;
+    state.kind === "ready" ? state.refreshedAtMs : state.kind === "loading" ? null : state.lastReadAtMs;
   switch (event.type) {
     case "fetch_started":
       // A read again of the same list keeps what is known of it: its last
@@ -2674,13 +2676,14 @@ export function reduceDiscovery(
       };
     case "fetch_failed":
       if (event.error.kind === "unauthorized") {
-        return { kind: "unauthorized", includeAll: event.includeAll };
+        return { kind: "unauthorized", includeAll: event.includeAll, lastReadAtMs };
       }
       if (
         event.error.kind === "forbidden_origin" ||
-        event.error.kind === "forbidden_readonly"
+        event.error.kind === "forbidden_readonly" ||
+        event.error.kind === "forbidden_external"
       ) {
-        return { kind: "forbidden", includeAll: event.includeAll };
+        return { kind: "forbidden", includeAll: event.includeAll, lastReadAtMs };
       }
       return {
         kind: "error",
