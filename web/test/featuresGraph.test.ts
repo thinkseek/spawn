@@ -1164,6 +1164,12 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindMap, /worldRef\.current\.style\.transform = transformCss\(next\)/);
   assert.match(mindMap, /gesture\.frame = window\.requestAnimationFrame/);
   assert.match(mindMap, /onPointerCancel=\{handlePointerCancel\}/);
+  // Pointerup flushes only the unpainted delta onto the latest transform, so
+  // an intervening wheel zoom cannot be overwritten by stale drag-origin math.
+  assert.match(mindMap, /gesture\.currentClientX - gesture\.flushedClientX/);
+  assert.match(mindMap, /x: transformRef\.current\.x \+ deltaX/);
+  assert.match(mindMap, /gesture\.flushedClientX = gesture\.currentClientX/);
+  assert.doesNotMatch(mindMap, /gesture\.start[XY]/);
   assert.doesNotMatch(mindMap, /setTransform/);
   assert.match(mindMap, /Minimize2/);
   assert.match(mindMap, /"退出全屏"/);

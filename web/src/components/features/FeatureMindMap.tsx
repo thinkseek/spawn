@@ -81,8 +81,8 @@ interface PanGesture {
   originClientY: number;
   currentClientX: number;
   currentClientY: number;
-  startX: number;
-  startY: number;
+  flushedClientX: number;
+  flushedClientY: number;
   frame: number | null;
 }
 
@@ -374,10 +374,18 @@ export function FeatureMindMap({
       window.cancelAnimationFrame(gesture.frame);
       gesture.frame = null;
     }
+    const deltaX = gesture.currentClientX - gesture.flushedClientX;
+    const deltaY = gesture.currentClientY - gesture.flushedClientY;
+    gesture.flushedClientX = gesture.currentClientX;
+    gesture.flushedClientY = gesture.currentClientY;
+    if (deltaX === 0 && deltaY === 0) return;
+    // Compose only the unpainted pointer delta with the latest viewport. A
+    // wheel zoom between the last move and pointerup must not be overwritten
+    // by recomputing a stale absolute translation from the drag origin.
     applyViewportTransform({
       ...transformRef.current,
-      x: gesture.startX + gesture.currentClientX - gesture.originClientX,
-      y: gesture.startY + gesture.currentClientY - gesture.originClientY,
+      x: transformRef.current.x + deltaX,
+      y: transformRef.current.y + deltaY,
     });
   }, [applyViewportTransform]);
 
@@ -401,8 +409,8 @@ export function FeatureMindMap({
       originClientY: event.clientY,
       currentClientX: event.clientX,
       currentClientY: event.clientY,
-      startX: transformRef.current.x,
-      startY: transformRef.current.y,
+      flushedClientX: event.clientX,
+      flushedClientY: event.clientY,
       frame: null,
     };
   }, []);
