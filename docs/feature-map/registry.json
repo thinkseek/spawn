@@ -674,6 +674,7 @@
         "crates/spawn-core/src/bridge/tests/capture.rs",
         "crates/spawn-core/src/bridge/tests/checkpoints.rs",
         "crates/spawn-core/src/bridge/tests/credentials.rs",
+        "crates/spawn-core/src/bridge/tests/engine_checks.rs",
         "crates/spawn-core/src/bridge/tests/fakes.rs",
         "crates/spawn-core/src/bridge/tests/gated.rs",
         "crates/spawn-core/src/bridge/tests/hosts.rs",
