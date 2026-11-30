@@ -423,6 +423,13 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
             .transpose()
     }
 
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        pg_recorded_snapshots(self.0, git_oids)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
@@ -631,6 +638,22 @@ fn snapshot_row_to_ledger(
     })
 }
 
+/// [`RefLedger::recorded_snapshots`] over PostgreSQL: one query for every OID.
+fn pg_recorded_snapshots(
+    pg: &PostgresStore,
+    git_oids: &[GitOid],
+) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+    let oids: Vec<String> = git_oids.iter().map(GitOid::to_hex).collect();
+    pg.snapshots_by_oids(&oids)
+        .map_err(|e| D6StoreError::Ledger(e.to_string()))?
+        .into_iter()
+        .map(|row| {
+            let oid = GitOid::parse_hex(&row.git_oid)?;
+            Ok((oid, snapshot_row_to_ledger(row)?))
+        })
+        .collect()
+}
+
 fn pg_record_snapshot(
     pg: &PostgresStore,
     id: &Digest,
@@ -764,6 +787,13 @@ impl RefLedger for PostgresRefLedger {
             .transpose()
     }
 
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        pg_recorded_snapshots(&self.store, git_oids)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
@@ -847,6 +877,13 @@ impl RefLedger for LazyPgRefLedger {
                 .map(snapshot_row_to_ledger)
                 .transpose()
         })
+    }
+
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        self.with_store(|pg| pg_recorded_snapshots(pg, git_oids))
     }
 
     fn cas_ref(
@@ -1003,7 +1040,7 @@ impl MissionWorkspaces {
         let routed = self.route(branch.as_str())?;
         let set_aside = routed.store.set_aside_when(branch, start, message, ready)?;
         if let (SetAside::Created { .. }, Some((repo, source))) = (&set_aside, &routed.mirror) {
-            self.mark(repo, source, branch.as_str());
+            self.publish_branch(&routed, repo, source, branch.as_str())?;
         }
         Ok(set_aside)
     }
@@ -1073,13 +1110,123 @@ impl MissionWorkspaces {
         if let Some(routed) = mirrors.get(&key) {
             return Ok(routed.clone());
         }
-        let repo = mirror_path(&self.root, source.as_deref())?;
+        // A mission's Git source is cloned on first use and stays this
+        // project's Git border: every checkpoint is exported to its mirror,
+        // and the pusher sends it on to the source. A mission without one
+        // works in a scratch project and never touches `.sources`.
+        let (repo, mirror) = match &source {
+            Some(source) => {
+                let repo = ensure_mirror(&self.root, Some(source))?;
+                (repo.clone(), Some((repo, source.clone())))
+            }
+            None => (mirror_path(&self.root, None)?, None),
+        };
         let routed = Routed {
             store: Arc::new((self.factory)(&repo)),
-            mirror: None,
+            mirror,
         };
         mirrors.insert(key, routed.clone());
         Ok(routed)
+    }
+
+    /// Record in D6 the mission mirror's commits this root lacks, and return
+    /// the source's `main` commit as the mirror holds it now.
+    ///
+    /// On a fresh root this imports the source's whole history (the log
+    /// skipped only commits the ledger records *and* this root's CAS has);
+    /// it bootstraps D6 `main` from the source's when the project has none.
+    /// An existing D6 `main` is the gate's ref and is never moved here: a
+    /// worker forks from the source's main commit itself.
+    fn import_source(
+        routed: &Routed,
+        repo: &Path,
+        source: &str,
+    ) -> Result<Option<String>, WorkspaceError> {
+        let d6 = routed.store.d6_workspace();
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                repo,
+                "mission source",
+            )
+            .map_err(|error| {
+                unavailable(format!(
+                    "import the mission source {source} into D6 project {}: {error}",
+                    d6.project_name()
+                ))
+            })?;
+        Ok(ref_commit(repo, "refs/heads/main"))
+    }
+
+    /// Write `agent`'s D6 checkpoint into the mission mirror as
+    /// `refs/heads/<agent>`, where the pusher reads it.
+    fn export_branch(
+        routed: &Routed,
+        repo: &Path,
+        source: &str,
+        agent: &str,
+    ) -> Result<(), WorkspaceError> {
+        let d6 = routed.store.d6_workspace();
+        let Some(snap) = d6.branch_snapshot(agent).map_err(|error| {
+            unavailable(format!("read {agent} of mission {source} in D6: {error}"))
+        })?
+        else {
+            return Ok(());
+        };
+        let git_ref = format!("refs/heads/{agent}");
+        let head = snap.git_oid.to_hex();
+        if ref_commit(repo, &git_ref).as_deref() == Some(head.as_str()) {
+            return Ok(());
+        }
+        spawn_host::GitBorderAdapter::new()
+            .export_refs(
+                d6.store(),
+                Some(d6.ledger().as_ref()),
+                repo,
+                &[spawn_host::BorderRefTarget {
+                    git_ref: git_ref.clone(),
+                    snapshot: snap.id,
+                }],
+            )
+            .map_err(|error| {
+                unavailable(format!(
+                    "export {git_ref} of mission {source} to its mirror {}: {error}",
+                    repo.display()
+                ))
+            })?;
+        Ok(())
+    }
+
+    /// Export `agent`'s D6 checkpoint and queue its push: the source sees
+    /// it as `spawn/<agent>`.
+    fn publish_branch(
+        &self,
+        routed: &Routed,
+        repo: &Path,
+        source: &str,
+        agent: &str,
+    ) -> Result<(), WorkspaceError> {
+        Self::export_branch(routed, repo, source, agent)?;
+        self.mark(repo, source, agent);
+        Ok(())
+    }
+
+    /// Publish a one-shot change ([`Self::one_shot`]) now: its caller
+    /// recorded the change, and a one-shot store queues no push of its own.
+    pub(crate) fn publish_agent(&self, agent: &str) -> Result<Option<Pushed>, WorkspaceError> {
+        let routed = self.route(agent)?;
+        let Some((repo, source)) = routed.mirror.clone() else {
+            return Ok(None);
+        };
+        Self::export_branch(&routed, &repo, &source, agent)?;
+        if self.one_shot {
+            Ok(publish(&repo, &source, agent))
+        } else {
+            self.mark(&repo, &source, agent);
+            Ok(None)
+        }
     }
 }
 
@@ -1553,10 +1700,15 @@ impl WorkspaceStore for MissionWorkspaces {
         if !has_branch(&repo, branch.as_str()) {
             self.refresh_main(&repo, &source, true);
         }
+        // D6 knows a source's history only once it is imported: the mirror
+        // is the border, and a new branch starts from the main the source
+        // has now, even when D6's gate-owned `main` is behind it.
+        let source_main = Self::import_source(&routed, &repo, &source)?;
+        let from = from.or(source_main.as_deref());
         let made = routed.store.ensure_branch(branch, from)?;
         // A new branch publishes its fork point; an existing one is pushed
         // again (a lost push is also re-queued at a restart: `republish`).
-        self.mark(&repo, &source, branch.as_str());
+        self.publish_branch(&routed, &repo, &source, branch.as_str())?;
         Ok(made)
     }
 
@@ -1590,10 +1742,8 @@ impl WorkspaceStore for MissionWorkspaces {
     fn commit(&self, workspace: &WorkspaceId, message: &str) -> Result<Commit, WorkspaceError> {
         let routed = self.route(workspace.sandbox())?;
         let commit = commit_routed(&routed, workspace, message)?;
-        if let (Commit::Created(_) | Commit::Recreated { .. }, Some((repo, source))) =
-            (&commit, &routed.mirror)
-        {
-            self.mark(repo, source, workspace.sandbox());
+        if let Some((repo, source)) = &routed.mirror {
+            self.publish_branch(&routed, repo, source, workspace.sandbox())?;
         }
         Ok(commit)
     }
@@ -1623,7 +1773,7 @@ impl WorkspaceStore for MissionWorkspaces {
                 }
             }
             if has_branch(repo, workspace.sandbox()) {
-                self.mark(repo, source, workspace.sandbox());
+                self.publish_branch(&routed, repo, source, workspace.sandbox())?;
             }
         }
         Ok(())
@@ -1654,7 +1804,7 @@ impl WorkspaceStore for MissionWorkspaces {
         }
         let merged = routed.store.merge_base_when(workspace, ready)?;
         if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
-            self.mark(repo, source, workspace.sandbox());
+            self.publish_branch(&routed, repo, source, workspace.sandbox())?;
         }
         Ok(merged)
     }
@@ -1695,7 +1845,7 @@ impl WorkspaceStore for MissionWorkspaces {
         }
         let merged = routed.store.merge_main_clean(branch)?;
         if let (BaseMerge::Merged { .. }, Some((repo, source))) = (&merged, &routed.mirror) {
-            self.mark(repo, source, branch.as_str());
+            self.publish_branch(&routed, repo, source, branch.as_str())?;
         }
         Ok(merged)
     }
@@ -3282,6 +3432,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Issue #355 (a): a mission whose source is a Git repository starts a
+    /// worker from the source's `main` as the mirror holds it then, also for
+    /// a second worker after the source moved on, while D6's gate-owned
+    /// `main` stays where the first import put it. (b): every checkpoint is
+    /// exported to the mirror and published to the source as `spawn/<agent>`.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one mission's whole border, step by step
+    fn a_git_sourced_mission_forks_the_sources_main_and_publishes_checkpoints() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("git_source_border");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base =
+            std::env::temp_dir().join(format!("spawn-sources-git-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let source = repo.to_string_lossy().to_string();
+        let origin = rev(&repo, "refs/heads/main").expect("the source's main");
+        let mission = store
+            .mission_add(
+                "a mission with a git source",
+                &serde_json::json!([source.clone()]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let workspaces = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let mirror = mirror_path(&root, Some(source.as_str())).expect("mirror path");
+
+        let first = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "start from the source main",
+                "default",
+            )
+            .expect("task_assign");
+        let agent = format!("agent_worker_git_source_{first}");
+        let branch = BranchName::new(agent.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&branch, None)
+            .expect("a git source's branch");
+        let routed = workspaces.route(&agent).expect("routed");
+        let d6 = routed.store.d6_workspace();
+        assert_eq!(
+            d6.branch_head(&branch)
+                .expect("head")
+                .map(|commit| commit.as_str().to_string()),
+            Some(origin.clone()),
+            "the worker forks the source's main commit"
+        );
+        assert_eq!(
+            d6.main_snapshot()
+                .expect("main")
+                .expect("main seeded")
+                .git_oid
+                .to_hex(),
+            origin,
+            "D6 main is the source's main"
+        );
+        let workspace = workspaces.mount(&branch).expect("mount");
+        let view = std::path::PathBuf::from(workspace.path());
+        assert_eq!(
+            std::fs::read_to_string(view.join("README.md")).expect("the source's tree"),
+            "base\n",
+            "the worker starts from the source's main, not an empty one"
+        );
+        std::fs::write(view.join("two.txt"), "two\n").expect("write");
+
+        let made = workspaces.commit(&workspace, "two").expect("commit");
+        assert!(matches!(made, Commit::Created(_)), "{made:?}");
+        let head = d6
+            .branch_head(&branch)
+            .expect("head")
+            .map(|commit| commit.as_str().to_string())
+            .expect("the branch's head");
+        let mirror_path = mirror.to_string_lossy().to_string();
+        assert_eq!(
+            rev(&mirror, &format!("refs/heads/{agent}")),
+            Some(head.clone()),
+            "the checkpoint is exported to the mirror"
+        );
+        assert_eq!(
+            git(&[
+                "--git-dir",
+                &mirror_path,
+                "cat-file",
+                "-p",
+                &format!("{head}:two.txt"),
+            ])
+            .expect("the checkpoint's tree"),
+            "two",
+        );
+        assert_eq!(
+            workspaces.publish_agent(&agent).expect("publish"),
+            Some(Pushed::Done),
+        );
+        assert_eq!(
+            rev(&repo, &format!("refs/heads/spawn/{agent}")),
+            Some(head),
+            "the source has the checkpoint as spawn/<agent>"
+        );
+        assert_eq!(
+            rev(&repo, "refs/heads/main"),
+            Some(origin.clone()),
+            "the checkpoint never moves the source's main"
+        );
+        workspaces.unmount(&workspace).expect("unmount");
+
+        // The source moves on: a second worker starts from the new main,
+        // though D6's gate-owned main is the commit imported first.
+        let work = base.join("source-work");
+        let work_path = work.to_string_lossy().to_string();
+        git(&["clone", "-q", &source, &work_path]).expect("clone the source");
+        std::fs::write(work.join("NEWER.md"), "newer\n").expect("write");
+        git(&["-C", &work_path, "add", "-A"]).expect("add");
+        git(&["-C", &work_path, "commit", "-qm", "source moves on"]).expect("commit");
+        git(&["-C", &work_path, "push", "-q", "origin", "HEAD:main"]).expect("push");
+        let newer = rev(&repo, "refs/heads/main").expect("the newer main");
+        let second = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "the source moved on",
+                "default",
+            )
+            .expect("task_assign");
+        let next = format!("agent_worker_git_source_{second}");
+        let next_branch = BranchName::new(next.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&next_branch, None)
+            .expect("the newer branch");
+        assert_eq!(
+            d6.branch_head(&next_branch)
+                .expect("head")
+                .map(|commit| commit.as_str().to_string()),
+            Some(newer),
+            "the second worker forks the source's main now"
+        );
+        let second_view = workspaces.mount(&next_branch).expect("mount");
+        assert_eq!(
+            std::fs::read_to_string(Path::new(second_view.path()).join("NEWER.md"))
+                .expect("the newer main's tree"),
+            "newer\n",
+        );
+        workspaces.unmount(&second_view).expect("unmount");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn mission_workspaces_d6_native_lifecycle_with_l1_tmpfs_and_zero_git() {
         use crate::config::{D6RuntimeConfig, Probes, WorkspaceBackend, WorkspaceSettings};
@@ -3422,9 +3739,9 @@ mod tests {
         .with_d6(D6RuntimeConfig::default());
         settings.claim(&root).expect("claim d6");
 
-        let source = "https://example.invalid/d6/pin.git";
+        // A mission without a source: D6-native, with no Git mirror at all.
         let mission = store
-            .mission_add("d6 pin mission", &serde_json::json!([source]), "human")
+            .mission_add("d6 pin mission", &serde_json::json!([]), "human")
             .expect("mission_add");
         let task_id = store
             .task_assign(mission, "ephemeral", "agent_d6_pin", "pin work", "default")
@@ -3519,7 +3836,7 @@ mod tests {
             "accepted",
         ));
 
-        let repo_key = super::mirror_path(&root, Some(source))
+        let repo_key = super::mirror_path(&root, None)
             .expect("mirror_path")
             .to_string_lossy()
             .into_owned();

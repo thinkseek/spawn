@@ -2178,18 +2178,17 @@ impl<L: RefLedger> D6Workspace<L> {
                         .ledger
                         .get_snapshot_by_oid(&oid)
                         .map_err(map_store_err)?;
-                    if let Some(snap) = found
-                        && snap.project == self.project
-                    {
+                    // A commit's snapshot is the content: another project
+                    // that imported the same history recorded it first, and
+                    // this project's refs may still name it.
+                    if let Some(snap) = found {
                         return Ok(snap);
                     }
                     return Err(refused(format!("no commit {commit} in {}", self.project)));
                 }
                 if let Ok(digest) = Digest::from_parts(Algo::Sha256, commit.as_str()) {
                     let found = self.ledger.get_snapshot(&digest).map_err(map_store_err)?;
-                    if let Some(snap) = found
-                        && snap.project == self.project
-                    {
+                    if let Some(snap) = found {
                         return Ok(snap);
                     }
                 }

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
@@ -237,10 +237,14 @@ impl GitBorderAdapter {
         }
 
         let plan = build_export_plan(store, ledger, targets)?;
+        // A checkpoint exports on every commit: only the commits the mirror
+        // does not have yet are streamed, and an existing parent is named by
+        // its OID. One probe for the whole ancestry.
+        let existing = self.existing_commits(mirror_dir, &plan.expected_commits)?;
         let marks_path = temp_marks_path();
         let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_prefix = format!("refs/d6-stage/run-{}-{run_id}", std::process::id());
-        let mut commit_oids: HashMap<Digest, GitOid> = HashMap::new();
+        let mut commit_oids: HashMap<Digest, GitOid> = existing.clone();
         let mut blob_marks: HashMap<(Digest, bool), usize> = HashMap::new();
         let mut exported_blobs = BTreeSet::new();
         let mut staging_refs = Vec::new();
@@ -249,6 +253,7 @@ impl GitBorderAdapter {
             store,
             mirror_dir,
             &plan,
+            &existing,
             &marks_path,
             &stage_prefix,
             &mut commit_oids,
@@ -315,12 +320,81 @@ impl GitBorderAdapter {
         })
     }
 
+    /// Write `snapshot` and its ancestors into the mirror's object database
+    /// and leave no ref behind: what a push by commit OID reads.
+    ///
+    /// A landing candidate is recorded in D6 but has no mirrored ref of its
+    /// own; the landing's push names it by OID.
+    pub fn materialize_snapshot(
+        &self,
+        store: &CasMerkleStore,
+        ledger: Option<&dyn RefLedger>,
+        mirror_dir: &Path,
+        snapshot: &Digest,
+    ) -> Result<(), D6StoreError> {
+        const STAGE_REF: &str = "refs/spawn/border/materialized";
+        self.export_refs(
+            store,
+            ledger,
+            mirror_dir,
+            &[BorderRefTarget {
+                git_ref: STAGE_REF.to_string(),
+                snapshot: snapshot.clone(),
+            }],
+        )?;
+        let out = run_with_stdin(
+            self.git_bare(mirror_dir).args(["update-ref", "--stdin"]),
+            format!("delete {STAGE_REF}\n").as_bytes(),
+        )?;
+        ensure_git_ok("update-ref delete", &out)
+    }
+
+    /// The commits of `expected` the mirror already holds: one
+    /// `git cat-file --batch-check` for all of them.
+    fn existing_commits(
+        &self,
+        mirror_dir: &Path,
+        expected: &HashMap<Digest, GitOid>,
+    ) -> Result<HashMap<Digest, GitOid>, D6StoreError> {
+        if expected.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut input = String::with_capacity(expected.len() * 41);
+        for oid in expected.values() {
+            let _ = writeln!(input, "{oid}");
+        }
+        let out = run_with_stdin(
+            self.git_bare(mirror_dir)
+                .args(["cat-file", "--batch-check"]),
+            input.as_bytes(),
+        )?;
+        ensure_git_ok("cat-file --batch-check", &out)?;
+        let mut present = HashSet::with_capacity(expected.len());
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(hex), Some(kind)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            if kind != "missing"
+                && let Ok(oid) = GitOid::parse_hex(hex)
+            {
+                present.insert(oid);
+            }
+        }
+        Ok(expected
+            .iter()
+            .filter(|(_, oid)| present.contains(*oid))
+            .map(|(digest, oid)| (digest.clone(), *oid))
+            .collect())
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn execute_export_runs(
         &self,
         store: &CasMerkleStore,
         mirror_dir: &Path,
         plan: &ExportPlan,
+        existing: &HashMap<Digest, GitOid>,
         marks_path: &Path,
         stage_prefix: &str,
         commit_oids: &mut HashMap<Digest, GitOid>,
@@ -328,24 +402,29 @@ impl GitBorderAdapter {
         exported_blobs: &mut BTreeSet<(Digest, bool)>,
         staging_refs: &mut Vec<String>,
     ) -> Result<HashMap<Digest, GitOid>, D6StoreError> {
+        let todo: Vec<&Digest> = plan
+            .topo
+            .iter()
+            .filter(|id| !existing.contains_key(*id))
+            .collect();
         let mut idx = 0_usize;
         let mut stage_counter = 0_usize;
 
-        while idx < plan.topo.len() {
+        while idx < todo.len() {
             // Group contiguous runs of standard commits into one `git fast-import` pass.
             let start = idx;
-            while idx < plan.topo.len()
-                && parse_standard_commit_body(&plan.projected_bodies[&plan.topo[idx]]).is_some()
+            while idx < todo.len()
+                && parse_standard_commit_body(&plan.projected_bodies[todo[idx]]).is_some()
             {
                 idx += 1;
             }
             if idx > start {
-                let slice = &plan.topo[start..idx];
+                let slice: Vec<Digest> = todo[start..idx].iter().map(|id| (*id).clone()).collect();
                 self.run_fast_import_batch(
                     store,
                     mirror_dir,
                     plan,
-                    slice,
+                    &slice,
                     marks_path,
                     stage_prefix,
                     &mut stage_counter,
@@ -356,8 +435,8 @@ impl GitBorderAdapter {
             }
 
             // Emit any non-standard commit (`gpgsig` / custom headers) via staging tree + hash-object.
-            if idx < plan.topo.len() {
-                let snap_id = &plan.topo[idx];
+            if idx < todo.len() {
+                let snap_id = todo[idx];
                 let commit = &plan.commits[snap_id];
                 let commit_body = &plan.projected_bodies[snap_id];
                 let tree_oid = self.materialize_git_tree_via_fast_import(
@@ -394,7 +473,7 @@ impl GitBorderAdapter {
                         actual: oid.to_hex(),
                     });
                 }
-                commit_oids.insert(snap_id.clone(), oid);
+                commit_oids.insert((*snap_id).clone(), oid);
                 idx += 1;
             }
         }
@@ -657,11 +736,35 @@ impl GitBorderAdapter {
         }
 
         let commit_order = self.topo_rev_list(source_repo, &raw_refs)?;
+        // One lookup for the whole history: a commit already recorded and
+        // still complete in this root's CAS is not imported again, whichever
+        // project recorded it first (a snapshot is its content; this
+        // project's refs may name it). A recorded commit whose snapshot or
+        // tree this root does not have (a fresh root sharing the ledger) is
+        // imported like any other.
+        let recorded = ledger.recorded_snapshots(&commit_order)?;
+        let mut reused: HashSet<GitOid> = HashSet::new();
         let mut blob_cache: HashMap<(GitOid, bool), (Digest, u64)> = HashMap::new();
         let mut tree_cache: HashMap<GitOid, Digest> = HashMap::new();
         let mut commit_map: HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)> = HashMap::new();
 
         for commit_oid in &commit_order {
+            if let Some(snap) = recorded.get(commit_oid)
+                && store.cas().has(&snap.id)
+                && store.cas().has(&snap.tree)
+            {
+                commit_map.insert(
+                    *commit_oid,
+                    (
+                        snap.id.clone(),
+                        snap.tree.clone(),
+                        snap.parents.clone(),
+                        snap.created_at_ms,
+                    ),
+                );
+                reused.insert(*commit_oid);
+                continue;
+            }
             let parsed = self.read_git_commit(source_repo, *commit_oid)?;
             let tree_digest = self.import_git_tree_recursive(
                 store,
@@ -712,7 +815,39 @@ impl GitBorderAdapter {
         // Durability barrier before publishing snapshots/refs to PG ledger & refs.journal.
         store.cas().sync_store()?;
 
-        for commit_oid in &commit_order {
+        Self::record_imported_snapshots(ledger, project, &commit_order, &reused, &mut commit_map)?;
+
+        let imported_refs = self.publish_imported_refs(
+            store,
+            ledger,
+            project,
+            source_repo,
+            reason,
+            &raw_refs,
+            &commit_map,
+        )?;
+
+        Ok(ImportReport {
+            source_repo: source_repo.to_path_buf(),
+            snapshots_imported: commit_order.len() - reused.len(),
+            refs: imported_refs,
+        })
+    }
+
+    /// Record in `ledger` the commits this import built (not the ones it
+    /// reused), under the canonical id the ledger answers, so the refs that
+    /// follow name the row that exists.
+    fn record_imported_snapshots(
+        ledger: &dyn RefLedger,
+        project: &str,
+        commit_order: &[GitOid],
+        reused: &HashSet<GitOid>,
+        commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+    ) -> Result<(), D6StoreError> {
+        for commit_oid in commit_order {
+            if reused.contains(commit_oid) {
+                continue;
+            }
             let canonical_id = {
                 let (snap_id, tree_digest, parents, at_ms) = &commit_map[commit_oid];
                 ledger.record_snapshot(
@@ -730,22 +865,7 @@ impl GitBorderAdapter {
                 entry.0 = canonical_id;
             }
         }
-
-        let imported_refs = self.publish_imported_refs(
-            store,
-            ledger,
-            project,
-            source_repo,
-            reason,
-            &raw_refs,
-            &commit_map,
-        )?;
-
-        Ok(ImportReport {
-            source_repo: source_repo.to_path_buf(),
-            snapshots_imported: commit_order.len(),
-            refs: imported_refs,
-        })
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -791,38 +911,57 @@ impl GitBorderAdapter {
                 continue;
             }
 
-            let seq = {
-                let _journal_lock = store.lock_refs_journal()?;
-                let seq = match raw.kind {
-                    D6RefKind::Main => ledger.land_main_ref(
+            let seq = match raw.kind {
+                // `main` belongs to the gate: an import bootstraps it when
+                // the project has none, and never advances it (a source
+                // that moved on is imported as commits; work that starts
+                // from them forks their OID). The source's ref is still
+                // verified below; `ref_seq = 0` says nothing was published.
+                D6RefKind::Main if expected.is_some() => 0,
+                D6RefKind::Main => {
+                    let _journal_lock = store.lock_refs_journal()?;
+                    let seq = ledger.land_main_ref(
                         project,
                         &raw.ledger_name,
                         expected.as_ref(),
                         snap_id,
                         None,
                         reason,
-                    )?,
-                    D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip => ledger.cas_ref(
+                    )?;
+                    store.cas().append_ref_journal(&JournalEntry {
+                        seq,
+                        project: project.to_string(),
+                        name: raw.ledger_name.clone(),
+                        kind: raw.kind.as_str().to_string(),
+                        old_snapshot: expected,
+                        new_snapshot: snap_id.clone(),
+                        git_oid: raw.commit_oid,
+                        at_ms: *at_ms,
+                    })?;
+                    seq
+                }
+                D6RefKind::Branch | D6RefKind::Tag | D6RefKind::Wip => {
+                    let _journal_lock = store.lock_refs_journal()?;
+                    let seq = ledger.cas_ref(
                         project,
                         &raw.ledger_name,
                         raw.kind,
                         expected.as_ref(),
                         snap_id,
                         reason,
-                    )?,
-                };
-
-                store.cas().append_ref_journal(&JournalEntry {
-                    seq,
-                    project: project.to_string(),
-                    name: raw.ledger_name.clone(),
-                    kind: raw.kind.as_str().to_string(),
-                    old_snapshot: expected,
-                    new_snapshot: snap_id.clone(),
-                    git_oid: raw.commit_oid,
-                    at_ms: *at_ms,
-                })?;
-                seq
+                    )?;
+                    store.cas().append_ref_journal(&JournalEntry {
+                        seq,
+                        project: project.to_string(),
+                        name: raw.ledger_name.clone(),
+                        kind: raw.kind.as_str().to_string(),
+                        old_snapshot: expected,
+                        new_snapshot: snap_id.clone(),
+                        git_oid: raw.commit_oid,
+                        at_ms: *at_ms,
+                    })?;
+                    seq
+                }
             };
 
             let verified_oid = self.rev_parse_commit(source_repo, &raw.git_ref)?;

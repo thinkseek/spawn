@@ -261,20 +261,25 @@ fn snapshot_record_still_refuses_conflicting_git_oid_content() {
         .record_snapshot(&first, &oid, &tree, &[], "proj-c", 10)
         .expect("first");
 
-    let mismatches: [(String, Vec<String>, &str); 3] = [
-        (sha256_of_hex("54"), vec![], "proj-c"),
-        (tree.clone(), vec![], "proj-other"),
-        (tree.clone(), vec![first.clone()], "proj-c"),
+    let mismatches: [(String, Vec<String>); 2] = [
+        (sha256_of_hex("54"), vec![]),
+        (tree.clone(), vec![first.clone()]),
     ];
-    for (t, parents, project) in &mismatches {
+    for (t, parents) in &mismatches {
         let err = store
-            .record_snapshot(&other, &oid, t, parents, project, 11)
+            .record_snapshot(&other, &oid, t, parents, "proj-c", 11)
             .expect_err("conflicting git_oid content refused");
         assert!(
             matches!(err, StoreError::Backend(ref msg) if msg.contains("23505")),
             "{err:?}"
         );
     }
+    // The same content recorded under another project is the same snapshot:
+    // the content is the identity, `project` only says who recorded it first.
+    let shared = store
+        .record_snapshot(&other, &oid, &tree, &[], "proj-other", 11)
+        .expect("same content under another project reuses the snapshot");
+    assert_eq!(shared, first);
     // Same id, different git_oid: still refused.
     let err = store
         .record_snapshot(&first, &oid_of_hex("d2"), &tree, &[], "proj-c", 10)

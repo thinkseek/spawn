@@ -3672,6 +3672,85 @@ fn an_empty_candidate_is_an_abort_before_pregate_git_work() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The gate is handed the mirror, not D6. A candidate the judging built in
+/// D6 (`Judge::d6_landing_candidate` records it in the ledger and CAS
+/// only) is materialized in the mirror before the gate starts: without
+/// that, the gate read "no commit ... in <mirror>" and the task was gated
+/// aborted (#355).
+#[test]
+fn a_d6_landing_candidate_is_in_the_mirror_when_the_gate_starts() {
+    let gate = "git --git-dir=\"$1\" cat-file -e \"$3^{commit}\" || exit 3\n\
+                printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
+                echo '{\"verdict\":\"accepted\"}'\n";
+    let (base, source, scenarios, integrator) = world("d6-gate-candidate", gate);
+    let db = Db::new("d6_gate_candidate");
+    let mirror = mirror_of(&integrator, &source);
+    let main = source_main(&source);
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    let agent = agent_of(&db, mission, task);
+    let pushed = push_work(&base, &source, &agent, "work.txt");
+    git(&[
+        "--git-dir",
+        &mirror,
+        "fetch",
+        "-q",
+        &source,
+        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
+    ])
+    .expect("fetch the branch into the mirror");
+    // What a mission's first use does: the mirror's history into D6.
+    let repo = crate::sources::open_workspace_store_readonly(
+        Path::new(&mirror),
+        &integrator.judge.root,
+        &db.store,
+    )
+    .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_repo(
+            d6.store(),
+            d6.ledger().as_ref(),
+            d6.project_name(),
+            Path::new(&mirror),
+            "mission source",
+        )
+        .expect("import the mirror into D6");
+    let row = snapshot(&db, mission);
+    integrator
+        .judge
+        .judge_pushed_using(
+            &db.store,
+            Path::new(&mirror),
+            &source,
+            &main,
+            &row,
+            0,
+            &ready_task(&db, task),
+            Some(&pushed),
+            None,
+            |_, base, head, message| {
+                super::Judge::d6_landing_candidate(repo.d6_workspace(), base, head, message)
+            },
+        )
+        .expect("the gate accepted the candidate");
+    let (record, _, _) = last_verdict(&db);
+    assert_eq!(record["id"], task, "{record}");
+    assert_eq!(record["verdict"], "accepted", "{record}");
+    let candidate = record["candidate"]
+        .as_str()
+        .expect("the candidate the gate judged");
+    git(&[
+        "--git-dir",
+        &mirror,
+        "cat-file",
+        "-e",
+        &format!("{candidate}^{{commit}}"),
+    ])
+    .expect("the D6 candidate is in the mirror the gate read");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// An adopted judging (gate v2 step 2, D5) judges the candidate its
 /// `judging.json` names: one that is empty or whitespace is a parameter
 /// abort before any gate run is bound (no `env`), counted toward the abort
@@ -8160,7 +8239,13 @@ fn a_landing_on_a_held_source_pushes_nothing_and_waits_once_per_hold() {
     let landing = ready_task(&db, task);
     for _ in 0..2 {
         assert_eq!(
-            super::land(&db.store, &mirror, &source, &landing),
+            super::land(
+                &db.store,
+                &integrator.judge.root,
+                &mirror,
+                &source,
+                &landing
+            ),
             Ok(super::Landing::Held(held))
         );
     }
@@ -11207,7 +11292,13 @@ fn land_with_provenance(tag: &str, hook_down: bool) -> (Db, String, PathBuf, Str
                       "verdict": "accepted", "base": b0, "candidate": candidate}));
     let landing = ready_task(&db, task);
     crate::provenance::HOOK_UNREACHABLE.with(|down| down.set(hook_down));
-    let landed = super::land(&db.store, &mirror, &source, &landing);
+    let landed = super::land(
+        &db.store,
+        &integrator.judge.root,
+        &mirror,
+        &source,
+        &landing,
+    );
     crate::provenance::HOOK_UNREACHABLE.with(|down| down.set(false));
     assert_eq!(landed, Ok(super::Landing::Landed));
     assert_eq!(source_main(&source), candidate, "the push moved main");

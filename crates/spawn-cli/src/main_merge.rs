@@ -308,6 +308,13 @@ pub(crate) fn merge_main_with_settings(
     if let Err(error) = record(store, &project, agent, session, &head, &merge) {
         eprintln!("merge main into {agent}: record (retried at its next merge): {error}");
     }
+    // A one-shot store queues no push of its own: the merge reaches the
+    // source's `spawn/<agent>` here, now that its record is in the log.
+    if matches!(merge, Merge::Merged { .. } | Merge::Marked { .. })
+        && let Err(error) = workspaces.publish_agent(agent)
+    {
+        eprintln!("merge main into {agent}: publish: {error}");
+    }
     merge
 }
 
@@ -415,6 +422,15 @@ pub(crate) fn fork_from_prior_with_settings(
         .map_or_else(|| "-".to_string(), |commit| commit.as_str().to_string());
     record(store, &project, agent, session, &head, &merge)
         .map_err(|e| error("record the merge", &e))?;
+    // The fork point (and its merge of main) reaches the source's
+    // `spawn/<agent>` after its record, through this one-shot store.
+    if let Some(reason) = workspaces
+        .publish_agent(agent)
+        .err()
+        .map(|failure| error("publish the branch", &failure))
+    {
+        return Err(reason);
+    }
     Ok(Fork::Forked(merge))
 }
 
