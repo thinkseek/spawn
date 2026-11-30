@@ -408,6 +408,7 @@ mod tests {
             agent_id: "agent_supervisor".to_string(),
             live: true,
             execution_id: Some("exec_9".to_string()),
+            watched: true,
             end_cause: None,
             observation: Some(Observation {
                 ambiguity: Some(Ambiguity::TurnStoppedIdle),

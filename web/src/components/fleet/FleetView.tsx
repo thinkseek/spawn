@@ -86,7 +86,7 @@ export function FleetView({
     const alwaysOn = groupAgents(agents ?? [], context)[0].agents;
     return {
       total: alwaysOn.length + missingAlwaysOn(agents ?? [], context).length,
-      up: alwaysOn.filter((agent) => agent.live).length,
+      up: alwaysOn.filter((agent) => agent.watched).length,
     };
   }, [agents, context]);
 

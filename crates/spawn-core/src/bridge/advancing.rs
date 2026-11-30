@@ -256,10 +256,7 @@ impl Bridge {
         // ([`Self::fleet_runners`]), else the one terminal asked about.
         let asked = match self.runners.as_ref() {
             Some(runners) => runners.get(&active.terminal()).cloned(),
-            None => Some(
-                self.terminals
-                    .runner(&active.terminal(), &active.workspace)?,
-            ),
+            None => Some(self.ask_runner(&active.terminal(), &active.workspace)?),
         };
         let seen = match asked {
             // The fleet's answer has no terminal of that name.

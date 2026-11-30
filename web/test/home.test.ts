@@ -28,6 +28,7 @@ import {
   taskLabelText,
   earlierConflictCount,
   missionProgressSummary,
+  buildSystemStatusModel,
   needsSummary,
   needsYou,
   judgeCommand,
@@ -71,6 +72,9 @@ function agent(session: string, fields: Partial<FleetAgent> = {}): FleetAgent {
       executions: 1,
     },
     judgement: null,
+    status: { kind: "idle", since_ms: NOW - 10 * MIN },
+    delivered_task: null,
+    watched: true,
     label: null,
     task_title: null,
     mission_name: null,
@@ -448,8 +452,16 @@ test("working now: live agents with a task or a running turn, each by its one na
     [
       agent("session_supervisor", { role: "supervisor", state: "WAITING" }),
       agent("session_worker_objective_222", { state: "WAITING" }),
-      agent("session_worker_objective_300", { state: "WORKING", activity: { ...agent("x").activity, current_tool: "Bash", current_tool_summary: "cargo test -p spawn-cli" } }),
-      agent("session_worker_objective_100", { live: false, state: "WORKING" }),
+      agent("session_worker_objective_300", {
+        state: "WORKING",
+        status: { kind: "working", since_ms: NOW - MIN },
+        activity: { ...agent("x").activity, current_tool: "Bash", current_tool_summary: "cargo test -p spawn-cli" },
+      }),
+      agent("session_worker_objective_100", {
+        live: false,
+        state: "WORKING",
+        status: { kind: "ended", at_ms: NOW - HOUR, end: { how: "exited", code: 0 } },
+      }),
     ],
     context,
   );
@@ -463,7 +475,7 @@ test("working now: live agents with a task or a running turn, each by its one na
   assert.deepEqual(model.idle.map((entry) => entry.name), ["supervisor"]);
 });
 
-test("working now is unchanged: an agent waiting at its prompt on an assigned or a delivered task says so, never in work", () => {
+test("working now: an idle agent on an assigned or a delivered task says idle, never in work", () => {
   const supply = mission(6, "Supply PA", [
     task(268, "assigned", { session_id: "session_worker_objective_268", agent_id: "agent_worker_objective_268" }),
     task(269, "delivered", { session_id: "session_worker_objective_269", agent_id: "agent_worker_objective_269" }),
@@ -475,23 +487,56 @@ test("working now is unchanged: an agent waiting at its prompt on an assigned or
     [
       agent("session_worker_objective_268", { state: "WAITING" }),
       agent("session_worker_objective_269", { state: "WAITING" }),
-      agent("session_worker_objective_270", { state: "WORKING" }),
-      agent("session_worker_objective_271", { state: "WORKING" }),
+      agent("session_worker_objective_270", { state: "WORKING", status: { kind: "working", since_ms: NOW - MIN } }),
+      agent("session_worker_objective_271", { state: "WORKING", status: { kind: "working", since_ms: NOW - MIN } }),
     ],
     context,
   );
   assert.deepEqual(
     model.working.map((entry) => [entry.name, entry.doing]),
     [
-      ["worker · Supply PA T268", "waiting at its prompt"],
-      ["worker · Supply PA T269", "waiting at its prompt"],
-      ["worker · Supply PA T270", "working"],
-      ["worker · Supply PA T271", "working"],
+      ["worker · Supply PA T268", "Idle"],
+      ["worker · Supply PA T269", "Idle"],
+      ["worker · Supply PA T270", "Working"],
+      ["worker · Supply PA T271", "Working"],
     ],
   );
   for (const id of [268, 269]) {
     const held = heldTask({ session_id: `session_worker_objective_${id}`, agent_id: `agent_worker_objective_${id}` }, context);
-    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held), "waiting at its prompt");
+    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held), "Idle");
+    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held, "zh"), "空闲");
+  }
+});
+
+test("working now: a supervisor no Bridge watches is unreachable, never idle, working or waiting for input", () => {
+  // 2026-11-30: the judge said WAITING (needs_human 0.66) beside a record
+  // that says running. With no Bridge watching, the page says unreachable.
+  const model = agentsNow(
+    [
+      agent("session_supervisor", {
+        role: "supervisor",
+        state: "WAITING",
+        status: { kind: "unreachable", since_ms: NOW - 2 * HOUR },
+      }),
+      agent("session_worker_objective_300", { status: { kind: "idle", since_ms: NOW - MIN } }),
+    ],
+    fleetContext(missions([])),
+    "zh",
+  );
+  assert.deepEqual(model.unreachable, [{ session_id: "session_supervisor", name: "主控", since_ms: NOW - 2 * HOUR }]);
+  assert.deepEqual(model.idle.map((entry) => entry.session_id), ["session_worker_objective_300"]);
+  assert.deepEqual(model.working, []);
+  assert.equal(
+    doingWords(agent("session_supervisor", { status: { kind: "unreachable", since_ms: null } }), null, "zh"),
+    "离线",
+  );
+  for (const status of [
+    { kind: "idle", since_ms: null },
+    { kind: "unreachable", since_ms: null },
+    { kind: "ended", at_ms: null, end: { how: "lost" } },
+  ] as const) {
+    const words = doingWords(agent("session_supervisor", { status }), null, "zh");
+    assert.doesNotMatch(words, /等待|输入|等你/, `${status.kind}: ${words}`);
   }
 });
 
@@ -1158,4 +1203,62 @@ test("Home words a task's state, an agent's role and the conflict line in Chines
   assert.equal(agentNameText("worker · Supply PA T222", "en"), "worker · Supply PA T222");
   assert.equal(conflictText(2, 1, "zh"), "因冲突打回 3 次（1 次在早前尝试）");
   assert.equal(conflictText(1, 0, "zh"), null);
+});
+
+test("Home counts live only what a Bridge watches: a stalled end is not live", () => {
+  // Round 3 of #352: an execution whose end keeps failing is recorded live
+  // and was counted live; the server's `watched` is false for it.
+  const agents = [
+    agent("session_worker_objective_1", { status: { kind: "working", since_ms: NOW - MIN } }),
+    agent("session_worker_objective_2", {
+      watched: false,
+      status: { kind: "needs_owner", since_ms: NOW - MIN, ask: { what: "end_stalled" } },
+    }),
+    agent("session_supervisor", { role: "supervisor", watched: false, status: { kind: "unreachable", since_ms: null } }),
+  ];
+  const model = buildSystemStatusModel({
+    health: null,
+    liveness: { total: 1, up: 0 },
+    agents,
+    nodes: [{ state: "live" }],
+    missionProgress: missionProgressSummary(normalizeMissions({ missions: [], residents: [], holds: [] }), NOW),
+    actionCount: 0,
+    freshnessLevel: "fresh",
+  });
+  assert.equal(model.agentsLive, 1);
+});
+
+test("Home shows the supervisor's question only while the fleet's read says a Bridge watches the execution that asked", () => {
+  // PR #352 round 3 review: the attention poll answered with a question,
+  // then the fleet poll answered that no Bridge watches the supervisor any
+  // more; Home kept saying "The supervisor asks you".
+  const asking = attention({
+    supervisor: {
+      session_id: "session_supervisor",
+      agent_id: "agent_supervisor",
+      live: true,
+      execution_id: "exec_7",
+      end_cause: null,
+      busy: false,
+      turn_ended: true,
+      judgement: null,
+      question: { text: "Deploy?", source: "transcript", asked_at_ms: NOW - MIN, human: { text: "Deploy?", at_ms: NOW - MIN } },
+      for_owner: [],
+      label: null,
+      task_title: null,
+      mission_name: null,
+    },
+  } as Partial<Attention>);
+  const asks = (agents: FleetAgent[] | null) =>
+    needsYou({ ...base, attention: asking, agents }).some((item) => item.key === "question");
+  const supervisor = (fields: Partial<FleetAgent>) =>
+    agent("session_supervisor", { role: "supervisor", execution_id: "exec_7", ...fields });
+  assert.equal(asks([supervisor({ watched: true })]), true, "watched: it asks");
+  // The fleet poll answers after the attention poll: unwatched.
+  assert.equal(asks([supervisor({ watched: false, status: { kind: "unreachable", since_ms: null } })]), false);
+  // Restarted: a new execution, which asked nothing yet.
+  assert.equal(asks([supervisor({ watched: true, execution_id: "exec_8" })]), false);
+  // The fleet not read yet: no fact, no question.
+  assert.equal(asks(null), false);
+  assert.equal(asks([]), false);
 });

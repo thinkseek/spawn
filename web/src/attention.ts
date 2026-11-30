@@ -365,20 +365,47 @@ function byAge(left: AttentionItem, right: AttentionItem): number {
   return a - b;
 }
 
-/** The queue's sections: what the supervisor asks, then what the
+/** The queue's sections, by the fleet's read `agents` too
+ * ([`supervisorAsks`]): what the supervisor asks, then what the
  * supervisor was not told yet, then what it was told and is unresolved;
  * beside them, its lines for the owner. */
-export function attentionGroups(attention: Attention): AttentionGroups {
+export function attentionGroups(attention: Attention, agents: readonly FleetWatch[] | null): AttentionGroups {
   const untold = [...attention.pending].sort(byAge);
   const told = [...attention.told].sort(byAge);
   return {
-    question: attention.supervisor?.question ?? null,
+    question: supervisorAsks(attention, agents),
     untold,
     told,
-    count: needsHuman(attention).count,
+    count: needsHuman(attention, agents).count,
     forOwner: attention.supervisor?.for_owner ?? [],
     onOwnJobs: attention.on_own_jobs,
   };
+}
+
+/** What the fleet's read says of an agent's execution: which one, and
+ * whether a Bridge vouches for it now (`/api/fleet` `watched`). */
+export interface FleetWatch {
+  session_id: string;
+  execution_id: string | null;
+  watched: boolean;
+}
+
+/** The supervisor's question, only while the fleet's latest read says a
+ * Bridge watches the execution that asked it: the attention and fleet
+ * polls answer apart, and a question kept from an earlier read never
+ * outlives the fact that the supervisor is unwatched (or restarted). Null
+ * before the fleet is read. */
+export function supervisorAsks(attention: Attention | null, agents: readonly FleetWatch[] | null): SupervisorQuestion | null {
+  const supervisor = attention?.supervisor ?? null;
+  if (!supervisor?.question || !agents) return null;
+  const watched = agents.some(
+    (agent) =>
+      agent.session_id === supervisor.session_id &&
+      agent.watched &&
+      agent.execution_id !== null &&
+      agent.execution_id === supervisor.execution_id,
+  );
+  return watched ? supervisor.question : null;
 }
 
 /** What is escalated (named `needsHuman` since task 107): the UI's one
@@ -399,7 +426,7 @@ export interface NeedsHuman {
  * dispatcher decides what to escalate, and does not escalate, for one, a
  * managed worker between tasks). Items about the host or the missions count
  * without marking an agent. */
-export function needsHuman(attention: Attention): NeedsHuman {
+export function needsHuman(attention: Attention, agents: readonly FleetWatch[] | null): NeedsHuman {
   const ids = new Set<string>();
   for (const item of [...attention.pending, ...attention.told]) {
     // `host` and `missions` name no agent's session.
@@ -407,7 +434,7 @@ export function needsHuman(attention: Attention): NeedsHuman {
     if (item.agent_id) ids.add(item.agent_id);
   }
   const supervisor = attention.supervisor;
-  const question = supervisor?.question ?? null;
+  const question = supervisorAsks(attention, agents);
   if (supervisor && question) {
     ids.add(supervisor.session_id);
     ids.add(supervisor.agent_id);

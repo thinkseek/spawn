@@ -314,6 +314,21 @@ pub trait CommandQueue: Send + Sync {
         Ok(None)
     }
 
+    /// Record that `worker`, which owns its name ([`Self::recover_worker`]),
+    /// has just looked up the runner of every execution of its shard and saw
+    /// the engines of `running` (none of them being ended) running: the
+    /// record a reader of the fleet trusts a running record by, for that
+    /// execution only, and only while this owner holds the name
+    /// (spawn-postgres `spawn_watched`). Taking the name clears
+    /// it. A queue that keeps no worker registry records nothing.
+    fn record_engine_check(
+        &self,
+        _worker: &str,
+        _running: &[crate::id::ExecutionId],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Insert a command and its `command.accepted` event atomically. A
     /// repeated `(principal, idempotency_key)` returns the first command and
     /// writes nothing.

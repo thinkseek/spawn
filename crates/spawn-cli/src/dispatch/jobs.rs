@@ -178,6 +178,7 @@ mod tests {
             agent_id: "agent_worker_gate".to_string(),
             live: true,
             execution_id: Some("exec_5".to_string()),
+            watched: true,
             end_cause: None,
             observation: Some(observation),
             observation_event_id: Some(900),
