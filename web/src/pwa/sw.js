@@ -17,11 +17,11 @@
 // - /assets/*: cache first (the build names those by their content hash,
 //   so a name never changes meaning), in a cache of their own holding at
 //   most ASSETS_MAX entries, the oldest evicted first.
-const VERSION = "spawn-shell-v2";
-const ASSETS = "spawn-assets-v2";
+const VERSION = "spawn-shell-v3";
+const ASSETS = "spawn-assets-v3";
 const ASSETS_MAX = 60;
 /** How long a navigation waits for the network before the kept page answers. */
-const NAVIGATION_TIMEOUT_MS = 1500;
+const NAVIGATION_TIMEOUT_MS = 4500;
 const PAGE_PATHS = ["/", "/index.html"];
 const SHELL_PATHS = ["/manifest.webmanifest", "/icon.svg"];
 
