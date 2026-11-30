@@ -19,6 +19,7 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 - Transcripts, terminal screens and exit status become typed events. The engine's terminal holds no database login.
 - The **Observer** judges each session (ready, working, blocked, failed) and writes the judgement back as an event.
 - Above that, **missions** split work into tasks for workers; `spawn integrate` lands accepted work through one gate.
+- A **shared context plane** (`spawn_core::coord`) gives workers what they need without long prompts: a task's contract, the supervisor's and owner's decisions and each worker's sealed handoff are content-addressed records in the log, copied into D6's `context` namespace. When main or a sibling task moves under an open task, Spawn judges the drift then, not at the task's gate.
 
 ## Core capabilities
 
@@ -28,10 +29,13 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 | Sandbox | Engines without their own deny rules (agy) run only inside a `bwrap` filesystem view (`SPAWN_ENGINE_VIEW=required`, the default); `SPAWN_CLAUDE_SANDBOX=1` puts Claude Code in it too |
 | Workspaces | Pure-Rust `d6` (`D6Workspace`: CAS Merkle trees, PG `RefLedger`, optional bounded `tmpfs` L1; see [Storage](#storage-backends)) |
 | Missions & landing | Supervisor plans and assigns tasks; `spawn integrate` judges each candidate with `scripts/rsi/gate.sh` and lands it with a compare-and-swap push |
+| Context plane | `spawn task assign --contract-file` / `spawn task contract` give a task a contract (goal, base, leases, invariants, acceptance); the worker gets it as `.spawn/context/` files and a short stub prompt, and hands off through `.spawn/handoff.json`, which Spawn seals and records. `spawn decide` records a decision; `spawn context show <digest>` prints any record. When the supervisor's Claude session compacts (`session.compacted`), the dispatcher types the coordinator view in again |
 | Task grading | Three tiers (`l1`/`l2`/`l3`): tasks route to the cheapest preset graded for their difficulty and step up on repeated rework ([docs/agent-grading.md](./docs/agent-grading.md)) |
 | Feature map | `spawn features` keeps `docs/feature-map/registry.json` in sync with the code; `check --deps enforce` checks declared feature dependencies against a Rust/TypeScript/Python/Go code graph |
-| Nodes | `spawn node` adds, enrolls, drains and revokes machines; `spawn-node` workers join with an enroll token |
-| Dashboard & API | `spawn serve`: web UI plus HTTP API ([docs/api.md](./docs/api.md)); `--ipc` serves the same API over a `0600` Unix socket for `spawn-node front` |
+| Nodes | `spawn node enroll-token` lets a Go `spawn-node` v1 worker join (outbound only, no ssh); `spawn node` also lists, drains and revokes nodes. `SPAWN_GATE_REMOTE=node` sends gates to a node and, when no node gives a believable verdict, judges on this host; `node-required` refuses that fallback. Remote agent jobs are a contract only so far ([docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md)) |
+| Dashboard & API | `spawn serve`: web UI (Chinese and English, served as a PWA) plus HTTP API ([docs/api.md](./docs/api.md)); `--ipc` serves the same API over a `0600` Unix socket for `spawn-node front` |
+| Web UI | Fleet, Missions (objectives and gate results), Agents (live terminals), Features; Cost, Hardware (node CPU, memory and token telemetry, `/api/hardware`); Scorecard and Grading under Diagnostics; Sessions |
+| Access | Off loopback a bearer token (`SPAWN_SERVE_TOKEN`); `spawn serve viewer-token` mints a short-lived read-only token; `spawn serve device-token` or the page mints a persistent, revocable per-device cookie (`/api/auth/*`) |
 
 ## Requirements
 
@@ -39,7 +43,7 @@ Spawn runs coding agents (Claude Code, and optionally agy) in isolated workspace
 | --- | --- | --- |
 | Rust | 1.95 | Build (`rust-toolchain.toml`) |
 | PostgreSQL | 16+ | Event log, command queue, views |
-| git | 2.43+ (checked at start) | Branches and workspaces |
+| git | 2.43+ (checked at start) | Merges of main, landings, mission sources |
 | Claude Code | current | Default engine |
 | `agy`, `bwrap` | optional | Second engine and its sandbox |
 
@@ -64,7 +68,7 @@ spawn status                                                   # sessions, open 
 spawn say agent_demo "please also add a test"                  # type into the live session
 ```
 
-In production run the long-lived processes instead of `tick`: `spawn loop` (Bridge, Observer, dispatcher; `SPAWN_SUPERVISOR=1` adds the supervisor), `spawn integrate` (gate and landing) and `spawn serve`. Matching user units live in [`deploy/systemd/`](./deploy/systemd/).
+In production run the long-lived processes instead of `tick`: `spawn loop` (Bridge, Observer, dispatcher; `SPAWN_SUPERVISOR=1` adds the supervisor), `spawn integrate` (gate and landing) and `spawn serve`. Matching user units live in [`deploy/systemd/`](./deploy/systemd/). With their opt-in `.socket` units, `spawn-serve`, `spawn-core` (`serve --ipc`) and `spawn-node-gateway` keep their port across restarts, drain on SIGTERM, and reload some limits in place on `systemctl --user reload` ([deploy/systemd/README.md](./deploy/systemd/README.md), "Socket activation, drain and reload").
 
 ## Configuration
 
@@ -84,15 +88,17 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` | `spawn serve` bind address |
 | `SPAWN_SERVE_TOKEN` | unset | Bearer token; required off loopback |
 
-`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. Every other variable is documented where it is read: [docs/fleet-architecture.md](./docs/fleet-architecture.md), [docs/storage.md](./docs/storage.md), [docs/upgrading.md](./docs/upgrading.md).
+`SPAWN_TERMINAL_BACKEND` accepts only `herdr`; `tmux` is refused. A SIGHUP reload reads the file in `SPAWN_RELOAD_FILE` (set by each unit) again and changes only the limits [docs/config.md](./docs/config.md) lists ("Limits a SIGHUP reload changes in place"); any other change refuses the reload. Every other variable is documented where it is read: [docs/config.md](./docs/config.md), [docs/fleet-architecture.md](./docs/fleet-architecture.md), [docs/storage.md](./docs/storage.md), [docs/upgrading.md](./docs/upgrading.md).
 
 ## Storage backends
 
 | Backend | What it is |
 | --- | --- |
-| `d6` (default, only backend) | Content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL + `.gc-fence`, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`), and external Git border export ([docs/d6-cas-v1.md](./docs/d6-cas-v1.md)) |
+| `d6` (default, only backend) | Content-addressed store: SHA-256 objects, FastCDC chunking for large files, Merkle trees, refs in PostgreSQL + `.gc-fence`, optional bounded `tmpfs` layer (`SPAWN_D6_TMPFS_ROOT`), a `context` namespace for coordination records, and external Git border export ([docs/d6-cas-v1.md](./docs/d6-cas-v1.md)) |
 
 A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start; retired backend values/markers (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) and unmarked legacy roots fail closed ([docs/upgrading.md](./docs/upgrading.md)). Opt-in: `SPAWN_SHARED_BUILD_CACHES=1` shares npm, pip, uv, Go, ccache, sccache and zig caches across workspaces.
+
+`spawn loop` watches the free space of the workspace root, `TMPDIR`, the root disk and every data disk once a minute. `spawn storage disks [--json]` shows RAM (the L0 tier), each disk as root or data, and placement findings: a heavy path on the root disk while a data disk is much roomier, or an ephemeral path on disk while RAM sits idle. `spawn gc` cleans the database and old releases; `spawn gc --host` sweeps the host's scratch, RAM first (`--all`: both), dry-run unless `--apply` ([docs/storage.md](./docs/storage.md), "Disk room" and "Systemic Auto-GC").
 
 ## Commands
 
@@ -100,13 +106,13 @@ A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start
 
 | Group | Commands |
 | --- | --- |
-| Setup & health | `init-db`, `config`, `doctor`, `version` |
-| Run the fleet | `tick`, `loop`, `integrate`, `serve [--ipc]` |
-| Talk to agents | `submit`, `say`, `ack` |
+| Setup & health | `init-db`, `config`, `doctor`, `auth`, `version` |
+| Run the fleet | `tick`, `loop`, `integrate`, `serve [--ipc]` (and `serve viewer-token`, `serve device-token`); `run` is what the Bridge starts in a terminal |
+| Talk to agents | `submit`, `say`, `ack`, `agent` (Herdr terminals: `ls`, `snapshot`, `events`, `send`, `keys`, `interrupt`, `wait`, `queue`) |
 | Inspect | `status`, `fleet`, `tail`, `alerts`, `alert`, `scorecard` |
-| Missions | `mission`, `task` (incl. `task commits`, `task diff`, `task land`), `resident`, `objective`, `verify` |
+| Missions & context | `mission`, `task` (incl. `task commits`, `task diff`, `task land`, `task contract`), `resident`, `objective`, `verify`, `decide`, `context show` |
 | Grading & code map | `grade`, `features`, `prov` |
-| Nodes & storage | `node`, `storage`, `gc`, `backup`, `store`, `source`, `scratch`, `commit-map`, `mask` |
+| Nodes & storage | `node`, `storage` (incl. `storage disks`), `gc` (`--host`, `--all`), `backup`, `store`, `source`, `scratch`, `commit-map`, `mask`, `mask-hook` |
 
 Node releases: `scripts/fleet-build-manifest.sh` stages a `spawn-node` (or full Spawn) build and writes its checksummed `release.manifest`; `scripts/fleet-sync-node.sh --manifest <file|url>` pulls it onto a node, verifies checksums, swaps binaries, restarts units and rolls back on a failed health check. `spawn node list` shows each node's reported version and build SHA (`--json`: `node_version`, `build_sha`).
 
@@ -128,11 +134,13 @@ The landing gate runs every check on one tree: `scripts/rsi/gate.sh $PWD/.git HE
 | [docs/architecture.md](./docs/architecture.md), [docs/design.md](./docs/design.md) | Architecture and design (Chinese) |
 | [docs/fleet-architecture.md](./docs/fleet-architecture.md) | Observation, control, missions, landing, nodes, alerts |
 | [docs/api.md](./docs/api.md) | Every HTTP route and its CLI twin |
-| [docs/config.md](./docs/config.md) | Engine configuration: model pinning and default-isolated Claude Code directory (`SPAWN_CLAUDE_CONFIG_DIR`) |
+| [docs/config.md](./docs/config.md) | Engine configuration (model pinning, default-isolated Claude Code directory `SPAWN_CLAUDE_CONFIG_DIR`), connection pools, limits a SIGHUP reload changes, Bridge throughput |
 | [docs/storage.md](./docs/storage.md), [docs/d6-cas-v1.md](./docs/d6-cas-v1.md) | Storage, workspace backends, CAS format |
 | [docs/agent-grading.md](./docs/agent-grading.md) | Task grading and routing |
-| [docs/feature-map.md](./docs/feature-map.md) | Feature registry and dependency checks |
+| [docs/feature-map.md](./docs/feature-map.md), [docs/provenance.md](./docs/provenance.md) | Feature registry and dependency checks; file provenance (`spawn prov`) |
 | [docs/node-protocol-v1.md](./docs/node-protocol-v1.md), [docs/spawn-ipc-v1.md](./docs/spawn-ipc-v1.md) | `spawn-node` wire protocol and local IPC contract |
+| [docs/ar-5b-remote-agent-contract.md](./docs/ar-5b-remote-agent-contract.md) | Remote agent jobs and `RemoteRequired` gates: the stage-1 contract |
+| [deploy/systemd/README.md](./deploy/systemd/README.md) | User units, socket activation, drain and reload, deploys |
 | [docs/rsi.md](./docs/rsi.md), [docs/upgrading.md](./docs/upgrading.md), [docs/glossary.md](./docs/glossary.md) | Self-improvement loop (Chinese), upgrades, shared vocabulary |
 
 ## License
