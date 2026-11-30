@@ -1160,6 +1160,37 @@ pub(crate) const SOURCE_MAIN_SYNCED_KIND: &str = "source_main_synced";
 /// `refs/heads/main` advances outside `spawn integrate`'s own landing path.
 pub(crate) const SOURCE_MAIN_ADVANCED_KIND: &str = "source_main_advanced";
 
+/// The kinds of alert row a dispatcher pass reads: the main-movement
+/// notices ([`sync_external_main`] anchors on both, [`main_advanced_news`]
+/// tells the second).
+pub(crate) const MAIN_NOTICE_KINDS: [&str; 2] =
+    [SOURCE_MAIN_SYNCED_KIND, SOURCE_MAIN_ADVANCED_KIND];
+
+/// The main-movement notices among the alert rows
+/// ([`MAIN_NOTICE_KINDS`]), read at most once a dispatcher pass: the
+/// external-main sync reads them first and hands them on to the digest's
+/// news, unless a notice it recorded may have changed them.
+pub(crate) enum MainNotices {
+    /// Read this pass, and nothing recorded since.
+    Read(Vec<Value>),
+    /// Not read this pass, or a notice may have been recorded since: the
+    /// reader reads them.
+    Unread,
+}
+
+impl MainNotices {
+    /// The notices: the rows at hand, or read now.
+    pub(crate) fn rows(
+        self,
+        store: &PostgresStore,
+    ) -> Result<Vec<Value>, spawn_core::port::StoreError> {
+        match self {
+            Self::Read(rows) => Ok(rows),
+            Self::Unread => store.alert_rows_of(&MAIN_NOTICE_KINDS),
+        }
+    }
+}
+
 const EXTERNAL_MAIN_SUBJECT_LIMIT: usize = 5;
 const EXTERNAL_MAIN_SUBJECT_CHARS: usize = 120;
 const EXTERNAL_MAIN_POLL_DEFAULT_SECS: i64 = 15;
@@ -1503,35 +1534,41 @@ fn record_notice_idempotent(store: &PostgresStore, record: &Value) -> Result<Opt
 /// Detect external `refs/heads/main` movements across open/active local mission
 /// repositories outside `spawn integrate`'s own landing path and record
 /// deduplicated durable notices for the supervisor digest. Returns the count of
-/// watched local sources.
+/// watched local sources, and the main-movement notices it read, while no
+/// notice it recorded since may have changed them ([`MainNotices`]).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn sync_external_main(
     store: &PostgresStore,
     caller: &str,
     lines: &mut Vec<String>,
-) -> usize {
+) -> (usize, MainNotices) {
     let watched = match watched_local_sources(store) {
         Ok(watched) => watched,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: {error}"));
-            return 0;
+            return (0, MainNotices::Unread);
         }
     };
     if watched.is_empty() {
-        return 0;
+        return (0, MainNotices::Unread);
     }
-    let alert_rows_val = match store.alert_rows() {
+    let rows = match store.alert_rows_of(&MAIN_NOTICE_KINDS) {
         Ok(rows) => rows,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: alert_rows: {error}"));
-            return watched.len();
+            return (watched.len(), MainNotices::Unread);
         }
     };
-    let rows = alert_rows_val["rows"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let anchors = latest_sync_anchors(rows);
+    let anchors = latest_sync_anchors(&rows);
     let gated_states = gated_source_states(store);
+    // Whether a notice may have been recorded since `rows` were read: one
+    // recorded now, or a record whose outcome is not known.
+    let mut recorded = false;
+    let mut record = |record: &Value| {
+        let outcome = record_notice_idempotent(store, record);
+        recorded |= !matches!(outcome, Ok(None));
+        outcome
+    };
 
     for (source, missions) in &watched {
         let current_head = match read_local_main(source) {
@@ -1564,7 +1601,7 @@ pub(crate) fn sync_external_main(
                     "missions": missions,
                 },
             });
-            if let Err(error) = record_notice_idempotent(store, &init_record) {
+            if let Err(error) = record(&init_record) {
                 lines.push(format!("{caller}: external main sync {source}: {error}"));
             }
             continue;
@@ -1611,7 +1648,7 @@ pub(crate) fn sync_external_main(
                         "missions": missions,
                     },
                 });
-                if let Err(error) = record_notice_idempotent(store, &synced_record) {
+                if let Err(error) = record(&synced_record) {
                     lines.push(format!("{caller}: external main sync {source}: {error}"));
                 }
                 continue;
@@ -1641,7 +1678,7 @@ pub(crate) fn sync_external_main(
                     "missions": missions,
                 },
             });
-            if let Err(error) = record_notice_idempotent(store, &synced_record) {
+            if let Err(error) = record(&synced_record) {
                 lines.push(format!("{caller}: external main sync {source}: {error}"));
             }
             continue;
@@ -1676,7 +1713,7 @@ pub(crate) fn sync_external_main(
                 "missions": missions,
             },
         });
-        match record_notice_idempotent(store, &adv_record) {
+        match record(&adv_record) {
             Ok(Some(event_id)) => lines.push(format!(
                 "{caller}: external main advance on {source} ({}..{}, {}): recorded event \
                  #{event_id}",
@@ -1691,7 +1728,12 @@ pub(crate) fn sync_external_main(
         }
     }
 
-    watched.len()
+    let notices = if recorded {
+        MainNotices::Unread
+    } else {
+        MainNotices::Read(rows)
+    };
+    (watched.len(), notices)
 }
 
 /// Digest news items for external `refs/heads/main` movements stored in
@@ -1859,7 +1901,6 @@ mod tests {
         crate::dispatch::Sent {
             id: Some(id),
             key: format!("dispatch-digest-99-{idx:016x}"),
-            text: None,
             created_at_ms: finished_ms - 50,
             finished_at_ms: Some(finished_ms),
             succeeded: Some(false),
@@ -1926,7 +1967,6 @@ mod tests {
         sup.dispatched.push(crate::dispatch::Sent {
             id: Some(99),
             key: "dispatch-digest-99-delivered".to_string(),
-            text: None,
             created_at_ms: t,
             finished_at_ms: Some(t + 10),
             succeeded: Some(true),

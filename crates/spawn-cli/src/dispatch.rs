@@ -122,8 +122,6 @@ pub(crate) struct Sent {
     #[serde(default)]
     pub(crate) id: Option<i64>,
     pub(crate) key: String,
-    #[serde(default)]
-    pub(crate) text: Option<String>,
     pub(crate) created_at_ms: i64,
     #[serde(default)]
     pub(crate) finished_at_ms: Option<i64>,
@@ -892,9 +890,13 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 /// The digest items the host's and the integrator's records name, each read
 /// once a pass ([`read_plan`]): the gate's room, host faults and base
 /// disagreements, red and green mains, sources away, overruns, objective
-/// yields, closes and orders, expired holds and drains, and the recovery's
-/// final model records.
-fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
+/// yields, closes and orders, expired holds and drains, the recovery's
+/// final model records, and main's external moves (the `notices` the pass
+/// read already, or read now).
+fn record_items(
+    store: &PostgresStore,
+    notices: digest::MainNotices,
+) -> Result<Vec<Escalation>, String> {
     let mut host = Vec::new();
     host.extend(crate::disk::gate_room_escalations(&records(
         store.gate_room_escalations(),
@@ -944,11 +946,8 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
         store.model_finals(),
         "final model records",
     )?));
-    match store.alert_rows() {
-        Ok(value) => {
-            let rows = value["rows"].as_array().map_or(&[][..], Vec::as_slice);
-            host.extend(digest::main_advanced_news(rows));
-        }
+    match notices.rows(store) {
+        Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
         Err(spawn_core::port::StoreError::Rejected(_)) => {}
         Err(error) => return Err(format!("alert rows: {error}")),
     }
@@ -956,7 +955,9 @@ fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
 }
 
 /// One function for both, so the queue a person reads is the dispatcher's
-/// own.
+/// own. `notices`: the main-movement notices the pass read already, if it
+/// did ([`digest::sync_external_main`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_plan(
     store: &PostgresStore,
     loaded: (Vec<Facts>, Work),
@@ -965,12 +966,13 @@ pub(crate) fn read_plan(
     supervised: bool,
     spawn: &str,
     deployed: Option<&Charter>,
+    notices: digest::MainNotices,
 ) -> Result<Reading, String> {
     let (rows, work) = loaded;
     let mut lines = Vec::new();
     let now = now_ms();
     let mut host = disk(now);
-    host.extend(record_items(store)?);
+    host.extend(record_items(store, notices)?);
     // Every timer the records read here name: the times at which this step
     // would decide something new even though nothing is appended meanwhile.
     // A time already reached is no wait (the step acts on it now), so only
@@ -1203,7 +1205,7 @@ pub(crate) fn step(
     if cancel_stale_continue_nudges(store, &work, &rows, now_ms(), &mut lines) {
         (rows, work) = load(store, waits)?;
     }
-    let watched_sources = digest::sync_external_main(store, "dispatch", &mut lines);
+    let (watched_sources, notices) = digest::sync_external_main(store, "dispatch", &mut lines);
     // Each contracted task's new checkpoint extends its leases, or drifts
     // the task that holds them exclusively ([`crate::drift::checkpoints`]).
     // An extension's contract files are written again now, not a pass
@@ -1234,6 +1236,7 @@ pub(crate) fn step(
         supervised,
         spawn,
         Some(&Charter::deployed(spawn)),
+        notices,
     )?;
     lines.extend(read);
     if disk.below_floor() {
@@ -1755,7 +1758,6 @@ mod tests {
         let sent = |id: i64, key: &str, finished: i64, error: Option<&str>| Sent {
             id: Some(id),
             key: key.to_string(),
-            text: None,
             created_at_ms: finished - 1,
             finished_at_ms: Some(finished),
             succeeded: Some(error.is_none()),
@@ -1810,7 +1812,6 @@ mod tests {
         resident.dispatched = vec![Sent {
             id: Some(31),
             key: "deliver-25-0".to_string(),
-            text: None,
             created_at_ms: NOW - 10_001,
             finished_at_ms: Some(NOW - 10_000),
             succeeded: Some(false),
@@ -1897,7 +1898,6 @@ mod tests {
         Sent {
             id: None,
             key: "dispatch-nudge-session_worker_a-7".to_string(),
-            text: Some("continue".to_string()),
             created_at_ms: finished_at_ms - 500,
             finished_at_ms: Some(finished_at_ms),
             succeeded: Some(true),
@@ -2978,7 +2978,6 @@ mod tests {
         lost.dispatched.push(Sent {
             id: None,
             key: "dispatch-resume-exec_5".to_string(),
-            text: None,
             created_at_ms: NOW - 10,
             finished_at_ms: Some(NOW - 5),
             succeeded: Some(false),
@@ -3067,7 +3066,6 @@ mod tests {
                 lost.dispatched.push(Sent {
                     id: Some(command),
                     key: order.key.clone(),
-                    text: None,
                     created_at_ms: now,
                     finished_at_ms: failed.ended_at_ms,
                     succeeded: Some(false),
@@ -3116,7 +3114,6 @@ mod tests {
         lost.dispatched.push(Sent {
             id: Some(6),
             key: "dispatch-resume-exec_5".to_string(),
-            text: None,
             created_at_ms: NOW - 50_000,
             finished_at_ms: Some(NOW - 45_000),
             succeeded: Some(true),
@@ -3158,7 +3155,6 @@ mod tests {
             facts.dispatched.push(Sent {
                 id: None,
                 key: format!("dispatch-nudge-session_worker_a-{episode}"),
-                text: Some("continue".to_string()),
                 created_at_ms: NOW - 60_000,
                 finished_at_ms: Some(NOW - 59_000),
                 succeeded: Some(true),
@@ -3511,7 +3507,6 @@ mod tests {
             sup.dispatched.push(Sent {
                 id: Some(i64::try_from(idx).expect("small") + 1),
                 key: format!("dispatch-digest-50-{idx:016x}"),
-                text: None,
                 created_at_ms: t - 50,
                 finished_at_ms: Some(t),
                 succeeded: Some(false),

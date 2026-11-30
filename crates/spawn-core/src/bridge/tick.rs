@@ -10,8 +10,9 @@ use super::config::ENGINE_CHECK_RECORD_MS;
 use super::report::TickReport;
 use super::state::{Bridge, Handled};
 use crate::command::{Claimed, Outcome};
+use crate::event::EventRecord;
 use crate::id::{ExecutionId, TerminalName};
-use crate::port::{Runner, ShardCoveragePolicy, StoreError};
+use crate::port::{READ_BATCH, Runner, ShardCoveragePolicy, StoreError};
 
 impl Bridge {
     /// Handle queued commands and advance running executions: the whole
@@ -257,9 +258,18 @@ impl Bridge {
     }
 
     pub(super) fn catch_up(&mut self) -> Result<(), StoreError> {
-        const BATCH: usize = 200;
+        self.catch_up_beside(&mut |_| {})
+    }
+
+    /// [`Self::catch_up`], handing each batch it reads, once folded, to
+    /// `beside`: another reader that folds the same records in the same
+    /// order without reading them again ([`Self::recover_beside`]).
+    pub(super) fn catch_up_beside(
+        &mut self,
+        beside: &mut dyn FnMut(&[EventRecord]),
+    ) -> Result<(), StoreError> {
         loop {
-            let batch = self.log.read_global(self.cursor, BATCH)?;
+            let batch = self.log.read_global(self.cursor, READ_BATCH)?;
             if batch.is_empty() {
                 return Ok(());
             }
@@ -267,10 +277,11 @@ impl Bridge {
                 self.fold_archive_event(&record.event);
                 self.fold(record);
             }
+            beside(&batch);
             if let Some(last) = batch.last() {
                 self.cursor = last.position;
             }
-            if batch.len() < BATCH {
+            if batch.len() < READ_BATCH {
                 return Ok(());
             }
         }

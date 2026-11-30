@@ -127,7 +127,6 @@ fn an_unpaused_missions_resident_is_resumed_once() {
     told.dispatched.push(Sent {
         id: Some(80),
         key: "unpause-1-60-session_resident_core".to_string(),
-        text: None,
         created_at_ms: 7_000,
         finished_at_ms: Some(7_500),
         succeeded: Some(true),

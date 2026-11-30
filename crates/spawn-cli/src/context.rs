@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use spawn_core::id::{SessionId, WorkspaceId};
-use spawn_core::observe::ObservationContext;
 use spawn_core::observe::reply::Reply;
+use spawn_core::observe::{ObservationContext, Shown};
 use spawn_core::port::TerminalHost;
 use spawn_postgres::PostgresStore;
 
@@ -29,14 +29,14 @@ const READS_PER_CALL: usize = 8;
 
 /// Context backed by PostgreSQL and the terminal host.
 pub(crate) struct HostContext {
-    store: PostgresStore,
+    store: Arc<PostgresStore>,
     terminals: Arc<dyn TerminalHost>,
     /// The reply followed in each transcript, by its path.
     replies: Mutex<HashMap<String, Reply>>,
 }
 
 impl HostContext {
-    pub(crate) fn new(store: PostgresStore, terminals: Arc<dyn TerminalHost>) -> Self {
+    pub(crate) fn new(store: Arc<PostgresStore>, terminals: Arc<dyn TerminalHost>) -> Self {
         Self {
             store,
             terminals,
@@ -46,21 +46,28 @@ impl HostContext {
 }
 
 impl ObservationContext for HostContext {
-    fn screen_tail(&self, session: &SessionId) -> Option<String> {
-        let (terminal, workspace) = self.store.latest_terminal(session).ok()??;
-        let workspace = WorkspaceId::new(workspace).ok()?;
-        let text = self
-            .terminals
-            .capture_tail(&terminal, &workspace, TAIL_LINES)
-            .ok()?;
-        let engine = self.store.latest_engine(session).ok().flatten();
-        let text = spawn_core::driver::excerpt_for(engine.as_deref(), &text);
-        let trimmed = text.trim_end();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    }
-
-    fn task(&self, session: &SessionId) -> Option<String> {
-        self.store.latest_task(session).ok()?
+    /// The session's latest from the store in one read
+    /// ([`PostgresStore::session_latest`]): the tail is captured from its
+    /// newest execution's terminal and masked by its newest start's engine,
+    /// and the task is its latest. A read that failed shows nothing.
+    fn shown(&self, session: &SessionId) -> Shown {
+        let Ok(latest) = self.store.session_latest(session) else {
+            return Shown::default();
+        };
+        let screen_tail = latest.terminal.and_then(|(terminal, workspace)| {
+            let workspace = WorkspaceId::new(workspace).ok()?;
+            let text = self
+                .terminals
+                .capture_tail(&terminal, &workspace, TAIL_LINES)
+                .ok()?;
+            let text = spawn_core::driver::excerpt_for(latest.engine.as_deref(), &text);
+            let trimmed = text.trim_end();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        Shown {
+            screen_tail,
+            task: latest.task,
+        }
     }
 
     fn reply(&self, workspace: &WorkspaceId, transcript: &str) -> Option<String> {

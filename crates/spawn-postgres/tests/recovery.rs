@@ -918,3 +918,163 @@ fn pg_worker_crash_lease_expiry_and_reconnect_takeover_zero_duplicate_side_effec
          total_cmds={total_cmds} recover_ms={recover_ms:.2} ttl_takeover_ms={ttl_takeover_ms:.2}"
     );
 }
+
+/// The backends holding `worker`'s Bridge lock, in `client`'s schema
+/// (`pg_locks` shows a two-key advisory lock's keys as unsigned).
+fn bridge_lock_holders(client: &mut Client, worker: &str) -> Vec<i32> {
+    client
+        .query(
+            "select pid from pg_locks
+              where locktype = 'advisory' and granted and objsubid = 2
+                and classid::bigint = 1399957338
+                and objid::bigint
+                    = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
+            &[&worker],
+        )
+        .expect("the lock's holders")
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// End the server session `pid`, as a lost connection does, and wait until
+/// it is gone.
+fn drop_session(client: &mut Client, pid: i32) {
+    client
+        .execute("select pg_terminate_backend($1)", &[&pid])
+        .expect("terminate");
+    for _ in 0..500 {
+        let alive: bool = client
+            .query_one(
+                "select exists (select 1 from pg_stat_activity where pid = $1)",
+                &[&pid],
+            )
+            .expect("the session")
+            .get(0);
+        if !alive {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("session {pid} outlived its termination");
+}
+
+/// The loop's store after an outage (spawn-cli's `Runtime::reconnect`): a new
+/// session takes the Bridge's worker again as a recover takes it — the lock,
+/// so a second owner is still fenced off, and the worker's live leases
+/// claimable at once — while its old session lets the worker go first, so a
+/// session still alive hands its lock over without a race. A worker another
+/// process took meanwhile is refused until it is free again.
+#[test]
+fn a_reconnected_store_takes_its_worker_again_on_a_new_session() {
+    use spawn_core::command::Outcome;
+    use spawn_core::id::Principal;
+    use spawn_core::port::{CommandQueue, StoreError};
+    use std::time::Duration;
+
+    const WORKER: &str = "spawn-loop";
+    let (store, schema) = store("reconnect_owner");
+    let other = schema.store();
+    let mut client = admin(&schema);
+    let principal = Principal::new("spawn-dispatch").expect("principal");
+    store
+        .submit(
+            &principal,
+            &storm_input_submission(
+                "agent_reconnect",
+                "session_reconnect",
+                "reconnect-0",
+                "go on",
+            ),
+        )
+        .expect("submit");
+    let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+    let first = store
+        .claim(WORKER, Duration::from_mins(1))
+        .expect("claim")
+        .expect("a command");
+    assert_eq!(first.attempt, 1);
+
+    // The database drops the store's session: its next statement fails.
+    let lost = bridge_lock_holders(&mut client, WORKER);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    drop_session(&mut client, lost[0]);
+    let outage = store.claim(WORKER, Duration::from_mins(1));
+    assert!(
+        matches!(outage, Err(StoreError::Unreachable(_))),
+        "{outage:?}"
+    );
+
+    store.reconnect().expect("reconnect");
+    let holders = bridge_lock_holders(&mut client, WORKER);
+    assert_eq!(holders.len(), 1, "{holders:?}");
+    assert_ne!(holders, lost, "the new session holds the worker");
+    assert!(
+        matches!(other.recover_worker(WORKER), Err(StoreError::Rejected(_))),
+        "a second owner is still fenced off"
+    );
+    let again = store
+        .claim(WORKER, Duration::from_mins(1))
+        .expect("claim")
+        .expect("the lease the outage left is claimable at once");
+    assert_eq!((again.command_id, again.attempt), (first.command_id, 2));
+    assert!(matches!(
+        store.finish(&first, &Outcome::Succeeded),
+        Err(StoreError::LeaseLost { .. })
+    ));
+    store.finish(&again, &Outcome::Succeeded).expect("finish");
+
+    // A session still alive (the pass failed on another connection) hands
+    // its lock to the new one every time.
+    for _ in 0..5 {
+        let before = bridge_lock_holders(&mut client, WORKER);
+        store.reconnect().expect("reconnect a live session");
+        let after = bridge_lock_holders(&mut client, WORKER);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_ne!(after, before);
+    }
+
+    // Taken by another process while the store was away: refused, and
+    // taken again once that owner lets it go.
+    let lost = bridge_lock_holders(&mut client, WORKER);
+    drop_session(&mut client, lost[0]);
+    let (taken, _) = other
+        .recover_worker(WORKER)
+        .expect("the worker is free while the store is away");
+    let refused = store
+        .reconnect()
+        .expect_err("another session owns the worker");
+    assert!(
+        matches!(&refused, StoreError::Rejected(why) if why.contains("still owned")),
+        "{refused}"
+    );
+    let holder = bridge_lock_holders(&mut client, WORKER);
+    assert_eq!(holder.len(), 1);
+    // Refused again: the store's session, which never took the worker,
+    // lets nothing go, and the owner's registration stays.
+    let refused = store.reconnect().expect_err("still the other's");
+    assert!(
+        matches!(&refused, StoreError::Rejected(why) if why.contains("still owned")),
+        "{refused}"
+    );
+    assert_eq!(bridge_lock_holders(&mut client, WORKER), holder);
+    let registered: i64 = client
+        .query_one(
+            "select count(*) from spawn_bridge_shards where worker = $1",
+            &[&WORKER],
+        )
+        .expect("the registrations")
+        .get(0);
+    assert_eq!(registered, 1, "the owner's registration stays");
+    drop(taken);
+    store.reconnect().expect("the worker is free again");
+    assert!(matches!(
+        other.recover_worker(WORKER),
+        Err(StoreError::Rejected(_))
+    ));
+    drop(owned);
+    assert!(bridge_lock_holders(&mut client, WORKER).is_empty());
+    other
+        .recover_worker(WORKER)
+        .expect("the store let the worker go");
+}

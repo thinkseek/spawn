@@ -56,6 +56,12 @@ pub fn is_unreachable(error: &str) -> bool {
     error.contains(UNREACHABLE)
 }
 
+/// Records a reader of the whole log asks for in one
+/// [`EventLog::read_global`]. A replay of a long log costs a round trip per
+/// batch to a database a network away, so a batch is large; a reader that is
+/// caught up reads the few records since its last batch whatever this is.
+pub const READ_BATCH: usize = 5_000;
+
 /// Append-only event log with per-session and global order.
 pub trait EventLog: Send + Sync {
     /// Append one event. A repeated `(session, source, source_event_id)`

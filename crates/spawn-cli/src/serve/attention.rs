@@ -170,6 +170,7 @@ pub(super) fn attention() -> Result<Value, String> {
         &crate::config::spawn_program(),
         // It submits nothing: no charter input to plan.
         None,
+        dispatch::digest::MainNotices::Unread,
     )?;
     let mut warnings = reading.lines;
     let tags: Vec<String> = reading.plan.told.iter().map(Escalation::tag).collect();
@@ -275,6 +276,7 @@ pub(crate) fn supervisor_dispatch(store: &spawn_postgres::PostgresStore) -> Resu
         crate::config::supervised(),
         &crate::config::spawn_program(),
         None,
+        dispatch::digest::MainNotices::Unread,
     )?;
     let supervisor = reading
         .rows
