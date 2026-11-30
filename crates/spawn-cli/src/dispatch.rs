@@ -891,12 +891,9 @@ static ORDER_LOGGED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(
 /// once a pass ([`read_plan`]): the gate's room, host faults and base
 /// disagreements, red and green mains, sources away, overruns, objective
 /// yields, closes and orders, expired holds and drains, the recovery's
-/// final model records, and main's external moves (the `notices` the pass
-/// read already, or read now).
-fn record_items(
-    store: &PostgresStore,
-    notices: digest::MainNotices,
-) -> Result<Vec<Escalation>, String> {
+/// final model records, and main's external moves (the main-movement alert
+/// rows only, [`digest::MAIN_NOTICE_KINDS`]).
+fn record_items(store: &PostgresStore) -> Result<Vec<Escalation>, String> {
     let mut host = Vec::new();
     host.extend(crate::disk::gate_room_escalations(&records(
         store.gate_room_escalations(),
@@ -946,7 +943,7 @@ fn record_items(
         store.model_finals(),
         "final model records",
     )?));
-    match notices.rows(store) {
+    match store.alert_rows_of(&digest::MAIN_NOTICE_KINDS) {
         Ok(rows) => host.extend(digest::main_advanced_news(&rows)),
         Err(spawn_core::port::StoreError::Rejected(_)) => {}
         Err(error) => return Err(format!("alert rows: {error}")),
@@ -955,9 +952,7 @@ fn record_items(
 }
 
 /// One function for both, so the queue a person reads is the dispatcher's
-/// own. `notices`: the main-movement notices the pass read already, if it
-/// did ([`digest::sync_external_main`]).
-#[allow(clippy::too_many_arguments)]
+/// own.
 pub(crate) fn read_plan(
     store: &PostgresStore,
     loaded: (Vec<Facts>, Work),
@@ -966,13 +961,12 @@ pub(crate) fn read_plan(
     supervised: bool,
     spawn: &str,
     deployed: Option<&Charter>,
-    notices: digest::MainNotices,
 ) -> Result<Reading, String> {
     let (rows, work) = loaded;
     let mut lines = Vec::new();
     let now = now_ms();
     let mut host = disk(now);
-    host.extend(record_items(store, notices)?);
+    host.extend(record_items(store)?);
     // Every timer the records read here name: the times at which this step
     // would decide something new even though nothing is appended meanwhile.
     // A time already reached is no wait (the step acts on it now), so only
@@ -1205,7 +1199,7 @@ pub(crate) fn step(
     if cancel_stale_continue_nudges(store, &work, &rows, now_ms(), &mut lines) {
         (rows, work) = load(store, waits)?;
     }
-    let (watched_sources, notices) = digest::sync_external_main(store, "dispatch", &mut lines);
+    let watched_sources = digest::sync_external_main(store, "dispatch", &mut lines);
     // Each contracted task's new checkpoint extends its leases, or drifts
     // the task that holds them exclusively ([`crate::drift::checkpoints`]).
     // An extension's contract files are written again now, not a pass
@@ -1236,7 +1230,6 @@ pub(crate) fn step(
         supervised,
         spawn,
         Some(&Charter::deployed(spawn)),
-        notices,
     )?;
     lines.extend(read);
     if disk.below_floor() {

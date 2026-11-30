@@ -403,10 +403,13 @@ impl Observer {
         let agent = tracked.agent_id.clone();
         let seq = tracked.snapshot.evidence_seq;
 
+        // A context that could not be read ends the tick here, before any
+        // judgement: the session stays due, and is judged with its context
+        // at a later tick.
         let classified = match rules(&input) {
             RulesVerdict::Certain { state } => Self::certain(state, &input, seq),
             RulesVerdict::Ambiguous { ambiguity, guess } => {
-                self.ambiguous(tracked, session, input, ambiguity, guess, seq)
+                self.ambiguous(tracked, session, input, ambiguity, guess, seq)?
             }
         };
         let Classified {
@@ -478,7 +481,8 @@ impl Observer {
     /// An ambiguous case: attach the context and ask the model, unless it
     /// was already asked about exactly this evidence. Then its answer stands
     /// for the facts through `seq`, as it was given: same state, reason,
-    /// attention and evidence, with no new call.
+    /// attention and evidence, with no new call. A context the store could
+    /// not give is the error: the model is not asked without it.
     fn ambiguous(
         &self,
         tracked: &Tracked,
@@ -487,14 +491,14 @@ impl Observer {
         ambiguity: Ambiguity,
         guess: SemanticState,
         seq: SessionSeq,
-    ) -> Classified {
+    ) -> Result<Classified, StoreError> {
         input.ambiguity = Some(ambiguity);
         attach_context(
             &mut input,
             self.context.as_deref(),
             session,
             tracked.snapshot.transcript(),
-        );
+        )?;
         let fingerprint = fingerprint_of(&input, tracked.snapshot.progress_seq);
         if tracked.failures == 0 && tracked.asked.as_deref() == Some(fingerprint.as_str()) {
             let standing = tracked
@@ -506,12 +510,12 @@ impl Observer {
                 observation.based_on_seq = seq;
                 // No model was called for this one.
                 observation.latency_ms = None;
-                return Classified {
+                return Ok(Classified {
                     observation,
                     asked: tracked.asked.clone(),
                     answered: false,
                     failures: 0,
-                };
+                });
             }
         }
         let (mut observation, failed) = self.ask_model(&input, ambiguity, guess, seq);
@@ -521,20 +525,20 @@ impl Observer {
             observation.attention_reason = Some("human_question".to_string());
         }
         if failed {
-            Classified {
+            Ok(Classified {
                 observation,
                 asked: tracked.asked.clone(),
                 answered: false,
                 failures: tracked.failures.saturating_add(1),
-            }
+            })
         } else {
             observation.fingerprint = Some(fingerprint.clone());
-            Classified {
+            Ok(Classified {
                 observation,
                 asked: Some(fingerprint),
                 answered: true,
                 failures: 0,
-            }
+            })
         }
     }
 
@@ -649,8 +653,14 @@ pub struct Shown {
 /// Context the model judge needs and the log does not hold.
 pub trait ObservationContext: Send + Sync {
     /// The session's terminal tail and its latest task, read together: a
-    /// judged session costs the store one read, however far away it is.
-    fn shown(&self, session: &SessionId) -> Shown;
+    /// judged session costs the store one read, however far away it is. A
+    /// read that failed is an error, never an empty context: the judge
+    /// would be asked about a session it is not shown.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when the session's latest could not be read.
+    fn shown(&self, session: &SessionId) -> Result<Shown, StoreError>;
 
     /// The model's latest reply: the text it wrote since the last prompt,
     /// read from its transcript at `transcript` in `workspace`
@@ -670,24 +680,25 @@ pub trait ObservationContext: Send + Sync {
 
 /// Fill in what the context knows about `session`: the terminal tail and the
 /// task, truncated, and whether the session never ends. Without a context
-/// they stay empty.
+/// they stay empty; a context that could not be read is the error.
 fn attach_context(
     input: &mut JudgeInput,
     context: Option<&dyn ObservationContext>,
     session: &SessionId,
     transcript: Option<(&WorkspaceId, &str)>,
-) {
+) -> Result<(), StoreError> {
     let Some(context) = context else {
         input.perpetual = false;
-        return;
+        return Ok(());
     };
-    let shown = context.shown(session);
+    let shown = context.shown(session)?;
     input.screen_tail = shown
         .screen_tail
         .map(|text| tail_chars(text.trim_end(), SCREEN_CHARS));
     input.task = shown.task.map(|text| head_chars(&text, TASK_CHARS));
     input.reply = transcript.and_then(|(workspace, path)| context.reply(workspace, path));
     input.perpetual = context.perpetual(session);
+    Ok(())
 }
 
 /// The question for a person in the model's latest reply, without the tag:

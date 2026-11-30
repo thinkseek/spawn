@@ -1078,3 +1078,356 @@ fn a_reconnected_store_takes_its_worker_again_on_a_new_session() {
         .recover_worker(WORKER)
         .expect("the store let the worker go");
 }
+
+/// `client`'s server session.
+fn backend_pid(client: &mut Client) -> i32 {
+    client
+        .query_one("select pg_backend_pid()", &[])
+        .expect("the session")
+        .get(0)
+}
+
+/// `client`, ended by the server once it has been idle for 30 s, in a
+/// transaction or out of one: a session a case holds a lock or a
+/// transaction open on is let go even when the case stops short (a case
+/// waiting on its own session's lock, or a thread it waits for). An open
+/// transaction would also hold up other cases' concurrent index builds.
+fn held_open(mut client: Client) -> Client {
+    client
+        .batch_execute(
+            "set idle_in_transaction_session_timeout to '30s';
+             set idle_session_timeout to '30s'",
+        )
+        .expect("the idle limits");
+    client
+}
+
+/// The session of `schema`'s stores (each carries the schema's name as
+/// its `application_name`) that waits behind `barrier`'s locks, once one
+/// does. Only the case's own: elsewhere in the database another case's
+/// session may wait on the barrier too (a concurrent index build waits
+/// for older transactions).
+fn waiting_behind(client: &mut Client, schema: &str, barrier: i32) -> i32 {
+    for _ in 0..1000 {
+        let waiting: Vec<(i32, String)> = client
+            .query(
+                "select pid, coalesce(wait_event, '') || ': ' || left(query, 80)
+                   from pg_stat_activity
+                  where application_name = $1 and $2 = any(pg_blocking_pids(pid))",
+                &[&schema, &barrier],
+            )
+            .expect("the sessions waiting")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        match waiting.as_slice() {
+            [] => std::thread::sleep(std::time::Duration::from_millis(10)),
+            [(pid, _)] => return *pid,
+            more => panic!("more than one session waits behind {barrier}: {more:?}"),
+        }
+    }
+    panic!("nothing waited behind session {barrier}");
+}
+
+/// A catch-up the database cuts mid-read reads on, after a reconnect, from
+/// the last record it read, and reads what a fresh replay reads in the same
+/// order, also when a transaction that began first commits last (PR #356
+/// review, round 2: the reviewer's cut-read probe). A reader's place is a
+/// log position, never its session's.
+#[test]
+fn a_catch_up_cut_mid_read_reads_on_as_a_fresh_replay_reads() {
+    use spawn_core::event::{EventKind, GlobalPosition, NewEvent, Source};
+    use spawn_core::id::{AgentId, SessionId};
+    use spawn_core::port::{EventLog, StoreError};
+
+    let (reader, schema) = store("cut_read");
+    let writer = schema.store();
+    let mut client = admin(&schema);
+    let event = |key: &str| NewEvent {
+        agent_id: AgentId::new(format!("agent_{key}")).expect("agent"),
+        session_id: SessionId::new(format!("session_{key}")).expect("session"),
+        execution_id: None,
+        source: Source::Observer,
+        source_event_id: Some(key.to_owned()),
+        kind: EventKind::MessageReceived,
+    };
+    let read = |after: GlobalPosition, limit: usize| -> Vec<GlobalPosition> {
+        reader
+            .read_global(after, limit)
+            .expect("read")
+            .iter()
+            .map(|record| record.position)
+            .collect()
+    };
+    let seed = writer
+        .append(event("seed"))
+        .expect("append")
+        .record
+        .position;
+    assert_eq!(read(GlobalPosition(0), 1), [seed]);
+
+    // The next read waits behind a lock, and the database ends its session.
+    let mut barrier = held_open(admin(&schema));
+    let barrier_pid = backend_pid(&mut barrier);
+    barrier
+        .batch_execute("begin; lock table spawn_events in access exclusive mode")
+        .expect("hold the log");
+    std::thread::scope(|scope| {
+        let cut = scope.spawn(|| reader.read_global(seed, 1));
+        let waiting = waiting_behind(&mut client, schema.name(), barrier_pid);
+        drop_session(&mut client, waiting);
+        let outcome = cut.join().expect("the read");
+        assert!(
+            matches!(outcome, Err(StoreError::Unreachable(_))),
+            "{outcome:?}"
+        );
+    });
+    barrier.batch_execute("rollback").expect("let the log go");
+    // The loop's next pass reconnects first.
+    reader.reconnect().expect("reconnect");
+
+    // A transaction that began first appends last, and commits after one
+    // that began later. Nothing waits on it here: a reconnect would (its
+    // schema entry waits for the append's shared hold on the schema).
+    let mut first = held_open(admin(&schema));
+    first.batch_execute("begin").expect("begin");
+    first
+        .query_one("select pg_current_xact_id()", &[])
+        .expect("an xid now");
+    let later = writer
+        .append(event("later_xid"))
+        .expect("append")
+        .record
+        .position;
+    let kind = serde_json::to_value(EventKind::MessageReceived).expect("the kind");
+    let earlier: i64 = first
+        .query_one(
+            "select out_id from spawn_append($1, $2, null, 'observer', $3, $4)",
+            &[
+                &"agent_earlier_xid",
+                &"session_earlier_xid",
+                &"earlier_xid",
+                &kind,
+            ],
+        )
+        .expect("append in the open transaction")
+        .get(0);
+    let earlier = GlobalPosition(earlier.unsigned_abs());
+    assert!(earlier > later, "{earlier:?} {later:?}");
+    assert!(
+        read(seed, 1).is_empty(),
+        "the later commit waits behind the open earlier transaction"
+    );
+    first.batch_execute("commit").expect("commit");
+    assert_eq!(read(seed, 1), [earlier]);
+    assert_eq!(read(earlier, 1), [later]);
+    assert!(read(later, 1).is_empty());
+    assert_eq!(read(GlobalPosition(0), 10), [seed, earlier, later]);
+}
+
+/// A reconnect the database cuts while it takes its worker back, after
+/// the shard's registration and before the worker's leases are made
+/// claimable (PR #356 review, round 2: the reviewer's probe), leaves a
+/// registration read as absent and a lease that runs out as any lost
+/// owner's: the next owner takes the worker and claims the command again.
+/// The store's later reconnects are refused while that owner holds the
+/// worker, its registration untouched; once that owner lets the worker go,
+/// the store takes it, and lets it go with its guard.
+#[test]
+fn a_reconnect_cut_while_taking_its_worker_leaves_it_to_the_next_owner() {
+    use spawn_core::id::Principal;
+    use spawn_core::port::{CommandQueue, StoreError};
+    use std::time::Duration;
+
+    const WORKER: &str = "cut-take";
+    let (store, schema) = store("cut_take");
+    let other = schema.store();
+    let mut client = admin(&schema);
+    let registered = |client: &mut Client| -> i64 {
+        client
+            .query_one(
+                "select count(*) from spawn_bridge_shards where worker = $1",
+                &[&WORKER],
+            )
+            .expect("the registrations")
+            .get(0)
+    };
+    let present = |store: &spawn_postgres::PostgresStore| {
+        store
+            .shard_coverage()
+            .expect("the coverage")
+            .expect("a registered cluster")
+            .present
+    };
+    store
+        .submit(
+            &Principal::new("spawn-dispatch").expect("principal"),
+            &storm_input_submission("agent_cut_take", "session_cut_take", "cut-take-0", "go on"),
+        )
+        .expect("submit");
+    let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+    let first = store
+        .claim(WORKER, Duration::from_mins(10))
+        .expect("claim")
+        .expect("a command");
+    assert_eq!(first.attempt, 1);
+
+    // The reconnect's new session waits to make the leases claimable, and
+    // the database ends it there.
+    let mut barrier = held_open(admin(&schema));
+    let barrier_pid = backend_pid(&mut barrier);
+    barrier
+        .batch_execute("begin; lock table spawn_commands in share mode")
+        .expect("hold the queue");
+    std::thread::scope(|scope| {
+        let cut = scope.spawn(|| store.reconnect());
+        let waiting = waiting_behind(&mut client, schema.name(), barrier_pid);
+        drop_session(&mut client, waiting);
+        let outcome = cut.join().expect("the reconnect");
+        assert!(
+            matches!(
+                &outcome,
+                Err(StoreError::Unreachable(why))
+                    if why.starts_with(&format!(
+                        "reconnect: Bridge worker {WORKER}: make its leases claimable: "
+                    ))
+            ),
+            "{outcome:?}"
+        );
+    });
+    barrier.batch_execute("rollback").expect("let the queue go");
+    assert_eq!(
+        registered(&mut client),
+        1,
+        "the cut session's registration stays"
+    );
+    assert!(
+        present(&other).is_empty(),
+        "read as absent: its lock is gone"
+    );
+    let live: bool = client
+        .query_one(
+            "select lease_until_ms > spawn_now_ms() from spawn_commands where id = $1",
+            &[&i64::try_from(first.command_id.0).expect("an id")],
+        )
+        .expect("the lease")
+        .get(0);
+    assert!(live, "the lease runs out as any lost owner's");
+
+    let (next, _) = other.recover_worker(WORKER).expect("the next owner");
+    let again = other
+        .claim(WORKER, Duration::from_mins(10))
+        .expect("claim")
+        .expect("claimable at once");
+    assert_eq!((again.command_id, again.attempt), (first.command_id, 2));
+    let holder = bridge_lock_holders(&mut client, WORKER);
+    for _ in 0..2 {
+        let refused = store
+            .reconnect()
+            .expect_err("the worker is the next owner's");
+        assert!(
+            matches!(&refused, StoreError::Rejected(why) if why.contains("still owned")),
+            "{refused}"
+        );
+        assert_eq!(bridge_lock_holders(&mut client, WORKER), holder);
+        assert_eq!(present(&other), [0], "the owner's registration stays");
+    }
+    drop(next);
+    assert_eq!(registered(&mut client), 0);
+    store.reconnect().expect("the worker is free again");
+    assert_eq!(present(&other), [0]);
+    drop(owned);
+    assert!(bridge_lock_holders(&mut client, WORKER).is_empty());
+    assert_eq!(registered(&mut client), 0);
+}
+
+/// A finish the database cuts inside its statement, after the command's
+/// update and at its event's insert, is undone whole (PR #356 review, round
+/// 2: the reviewer's probe): the command stays unfinished, with no finish
+/// record. After a reconnect the store claims it again and finishes it
+/// once.
+#[test]
+fn a_finish_cut_inside_its_statement_is_undone_whole_and_done_once_after_a_reconnect() {
+    use spawn_core::command::Outcome;
+    use spawn_core::id::Principal;
+    use spawn_core::port::{CommandQueue, StoreError};
+    use std::time::Duration;
+
+    const WORKER: &str = "cut-finish";
+    let (store, schema) = store("cut_finish");
+    let mut client = admin(&schema);
+    let gate = format!("{}:finish-gate", &*schema);
+    let finished = |client: &mut Client| -> (String, i64) {
+        let row = client
+            .query_one(
+                "select (select state from spawn_commands),
+                        (select count(*) from spawn_events where event_name = 'command.finished')",
+                &[],
+            )
+            .expect("the command");
+        (row.get(0), row.get(1))
+    };
+    store
+        .submit(
+            &Principal::new("spawn-dispatch").expect("principal"),
+            &storm_input_submission(
+                "agent_cut_finish",
+                "session_cut_finish",
+                "cut-finish-0",
+                "go on",
+            ),
+        )
+        .expect("submit");
+    let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+    let first = store
+        .claim(WORKER, Duration::from_mins(10))
+        .expect("claim")
+        .expect("a command");
+    let before = finished(&mut client);
+    assert_eq!(before.1, 0);
+
+    // The finish's event waits at its insert, behind a gate the barrier
+    // holds, and the database ends the store's session there.
+    client
+        .batch_execute(&format!(
+            "create function cut_finish_gate() returns trigger language plpgsql as $$
+             begin
+                 if new.kind ->> 'name' = 'command.finished' then
+                     perform pg_advisory_xact_lock(hashtext('{gate}')::bigint);
+                 end if;
+                 return new;
+             end $$;
+             create trigger cut_finish_gate after insert on spawn_events
+                for each row execute function cut_finish_gate()"
+        ))
+        .expect("the gate");
+    let mut barrier = held_open(admin(&schema));
+    let barrier_pid = backend_pid(&mut barrier);
+    barrier
+        .execute("select pg_advisory_lock(hashtext($1)::bigint)", &[&gate])
+        .expect("close the gate");
+    std::thread::scope(|scope| {
+        let cut = scope.spawn(|| store.finish(&first, &Outcome::Succeeded));
+        let waiting = waiting_behind(&mut client, schema.name(), barrier_pid);
+        drop_session(&mut client, waiting);
+        let outcome = cut.join().expect("the finish");
+        assert!(
+            matches!(outcome, Err(StoreError::Unreachable(_))),
+            "{outcome:?}"
+        );
+    });
+    barrier
+        .execute("select pg_advisory_unlock(hashtext($1)::bigint)", &[&gate])
+        .expect("open the gate");
+    assert_eq!(finished(&mut client), before, "undone whole");
+
+    store.reconnect().expect("reconnect");
+    let again = store
+        .claim(WORKER, Duration::from_mins(10))
+        .expect("claim")
+        .expect("claimable at once");
+    assert_eq!((again.command_id, again.attempt), (first.command_id, 2));
+    store.finish(&again, &Outcome::Succeeded).expect("finish");
+    assert_eq!(finished(&mut client), ("finished".to_owned(), 1));
+    drop(owned);
+}

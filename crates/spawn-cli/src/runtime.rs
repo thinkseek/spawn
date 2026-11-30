@@ -18,24 +18,24 @@ use crate::config::{
 };
 use crate::{context, sources, supervise};
 
-/// The Bridge and the Observer, and the database sessions they read and
+/// The Bridge and the Observer, and the database session they read and
 /// write through.
 pub(crate) struct Runtime {
     pub(crate) bridge: Bridge,
     pub(crate) observer: Observer,
-    /// Every store the two hold: the one the Bridge, the Observer's log, the
-    /// workspaces and the judge's watch share, and the Observer's context's.
-    stores: [Arc<spawn_postgres::PostgresStore>; 2],
+    /// The one store the two hold: the Bridge's log and queue, the
+    /// Observer's log and context, the workspaces and the judge's watch.
+    store: Arc<spawn_postgres::PostgresStore>,
 }
 
 impl Runtime {
     /// The Bridge and the Observer rebuilt from one replay of the log: the
     /// Observer folds each batch the Bridge's recovery reads, so a start
     /// reads the log once, not once each.
-    fn recovered(
+    pub(crate) fn recovered(
         mut bridge: Bridge,
         mut observer: Observer,
-        stores: [Arc<spawn_postgres::PostgresStore>; 2],
+        store: Arc<spawn_postgres::PostgresStore>,
     ) -> Result<Self, String> {
         observer
             .recover_from(|fold| bridge.recover_beside(fold))
@@ -43,20 +43,17 @@ impl Runtime {
         Ok(Self {
             bridge,
             observer,
-            stores,
+            store,
         })
     }
 
-    /// After a pass that could not reach the database: each store opens a
+    /// After a pass that could not reach the database: the store opens a
     /// new session in place of its old one, the Bridge's worker taken again
     /// on it ([`spawn_postgres::PostgresStore::reconnect`]). The Bridge and
     /// the Observer keep what they folded of the log, which is still the
     /// log: an outage costs no replay.
     pub(crate) fn reconnect(&self) -> Result<(), String> {
-        for store in &self.stores {
-            store.reconnect().map_err(|error| error.to_string())?;
-        }
-        Ok(())
+        self.store.reconnect().map_err(|error| error.to_string())
     }
 }
 
@@ -191,8 +188,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     .with_archive_mask(Arc::new(archive_mask))
     .with_start_workspace_hook(context_start_hook(&store, root_path)?);
 
-    let context_store = Arc::new(open_store()?);
-    let context = context::HostContext::new(Arc::clone(&context_store), terminals);
+    let context = context::HostContext::new(Arc::clone(&store), terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
     if let Some(judge) = judge(flags) {
         // Every call watched: its crossings between answering and failing
@@ -200,7 +196,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
         let watched = crate::judge_watch::WatchedJudge::new(judge, store.clone());
         observer = observer.with_judge(Arc::new(watched));
     }
-    Runtime::recovered(bridge, observer, [store, context_store])
+    Runtime::recovered(bridge, observer, store)
 }
 
 /// The Bridge's workspace hook: a contracted task's context is written
@@ -3124,8 +3120,8 @@ mod tests {
         panic!("session {pid} outlived its termination");
     }
 
-    /// After an outage the loop's runtime opens new sessions in place of
-    /// the ones the database dropped (`Runtime::reconnect`) and keeps what
+    /// After an outage the loop's runtime opens a new session in place of
+    /// the one the database dropped (`Runtime::reconnect`) and keeps what
     /// the Bridge and the Observer folded: no replay, only what was appended
     /// since is read, and the Bridge's worker is owned on the new session.
     #[test]
@@ -3172,8 +3168,7 @@ mod tests {
         );
         let observer = spawn_core::observe::Observer::new(shared);
         let mut runtime =
-            super::Runtime::recovered(bridge, observer, [store.clone(), Arc::new(schema.store())])
-                .expect("the start");
+            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
         assert!(log.take() >= 300, "the start replays the log once");
         let folded = (
             runtime.bridge.session_count(),
@@ -3181,7 +3176,7 @@ mod tests {
         );
         assert!(folded.1 >= 1, "{folded:?}");
 
-        // The database drops the Bridge's session: the pass fails.
+        // The database drops the runtime's session: the pass fails.
         let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
         client
             .batch_execute(&format!("set search_path to {}", schema.name()))
