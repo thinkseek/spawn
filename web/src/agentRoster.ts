@@ -23,13 +23,14 @@ export interface RosterAgent {
 }
 
 /** How a list's read stands: under way (nothing read yet), read, or failed
- * (why, in plain words, never the server's text, and when it was last read,
- * null when never: what that read gave is still shown, marked old). Only a
- * read list may say it is empty. */
+ * (why, in plain words, never the server's text; when it was last read,
+ * null when never; and whether what that read gave is still shown, marked
+ * old, or hidden, as after a refusal). Only a read list may say it is
+ * empty. */
 export type ReadState =
   | { kind: "reading" }
   | { kind: "read" }
-  | { kind: "failed"; why: string; lastReadAtMs: number | null };
+  | { kind: "failed"; why: string; lastReadAtMs: number | null; shown: boolean };
 
 /** The fleet poll (`/api/fleet`) as the list reads it: its agents (null
  * until read), its error, and when it last answered. */
@@ -70,6 +71,7 @@ export function fleetReadState(fleet: FleetRead, locale: Locale): ReadState {
     kind: "failed",
     why: tr(locale, "读不到服务器上的智能体记录", "Could not read the agents from the server"),
     lastReadAtMs: fleet.agents === null ? null : fleet.checkedAt,
+    shown: fleet.agents !== null,
   };
 }
 
@@ -87,7 +89,8 @@ export function terminalsReadState(discovery: AgentDiscoveryState, locale: Local
       return {
         kind: "failed",
         why: tr(locale, "无权查看这台主机的终端", "Not allowed to list this host's terminals"),
-        lastReadAtMs: null,
+        lastReadAtMs: discovery.lastReadAtMs,
+        shown: false,
       };
     case "error":
       return {
@@ -99,33 +102,28 @@ export function terminalsReadState(discovery: AgentDiscoveryState, locale: Local
               ? tr(locale, "这台主机的终端服务没有响应", "This host's terminal service is not answering")
               : tr(locale, "读不到这台主机的终端", "Could not list this host's terminals"),
         lastReadAtMs: discovery.lastReadAtMs,
+        shown: discovery.previous !== null,
       };
   }
 }
 
-/** What the terminal pane says while no terminal is picked, by how this
- * host's terminal list stands: still reading or with terminals, pick one;
- * read and empty, none here; failed, not known here. Either way an agent
- * of the list opens its details. */
-export function noTerminalPicked(
-  terminalsRead: ReadState,
-  hasTerminals: boolean,
-  locale: Locale,
-): { title: string; hint: string } {
-  const details = tr(
-    locale,
-    "点左侧的智能体打开它的详情；屏幕和输入只在运行它的主机上可用。",
-    "Open an agent on the left for its details; its screen and input are only on the host that runs it.",
-  );
-  if (terminalsRead.kind === "failed") {
-    return { title: tr(locale, "读不到这台主机的终端", "This host's terminals are unknown"), hint: details };
-  }
-  if (terminalsRead.kind === "read" && !hasTerminals) {
-    return { title: tr(locale, "这台主机上没有终端", "No terminals on this host"), hint: details };
+/** What the terminal pane says while no terminal is picked: pick one, when
+ * this host lists any; else open an agent's details. What the list knows of
+ * this host's terminals (none, unknown) it says once, itself. */
+export function noTerminalPicked(hasTerminals: boolean, locale: Locale): { title: string; hint: string } {
+  if (hasTerminals) {
+    return {
+      title: tr(locale, "选择一个终端", "Pick a terminal"),
+      hint: tr(locale, "从左侧列表选择终端，查看实时屏幕并向它发送指令。", "Pick a terminal on the left to watch its screen and send it messages."),
+    };
   }
   return {
-    title: tr(locale, "选择一个终端", "Pick a terminal"),
-    hint: tr(locale, "从左侧列表选择终端，查看实时屏幕并向它发送指令。", "Pick a terminal on the left to watch its screen and send it messages."),
+    title: tr(locale, "打开左侧智能体的详情", "Open an agent on the left for its details"),
+    hint: tr(
+      locale,
+      "它的屏幕只在运行它的主机上显示；在它的详情里可以给它发消息，它可达时会送到。",
+      "Its screen shows only on the host that runs it; its details take a message for it, delivered while it is reachable.",
+    ),
   };
 }
 
