@@ -16,6 +16,12 @@ spawn-effort-sample.timer
 spawn-effort-report.service
 spawn-effort-report.timer
 
+# A socket's listen address where the service's is not the unit's default
+# (a LAN host's SPAWN_SERVE_ADDRESS or SPAWN_NODE_GATEWAY_LISTEN): README.md,
+# "Socket activation, drain and reload".
+spawn-serve.socket.d/50-listen.conf
+spawn-node-gateway.socket.d/50-listen.conf
+
 # Control-plane precomputed feature-coverage snapshot overrides (ADR-006
 # Option B): managed exclusively by deploy/self-upgrade.sh --role control-plane
 # when a verified release stages both feature-coverage.json and registry.json.

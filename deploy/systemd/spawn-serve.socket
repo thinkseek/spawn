@@ -1,0 +1,18 @@
+[Unit]
+Description=Spawn: the UI and API's port (8787), held for spawn serve across its restarts
+# Installed and enabled by hand, once (deploy/systemd/README.md, "Socket
+# activation"): deploy/sync-units.sh never installs a new unit.
+
+[Socket]
+# Must be the address spawn serve is told (SPAWN_SERVE_ADDRESS, default
+# 127.0.0.1:8787): it refuses a socket on any other and exits 78. A LAN host
+# changes both, this one with a drop-in listed in deploy/systemd/host-local:
+#   [Socket]
+#   ListenStream=
+#   ListenStream=0.0.0.0:8787
+ListenStream=127.0.0.1:8787
+# Connections made while serve restarts wait here, none refused.
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

@@ -28,6 +28,13 @@ sha2.workspace = true
 base64.workspace = true
 # The key file's bytes and the seed are wiped once the key is built.
 zeroize.workspace = true
+# The reload file parsed as `spawn` parses it, sd_notify, and the accept
+# loop's bounded wait (spawn_host::systemd).
+spawn-host.workspace = true
+# SIGTERM drains and SIGHUP reloads the rate limits: the handlers set flags.
+signal-hook.workspace = true
+# The port from `spawn-node-gateway.socket`, so a restart refuses no node.
+listenfd.workspace = true
 
 [dev-dependencies]
 postgres.workspace = true

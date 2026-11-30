@@ -22,6 +22,7 @@ pub mod d6_bundle;
 pub mod d6_layer0;
 pub mod d6_workspace;
 pub mod engine_view;
+pub mod env_file;
 pub mod git_border;
 pub mod git_process;
 pub mod herdr_core;
@@ -35,6 +36,7 @@ pub mod root;
 #[cfg(any(test, feature = "testing"))]
 pub mod scratch;
 pub mod session_discovery;
+pub mod systemd;
 mod terminal_support;
 pub mod transcripts;
 pub mod tree_path;

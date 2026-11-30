@@ -242,11 +242,23 @@ is requested (PR #159; see [deploy/systemd/README.md](../deploy/systemd/README.m
    ```
    Runs preflight first, applies units, starts `spawn-core.service`, and waits up to
    `SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS` (default `15`, valid `1..=300`) for
-   `${XDG_RUNTIME_DIR}/spawn/core.sock` (`-S`). If `core.sock` is not ready in
-   time, it **aborts fail-closed without stopping any legacy unit**. Once ready,
-   it stops legacy `spawn-serve`, `spawn-node-gateway`, `spawn-jev-relay.path`,
-   and `spawn-jev-relay`, starts `spawn-node-{edge,gw,out}`, restarts
-   `spawn-loop` / `spawn-integrate`, and verifies all 4 Phase 2 units are active.
+   the core to answer `GET /ipc/v1/hello` on `${XDG_RUNTIME_DIR}/spawn/core.sock`
+   (`curl --unix-socket`; the socket file alone is no sign the core is up, as
+   `spawn-core.socket` makes it first). If the core does not answer in time, it
+   **aborts fail-closed without stopping any legacy unit**. Once it answers, it
+   stops legacy `spawn-serve` (with its `.socket`), `spawn-node-gateway`
+   (with its `.path` credential watcher and `.socket`) and `spawn-jev-relay`
+   (with its `.path`), each front in one call whatever state its units are
+   in (a unit never installed is left out), starts
+   `spawn-node-{edge,gw,out}` (and an installed `spawn-node-edge.path`),
+   restarts `spawn-loop` / `spawn-integrate`, and waits until each of the 4
+   Phase 2 fronts serves, not only is active (a front that does not keeps
+   `phase2-rollback.pending`, so the next legacy deploy rolls back;
+   `deploy/systemd/README.md`, "Socket activation"). A deploy does not change what starts at boot: disable
+   the outgoing legacy units that are installed (`spawn-serve.service`,
+   `spawn-node-gateway.service`, `spawn-node-gateway.path`,
+   `spawn-jev-relay.service`, `spawn-jev-relay.path`) and put away their
+   sockets (`deploy/systemd/README.md`, "Socket activation").
 3. **Post-cutover verification**:
    `systemctl --user status spawn-core spawn-node-edge spawn-node-gw spawn-node-out`,
    `curl -fsS --unix-socket "${XDG_RUNTIME_DIR}/spawn/core.sock" http://localhost/ipc/v1/hello`,
@@ -256,12 +268,23 @@ is requested (PR #159; see [deploy/systemd/README.md](../deploy/systemd/README.m
    SPAWN_DEPLOY_EDGE_MODE=legacy bash deploy/deploy.sh <verdict-file>   # or --main
    ```
    When `legacy` runs (or `SPAWN_DEPLOY_EDGE_MODE` is omitted), `deploy.sh`
-   stops active Phase 2 units **before** restarting legacy `spawn-loop`,
-   `spawn-integrate`, `spawn-serve`, `spawn-node-gateway`, and `spawn-jev-relay`
-   (preventing `:8787` / `:18096` port conflicts). For an immediate manual
-   unit rollback without rebuilding:
+   stops running Phase 2 units (`spawn-node-edge.service` with
+   `spawn-node-edge.path`, and `spawn-core.service` with `spawn-core.socket`,
+   each in one call) **before** restarting legacy `spawn-loop`,
+   `spawn-integrate`, `spawn-serve`, `spawn-node-gateway` (and its `.path`),
+   and `spawn-jev-relay` (preventing `:8787` / `:18096` port conflicts),
+   each waited for until it serves; a rollback that fails keeps
+   `phase2-rollback.pending`, and the next legacy deploy finishes it. Then
+   disable the Phase 2 units that are installed (`spawn-node-edge.service`,
+   `spawn-node-edge.path`, `spawn-node-gw.service`, `spawn-node-out.service`,
+   `spawn-core.service`) and put away `spawn-core.socket`, so a reboot does
+   not start them (`deploy/systemd/README.md`, "Socket activation"). For an
+   immediate manual unit rollback without rebuilding:
    ```sh
    systemctl --user stop spawn-node-edge spawn-node-gw spawn-node-out spawn-core
+   # With spawn-node-edge.path or spawn-core.socket installed, name each in
+   # that same call (... spawn-node-edge.path spawn-core.socket ...), or a
+   # Keep token write or a connection starts its service again.
    systemctl --user restart spawn-loop spawn-integrate spawn-serve spawn-node-gateway spawn-jev-relay.path spawn-jev-relay
    ```
 
@@ -445,7 +468,56 @@ zero-downtime protocol:
    (default `3`), it executes `current -> previous`, restarts only
    non-cleanly-stopped units using `--job-mode=ignore-requirements`, appends a
    redacted entry to `upgrade-audit.jsonl`, and sets `status = "rolled_back"`
-   to debounce against rollback loops.
+   to debounce against rollback loops. A rollback (the watchdog's, or
+   `self-upgrade.sh --rollback`) brings its units back one at a time: where a
+   unit's socket unit (`spawn-serve.socket`, `spawn-node-gateway.socket`,
+   `spawn-core.socket`) is installed and unmasked and it, or
+   `spawn-node-gateway.path`, is not inactive, the watcher, the socket and the
+   unit stop in one call before the restart, so a release older than socket
+   activation can bind its port itself; both stay stopped. A failed stop or
+   restart fails the rollback there, every unit before it already back, and
+   so does a socket or watcher whose `LoadState` cannot be read, before the
+   unit restarts. Each unit stopped this way is named in
+   `$SPAWN_RSI_DIR/rollback-stopped-units` with the run's role and its full
+   `.service` name: `stopping` just before its stop, `stopped` once it is
+   stopped, and `restarted` once a rollback or an upgrade restarts it, until
+   it is verified healthy:
+   - a `stopped` unit is still down from the rollback's own stop: a retry
+     or the next upgrade of that role restarts it, though it is inactive,
+     dead and successful as an owner's stop leaves it. A stop call that
+     fails records `stopped` only when the unit ran before the call and,
+     read again after it, no longer runs: its stop took effect though the
+     call failed (another unit named in it did not stop). A unit that did
+     not run before the call (crashed, say), or still runs after it, gets
+     back the line it had before (none, `restarted` or `stopped`), so an
+     owner's clean stop afterwards is respected. A `stopped` unit a later
+     run finds running (its owner started it) is recorded `restarted`;
+   - a `stopping` unit's stop has an unknown outcome: the run was killed
+     during it, or the stop call failed and the unit's `ActiveState` could
+     not be read before or after it. Down from that stop while it does not
+     run (systemd finishes a stop job its client abandoned), and brought
+     back; running, that stop never took effect, and its line is dropped;
+   - a `restarted` unit is an ordinary unit again: active, it is selected
+     as any other; crashed (failed, or any result but success), it is
+     brought back; stopped cleanly since (inactive, dead, success), that is
+     its owner's stop: no run restarts it, and its line is dropped.
+
+   Two cases cannot be told apart, and the unit is brought back: a run
+   killed after writing `stopping` but before systemd took the stop job,
+   and an owner who starts a `stopped` unit and stops it cleanly again,
+   both between two runs. Once a run sees the unit running, its line is
+   dropped (`stopping`) or becomes `restarted` (`stopped`), and no later
+   clean stop of it is overridden.
+
+   A run reads and changes only its own role's lines: a `worker-node` run
+   never restarts nor removes a unit a `control-plane` rollback recorded,
+   and the other way round. A rollback or upgrade removes only the units
+   it restarted and verified; one a `--units` run leaves out stays recorded
+   until a run of its role without `--units` brings it back. A cleanly
+   stopped unit's socket and watcher are left as they are. A plain restart of the
+   unit (`Wants=`), a credential written once the watcher runs again, or a
+   reboot starts the socket again: put it away as `deploy/systemd/README.md`
+   ("Socket activation") says, until a release that takes it is back.
 
 ### Expand-Contract forward and backward compatibility (`N-1 <-> N`)
 
