@@ -34,9 +34,11 @@
 //!   whole `-----BEGIN … PRIVATE KEY-----` to `-----END …-----` block; a
 //!   marker without its pair (cut off, scrolled away, in another read) with
 //!   the key's base64 rows beside it; and, anywhere, a row only a key
-//!   explains: 60 or more base64 characters of both cases. A row may sit
-//!   behind a terminal's gutter: spaces, `│ ┃ ║ |` and `⎿` around it, and
-//!   line numbers followed by `→`, `:` or one of those.
+//!   explains (60 or more base64 characters of both cases) with the key
+//!   rows beside it. A row may sit behind a terminal's gutter: spaces,
+//!   `│ ┃ ║ |` and `⎿` around it, and line numbers followed by `→`, `:`
+//!   or one of those. A terminal narrower than a key wraps its rows: a long
+//!   row and the shorter key row it wraps into are read as one.
 
 use std::borrow::Cow;
 
@@ -153,15 +155,22 @@ const KEY_ROW: usize = 8;
 const KEY_LAST_ROW: usize = 2;
 /// A row of both cases this long only a key explains, marker or not.
 const STRAY_KEY_ROW: usize = 60;
+/// A terminal narrower than a key's rows wraps each into lines of its width
+/// and a shorter rest, with or without newlines. A key row this long, without
+/// padding, continues onto a key row below it whose line is no longer, and on
+/// while its lines are as wide as the first: they are read as one row.
+const WRAPPED_ROW: usize = 16;
 
 /// PEM private keys, in one pass that copies `text` only from its first
-/// change. A `BEGIN` goes as one [`REDACTED`] to the first `END` after it. A
-/// marker without its pair goes with the key's rows beside it ([`key_row`]):
-/// full rows, and the key's last row, which may be short, touching the `END`
-/// or ending the rows after the `BEGIN`. Rows go whole, gutter and all. Each
-/// text is redacted on its own, so the middle of a key read in three parts
-/// has no marker: a row only a key explains ([`stray_rows`]) goes wherever it
-/// is.
+/// change. A `BEGIN` goes as one [`REDACTED`] to the first `END` after it,
+/// whatever its label. A marker without its pair goes with the key's rows
+/// beside it ([`Row`]): full rows, and the key's last row, which may be short,
+/// touching the `END` or ending the rows after the `BEGIN`. Rows go whole,
+/// gutter and all. Each text is redacted on its own, so the middle of a key
+/// read in three parts has no marker: a row only a key explains
+/// ([`stray_rows`]) goes wherever it is, and counts as a marker for the rows
+/// beside it. Unlike the node's rule, and failing closed: wrapped rows are
+/// read whole, base64 on a marker's own line goes, and VT and U+0085 are gutter.
 fn private_keys(text: &str) -> Cow<'_, str> {
     let mut out = String::new();
     let mut copied = 0;
@@ -182,8 +191,8 @@ fn private_keys(text: &str) -> Cow<'_, str> {
         ends_left &= !begins || end.is_some();
         let (from, to) = match (begins, end) {
             (true, Some((_, end, _))) => (start, end),
-            (true, None) => (start, stop + rows_below(&text[stop..])),
-            (false, _) => (start - rows_above(&text[at..start]), stop),
+            (true, None) => (start, rows_below(text, stop, text.len())),
+            (false, _) => (rows_above(text, at, start), stop),
         };
         stray_rows(text, at, from, &mut cut);
         cut(from, to);
@@ -231,68 +240,191 @@ fn pem_marker(text: &str, from: usize, words: &[&str]) -> Option<(usize, usize, 
     None
 }
 
-/// What a `BEGIN` without an `END` takes after its dashes: the rest of its
-/// line, then full rows and a last row that may be short, each with the
-/// newline before it.
-fn rows_below(below: &str) -> usize {
-    let mut rows = below.split('\n');
-    let mut taken = rows.next().map_or(0, str::len);
-    for row in rows {
-        let length = key_row(row).map_or(0, str::len);
-        if length >= KEY_LAST_ROW {
-            taken += 1 + row.len();
+/// Where the key rows below `from` stop, within `text[..limit]`: the rest of
+/// `from`'s line, then full rows and a last row that may be short.
+fn rows_below(text: &str, from: usize, limit: usize) -> usize {
+    let mut stop = text[from..limit]
+        .find('\n')
+        .map_or(limit, |found| from + found);
+    while stop < limit {
+        let row = Row::down(text, stop + 1, limit);
+        if row.length < KEY_LAST_ROW {
+            break;
         }
-        if length < KEY_ROW {
+        stop = row.stop;
+        if row.length < KEY_ROW {
             break;
         }
     }
-    taken
+    stop
 }
 
-/// What an `END` without its `BEGIN` takes before its dashes, in `above` (the
-/// text since the last cut): the row touching it, which may be short, and the
-/// full rows above, each with the newline after it, and the `END` line's
-/// gutter. Nothing when no key row is there.
-fn rows_above(above: &str) -> usize {
-    let Some(newline) = above.rfind('\n') else {
-        return 0;
+/// Where the key rows above `to` start, within `text[limit..]` (the text
+/// since the last cut): full rows, and the two rows nearest `to`'s line, which
+/// may be short (a key's last row, and the rest of the row above it that a
+/// narrow terminal wrapped and a read cut off), with `to`'s line from its
+/// start (an `END` line's gutter); `to` itself when no key row is there. A row
+/// only a key explains counts as a marker: the row above it may be short too.
+fn rows_above(text: &str, limit: usize, to: usize) -> usize {
+    let Some(found) = text[limit..to].rfind('\n') else {
+        return to;
     };
-    let mut taken = 0;
-    for (index, row) in above[..newline].rsplit('\n').enumerate() {
-        let length = key_row(row).map_or(0, str::len);
-        if length < KEY_ROW && (index > 0 || length < KEY_LAST_ROW) {
+    let (mut start, mut stop, mut least) = (to, limit + found, KEY_LAST_ROW);
+    loop {
+        let row = Row::up(text, limit, stop);
+        if row.length < least {
             break;
         }
-        taken += row.len() + 1;
+        least = if start == to || row.stray() {
+            KEY_LAST_ROW
+        } else {
+            KEY_ROW
+        };
+        start = row.start;
+        if row.start == limit {
+            break;
+        }
+        stop = row.start - 1;
     }
-    if taken == 0 {
-        0
-    } else {
-        above.len() - newline - 1 + taken
+    start
+}
+
+/// Hands `cut` each row of `text[from..to]` that only a key explains
+/// ([`Row::stray`]), with the key rows beside it as beside a marker.
+fn stray_rows(text: &str, mut from: usize, to: usize, cut: &mut impl FnMut(usize, usize)) {
+    let mut at = from;
+    while at < to {
+        let line = text[at..to].find('\n').map_or(to, |found| at + found);
+        // A shorter line neither wraps nor is long enough alone.
+        if line - at < WRAPPED_ROW {
+            at = line + 1;
+            continue;
+        }
+        let row = Row::down(text, at, to);
+        if row.stray() {
+            let start = rows_above(text, from, row.start);
+            from = rows_below(text, row.stop, to);
+            cut(start, from);
+            at = from + 1;
+        } else {
+            at = row.stop + 1;
+        }
     }
 }
 
-/// Hands `cut` each row of `text[from..to]` that only a key explains: one
-/// base64 token of [`STRAY_KEY_ROW`] characters or more, with both cases. No
-/// hex digest has both, and a base64 SHA-256 is 44 characters.
-fn stray_rows(text: &str, from: usize, to: usize, cut: &mut impl FnMut(usize, usize)) {
-    let mut start = from;
-    for row in text[from..to].split('\n') {
-        let stray = row.len() >= STRAY_KEY_ROW
-            && key_row(row).is_some_and(|token| {
-                token.len() >= STRAY_KEY_ROW
-                    && token.bytes().any(|byte| byte.is_ascii_uppercase())
-                    && token.bytes().any(|byte| byte.is_ascii_lowercase())
-            });
-        if stray {
-            cut(start, start + row.len());
+/// One of a key's rows as read: a line, and the lines it wraps into joined
+/// ([`WRAPPED_ROW`]), with a box's right border a terminal wrapped onto a line
+/// of its own ([`border`]). Its span in the text, its base64 characters (none
+/// for a line of other text), and whether they hold upper and lower case.
+struct Row {
+    start: usize,
+    stop: usize,
+    length: usize,
+    cases: (bool, bool),
+}
+
+impl Row {
+    /// The row whose first line starts at `start`, within `text[..limit]`.
+    fn down(text: &str, start: usize, limit: usize) -> Self {
+        let line_stop = |at: usize| text[at..limit].find('\n').map_or(limit, |found| at + found);
+        let mut row = Self::new(start, line_stop(start));
+        let mut line = &text[start..row.stop];
+        let width = line.chars().count();
+        let mut token = key_row(line);
+        while let Some(part) = token {
+            row.add(part);
+            // Only a line as wide as the first, the terminal's, goes on.
+            if row.stop == limit || line.chars().count() != width {
+                break;
+            }
+            let next_stop = line_stop(row.stop + 1);
+            let next = &text[row.stop + 1..next_stop];
+            token = key_row(next).filter(|_| wraps(line, part, next));
+            if token.is_some() || border(next) {
+                (line, row.stop) = (next, next_stop);
+            }
         }
-        start += row.len() + 1;
+        row
     }
+
+    /// The row whose last line stops at `stop`, within `text[limit..]`.
+    fn up(text: &str, limit: usize, stop: usize) -> Self {
+        let line_start = |at: usize| {
+            text[limit..at]
+                .rfind('\n')
+                .map_or(limit, |found| limit + found + 1)
+        };
+        let mut row = Self::new(line_start(stop), stop);
+        let mut line = &text[row.start..stop];
+        if border(line) && row.start > limit {
+            let above = line_start(row.start - 1);
+            (line, row.start) = (&text[above..row.start - 1], above);
+        }
+        let mut token = key_row(line);
+        // Above the row's last line, only lines as wide as the one below.
+        let mut last = true;
+        while let Some(part) = token {
+            row.add(part);
+            if row.start == limit {
+                break;
+            }
+            let above_start = line_start(row.start - 1);
+            let above = &text[above_start..row.start - 1];
+            token = key_row(above).filter(|upper| {
+                wraps(above, upper, line) && (last || above.chars().count() == line.chars().count())
+            });
+            if token.is_some() {
+                (line, row.start, last) = (above, above_start, false);
+            }
+        }
+        row
+    }
+
+    const fn new(start: usize, stop: usize) -> Self {
+        Self {
+            start,
+            stop,
+            length: 0,
+            cases: (false, false),
+        }
+    }
+
+    fn add(&mut self, part: &str) {
+        self.length += part.len();
+        self.cases.0 |= part.bytes().any(|byte| byte.is_ascii_uppercase());
+        self.cases.1 |= part.bytes().any(|byte| byte.is_ascii_lowercase());
+    }
+
+    /// Only a key explains it: [`STRAY_KEY_ROW`] base64 characters or more,
+    /// with both cases. No hex digest has both, and a base64 SHA-256 is 44
+    /// characters.
+    const fn stray(&self) -> bool {
+        self.length >= STRAY_KEY_ROW && self.cases.0 && self.cases.1
+    }
+}
+
+/// Whether `line`, holding the key row `token`, wraps onto `below`, a key
+/// row's line: `token` is long and has no padding (padding ends a key), and
+/// `below` is no longer than `line`, as a terminal's width holds both.
+fn wraps(line: &str, token: &str, below: &str) -> bool {
+    token.len() >= WRAPPED_ROW
+        && !token.ends_with('=')
+        && below.chars().count() <= line.chars().count()
+}
+
+/// Whether `line` holds nothing but a bar: the right border of a box wider
+/// than the terminal, wrapped onto a line of its own.
+fn border(line: &str) -> bool {
+    let mut chars = line.trim().chars();
+    chars
+        .next()
+        .is_some_and(|c| "\u{2502}\u{2503}\u{2551}|".contains(c))
+        && chars.next().is_none()
 }
 
 /// The base64 a row holds once its gutter is off: `A-Za-z0-9+/`, then at most
-/// two `=` (PEM pads the end only), or `None`. The gutter is what a terminal
+/// two `=` (PEM pads the end only, and a key a terminal wraps can leave its
+/// padding on a line alone), or `None`. The gutter is what a terminal
 /// draws around a file's rows, a closed set so other text behind it stays:
 /// spaces, a bar (`│`, `┃`, `║`, `|`) or `⎿` on either side, and a line number
 /// followed by `→`, `:` or one of those (`cat -n`, `less -N`, `bat`, `grep -n`,
@@ -311,7 +443,7 @@ fn key_row(row: &str) -> Option<&str> {
     let base64 = data
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte));
-    (base64 && !data.is_empty() && token.len() - data.len() <= 2).then_some(token)
+    (base64 && !token.is_empty() && token.len() - data.len() <= 2).then_some(token)
 }
 
 /// API keys by prefix, each with the least number of token bytes after the
@@ -737,6 +869,7 @@ mod tests {
     use super::{REDACTED, private_keys, redact, redact_event};
     use crate::event::EventKind;
     use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
 
     #[test]
     fn api_keys_go_by_their_prefix() {
@@ -1463,8 +1596,9 @@ mod tests {
             ("handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows".to_string(), true),
             (format!("│ {} │", "Rk9V".repeat(16)), true),
         ] {
-            // The row first, in the middle, and last with no newline after it.
-            for text in [format!("{row}\nafter"), format!("before\n{row}\nafter"), format!("before\n{row}")] {
+            // The row first, in the middle, and last with no newline after
+            // it, between lines that hold no key row.
+            for text in [format!("{row}\n$ ls"), format!("$ cat a\n{row}\n$ ls"), format!("$ cat a\n{row}")] {
                 let stored = if goes { text.replacen(&row, REDACTED, 1) } else { text.clone() };
                 assert_eq!(redact(&text), stored);
             }
@@ -1509,5 +1643,192 @@ mod tests {
             redact(&format!("{}\n    11→", lines[4..].join("\n"))),
             format!("{REDACTED}\n    11→")
         );
+    }
+
+    /// `lines` as a terminal `cols` wide shows them: each cut into lines of
+    /// `cols` characters, as it wraps a line too long for it. With each line,
+    /// the part it holds of the key row `rows[i]` shown on `lines[i]`, and `i`.
+    fn wrapped(
+        lines: &[String],
+        rows: &[Option<&str>],
+        cols: usize,
+    ) -> Vec<(String, String, usize)> {
+        let mut shown = Vec::new();
+        for (source, (line, row)) in lines.iter().zip(rows).enumerate() {
+            let chars: Vec<char> = line.chars().collect();
+            let key = row.map_or((0, 0), |row| {
+                let start = line[..line.find(row).expect("the row")].chars().count();
+                (start, start + row.len())
+            });
+            for (index, part) in chars.chunks(cols).enumerate() {
+                let (from, to) = (index * cols, index * cols + part.len());
+                let held = &chars[from.max(key.0).min(to)..to.min(key.1).max(from)];
+                shown.push((part.iter().collect(), held.iter().collect(), source));
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn a_key_wrapped_by_a_narrow_terminal_leaves_no_line_in_any_read() {
+        for cols in [58, 80] {
+            for (label, bytes, width) in KEYS {
+                let (begin, end) = markers(label);
+                let rows = fake_rows(bytes, width);
+                let mut lines = vec![&begin[..]];
+                lines.extend(rows.iter().map(String::as_str));
+                lines.push(&end);
+                let mut keys = vec![None];
+                keys.extend(rows.iter().map(|row| Some(row.as_str())));
+                keys.push(None);
+                for (name, gutter) in GUTTERS {
+                    let shown = wrapped(&screen(gutter, 98, &lines), &keys, cols);
+                    let text: Vec<&str> = shown.iter().map(|(line, ..)| line.as_str()).collect();
+                    let last = text.len() - 1;
+                    assert!(text[0].contains(&begin) && text[last].contains(&end));
+                    // Whole, BEGIN only, END only, no marker, and every cut
+                    // in two (each half, then the halves joined).
+                    let mut stored = vec![
+                        redact(&text.join("\n")),
+                        redact(&text[..last].join("\n")),
+                        redact(&text[1..].join("\n")),
+                        redact(&text[1..last].join("\n")),
+                    ];
+                    for cut in 1..text.len() {
+                        let head = redact(&text[..cut].join("\n"));
+                        let tail = redact(&text[cut..].join("\n"));
+                        stored.push(redact(&format!("{head}\n{tail}")));
+                        stored.extend([head, tail]);
+                    }
+                    // Each full row read alone, all its lines.
+                    for source in 1..rows.len() {
+                        let alone: Vec<&str> = shown
+                            .iter()
+                            .filter(|(.., from)| *from == source)
+                            .map(|(line, ..)| line.as_str())
+                            .collect();
+                        stored.push(redact(&alone.join("\n")));
+                    }
+                    for kept in &stored {
+                        let kept: HashSet<&str> = kept.split('\n').collect();
+                        for (line, held, _) in &shown {
+                            assert!(
+                                held.trim_end_matches('=').is_empty()
+                                    || !kept.contains(line.as_str()),
+                                "{label} behind {name} at {cols} columns: {line:?} in {kept:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_only_a_key_explains_go_before_between_and_after_marker_cuts() {
+        let r = REDACTED;
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let rows = fake_rows(97, 64);
+        let row = &rows[0];
+        let block = format!("{begin}\n{}\n{end}", rows.join("\n"));
+        for (text, stored) in [
+            (
+                format!("{row}\n$ cat key\n{block}\n$ ls\n{row}"),
+                format!("{r}\n$ cat key\n{r}\n$ ls\n{r}"),
+            ),
+            (
+                format!("{row}\n$ ls\n{row}\n$ ls\n{block}"),
+                format!("{r}\n$ ls\n{r}\n$ ls\n{r}"),
+            ),
+            // A row goes whole: its CR too, as gutter.
+            (format!("$ a\r\n{row}\r\n$ b"), format!("$ a\r\n{r}\n$ b")),
+            // A BEGIN at a text's end takes the rest of its line, here rows
+            // `echo $KEY` printed on it.
+            (
+                format!("$ echo $KEY\n{begin} {}", rows[..2].join(" ")),
+                format!("$ echo $KEY\n{r}"),
+            ),
+            // A BEGIN goes to the first END after it, whatever its label, as
+            // in the node's rule.
+            (
+                format!(
+                    "{begin}\n{}\n-----END EC PRIVATE KEY-----\n$ ls",
+                    rows.join("\n")
+                ),
+                format!("{r}\n$ ls"),
+            ),
+        ] {
+            assert_eq!(redact(&text), stored);
+        }
+    }
+
+    #[test]
+    fn a_long_row_and_the_shorter_key_row_it_wraps_into_are_one_row() {
+        let r = REDACTED;
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let row59 = format!("{}Ab1", "Ab+/".repeat(14));
+        let row64 = "Ab+/".repeat(16);
+        let boxed = format!("\u{2502} {row64}\n \u{2502}");
+        let (row30, row40) = ("Ab+/".repeat(7) + "Ab", "Ab+/".repeat(10));
+        let (row20, row25) = ("Ab+/".repeat(5), "Ab+/".repeat(6) + "A");
+        let upper = "A".repeat(70);
+        let hex = "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+        for (text, stored) in [
+            // 59 characters alone stay; with the rest of a 64-character row
+            // below, as a terminal 59 columns wide wraps it, they go.
+            (format!("$ a\n{row59}\n$ b"), format!("$ a\n{row59}\n$ b")),
+            (
+                format!("$ a\n{row59}\nAb+/A\n$ b"),
+                format!("$ a\n{r}\n$ b"),
+            ),
+            // A line wraps only onto one no longer than itself, and goes on
+            // only as wide as the first: a list that narrows stays apart.
+            (
+                format!("$ a\n{row25}\n{row20}\n{row20}\n$ b"),
+                format!("$ a\n{row25}\n{row20}\n{row20}\n$ b"),
+            ),
+            (
+                format!("$ a\n{row20}\n{row20}\n{row20}\n$ b"),
+                format!("$ a\n{r}\n$ b"),
+            ),
+            (
+                format!("$ a\n{row40}\n{row30}\n$ b"),
+                format!("$ a\n{r}\n$ b"),
+            ),
+            (
+                format!("$ a\n{row30}\n{row40}\n$ b"),
+                format!("$ a\n{row30}\n{row40}\n$ b"),
+            ),
+            // Up from an END too, only a row's last line may be narrower than
+            // its first: 40, 30 and 20 are two rows, so the word above stays.
+            (
+                format!("$ a\nok\n{row40}\n{row30}\n{row20}\n{end}"),
+                format!("$ a\nok\n{r}"),
+            ),
+            // A box wider than the terminal wraps its right border onto a
+            // line alone, and the rows below it still go.
+            (
+                format!("$ a\n{begin}\n{boxed}\n{boxed}\n\u{2502} QQ==  \u{2502}"),
+                format!("$ a\n{r}"),
+            ),
+            // Padding ends a key, so a padded row wraps onto nothing.
+            (
+                format!("$ a\nn4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=\n{row30}\n$ b"),
+                format!("$ a\nn4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=\n{row30}\n$ b"),
+            ),
+            // A hex digest alone stays; with a lower-case key row under it,
+            // the two read as one row of both cases and go.
+            (format!("$ a\n{hex}\n$ b"), format!("$ a\n{hex}\n$ b")),
+            (format!("$ a\n{hex}\nok\n$ b"), format!("$ a\n{r}\n$ b")),
+            // A row only a key explains counts as a marker: the row touching
+            // it may be short, and full rows below it go.
+            (
+                format!("$ a\nab\n{row64}\n{upper}\n$ b"),
+                format!("$ a\n{r}\n$ b"),
+            ),
+            (format!("$ a\nab\n{row64}\n{end}"), format!("$ a\n{r}")),
+        ] {
+            assert_eq!(redact(&text), stored, "{text:?}");
+        }
     }
 }
