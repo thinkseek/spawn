@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use spawn_core::coord::{Canonical, ContextBundle, RECORD_CAP, Sha256, TaskContract, Text};
 
+use super::bundle::Folded;
 use super::cas::{ContextCas, digest_of};
 use super::decide::decision;
 use super::input::{ContractInput, read_capped};
@@ -100,12 +101,21 @@ fn bundle() -> ContextBundle {
     }
 }
 
+/// [`bundle`], folded with no facts.
+fn folded() -> Folded {
+    Folded {
+        bundle: bundle(),
+        facts: std::collections::BTreeMap::new(),
+        omitted_facts: 0,
+    }
+}
+
 #[test]
 fn a_contract_with_credential_shaped_text_keeps_nothing_in_the_store() {
     let scratch = Scratch::new("credential");
     let cas = ContextCas::new(scratch.raw());
     let leaky = contract("deploy with PGPASSWORD=s3cretvalue psql");
-    let refused = keep_checked(&cas, &leaky, &bundle(), None);
+    let refused = keep_checked(&cas, &leaky, &folded(), None);
     assert!(
         matches!(&refused, Err(refusal) if refusal_text(refusal).contains("credential")),
         "refused"
@@ -118,7 +128,7 @@ fn a_contract_with_credential_shaped_text_keeps_nothing_in_the_store() {
         assert!(!raw.has(&digest_of(&digest)), "{digest} was never kept");
     }
     let clean = contract("Shrink the start prompt");
-    let kept = keep_checked(&cas, &clean, &bundle(), None).unwrap_or_default();
+    let kept = keep_checked(&cas, &clean, &folded(), None).unwrap_or_default();
     assert_eq!(
         kept,
         [bundle().digest().expect("a digest")],

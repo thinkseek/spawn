@@ -49,7 +49,7 @@ const KEY_PREFIX: &str = "dispatch-charter-";
 
 /// Attempts at typing one charter that typed nothing, before it is
 /// escalated instead.
-const ATTEMPTS: usize = 3;
+pub(super) const ATTEMPTS: usize = 3;
 
 /// The records of the charter the supervisor's current native session
 /// holds, as `dispatch_facts` returns them (its `charter`).
@@ -67,6 +67,14 @@ pub(crate) struct Records {
     /// oldest first.
     #[serde(default)]
     pub(crate) inputs: Vec<Input>,
+    /// The latest compaction of the native session (`session.compacted`'s
+    /// event id), if any (crate::dispatch's `context_view`).
+    #[serde(default)]
+    pub(crate) compacted: Option<i64>,
+    /// The dispatcher's coordinator-view inputs into the session since that
+    /// start (`context <digest>` tags, the digest in `hash`), oldest first.
+    #[serde(default)]
+    pub(crate) contexts: Vec<Input>,
 }
 
 /// One charter input the dispatcher sent, with its outcome.
@@ -122,7 +130,7 @@ impl Records {
 
 /// The key a charter input's attempts share: its own, without
 /// `-retry-<n>`.
-fn series(key: &str) -> &str {
+pub(super) fn series(key: &str) -> &str {
     key.rsplit_once("-retry-")
         .filter(|(_, n)| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
         .map_or(key, |(series, _)| series)
@@ -430,6 +438,7 @@ mod tests {
                 start: Some(40),
                 given: given.map(|charter| charter.hash.clone()),
                 inputs,
+                ..Records::default()
             }),
             jobs: Vec::new(),
             recovered: None,

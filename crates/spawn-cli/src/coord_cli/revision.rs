@@ -7,13 +7,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use spawn_core::coord::{
-    BaseRef, Canonical, ContextBundle, ContextRef, Invariant, Sha256, Sibling, TaskContract, Text,
-};
+use spawn_core::coord::{BaseRef, Canonical, ContextRef, Invariant, Sha256, TaskContract, Text};
 use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
 use spawn_postgres::{PostgresStore, credential_free};
 
+use super::bundle::Folded;
 use super::cas::ContextCas;
 use super::input::{Binding, ContractInput, ProtectedBytes};
 use crate::Flags;
@@ -168,49 +167,43 @@ pub(super) fn stage(
     file: &ContractFile,
     plan: &Plan,
 ) -> Result<Staged, Refusal> {
-    let mission = plan.mission;
     let invariants = file.input.invariants(plan.protected.as_ref());
-    let inputs = store
-        .bundle_inputs(mission, task)?
-        .ok_or_else(|| format!("no mission {mission}"))?;
-    let bundle = ContextBundle {
-        mission,
-        through_event: inputs.through_event,
-        goal: Sha256::of(inputs.mission_text.as_bytes()),
-        invariants: invariants.clone(),
-        facts: BTreeSet::new(),
-        decisions: inputs.decisions.into_iter().collect(),
-        siblings: inputs
-            .siblings
-            .into_iter()
-            .map(|(task, lease)| Sibling { task, lease })
-            .collect(),
-    };
+    let folded = super::bundle::fold(store, plan.mission, task, invariants.clone())?;
+    if folded.omitted_facts > 0 {
+        eprintln!(
+            "context: mission {}'s bundle names {} fact(s); {} older one(s) left out (at most {})",
+            plan.mission,
+            folded.facts.len(),
+            folded.omitted_facts,
+            super::bundle::MAX_BUNDLE_FACTS
+        );
+    }
     let mut staged = Staged {
-        bundle: bundle.digest().map_err(|error| error.to_string())?,
-        through_event: inputs.through_event,
+        bundle: folded.bundle.digest().map_err(|error| error.to_string())?,
+        through_event: folded.bundle.through_event,
         invariants,
         kept: Vec::new(),
     };
     let provisional = staged.contract(file, plan, task.max(1), 1)?;
-    staged.kept = keep_checked(cas, &provisional, &bundle, plan.protected.as_ref())?;
+    staged.kept = keep_checked(cas, &provisional, &folded, plan.protected.as_ref())?;
     Ok(staged)
 }
 
 /// Refuse `contract` and the protected list when either holds
-/// credential-shaped text, before anything is kept; then keep `bundle` and
-/// the list in `cas`. Returns their digests.
+/// credential-shaped text, before anything is kept; then keep the bundle,
+/// the facts it names and the list in `cas`. Returns their digests, the
+/// bundle's first.
 pub(crate) fn keep_checked(
     cas: &ContextCas,
     contract: &TaskContract,
-    bundle: &ContextBundle,
+    folded: &Folded,
     protected: Option<&ProtectedBytes>,
 ) -> Result<Vec<Sha256>, Refusal> {
     credential_free("contract", contract)?;
     if let Some(list) = protected {
         credential_free("protected list", &String::from_utf8_lossy(&list.bytes))?;
     }
-    let mut kept = vec![cas.put(bundle)?];
+    let mut kept = super::bundle::keep(cas, folded)?;
     if let Some(list) = protected {
         kept.push(cas.put_bytes(&list.bytes)?);
     }

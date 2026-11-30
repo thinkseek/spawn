@@ -19,7 +19,9 @@
 //! ([`Canonical`]); leases and their algebra ([`leases_conflict`]); the
 //! records ([`TaskContract`], [`HandoffDraft`] and the sealed
 //! [`HandoffPacket`], [`DecisionRecord`], [`ContextBundle`],
-//! [`DriftRecord`]); and drift classification ([`classify()`]).
+//! [`DriftRecord`]); drift classification ([`classify()`]); the facts a
+//! mission's sealed handoffs established ([`fold_facts`], [`cited`]); and
+//! what a checkpoint does to its task's leases ([`extension`]).
 
 mod bundle;
 mod classify;
@@ -27,6 +29,8 @@ mod contract;
 mod digest;
 mod drift;
 mod error;
+mod extend;
+mod facts;
 mod handoff;
 mod lease;
 mod path;
@@ -42,6 +46,8 @@ pub use contract::{Acceptance, BaseRef, ContextRef, Invariant, TaskContract};
 pub use digest::Sha256;
 pub use drift::{DriftAction, DriftCause, DriftRecord, Replan};
 pub use error::CoordError;
+pub use extend::{Extension, extension};
+pub use facts::{cited, fact_digests, fold_facts};
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HandoffDraft,
     HandoffPacket, Outcome,

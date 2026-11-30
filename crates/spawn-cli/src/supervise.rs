@@ -46,7 +46,7 @@ use spawn_core::port::CommandQueue;
 use spawn_postgres::{LivenessFacts, PostgresStore};
 
 use crate::config::spawn_program;
-use crate::deliver::{REPORT, Work, resident_role, task_prompt};
+use crate::deliver::{REPORT, Work, resident_role, task_prompt_with};
 use crate::env_or;
 
 /// Agent of the supervisor.
@@ -60,6 +60,10 @@ pub(crate) const SUPERVISOR_PRINCIPAL: &str = "spawn_supervisor";
 
 /// Principal the liveness rule submits as.
 const REVIVER: &str = "spawn-liveness";
+
+/// What a resident's new native session is told of the one it replaces.
+const NEW_SESSION: &str = "\n\nYour previous native session could not be resumed, so this is a new \
+one; anything you learned before is in your workspace and its reports.";
 
 /// Failed resumes before the rule starts a new native session instead.
 const RESUME_ATTEMPTS: u32 = 3;
@@ -268,26 +272,32 @@ ephemeral workers should not exist.
     )
 }
 
-/// Summary of the log for a new native session. The recovery's handoff
-/// gives the supervisor this and its charter ([`crate::recover`]).
+/// Summary of the log for a new native session: the bounded coordinator
+/// view ([`crate::coord_view`], at most 12 KiB, the same bytes for the same
+/// records), never unbounded dumps. The recovery's handoff gives the
+/// supervisor this and its charter ([`crate::recover`]).
 pub(crate) fn handoff(store: &PostgresStore) -> String {
-    let fleet = store.fleet_json().map_or_else(
-        |error| format!("(fleet unavailable: {error})"),
-        |value| serde_json::to_string_pretty(&value).unwrap_or_default(),
-    );
-    let mine = store.commands_by(SUPERVISOR_PRINCIPAL, 15).map_or_else(
-        |error| format!("(history unavailable: {error})"),
-        |value| serde_json::to_string_pretty(&value).unwrap_or_default(),
-    );
-    let missions = store.mission_board(10).map_or_else(
-        |error| format!("(missions unavailable: {error})"),
-        |value| serde_json::to_string_pretty(&value).unwrap_or_default(),
-    );
-    format!(
-        "\n\nHANDOFF. Your previous native session could not be resumed, so this is a new one. \
-Rebuilt from storage:\n\nMissions and tasks:\n{missions}\n\nFleet now:\n{fleet}\n\n\
-Your last commands, newest first:\n{mine}\n\nStart with `mission list` and `fleet`, then continue.\n"
-    )
+    handoff_text(crate::coord_view::CoordinatorView::read(store))
+}
+
+/// The handoff's text around `view`, or what to run when it could not be
+/// read.
+pub(crate) fn handoff_text(view: Result<crate::coord_view::CoordinatorView, String>) -> String {
+    match view {
+        Ok(view) => format!(
+            "\n\nHANDOFF. Your previous native session could not be resumed, so this is a new \
+one. Rebuilt from the log as a bounded coordinator view ({}):\n\n{}\nAnything it leaves out \
+is one `spawn context show <digest>`, `spawn mission list` or `spawn fleet` away; continue from \
+here.\n",
+            view.tag(),
+            view.text
+        ),
+        Err(error) => format!(
+            "\n\nHANDOFF. Your previous native session could not be resumed, so this is a new \
+one. The coordinator view could not be read ({error}): start with `spawn mission list` and \
+`spawn fleet`, then continue.\n"
+        ),
+    }
 }
 
 /// One liveness step for one session: decide, and submit the revival.
@@ -346,6 +356,14 @@ fn revive(
                 ),
             )
         }
+    };
+    // A worker holding a contracted task is revived under its contract as
+    // it is now, opened with its binding unless its text has one already
+    // (crate::deliver::under_held_contract), as the recovery revives it.
+    let action = if session == SUPERVISOR_SESSION {
+        action
+    } else {
+        crate::deliver::under_held_contract(store, session, action)?
     };
     let submission = Submission {
         agent_id: AgentId::new(agent).map_err(|e| error(&e))?,
@@ -408,30 +426,38 @@ pub(crate) fn keep_residents(store: &PostgresStore) -> Result<(Vec<String>, Opti
                     .into_iter()
                     .find(|task| task.session_id == session && task.state == TaskState::Delivered)
             });
+            // A contracted task's stub takes the note inside its bound, so a
+            // restart never stacks a second binding past it.
             let prompt = task.map_or_else(
                 || {
                     let name = session.trim_start_matches("session_resident_");
                     format!(
-                        "{}\n\nWait for your next task.",
+                        "{}\n\nWait for your next task.{NEW_SESSION}",
                         resident_role(name, &charter)
                     )
                 },
-                |task| task_prompt(&task),
+                |task| task_prompt_with(&task, &[NEW_SESSION]),
             );
             // A resident's charter is the approved record, not Spawn's code:
             // no charter hash to record (docs/fleet-architecture.md §3).
-            (
-                format!(
-                    "{prompt}\n\nYour previous native session could not be resumed, so this is a \
-new one; anything you learned before is in your workspace and its reports."
-                ),
-                None,
-            )
+            (prompt, None)
         };
+        // A contracted task hands off through its contract's file, which
+        // the revival's header names; a brief-only one reports.
+        let contracted = store
+            .contracted_tasks_held(&session)
+            .map_err(|error| error.to_string())?
+            .len()
+            == 1;
         let resume = |facts: &LivenessFacts| {
+            let finish = if contracted {
+                "hand off as your contract says, never through the report file".to_string()
+            } else {
+                format!("write `{REPORT}` once, with everything done (draft anywhere else)")
+            };
             format!(
                 "Spawn restarted your engine (execution {} ended: {}). Continue your current \
-task; when it is finished, write `{REPORT}` once, with everything done (draft anywhere else).",
+task; when it is finished, {finish}.",
                 facts.execution_id.as_deref().unwrap_or("none"),
                 facts.cause.as_deref().unwrap_or("unknown")
             )

@@ -92,6 +92,10 @@ pub(crate) fn heading(why: Why) -> &'static str {
         Why::MainAdvanced => {
             "a mission source's main advanced outside spawn integrate (refresh your view of main)"
         }
+        Why::Drift => {
+            "main or a sibling moved under a task and conflicts with it (replan: write its next \
+             contract revision, or cancel it)"
+        }
     }
 }
 

@@ -385,6 +385,20 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine_version: Option<String>,
     },
+    /// The engine compacted the native session's context (Claude Code's
+    /// `compact_boundary` line): the session goes on, but what it held of
+    /// its earlier turns is now a summary. A coordinator that compacted is
+    /// re-grounded at its next idle prompt (crate spawn-cli's dispatcher),
+    /// the way a changed charter is typed in.
+    #[serde(rename = "session.compacted")]
+    SessionCompacted {
+        /// What started it (`auto` or `manual`), when the line says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        /// The context's tokens before it, when the line says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pre_tokens: Option<u64>,
+    },
     /// The session became a child of another session.
     #[serde(rename = "session.linked")]
     SessionLinked {
@@ -835,6 +849,7 @@ pub enum EventKind {
 /// Every active dotted wire name emitted by [`EventKind::name`].
 pub const ACTIVE_EVENT_NAMES: &[&str] = &[
     "session.native_started",
+    "session.compacted",
     "session.linked",
     "message.received",
     "message.typed",
@@ -876,6 +891,7 @@ impl EventKind {
     pub const fn wire_name(&self) -> &'static str {
         match self {
             Self::NativeSessionStarted { .. } => "session.native_started",
+            Self::SessionCompacted { .. } => "session.compacted",
             Self::SessionLinked { .. } => "session.linked",
             Self::MessageReceived => "message.received",
             Self::MessageTyped { .. } => "message.typed",
@@ -1085,6 +1101,10 @@ mod tests {
                 native_session_id: "native_1".to_string(),
                 transcript_path: None,
                 engine_version: None,
+            },
+            EventKind::SessionCompacted {
+                trigger: Some("auto".to_string()),
+                pre_tokens: Some(150_000),
             },
             EventKind::SessionLinked {
                 parent_session_id: SessionId::new("session_parent").expect("parent"),

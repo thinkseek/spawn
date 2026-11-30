@@ -94,12 +94,15 @@ fn outcome_line(outcome: &Outcome) -> String {
     }
 }
 
-/// The digest item of a report waiting for review. The report is the
-/// worker's text, not the dispatcher's: framed as a quote, so an
-/// instruction in it reads as the worker's. The review names the revision
-/// read here: one that arrives after the task moved on is refused, not
-/// applied to a newer report. A sealed handoff is cited by its outcome and
-/// digest, with its summary quoted.
+/// The digest item of a report waiting for review. The review names the
+/// revision read here: one that arrives after the task moved on is refused,
+/// not applied to a newer report. A sealed handoff is cited by its
+/// structured outcome and its digest, never quoted: its summary, facts and
+/// artifacts are one `spawn context show <digest>` away, and the digest is
+/// what the supervisor's coordinator view lists. A prose report (a
+/// brief-only task's, which still reports in prose) is the worker's text,
+/// not the dispatcher's: framed as a quote, so an instruction in it reads
+/// as the worker's.
 pub(crate) fn report_line(report: &ReportNote) -> String {
     let review = format!(
         "task #{id} revision {revision} ({}, mission #{}): `task accept --id {id} --revision \
@@ -115,10 +118,9 @@ pub(crate) fn report_line(report: &ReportNote) -> String {
             one_line(&report.report, 400)
         ),
         Body::Packet { digest, outcome } => format!(
-            "{review}; outcome {}; handoff {digest} (`spawn context show {digest}`); its summary, \
-             quoted: «{}»",
-            outcome_line(outcome),
-            one_line(&report.report, 400)
+            "{review}; outcome {}; handoff {digest} (`spawn context show {digest}` for its \
+             summary, facts and artifacts)",
+            outcome_line(outcome)
         ),
     }
 }
