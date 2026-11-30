@@ -2209,6 +2209,32 @@ fn the_ready_task_follows_the_acceptance_rule() {
     assert_eq!(gated.ready().map(|task| task.id), Some(2));
 }
 
+/// A contracted task whose report is not sealed under its latest contract
+/// (`unsealed`) is never judged, reported or accepted alike: the next one
+/// is.
+#[test]
+fn a_report_not_sealed_under_the_latest_contract_is_never_judged() {
+    let mut gated = mission(0, 0, 0);
+    gated.accept = "gate".to_string();
+    gated.tasks = serde_json::from_value(json!([
+        {"id": 1, "agent_id": "agent_a", "session_id": "session_a", "state": "reported",
+         "unsealed": true},
+        {"id": 2, "agent_id": "agent_b", "session_id": "session_b", "state": "accepted",
+         "unsealed": true},
+        {"id": 3, "agent_id": "agent_c", "session_id": "session_c", "state": "reported",
+         "unsealed": false},
+    ]))
+    .expect("tasks");
+    assert_eq!(gated.ready().map(|task| task.id), Some(3));
+    gated.tasks.pop();
+    assert_eq!(
+        gated.ready().map(|task| task.id),
+        None,
+        "only unsealed ones"
+    );
+    assert_eq!(gated.parked().count(), 0);
+}
+
 /// A task the load-sensitive bound parked is not the ready one: the next
 /// is (its mission goes on), and it is among the parked ones.
 #[test]

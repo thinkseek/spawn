@@ -67,8 +67,16 @@ impl PostgresStore {
     }
 }
 
+/// Refused when `record` holds credential-shaped text, the check every
+/// coordination writer makes (`unmasked`): a writer that keeps a
+/// record's bytes anywhere else (the context store) makes it first, so
+/// bytes the store would refuse are never kept.
+pub fn credential_free<R: Serialize>(what: &str, record: &R) -> Result<(), StoreError> {
+    unmasked(what, record).map(|_| ())
+}
+
 /// `record`'s canonical `spawn-context-v1` bytes, as the text SQL takes.
-fn canonical_text<R: Canonical>(what: &str, record: &R) -> Result<String, StoreError> {
+pub(crate) fn canonical_text<R: Canonical>(what: &str, record: &R) -> Result<String, StoreError> {
     unmasked(what, record)?;
     let bytes = record.encode().map_err(|error| refused(what, &error))?;
     String::from_utf8(bytes).map_err(|error| refused(what, &error))

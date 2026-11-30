@@ -1,0 +1,333 @@
+//! Coordination records read back on a real PostgreSQL
+//! (`SPAWN_TEST_DATABASE_URL`): a task's latest contract with the bundle its
+//! session held before it; any contract, decision or sealed handoff by its
+//! digest (the fallback of `spawn context show`); what a context bundle
+//! folds; and the delivery rows and mission news that carry a contract and
+//! a handoff to the dispatcher; and where a task's checkpoint stands
+//! against main, which its touched paths are measured from: the latest
+//! merge since the revision that named its contract's base, so a revision
+//! naming a new base is measured from it and one keeping the base keeps the
+//! merge.
+
+use serde_json::json;
+use spawn_core::coord::LeaseMode::Exclusive;
+use spawn_core::coord::{
+    Canonical, DecisionRecord, HandoffPacket, Sha256, Subject, Supersedes, TaskContract, Text,
+};
+use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
+use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
+use spawn_core::port::EventLog;
+use spawn_postgres::{ContextRecord, HeldContract, PostgresStore, TaskMerge};
+
+mod common;
+use common::coord::{PACKET, contract, lease};
+use common::{admin, store};
+
+const SOURCE: &str = "/tmp/spawn-coord-repo";
+
+fn mission(store: &PostgresStore) -> i64 {
+    store
+        .mission_add("reads", &json!(["/tmp/spawn-coord-repo"]), "human")
+        .expect("a mission")
+}
+
+/// A task of `mission` on a worker of its own (`worker`).
+fn task(store: &PostgresStore, mission: i64, worker: &str) -> i64 {
+    store
+        .task_assign(mission, "ephemeral", worker, worker, "default")
+        .expect("a task")
+}
+
+fn decision(about: Subject, said: &str) -> DecisionRecord {
+    DecisionRecord {
+        about,
+        text: Text::new(said).expect("a decision's text"),
+        supersedes: Supersedes::Nothing,
+    }
+}
+
+/// The golden packet, sealed for `task` under `held`, its latest contract.
+fn packet(task: i64, held: &TaskContract) -> HandoffPacket {
+    let mut packet = HandoffPacket::decode(PACKET).expect("the golden packet");
+    packet.task = task;
+    packet.contract = held.digest().expect("a digest");
+    packet
+}
+
+#[test]
+fn a_tasks_latest_contract_reads_back_with_the_bundle_held_before_it() {
+    let (store, _schema) = store("coord_reads_held");
+    let m = mission(&store);
+    let t = task(&store, m, "held");
+    assert_eq!(store.task_contract_held(t).expect("read"), None);
+    let first = contract(t, m, SOURCE, 1, &[lease("src/a/", Exclusive)]);
+    store.task_contract(&first).expect("revision 1");
+    assert_eq!(
+        store.task_contract_held(t).expect("read"),
+        Some(HeldContract {
+            revision: 1,
+            digest: first.digest().expect("a digest"),
+            contract: first.clone(),
+            prior_bundle: None,
+        })
+    );
+    let mut second = contract(t, m, SOURCE, 2, &[lease("src/b/", Exclusive)]);
+    second.context.bundle = Sha256::of(b"the bundle of revision 2");
+    store.task_contract(&second).expect("revision 2");
+    let held = store
+        .task_contract_held(t)
+        .expect("read")
+        .expect("a contract");
+    assert_eq!((held.revision, &held.contract), (2, &second));
+    assert_eq!(held.prior_bundle, Some(first.context.bundle));
+    held.check(t).expect("its recorded digest");
+    assert!(held.check(t + 1).is_err());
+}
+
+#[test]
+fn a_contract_a_decision_and_a_sealed_handoff_are_found_by_their_digest() {
+    let (store, _schema) = store("coord_reads_digest");
+    let m = mission(&store);
+    let t = task(&store, m, "digest");
+    let contracted = contract(t, m, SOURCE, 1, &[]);
+    store.task_contract(&contracted).expect("contracted");
+    let decided = decision(Subject::Mission { id: m }, "Keep the quote.");
+    store.decision_record(&decided).expect("decided");
+    store.task_delivered(t, 1).expect("delivered");
+    let sealed = packet(t, &contracted);
+    assert!(store.task_reported_handoff(&sealed).expect("sealed"));
+    for (digest, record) in [
+        (
+            contracted.digest().expect("a digest"),
+            ContextRecord::Contract(contracted),
+        ),
+        (
+            decided.digest().expect("a digest"),
+            ContextRecord::Decision(decided),
+        ),
+        (
+            sealed.digest().expect("a digest"),
+            ContextRecord::Handoff(sealed),
+        ),
+    ] {
+        let found = store.context_record(&digest).expect("read");
+        assert_eq!(found.as_ref(), Some(&record), "{digest}");
+        let bytes = record.encode().expect("canonical bytes");
+        assert_eq!(Sha256::of(&bytes), digest, "rebuilt byte for byte");
+    }
+    assert_eq!(
+        store.context_record(&Sha256::of(b"nothing")).expect("read"),
+        None
+    );
+}
+
+#[test]
+fn a_bundle_folds_the_decisions_in_force_and_the_other_tasks_leases() {
+    let (store, _schema) = store("coord_reads_bundle");
+    let m = mission(&store);
+    let [holder, asker, other] = ["holder", "asker", "other"].map(|w| task(&store, m, w));
+    store
+        .task_contract(&contract(
+            holder,
+            m,
+            SOURCE,
+            1,
+            &[lease("src/a/", Exclusive)],
+        ))
+        .expect("holder");
+    let fleet = decision(Subject::Fleet, "One host.");
+    let mission_wide = decision(Subject::Mission { id: m }, "No schema change.");
+    let for_asker = decision(Subject::Task { id: asker }, "Ask first.");
+    let for_other = decision(Subject::Task { id: other }, "Not yours.");
+    for decided in [&fleet, &mission_wide, &for_asker, &for_other] {
+        store.decision_record(decided).expect("decided");
+    }
+    let inputs = store
+        .bundle_inputs(m, asker)
+        .expect("read")
+        .expect("a mission");
+    assert_eq!(inputs.source.as_deref(), Some("/tmp/spawn-coord-repo"));
+    assert_eq!(inputs.mission_text, "reads");
+    assert!(inputs.through_event > 0);
+    let mut expected: Vec<Sha256> = [&fleet, &mission_wide, &for_asker]
+        .map(|decided| decided.digest().expect("a digest"))
+        .to_vec();
+    expected.sort();
+    assert_eq!(inputs.decisions, expected);
+    assert_eq!(inputs.siblings, [(holder, lease("src/a/", Exclusive))]);
+    let own = store
+        .bundle_inputs(m, holder)
+        .expect("read")
+        .expect("a mission");
+    assert!(own.siblings.is_empty(), "a task is no sibling of itself");
+    assert_eq!(store.bundle_inputs(m + 1000, asker).expect("read"), None);
+}
+
+#[test]
+fn delivery_rows_carry_the_contract_and_news_the_sealed_handoff() {
+    let (store, _schema) = store("coord_reads_rows");
+    let m = mission(&store);
+    let [contracted, plain] = ["rows", "plain"].map(|w| task(&store, m, w));
+    let recorded = contract(contracted, m, SOURCE, 1, &[]);
+    store.task_contract(&recorded).expect("contracted");
+    let rows = store.delivery_rows().expect("rows");
+    let row = |task: i64| {
+        rows.as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["id"].as_i64() == Some(task))
+            .expect("the row")
+            .clone()
+    };
+    let held: HeldContract =
+        serde_json::from_value(row(contracted)["contract"].clone()).expect("a held contract");
+    assert_eq!(held.contract, recorded);
+    held.check(contracted).expect("its digest");
+    assert!(row(plain)["contract"].is_null());
+    store.task_delivered(contracted, 1).expect("delivered");
+    store.task_delivered(plain, 2).expect("delivered");
+    let sealed = packet(contracted, &recorded);
+    assert!(store.task_reported_handoff(&sealed).expect("sealed"));
+    assert!(store.task_reported(plain, "prose").expect("prose"));
+    let news = store.mission_news().expect("news");
+    let report = |task: i64| {
+        news["reports"]
+            .as_array()
+            .expect("reports")
+            .iter()
+            .find(|report| report["id"].as_i64() == Some(task))
+            .expect("the report")
+            .clone()
+    };
+    let cited = report(contracted);
+    assert_eq!(
+        cited["handoff"]["digest"],
+        json!(sealed.digest().expect("a digest").to_string())
+    );
+    assert_eq!(
+        cited["handoff"]["outcome"],
+        serde_json::to_value(&sealed.outcome).expect("an outcome")
+    );
+    assert!(report(plain)["handoff"].is_null());
+}
+
+/// A checkpoint `commit` of `task`'s session, taken for `reason`.
+fn checkpoint(store: &PostgresStore, ids: &(String, String), commit: char, why: CheckpointReason) {
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new(ids.0.clone()).expect("an agent"),
+            session_id: SessionId::new(ids.1.clone()).expect("a session"),
+            execution_id: None,
+            source: Source::Bridge,
+            source_event_id: Some(format!("commit:{}", commit.to_string().repeat(40))),
+            kind: EventKind::ArtifactCommitted {
+                reason: why,
+                artifact: ArtifactRef {
+                    project: "missions".to_string(),
+                    branch: BranchName::new(ids.0.clone()).expect("a branch"),
+                    commit: CommitId::new(commit.to_string().repeat(40)).expect("a commit"),
+                },
+                files: Vec::new(),
+            },
+        })
+        .expect("a checkpoint");
+}
+
+#[test]
+fn a_checkpoint_is_measured_from_the_main_its_latest_merge_since_the_contract_took_in() {
+    let (store, schema) = store("coord_reads_merge");
+    let m = mission(&store);
+    let t = task(&store, m, "merge");
+    let row = admin(&schema)
+        .query_one(
+            "select agent_id, session_id from mission_tasks where id = $1",
+            &[&t],
+        )
+        .expect("the task");
+    let ids: (String, String) = (row.get(0), row.get(1));
+    let at = |commit: char| commit.to_string().repeat(40);
+    // A merge and a checkpoint before the task's contract are not its own.
+    checkpoint(&store, &ids, 'a', CheckpointReason::BaseMerged);
+    checkpoint(&store, &ids, 'b', CheckpointReason::TurnStopped);
+    store
+        .task_contract(&contract(t, m, SOURCE, 1, &[]))
+        .expect("contracted");
+    assert_eq!(
+        store.task_merge(t, &at('b')).expect("read"),
+        TaskMerge::Unmerged,
+        "an ordinary checkpoint never stands in for the contract's base"
+    );
+    checkpoint(&store, &ids, 'c', CheckpointReason::TurnStopped);
+    assert_eq!(
+        store.task_merge(t, &at('c')).expect("read"),
+        TaskMerge::Unmerged
+    );
+    checkpoint(&store, &ids, 'd', CheckpointReason::BaseMerged);
+    checkpoint(&store, &ids, 'e', CheckpointReason::TurnStopped);
+    assert_eq!(
+        store.task_merge(t, &at('e')).expect("read"),
+        TaskMerge::Merged(at('d')),
+        "the second turn is measured from the main the merge took in"
+    );
+    assert_eq!(
+        store.task_merge(t, &at('c')).expect("read"),
+        TaskMerge::Unmerged,
+        "a merge after the checkpoint does not count for it"
+    );
+    assert_eq!(
+        store.task_merge(t, &at('f')).expect("read"),
+        TaskMerge::UnknownCheckpoint,
+        "a checkpoint the session never took is refused, never guessed"
+    );
+}
+
+#[test]
+fn a_revision_naming_a_new_base_is_measured_from_it_and_one_keeping_it_from_the_merge() {
+    let (store, schema) = store("coord_reads_rebase");
+    let m = mission(&store);
+    let t = task(&store, m, "rebase");
+    let row = admin(&schema)
+        .query_one(
+            "select agent_id, session_id from mission_tasks where id = $1",
+            &[&t],
+        )
+        .expect("the task");
+    let ids: (String, String) = (row.get(0), row.get(1));
+    let at = |commit: char| commit.to_string().repeat(40);
+    let revision = |n: u32, goal: &str, base: Option<char>| {
+        let mut next = contract(t, m, SOURCE, n, &[]);
+        next.goal = Text::new(goal).expect("a goal");
+        if let Some(commit) = base {
+            next.base.commit = CommitId::new(at(commit)).expect("a commit");
+        }
+        store.task_contract(&next).expect("a revision");
+    };
+    revision(1, "first", None);
+    checkpoint(&store, &ids, 'a', CheckpointReason::BaseMerged);
+    checkpoint(&store, &ids, 'b', CheckpointReason::TurnStopped);
+    assert_eq!(
+        store.task_merge(t, &at('b')).expect("read"),
+        TaskMerge::Merged(at('a'))
+    );
+    revision(2, "the text only", None);
+    assert_eq!(
+        store.task_merge(t, &at('b')).expect("read"),
+        TaskMerge::Merged(at('a')),
+        "a revision keeping the base keeps the main the merge took in"
+    );
+    revision(3, "a new base", Some('f'));
+    checkpoint(&store, &ids, 'c', CheckpointReason::TurnStopped);
+    assert_eq!(
+        store.task_merge(t, &at('c')).expect("read"),
+        TaskMerge::Unmerged,
+        "a merge before the new base was named does not stand in for it"
+    );
+    checkpoint(&store, &ids, 'd', CheckpointReason::BaseMerged);
+    checkpoint(&store, &ids, 'e', CheckpointReason::TurnStopped);
+    revision(4, "the text again", Some('f'));
+    assert_eq!(
+        store.task_merge(t, &at('e')).expect("read"),
+        TaskMerge::Merged(at('d')),
+        "a merge after the new base counts, through a revision keeping it"
+    );
+}

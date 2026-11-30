@@ -1,27 +1,14 @@
 //! The texts a worker is given: a task's prompt, a resident's role, a
-//! revision, and the report contract.
+//! revision, a restart, and the report contract. A contracted task's
+//! prompt is a bounded stub that names its contract instead
+//! ([`super::stub`]), a restart's included.
+
+use spawn_postgres::HeldContract;
 
 use super::REPORT;
-use super::rows::TaskRow;
-
-/// The line every task's prompt carries about databases and credentials.
-/// The Bridge sets `SPAWN_TEST_DATABASE_URL` to the fleet's own test server
-/// (`SPAWN_FLEET_TEST_DATABASE_URL`); without one a worker went looking for
-/// a database in the loop's environment file (2026-11-08). Its second
-/// sentence says what to do instead of what the engines' settings refuse
-/// (`CREDENTIAL_DENY`): a deny rule carries no message of its own.
-pub(crate) const CREDENTIALS_LINE: &str = "Your test database is $SPAWN_TEST_DATABASE_URL; never \
-read any credential file, never put a URL on a command line, never print or echo it. A command \
-that prints the whole environment, lists processes with their arguments, reads a credential file \
-or holds a URL with its password is refused: the variable is already in your environment; name it \
-($SPAWN_TEST_DATABASE_URL), never expand or print it; find a process with `pgrep -f` (pids only) \
-or `ps -p <pid>`, in a command of its own.";
-
-/// The line every task's prompt carries about other processes: a resident
-/// killed a ccd's test run with `pkill -f 'cargo test'` (2026-11-08); the
-/// engines' settings deny killing by pattern too (`CREDENTIAL_DENY`).
-pub(crate) const PROCESSES_LINE: &str =
-    "Never kill a process you did not start; stop your own background jobs by their id.";
+pub(crate) use super::lines::{CREDENTIALS_LINE, PROCESSES_LINE, one_line};
+use super::rows::{Restart, TaskRow};
+use super::stub::{HANDOFF, stub};
 
 /// How every task asks to be reported on.
 pub(super) fn report_contract() -> String {
@@ -45,12 +32,60 @@ Tasks inside your charter arrive one at a time; keep what you learn about your d
     )
 }
 
-/// The full prompt that starts a task in a new or resumed session.
-pub(crate) fn task_prompt(task: &TaskRow) -> String {
-    let role = match (&task.resident, &task.charter) {
+/// Who the worker of `task` is, for a prompt that starts its session.
+fn role(task: &TaskRow) -> String {
+    match (&task.resident, &task.charter) {
         (Some(name), Some(charter)) => resident_role(name, charter),
         _ => "You are a Spawn worker started for one task. Work only on it.".to_string(),
+    }
+}
+
+/// How a contracted task's text reaches its worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The first prompt of a new session.
+    Start,
+    /// The prompt of a resumed session.
+    Resume,
+    /// Typed into a live worker.
+    Typed,
+}
+
+/// The text that delivers the contracted `task` under `held` by
+/// `delivery`, within the stub's bound ([`stub`]): who the worker is (or
+/// what is typed), a revision's review, and `notes` (what a fork or a
+/// merge of main did) after it.
+pub(crate) fn contracted(
+    task: &TaskRow,
+    held: &HeldContract,
+    delivery: Delivery,
+    notes: &[&str],
+) -> String {
+    let opening = match delivery {
+        Delivery::Start | Delivery::Resume => role(task),
+        Delivery::Typed if task.is_revision() => revision_header(task.id),
+        Delivery::Typed => "New task.".to_string(),
     };
+    let review = task.is_revision().then(|| {
+        format!(
+            "Task #{} was sent back by the supervisor: «{}». Fix it under your contract, then \
+             rewrite `{HANDOFF}` once, when everything is done.",
+            task.id,
+            task.review_note.as_deref().unwrap_or("see the review")
+        )
+    });
+    let mut all: Vec<&str> = review.iter().map(String::as_str).collect();
+    all.extend_from_slice(notes);
+    stub(&opening, task.id, task.mission_id, held, &all)
+}
+
+/// The full prompt that starts a task in a new or resumed session: a
+/// contracted task's is its stub ([`contracted`]).
+pub(crate) fn task_prompt(task: &TaskRow) -> String {
+    if let Some(held) = &task.contract {
+        return contracted(task, held, Delivery::Start, &[]);
+    }
+    let role = role(task);
     format!(
         "{role}\n\nMission #{}: {}\n\nTask #{}:\n{}\n\n{CREDENTIALS_LINE}\n{PROCESSES_LINE}\n\n{}",
         task.mission_id,
@@ -65,6 +100,9 @@ pub(crate) fn task_prompt(task: &TaskRow) -> String {
 /// revision opens with a header no one can read as the answer to a question
 /// the worker left open (it may be typed at a BLOCKED worker's prompt).
 pub(super) fn typed(task: &TaskRow) -> String {
+    if let Some(held) = &task.contract {
+        return contracted(task, held, Delivery::Typed, &[]);
+    }
     if task.is_revision() {
         format!(
             "{}\nTask #{} was sent back by the supervisor: {}\nFix it, then rewrite `{REPORT}` \
@@ -95,6 +133,9 @@ fn revision_header(task: i64) -> String {
 /// The prompt that resumes a session for a task; a revision also carries
 /// the reviewer's note.
 pub(super) fn resume_prompt(task: &TaskRow) -> String {
+    if let Some(held) = &task.contract {
+        return contracted(task, held, Delivery::Resume, &[]);
+    }
     let prompt = task_prompt(task);
     if task.is_revision() {
         format!("{prompt}\n\n{}", typed(task))
@@ -103,12 +144,32 @@ pub(super) fn resume_prompt(task: &TaskRow) -> String {
     }
 }
 
-/// `text` on one line, cut to `limit` characters.
-pub(crate) fn one_line(text: &str, limit: usize) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= limit {
-        flat
-    } else {
-        format!("{}…", flat.chars().take(limit).collect::<String>())
+/// What a restarted worker is told when its session is resumed: the
+/// restart, who asked and why, and that its workspace is as it left it. A
+/// contracted task's is its stub with the restart as its note ([`stub`]):
+/// bounded, naming the contract it was rendered under, and asking for the
+/// handoff, never a prose report.
+pub(crate) fn restart_prompt(task: &TaskRow, restart: &Restart) -> String {
+    let by = restart.by.as_deref().unwrap_or("the owner");
+    let reason = restart
+        .reason
+        .as_deref()
+        .map_or_else(|| "no reason given".to_string(), |text| one_line(text, 500));
+    let header = format!(
+        "[Task #{} restarted — this is the same task, not a new one]",
+        task.id
+    );
+    let note = format!(
+        "Spawn restarted your engine (restart {n} of task #{id}, asked by {by}: {reason}). Your \
+previous execution was stopped and its work checkpointed; your workspace and this conversation \
+are as you left them. Check where you were (a command that hung may have to be run differently) \
+and continue task #{id} of mission #{mission}.",
+        id = task.id,
+        n = restart.n,
+        mission = task.mission_id,
+    );
+    if let Some(held) = &task.contract {
+        return stub(&header, task.id, task.mission_id, held, &[&note]);
     }
+    format!("{header}\n{note} When it is done, write `{REPORT}` as the task asked, once.")
 }

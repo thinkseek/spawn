@@ -5,7 +5,7 @@ use super::super::prompts::report_contract;
 use super::super::reports::{
     ReportStatus, delivery_mark, inspect_report, mark_delivery, put_aside, report_status,
 };
-use super::marked_workspace;
+use super::{bare, marked_workspace};
 use crate::dispatch::Order;
 
 fn set_modified(path: &std::path::Path, at: std::time::SystemTime) {
@@ -84,7 +84,7 @@ fn a_report_is_judged_by_its_filesystems_clock_never_the_databases() {
     set_modified(&report, host + std::time::Duration::from_secs(5));
     assert!(is_new());
     // A delivery planned again keeps its first mark.
-    mark_delivery(&root, &order).expect("marked again");
+    mark_delivery(&bare(&root), &order).expect("marked again");
     let kept = std::fs::metadata(&mark).and_then(|meta| meta.modified());
     assert_eq!(kept.ok(), Some(host));
     assert!(is_new());
@@ -96,7 +96,7 @@ fn a_report_is_judged_by_its_filesystems_clock_never_the_databases() {
         agent_id: "agent_worker_new".to_string(),
         ..order
     };
-    mark_delivery(&root, &unmounted).expect("nothing to mark");
+    mark_delivery(&bare(&root), &unmounted).expect("nothing to mark");
     assert!(!root.join("agent_worker_new").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -147,7 +147,7 @@ fn a_report_or_mark_the_agent_planted_is_refused_without_following_or_waiting() 
     let marks = workspace.join(".spawn/deliveries");
     std::fs::remove_dir_all(&marks).expect("remove the marks");
     std::os::unix::fs::symlink(&outside, &marks).expect("symlink");
-    assert!(mark_delivery(&root, &order).is_err(), "refused");
+    assert!(mark_delivery(&bare(&root), &order).is_err(), "refused");
     assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
 
     // A report put aside where `.spawn/reports` is a symlink outside:

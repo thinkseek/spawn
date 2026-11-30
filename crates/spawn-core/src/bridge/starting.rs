@@ -64,6 +64,13 @@ impl Bridge {
             Err(why) => return finished(self.give_up_mount(claimed, &workspace, why)),
         };
         self.link_parent_session(claimed, parent, &workspace)?;
+        // The host's preparation of the mounted workspace (a contracted
+        // task's context) comes before anything is launched in it.
+        if let Some(hook) = &self.start_hook
+            && let Err(why) = hook.before_launch(claimed, std::path::Path::new(workspace.path()))
+        {
+            return finished(self.give_up_mount(claimed, &workspace, why));
+        }
         let active = Active {
             execution_id: ExecutionId::for_command(claimed.command_id),
             workspace,

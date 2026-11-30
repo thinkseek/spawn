@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_core::bridge::{Bridge, BridgeConfig, BridgeShard, LaunchEnvironment, ModelRelay};
 use spawn_core::observe::{Observer, StateJudge};
-use spawn_core::port::{CommandQueue, EventLog, TerminalHost, WorkspaceStore};
+use spawn_core::port::{CommandQueue, EventLog, StartWorkspaceHook, TerminalHost, WorkspaceStore};
 use spawn_jev::{JevConfig, JevJudge};
 
 use crate::Flags;
@@ -145,7 +145,8 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
         config,
     )
     .with_transcript_archive(Arc::new(transcripts))
-    .with_archive_mask(Arc::new(archive_mask));
+    .with_archive_mask(Arc::new(archive_mask))
+    .with_start_workspace_hook(context_start_hook(&store, root_path)?);
     bridge.recover().map_err(|error| error.to_string())?;
 
     let context = context::HostContext::new(open_store()?, terminals);
@@ -158,6 +159,24 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<(Bridge, O
     }
     observer.recover().map_err(|error| error.to_string())?;
     Ok((bridge, observer))
+}
+
+/// The Bridge's workspace hook: a contracted task's context is written
+/// into the workspace its start or resume mounted, before the engine is
+/// launched, and its delivery typed into a live worker is checked and its
+/// context written right before the text is typed (`deliver::prepare`
+/// writes it into a workspace already there when the order is queued),
+/// from the context store of the host whose workspaces are under `root`,
+/// for the dispatcher's and the liveness loop's commands.
+fn context_start_hook(
+    store: &Arc<spawn_postgres::PostgresStore>,
+    root: &Path,
+) -> Result<Arc<dyn StartWorkspaceHook>, String> {
+    Ok(Arc::new(crate::deliver::context_start_hook(
+        Arc::clone(store),
+        crate::config::D6RuntimeConfig::from_env()?.effective_cas_dir(root),
+        &[crate::dispatch::DISPATCHER, crate::recover::RECOVERER],
+    )))
 }
 
 /// Whether the Bridge answers an engine's startup trust dialog itself

@@ -1395,3 +1395,32 @@ pub trait ArchiveMask: Send + Sync {
     /// probed path changed since it was built.
     fn current(&self, mask: &std::sync::Arc<crate::mask::Mask>) -> bool;
 }
+
+/// What the host does in a workspace before the Bridge launches an engine
+/// in it or types into one: after a start's mount, before the execution is
+/// recorded and its terminal started, for a start and a resume alike; and
+/// right before an input is typed into the running engine. A host writes
+/// there what the engine must find when it reads the command's text (a
+/// contracted task's context, for one).
+pub trait StartWorkspaceHook: Send + Sync {
+    /// Prepare `workspace`, the directory `claimed` mounted, for its
+    /// launch.
+    ///
+    /// # Errors
+    ///
+    /// Why the workspace cannot be made ready: the start gives its mount
+    /// up and fails with it, and nothing is launched.
+    fn before_launch(&self, claimed: &Claimed, workspace: &std::path::Path) -> Result<(), String>;
+
+    /// Prepare `workspace`, the running execution's, for the input
+    /// `claimed`, right before its text is typed. Nothing, unless a host
+    /// says otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Why the input must not be typed: it fails with it, and nothing is
+    /// typed.
+    fn before_input(&self, _claimed: &Claimed, _workspace: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+}

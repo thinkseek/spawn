@@ -60,7 +60,7 @@ fn write_contract(store: &PostgresStore, mission: i64, task: i64) -> TaskContrac
         lease("Z/", Shared),
         lease("a b.rs", Exclusive),
     ];
-    let mut written = contract(task, mission, "spawn", 1, &leases);
+    let mut written = contract(task, mission, "/tmp/spawn-coord-repo", 1, &leases);
     written.goal = text(PROSE);
     written.non_goals.push(text("no \"schema\" change: ü"));
     written
@@ -101,8 +101,13 @@ fn write_decisions(store: &PostgresStore, mission: i64, task: i64) -> Vec<Decisi
 }
 
 /// A sealed report of each task, ending each way a turn ends, with prose
-/// to escape, paths to sort and every blocker left open.
-fn write_reports(store: &PostgresStore, tasks: &[i64]) -> Vec<HandoffPacket> {
+/// to escape, paths to sort and every blocker left open; the task of
+/// `contracted` sealed under it, as `spawn_task_reported` requires.
+fn write_reports(
+    store: &PostgresStore,
+    tasks: &[i64],
+    contracted: &TaskContract,
+) -> Vec<HandoffPacket> {
     let outcomes = [
         Outcome::Done,
         Outcome::Blocked {
@@ -133,6 +138,9 @@ fn write_reports(store: &PostgresStore, tasks: &[i64]) -> Vec<HandoffPacket> {
                 .touched
                 .extend(["src/é/x.rs", "Z/b", "a b/c"].map(path));
             packet.open = blockers();
+            if *task == contracted.task {
+                packet.contract = contracted.digest().expect("a digest");
+            }
             packet
         })
         .collect();
@@ -162,7 +170,7 @@ fn records_of_every_shape_pass_sql_and_the_strict_stream_alike() {
         .collect();
     let contract = write_contract(&store, m, tasks[0]);
     let decisions = write_decisions(&store, m, tasks[0]);
-    let packets = write_reports(&store, &tasks);
+    let packets = write_reports(&store, &tasks, &contract);
 
     let mut client = admin(&schema);
     let digest: String = client

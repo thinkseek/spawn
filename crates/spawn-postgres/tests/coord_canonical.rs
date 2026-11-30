@@ -17,7 +17,7 @@ mod common;
 use common::coord::{PACKET, contract, lease, refusal, text};
 use common::{admin, store};
 
-const SOURCE: &str = "spawn";
+const SOURCE: &str = "/tmp/spawn-coord-repo";
 const MAGIC: &str = "spawn-context-v1\n";
 
 fn mission(store: &PostgresStore) -> i64 {
@@ -89,7 +89,11 @@ fn a_contract_is_taken_only_as_its_canonical_text() {
         ),
         (
             "an escape serde never writes",
-            canonical.replacen("\"source\":\"spawn\"", "\"source\":\"sp\\u0061wn\"", 1),
+            canonical.replacen(
+                "\"source\":\"/tmp/spawn-coord-repo\"",
+                "\"source\":\"/tmp/sp\\u0061wn-coord-repo\"",
+                1,
+            ),
         ),
         (
             "a float",
