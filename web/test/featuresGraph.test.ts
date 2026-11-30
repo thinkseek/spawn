@@ -1158,6 +1158,13 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindMap, /min-h-\[max\(520px,62dvh\)\]/);
   assert.match(mindMap, /new ResizeObserver\(/);
   assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
+  // Pan/zoom stays out of React's render path: pointer events are coalesced
+  // into one canvas-layer write per frame instead of rerendering every node.
+  assert.match(mindMap, /const transformRef = useRef<ViewportTransform>/);
+  assert.match(mindMap, /worldRef\.current\.style\.transform = transformCss\(next\)/);
+  assert.match(mindMap, /gesture\.frame = window\.requestAnimationFrame/);
+  assert.match(mindMap, /onPointerCancel=\{handlePointerCancel\}/);
+  assert.doesNotMatch(mindMap, /setTransform/);
   assert.match(mindMap, /Minimize2/);
   assert.match(mindMap, /"退出全屏"/);
   // Toolbar: no Reset beside Fit, one expand toggle, links folded into a menu.
