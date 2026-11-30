@@ -203,7 +203,8 @@ pub struct LedgerSnapshot {
     pub tree: Digest,
     /// Parent snapshot digests in Git first-parent order.
     pub parents: Vec<Digest>,
-    /// Project name.
+    /// The project whose import recorded this content first; any project's
+    /// refs may name the snapshot (the content is the identity).
     pub project: String,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
@@ -287,6 +288,27 @@ pub trait RefLedger {
     fn retire_project_refs(&self, _project: &str, _reason: &str) -> Result<usize, D6StoreError> {
         Ok(0)
     }
+
+    /// The snapshots among `git_oids` already recorded, by Git OID.
+    ///
+    /// A projected Git OID names the content, and a snapshot is recorded
+    /// once however many projects' refs name it: the project a row was
+    /// first recorded for does not keep another project from reusing it.
+    /// An import asks this once for a whole repository; a ledger with a
+    /// batched query overrides it, so the answer never costs a round trip
+    /// per commit.
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        let mut recorded = HashMap::with_capacity(git_oids.len());
+        for oid in git_oids {
+            if let Some(row) = self.get_snapshot_by_oid(oid)? {
+                recorded.insert(*oid, row);
+            }
+        }
+        Ok(recorded)
+    }
 }
 
 #[derive(Default)]
@@ -331,11 +353,10 @@ impl RefLedger for InMemoryRefLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.snapshots.get(id) {
-            // `created_at_ms` is first-writer-wins metadata (mirrors SQL).
-            if existing.git_oid == *git_oid
-                && existing.tree == *tree
-                && existing.parents == parents
-                && existing.project == project
+            // `created_at_ms` and `project` are first-writer-wins metadata
+            // (mirrors SQL): a second project reusing the content records
+            // nothing, and its refs name the existing row.
+            if existing.git_oid == *git_oid && existing.tree == *tree && existing.parents == parents
             {
                 return Ok(existing.id.clone());
             }
@@ -347,7 +368,6 @@ impl RefLedger for InMemoryRefLedger {
             if let Some(existing) = guard.snapshots.get(other)
                 && existing.tree == *tree
                 && existing.parents == parents
-                && existing.project == project
             {
                 return Ok(existing.id.clone());
             }

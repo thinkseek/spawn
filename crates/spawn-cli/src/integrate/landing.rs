@@ -353,6 +353,53 @@ pub(super) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Put the landing candidate's objects into the mirror before the push
+/// reads it. A candidate the git side made ([`landing_candidate`]) is there
+/// already; a D6-native one (`Judge::d6_landing_candidate`) is recorded in
+/// the ledger and CAS only, and is materialized by the border.
+pub(super) fn materialize_candidate(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    candidate: &str,
+) -> Result<(), String> {
+    let mirror_path = mirror.to_string_lossy().to_string();
+    if git(&[
+        "--git-dir",
+        &mirror_path,
+        "cat-file",
+        "-e",
+        &format!("{candidate}^{{commit}}"),
+    ])
+    .is_ok()
+    {
+        return Ok(());
+    }
+    let oid = spawn_cas::GitOid::parse_hex(candidate)
+        .map_err(|error| format!("landing candidate {candidate}: {error}"))?;
+    let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
+    let d6 = workspace.d6_workspace();
+    let snap = d6
+        .ledger()
+        .get_snapshot_by_oid(&oid)
+        .map_err(|error| format!("landing candidate {candidate}: {error}"))?
+        .ok_or_else(|| {
+            format!(
+                "landing candidate {candidate} of mission {} is in neither the source nor D6",
+                d6.project_name()
+            )
+        })?;
+    spawn_host::GitBorderAdapter::new()
+        .materialize_snapshot(d6.store(), Some(d6.ledger().as_ref()), mirror, &snap.id)
+        .map_err(|error| {
+            format!(
+                "materialize landing candidate {candidate} of mission {} in {}: {error}",
+                d6.project_name(),
+                mirror.display()
+            )
+        })
+}
+
 /// What [`land`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Landing {
@@ -382,7 +429,8 @@ pub(super) enum Landing {
 /// recorded `task.landed`; any other records `task.held` (once per task and
 /// hold) and stays `landing`. So a hold never splits a push from its record.
 pub(super) fn land(
-    store: &PostgresStore,
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
     mirror: &Path,
     source: &str,
     task: &Task,
@@ -431,6 +479,7 @@ pub(super) fn land(
         )
         .map(|()| Landing::Stale);
     }
+    materialize_candidate(store, root, mirror, candidate)?;
     let mirror_path = mirror.to_string_lossy().to_string();
     let (branch, _) = source_head(source)?;
     let pushed = git(&[

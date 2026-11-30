@@ -12025,11 +12025,14 @@ create trigger spawn_ref_log_untruncated
 -- `spawn_ref_land_main`). Returns `p_id` when newly inserted. When a row is
 -- already recorded (also by a concurrent writer: `on conflict do nothing`
 -- covers both the `id` primary key and `spawn_snapshots_git_oid_key`):
---   * same `id`: returns it when `(git_oid, tree, parents, project)` match.
---     `created_at_ms` is first-writer-wins metadata: concurrent writers of
---     the same content-addressed snapshot stamp it with their own clocks;
+--   * same `id`: returns it when `(git_oid, tree, parents)` match. The
+--     content is the identity, so another project importing the same
+--     history records nothing and names this row from its refs;
+--     `project` and `created_at_ms` are first-writer-wins provenance, as
+--     are concurrent writers' stamps of the same content-addressed
+--     snapshot;
 --   * same `git_oid`, other `id`: returns the existing (canonical) id when
---     `(tree, parents, project)` match: the same Git commit content recorded
+--     `(tree, parents)` match: the same Git commit content recorded
 --     concurrently under another digest.
 -- Anything else raises `23505`.
 create or replace function spawn_snapshot_record(
@@ -12066,10 +12069,12 @@ begin
 
     select * into v_existing from spawn_snapshots where id = p_id;
     if found then
+        -- The content is the identity: a second project importing the same
+        -- history records nothing, and its refs name this row. `project`
+        -- and `created_at_ms` are first-writer-wins provenance.
         if v_existing.git_oid = p_git_oid
            and v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents
-           and v_existing.project = p_project then
+           and v_existing.parents is not distinct from v_parents then
             return v_existing.id;
         end if;
         raise exception 'snapshot % is recorded already with different content', p_id
@@ -12079,8 +12084,7 @@ begin
     select * into v_existing from spawn_snapshots where git_oid = p_git_oid;
     if found then
         if v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents
-           and v_existing.project = p_project then
+           and v_existing.parents is not distinct from v_parents then
             return v_existing.id;
         end if;
         raise exception 'git_oid % is recorded already as snapshot % with different content',

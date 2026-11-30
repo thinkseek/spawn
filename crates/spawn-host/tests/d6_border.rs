@@ -15,7 +15,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::json;
 use spawn_cas::{
@@ -23,11 +23,13 @@ use spawn_cas::{
     NS_BLOB, Snapshot, Tree, TreeEntry, TreeEntryKind, WorkBoundary, WorkChange, bind_gc_fence,
     empty_tree_digest, git_pointer_bytes, verify_gc_fence,
 };
+use spawn_core::id::BranchName;
+use spawn_core::port::{Branch, WorkspaceStore};
 use spawn_host::cas_merkle::PublishCommitV2Request;
 use spawn_host::{
-    BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, GitBorderAdapter, InMemoryRefLedger,
-    LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, TrackedSetPolicy, format_commit_body,
-    test_git_command,
+    BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, GitBorderAdapter,
+    InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, TrackedSetPolicy,
+    format_commit_body, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{PostgresStore, RefKind};
@@ -1145,6 +1147,251 @@ fn full_history_import_from_bare_repo_roundtrips_pg_and_mirror_bit_for_bit() {
         fsck.status.success(),
         "{}",
         String::from_utf8_lossy(&fsck.stderr)
+    );
+}
+
+/// A bare repository whose `main` holds `n` commits, each adding a file.
+fn chain_repo(scratch: &Scratch, n: usize) -> PathBuf {
+    let work = scratch.join("chain_work");
+    fs::create_dir_all(&work).expect("mkdir chain work");
+    git_in(&work, &["init"]);
+    git_in(&work, &["checkout", "-b", "main"]);
+    for step in 0..n {
+        fs::write(work.join(format!("file-{step}.txt")), format!("{step}\n")).expect("write");
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", &format!("commit {step}")]);
+    }
+    let bare = scratch.join("chain.git");
+    git_in(
+        scratch.0.as_path(),
+        &[
+            "clone",
+            "--bare",
+            work.to_str().expect("utf8"),
+            bare.to_str().expect("utf8"),
+        ],
+    );
+    bare
+}
+
+/// [`InMemoryRefLedger`] counting how the import asks it: batched lookups
+/// ([`RefLedger::recorded_snapshots`]) and per-commit ones
+/// ([`RefLedger::get_snapshot_by_oid`]).
+#[derive(Default)]
+struct CountingLedger {
+    inner: InMemoryRefLedger,
+    batched: AtomicUsize,
+    by_oid: AtomicUsize,
+}
+
+impl RefLedger for CountingLedger {
+    fn record_snapshot(
+        &self,
+        id: &Digest,
+        git_oid: &GitOid,
+        tree: &Digest,
+        parents: &[Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<Digest, D6StoreError> {
+        self.inner
+            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        self.inner.get_snapshot(id)
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &GitOid,
+    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        self.by_oid.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_snapshot_by_oid(git_oid)
+    }
+
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        self.batched.fetch_add(1, Ordering::Relaxed);
+        self.inner.recorded_snapshots(git_oids)
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: D6RefKind,
+        expected: Option<&Digest>,
+        new_snapshot: &Digest,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        self.inner
+            .cas_ref(project, name, kind, expected, new_snapshot, reason)
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&Digest>,
+        new_snapshot: &Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        self.inner
+            .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+    }
+
+    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+        self.inner.list_refs(project)
+    }
+}
+
+/// Issue #355 (c): a root sharing the ledger with another root records the
+/// commits but holds none of their objects. The import re-imports them and
+/// the fresh root exports them, instead of trusting the ledger row and
+/// failing on a missing snapshot.
+#[test]
+fn a_fresh_root_reimports_commits_its_ledger_records_but_its_cas_lacks() {
+    let scratch = Scratch::new("fresh_root_reimport");
+    let bare = chain_repo(&scratch, 2);
+    let adapter = GitBorderAdapter::new();
+    let ledger = InMemoryRefLedger::new();
+    let first_cas = CasMerkleStore::open(scratch.join("cas-1")).expect("open first cas");
+    let first = adapter
+        .import_bare_repo(&first_cas, &ledger, "fresh-proj", &bare, "first root")
+        .expect("import into the first root");
+    assert_eq!(first.snapshots_imported, 2);
+
+    let fresh = CasMerkleStore::open(scratch.join("cas-2")).expect("open fresh cas");
+    let second = adapter
+        .import_bare_repo(&fresh, &ledger, "fresh-proj", &bare, "fresh root")
+        .expect("a ledger row whose objects this root lacks is imported again");
+    assert_eq!(
+        second.snapshots_imported, 2,
+        "the ledger's rows are not this root's objects"
+    );
+    let main = second
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("the main ref");
+    let snap = ledger
+        .get_snapshot(&main.snapshot)
+        .expect("read ledger")
+        .expect("the main snapshot");
+    assert!(fresh.cas().has(&snap.id), "the fresh root has the snapshot");
+    assert!(fresh.cas().has(&snap.tree), "the fresh root has its tree");
+
+    let mirror = scratch.join("fresh_mirror.git");
+    let exported = adapter
+        .export_refs(
+            &fresh,
+            Some(&ledger),
+            &mirror,
+            &[BorderRefTarget {
+                git_ref: "refs/heads/main".to_string(),
+                snapshot: main.snapshot.clone(),
+            }],
+        )
+        .expect("export from the fresh root");
+    assert_eq!(
+        exported.refs["refs/heads/main"].to_hex(),
+        main.git_oid.to_hex()
+    );
+}
+
+/// Issue #355 (d): an import of 5,731 commits whose 5,611 are recorded
+/// skips them through one batched ledger lookup, never one round trip per
+/// commit, and records nothing twice.
+#[test]
+fn a_second_import_asks_the_ledger_once_for_the_whole_history() {
+    let scratch = Scratch::new("batched_skip");
+    let bare = chain_repo(&scratch, 3);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-proj", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 3);
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "batched-proj", &bare, "second import")
+        .expect("second import");
+    assert_eq!(
+        second.snapshots_imported, 0,
+        "recorded and present: nothing is imported again"
+    );
+    assert_eq!(
+        ledger.batched.load(Ordering::Relaxed),
+        2,
+        "one lookup for each import's whole history"
+    );
+    assert_eq!(
+        ledger.by_oid.load(Ordering::Relaxed),
+        0,
+        "never one lookup per commit"
+    );
+}
+
+/// Two D6 projects that import the same history share its snapshots: the
+/// content is the identity, and `project` only says who recorded it first.
+/// Stage 16 of `scripts/e2e.sh` imports two clones of one seed, and the
+/// second import used to fail on the ledger's project column (#355).
+#[test]
+fn two_projects_share_the_snapshots_of_history_they_both_import() {
+    let scratch = Scratch::new("cross_project");
+    let bare = chain_repo(&scratch, 2);
+    let adapter = GitBorderAdapter::new();
+    let ledger = InMemoryRefLedger::new();
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "proj-a", &bare, "first project")
+        .expect("import into the first project");
+    assert_eq!(first.snapshots_imported, 2);
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "proj-b", &bare, "second project")
+        .expect("the same history in another project reuses its snapshots");
+    assert_eq!(
+        second.snapshots_imported, 0,
+        "the snapshots are recorded and present"
+    );
+    let main = second
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("the main ref");
+    let snap = ledger
+        .get_snapshot(&main.snapshot)
+        .expect("read ledger")
+        .expect("the main snapshot");
+    assert_eq!(snap.project, "proj-a", "the first importer owns provenance");
+
+    // A worker of the second project forks from that commit by OID: the
+    // ledger row names another project, and that is not a refusal.
+    let workspace = D6Workspace::new(
+        "proj-b",
+        scratch.join("work"),
+        Arc::clone(&cas),
+        Arc::new(ledger),
+        1024,
+    );
+    let branch = BranchName::new("worker").expect("branch name");
+    let made = workspace
+        .ensure_branch(&branch, Some(&main.git_oid.to_hex()))
+        .expect("fork from a commit another project recorded first");
+    assert!(matches!(made, Branch::Created(_)), "{made:?}");
+    assert_eq!(
+        workspace
+            .branch_snapshot("worker")
+            .expect("read branch")
+            .expect("the branch")
+            .id,
+        main.snapshot
     );
 }
 

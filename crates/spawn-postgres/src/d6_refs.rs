@@ -110,7 +110,8 @@ pub struct SnapshotRow {
     pub tree: String,
     /// Parent snapshot `sha256:<64 hex>` digests in first-parent order.
     pub parents: Vec<String>,
-    /// Project name this snapshot belongs to.
+    /// The project whose import recorded this content first; any project's
+    /// refs may name the snapshot (the content is the identity).
     pub project: String,
     /// Lifecycle state (`live` or `collected`).
     pub state: SnapshotState,
@@ -245,6 +246,22 @@ impl PostgresStore {
         .as_ref()
         .map(snapshot_row)
         .transpose()
+    }
+
+    /// Fetch the snapshot rows among `git_oids`, in one query.
+    ///
+    /// An import uses this for its whole commit list. A projected Git OID
+    /// names the content, and a snapshot is recorded once however many
+    /// projects' refs name it: a row recorded while importing another
+    /// project is the same snapshot, not that project's private one.
+    pub fn snapshots_by_oids(&self, git_oids: &[String]) -> Result<Vec<SnapshotRow>, StoreError> {
+        self.query(
+            &format!("select {SNAPSHOT_COLUMNS} from spawn_snapshots where git_oid = any($1)"),
+            &[&git_oids],
+        )?
+        .iter()
+        .map(snapshot_row)
+        .collect()
     }
 
     /// Atomically compare-and-swap a non-main ref (`branch`, `wip`, `tag`) and

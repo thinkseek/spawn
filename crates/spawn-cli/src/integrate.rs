@@ -509,8 +509,8 @@ mod warm;
 use landing::SUMMARY_CHARS;
 use landing::{
     LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, commit_landing, cut, land, landing_candidate,
-    landing_elsewhere, main_moved, merged_tree, read_main, short_commit, solved_on_base,
-    stale_on_main_move, unlandable,
+    landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
+    solved_on_base, stale_on_main_move, unlandable,
 };
 pub(crate) use landing::{SOLVED_ON_BASE, landing_message};
 
@@ -4191,7 +4191,7 @@ impl Integrator {
             let mirror = sources::ensure_mirror(&self.judge.root, Some(source))
                 .map_err(|error| error.to_string())?;
             if let Some(task) = mission.landing() {
-                match land(store, &mirror, source, task)? {
+                match land(store, &self.judge.root, &mirror, source, task)? {
                     Landing::Held(_) => held = true,
                     Landing::Landed => {
                         // The next gates on this source judge against the
@@ -5461,6 +5461,11 @@ impl Judge {
             judging::describe(&json!({"candidate": candidate, "branch": branch}))?;
             candidate
         };
+        // The gate reads the mirror. A D6-native candidate is in the ledger
+        // and CAS only ([`Self::d6_landing_candidate`]), so the border puts
+        // it there first; a git-side one ([`landing_candidate`]) is there
+        // already and the probe is one `cat-file`.
+        materialize_candidate(store, &self.root, mirror, &candidate)?;
         let mut gate_env = self.judging_env(scenarios, jobs);
         // Main of the source is red on a check: the gate runs it on the base
         // before the candidate, so a main that is green on it again says so
@@ -5615,7 +5620,7 @@ impl Judge {
                     ..task.clone()
                 };
                 // On a held source this records its `task.held`: it waits.
-                if let Landing::Landed = land(store, mirror, source, &landing)? {
+                if let Landing::Landed = land(store, &self.root, mirror, source, &landing)? {
                     // The next gates on this source judge against the new
                     // main: the main thread warms its base ([`warm`]).
                     if let Ok(mut landed) = self.landed.lock() {
