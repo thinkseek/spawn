@@ -11,9 +11,10 @@
 //!   left out counted;
 //! - at most `MAX_BUNDLE_FACTS` facts are named;
 //! - the store is read no further than the bundle keeps (and one page
-//!   more): once a fold has been checked, a lease that does not parse, or
-//!   a handoff whose bytes do not rebuild to its recorded digest, past that
-//!   point leaves the next fold as it was.
+//!   more): a page is read only when its first item is taken ([`pages`]),
+//!   and once a fold has been checked, a lease that does not parse, or a
+//!   handoff whose bytes do not rebuild to its recorded digest, past that
+//!   point leaves the next fold as it was: no item past a cut is taken.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,10 +25,11 @@ use spawn_core::coord::{
     TaskContract, Text,
 };
 use spawn_core::id::CommitId;
+use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
-use super::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold};
+use super::bundle::{Folded, MAX_BUNDLE_FACTS, Omitted, fold, pages};
 
 pub(crate) const SOURCE: &str = "/tmp/spawn-bundle-repo";
 
@@ -248,6 +250,40 @@ fn within_the_cap(folded: &Folded) {
     folded.bundle.digest().expect("a digest");
     let kept: BTreeSet<Sha256> = folded.facts.keys().copied().collect();
     assert_eq!(kept, folded.bundle.facts);
+}
+
+/// The offsets `pages` reads, in pages of 3 from a list of 10, while
+/// `taken` items are taken; the items are taken in order.
+fn offsets_read(taken: usize) -> Vec<usize> {
+    let mut read = Vec::new();
+    let items: Vec<usize> = pages(3, |offset, limit| {
+        read.push(offset);
+        Ok((offset..(offset + limit).min(10)).collect())
+    })
+    .take(taken)
+    .collect::<Result<_, _>>()
+    .expect("every page reads");
+    assert_eq!(items, (0..taken.min(10)).collect::<Vec<_>>());
+    read
+}
+
+#[test]
+fn a_page_is_read_only_when_its_first_item_is_taken() {
+    assert_eq!(offsets_read(0), Vec::<usize>::new());
+    assert_eq!(offsets_read(3), [0]);
+    assert_eq!(offsets_read(4), [0, 3]);
+    // The page at 9 is short: it is the last, and nothing is read after it.
+    assert_eq!(offsets_read(10), [0, 3, 6, 9]);
+    assert_eq!(offsets_read(20), [0, 3, 6, 9]);
+    // A page that fails is said where it falls, and ends the list.
+    let mut read = pages(2, |offset, _| match offset {
+        0 => Ok(vec![1, 2]),
+        _ => Err(StoreError::Backend("damaged".to_string())),
+    });
+    assert_eq!(read.next(), Some(Ok(1)));
+    assert_eq!(read.next(), Some(Ok(2)));
+    assert!(matches!(read.next(), Some(Err(error)) if error.contains("damaged")));
+    assert_eq!(read.next(), None);
 }
 
 #[test]
