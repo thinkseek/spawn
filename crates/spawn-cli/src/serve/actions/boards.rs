@@ -28,7 +28,9 @@ pub(super) struct Fleet {
 
 pub(super) struct Agent {
     pub(super) session_id: String,
-    pub(super) agent_id: String,
+    /// The agent's own id (`agent_id` in the board's answer), as against its
+    /// session's.
+    pub(super) id: String,
     pub(super) supervisor: bool,
     pub(super) live: bool,
     pub(super) judged_at_ms: Option<f64>,
@@ -113,7 +115,7 @@ impl Fleet {
                 let judgement = agent.get("judgement").and_then(Value::as_object);
                 Some(Agent {
                     session_id: session_id.to_string(),
-                    agent_id: text(agent.get("agent_id")).unwrap_or_default().to_string(),
+                    id: text(agent.get("agent_id")).unwrap_or_default().to_string(),
                     supervisor: text(agent.get("role")) == Some("supervisor"),
                     live: agent.get("live") == Some(&Value::Bool(true)),
                     judged_at_ms: num(agent.get("judged_at_ms")),

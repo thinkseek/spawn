@@ -116,7 +116,7 @@ pub(super) fn needs_you(boards: &Boards<'_>, now: f64, locale: Locale) -> Vec<Ne
     }
     let missions = boards
         .missions
-        .map_or(&[][..], |missions| missions.missions.as_slice());
+        .map_or(&[][..], |missions| missions.newest_first.as_slice());
     let halted: Vec<f64> = missions
         .iter()
         .filter(|mission| mission.halted.is_some())
@@ -301,7 +301,7 @@ fn held(hold: &Hold, now: f64, locale: Locale) -> Option<Need> {
         since_ms: hold.held_at_ms,
         command: Some(format!("spawn mission release --source {}", hold.source)),
         ..Need::plain(
-            format!("hold:{}", super::js::js_num(hold.hold)),
+            format!("hold:{}", super::js::js_num(hold.id)),
             Tone::Act,
             Source::Hold,
             hold_title(left, locale),

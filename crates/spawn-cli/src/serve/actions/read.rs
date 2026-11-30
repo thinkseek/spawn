@@ -42,7 +42,8 @@ pub(super) struct Escalation {
 /// The owner's hold on a source.
 pub(super) struct Hold {
     pub(super) source: String,
-    pub(super) hold: f64,
+    /// The hold's id, its event (`hold` in the board's answer).
+    pub(super) id: f64,
     pub(super) reason: Option<String>,
     pub(super) held_at_ms: Option<f64>,
     pub(super) expires_ms: Option<f64>,
@@ -52,7 +53,8 @@ pub(super) struct Hold {
 /// `/api/missions` (whole or `?summary=1`): the missions newest first, the
 /// approved residents' ids and the holds.
 pub(super) struct Missions {
-    pub(super) missions: Vec<Mission>,
+    /// Every mission the board lists, the newest first.
+    pub(super) newest_first: Vec<Mission>,
     pub(super) approved: Vec<[Option<String>; 2]>,
     pub(super) holds: Vec<Hold>,
 }
@@ -151,7 +153,7 @@ impl Hold {
                 let raw = entry.as_object()?;
                 Some(Self {
                     source: opt_text(raw.get("source"))?.to_string(),
-                    hold: num(raw.get("hold"))?,
+                    id: num(raw.get("hold"))?,
                     reason: owned(opt_text(raw.get("reason"))),
                     held_at_ms: num(raw.get("held_at_ms")),
                     expires_ms: num(raw.get("expires_ms")),
@@ -197,7 +199,7 @@ impl Missions {
             })
             .collect();
         Self {
-            missions,
+            newest_first: missions,
             approved,
             holds: Hold::list(raw.get("holds")),
         }
