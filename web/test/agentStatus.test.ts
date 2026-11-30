@@ -4,9 +4,9 @@ import { test } from "node:test";
 
 import {
   cardMoves,
+  closedReason,
   moveRefusalWords,
   normalizeAgentStatus,
-  reachable,
   statusSince,
   statusWords,
   type AgentStatus,
@@ -27,11 +27,7 @@ const STATUSES: Record<string, AgentStatus> = {
   failed: { kind: "ended", at_ms: T - 60_000, end: { how: "exited", code: 101 } },
   killed: { kind: "ended", at_ms: T - 60_000, end: { how: "killed", signal: 9 } },
   stopped: { kind: "ended", at_ms: T - 60_000, end: { how: "stopped" } },
-  lost: {
-    kind: "ended",
-    at_ms: T - 60_000,
-    end: { how: "lost", evidence: "its terminal spawn-exec_1 is gone; its runner wrote no exit status" },
-  },
+  lost: { kind: "ended", at_ms: T - 60_000, end: { how: "lost" } },
   never_started: { kind: "ended", at_ms: null, end: { how: "never_started" } },
   unreachable: { kind: "unreachable", since_ms: T - 2 * 3_600_000 },
 };
@@ -55,49 +51,58 @@ test("every status the server sends reads back as itself; anything else is no st
   assert.deepEqual(normalizeAgentStatus({ kind: "idle", since_ms: "soon" }), { kind: "idle", since_ms: null });
 });
 
-test("each status has one label in each language, and only an agent that needs its owner waits for you", () => {
+test("a page shows four states, each with one plain reason and one next action", () => {
+  // Round 3 of #352: Working, Idle, Needs you, Offline; nothing else.
   const zh = Object.fromEntries(Object.entries(STATUSES).map(([name, status]) => [name, statusWords(status, "zh").label]));
   assert.deepEqual(zh, {
     working: "工作中",
     idle: "空闲",
-    permission: "等你批准",
-    question: "等你回答",
-    question_tool: "等你回答",
+    permission: "等你处理",
+    question: "等你处理",
+    question_tool: "等你处理",
     end_stalled: "等你处理",
-    exited: "已退出",
-    failed: "已退出（101）",
-    killed: "已终止（信号 9）",
-    stopped: "已停止",
-    lost: "引擎已消失",
-    never_started: "未启动",
-    unreachable: "失联",
+    exited: "离线",
+    failed: "离线",
+    killed: "离线",
+    stopped: "离线",
+    lost: "离线",
+    never_started: "离线",
+    unreachable: "离线",
   });
-  for (const [name, status] of Object.entries(STATUSES)) {
-    const words = [statusWords(status, "zh"), statusWords(status, "en")]
-      .map((entry) => `${entry.label} ${entry.detail ?? ""}`)
-      .join(" ");
-    const waits = /等你|等待|输入|waiting for your|needs you|needs your|input/i.test(words);
-    assert.equal(waits, status.kind === "needs_owner", `${name}: ${words}`);
+  for (const locale of ["zh", "en"] as const) {
+    const labels = new Set([...Object.values(STATUSES), null].map((status) => statusWords(status, locale).label));
+    assert.equal(labels.size, 4, `${locale}: ${[...labels].join(", ")}`);
   }
-  // What more there is to say: the question, the Bridge's evidence, why
-  // nothing can tell an unreachable agent.
-  assert.equal(statusWords(STATUSES.question, "en").detail, "Deploy ffc9fe7 now?");
-  assert.match(statusWords(STATUSES.lost, "en").detail ?? "", /terminal spawn-exec_1 is gone/);
-  assert.match(statusWords(STATUSES.unreachable, "zh").detail ?? "", /没有 Bridge 在看它/);
-  assert.equal(statusWords(STATUSES.idle, "en").detail, null);
-  assert.equal(statusWords(null, "zh").label, "状态未知");
+  for (const [name, status] of [...Object.entries(STATUSES), ["none", null] as const]) {
+    for (const locale of ["zh", "en"] as const) {
+      const words = statusWords(status, locale);
+      assert.ok(words.reason.trim() !== "" && !words.reason.includes("\n"), `${name} ${locale}: one reason line`);
+      assert.ok(words.action.trim() !== "", `${name} ${locale}: one action`);
+    }
+    const en = statusWords(status, "en");
+    const waits = /needs you|answer|approve/i.test(`${en.label} ${en.action}`);
+    assert.equal(waits, status?.kind === "needs_owner", `${name}: only an agent that needs its owner asks for you`);
+  }
+  // The reason tells each apart; the action suits the state.
+  assert.equal(statusWords(STATUSES.question, "en").reason, "Deploy ffc9fe7 now?");
+  assert.equal(statusWords(STATUSES.question, "en").action, "Answer it");
+  assert.equal(statusWords(STATUSES.permission, "en").action, "Approve or deny it");
+  assert.equal(statusWords(STATUSES.end_stalled, "en").action, "Settle its work");
+  assert.equal(statusWords(STATUSES.failed, "en").reason, "Its engine exited with status 101");
+  assert.equal(statusWords(STATUSES.lost, "en").reason, "Its engine disappeared without an exit status");
+  assert.equal(statusWords(STATUSES.lost, "en").action, "See what it did");
+  assert.match(statusWords(STATUSES.unreachable, "en").reason, /No Bridge has seen its engine run/);
+  assert.equal(statusWords(STATUSES.unreachable, "en").action, "Check the factory loop");
+  assert.equal(statusWords(STATUSES.idle, "en").action, "Give it work");
+  assert.equal(statusWords(STATUSES.working, "en").action, "Watch it work");
+  assert.equal(statusWords(null, "en").reason, "The server sent no status for it");
 });
 
-test("a status says since when, and only a live, watched one is reachable", () => {
+test("a status says since when", () => {
   assert.equal(statusSince(STATUSES.idle), T - 98 * 60_000);
   assert.equal(statusSince(STATUSES.exited), T - 60_000);
   assert.equal(statusSince(STATUSES.never_started), null);
   assert.equal(statusSince(null), null);
-  const live = Object.entries(STATUSES)
-    .filter(([, status]) => reachable(status))
-    .map(([name]) => name);
-  assert.deepEqual(live, ["working", "idle", "permission", "question", "question_tool", "end_stalled"]);
-  assert.equal(reachable(null), false);
 });
 
 test("a card offers restart and reassign only with a task in progress and a Bridge to carry them out", () => {
@@ -109,7 +114,7 @@ test("a card offers restart and reassign only with a task in progress and a Brid
     const withTask = cardMoves(status, open, "zh");
     if (status.kind === "unreachable") {
       assert.deepEqual(withTask.offered, [], "nothing carries a move out");
-      assert.equal(withTask.why, "失联：没有 Bridge 在看它，重启或改派要等工厂循环恢复");
+      assert.equal(withTask.why, "离线：没有 Bridge 在看它，重启或改派要等工厂循环恢复");
     } else {
       assert.deepEqual(withTask.offered, ["restart", "reassign"], name);
       assert.equal(withTask.why, null, name);
@@ -118,7 +123,7 @@ test("a card offers restart and reassign only with a task in progress and a Brid
   // The resident of 2026-11-30: idle, no task in progress.
   assert.equal(cardMoves(STATUSES.idle, null, "zh").why, "空闲：没有进行中的任务");
   assert.equal(cardMoves(STATUSES.idle, null, "en").why, "Idle: no task in progress");
-  assert.equal(cardMoves(STATUSES.never_started, null, "zh").why, "未启动：没有进行中的任务");
+  assert.equal(cardMoves(STATUSES.never_started, null, "zh").why, "离线：没有进行中的任务");
 });
 
 test("a task the store may not reassign offers the restart alone, and says why", () => {
@@ -143,18 +148,16 @@ test("a task the store may not reassign offers the restart alone, and says why",
 
 test("a refused move reads in plain words, never the server's raw text", () => {
   const raw = "session_resident_flake holds no delivered task: there is nothing to restart";
-  const cases: Array<[number | null, unknown, AgentStatus | null, string, string]> = [
+  const cases: Array<[number | null, unknown, string, string]> = [
     [
       409,
-      { error: raw, refused: "no_task_to_move" },
-      STATUSES.idle,
-      "空闲：没有进行中的任务，无需重启或改派",
-      "Idle: no task in progress, so there is nothing to restart or reassign",
+      { error: raw, refused: "not_movable" },
+      "现在不能重启或改派：它没有进行中的任务，或它的任务、任务组刚变了；请刷新后再看",
+      "It cannot be restarted or reassigned now: it holds no task in progress, or its task or mission just changed; refresh and look again",
     ],
     [
       409,
       { error: "idempotency key 'k' was already used", refused: "key_used" },
-      STATUSES.working,
       "这次请求已被另一次重启或改派用过，请再点一次",
       "That request was already used for another move; press it again",
     ],
@@ -162,39 +165,35 @@ test("a refused move reads in plain words, never the server's raw text", () => {
     [
       409,
       { error: raw },
-      STATUSES.idle,
       "它现在不能重启或改派，请刷新后再看",
       "It cannot be restarted or reassigned now; refresh and look again",
     ],
-    [null, null, STATUSES.idle, "连不上服务器，请稍后再试", "Cannot reach the server; try again shortly"],
+    [null, null, "连不上服务器，请稍后再试", "Cannot reach the server; try again shortly"],
     [
       401,
       { error: "unauthorized" },
-      STATUSES.idle,
       "这个页面只读，不能重启或改派",
       "This page is read-only here: it cannot restart or reassign",
     ],
     [
       503,
       { error: "input unavailable: no spawn_human login" },
-      STATUSES.idle,
       "服务器暂时处理不了，请稍后再试",
       "The server cannot do it right now; try again shortly",
     ],
     [
       400,
       { error: "bad request: the reason holds a control character" },
-      STATUSES.idle,
       "服务器没有接受这个请求，请刷新后再试",
       "The server did not take this request; refresh and try again",
     ],
   ];
-  for (const [status, body, agent, zh, en] of cases) {
-    assert.equal(moveRefusalWords(status, body, agent, "zh"), zh, `${status} zh`);
-    assert.equal(moveRefusalWords(status, body, agent, "en"), en, `${status} en`);
+  for (const [status, body, zh, en] of cases) {
+    assert.equal(moveRefusalWords(status, body, "zh"), zh, `${status} zh`);
+    assert.equal(moveRefusalWords(status, body, "en"), en, `${status} en`);
     const error = (body as { error?: string } | null)?.error;
     if (error) {
-      assert.ok(!moveRefusalWords(status, body, agent, "en").includes(error), "no raw text");
+      assert.ok(!moveRefusalWords(status, body, "en").includes(error), "no raw text");
     }
   }
 });
@@ -204,11 +203,42 @@ test("the agent card shows the plain words and offers only what its status allow
   // never the server's `error`, and its buttons are cardMoves'.
   const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
   const moves = source.slice(source.indexOf("function WorkerMoves("), source.indexOf("// Jev panel"));
-  assert.match(moves, /setLast\(\{ ok: false, text: moveRefusalWords\(reply\.status, reply\.body, status, locale\) \}\)/);
+  assert.match(moves, /setLast\(\{ ok: false, text: moveRefusalWords\(reply\.status, reply\.body, locale\) \}\)/);
   assert.doesNotMatch(moves, /answer\.error/);
   assert.match(moves, /const moves = cardMoves\(status, deliveredTask, locale\);/);
   assert.match(moves, /moves\.offered\.map\(\(move\) =>/);
   assert.match(moves, /moves\.why !== null && <span className="text-faint-foreground">\{moves\.why\}<\/span>/);
   // A form open for a move no longer offered closes, and sends nothing.
   assert.match(moves, /const asking = chosen !== null && \(moves\.offered as readonly Move\[\]\)\.includes\(chosen\) \? chosen : null;/);
+});
+
+test("nothing typed reaches an agent no Bridge watches, whatever its status says", () => {
+  // Round 3 of #352: a stalled end is live in the record and was counted
+  // live with its input open; only the server's `watched` opens it.
+  for (const [name, status] of Object.entries(STATUSES)) {
+    assert.equal(closedReason(true, status, "en"), null, `${name} watched`);
+    assert.equal(closedReason(false, status, "en"), statusWords(status, "en").reason, `${name} not watched`);
+  }
+  assert.equal(
+    closedReason(false, STATUSES.end_stalled, "en"),
+    "Its engine stopped but its end keeps failing; its work stays mounted",
+  );
+  const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
+  assert.match(source, /const closed = closedReason\(agent\.watched, agent\.status, locale\);/);
+  assert.match(source, /keysTo=\{closed === null \? shownName : null\}/);
+  assert.match(source, /<InputBox[^>]*closed=\{closed\}/s);
+  assert.doesNotMatch(source, /agent\.live \? shownName|stopped=\{/);
+  const box = readFileSync(new URL("../src/components/fleet/InputBox.tsx", import.meta.url), "utf8");
+  assert.match(box, /closed !== null \? \{ state: "no", reason: closed \}/);
+  assert.match(box, /const ready = state\.state === "yes";/);
+});
+
+test("the drawer never calls an unreadable screen Ended, and shows no server text", () => {
+  const source = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
+  const screen = source.slice(source.indexOf("function AgentScreen("), source.indexOf("// History and commands"));
+  assert.match(screen, /"Screen unavailable on this host"/);
+  assert.match(screen, /"Its screen is not readable on this host"/);
+  assert.match(screen, /<LiveBadge[\s\S]*?label=\{/);
+  assert.doesNotMatch(source, /\$\{pane\.error\}|\$\{error\}/, "no raw server text");
+  assert.doesNotMatch(source, /agentLiveness|silenceMs/, "one status, no browser working grades");
 });

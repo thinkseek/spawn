@@ -35,12 +35,11 @@ import {
   reasonText,
   stateLabelUpper,
 } from "../../fleet";
-import { agentLiveness } from "../../ordering";
 import { clockTime, formatDuration, relativeTime } from "../../format";
 import { commandSummary, foldCommands, inputAt, inputLeads, principalWords } from "../../commands";
 import { messageLine } from "../../messages.ts";
 import { doingWords } from "../../home";
-import { cardMoves, moveRefusalWords, statusSince, statusWords, type AgentStatus } from "../../agentStatus";
+import { cardMoves, closedReason, moveRefusalWords, statusSince, statusWords, type AgentStatus } from "../../agentStatus";
 import { forHowLong, historyClock, judgementLine, judgementRuns, judgementSpeaks, runLabel, summaryTask } from "../../agentPage";
 import type { HeldTask, JudgementRun } from "../../agentPage";
 import { recentToolRows, rowText, runEnd } from "../../trace";
@@ -48,7 +47,7 @@ import { freshAt } from "../../validated";
 import { LiveBadge, TerminalPanel } from "../Terminal";
 import { Ago, Button, Card, CardHeader, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import {
-  AgentLivenessPill,
+  StatusPill,
   DoingIcon,
   Fact,
   FleetStateBadge,
@@ -124,15 +123,11 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
         };
 
   const { locale } = useLocale();
-  const liveness = agentLiveness(agent, Date.now(), locale);
-  // One status pill (agentStatus.ts); what more its status says, and the
-  // judge's opinion as the judge's, fold into its tooltip.
-  const statusTitle = [
-    statusWords(agent.status, locale).detail,
-    `${tr(locale, "Jev 判断", "Jev's judgement")}: ${stateLabelUpper(agent.state, locale)}`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  // One status pill (agentStatus.ts), its reason and next action in the
+  // summary below; the judge's opinion, as the judge's, on its tooltip.
+  const words = statusWords(agent.status, locale);
+  const statusTitle = `${tr(locale, "Jev 判断", "Jev's judgement")}: ${stateLabelUpper(agent.state, locale)}`;
+  const closed = closedReason(agent.watched, agent.status, locale);
 
   return (
     <Drawer
@@ -163,7 +158,7 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
                 {agent.label}
               </span>
             )}
-            <AgentLivenessPill liveness={liveness} title={statusTitle} />
+            <StatusPill words={words} pulse={agent.status?.kind === "working"} title={statusTitle} />
             <RoleBadge role={agent.role} />
             <CopyIds agentId={agent.agent_id} sessionId={sessionId} />
             {agent.attention && (
@@ -196,7 +191,7 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
             <div className="flex min-w-0 flex-col gap-2">
               <AgentScreen
                 sessionId={sessionId}
-                keysTo={agent.live ? shownName : null}
+                keysTo={closed === null ? shownName : null}
                 view={screenView}
                 onView={setScreenView}
                 judged={{
@@ -210,7 +205,7 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
                 <InputBox
                   sessionId={sessionId}
                   to={shownName}
-                  stopped={!agent.live}
+                  closed={closed}
                   commands={commands.data}
                 />
               </div>
@@ -315,7 +310,7 @@ function WorkerMoves({
         if (!keepsKey(reply.status)) {
           keyRef.current = null;
         }
-        setLast({ ok: false, text: moveRefusalWords(reply.status, reply.body, status, locale) });
+        setLast({ ok: false, text: moveRefusalWords(reply.status, reply.body, locale) });
       }
     });
   };
@@ -422,7 +417,7 @@ function RecentTools({ session, error }: { session: SessionDetail | null; error:
       {rows.length === 0 ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
           {error
-            ? tr(locale, `无法读取会话：${error}`, `Could not read the session: ${error}`)
+            ? tr(locale, "这次没能读到它的会话，稍后重试", "Its session could not be read this time; retrying shortly")
             : session
               ? tr(locale, "最近没有工具调用", "No recent tool calls")
               : tr(locale, "加载中…", "Loading…")}
@@ -473,11 +468,10 @@ function AgentSummary({
   const shown = summaryTask(agent, held);
   const line = shown && "task" in shown ? shown.task : null;
   const now = doingNow(agent);
-  const liveness = agentLiveness(agent, Date.now(), locale);
-  // How long in its status, and what more its status says (agentStatus.ts).
+  // How long in its status, why, and what the owner may do (agentStatus.ts).
   const statusAt = statusSince(agent.status);
   const since = forHowLong(statusAt, Date.now(), locale);
-  const detail = statusWords(agent.status, locale).detail;
+  const words = statusWords(agent.status, locale);
   const activity = agent.activity;
   // A standing agent's input leads while fresh (UI note §4.6); an older
   // one folds under its age, so a two-day-old note is not its headline.
@@ -522,19 +516,15 @@ function AgentSummary({
           </span>
         )}
       </p>
-      {detail && <p className="mt-1 line-clamp-3 text-caption text-muted-foreground">{detail}</p>}
+      <p className="mt-1 line-clamp-3 text-caption text-muted-foreground">
+        {words.label} · {words.reason} · <span className="font-medium text-foreground">{words.action}</span>
+      </p>
       <details className="group/facts mt-1.5">
         <summary className="w-fit cursor-pointer list-none text-caption text-faint-foreground hover:text-muted-foreground">
           <span className="group-open/facts:hidden">{tr(locale, "详情", "Details")}</span>
           <span className="hidden group-open/facts:inline">{tr(locale, "收起详情", "Hide details")}</span>
         </summary>
         <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-4 lg:grid-cols-8">
-          <Fact label={tr(locale, "活跃度", "Liveness")}>
-            {liveness.label}
-            {liveness.silenceMs !== null
-              ? ` · ${tr(locale, "静默", "silent")} ${formatDuration(liveness.silenceMs)}`
-              : ""}
-          </Fact>
           <Fact label={tr(locale, "最近事件", "Last event")}><Ago ms={activity.last_event_at_ms} /></Fact>
           <Fact label={tr(locale, "进入当前状态", "In state since")}><Ago ms={statusAt} /></Fact>
           <Fact label={tr(locale, "引擎 · 执行", "Engine · execution")} mono>
@@ -983,11 +973,11 @@ function AgentScreen({
       placeholder={
         live
           ? pane.error
-            ? tr(locale, `无法读取屏幕：${pane.error}`, `Could not read the screen: ${pane.error}`)
+            ? tr(locale, "这次没能读到它的屏幕，3 秒后重试", "Its screen could not be read this time; retrying in 3 s")
             : data
               ? data.live
                 ? tr(locale, "屏幕为空", "The screen is empty")
-                : tr(locale, "该 Agent 没有运行中的终端", "No terminal is running for this agent")
+                : tr(locale, "在这台主机上读不到它的屏幕", "Its screen is not readable on this host")
               : tr(locale, "连接中…", "Connecting…")
           : judged.judged
             ? tr(locale, "这次判断没有保存屏幕", "No screen was kept with this judgement")
@@ -1001,7 +991,15 @@ function AgentScreen({
                 {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt), locale)}
               </span>
             ) : null}
-            <LiveBadge live={data?.live === true} known={data !== null} />
+            <LiveBadge
+              live={data?.live === true}
+              known={data !== null}
+              label={
+                data?.live === true
+                  ? tr(locale, "屏幕实时", "Screen live")
+                  : tr(locale, "此主机读不到屏幕", "Screen unavailable on this host")
+              }
+            />
           </>
         ) : null
       }
@@ -1091,7 +1089,7 @@ function JudgementHistory({
     >
       {!records ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
-          {error ? tr(locale, `无法加载判断：${error}`, `Could not load judgements: ${error}`) : tr(locale, "加载中…", "Loading…")}
+          {error ? tr(locale, "这次没能读到判断记录，稍后重试", "Its judgements could not be read this time; retrying shortly") : tr(locale, "加载中…", "Loading…")}
         </p>
       ) : records.length === 0 ? (
         <EmptyState title={tr(locale, "暂无判断", "No judgements yet")} />
@@ -1281,7 +1279,7 @@ function CommandList({
     >
       {!records ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
-          {error ? tr(locale, `无法加载指令：${error}`, `Could not load commands: ${error}`) : tr(locale, "加载中…", "Loading…")}
+          {error ? tr(locale, "这次没能读到指令记录，稍后重试", "Its commands could not be read this time; retrying shortly") : tr(locale, "加载中…", "Loading…")}
         </p>
       ) : records.length === 0 ? (
         <EmptyState title={tr(locale, "暂无指令", "No commands yet")} />

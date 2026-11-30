@@ -24,11 +24,12 @@ pub const END_RETRY_MS: i64 = 30_000;
 /// not spend one pass capturing every pane and holding the next command.
 pub const BACKSTOPS_PER_PASS: usize = 8;
 
-/// How often a Bridge records a finished pass over its engines
-/// ([`CommandQueue::record_engine_check`](crate::port::CommandQueue::record_engine_check)):
-/// on its first pass after it takes its name, then at most once per this
-/// interval. A reader trusts the record for four times as long
-/// (spawn-postgres `fleet::ENGINE_CHECK_TRUSTED_MS`).
+/// How often a Bridge records its engine check
+/// ([`CommandQueue::record_engine_check`](crate::port::CommandQueue::record_engine_check))
+/// when the engines it saw running did not change: on its first pass after
+/// it takes its name and on every change, then once per this interval. A
+/// reader trusts the record for four times as long (spawn-postgres
+/// `spawn_watched_executions`, 2 minutes).
 pub const ENGINE_CHECK_RECORD_MS: i64 = 30_000;
 
 /// The loopback relay engines reach their models through

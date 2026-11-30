@@ -5,44 +5,9 @@
 //! and nothing a process remembers.
 
 use serde_json::Value;
-use spawn_core::port::{ShardCoverage, StoreError};
+use spawn_core::port::StoreError;
 
 use crate::PostgresStore;
-
-/// How long a Bridge's record of a finished pass over its engines
-/// (`spawn_bridge_shards.checked_ms`) is trusted: four of its record
-/// intervals (spawn-core `ENGINE_CHECK_RECORD_MS`, 30 s).
-pub(crate) const ENGINE_CHECK_TRUSTED_MS: i64 = 120_000;
-
-/// The shards a Bridge watches now, of the topology's total
-/// ([`PostgresStore::bridge_watch`]): a registered Bridge
-/// (`spawn_bridge_shards`, its own partition) holds its worker's session
-/// lock (`spawn_claim`'s advisory lock, namespace 1399957338, its
-/// registered key) in this database, and it recorded a finished pass over
-/// its engines within [`ENGINE_CHECK_TRUSTED_MS`] (`checked_ms`). Taking
-/// the name clears that record, so a restarted Bridge, which holds its lock
-/// before it has replayed the log or looked at an engine, watches nothing
-/// until its first pass has ended the engines that died while none
-/// watched; a hung Bridge stops counting when its record expires. `$1` is
-/// [`ENGINE_CHECK_TRUSTED_MS`]. Which shard a session is in is the
-/// Bridge's own rule ([`spawn_core::port::BridgeShard::owns_session`]),
-/// applied by the caller: the dashboard's reader login may not run
-/// `spawn_fnv1a_shard_index`.
-pub(crate) const BRIDGE_WATCH: &str = r"
-with topo as (select coalesce((select t.shard_total from spawn_shard_topology t where t.singleton), 1) as total)
-select topo.total,
-       array(select distinct b.shard_index from spawn_bridge_shards b
-              where b.shard_total = topo.total
-                and b.checked_ms >= spawn_now_ms() - $1
-                and exists (
-                  select 1 from pg_locks l
-                   where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
-                     and l.granted
-                     and l.database = (select d.oid from pg_database d where d.datname = current_database())
-                     and (l.objid::bigint - case when l.objid::bigint >= 2147483648
-                                                 then 4294967296 else 0 end)::integer = b.lock_key)
-              order by 1) as present
-  from topo";
 
 /// One row per session with its judgement, its task and what it is doing.
 pub(crate) const FLEET_BOARD: &str = r"
@@ -59,6 +24,11 @@ from (
     s.engine,
     s.live,
     s.execution_id,
+    -- A Bridge vouches for its engine now (`spawn_watched_executions`),
+    -- read in this statement: an execution row and a Bridge's check are of
+    -- one moment.
+    coalesce(s.live and s.execution_id = any(array(select spawn_watched_executions())), false)
+      as watched,
     s.started_at_ms,
     s.ended_at_ms,
     -- What the latest execution was launched with (issue #79): the
@@ -119,24 +89,12 @@ from (
         and coalesce(c.action ->> 'prompt', c.action ->> 'text') is not null
       order by c.id desc limit 1) as task,
     jsonb_build_object(
-      'current_tool', (select o.tool_name from agent_open_tools o
-                        where o.session_id = s.session_id
-                          and o.execution_id = s.execution_id and s.live
-                        order by o.session_seq desc limit 1),
-      -- When that call started.
-      'current_tool_at_ms', (select o.started_at_ms from agent_open_tools o
-                        where o.session_id = s.session_id
-                          and o.execution_id = s.execution_id and s.live
-                        order by o.session_seq desc limit 1),
-      -- That call's key input in words (`tool.started`'s summary, redacted
-      -- when stored; null for a tool without one or an older event).
-      'current_tool_summary', (select e.kind -> 'detail' ->> 'summary'
-                        from agent_open_tools o
-                        join spawn_events e
-                          on e.session_id = o.session_id and e.session_seq = o.session_seq
-                        where o.session_id = s.session_id
-                          and o.execution_id = s.execution_id and s.live
-                        order by o.session_seq desc limit 1),
+      -- The active turn's open tool call ([`ot`]), when it started, and its
+      -- key input in words (`tool.started`'s summary, redacted when
+      -- stored; null for a tool without one or an older event).
+      'current_tool', ot.tool_name,
+      'current_tool_at_ms', ot.started_at_ms,
+      'current_tool_summary', ot.summary,
       -- The live execution's open background jobs, oldest first, with their
       -- age on the database's clock.
       'jobs', (select coalesce(jsonb_agg(jsonb_build_object(
@@ -145,10 +103,15 @@ from (
                  from agent_open_jobs j
                 where j.session_id = s.session_id
                   and j.execution_id = s.execution_id and s.live),
-      'last_event_name', (select e.event_name from spawn_events e
-                           where e.session_id = s.session_id and e.source <> 'observer'
-                           order by e.session_seq desc limit 1),
-      'last_event_at_ms', s.last_event_at_ms,
+      -- The session's latest record that is no judgement, and when: one
+      -- record, so a judgement moves neither.
+      'last_event_name', le.event_name,
+      'last_event_at_ms', le.recorded_at_ms,
+      -- The live execution's latest screen reading (`screen.observed`):
+      -- its state (`permission`, `ready`, `busy`, ...), where and when.
+      'screen_state', sc.state,
+      'screen_seq', sc.session_seq,
+      'screen_at_ms', sc.recorded_at_ms,
       -- The live execution's current turn, from its own records: the
       -- latest of its turn's start (`message.received`) and end
       -- (`turn.stopped`, `turn.failed`). `turn_open` is true while that is a
@@ -175,6 +138,26 @@ from (
      where s.live and e.session_id = s.session_id and e.execution_id = s.execution_id
        and e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
      order by e.session_seq desc limit 1) t on true
+  -- The active turn's open tool call: one opened after that turn record.
+  -- A call the turn's end (`turn.stopped`, `turn.failed`) or a newer turn
+  -- left open is closed with it.
+  left join lateral (
+    select o.tool_name, o.started_at_ms, e.kind -> 'detail' ->> 'summary' as summary
+      from agent_open_tools o
+      join spawn_events e on e.session_id = o.session_id and e.session_seq = o.session_seq
+     where s.live and o.session_id = s.session_id and o.execution_id = s.execution_id
+       and o.session_seq > coalesce(t.session_seq, 0)
+     order by o.session_seq desc limit 1) ot on true
+  left join lateral (
+    select e.event_name, e.recorded_at_ms from spawn_events e
+     where e.session_id = s.session_id and e.source <> 'observer'
+     order by e.session_seq desc limit 1) le on true
+  left join lateral (
+    select e.kind -> 'detail' ->> 'state' as state, e.session_seq, e.recorded_at_ms
+      from spawn_events e
+     where s.live and e.session_id = s.session_id and e.event_name = 'screen.observed'
+       and e.execution_id = s.execution_id
+     order by e.id desc limit 1) sc on true
 ) a";
 
 /// How the fleet and the decision ladder did over the last hour and day,
@@ -349,6 +332,9 @@ from (
     s.agent_id,
     s.live,
     s.execution_id,
+    -- A Bridge vouches for its engine now, as the fleet board reads it.
+    coalesce(s.live and s.execution_id = any(array(select spawn_watched_executions())), false)
+      as watched,
     ec.cause as end_cause,
     p.observation,
     p.observation_event_id,
@@ -752,29 +738,6 @@ impl PostgresStore {
     /// Every session with its judgement, task and activity, supervisor first.
     pub fn fleet_board(&self) -> Result<Value, StoreError> {
         self.query_json(FLEET_BOARD, &[])
-    }
-
-    /// The shards a Bridge watches now ([`BRIDGE_WATCH`]); `missing` the
-    /// shards none does.
-    pub fn bridge_watch(&self) -> Result<ShardCoverage, StoreError> {
-        let row = self.query_one(BRIDGE_WATCH, &[&ENGINE_CHECK_TRUSTED_MS])?;
-        let shard = |raw: i32| {
-            u16::try_from(raw).map_err(|_| StoreError::Backend(format!("invalid shard {raw}")))
-        };
-        let total = shard(row.get("total"))?;
-        let present = row
-            .get::<_, Vec<i32>>("present")
-            .into_iter()
-            .map(shard)
-            .collect::<Result<Vec<u16>, _>>()?;
-        let missing = (0..total)
-            .filter(|index| !present.contains(index))
-            .collect();
-        Ok(ShardCoverage {
-            total,
-            present,
-            missing,
-        })
     }
 
     /// Fleet health and the decision ladder over the last hour and day.

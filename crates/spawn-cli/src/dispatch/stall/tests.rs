@@ -41,6 +41,7 @@ fn worker(state: SemanticState, idle: bool) -> Facts {
         agent_id: "agent_resident_core".to_string(),
         live: true,
         execution_id: Some("exec_3".to_string()),
+        watched: true,
         end_cause: None,
         observation: Some(observation(state, idle, 20)),
         observation_event_id: Some(9),

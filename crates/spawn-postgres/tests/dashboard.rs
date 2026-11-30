@@ -15,7 +15,8 @@ use spawn_core::id::{
     AgentId, BranchName, CommandId, CommitId, ExecutionId, SessionId, WorkspaceId,
 };
 use spawn_core::observation::{Confidence, Observation, SemanticState};
-use spawn_core::port::{BridgeShard, CommandQueue, EventLog};
+use spawn_core::port::{CommandQueue, EventLog};
+use spawn_core::screen::ScreenState;
 use spawn_postgres::{PostgresStore, role_url_with_passfile};
 
 mod common;
@@ -558,9 +559,9 @@ fn the_fleet_shows_each_sessions_launch_without_secrets() {
     );
 }
 
-/// The shards a Bridge watches now, by index.
-fn watching(store: &PostgresStore) -> Vec<u16> {
-    store.bridge_watch().expect("the watch reads").present
+/// Whether the board, read by `store`, reads the session's engine watched.
+fn watched(store: &PostgresStore) -> bool {
+    row(&store.fleet_board().expect("the board reads"))["watched"] == true
 }
 
 /// The Bridge's session lock as a Bridge named `worker` takes it
@@ -577,34 +578,8 @@ fn bridge_lock(client: &mut postgres::Client, worker: &str) -> bool {
 }
 
 #[test]
-fn a_shard_is_watched_only_by_a_bridge_that_checked_its_engines_since_it_took_its_name() {
+fn an_execution_is_watched_only_by_the_lock_holders_own_check_that_saw_it_run() {
     let (store, schema) = store("board_watched");
-    let none: Vec<u16> = Vec::new();
-    let watch = store.bridge_watch().expect("the watch reads");
-    assert_eq!((watch.total, watch.missing), (1, vec![0]), "no Bridge runs");
-    assert_eq!(watching(&store), none);
-
-    // A Bridge that took its name holds its lock before it replayed the
-    // log or looked at an engine: it watches nothing yet. An execution
-    // whose engine died while no Bridge ran stays unreachable, never live.
-    let bridge = schema.store();
-    let (ownership, _) = bridge
-        .recover_worker("spawn-worker")
-        .expect("the Bridge takes its name");
-    assert_eq!(watching(&store), none, "no pass over its engines yet");
-    bridge
-        .record_engine_check("spawn-worker")
-        .expect("its first pass is recorded");
-    assert_eq!(watching(&store), vec![0], "it looked at its engines");
-
-    // The dashboard reads it, and the board, as its read-only login, which
-    // may run no shard function.
-    let login = role_url_with_passfile(&schema_url(&schema), "spawn_reader", None)
-        .expect("the reader's URL");
-    let reader =
-        PostgresStore::connect_with_options(&login, &spawn_postgres::ConnectOptions::default())
-            .expect("log in");
-    assert_eq!(watching(&reader), vec![0], "the reader sees it");
     let execution = ExecutionId::new("exec_watched").expect("valid execution");
     store
         .append(event(
@@ -614,44 +589,130 @@ fn a_shard_is_watched_only_by_a_bridge_that_checked_its_engines_since_it_took_it
             started(),
         ))
         .expect("append succeeds");
-    assert_eq!(
-        row(&reader.fleet_board().expect("the reader reads the board"))["execution_id"],
-        "exec_watched"
-    );
+    // A worker the dispatcher reads facts of, run by the same Bridge.
+    let worker_execution = ExecutionId::new("exec_worker_watched").expect("valid execution");
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new("agent_worker_watched").expect("valid agent"),
+            session_id: SessionId::new("session_worker_watched").expect("valid session"),
+            ..event(
+                Some(&worker_execution),
+                Source::Bridge,
+                Some("w1"),
+                started(),
+            )
+        })
+        .expect("append succeeds");
+    let dispatch_watched = |store: &PostgresStore| {
+        store
+            .dispatch_facts()
+            .expect("the dispatcher's facts")
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["session_id"] == "session_worker_watched")
+                    .cloned()
+            })
+            .expect("the worker's facts")["watched"]
+            == true
+    };
+    assert!(!watched(&store), "no Bridge runs");
 
-    // Its record expires: a hung Bridge stops counting.
+    // A Bridge that took its name holds its lock before it replayed the
+    // log or looked up a runner: it vouches for nothing yet.
+    let bridge = schema.store();
+    let (ownership, _) = bridge
+        .recover_worker("spawn-worker")
+        .expect("the Bridge takes its name");
+    assert!(!watched(&store), "no engine check yet");
+    // Its first pass found the engine gone and is ending it (or its final
+    // checkpoint fails): the check it commits does not list it, so the row
+    // still open in the log is no live engine, whichever moment it is read.
+    bridge
+        .record_engine_check("spawn-worker", &[])
+        .expect("a check that saw it gone");
+    assert!(!watched(&store), "a check that did not see it run");
+    bridge
+        .record_engine_check("spawn-worker", std::slice::from_ref(&execution))
+        .expect("a check that saw it run");
+    assert!(watched(&store), "its own check saw it run");
+    assert!(
+        !dispatch_watched(&store),
+        "the dispatcher: not the worker, which it did not see"
+    );
+    bridge
+        .record_engine_check(
+            "spawn-worker",
+            &[execution.clone(), worker_execution.clone()],
+        )
+        .expect("a check that saw both run");
+    assert!(watched(&store));
+    assert!(
+        dispatch_watched(&store),
+        "the dispatcher reads the same fact"
+    );
+    // A check vouches for the executions it saw run, never another's.
+    bridge
+        .record_engine_check("spawn-worker", std::slice::from_ref(&worker_execution))
+        .expect("a check that saw only the worker run");
+    assert!(
+        !watched(&store),
+        "the board: not an execution it did not see"
+    );
+    assert!(dispatch_watched(&store));
+    bridge
+        .record_engine_check("spawn-worker", std::slice::from_ref(&execution))
+        .expect("a check that saw it run");
+
+    // The dashboard reads it as its read-only login, which may run no
+    // shard function, and the dispatcher's facts read the same fact.
+    let login = role_url_with_passfile(&schema_url(&schema), "spawn_reader", None)
+        .expect("the reader's URL");
+    let reader =
+        PostgresStore::connect_with_options(&login, &spawn_postgres::ConnectOptions::default())
+            .expect("log in");
+    assert!(watched(&reader), "the reader sees it");
+
+    // Its check expires: a hung Bridge stops counting.
     let mut admin_client = admin(&schema);
     admin_client
         .execute(
             "update spawn_bridge_shards set checked_ms = spawn_now_ms() - 120001",
             &[],
         )
-        .expect("age the record");
-    assert_eq!(watching(&store), none, "an expired record");
-    bridge.record_engine_check("spawn-worker").expect("record");
-    assert_eq!(watching(&store), vec![0]);
-
-    // The Bridge restarts: the replacement takes the same name, which
-    // clears the record, and watches nothing until its own first pass.
+        .expect("age the check");
+    assert!(!watched(&store), "an expired check");
+    bridge
+        .record_engine_check("spawn-worker", std::slice::from_ref(&execution))
+        .expect("record");
+    assert!(watched(&store));
     drop(ownership);
-    assert_eq!(watching(&store), none, "its ownership let go");
+}
+
+#[test]
+fn a_killed_or_replaced_bridges_check_vouches_for_nothing() {
+    let (store, schema) = store("board_replaced");
+    let execution = ExecutionId::new("exec_replaced").expect("valid execution");
+    store
+        .append(event(
+            Some(&execution),
+            Source::Bridge,
+            Some("s1"),
+            started(),
+        ))
+        .expect("append succeeds");
+    let bridge = schema.store();
     let (ownership, _) = bridge
         .recover_worker("spawn-worker")
-        .expect("the replacement takes the name");
-    assert_eq!(watching(&store), none, "the replacement has not looked yet");
-    bridge.record_engine_check("spawn-worker").expect("record");
-    assert_eq!(watching(&store), vec![0]);
-    drop(ownership);
-
-    // A Bridge killed (SIGKILL, a lost host): its connection dies, its lock
-    // goes, its row and its last check stay. The replacement that takes
-    // the name inherits no check.
-    let crashed = schema.store();
-    let (ownership, _) = crashed
-        .recover_worker("spawn-worker")
         .expect("the Bridge takes its name");
-    crashed.record_engine_check("spawn-worker").expect("record");
-    assert_eq!(watching(&store), vec![0]);
+    bridge
+        .record_engine_check("spawn-worker", std::slice::from_ref(&execution))
+        .expect("a check that saw it run");
+    assert!(watched(&store));
+    let mut admin_client = admin(&schema);
+
+    // The Bridge is killed (SIGKILL, a lost host): its connection dies with
+    // its lock; its row and its last check stay.
     let killed: i64 = admin_client
         .query_one(
             "select count(pg_terminate_backend(l.pid)) from pg_locks l
@@ -663,7 +724,7 @@ fn a_shard_is_watched_only_by_a_bridge_that_checked_its_engines_since_it_took_it
         .get(0);
     assert_eq!(killed, 1, "one Bridge connection");
     drop(ownership);
-    drop(crashed);
+    drop(bridge);
     let checked: Option<i64> = admin_client
         .query_one(
             "select checked_ms from spawn_bridge_shards where worker = 'spawn-worker'",
@@ -672,51 +733,53 @@ fn a_shard_is_watched_only_by_a_bridge_that_checked_its_engines_since_it_took_it
         .expect("its row stays")
         .get(0);
     assert!(checked.is_some(), "its last check stays on its row");
-    let replacement = schema.store();
-    let (ownership, _) = replacement
-        .recover_worker("spawn-worker")
-        .expect("the replacement takes the name");
-    assert_eq!(
-        watching(&store),
-        none,
-        "the replacement has not looked at an engine"
-    );
-    drop(ownership);
+    assert!(!watched(&store), "nobody holds the lock");
 
-    // A lock no registered Bridge holds (an old binary, another schema's
-    // Bridge) watches nothing here, whatever its name.
-    assert!(bridge_lock(&mut admin_client, "spawn-worker"));
-    let elsewhere: bool = admin_client
-        .query_one(
-            "select pg_try_advisory_lock(1399957338, hashtext('spawn_elsewhere:bridge:spawn-worker'))",
+    // PR #352 review round 2: the replacement takes the lock in one call
+    // and registers in the next. Between them, the old check matches the
+    // lock's key but not its holder: it vouches for nothing.
+    let mut replacement = admin(&schema);
+    assert!(bridge_lock(&mut replacement, "spawn-worker"));
+    assert!(
+        !watched(&store),
+        "the old Bridge's check is no check of the new lock holder"
+    );
+    // PostgreSQL reused the dead Bridge's backend pid for the replacement:
+    // the old check now names the lock holder. Registering clears it, so
+    // the window is the one call between lock and registration.
+    replacement
+        .execute(
+            "update spawn_bridge_shards set checked_pid = pg_backend_pid(), checked_ms = spawn_now_ms()
+              where worker = 'spawn-worker'",
             &[],
         )
-        .expect("the lock")
-        .get(0);
-    assert!(elsewhere);
-    assert_eq!(watching(&store), none, "a lock alone is no engine check");
-    admin_client
+        .expect("the pid reused");
+    assert!(watched(&store), "a reused pid matches the old check");
+    replacement
+        .execute(
+            "select spawn_register_bridge_shard('spawn-worker', 0, 1,
+                    (select lock_key from spawn_bridge_shards where worker = 'spawn-worker'))",
+            &[],
+        )
+        .expect("the replacement registers");
+    assert!(
+        !watched(&store),
+        "registering clears the old check, a reused pid's too"
+    );
+    replacement
         .query("select pg_advisory_unlock_all()", &[])
         .expect("unlock");
-
-    // Sharded: a Bridge registered for shard 1 of 2 watches shard 1 alone,
-    // whatever its name says (`spawn-worker-shard-0-of-2` is a valid name).
-    let sharded = schema.store();
-    let (ownership, _) = sharded
-        .recover_worker_for_shard(
-            "spawn-worker-shard-0-of-2",
-            BridgeShard::partition(1, 2).expect("a shard"),
-        )
-        .expect("the Bridge takes shard 1");
-    sharded
-        .record_engine_check("spawn-worker-shard-0-of-2")
+    // Registered, the replacement vouches only after its own first check.
+    let next = schema.store();
+    let (ownership, _) = next
+        .recover_worker("spawn-worker")
+        .expect("the replacement takes the name");
+    assert!(!watched(&store), "taking the name clears the old check");
+    next.record_engine_check("spawn-worker", std::slice::from_ref(&execution))
         .expect("record");
-    let watch = store.bridge_watch().expect("the watch reads");
-    assert_eq!(
-        (watch.total, watch.present, watch.missing),
-        (2, vec![1], vec![0])
-    );
+    assert!(watched(&store));
     drop(ownership);
+    assert!(!watched(&store), "its ownership let go");
 }
 
 #[test]
@@ -974,4 +1037,69 @@ fn a_task_a_closed_gated_mission_keeps_may_be_restarted_never_reassigned() {
     store
         .task_restart(task, Some("stuck"))
         .expect("the restart takes it");
+}
+
+/// PR #352 review round 2: a question tool left open by a failed turn is
+/// no open call of the next turn; a judgement moves neither the last
+/// record's name nor its time; the latest screen reading is on the row.
+#[test]
+fn a_turns_end_closes_its_calls_and_a_judgement_moves_no_clock() {
+    let (store, _schema) = store("board_scope");
+    let execution = ExecutionId::new("exec_scope").expect("valid execution");
+    let append = |key: &str, kind: EventKind| {
+        store
+            .append(event(Some(&execution), Source::Bridge, Some(key), kind))
+            .expect("append succeeds");
+    };
+    let tool = |name: &str, id: &str| EventKind::ToolStarted {
+        tool_name: name.to_string(),
+        tool_use_id: id.to_string(),
+        summary: None,
+        summary_whole: false,
+    };
+    let activity = || row(&store.fleet_board().expect("board"))["activity"].clone();
+    append("s1", started());
+    append("m1", EventKind::MessageReceived);
+    append("q1", tool("AskUserQuestion", "q1"));
+    assert_eq!(
+        activity()["current_tool"],
+        "AskUserQuestion",
+        "asked in this turn"
+    );
+    append("f1", failed());
+    assert_eq!(
+        activity()["current_tool"],
+        Value::Null,
+        "the failed turn closed it"
+    );
+    append("m2", EventKind::MessageReceived);
+    assert_eq!(
+        activity()["current_tool"],
+        Value::Null,
+        "not the new turn's call"
+    );
+    append("b2", tool("Bash", "b2"));
+    assert_eq!(activity()["current_tool"], "Bash");
+
+    append(
+        "r2",
+        EventKind::ScreenObserved {
+            state: ScreenState::Busy,
+            evidence: "esc to interrupt".to_string(),
+        },
+    );
+    let before = activity();
+    assert_eq!(before["screen_state"], "busy", "{before}");
+    assert_eq!(before["last_event_name"], "screen.observed");
+    // A later millisecond, so a clock that read the judgement would move.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .append(judged(SemanticState::Working, 6))
+        .expect("a judgement");
+    let after = activity();
+    assert_eq!(after["last_event_name"], before["last_event_name"]);
+    assert_eq!(
+        after["last_event_at_ms"], before["last_event_at_ms"],
+        "a judgement is no record of the engine"
+    );
 }

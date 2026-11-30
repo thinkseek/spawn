@@ -28,6 +28,7 @@ import {
   taskLabelText,
   earlierConflictCount,
   missionProgressSummary,
+  buildSystemStatusModel,
   needsSummary,
   needsYou,
   judgeCommand,
@@ -73,6 +74,7 @@ function agent(session: string, fields: Partial<FleetAgent> = {}): FleetAgent {
     judgement: null,
     status: { kind: "idle", since_ms: NOW - 10 * MIN },
     delivered_task: null,
+    watched: true,
     label: null,
     task_title: null,
     mission_name: null,
@@ -526,12 +528,12 @@ test("working now: a supervisor no Bridge watches is unreachable, never idle, wo
   assert.deepEqual(model.working, []);
   assert.equal(
     doingWords(agent("session_supervisor", { status: { kind: "unreachable", since_ms: null } }), null, "zh"),
-    "失联",
+    "离线",
   );
   for (const status of [
     { kind: "idle", since_ms: null },
     { kind: "unreachable", since_ms: null },
-    { kind: "ended", at_ms: null, end: { how: "lost", evidence: null } },
+    { kind: "ended", at_ms: null, end: { how: "lost" } },
   ] as const) {
     const words = doingWords(agent("session_supervisor", { status }), null, "zh");
     assert.doesNotMatch(words, /等待|输入|等你/, `${status.kind}: ${words}`);
@@ -1201,4 +1203,27 @@ test("Home words a task's state, an agent's role and the conflict line in Chines
   assert.equal(agentNameText("worker · Supply PA T222", "en"), "worker · Supply PA T222");
   assert.equal(conflictText(2, 1, "zh"), "因冲突打回 3 次（1 次在早前尝试）");
   assert.equal(conflictText(1, 0, "zh"), null);
+});
+
+test("Home counts live only what a Bridge watches: a stalled end is not live", () => {
+  // Round 3 of #352: an execution whose end keeps failing is recorded live
+  // and was counted live; the server's `watched` is false for it.
+  const agents = [
+    agent("session_worker_objective_1", { status: { kind: "working", since_ms: NOW - MIN } }),
+    agent("session_worker_objective_2", {
+      watched: false,
+      status: { kind: "needs_owner", since_ms: NOW - MIN, ask: { what: "end_stalled" } },
+    }),
+    agent("session_supervisor", { role: "supervisor", watched: false, status: { kind: "unreachable", since_ms: null } }),
+  ];
+  const model = buildSystemStatusModel({
+    health: null,
+    liveness: { total: 1, up: 0 },
+    agents,
+    nodes: [{ state: "live" }],
+    missionProgress: missionProgressSummary(normalizeMissions({ missions: [], residents: [], holds: [] }), NOW),
+    actionCount: 0,
+    freshnessLevel: "fresh",
+  });
+  assert.equal(model.agentsLive, 1);
 });

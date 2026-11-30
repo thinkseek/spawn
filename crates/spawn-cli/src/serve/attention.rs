@@ -478,9 +478,11 @@ fn supervisor(facts: &Facts, question: &Value, for_owner: &Value) -> Value {
 }
 
 /// The supervisor's latest judgement, when it asks a person something, by
-/// a fact of the log ([module docs](self)): its live execution's latest turn
-/// has ended, and the Observer read a `HUMAN:` line in the reply it ended
-/// on (`human_question`), in a judgement of this turn: one that rests on
+/// the facts the fleet's status reads (serve/agent_status.rs): a Bridge
+/// vouches for its engine now (`watched`: a supervisor no Bridge reaches
+/// asks nothing, it is unreachable), its live execution's latest turn has
+/// ended, and the Observer read a `HUMAN:` line in the reply it ended on
+/// (`human_question`), in a judgement of this turn: one that rests on
 /// the turn's end ([`Facts::turn_seq`]) or on a later fact. A judgement of
 /// an earlier turn says nothing of the one that ended now: once a person
 /// answers and the answer's turn ends, the question that was answered
@@ -492,8 +494,12 @@ fn asks(facts: &Facts) -> Option<&Observation> {
     let of_this_turn = facts
         .turn_seq
         .is_some_and(|turn| observation.based_on_seq.0 >= turn);
-    (facts.live && facts.turn_ended && of_this_turn && observation.human_question.is_some())
-        .then_some(observation)
+    (facts.live
+        && facts.watched
+        && facts.turn_ended
+        && of_this_turn
+        && observation.human_question.is_some())
+    .then_some(observation)
 }
 
 /// What the supervisor asks, from the end of its transcript (`said`, none
@@ -1039,7 +1045,7 @@ mod tests {
     /// A live worker or the supervisor, judged `observation` at `at`.
     fn row(session: &str, agent: &str, observation: &Value, at: i64) -> Value {
         json!({
-            "session_id": session, "agent_id": agent, "live": true,
+            "session_id": session, "agent_id": agent, "live": true, "watched": true,
             "execution_id": format!("exec_{agent}"), "observation": observation,
             "observation_event_id": observation["based_on_seq"].as_i64().map(|seq| seq * 10),
             "observation_at_ms": at,
@@ -1698,6 +1704,12 @@ Baked for 41s · done 8:53 PM";
         let mut gone = rows[4].clone();
         gone.live = false;
         assert!(asks(&gone).is_none(), "its execution ended");
+        // PR #352 review round 2: a recorded question of a supervisor no
+        // Bridge vouches for is no question on Home or in the dispatch, as
+        // the fleet reads it unreachable.
+        let mut unreachable = rows[4].clone();
+        unreachable.watched = false;
+        assert!(asks(&unreachable).is_none(), "no Bridge reaches it");
         let mut sure = rows[4].clone();
         if let Some(observation) = sure.observation.as_mut() {
             observation.needs_human = Some(0.3);

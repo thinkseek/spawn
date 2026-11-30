@@ -9,8 +9,7 @@
  * four sections: in flight, landed or accepted, sent back, cancelled; the
  * retries of one objective are one group, its latest attempt the row. */
 
-import { reachable, statusWords } from "./agentStatus.ts";
-import type { AgentLivenessState, FleetAgent } from "./fleet";
+import type { FleetAgent } from "./fleet";
 import type { Locale } from "./i18n.ts";
 import type { Mission, MissionTask, Missions, TaskState } from "./missions";
 import type { ScorecardScope } from "./scorecard";
@@ -655,7 +654,7 @@ export function orderScopes<T extends Pick<ScorecardScope, "scope" | "mission" |
 }
 
 // ---------------------------------------------------------------------------
-// Execution liveness & snapshot freshness (#63)
+// Snapshot freshness (#63)
 
 export type SnapshotFreshnessLevel = "fresh" | "aging" | "frozen";
 
@@ -663,18 +662,7 @@ export const LIVENESS_THRESHOLDS = {
   snapshotStaleMs: 3 * 60_000,
   snapshotFrozenMs: 10 * 60_000,
   nodeHeartbeatDriftMs: 3 * 60_000,
-  agentQuietMs: 5 * 60_000,
-  agentStalledMs: 15 * 60_000,
 } as const;
-
-export interface AgentLivenessView {
-  state: AgentLivenessState;
-  label: string;
-  tone: "success" | "info" | "warning" | "muted";
-  pulse: boolean;
-  lastEventAtMs: number | null;
-  silenceMs: number | null;
-}
 
 export interface SnapshotFreshnessView {
   level: SnapshotFreshnessLevel;
@@ -683,53 +671,11 @@ export interface SnapshotFreshnessView {
   driftMs: number | null;
 }
 
-/** How a working agent reads by its silence. */
-type WorkingGrade = "active_heartbeat" | "quiet_working" | "loop_stalled";
-
-const WORKING_META: Record<
-  WorkingGrade,
-  { label: Record<Locale, string>; tone: AgentLivenessView["tone"]; pulse: boolean }
-> = {
-  active_heartbeat: { label: { zh: "实时推进", en: "Active" }, tone: "success", pulse: true },
-  quiet_working: { label: { zh: "静默运行", en: "Quiet" }, tone: "info", pulse: false },
-  loop_stalled: { label: { zh: "疑似停滞", en: "Stalled?" }, tone: "warning", pulse: false },
-};
-
 const SNAPSHOT_LABEL: Record<SnapshotFreshnessLevel, Record<Locale, string>> = {
   frozen: { zh: "快照冻结", en: "Frozen snapshot" },
   aging: { zh: "快照偏旧", en: "Stale snapshot" },
   fresh: { zh: "实时心跳", en: "Live" },
 };
-
-/** An agent's status pill at `now`: its status (agentStatus.ts) in words,
- * the same as everywhere else; a working agent graded by how long it has
- * been silent, from its last record and never a judgement's time (#63). A
- * job of its own after its turn ended is work it waits on, never a stall. */
-export function agentLiveness(agent: FleetAgent, now = Date.now(), locale: Locale = "zh"): AgentLivenessView {
-  const lastEventAtMs =
-    agent.last_event_at_ms ??
-    agent.activity.last_event_at_ms ??
-    agent.activity.turn_at_ms ??
-    agent.state_since_ms ??
-    agent.started_at_ms;
-  const status = agent.status;
-  const silenceMs = reachable(status) && lastEventAtMs !== null ? Math.max(0, now - lastEventAtMs) : null;
-  if (status?.kind === "working") {
-    const onOwnJob = agent.activity.turn_open === false && agent.activity.jobs.length > 0;
-    const grade: WorkingGrade =
-      silenceMs === null || silenceMs < LIVENESS_THRESHOLDS.agentQuietMs
-        ? "active_heartbeat"
-        : silenceMs >= LIVENESS_THRESHOLDS.agentStalledMs && !onOwnJob
-          ? "loop_stalled"
-          : "quiet_working";
-    const meta = WORKING_META[grade];
-    return { state: grade, label: meta.label[locale], tone: meta.tone, pulse: meta.pulse, lastEventAtMs, silenceMs };
-  }
-  const words = statusWords(status, locale);
-  const state: AgentLivenessState =
-    status?.kind === "idle" ? "waiting_idle" : status?.kind === "needs_owner" ? "blocked" : "offline";
-  return { state, label: words.label, tone: words.tone, pulse: false, lastEventAtMs, silenceMs };
-}
 
 /** Classify fleet/missions snapshot freshness at `now`, flagging stale/frozen
  * control planes when `generated_at_ms` ages or trails live node heartbeats. */

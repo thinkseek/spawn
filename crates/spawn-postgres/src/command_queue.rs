@@ -191,12 +191,24 @@ impl CommandQueue for PostgresStore {
         }))
     }
 
-    fn record_engine_check(&self, worker: &str) -> Result<(), StoreError> {
-        // A direct owner-only update, as the lease recovery's: only the
-        // Bridge that holds the name records its checks.
+    fn record_engine_check(
+        &self,
+        worker: &str,
+        running: &[spawn_core::id::ExecutionId],
+    ) -> Result<(), StoreError> {
+        // A direct owner-only update, as the lease recovery's, on the
+        // connection that holds the worker's lock (the ownership shares
+        // it): `pg_backend_pid()` names that lock holder.
+        let running: Vec<&str> = running
+            .iter()
+            .map(spawn_core::id::ExecutionId::as_str)
+            .collect();
         self.execute(
-            "update spawn_bridge_shards set checked_ms = spawn_now_ms() where worker = $1",
-            &[&worker],
+            "update spawn_bridge_shards
+                set checked_ms = spawn_now_ms(), checked_pid = pg_backend_pid(),
+                    checked_executions = $2
+              where worker = $1",
+            &[&worker, &running],
         )?;
         Ok(())
     }
