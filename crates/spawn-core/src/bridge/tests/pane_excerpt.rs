@@ -149,3 +149,70 @@ fn a_blank_pane_has_no_tail_excerpt() {
         assert_eq!(super::format_pane_tail_excerpt(pane), None, "{pane:?}");
     }
 }
+
+#[allow(clippy::cast_possible_truncation)] // the review's regression, verbatim: 58 and 200 fit
+#[test]
+fn pr357_review_wrapped_key_stays_out_of_pane_excerpt() {
+    use crate::tui::{RawStyledSnapshot, SnapshotObservation, TerminalLiveState, TuiSnapshot};
+
+    // 97 hash-derived bytes encoded as 64, 64 and 4 base64 characters.
+    let rows = [
+        "X8mrDVvBczHyGbVQvn6burOLwJYNNkeRH7cMsYClWWIh5I1R0ufk8JHqPYdph8JF",
+        "niV2P12PwnoKZ+B0tqMPI25C3tDmukgOiBd4n9m/khal4Z9N329t62jmTHY97IhH",
+        "FQ==",
+    ];
+    let begin = "-----BEGIN RSA PRIVATE KEY-----";
+    let end = "-----END RSA PRIVATE KEY-----";
+    let mut surviving = Vec::new();
+    for cols in [200, 58] {
+        let fragments: Vec<&str> = rows
+            .iter()
+            .flat_map(|row| {
+                let (head, tail) = row.split_at(row.len().min(cols));
+                [head, tail].into_iter().filter(|chunk| !chunk.is_empty())
+            })
+            .collect();
+        for (name, first, last) in [
+            ("whole", Some(begin), Some(end)),
+            ("BEGIN only", Some(begin), None),
+            ("END only", None, Some(end)),
+            ("middle/markerless", None, None),
+        ] {
+            let lines: Vec<_> = first
+                .into_iter()
+                .chain(fragments.iter().copied())
+                .chain(last)
+                .collect();
+            let paint = format!("\x1b[H\x1b[2J{}\x1b[?9001l", lines.join("\r\n"));
+            let snapshot = TuiSnapshot::from_styled_vt(
+                RawStyledSnapshot {
+                    address: "t1",
+                    cols: cols as u16,
+                    rows: 24,
+                    live_state: TerminalLiveState::Live { pid: None },
+                    title: None,
+                    raw_vt: &paint,
+                },
+                SnapshotObservation::default(),
+            );
+            let pane = snapshot.plain_text();
+            assert_eq!(pane, lines.join("\n"));
+            let excerpt = super::format_pane_tail_excerpt(&pane).unwrap();
+            // The short final row has no context in a markerless read.
+            let leaked = fragments
+                .iter()
+                .filter(|fragment| {
+                    (name != "middle/markerless" || **fragment != rows[2])
+                        && excerpt.contains(**fragment)
+                })
+                .count();
+            if leaked > 0 {
+                surviving.push((cols, name, leaked));
+            }
+        }
+    }
+    assert!(
+        surviving.is_empty(),
+        "(columns, view, leaked fragments): {surviving:?}"
+    );
+}
