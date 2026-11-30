@@ -15,10 +15,11 @@ use spawn_core::id::{
     AgentId, BranchName, CommandId, CommitId, ExecutionId, SessionId, WorkspaceId,
 };
 use spawn_core::observation::{Confidence, Observation, SemanticState};
-use spawn_core::port::EventLog;
+use spawn_core::port::{CommandQueue, EventLog};
+use spawn_postgres::{PostgresStore, role_url_with_passfile};
 
 mod common;
-use common::{admin, store};
+use common::{admin, schema_url, store};
 
 fn agent() -> AgentId {
     AgentId::new("agent_board").expect("valid agent")
@@ -554,5 +555,291 @@ fn the_fleet_shows_each_sessions_launch_without_secrets() {
     assert_eq!(
         row(&store.fleet_board().expect("board"))["launch"],
         expected
+    );
+}
+
+/// The shards a Bridge watches now, by index.
+fn watching(store: &PostgresStore) -> Vec<u16> {
+    store.bridge_watch().expect("the watch reads").present
+}
+
+/// The Bridge's session lock as a Bridge named `worker` takes it
+/// (`command_queue.rs`, `WORKER_LOCK`), in `client`'s schema; true when
+/// taken.
+fn bridge_lock(client: &mut postgres::Client, worker: &str) -> bool {
+    client
+        .query_one(
+            "select pg_try_advisory_lock(1399957338, hashtext(current_schema() || ':bridge:' || $1))",
+            &[&worker],
+        )
+        .expect("the lock")
+        .get(0)
+}
+
+#[test]
+fn a_shard_is_watched_only_while_a_bridge_of_this_schema_holds_its_lock() {
+    let (store, schema) = store("board_watched");
+    let none: Vec<u16> = Vec::new();
+    let watch = store.bridge_watch().expect("the watch reads");
+    assert_eq!((watch.total, watch.missing), (1, vec![0]), "no Bridge runs");
+    assert_eq!(watching(&store), none);
+
+    // The factory loop's Bridge of 2026-11-30: it holds its lock with no
+    // row in spawn_bridge_shards. The default name is found by its lock.
+    let mut bridge = admin(&schema);
+    assert!(bridge_lock(&mut bridge, "spawn-worker"));
+    let rows: i64 = bridge
+        .query_one("select count(*) from spawn_bridge_shards", &[])
+        .expect("the registered Bridges")
+        .get(0);
+    assert_eq!(rows, 0, "nothing registered");
+    assert_eq!(watching(&store), vec![0], "the default Bridge's lock");
+
+    // The dashboard reads it, and the board, as its read-only login, which
+    // may run no shard function.
+    let login = role_url_with_passfile(&schema_url(&schema), "spawn_reader", None)
+        .expect("the reader's URL");
+    let reader =
+        PostgresStore::connect_with_options(&login, &spawn_postgres::ConnectOptions::default())
+            .expect("log in");
+    assert_eq!(watching(&reader), vec![0], "the reader sees the lock");
+    let execution = ExecutionId::new("exec_watched").expect("valid execution");
+    store
+        .append(event(
+            Some(&execution),
+            Source::Bridge,
+            Some("s1"),
+            started(),
+        ))
+        .expect("append succeeds");
+    assert_eq!(
+        row(&reader.fleet_board().expect("the reader reads the board"))["execution_id"],
+        "exec_watched"
+    );
+
+    bridge
+        .query("select pg_advisory_unlock_all()", &[])
+        .expect("unlock");
+    assert_eq!(watching(&store), none, "its lock let go");
+
+    // Another schema's Bridge, and a lock of a name no Bridge registered,
+    // watch nothing here.
+    let elsewhere: bool = bridge
+        .query_one(
+            "select pg_try_advisory_lock(1399957338, hashtext('spawn_elsewhere:bridge:spawn-worker'))",
+            &[],
+        )
+        .expect("the lock")
+        .get(0);
+    assert!(elsewhere);
+    assert!(bridge_lock(&mut bridge, "nobody-registered"));
+    assert_eq!(watching(&store), none, "neither is this schema's Bridge");
+    bridge
+        .query("select pg_advisory_unlock_all()", &[])
+        .expect("unlock");
+
+    // A Bridge of another name counts once it registered, as every Bridge
+    // that takes its name does (`recover_worker`), until it lets go.
+    let other = schema.store();
+    let (ownership, _) = other
+        .recover_worker("spawn-east")
+        .expect("the Bridge takes its name");
+    assert_eq!(watching(&store), vec![0], "a registered Bridge's lock");
+    drop(ownership);
+    assert_eq!(watching(&store), none, "its ownership let go");
+
+    // Sharded: the default name of shard 1 of 2 watches shard 1 alone.
+    bridge
+        .batch_execute(
+            "insert into spawn_shard_topology (singleton, shard_total, updated_at_ms)
+             values (true, 2, 0)
+             on conflict (singleton) do update set shard_total = 2",
+        )
+        .expect("two shards");
+    assert!(bridge_lock(&mut bridge, "spawn-worker-shard-1-of-2"));
+    let watch = store.bridge_watch().expect("the watch reads");
+    assert_eq!(
+        (watch.total, watch.present, watch.missing),
+        (2, vec![1], vec![0])
+    );
+}
+
+#[test]
+fn the_board_carries_the_turn_the_open_call_and_the_end_its_bridge_recorded() {
+    let (store, schema) = store("board_end");
+    let board = |store: &PostgresStore| row(&store.fleet_board().expect("board"));
+    let at = |name: &str| -> (i64, i64) {
+        let row = admin(&schema)
+            .query_one(
+                "select recorded_at_ms, session_seq from spawn_events
+                  where session_id = 'session_board' and event_name = $1
+                  order by session_seq desc limit 1",
+                &[&name],
+            )
+            .expect("the record");
+        (row.get(0), row.get(1))
+    };
+    let first = ExecutionId::new("exec_end_1").expect("valid execution");
+    let append = |execution: &ExecutionId, key: &str, kind: EventKind| {
+        store
+            .append(event(Some(execution), Source::Bridge, Some(key), kind))
+            .expect("append succeeds");
+    };
+    append(&first, "s1", started());
+    let fresh = board(&store);
+    assert_eq!(fresh["ended"], Value::Null, "{fresh}");
+    assert_eq!(fresh["end_stalled_at_ms"], Value::Null);
+    assert_eq!(fresh["activity"]["turn_seq"], Value::Null, "no turn began");
+
+    // The turn's place in the session and the open call's start.
+    append(&first, "m1", EventKind::MessageReceived);
+    append(
+        &first,
+        "t1",
+        EventKind::ToolStarted {
+            tool_name: "Bash".to_string(),
+            tool_use_id: "t1".to_string(),
+            summary: None,
+            summary_whole: false,
+        },
+    );
+    let (_, turn_seq) = at("message.received");
+    let (tool_at, _) = at("tool.started");
+    let activity = board(&store)["activity"].clone();
+    assert_eq!(activity["turn_seq"], json!(turn_seq), "{activity}");
+    assert_eq!(activity["current_tool"], "Bash");
+    assert_eq!(activity["current_tool_at_ms"], json!(tool_at), "{activity}");
+
+    // Its end keeps failing: the work stays mounted.
+    append(
+        &first,
+        "x1",
+        EventKind::ExecutionEndStalled {
+            cause: EndCause::Lost,
+            exit_code: None,
+            failures: 2,
+            error: "the final checkpoint failed".to_string(),
+        },
+    );
+    let (stalled_at, _) = at("execution.end_stalled");
+    let stalled = board(&store);
+    assert_eq!(stalled["end_stalled_at_ms"], json!(stalled_at), "{stalled}");
+    assert_eq!(stalled["ended"], Value::Null, "still running");
+
+    // The Bridge ends it: lost, with what it saw.
+    let evidence = "its terminal spawn-exec_end_1 is gone; its runner wrote no exit status";
+    append(
+        &first,
+        "e1",
+        EventKind::ExecutionEnded {
+            cause: EndCause::Lost,
+            exit_code: None,
+            signal: None,
+            evidence: Some(evidence.to_string()),
+        },
+    );
+    let lost = board(&store);
+    assert_eq!(lost["live"], false);
+    assert_eq!(
+        lost["ended"],
+        json!({"cause": "lost", "exit_code": null, "signal": null, "evidence": evidence}),
+        "{lost}"
+    );
+    assert_eq!(
+        lost["end_stalled_at_ms"],
+        Value::Null,
+        "an ended run stalls no more"
+    );
+    assert_eq!(lost["activity"]["turn_seq"], Value::Null, "no live turn");
+    assert_eq!(lost["activity"]["current_tool_at_ms"], Value::Null);
+
+    // The next execution's own end, a kill, replaces it.
+    let second = ExecutionId::new("exec_end_2").expect("valid execution");
+    append(&second, "s2", started());
+    assert_eq!(board(&store)["ended"], Value::Null, "running again");
+    append(
+        &second,
+        "e2",
+        EventKind::ExecutionEnded {
+            cause: EndCause::Exited,
+            exit_code: None,
+            signal: Some(9),
+            evidence: None,
+        },
+    );
+    assert_eq!(
+        board(&store)["ended"],
+        json!({"cause": "exited", "exit_code": null, "signal": 9, "evidence": null})
+    );
+}
+
+#[test]
+fn the_board_names_the_delivered_task_a_person_may_move_and_none_once_it_moved() {
+    let (store, _schema) = store("board_task");
+    let execution = ExecutionId::new("exec_board").expect("valid execution");
+    store
+        .append(event(
+            Some(&execution),
+            Source::Bridge,
+            Some("s1"),
+            started(),
+        ))
+        .expect("append succeeds");
+    let board = |store: &PostgresStore| row(&store.fleet_board().expect("board"));
+    assert_eq!(
+        board(&store)["delivered_task"],
+        Value::Null,
+        "it holds none"
+    );
+
+    // A worker's delivered task is the one a person may restart or
+    // reassign; once reassigned, its old session holds none.
+    let mission = store.mission_add("Work", &json!([]), "human").expect("add");
+    let task = store
+        .task_assign(
+            mission,
+            "ephemeral",
+            "moved",
+            "Do the work and report.",
+            "cheap",
+        )
+        .expect("assign");
+    store.task_delivered(task, 1).expect("delivered");
+    let worker_session = format!("session_worker_moved_{task}");
+    store
+        .append(NewEvent {
+            agent_id: AgentId::new(format!("agent_worker_moved_{task}")).expect("valid agent"),
+            session_id: SessionId::new(worker_session.clone()).expect("valid session"),
+            execution_id: Some(ExecutionId::new("exec_moved").expect("valid execution")),
+            source: Source::Bridge,
+            source_event_id: Some("s1".to_string()),
+            kind: started(),
+        })
+        .expect("append succeeds");
+    let worker_row = |store: &PostgresStore| {
+        store
+            .fleet_board()
+            .expect("board")
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["session_id"] == worker_session.as_str())
+            })
+            .cloned()
+            .expect("the worker's row")
+    };
+    assert_eq!(worker_row(&store)["delivered_task"], json!(task));
+    assert_eq!(
+        board(&store)["delivered_task"],
+        Value::Null,
+        "not the board's task"
+    );
+    store
+        .task_reassign(task, Some("stuck"))
+        .expect("reassigned");
+    assert_eq!(
+        worker_row(&store)["delivered_task"],
+        Value::Null,
+        "its task went to a fresh worker"
     );
 }

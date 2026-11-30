@@ -71,6 +71,8 @@ function agent(session: string, fields: Partial<FleetAgent> = {}): FleetAgent {
       executions: 1,
     },
     judgement: null,
+    status: { kind: "idle", since_ms: NOW - 10 * MIN },
+    delivered_task: null,
     label: null,
     task_title: null,
     mission_name: null,
@@ -448,8 +450,16 @@ test("working now: live agents with a task or a running turn, each by its one na
     [
       agent("session_supervisor", { role: "supervisor", state: "WAITING" }),
       agent("session_worker_objective_222", { state: "WAITING" }),
-      agent("session_worker_objective_300", { state: "WORKING", activity: { ...agent("x").activity, current_tool: "Bash", current_tool_summary: "cargo test -p spawn-cli" } }),
-      agent("session_worker_objective_100", { live: false, state: "WORKING" }),
+      agent("session_worker_objective_300", {
+        state: "WORKING",
+        status: { kind: "working", since_ms: NOW - MIN },
+        activity: { ...agent("x").activity, current_tool: "Bash", current_tool_summary: "cargo test -p spawn-cli" },
+      }),
+      agent("session_worker_objective_100", {
+        live: false,
+        state: "WORKING",
+        status: { kind: "ended", at_ms: NOW - HOUR, end: { how: "exited", code: 0 } },
+      }),
     ],
     context,
   );
@@ -463,7 +473,7 @@ test("working now: live agents with a task or a running turn, each by its one na
   assert.deepEqual(model.idle.map((entry) => entry.name), ["supervisor"]);
 });
 
-test("working now is unchanged: an agent waiting at its prompt on an assigned or a delivered task says so, never in work", () => {
+test("working now: an idle agent on an assigned or a delivered task says idle, never in work", () => {
   const supply = mission(6, "Supply PA", [
     task(268, "assigned", { session_id: "session_worker_objective_268", agent_id: "agent_worker_objective_268" }),
     task(269, "delivered", { session_id: "session_worker_objective_269", agent_id: "agent_worker_objective_269" }),
@@ -475,23 +485,56 @@ test("working now is unchanged: an agent waiting at its prompt on an assigned or
     [
       agent("session_worker_objective_268", { state: "WAITING" }),
       agent("session_worker_objective_269", { state: "WAITING" }),
-      agent("session_worker_objective_270", { state: "WORKING" }),
-      agent("session_worker_objective_271", { state: "WORKING" }),
+      agent("session_worker_objective_270", { state: "WORKING", status: { kind: "working", since_ms: NOW - MIN } }),
+      agent("session_worker_objective_271", { state: "WORKING", status: { kind: "working", since_ms: NOW - MIN } }),
     ],
     context,
   );
   assert.deepEqual(
     model.working.map((entry) => [entry.name, entry.doing]),
     [
-      ["worker · Supply PA T268", "waiting at its prompt"],
-      ["worker · Supply PA T269", "waiting at its prompt"],
-      ["worker · Supply PA T270", "working"],
-      ["worker · Supply PA T271", "working"],
+      ["worker · Supply PA T268", "Idle"],
+      ["worker · Supply PA T269", "Idle"],
+      ["worker · Supply PA T270", "Working"],
+      ["worker · Supply PA T271", "Working"],
     ],
   );
   for (const id of [268, 269]) {
     const held = heldTask({ session_id: `session_worker_objective_${id}`, agent_id: `agent_worker_objective_${id}` }, context);
-    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held), "waiting at its prompt");
+    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held), "Idle");
+    assert.equal(doingWords(agent(`session_worker_objective_${id}`), held, "zh"), "空闲");
+  }
+});
+
+test("working now: a supervisor no Bridge watches is unreachable, never idle, working or waiting for input", () => {
+  // 2026-11-30: the judge said WAITING (needs_human 0.66) beside a record
+  // that says running. With no Bridge watching, the page says unreachable.
+  const model = agentsNow(
+    [
+      agent("session_supervisor", {
+        role: "supervisor",
+        state: "WAITING",
+        status: { kind: "unreachable", since_ms: NOW - 2 * HOUR },
+      }),
+      agent("session_worker_objective_300", { status: { kind: "idle", since_ms: NOW - MIN } }),
+    ],
+    fleetContext(missions([])),
+    "zh",
+  );
+  assert.deepEqual(model.unreachable, [{ session_id: "session_supervisor", name: "主控", since_ms: NOW - 2 * HOUR }]);
+  assert.deepEqual(model.idle.map((entry) => entry.session_id), ["session_worker_objective_300"]);
+  assert.deepEqual(model.working, []);
+  assert.equal(
+    doingWords(agent("session_supervisor", { status: { kind: "unreachable", since_ms: null } }), null, "zh"),
+    "失联",
+  );
+  for (const status of [
+    { kind: "idle", since_ms: null },
+    { kind: "unreachable", since_ms: null },
+    { kind: "ended", at_ms: null, end: { how: "lost", evidence: null } },
+  ] as const) {
+    const words = doingWords(agent("session_supervisor", { status }), null, "zh");
+    assert.doesNotMatch(words, /等待|输入|等你/, `${status.kind}: ${words}`);
   }
 });
 

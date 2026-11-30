@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, IdempotencyKey, SessionId};
 use spawn_core::port::EventLog;
-use spawn_postgres::{HumanTask, PostgresStore, role_url_with_passfile};
+use spawn_postgres::{HumanTask, MoveRefusal, PostgresStore, role_url_with_passfile};
 
 mod common;
 use common::{admin, schema_url, store};
@@ -287,7 +287,7 @@ fn the_page_restarts_and_reassigns_through_its_own_function_alone() {
     else {
         panic!("the supervisor holds no delivered task");
     };
-    assert!(why.contains("holds no delivered task"), "{why}");
+    assert_eq!(why, MoveRefusal::NoTaskToMove);
     assert!(
         page.human_task(&session, "stop", None, &key("k-bad-action"))
             .is_err(),
@@ -395,7 +395,7 @@ fn human_restart_and_reassign_enforce_idempotency_replay_and_conflict() {
         else {
             panic!("{label} reuse refused");
         };
-        assert!(conflict.contains("already used"), "{label}: {conflict}");
+        assert_eq!(conflict, MoveRefusal::KeyUsed, "{label}");
     }
     assert_eq!(records(&mut client, "task.restarted").len(), 1);
 
@@ -435,7 +435,7 @@ fn human_restart_and_reassign_enforce_idempotency_replay_and_conflict() {
         else {
             panic!("{label} refused");
         };
-        assert!(conflict.contains("already used"), "{label}: {conflict}");
+        assert_eq!(conflict, MoveRefusal::KeyUsed, "{label}");
     }
     assert_eq!(records(&mut client, "task.cancelled").len(), 1);
 }

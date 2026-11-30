@@ -121,13 +121,21 @@ writes nothing, so the page knows before it offers the box.
 | --- | --- | --- | --- | --- |
 | POST | `/api/sessions/<id>/input` | A person's input to a session, `{"text", "key"}`, typed when the agent's turn ends; 202 with the command | `spawn say <agent> <message> [...]` or `spawn submit --principal human --action '{"type":"input",...}'`: the same command | web (agent detail, the supervisor's box) |
 | POST | `/api/sessions/<id>/key` | A named key (escape, up, down, left, right, enter, y, n, digit1 to digit9; a bare `1` to `9` is its digit), `{"name", "key"}`, sent at once | `spawn submit --principal human --action '{"type":"key",...}'` | web (terminal panel) |
-| POST | `/api/sessions/<id>/restart` | Restarts the session's delivered task on a fresh execution, `{"reason", "key"}` (with `Idempotency-Key` header; 202 replay for same key/reason, 409 conflict) | `spawn task restart --id <task>` (by task, not by session) | web (agent detail) |
-| POST | `/api/sessions/<id>/reassign` | Moves the session's delivered task to a fresh worker, `{"reason", "key"}` (with `Idempotency-Key` header; 202 replay for same key/reason, 409 conflict) | `spawn task reassign --id <task>` (by task) | web (agent detail) |
+| POST | `/api/sessions/<id>/restart` | Restarts the session's delivered task on a fresh execution, `{"reason", "key"}` (with `Idempotency-Key` header; 202 replay for same key/reason; a refusal is 409 with `refused`, below) | `spawn task restart --id <task>` (by task, not by session) | web (agent detail) |
+| POST | `/api/sessions/<id>/reassign` | Moves the session's delivered task to a fresh worker, `{"reason", "key"}` (with `Idempotency-Key` header; 202 replay for same key/reason; a refusal is 409 with `refused`, below) | `spawn task reassign --id <task>` (by task) | web (agent detail) |
 | POST | `/api/missions/<id>/resume` | Resumes the mission from the named halt, `{"halt", "key"}` | `spawn mission resume --id N` (which also ends a pause) | web (Home, Needs you) |
 | POST | `/api/master/message` | A person's message to the supervisor, `{"text", "mode", "key"}` (`mode` auto, steer, queue or restart; auto by default), through `spawn_human_master_message`: a stopped or stopping supervisor is woken first, the message typed when its turn ends; 202 with the command ids; the same request again answers the first call's ids, another under the key is 409 | `spawn submit --principal human --session session_supervisor --action '{"type":"input",...}'` (no wake, no mode) | web (Home, `master.ts`: Master Control, with the offline outbox `outbox.ts`) |
 | POST | `/api/approvals/<session_id>/act` | Answers one prompt of `/api/approvals`, `{"action", "approval_id", "choice_id", "keys", "text", "key"}`: `allow`, `allow_always` and `deny` need the item's `approval_id` (400 without) and press its keys only while the pane still shows that prompt (409 otherwise); `choice_id`, the option's `id`, presses that option, which must be of the action (409 otherwise), and without it an action several options share is 409 (ambiguous); `keys` presses named keys, with an `approval_id` only while that prompt shows (409 otherwise) and with a `choice_id` that option's keys; `text` types a text; 202 with the command ids | `spawn submit --principal human --action '{"type":"key",...}'`, one per key | web (Home, `approvals.ts`: the approvals queue's buttons) |
 | POST | `/api/features/scan` | A fresh read-only scan of the feature registry's coverage; changes no file | `spawn features scan` | web (Coverage) |
 | POST | `/api/features/associate` | Associates one file with features and saves the registry | `spawn features associate --path <file> --feature <id>` | web (Coverage) |
+
+A refused restart or reassign is 409 with `{"error", "refused"}`:
+`refused` is `no_task_to_move` (the session holds no delivered task: there
+is nothing to restart or reassign) or `key_used` (the request's key was
+used for another move), and `error` says so in plain words. A page shows
+its own words for the kind, never `error`; `/api/fleet`'s
+`delivered_task` and `status` say beforehand whether a move can be made
+(the next section).
 
 The two feature writes do not touch the database and do not use the
 `spawn_human` login: `associate` changes the feature registry file
@@ -447,6 +455,44 @@ supervisor digests and `/api/alerts` notices (`notice: true`):
   `owner_requests`, and in-flight `accepted`/`landing` candidate heads. Active
   `source_main_advanced` notices feed `Why::MainAdvanced` in supervisor digests,
   deduplicated per notice via `missions main-advanced-<id>` tags.
+
+## An agent's status (`GET /api/fleet` `agents[].status`)
+
+Each agent of `/api/fleet` carries one closed `status`, the first thing a
+page says about it, derived on the server
+([`serve/agent_status.rs`](../crates/spawn-cli/src/serve/agent_status.rs))
+from the agent's records and from whether a Bridge watches it now:
+
+| `kind` | When | More |
+| --- | --- | --- |
+| `working` | a turn runs, a tool call is open, or a background job it started runs | `since_ms` |
+| `idle` | its turn ended and nothing is pending | `since_ms`: the turn's end |
+| `needs_owner` | by a fact of its records: a permission dialog the Observer saw on this turn, a `HUMAN:` question in the reply its turn ended on, an open question tool (`AskUserQuestion`), or an end that keeps failing (`execution.end_stalled`) | `since_ms`, `ask`: `{"what": "permission"}`, `{"what": "question", "text"}` (`text` null for the tool), `{"what": "end_stalled"}` |
+| `ended` | its latest execution ended, or it never had one | `at_ms`, `end`: `{"how": "exited", "code"}`, `{"how": "killed", "signal"}`, `{"how": "stopped"}`, `{"how": "lost", "evidence"}`, `{"how": "never_started"}` |
+| `unreachable` | recorded running, but no Bridge watches it: nothing can tell whether its engine runs, and nothing typed reaches it | `since_ms`: the last record heard from it |
+
+Only `needs_owner` means "waiting for you". The judge's `state` and
+`judgement` stay on the row as its opinion; a page never shows them as the
+agent's status.
+
+`watched` is whether a Bridge watches the agent: a Bridge's session lock
+(namespace 1399957338, `hashtext(<schema>:bridge:<worker>)`) is held in
+this database for the shard the session is in, by a connection that ran a
+statement within the last 10 minutes. It is the factory host's own
+connection to this database, so a control plane with no terminals of its
+own (GCP) reads it; a Bridge that watches ends an engine that exited or
+vanished on its next tick, so a running record it watches is a running
+engine.
+
+The row's other facts for it: `ended` (`{"cause", "exit_code", "signal",
+"evidence"}` of the latest execution's end, null while it runs),
+`end_stalled_at_ms`, `delivered_task` (the task a restart or reassign
+would move, null when none) and `activity.turn_seq`,
+`activity.current_tool_at_ms`. `liveness_state` (`active_heartbeat`,
+`quiet_working`, `loop_stalled`, `waiting_idle`, `blocked`, `offline`) is
+worded from `status`. An agent card offers restart and reassign only with
+a `delivered_task` and a status other than `unreachable`, and otherwise
+says why in plain words.
 
 ## Fleet storage breakdown & shared build caches (`GET /api/fleet` `health.storage`, PR #180 / PR #184)
 

@@ -39,6 +39,7 @@ import { clockTime, formatDuration, relativeTime } from "../../format";
 import { commandSummary, foldCommands, inputAt, inputLeads, principalWords } from "../../commands";
 import { messageLine } from "../../messages.ts";
 import { doingWords } from "../../home";
+import { cardMoves, moveRefusalWords, statusSince, statusWords, type AgentStatus } from "../../agentStatus";
 import { forHowLong, historyClock, judgementLine, judgementRuns, judgementSpeaks, runLabel, summaryTask } from "../../agentPage";
 import type { HeldTask, JudgementRun } from "../../agentPage";
 import { recentToolRows, rowText, runEnd } from "../../trace";
@@ -123,11 +124,14 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
 
   const { locale } = useLocale();
   const liveness = agentLiveness(agent, Date.now(), locale);
-  // One status pill: the judged state and the process fold into its tooltip.
+  // One status pill (agentStatus.ts); what more its status says, and the
+  // judge's opinion as the judge's, fold into its tooltip.
   const statusTitle = [
-    `${tr(locale, "判断状态", "Judged state")}: ${stateLabelUpper(agent.state, locale)}`,
-    agent.live ? tr(locale, "进程运行中", "Process running") : tr(locale, "进程已结束", "Process ended"),
-  ].join(" · ");
+    statusWords(agent.status, locale).detail,
+    `${tr(locale, "Jev 判断", "Jev's judgement")}: ${stateLabelUpper(agent.state, locale)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <Drawer
@@ -176,7 +180,13 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
       <div className="min-h-0 flex-1 overflow-y-auto bg-app-shell">
         <AgentSummary agent={agent} held={held} commands={commands.data} />
         {agent.role === "worker" && (
-          <WorkerMoves sessionId={sessionId} to={shownName} onOpenTimeline={onOpenTimeline} />
+          <WorkerMoves
+            sessionId={sessionId}
+            to={shownName}
+            status={agent.status}
+            deliveredTask={agent.delivered_task}
+            onOpenTimeline={onOpenTimeline}
+          />
         )}
         <div className="grid gap-3 p-3 sm:p-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
           <div className="flex min-w-0 flex-col gap-3">
@@ -255,19 +265,27 @@ const MOVE_WORDS: Record<Move, Record<Locale, { button: string; hint: string; do
 
 /** A stalled worker's two ways back, each asking for a reason: Restart (a
  * fresh execution of its own session, its work kept) and Reassign (its task
- * to a fresh worker on its branch). Either answers with the task and the
- * worker that now carry the work, or why not (409: no delivered task). */
+ * to a fresh worker on its branch), offered by its status and its task
+ * (agentStatus.ts `cardMoves`): with no task in progress, or no Bridge to
+ * carry them out, the card says why in plain words instead. Either answers
+ * with the task and the worker that now carry the work, or why not, in
+ * plain words (`moveRefusalWords`), never the server's raw text. */
 function WorkerMoves({
   sessionId,
   to,
+  status,
+  deliveredTask,
   onOpenTimeline,
 }: {
   sessionId: string;
   to: string;
+  status: AgentStatus | null;
+  deliveredTask: number | null;
   onOpenTimeline: (sessionId: string) => void;
 }) {
   const { locale } = useLocale();
   const words = (move: Move) => MOVE_WORDS[move][locale];
+  const moves = cardMoves(status, deliveredTask, locale);
   const reasonId = useId();
   const [asking, setAsking] = useState<Move | null>(null);
   const [reason, setReason] = useState("");
@@ -293,15 +311,18 @@ function WorkerMoves({
         if (!keepsKey(reply.status)) {
           keyRef.current = null;
         }
-        setLast({ ok: false, text: answer.error });
+        setLast({ ok: false, text: moveRefusalWords(reply.status, reply.body, status, locale) });
       }
     });
   };
   return (
     <div className="flex flex-col gap-2 border-b border-surface-border bg-page-canvas px-4 py-2 sm:px-5">
       <div className="flex flex-wrap items-center gap-2 text-caption">
-        <span className="text-faint-foreground">{tr(locale, "卡住了？", "Stalled?")}</span>
-        {(["restart", "reassign"] as const).map((move) => (
+        {moves.why !== null && <span className="text-faint-foreground">{moves.why}</span>}
+        {moves.offered.length > 0 && (
+          <span className="text-faint-foreground">{tr(locale, "卡住了？", "Stalled?")}</span>
+        )}
+        {moves.offered.map((move) => (
           <Button
             key={move}
             onClick={() => {
@@ -449,7 +470,10 @@ function AgentSummary({
   const line = shown && "task" in shown ? shown.task : null;
   const now = doingNow(agent);
   const liveness = agentLiveness(agent, Date.now(), locale);
-  const since = forHowLong(agent.state_since_ms, Date.now(), locale);
+  // How long in its status, and what more its status says (agentStatus.ts).
+  const statusAt = statusSince(agent.status);
+  const since = forHowLong(statusAt, Date.now(), locale);
+  const detail = statusWords(agent.status, locale).detail;
   const activity = agent.activity;
   // A standing agent's input leads while fresh (UI note §4.6); an older
   // one folds under its age, so a two-day-old note is not its headline.
@@ -489,11 +513,12 @@ function AgentSummary({
           <span className="truncate">{doingWords(agent, null, locale)}</span>
         </span>
         {since && (
-          <span className="tnum text-muted-foreground" title={agent.state_since_ms ? new Date(agent.state_since_ms).toLocaleString() : undefined}>
+          <span className="tnum text-muted-foreground" title={statusAt ? new Date(statusAt).toLocaleString() : undefined}>
             {since}
           </span>
         )}
       </p>
+      {detail && <p className="mt-1 line-clamp-3 text-caption text-muted-foreground">{detail}</p>}
       <details className="group/facts mt-1.5">
         <summary className="w-fit cursor-pointer list-none text-caption text-faint-foreground hover:text-muted-foreground">
           <span className="group-open/facts:hidden">{tr(locale, "详情", "Details")}</span>
@@ -507,7 +532,7 @@ function AgentSummary({
               : ""}
           </Fact>
           <Fact label={tr(locale, "最近事件", "Last event")}><Ago ms={activity.last_event_at_ms} /></Fact>
-          <Fact label={tr(locale, "进入当前状态", "In state since")}><Ago ms={agent.state_since_ms} /></Fact>
+          <Fact label={tr(locale, "进入当前状态", "In state since")}><Ago ms={statusAt} /></Fact>
           <Fact label={tr(locale, "引擎 · 执行", "Engine · execution")} mono>
             {[agent.engine, agent.execution_id].filter(Boolean).join(" · ") || "—"}
           </Fact>

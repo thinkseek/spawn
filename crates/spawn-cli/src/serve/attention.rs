@@ -91,8 +91,13 @@
 //! whenever there is a supervisor: newest first, each once (its latest
 //! time), at most [`FOR_OWNER_ITEMS`]. They are items for the owner to read,
 //! not a queue: nothing waits on them, and an owner's message, an
-//! instruction rather than an answer, does not clear them. Without a
-//! transcript the list is empty and the judgement alone decides.
+//! instruction rather than an answer, does not clear them. A host that
+//! cannot read the transcript (a control plane on another host than the
+//! engine: the transcript stays where the engine runs) reads the screen
+//! tail stored with the judgement instead, from its last prompt
+//! (`screen_said`): its `For the owner:` lines decide and are listed the
+//! same way. With neither, the list is empty and the judgement alone
+//! decides.
 //!
 //! A `For the owner:` line with no words after it (`**For the owner:**`)
 //! is a heading: each list item right under it (`- `, `* ` or `<n>. `,
@@ -199,17 +204,24 @@ pub(super) fn attention() -> Result<Value, String> {
         }
         None => (Value::Null, None),
     };
+    // Without its transcript (a control plane on another host than the
+    // engine's), the screen tail stored with its judgement stands in for
+    // what it said: its `For the owner:` lines decide whether it asks, as the
+    // transcript's do, and are the lines listed.
+    let read = said
+        .clone()
+        .or_else(|| supervisor.and_then(|facts| screen_said(facts, Some(&turn))));
     let question = supervisor
         .and_then(|facts| {
-            asks(facts, said.as_ref())
+            asks(facts, read.as_ref())
                 .map(|observation| question(facts, observation, &turn, said.as_ref()))
         })
         .unwrap_or(Value::Null);
     let for_owner = owner_notes(
         &store,
-        said.as_ref()
+        read.as_ref()
             .map_or(&[][..], |said| said.for_owner.as_slice()),
-        said.as_ref().map_or(0, |said| said.current),
+        read.as_ref().map_or(0, |said| said.current),
         &mut warnings,
     );
     let holds = match store.source_holds() {
@@ -278,11 +290,12 @@ pub(crate) fn supervisor_dispatch(store: &spawn_postgres::PostgresStore) -> Resu
     // have no question, and read nothing more.
     let question = supervisor.is_some_and(|facts| {
         asking(facts).is_some() && {
-            let said = store
-                .latest_turn(SUPERVISOR_SESSION)
-                .ok()
-                .and_then(|turn| transcript_tail(&turn))
-                .map(|bytes| said(&bytes));
+            let turn = store.latest_turn(SUPERVISOR_SESSION).ok();
+            let said = turn
+                .as_ref()
+                .and_then(transcript_tail)
+                .map(|bytes| said(&bytes))
+                .or_else(|| screen_said(facts, turn.as_ref()));
             asks(facts, said.as_ref()).is_some()
         }
     });
@@ -787,7 +800,7 @@ fn review_ask(line: &str) -> bool {
 }
 
 /// What the end of a transcript says the model wrote last.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Said {
     /// Its reply since the last prompt, as the Observer reads it ([`Reply`]).
     reply: Option<String>,
@@ -864,6 +877,52 @@ fn said(bytes: &[u8]) -> Said {
         for_owner,
         current,
     }
+}
+
+/// What the supervisor said, read from the screen tail stored with its
+/// latest judgement, for a host that cannot read its transcript (the
+/// transcript stays on the engine's host): the screen's text from its last
+/// prompt (`you:`, the screen-reader layout's speaker tag; the whole tail
+/// when the prompt scrolled off), its own `claude:` tag taken off, is its
+/// reply, and that reply's `For the owner:` lines are its newest block,
+/// each once, at its turn's end (`turn`, from `PostgresStore::latest_turn`)
+/// or else when it was judged.
+/// No `HUMAN:` line is read here: the Observer keeps the one it read in the
+/// transcript (`human_question`). `None` without a screen tail.
+fn screen_said(facts: &Facts, turn: Option<&Value>) -> Option<Said> {
+    let screen = facts
+        .observation
+        .as_ref()?
+        .evidence
+        .as_ref()?
+        .get("screen_tail")?
+        .as_str()?;
+    let reply = screen
+        .rfind("\nyou:")
+        .map_or(screen, |at| &screen[at + 1..])
+        .lines()
+        .skip_while(|line| line.starts_with("you:"))
+        .map(|line| line.strip_prefix("claude:").map_or(line, str::trim_start))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let at = turn
+        .and_then(|turn| turn["turn_ended_at_ms"].as_i64())
+        .or(facts.observation_at_ms);
+    let mut for_owner: Vec<(String, Option<i64>)> = Vec::new();
+    for words in owner_lines(&reply) {
+        if for_owner.len() == FOR_OWNER_ITEMS {
+            break;
+        }
+        if !for_owner.iter().any(|(seen, _)| *seen == words) {
+            for_owner.push((words, at));
+        }
+    }
+    Some(Said {
+        reply: Some(reply),
+        human: None,
+        current: for_owner.len(),
+        for_owner,
+    })
 }
 
 /// The words of a line the supervisor wrote for the owner: one that starts
@@ -990,7 +1049,7 @@ fn line_time(line: &str) -> Option<i64> {
 mod tests {
     use super::{
         FOR_OWNER_ITEMS, answer, asking, asks, for_owner, list_item, named_tasks, owner_lines,
-        owner_note, question, review_ask, said, task_states, waiting_holds,
+        owner_note, question, review_ask, said, screen_said, task_states, waiting_holds,
     };
     use crate::deliver::Work;
     use crate::dispatch::{Escalation, Facts, Why, decide_with};
@@ -1497,6 +1556,84 @@ mod tests {
         assert!(asks(&seen, Some(&read)).is_some());
         // Without a transcript, the judgement alone decides, as before.
         assert!(asks(supervisor, None).is_some());
+    }
+
+    /// The control plane of 2026-11-30 (GCP) cannot read the supervisor's
+    /// transcript, which stays on the factory host: the screen tail stored
+    /// with its judgement stands in. Its newest reply named what the owner
+    /// may do in a `For the owner:` block, so it asks nothing, whatever the
+    /// judge made of it (WAITING, needs_human 0.66, attention), and the
+    /// block's items are its lines for the owner. A block above its last
+    /// prompt is an earlier turn's, and a plain question still asks.
+    #[test]
+    fn without_its_transcript_the_screen_says_whether_the_supervisor_asks() {
+        let screen = "you: Resumed on 2026-11-30 after a 3-day stop (owner approved).\n\
+supervision; do not invent work. [spawn message #5118]\n\
+tool: Bash (S=spawn; $S ack 5118 done; $S status 2>&1 | head -c 3500)\n\
+claude: The owner resumed me after the 3-day stop. I've acknowledged message #5118.\n\
+Decided (the owner may reverse): I haven't done anything about the residents.\n\
+For the owner:\n\
+- Residents not resumed: flake, rsi and supply haven't picked up their resume messages.\n\
+- Tasks 599 and 600: they wait for your review.\n\
+Baked for 41s · done 8:53 PM";
+        let at = |screen: &str| {
+            let mut observation = judged("WAITING", 0.66, true, 40);
+            observation["evidence"]["screen_tail"] = json!(screen);
+            facts(&row(
+                "session_supervisor",
+                "agent_supervisor",
+                &observation,
+                NOW - 60_000,
+            ))
+        };
+        let turn = json!({"turn_ended_at_ms": NOW - 120_000});
+        let supervisor = at(screen);
+        assert!(
+            asks(&supervisor, None).is_some(),
+            "the judgement alone would ask"
+        );
+        let read = screen_said(&supervisor, Some(&turn)).expect("a screen tail");
+        assert!(
+            asks(&supervisor, Some(&read)).is_none(),
+            "a For-the-owner block asks nothing"
+        );
+        assert_eq!(
+            read.for_owner,
+            [
+                (
+                    "Residents not resumed: flake, rsi and supply haven't picked up their resume messages.".to_string(),
+                    Some(NOW - 120_000)
+                ),
+                (
+                    "Tasks 599 and 600: they wait for your review.".to_string(),
+                    Some(NOW - 120_000)
+                ),
+            ]
+        );
+        assert_eq!(read.current, 2);
+        // An inline line on the reply's first line, behind its speaker tag.
+        let inline = at("claude: For the owner: deploy ffc9fe7.\nDone.");
+        let read = screen_said(&inline, None).expect("a screen tail");
+        assert_eq!(
+            read.for_owner,
+            [("deploy ffc9fe7.".to_string(), Some(NOW - 60_000))]
+        );
+        assert!(asks(&inline, Some(&read)).is_none());
+        // The block above the last prompt was an earlier turn's.
+        let earlier = at(
+            "claude: For the owner: deploy ffc9fe7.\nyou: carry on\nclaude: Should I stop objective_87 now?",
+        );
+        let read = screen_said(&earlier, Some(&turn)).expect("a screen tail");
+        assert!(read.for_owner.is_empty());
+        assert!(
+            asks(&earlier, Some(&read)).is_some(),
+            "a plain question asks"
+        );
+        // No screen tail: nothing stands in.
+        let mut bare = judged("WAITING", 0.66, true, 40);
+        bare["evidence"] = json!(null);
+        let bare = facts(&row("session_supervisor", "agent_supervisor", &bare, NOW));
+        assert!(screen_said(&bare, Some(&turn)).is_none());
     }
 
     /// The lines for the owner: the model's own words only, newest first,

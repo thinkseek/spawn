@@ -1,0 +1,784 @@
+//! An agent's status on `/api/fleet`: the one closed state a person reads
+//! first about an agent, derived from the agent's records and from whether
+//! a Bridge watches it now.
+//!
+//! ```text
+//! "status": {"kind": "working",     "since_ms": 1793957000000 | null}
+//!         | {"kind": "idle",        "since_ms": ...}
+//!         | {"kind": "needs_owner", "since_ms": ..., "ask": {"what": "permission"}
+//!                                                    | {"what": "question", "text": "..." | null}
+//!                                                    | {"what": "end_stalled"}}
+//!         | {"kind": "ended",       "at_ms": ... | null,
+//!                                   "end": {"how": "exited", "code": 0 | null}
+//!                                        | {"how": "killed", "signal": 9}
+//!                                        | {"how": "stopped"}
+//!                                        | {"how": "lost", "evidence": "..." | null}
+//!                                        | {"how": "never_started"}}
+//!         | {"kind": "unreachable", "since_ms": ...}
+//! ```
+//!
+//! - `ended`: the session's latest execution ended (the Bridge's
+//!   `execution.ended`: how, and when), or it never had one.
+//! - `unreachable`: its execution is recorded running, but no Bridge watches
+//!   it now (`watched`: a Bridge holds the session lock of the session's
+//!   shard in this database; spawn-postgres `BRIDGE_WATCH`). Nothing can tell
+//!   whether its engine still runs, and nothing typed reaches it. `since_ms`
+//!   is the last record heard from it. A Bridge that watches ends an engine
+//!   that exited or vanished on its next tick (`execution.ended`), so while
+//!   one watches, a running record means a running engine.
+//! - `needs_owner`: it waits on its owner, by a fact of its records: a
+//!   permission dialog (the Observer's judgement of this turn says so), a
+//!   question (a `HUMAN:` line the Observer read in the reply its turn
+//!   ended on, or an open call of a question tool, [`QUESTION_TOOLS`]), or
+//!   an end that keeps failing (`execution.end_stalled`, which only a person
+//!   can settle). The judge's opinions (`attention`, `needs_human`) are no
+//!   such fact, and neither is a `For the owner:` line: the supervisor names
+//!   those and moves on (serve/attention.rs). Only this state reads
+//!   "waiting for you".
+//! - `working`: a turn runs (the live execution's latest turn record is its
+//!   start), a tool call is open, or a background job it started runs.
+//! - `idle`: its turn ended and nothing is pending; `since_ms` is the
+//!   turn's end (the execution's start before any turn).
+//!
+//! `liveness_state` (`active_heartbeat`, `quiet_working`, `loop_stalled`,
+//! `waiting_idle`, `blocked`, `offline`; read by spawn-android
+//! `FleetLivenessModel.kt`) is worded from the status, so the two never
+//! disagree: an unreachable or ended agent is `offline`, one that needs its
+//! owner `blocked`, an idle one `waiting_idle`, and a working one is graded
+//! by how long it has been silent.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use spawn_core::id::SessionId;
+use spawn_core::port::{BridgeShard, ShardCoverage};
+
+/// Tools whose open call is a question to a person: the engine waits for
+/// its answer (Claude Code's `AskUserQuestion`).
+const QUESTION_TOOLS: [&str; 1] = ["AskUserQuestion"];
+
+/// The Observer's reason for a permission dialog
+/// (`spawn_core::observation::WaitReason::WaitingForUserPermission`).
+const PERMISSION_REASON: &str = "WAITING_FOR_USER_PERMISSION";
+
+/// Silence after which a working agent reads `quiet_working`, and then
+/// `loop_stalled` (`liveness_state`; aligned with spawn-android
+/// `FleetLivenessModel.kt`, `#63`).
+const QUIET_MS: i64 = 5 * 60_000;
+const STALLED_MS: i64 = 15 * 60_000;
+
+/// What an agent is doing ([module docs](self)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum AgentStatus {
+    /// A turn runs, a tool call is open, or a job it started runs.
+    Working {
+        /// The turn's start, or the oldest open job's.
+        since_ms: Option<i64>,
+    },
+    /// Its turn ended and nothing is pending.
+    Idle {
+        /// The turn's end, or the execution's start before any turn.
+        since_ms: Option<i64>,
+    },
+    /// It waits on its owner, by a fact of its records.
+    NeedsOwner {
+        /// When the fact was recorded.
+        since_ms: Option<i64>,
+        /// What it waits on.
+        ask: Ask,
+    },
+    /// No engine runs for it.
+    Ended {
+        /// When the latest execution ended; null for one that never started.
+        at_ms: Option<i64>,
+        /// How.
+        end: End,
+    },
+    /// Recorded running, but no Bridge watches it.
+    Unreachable {
+        /// The last record heard from it.
+        since_ms: Option<i64>,
+    },
+}
+
+/// What an agent that needs its owner waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub(crate) enum Ask {
+    /// A permission dialog is open.
+    Permission,
+    /// It asked a question: its words when the Observer kept them (a
+    /// `HUMAN:` line), null for a question tool's open call.
+    Question {
+        /// The question.
+        text: Option<String>,
+    },
+    /// Its execution's end kept failing: its work stays mounted until a
+    /// person settles it.
+    EndStalled,
+}
+
+/// How an agent's latest execution ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "how", rename_all = "snake_case")]
+pub(crate) enum End {
+    /// The engine exited by itself, with this status when one was read.
+    Exited {
+        /// Its exit status.
+        code: Option<i64>,
+    },
+    /// A signal killed the engine.
+    Killed {
+        /// The signal.
+        signal: i64,
+    },
+    /// A stop command ended it.
+    Stopped,
+    /// The Bridge found no runner of its own running it, and no exit status.
+    Lost {
+        /// What the Bridge saw.
+        evidence: Option<String>,
+    },
+    /// The session has no execution.
+    NeverStarted,
+}
+
+/// The facts of one fleet board row the status is read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Facts {
+    execution: Execution,
+    /// A Bridge holds this session's shard now.
+    watched: bool,
+    /// The running execution's `execution.end_stalled`.
+    end_stalled_at: Option<i64>,
+    turn: Turn,
+    /// The open tool call, by name, and when it started.
+    tool: Option<(String, Option<i64>)>,
+    /// The background jobs it started that still run.
+    jobs: Jobs,
+    /// The latest judgement's facts.
+    judged: Option<Judged>,
+    /// The last record heard from the session.
+    last_event_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Execution {
+    None,
+    Running { started_at: Option<i64> },
+    Ended { at: Option<i64>, end: End },
+}
+
+/// The background jobs the live execution started that still run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jobs {
+    None,
+    /// At least one runs; the oldest's start, when its record has one.
+    Open {
+        oldest_at: Option<i64>,
+    },
+}
+
+/// The live execution's latest turn record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Its start (`message.received`).
+    Open { at: Option<i64>, seq: Option<i64> },
+    /// Its end (`turn.stopped`, `turn.failed`), or no turn yet (`seq` null).
+    Ended { at: Option<i64>, seq: Option<i64> },
+}
+
+impl Turn {
+    fn seq(self) -> Option<i64> {
+        match self {
+            Self::Open { seq, .. } | Self::Ended { seq, .. } => seq,
+        }
+    }
+}
+
+/// What the status reads of the latest judgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Judged {
+    /// It saw a permission dialog.
+    permission: bool,
+    /// The `HUMAN:` question it read in the reply.
+    question: Option<String>,
+    /// The latest fact it rests on.
+    based_on_seq: Option<i64>,
+    /// When it was recorded.
+    at: Option<i64>,
+}
+
+impl Facts {
+    /// Read one row of the fleet board, `watched` or not.
+    fn of(row: &Value, watched: bool) -> Self {
+        let activity = &row["activity"];
+        let ended = &row["ended"];
+        let execution = if row["execution_id"].is_null() {
+            Execution::None
+        } else if row["live"].as_bool() == Some(true) {
+            Execution::Running {
+                started_at: row["started_at_ms"].as_i64(),
+            }
+        } else {
+            let at = row["ended_at_ms"].as_i64();
+            let end = match ended["cause"].as_str() {
+                Some("stopped") => End::Stopped,
+                Some("lost") => End::Lost {
+                    evidence: ended["evidence"].as_str().map(str::to_string),
+                },
+                _ => match ended["signal"].as_i64() {
+                    Some(signal) => End::Killed { signal },
+                    None => End::Exited {
+                        code: ended["exit_code"].as_i64(),
+                    },
+                },
+            };
+            Execution::Ended { at, end }
+        };
+        let turn_at = activity["turn_at_ms"].as_i64();
+        let turn_seq = activity["turn_seq"].as_i64();
+        let turn = if activity["turn_open"].as_bool() == Some(true) {
+            Turn::Open {
+                at: turn_at,
+                seq: turn_seq,
+            }
+        } else {
+            Turn::Ended {
+                at: turn_at,
+                seq: turn_seq,
+            }
+        };
+        let tool = activity["current_tool"]
+            .as_str()
+            .map(|name| (name.to_string(), activity["current_tool_at_ms"].as_i64()));
+        let jobs = match activity["jobs"].as_array() {
+            Some(jobs) if !jobs.is_empty() => Jobs::Open {
+                oldest_at: jobs
+                    .iter()
+                    .filter_map(|job| job["started_at_ms"].as_i64())
+                    .min(),
+            },
+            _ => Jobs::None,
+        };
+        let judgement = &row["judgement"];
+        let judged = judgement.is_object().then(|| {
+            let evidence = &judgement["evidence"];
+            Judged {
+                permission: judgement["reason"].as_str() == Some(PERMISSION_REASON)
+                    || evidence["permission_pending"].as_bool() == Some(true)
+                    || evidence["screen"].as_str() == Some("permission"),
+                question: judgement["human_question"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_string),
+                based_on_seq: judgement["based_on_seq"].as_i64(),
+                at: row["judged_at_ms"].as_i64(),
+            }
+        });
+        Self {
+            execution,
+            watched,
+            end_stalled_at: row["end_stalled_at_ms"].as_i64(),
+            turn,
+            tool,
+            jobs,
+            judged,
+            last_event_at: last_event_at(row),
+        }
+    }
+
+    /// The status these facts make ([module docs](self)).
+    fn status(&self) -> AgentStatus {
+        let started_at = match &self.execution {
+            Execution::None => {
+                return AgentStatus::Ended {
+                    at_ms: None,
+                    end: End::NeverStarted,
+                };
+            }
+            Execution::Ended { at, end } => {
+                return AgentStatus::Ended {
+                    at_ms: *at,
+                    end: end.clone(),
+                };
+            }
+            Execution::Running { started_at } => *started_at,
+        };
+        if !self.watched {
+            return AgentStatus::Unreachable {
+                since_ms: self.last_event_at,
+            };
+        }
+        if let Some(at) = self.end_stalled_at {
+            return AgentStatus::NeedsOwner {
+                since_ms: Some(at),
+                ask: Ask::EndStalled,
+            };
+        }
+        if let Some((_, at)) = self
+            .tool
+            .as_ref()
+            .filter(|(name, _)| QUESTION_TOOLS.contains(&name.as_str()))
+        {
+            return AgentStatus::NeedsOwner {
+                since_ms: *at,
+                ask: Ask::Question { text: None },
+            };
+        }
+        // A judgement counts only when it rests on this turn's latest
+        // record or a later fact: one of an earlier turn (or an earlier
+        // execution) says nothing of this one.
+        let of_this_turn = self.judged.as_ref().filter(|judged| {
+            matches!((judged.based_on_seq, self.turn.seq()), (Some(based), Some(turn)) if based >= turn)
+        });
+        if let Some(judged) = of_this_turn {
+            if judged.permission {
+                return AgentStatus::NeedsOwner {
+                    since_ms: judged.at,
+                    ask: Ask::Permission,
+                };
+            }
+            if let (Some(text), Turn::Ended { .. }) = (&judged.question, self.turn) {
+                return AgentStatus::NeedsOwner {
+                    since_ms: judged.at,
+                    ask: Ask::Question {
+                        text: Some(text.clone()),
+                    },
+                };
+            }
+        }
+        match self.turn {
+            Turn::Open { at, .. } => AgentStatus::Working { since_ms: at },
+            Turn::Ended { at, .. } => {
+                if let Some((_, tool_at)) = &self.tool {
+                    AgentStatus::Working { since_ms: *tool_at }
+                } else if let Jobs::Open { oldest_at } = self.jobs {
+                    AgentStatus::Working {
+                        since_ms: oldest_at,
+                    }
+                } else {
+                    AgentStatus::Idle {
+                        since_ms: at.or(started_at),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// When the session was last heard from: its latest record, else its
+/// turn's, its state's or its execution's start; never a judgement's time.
+fn last_event_at(row: &Value) -> Option<i64> {
+    let activity = &row["activity"];
+    activity["last_event_at_ms"]
+        .as_i64()
+        .or_else(|| activity["turn_at_ms"].as_i64())
+        .or_else(|| row["state_since_ms"].as_i64())
+        .or_else(|| row["started_at_ms"].as_i64())
+}
+
+/// `liveness_state` worded from `status` ([module docs](self)): a working
+/// agent by its `silence` (a job of its own after its turn ended counts as
+/// heard from while it runs, so it is never `loop_stalled`).
+fn liveness_state(status: &AgentStatus, facts: &Facts, silence: Option<i64>) -> &'static str {
+    match status {
+        AgentStatus::Working { .. } => {
+            let on_own_job = matches!(facts.turn, Turn::Ended { .. }) && facts.jobs != Jobs::None;
+            match silence {
+                Some(silence) if silence >= STALLED_MS && !on_own_job => "loop_stalled",
+                Some(silence) if silence >= QUIET_MS => "quiet_working",
+                _ => "active_heartbeat",
+            }
+        }
+        AgentStatus::Idle { .. } => "waiting_idle",
+        AgentStatus::NeedsOwner { .. } => "blocked",
+        AgentStatus::Ended { .. } | AgentStatus::Unreachable { .. } => "offline",
+    }
+}
+
+/// Whether a Bridge watches `session`: one holds the lock of the shard the
+/// session is in, by the Bridge's own rule ([`BridgeShard::owns_session`]).
+fn watched(watch: &ShardCoverage, session: &str) -> bool {
+    let Ok(session) = SessionId::new(session) else {
+        return false;
+    };
+    watch.present.iter().any(|&index| {
+        BridgeShard::partition(index, watch.total).is_ok_and(|shard| shard.owns_session(&session))
+    })
+}
+
+/// Give each row of the fleet board (`agents`) `watched` (by `watch`, the
+/// shards a Bridge watches now), its `status`, and `liveness_state`,
+/// `last_event_at_ms` and `silence_ms` (how long since its last record,
+/// while its execution is recorded running; null otherwise), at `now_ms`.
+pub(crate) fn with_status(agents: &mut Value, watch: &ShardCoverage, now_ms: i64) {
+    let Some(rows) = agents.as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let watched = row["session_id"]
+            .as_str()
+            .is_some_and(|session| watched(watch, session));
+        let facts = Facts::of(row, watched);
+        let status = facts.status();
+        let silence = matches!(facts.execution, Execution::Running { .. })
+            .then(|| {
+                facts
+                    .last_event_at
+                    .map(|at| now_ms.saturating_sub(at).max(0))
+            })
+            .flatten();
+        let liveness = liveness_state(&status, &facts, silence);
+        if let Some(fields) = row.as_object_mut() {
+            fields.insert("watched".to_string(), json!(watched));
+            fields.insert("status".to_string(), json!(status));
+            fields.insert("liveness_state".to_string(), json!(liveness));
+            fields.insert("last_event_at_ms".to_string(), json!(facts.last_event_at));
+            fields.insert("silence_ms".to_string(), json!(silence));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_796_050_000_000;
+    const MIN: i64 = 60_000;
+
+    /// One Bridge, of one shard, watching: the factory loop of 2026-11-30.
+    fn watching() -> ShardCoverage {
+        ShardCoverage {
+            total: 1,
+            present: vec![0],
+            missing: Vec::new(),
+        }
+    }
+
+    /// No Bridge holds its lock: the loop is down or cut off.
+    fn nobody() -> ShardCoverage {
+        ShardCoverage {
+            total: 1,
+            present: Vec::new(),
+            missing: vec![0],
+        }
+    }
+
+    /// A live session whose turn ended at its prompt `ago` ms ago (seq 40),
+    /// judged WAITING on that turn: the supervisor of 2026-11-30.
+    fn idle_row(ago: i64) -> Value {
+        json!({
+            "session_id": "session_supervisor",
+            "execution_id": "exec_5118",
+            "live": true,
+            "started_at_ms": NOW - 2 * ago,
+            "ended_at_ms": null,
+            "ended": null,
+            "end_stalled_at_ms": null,
+            "state": "WAITING",
+            "judged_at_ms": NOW - ago + MIN,
+            "judgement": {
+                "judge": "jev",
+                "state": "WAITING",
+                "reason": "WAITING_FOR_USER_INPUT",
+                "attention": true,
+                "attention_reason": "needs_human",
+                "needs_human": 0.66,
+                "based_on_seq": 40,
+                "evidence": {"permission_pending": false, "screen": null}
+            },
+            "activity": {
+                "current_tool": null,
+                "current_tool_at_ms": null,
+                "jobs": [],
+                "last_event_at_ms": NOW - ago,
+                "turn_open": false,
+                "turn_at_ms": NOW - ago,
+                "turn_seq": 40
+            }
+        })
+    }
+
+    /// `row` with the fields [`with_status`] gives it, under `watch`.
+    fn fields_in(row: &Value, watch: &ShardCoverage) -> Value {
+        let mut agents = json!([row]);
+        with_status(&mut agents, watch, NOW);
+        agents[0].clone()
+    }
+
+    /// `row` with its fields, a Bridge watching.
+    fn fields_of(row: &Value) -> Value {
+        fields_in(row, &watching())
+    }
+
+    fn status_of(row: &Value) -> Value {
+        fields_of(row)["status"].clone()
+    }
+
+    #[test]
+    fn a_watched_agent_at_its_prompt_is_idle_whatever_the_judge_thinks_of_it() {
+        // The judge said WAITING with attention (needs_human 0.66): an
+        // opinion. Its turn ended and nothing is pending: idle, never
+        // "waiting for you".
+        let row = idle_row(98 * MIN);
+        assert_eq!(
+            status_of(&row),
+            json!({"kind": "idle", "since_ms": NOW - 98 * MIN})
+        );
+        let fields = fields_of(&row);
+        assert_eq!(fields["watched"], true);
+        assert_eq!(fields["liveness_state"], "waiting_idle");
+        assert_eq!(fields["silence_ms"], 98 * MIN);
+    }
+
+    #[test]
+    fn a_running_turn_an_open_tool_or_a_job_of_its_own_is_working() {
+        let mut turn = idle_row(3 * MIN);
+        turn["activity"]["turn_open"] = json!(true);
+        assert_eq!(
+            status_of(&turn),
+            json!({"kind": "working", "since_ms": NOW - 3 * MIN})
+        );
+        assert_eq!(fields_of(&turn)["liveness_state"], "active_heartbeat");
+
+        let mut tool = idle_row(3 * MIN);
+        tool["activity"]["current_tool"] = json!("Bash");
+        tool["activity"]["current_tool_at_ms"] = json!(NOW - MIN);
+        assert_eq!(
+            status_of(&tool),
+            json!({"kind": "working", "since_ms": NOW - MIN})
+        );
+
+        // At its prompt with a background job of its own running: working on
+        // it, never stalled however long it stays silent.
+        let mut job = idle_row(40 * MIN);
+        job["activity"]["jobs"] = json!([
+            {"id": "b2", "kind": "bash", "started_at_ms": NOW - 30 * MIN},
+            {"id": "b1", "kind": "bash", "started_at_ms": NOW - 35 * MIN}
+        ]);
+        assert_eq!(
+            status_of(&job),
+            json!({"kind": "working", "since_ms": NOW - 35 * MIN})
+        );
+        assert_eq!(fields_of(&job)["liveness_state"], "quiet_working");
+    }
+
+    #[test]
+    fn a_silent_running_turn_reads_quiet_then_stalled() {
+        let mut quiet = idle_row(7 * MIN);
+        quiet["activity"]["turn_open"] = json!(true);
+        assert_eq!(fields_of(&quiet)["liveness_state"], "quiet_working");
+        let mut stalled = idle_row(16 * MIN);
+        stalled["activity"]["turn_open"] = json!(true);
+        assert_eq!(fields_of(&stalled)["liveness_state"], "loop_stalled");
+        assert_eq!(status_of(&stalled)["kind"], "working");
+    }
+
+    #[test]
+    fn only_a_fact_of_this_turn_makes_an_agent_need_its_owner() {
+        // A permission dialog the Observer saw on this turn.
+        let mut permission = idle_row(5 * MIN);
+        permission["activity"]["turn_open"] = json!(true);
+        permission["judgement"]["state"] = json!("BLOCKED");
+        permission["judgement"]["reason"] = json!(PERMISSION_REASON);
+        permission["judgement"]["evidence"]["permission_pending"] = json!(true);
+        assert_eq!(
+            status_of(&permission),
+            json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN, "ask": {"what": "permission"}})
+        );
+        assert_eq!(fields_of(&permission)["liveness_state"], "blocked");
+
+        // A `HUMAN:` question in the reply its turn ended on.
+        let mut question = idle_row(5 * MIN);
+        question["judgement"]["human_question"] = json!("Deploy ffc9fe7 now?");
+        assert_eq!(
+            status_of(&question),
+            json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN,
+                   "ask": {"what": "question", "text": "Deploy ffc9fe7 now?"}})
+        );
+
+        // An open question tool.
+        let mut tool = idle_row(5 * MIN);
+        tool["activity"]["turn_open"] = json!(true);
+        tool["activity"]["current_tool"] = json!("AskUserQuestion");
+        tool["activity"]["current_tool_at_ms"] = json!(NOW - 2 * MIN);
+        assert_eq!(
+            status_of(&tool),
+            json!({"kind": "needs_owner", "since_ms": NOW - 2 * MIN,
+                   "ask": {"what": "question", "text": null}})
+        );
+
+        // An end that keeps failing.
+        let mut stalled = idle_row(5 * MIN);
+        stalled["end_stalled_at_ms"] = json!(NOW - 3 * MIN);
+        assert_eq!(
+            status_of(&stalled),
+            json!({"kind": "needs_owner", "since_ms": NOW - 3 * MIN, "ask": {"what": "end_stalled"}})
+        );
+
+        // The same question judged on an earlier turn (seq 30 < the turn's
+        // 40) was answered since: idle.
+        let mut old = idle_row(5 * MIN);
+        old["judgement"]["human_question"] = json!("Deploy ffc9fe7 now?");
+        old["judgement"]["based_on_seq"] = json!(30);
+        assert_eq!(status_of(&old)["kind"], "idle");
+    }
+
+    #[test]
+    fn a_running_record_no_bridge_watches_is_unreachable_never_waiting() {
+        // The loop that runs its engine is gone (stopped, frozen, or its
+        // host lost): the record still says running, the judgement still
+        // says WAITING with attention. Nothing can tell or reach it.
+        let mut row = idle_row(26 * 60 * MIN);
+        let fields = fields_in(&row, &nobody());
+        assert_eq!(fields["watched"], false);
+        assert_eq!(
+            fields["status"],
+            json!({"kind": "unreachable", "since_ms": NOW - 26 * 60 * MIN})
+        );
+        assert_eq!(fields["liveness_state"], "offline");
+        // Even with a question on record: no Bridge, no owner's turn.
+        row["judgement"]["human_question"] = json!("Deploy?");
+        assert_eq!(fields_in(&row, &nobody())["status"]["kind"], "unreachable");
+    }
+
+    #[test]
+    fn a_session_is_watched_when_a_bridge_holds_the_shard_it_is_in() {
+        // Two shards, only shard 0's Bridge up: a session of shard 1 is
+        // unreachable, by the rule the Bridges split sessions with.
+        let half = ShardCoverage {
+            total: 2,
+            present: vec![0],
+            missing: vec![1],
+        };
+        let owner = |index: u16| {
+            let shard = BridgeShard::partition(index, 2).expect("a shard");
+            (0..64)
+                .map(|n| format!("session_worker_w_{n}"))
+                .find(|id| shard.owns_session(&SessionId::new(id.as_str()).expect("an id")))
+                .expect("a session of the shard")
+        };
+        let mut first = idle_row(5 * MIN);
+        first["session_id"] = json!(owner(0));
+        let mut second = idle_row(5 * MIN);
+        second["session_id"] = json!(owner(1));
+        assert_eq!(fields_in(&first, &half)["status"]["kind"], "idle");
+        assert_eq!(fields_in(&second, &half)["status"]["kind"], "unreachable");
+        assert_eq!(fields_in(&second, &half)["watched"], false);
+        // An id the store would not hold is watched by no Bridge.
+        let mut odd = idle_row(5 * MIN);
+        odd["session_id"] = json!("");
+        assert_eq!(fields_of(&odd)["status"]["kind"], "unreachable");
+    }
+
+    #[test]
+    fn an_ended_execution_says_how_and_when() {
+        let ended = |ended: Value| {
+            let mut row = idle_row(5 * MIN);
+            row["live"] = json!(false);
+            row["ended_at_ms"] = json!(NOW - MIN);
+            row["ended"] = ended;
+            row
+        };
+        assert_eq!(
+            status_of(&ended(
+                json!({"cause": "exited", "exit_code": 0, "signal": null, "evidence": null})
+            )),
+            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "exited", "code": 0}})
+        );
+        assert_eq!(
+            status_of(&ended(
+                json!({"cause": "exited", "exit_code": null, "signal": 9, "evidence": null})
+            )),
+            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "killed", "signal": 9}})
+        );
+        assert_eq!(
+            status_of(&ended(
+                json!({"cause": "stopped", "exit_code": null, "signal": null, "evidence": null})
+            )),
+            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "stopped"}})
+        );
+        let lost = ended(json!({"cause": "lost", "exit_code": null, "signal": null,
+                                "evidence": "its terminal spawn-exec_1 is gone; its runner wrote no exit status"}));
+        assert_eq!(
+            status_of(&lost),
+            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "lost",
+                   "evidence": "its terminal spawn-exec_1 is gone; its runner wrote no exit status"}})
+        );
+        let fields = fields_of(&lost);
+        assert_eq!(fields["liveness_state"], "offline");
+        assert!(fields["silence_ms"].is_null());
+
+        let mut never = idle_row(5 * MIN);
+        never["execution_id"] = json!(null);
+        never["live"] = json!(false);
+        assert_eq!(
+            status_of(&never),
+            json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}})
+        );
+    }
+
+    #[test]
+    fn a_dead_engine_never_reads_as_waiting_in_any_state() {
+        // Every way an engine is gone, each with the judgement that made the
+        // page say "等待输入": none is idle or needs its owner.
+        let mut cases = vec![(idle_row(60 * MIN), nobody())];
+        for cause in ["exited", "stopped", "lost"] {
+            let mut row = idle_row(60 * MIN);
+            row["live"] = json!(false);
+            row["ended_at_ms"] = json!(NOW - 30 * MIN);
+            row["ended"] =
+                json!({"cause": cause, "exit_code": null, "signal": null, "evidence": null});
+            cases.push((row.clone(), watching()));
+            cases.push((row, nobody()));
+        }
+        for (row, watch) in cases {
+            let fields = fields_in(&row, &watch);
+            let kind = fields["status"]["kind"]
+                .as_str()
+                .expect("a kind")
+                .to_string();
+            assert!(
+                kind == "ended" || kind == "unreachable",
+                "a dead engine reads {kind}: {row}"
+            );
+            assert_eq!(fields["liveness_state"], "offline", "{row}");
+        }
+    }
+
+    #[test]
+    fn a_session_without_the_board_facts_still_gets_a_closed_status() {
+        // Rows with no activity or judgement at all (a just-made session).
+        let mut agents = json!([
+            {"session_id": "session_s1", "execution_id": "exec_1", "live": true},
+            {"session_id": "session_s2"}
+        ]);
+        with_status(&mut agents, &watching(), NOW);
+        assert_eq!(
+            agents[0]["status"],
+            json!({"kind": "idle", "since_ms": null})
+        );
+        assert_eq!(
+            agents[1]["status"],
+            json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}})
+        );
+        assert!(agents[0]["silence_ms"].is_null());
+    }
+
+    #[test]
+    fn silence_counts_from_the_last_record_and_never_below_zero() {
+        let mut skew = idle_row(5 * MIN);
+        skew["activity"]["last_event_at_ms"] = json!(NOW + 5_000);
+        skew["activity"]["turn_open"] = json!(true);
+        let fields = fields_of(&skew);
+        assert_eq!(fields["silence_ms"], 0);
+        assert_eq!(fields["liveness_state"], "active_heartbeat");
+        // No record time: the turn's, then the state's, then the start.
+        let mut bare = idle_row(5 * MIN);
+        bare["activity"]["last_event_at_ms"] = json!(null);
+        bare["activity"]["turn_at_ms"] = json!(null);
+        bare["state_since_ms"] = json!(NOW - 9 * MIN);
+        assert_eq!(fields_of(&bare)["last_event_at_ms"], NOW - 9 * MIN);
+    }
+}

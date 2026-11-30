@@ -12,6 +12,7 @@ import type { Alert } from "./api";
 import type { Attention, AttentionItem } from "./attention";
 import { itemSince, questionSummary } from "./attention.ts";
 import type { Activity, FleetAgent, FleetHealth } from "./fleet";
+import { reachable, statusSince, statusWords, type StatusKind } from "./agentStatus.ts";
 import type { Locale } from "./i18n.ts";
 import type { Mission, Missions, MissionTask } from "./missions";
 import type { FleetContext, TaskRef } from "./ordering";
@@ -814,9 +815,12 @@ export interface WorkingAgent {
 }
 
 export interface AgentsNow {
+  /** Agents that work, need their owner, or hold a task. */
   working: WorkingAgent[];
-  /** Live agents with nothing to do, by name: one folded line. */
+  /** Idle agents with no task, by name: one folded line. */
   idle: Array<{ session_id: string; name: string; since_ms: number | null }>;
+  /** Agents recorded running that no Bridge watches: one folded line. */
+  unreachable: Array<{ session_id: string; name: string; since_ms: number | null }>;
 }
 
 /** The one name of an agent: its role and what it works for. */
@@ -892,22 +896,6 @@ export function agentSearchFields(agent: FleetAgent, context: FleetContext, name
   ].filter((field): field is string => typeof field === "string" && field !== "");
 }
 
-const STATE_WORDS: Record<string, string> = {
-  WORKING: "working",
-  WAITING: "waiting at its prompt",
-  BLOCKED: "blocked",
-  COMPLETED: "done, at its prompt",
-  UNKNOWN: "state unknown",
-};
-
-const STATE_WORDS_ZH: Record<string, string> = {
-  WORKING: "工作中",
-  WAITING: "等待输入",
-  BLOCKED: "受阻",
-  COMPLETED: "已完成，待命",
-  UNKNOWN: "状态未知",
-};
-
 /** An agent's one name (agentName) in the page's locale: the role word
  * translated, the mission and T-number kept. */
 export function agentNameText(name: string, locale: Locale = "en"): string {
@@ -927,19 +915,23 @@ export function currentToolText(activity: Activity): string | null {
   return summary ? `${activity.current_tool} · ${summary}` : activity.current_tool;
 }
 
-/** What an agent is doing, in words: its open tool, its background job,
- * else its task's step, else its judged state. */
+/** What an agent is doing, in words: while it works, its open tool or its
+ * background job; else its task's step, when its task moved past its
+ * hands; else its status (agentStatus.ts `statusWords`), never the judge's
+ * state. */
 export function doingWords(agent: FleetAgent, task: TaskRef | null, locale: Locale = "en"): string {
   const zh = locale === "zh";
   const activity = agent.activity;
-  const tool = currentToolText(activity);
-  if (tool) return zh ? `运行 ${tool}` : `running ${tool}`;
-  const job = activity.jobs[0];
-  if (job) return zh ? `等待后台 ${job.kind} 任务` : `waiting on its background ${job.kind} job`;
-  if (task && task.state !== "assigned" && task.state !== "delivered" && agent.state !== "WORKING") {
+  if (agent.status?.kind === "working") {
+    const tool = currentToolText(activity);
+    if (tool) return zh ? `运行 ${tool}` : `running ${tool}`;
+    const job = activity.jobs[0];
+    if (job) return zh ? `等待后台 ${job.kind} 任务` : `waiting on its background ${job.kind} job`;
+  }
+  if (task && task.state !== "assigned" && task.state !== "delivered" && agent.status?.kind !== "working") {
     return taskLabelText(task.label, locale);
   }
-  return (zh ? STATE_WORDS_ZH[agent.state] : STATE_WORDS[agent.state]) ?? agent.state.toLowerCase();
+  return statusWords(agent.status, locale).label;
 }
 
 export function agentsNow(
@@ -949,16 +941,22 @@ export function agentsNow(
 ): AgentsNow {
   const working: WorkingAgent[] = [];
   const idle: AgentsNow["idle"] = [];
+  const unreachable: AgentsNow["unreachable"] = [];
   // The board's one names (unique across it), as the sidebar shows them.
   const names = agentNames(agents ?? [], context);
   for (const agent of agents ?? []) {
-    if (!agent.live) continue;
+    const status = agent.status;
+    if (status === null || status.kind === "ended") continue;
     const task = heldTask(agent, context);
-    const busy = task !== null || agent.state === "WORKING" || agent.activity.current_tool !== null || agent.activity.jobs.length > 0;
     const raw = names.get(agent.session_id) ?? agentName(agent, context, task);
     const name = agentNameText(raw, locale);
-    if (!busy) {
-      idle.push({ session_id: agent.session_id, name, since_ms: agent.state_since_ms });
+    const since_ms = statusSince(status);
+    if (status.kind === "unreachable") {
+      unreachable.push({ session_id: agent.session_id, name, since_ms });
+      continue;
+    }
+    if (status.kind === "idle" && task === null) {
+      idle.push({ session_id: agent.session_id, name, since_ms });
       continue;
     }
     working.push({
@@ -966,7 +964,7 @@ export function agentsNow(
       name,
       task: task?.title ?? agent.task_title,
       doing: doingWords(agent, task, locale),
-      since_ms: agent.state_since_ms,
+      since_ms,
     });
   }
   // Ranked by the role in the English name, whatever the shown locale.
@@ -976,7 +974,8 @@ export function agentsNow(
   };
   working.sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
   idle.sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
-  return { working, idle };
+  unreachable.sort((left, right) => rank(left) - rank(right) || left.name.localeCompare(right.name));
+  return { working, idle, unreachable };
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,9 +1340,11 @@ export interface SystemStatusModel {
   restarts24h: number;
   agentsLive: number;
   agentsTotal: number;
+  /** Agents by status (agentStatus.ts). */
   workingCount: number;
-  waitingCount: number;
-  blockedCount: number;
+  idleCount: number;
+  needsOwnerCount: number;
+  unreachableCount: number;
   memoryUsedPct: number | null;
   memoryAvailBytes: number | null;
   /** Available memory under the host's warn line. */
@@ -1374,14 +1375,15 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
   const alwaysOnTotal = liveness?.total ?? 0;
   const alwaysOnUp = liveness?.up ?? 0;
   const restarts24h = health?.ladder_24h.liveness ?? 0;
-  const agentsLive = health?.live ?? (agents?.filter((agent) => agent.live).length ?? 0);
+  // By status (agentStatus.ts), never the judge's states: live is what a
+  // Bridge watches running.
+  const count = (kind: StatusKind) => agents?.filter((agent) => agent.status?.kind === kind).length ?? 0;
+  const agentsLive = agents ? agents.filter((agent) => reachable(agent.status)).length : (health?.live ?? 0);
   const agentsTotal = health?.agents_total ?? (agents?.length ?? 0);
-  const workingCount =
-    health?.by_state.WORKING ?? (agents?.filter((agent) => agent.live && agent.state === "WORKING").length ?? 0);
-  const waitingCount =
-    health?.by_state.WAITING ?? (agents?.filter((agent) => agent.live && agent.state === "WAITING").length ?? 0);
-  const blockedCount =
-    health?.by_state.BLOCKED ?? (agents?.filter((agent) => agent.live && agent.state === "BLOCKED").length ?? 0);
+  const workingCount = count("working");
+  const idleCount = count("idle");
+  const needsOwnerCount = count("needs_owner");
+  const unreachableCount = count("unreachable");
 
   let memoryUsedPct: number | null = null;
   const memoryAvailBytes = health?.memory?.available_bytes ?? null;
@@ -1423,7 +1425,8 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
       ? "degraded"
       : freshnessLevel === "aging" ||
           alwaysOnDown ||
-          blockedCount > 0 ||
+          needsOwnerCount > 0 ||
+          unreachableCount > 0 ||
           diskLowCount > 0 ||
           memoryLow ||
           actionCount > 0
@@ -1440,8 +1443,9 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
     agentsLive,
     agentsTotal,
     workingCount,
-    waitingCount,
-    blockedCount,
+    idleCount,
+    needsOwnerCount,
+    unreachableCount,
     memoryUsedPct,
     memoryAvailBytes,
     memoryLow,
