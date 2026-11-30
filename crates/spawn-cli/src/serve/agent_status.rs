@@ -41,11 +41,13 @@
 //!   turn's end (the execution's start before any turn).
 //!
 //! `liveness_state` (`active_heartbeat`, `quiet_working`, `loop_stalled`,
-//! `waiting_idle`, `blocked`, `offline`; read by spawn-android
-//! `FleetLivenessModel.kt`) is worded from the status, so the two never
-//! disagree: an unreachable or ended agent is `offline`, one that needs its
-//! owner `blocked`, an idle one `waiting_idle`, and a working one is graded
-//! by how long it has been silent.
+//! `waiting_idle`, `blocked`, `offline`: the levels and thresholds of
+//! spawn-android's `FleetLivenessModel.kt`, which still works them out on
+//! its own from `state` and `live`, spawn-android#13) is worded from the
+//! status, so the two never disagree: an unreachable or ended agent is
+//! `offline`, one that needs its owner `blocked`, an idle one
+//! `waiting_idle`, and a working one is graded by how long it has been
+//! silent.
 
 use serde::Serialize;
 use serde_json::{Value, json};
