@@ -42,7 +42,11 @@ function worker(network: (url: string) => Promise<Answer> = async (url) => answe
   };
   const context = vm.createContext({
     self,
-    caches: { open: async (name: string) => cacheNamed(name), keys: async () => [...caches.keys()], delete: async () => true },
+    caches: {
+      open: async (name: string) => cacheNamed(name),
+      keys: async () => [...caches.keys()],
+      delete: async (name: string) => caches.delete(name),
+    },
     fetch: async (request: { url: string }) => network(request.url),
     URL,
     Promise,
@@ -67,9 +71,16 @@ function worker(network: (url: string) => Promise<Answer> = async (url) => answe
     });
     return reply === null ? null : await reply;
   };
+  const activate = async () => {
+    const waits: Promise<unknown>[] = [];
+    listeners.get("activate")!({
+      waitUntil: (p: Promise<unknown>) => waits.push(p),
+    });
+    await Promise.all(waits);
+  };
   /** Every key stored, in every cache. */
   const stored = () => [...caches.values()].flatMap((entries) => [...entries.keys()]);
-  return { handle, stored, caches };
+  return { handle, activate, stored, caches };
 }
 
 function answer(from: string): Answer {
@@ -150,4 +161,23 @@ test("the page links the manifest and the manifest names the icon served beside 
     assert.equal(icon.src, "/icon.svg");
     assert.ok(read("icon.svg").startsWith("<svg"));
   }
+});
+
+test("activate deletes legacy v2 caches and retains v3 caches", async () => {
+  const { handle, activate, caches } = worker();
+  // Seed legacy caches alongside new navigation + asset caches.
+  caches.set("spawn-shell-v2", new Map([["/", answer("https://spawn.example/old")]]));
+  caches.set("spawn-assets-v2", new Map([["https://spawn.example/assets/old.js", answer("old")]]));
+  caches.set("spawn-shell-v3-oldtag", new Map([["/", answer("https://spawn.example/prev")]]));
+  await handle("/", { mode: "navigate" });
+  await handle("/assets/a-new.js");
+  assert.ok(caches.has("spawn-shell-v2"));
+  assert.ok(caches.has("spawn-assets-v2"));
+
+  await activate();
+  assert.equal(caches.has("spawn-shell-v2"), false);
+  assert.equal(caches.has("spawn-assets-v2"), false);
+  assert.equal(caches.has("spawn-shell-v3-oldtag"), false);
+  assert.equal(caches.has("spawn-shell-v3"), true);
+  assert.equal(caches.has("spawn-assets-v3"), true);
 });
