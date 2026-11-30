@@ -198,7 +198,8 @@ impl CommandQueue for PostgresStore {
     ) -> Result<(), StoreError> {
         // A direct owner-only update, as the lease recovery's, on the
         // connection that holds the worker's lock (the ownership shares
-        // it): `pg_backend_pid()` names that lock holder.
+        // it): its pid and start time name that lock holder, which a later
+        // backend given the same pid does not share.
         let running: Vec<&str> = running
             .iter()
             .map(spawn_core::id::ExecutionId::as_str)
@@ -206,6 +207,8 @@ impl CommandQueue for PostgresStore {
         self.execute(
             "update spawn_bridge_shards
                 set checked_ms = spawn_now_ms(), checked_pid = pg_backend_pid(),
+                    checked_backend_start = (select a.backend_start from pg_stat_activity a
+                                              where a.pid = pg_backend_pid()),
                     checked_executions = $2
               where worker = $1",
             &[&worker, &running],

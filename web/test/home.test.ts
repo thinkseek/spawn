@@ -1227,3 +1227,38 @@ test("Home counts live only what a Bridge watches: a stalled end is not live", (
   });
   assert.equal(model.agentsLive, 1);
 });
+
+test("Home shows the supervisor's question only while the fleet's read says a Bridge watches the execution that asked", () => {
+  // PR #352 round 3 review: the attention poll answered with a question,
+  // then the fleet poll answered that no Bridge watches the supervisor any
+  // more; Home kept saying "The supervisor asks you".
+  const asking = attention({
+    supervisor: {
+      session_id: "session_supervisor",
+      agent_id: "agent_supervisor",
+      live: true,
+      execution_id: "exec_7",
+      end_cause: null,
+      busy: false,
+      turn_ended: true,
+      judgement: null,
+      question: { text: "Deploy?", source: "transcript", asked_at_ms: NOW - MIN, human: { text: "Deploy?", at_ms: NOW - MIN } },
+      for_owner: [],
+      label: null,
+      task_title: null,
+      mission_name: null,
+    },
+  } as Partial<Attention>);
+  const asks = (agents: FleetAgent[] | null) =>
+    needsYou({ ...base, attention: asking, agents }).some((item) => item.key === "question");
+  const supervisor = (fields: Partial<FleetAgent>) =>
+    agent("session_supervisor", { role: "supervisor", execution_id: "exec_7", ...fields });
+  assert.equal(asks([supervisor({ watched: true })]), true, "watched: it asks");
+  // The fleet poll answers after the attention poll: unwatched.
+  assert.equal(asks([supervisor({ watched: false, status: { kind: "unreachable", since_ms: null } })]), false);
+  // Restarted: a new execution, which asked nothing yet.
+  assert.equal(asks([supervisor({ watched: true, execution_id: "exec_8" })]), false);
+  // The fleet not read yet: no fact, no question.
+  assert.equal(asks(null), false);
+  assert.equal(asks([]), false);
+});

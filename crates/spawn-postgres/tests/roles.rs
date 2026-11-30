@@ -675,15 +675,19 @@ const HUMAN_FUNCTIONS: [&str; 8] = [
 ];
 
 /// The functions granted to a database's reader login (schema.sql).
-const READER_FUNCTIONS: [&str; 7] = [
+const READER_FUNCTIONS: [&str; 9] = [
     "spawn_command_message(bigint,text,jsonb,text,boolean,bigint,bigint,bigint,bigint,bigint) \
     EXECUTE",
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
     "spawn_messages_marked_from() EXECUTE",
     "spawn_node_latest(text,text,bigint) EXECUTE",
+    // The fleet board offers a reassign by the store's rule (PR #352).
+    "spawn_task_may_reassign(bigint) EXECUTE",
     "spawn_task_stages(bigint) EXECUTE",
     "spawn_verify_device_token(text) EXECUTE",
+    // Whether a Bridge vouches for an execution now (PR #352).
+    "spawn_watched(text,text) EXECUTE",
 ];
 
 /// The one relation the reader does not select: the device tokens' hashes

@@ -16,6 +16,8 @@ import { groupAgents, fleetContext } from "../src/ordering.ts";
 
 const NOW = 1_793_957_840_000;
 const HOUR = 3_600_000;
+/** The fleet's read: a Bridge watches the supervisor's execution. */
+const FLEET = [{ session_id: "session_supervisor", execution_id: "exec_379", watched: true }];
 
 /** The answer of `/api/attention` for the live situation of 2026-11-06,
  * in the shape the server's own test produces. */
@@ -196,7 +198,7 @@ test("an answer that is not the dispatcher's view throws, so the queue falls bac
 });
 
 test("groups the question, then untold, then told, each oldest first", () => {
-  const groups = attentionGroups(normalizeAttention(answer()));
+  const groups = attentionGroups(normalizeAttention(answer()), FLEET);
   assert.equal(groups.question?.human?.text, "Should I stop `objective_87` now?");
   assert.deepEqual(
     groups.untold.map((item) => item.tag),
@@ -226,7 +228,7 @@ test("nothing held and nothing asked is an empty queue", () => {
   raw.pending = [];
   raw.told = [];
   raw.supervisor.question = null;
-  const groups = attentionGroups(normalizeAttention(raw));
+  const groups = attentionGroups(normalizeAttention(raw), FLEET);
   assert.equal(groups.question, null);
   assert.equal(groups.count, 0);
 });
@@ -248,10 +250,10 @@ function agent(agent_id: string, judgedAttention = false) {
 
 test("needs a human: one definition, from the dispatcher's view alone", () => {
   const view = normalizeAttention(answer());
-  const needs = needsHuman(view);
+  const needs = needsHuman(view, FLEET);
   // Three pending, two told and unresolved, and the supervisor's question.
   assert.equal(needs.count, 6);
-  assert.equal(needs.count, attentionGroups(view).count, "the queue's count is the sidebar's");
+  assert.equal(needs.count, attentionGroups(view, FLEET).count, "the queue's count is the sidebar's");
   for (const id of [
     "agent_worker_objective_87",
     "session_worker_objective_87",
@@ -284,7 +286,7 @@ test("the live page of 2026-11-06 20:30: a judge's flag is no mark, an item is",
     },
   ];
   raw.supervisor.question = null;
-  const needs = needsHuman(normalizeAttention(raw));
+  const needs = needsHuman(normalizeAttention(raw), FLEET);
   const agents = markNeedsHuman(
     [
       agent("agent_supervisor"),
@@ -327,7 +329,7 @@ test("a host or mission item counts but marks no agent; an unknown view marks no
   ];
   raw.told = [];
   raw.supervisor.question = null;
-  const needs = needsHuman(normalizeAttention(raw));
+  const needs = needsHuman(normalizeAttention(raw), FLEET);
   assert.equal(needs.count, 1);
   const supervisor = agent("agent_supervisor");
   assert.equal(agentNeedsHuman(needs, supervisor), false);
@@ -355,14 +357,14 @@ test("the supervisor's lines for the owner are read, not counted", () => {
     { text: "deploy ffc9fe7; it touches deploy/", at_ms: NOW - 60_000, tasks: [], settled: false, current: true },
     { text: "approve resident `docs`", at_ms: null, tasks: [], settled: false, current: true },
   ]);
-  assert.equal(attentionGroups(view).count, 6, "no more than without them");
+  assert.equal(attentionGroups(view, FLEET).count, 6, "no more than without them");
 
   // A turn of the new charter asks nothing: the queue is empty, the lines
   // are still there to read.
   raw.pending = [];
   raw.told = [];
   raw.supervisor.question = null;
-  const groups = attentionGroups(normalizeAttention(raw));
+  const groups = attentionGroups(normalizeAttention(raw), FLEET);
   assert.equal(groups.count, 0);
   assert.equal(groups.question, null);
   assert.equal(groups.forOwner.length, 2);
@@ -441,11 +443,11 @@ test("the supervisor asks in at most its HUMAN: line, else its reply's last para
 
 test("told and unresolved items fold to a count when nothing is pending", () => {
   const view = normalizeAttention(answer());
-  assert.equal(toldFolded(attentionGroups(view)), false, "three pending: shown");
-  const calm = attentionGroups({ ...view, pending: [] });
+  assert.equal(toldFolded(attentionGroups(view, FLEET)), false, "three pending: shown");
+  const calm = attentionGroups({ ...view, pending: [] }, FLEET);
   assert.equal(toldFolded(calm), true);
   assert.equal(calm.told.length, 2, "folded, still counted");
-  assert.equal(calm.count, needsHuman({ ...view, pending: [] }).count);
+  assert.equal(calm.count, needsHuman({ ...view, pending: [] }, FLEET).count);
 });
 
 test("workers on their own background jobs are listed, never counted", () => {
@@ -483,11 +485,11 @@ test("workers on their own background jobs are listed, never counted", () => {
   ]);
   const without = normalizeAttention(answer());
   assert.deepEqual(without.on_own_jobs, [], "an older server lists none");
-  const groups = attentionGroups(attention);
+  const groups = attentionGroups(attention, FLEET);
   assert.equal(groups.onOwnJobs.length, 1);
-  assert.equal(groups.count, attentionGroups(without).count, "working, so not counted");
+  assert.equal(groups.count, attentionGroups(without, FLEET).count, "working, so not counted");
   assert.equal(
-    needsHuman(attention).ids.has("session_worker_gate_cache_92"),
+    needsHuman(attention, FLEET).ids.has("session_worker_gate_cache_92"),
     false,
     "and not marked as needing a human",
   );

@@ -24,10 +24,10 @@ from (
     s.engine,
     s.live,
     s.execution_id,
-    -- A Bridge vouches for its engine now (`spawn_watched_executions`),
+    -- A Bridge vouches for its engine now (`spawn_watched`),
     -- read in this statement: an execution row and a Bridge's check are of
     -- one moment.
-    coalesce(s.live and s.execution_id = any(array(select spawn_watched_executions())), false)
+    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
       as watched,
     s.started_at_ms,
     s.ended_at_ms,
@@ -333,7 +333,7 @@ from (
     s.live,
     s.execution_id,
     -- A Bridge vouches for its engine now, as the fleet board reads it.
-    coalesce(s.live and s.execution_id = any(array(select spawn_watched_executions())), false)
+    case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
       as watched,
     ec.cause as end_cause,
     p.observation,

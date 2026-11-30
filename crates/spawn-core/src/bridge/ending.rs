@@ -155,7 +155,7 @@ impl Bridge {
         match self.runners.as_ref() {
             Some(runners) => matches!(runners.get(&active.terminal()), None | Some(Runner::Gone)),
             None => matches!(
-                self.terminals.runner(&active.terminal(), &active.workspace),
+                self.ask_runner(&active.terminal(), &active.workspace),
                 Ok(Runner::Gone)
             ),
         }

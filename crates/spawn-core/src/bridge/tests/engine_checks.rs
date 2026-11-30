@@ -83,6 +83,53 @@ fn a_pass_that_could_not_look_a_runner_up_vouches_for_nothing() {
 }
 
 #[test]
+fn a_pass_whose_fleet_lookup_failed_once_vouches_for_nothing() {
+    // PR #352 round 3 review: the fleet's one call failed, each terminal
+    // answered when asked again, and the pass published its check.
+    let mut world = World::new();
+    world.restart();
+    world.terminal.runner_failures.store(1, Ordering::SeqCst);
+    world.tick();
+    assert!(
+        checks(&world).is_empty(),
+        "no check from a pass with a failed lookup"
+    );
+    world.tick();
+    assert_eq!(checks(&world), [vec![execution()]]);
+    // Nor is one renewed by such a pass.
+    world.advance(u64::try_from(ENGINE_CHECK_RECORD_MS).expect("ms"));
+    world.terminal.runner_failures.store(1, Ordering::SeqCst);
+    world.tick();
+    assert_eq!(
+        checks(&world).len(),
+        1,
+        "a transient failure renews nothing"
+    );
+}
+
+#[test]
+fn a_pass_whose_advance_lookup_failed_once_vouches_for_nothing() {
+    // PR #352 round 3 review: with no watch each execution asks its own
+    // terminal as it is advanced; that lookup failed, the check's own one
+    // succeeded, and the pass renewed its check.
+    let mut world = World::new();
+    world.restart();
+    world.bridge.config.watch = None;
+    world.tick();
+    assert_eq!(checks(&world), [vec![execution()]]);
+    world.advance(u64::try_from(ENGINE_CHECK_RECORD_MS).expect("ms"));
+    world.terminal.runner_failures.store(1, Ordering::SeqCst);
+    world.tick();
+    assert_eq!(
+        checks(&world).len(),
+        1,
+        "the advance's failed lookup renews nothing"
+    );
+    world.tick();
+    assert_eq!(checks(&world).len(), 2, "the next whole pass renews it");
+}
+
+#[test]
 fn a_gone_engine_whose_final_checkpoint_fails_is_in_no_check() {
     let mut world = World::new();
     world.restart();

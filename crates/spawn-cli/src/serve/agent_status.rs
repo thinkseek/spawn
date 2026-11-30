@@ -27,7 +27,7 @@
 //!   it is never `watched`.
 //! - `unreachable`: its execution is recorded running, but no Bridge vouches
 //!   for its engine now (`watched`, read by the board in the statement that
-//!   reads the execution: spawn-postgres `spawn_watched_executions`, the
+//!   reads the execution: spawn-postgres `spawn_watched`, the
 //!   latest engine check of the Bridge that holds its worker's lock now,
 //!   within 2 minutes, saw that execution's runner running and was not
 //!   ending it). Nothing can tell whether its engine still runs, and nothing

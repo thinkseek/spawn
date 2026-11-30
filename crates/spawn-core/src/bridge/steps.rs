@@ -26,7 +26,7 @@ impl Bridge {
     ) -> Result<Handled, StoreError> {
         let finished = |outcome| Ok(Handled::Finished(outcome));
         // Nothing is typed into a terminal that does not host the runner.
-        match self.terminals.runner(&active.terminal(), &active.workspace) {
+        match self.ask_runner(&active.terminal(), &active.workspace) {
             Ok(Runner::Running) => {}
             Ok(Runner::Gone) => {
                 return finished(Outcome::Failed(format!(

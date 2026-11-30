@@ -54,6 +54,7 @@ impl Bridge {
             stray_notes: Vec::new(),
             liveness_recoveries: HashMap::new(),
             engine_check_recorded: None,
+            lookup_failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

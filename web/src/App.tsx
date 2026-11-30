@@ -417,8 +417,8 @@ function DashboardShell({
     initial: peekActiveAlerts,
   });
   const needs = useMemo(
-    () => (attention.data ? needsHuman(attention.data) : null),
-    [attention.data],
+    () => (attention.data ? needsHuman(attention.data, fleetPoll.data?.agents ?? null) : null),
+    [attention.data, fleetPoll.data],
   );
   const fleetData = useMemo<Fleet | null>(
     () =>
