@@ -1047,7 +1047,7 @@ struct ModelPreflightOutcome {
 
 /// [`model_relay`] over the environment `lookup` reads (an empty value,
 /// `"off"`, or `"stub"` reads as unset).
-fn resolve_model_relay(lookup: impl Fn(&str) -> Option<String>) -> Option<ModelRelay> {
+pub(crate) fn resolve_model_relay(lookup: impl Fn(&str) -> Option<String>) -> Option<ModelRelay> {
     let value = |name: &str| {
         lookup(name)
             .map(|raw| raw.trim().to_string())

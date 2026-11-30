@@ -44,6 +44,40 @@ still queued in its memory are made; `TimeoutStopSec` leaves room for that.
 A loop killed outright loses none either: the next one publishes again the
 branch of every agent with an open task.
 
+One loop leads a database. Each pass first takes a PostgreSQL advisory lock
+on the loop's own store session (namespace `1399957339`, one key per
+schema); a second loop (a restart's successor started early, a stray
+`spawn loop`, another host) finds it held and stands by: it builds no
+Bridge, runs no step and appends nothing, asks again each interval, and
+counts none of it toward the loop's failure limit. The leader's exit (or a
+SIGKILL at `TimeoutStopSec`) closes its sessions, releasing the leader lock
+and the Bridge's worker lock, and the standby leads from its next pass.
+`systemctl --user status spawn-loop` shows the role in `STATUS=`.
+
+`systemctl --user reload spawn-loop` (SIGHUP) rereads `spawn.env`
+(`SPAWN_RELOAD_FILE`) at the top of the next pass, where nothing is under
+way, in the same grammar and all-or-nothing rule as the fronts below. It
+changes the stall bounds (`SPAWN_STALL_*_SECS`), the free-space alert
+(`SPAWN_ALERT_DISK_LOW_GB`, `SPAWN_ALERT_DISK_OK_GB`, refused when the
+margin is under the threshold) and the model relay engines launch behind
+from then on (`SPAWN_MODEL_RELAY`, `SPAWN_CHEAP_MODEL`, `SPAWN_SMALL_MODEL`,
+`SPAWN_DEFAULT_MODEL`, `SPAWN_SONNET_MODEL`, `SPAWN_OPUS_MODEL`,
+`SPAWN_SUBAGENT_MODEL`; a running engine keeps its own). Changing the
+database URL, the worker or shard, the Herdr session or shards, the
+workspace root, backend or repository, the engines or the credentials
+directory refuses the whole reload; a restart applies those. Set reloadable
+values in `spawn.env`: its values win over the unit's `Environment=` lines.
+
+`spawn-integrate` drains on a stop or restart: `KillMode=mixed` sends SIGTERM
+to the integrator alone, and `SPAWN_INTEGRATE_TERM=drain` makes it ask its
+drain, as SIGUSR1 does, while its gates are its own children (no user
+manager answers). It then starts no gate, lets the running ones record their
+verdicts, and exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by
+default); `TimeoutStopSec=7260` leaves that bound a minute. Raising the
+bound above 7200 s needs a drop-in raising `TimeoutStopSec` too. With gates
+in units of their own (the usual case under a user manager) TERM still ends
+the integrator at once, and the next one adopts them.
+
 Install: copy to `~/.config/systemd/user/`, then
 `systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.
 

@@ -22,25 +22,16 @@
 //! - the liveness rule ([`supervise::keep_residents`],
 //!   [`supervise::keep_alive`]), which waits for the end of a failed
 //!   revival's backoff;
-//! - the resolver ([`crate::resolve::Resolver::step`]), each pass, inert
-//!   unless `SPAWN_AUTO_APPROVE=all`.
-//!
-//! The housekeeping runs beside the passes, on a thread of its own with its
-//! own connection ([`Housekeeping`]), so a slow statement or a wait for a
-//! lock there (a remote database, the cost record's lock) never holds up the
-//! Bridge's claims, deliveries and screens. It keeps the same rule on its
-//! own watermark read, once a pass interval:
-//!
 //! - the cost step ([`cost::record`]), which folds the Bridge's
 //!   `model.usage` records into each message's priced cost, and waits for
 //!   nothing but them (what only the transcript archive holds is
 //!   counted once at start, beside the passes: [`cost::archive::start`];
 //!   the other Claude Code sessions' transcripts, apart from the engines'
 //!   record, at start and hourly: [`cost::sessions::start`]);
+//! - the resolver ([`crate::resolve::Resolver::step`]), each pass, inert
+//!   unless `SPAWN_AUTO_APPROVE=all`;
 //! - the alerts ([`alerts::Monitor::check`]), which waits for its next host
-//!   reading (`SPAWN_ALERT_CHECK_SECS`, 30 s) or a bound's due time;
-//! - the storage, Core lines and storage-bytes samples and agent grading's
-//!   upkeep, each on its own clock.
+//!   reading (`SPAWN_ALERT_CHECK_SECS`, 30 s) or a bound's due time.
 //!
 //! What does not follow this rule is what no append announces: the Bridge's
 //! reading of each engine's screen and transcript runs every pass (objective
@@ -59,6 +50,12 @@
 //! belongs to, and none of them moves a decision: given the same records and
 //! the same clock, a step run on every pass and a step run on change make
 //! the same orders, deliveries, escalations and digests.
+//!
+//! One loop acts per schema: a pass runs only while the loop's store
+//! session holds the leader lock ([`leader`]). A second loop stands by and
+//! does nothing until the first one's session closes, so a restart's
+//! successor never overlaps its predecessor's passes. SIGHUP rereads the
+//! unit's environment file at the top of the next pass ([`reload`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -73,6 +70,12 @@ use crate::config::{
 };
 use crate::runtime::{runtime, tick_runtime};
 use crate::{alerts, cost, disk, dispatch, supervise};
+
+mod leader;
+mod reload;
+
+use leader::{Role, Session};
+use spawn_host::systemd::{Notice, Notify};
 
 /// Most intervals a failing loop waits before its next pass.
 const MAX_BACKOFF_INTERVALS: u32 = 30;
@@ -146,14 +149,11 @@ pub(crate) const TICK_USAGE: &str = "usage: spawn tick [--repo <bare repo>] [--r
 pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
                                      (the fleet until SIGTERM, SIGINT, or main-PID SIGUSR1 epoch drain: Bridge, Observer,\n       \
                                      dispatcher and, with SPAWN_SUPERVISOR=1, the supervisor's liveness rule;\n       \
+                                     one loop leads a database, a second stands by; SIGHUP rereads SPAWN_RELOAD_FILE;\n       \
                                      send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
 
 pub(crate) fn tick(flags: &Flags) -> Result<i32, String> {
-    let crate::runtime::Runtime {
-        mut bridge,
-        mut observer,
-        ..
-    } = tick_runtime(flags)?;
+    let (mut bridge, mut observer) = tick_runtime(flags)?;
     let report = tick_bridge(&mut bridge)?;
     for warning in &report.warnings {
         eprintln!("spawn tick warning: {warning}");
@@ -191,6 +191,17 @@ fn stop_on_signal() -> Result<Arc<AtomicBool>, String> {
             .map_err(|error| format!("handle signal {signal}: {error}"))?;
     }
     Ok(stop)
+}
+
+/// A flag SIGHUP (`systemctl --user reload spawn-loop`, `ExecReload=`) sets
+/// instead of ending the process: the next pass rereads the unit's
+/// environment file at its top, before anything runs ([`reload`]). SIGHUPs
+/// before that pass are one reload.
+fn reload_on_signal() -> Result<Arc<AtomicBool>, String> {
+    let reload = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&reload))
+        .map_err(|error| format!("handle signal {}: {error}", signal_hook::consts::SIGHUP))?;
+    Ok(reload)
 }
 
 /// Sleep for `pause`, or less once `stop` is set. True when it is.
@@ -359,6 +370,8 @@ struct Schedule {
     dispatch: Step,
     residents: Step,
     alive: Step,
+    cost: Step,
+    alerts: Step,
 }
 
 impl Schedule {
@@ -370,11 +383,13 @@ impl Schedule {
             dispatch: Step::new(),
             residents: Step::new(),
             alive: Step::new(),
+            cost: Step::new(),
+            alerts: Step::new(),
         }
     }
 
     /// Every step, for the rules that hold for all of them.
-    fn steps(&self) -> [&Step; 6] {
+    fn steps(&self) -> [&Step; 8] {
         [
             &self.bridge,
             &self.observer,
@@ -382,6 +397,8 @@ impl Schedule {
             &self.dispatch,
             &self.residents,
             &self.alive,
+            &self.cost,
+            &self.alerts,
         ]
     }
 
@@ -408,8 +425,9 @@ fn now_ms() -> i64 {
 /// How the loop counts failed passes. A pass that failed only because the
 /// database could not be reached paces the loop but never ends it: the
 /// engines run on untouched, and the recovery records the outage's
-/// interruptions at the first pass that gets through. Every other failure
-/// counts toward [`MAX_FAILURES`].
+/// interruptions at the first pass that gets through. A pass that stood by
+/// (another loop holds the leader lock: [`Pace::stood_by`]) counts toward
+/// nothing. Every other failure counts toward [`MAX_FAILURES`].
 #[derive(Default)]
 struct Pace {
     failures: u32,
@@ -465,6 +483,17 @@ impl Pace {
             unreachable: unreachable.is_some(),
         })
     }
+
+    /// The pause after a pass that stood by: another loop holds the leader
+    /// lock, so this pass did nothing and nothing in it failed. It counts
+    /// toward neither [`MAX_FAILURES`] nor an outage's pause: both streaks
+    /// end, and the loop asks for the lock again one interval later, for
+    /// as long as the leader's session lives.
+    fn stood_by(&mut self, interval: Duration) -> Duration {
+        self.failures = 0;
+        self.outages = 0;
+        interval
+    }
 }
 
 /// Run the Bridge, the Observer, the disk watch, the recovery, the
@@ -501,18 +530,23 @@ impl Pace {
 ///
 /// The loop holds its connections and one in-memory cursor, so its cost does
 /// not grow with the event log. A failed pass is logged and retried with a
-/// growing pause; after a pass that could not reach the database, the
-/// stores open new sessions ([`crate::runtime::Runtime::reconnect`]) and the
-/// Bridge and the Observer keep what they folded of the log: an outage costs
-/// no replay. After
+/// growing pause; the store, and with it the Bridge and the Observer, are
+/// rebuilt after a pass that could not reach the database. After
 /// [`MAX_FAILURES`] failed passes in a row the loop exits with an error and
 /// systemd starts it again — but a pass that failed only because the
 /// database could not be reached is [`Pace`]d, never counted: the engines
 /// run on untouched, and the loop outlives the outage.
+///
+/// The runtime is built only once this loop holds the leader lock
+/// ([`leader`]): a loop that starts beside a leader stands by first, and
+/// builds no Bridge until that loop's session closes. The service manager
+/// is told how the loop is (`READY=1` and `STATUS=` at its start and each
+/// change of role, `RELOADING=1` around a SIGHUP reload, `STOPPING=1`).
 pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     // A recovery setting out of its range runs nothing.
     let config = crate::recover::Config::from_env()?;
     let stopping = stop_on_signal()?;
+    let reloading = reload_on_signal()?;
     let (bounds, mut warnings) = dispatch::Bounds::from_env();
     let (waits, more) = crate::deliver::Waits::from_env();
     warnings.extend(more);
@@ -545,26 +579,21 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     // engines' record: at start, then hourly, read only, appended bytes only.
     cost::sessions::start(crate::config::home_dir(), root.as_deref(), &prices);
     let monitor = disk::Monitor::new(root.as_deref());
-    // The housekeeping, beside the passes: nothing it waits for holds up
-    // the Bridge. Started once the fleet is built, so that it is dropped
-    // (stopped and drained: [`Running`]) before the fleet is, on a stop or
-    // an error alike.
-    let housekeeping = Housekeeping {
-        storage: crate::storage::Sampler::new(root.as_deref()),
-        storage_bytes: crate::storage_bytes::Sampler::default(),
-        core_lines,
-        grading,
-        alerting,
-        prices,
-        workspace_root: root.clone(),
-        cost: Step::new(),
-        alerts: Step::new(),
-        interval: loop_interval(),
-    };
+    let sampler = crate::storage::Sampler::new(root.as_deref());
+    let (low_gb, ok_gb) = alerting.disk_thresholds();
+    let reloader = reload::Reloader::new(
+        crate::config::reload_file(),
+        &crate::config::process_env_for_config,
+        reload::Settings::boot(
+            bounds,
+            reload::Disk { low_gb, ok_gb },
+            &crate::config::env_value,
+        ),
+    );
     let mut fleet = Fleet {
-        runtime: runtime(flags)?,
-        sessions: Sessions::Open,
-        store: None,
+        flags,
+        running: None,
+        session: Session::Closed,
         listener: None,
         schedule: Schedule::new(),
         supervised: supervised(),
@@ -572,6 +601,10 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         spawn: spawn_program(),
         workspace_root: root,
         disk: monitor,
+        storage: sampler,
+        storage_bytes: crate::storage_bytes::Sampler::default(),
+        core_lines,
+        grading,
         terminals: crate::config::terminal_host()?,
         config,
         recovery: crate::recover::Recovery::new(),
@@ -579,63 +612,52 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         pause: loop_interval(),
         bounds,
         waits,
+        alerting,
+        prices,
         interval: loop_interval(),
         steps_at: None,
-        watermark_held: false,
         resolver: crate::resolve::Resolver::new(approve),
+        reloading,
+        reloader,
+        notify: Notify::new(crate::config::notify_socket().as_deref()),
+        told: Role::Closed,
     };
-    let mut housekeeping = housekeeping.start()?;
+    fleet
+        .notify
+        .tell(Notice::Ready("started: taking the leader lock"));
+    if !fleet.lead(&stopping)? {
+        fleet
+            .notify
+            .tell(Notice::Stopping("stopped while standing by"));
+        eprintln!("spawn loop: stopping; it never led");
+        return Ok(0);
+    }
+    fleet.running = Some(runtime(flags)?);
     loop {
         fleet.pass()?;
         if fleet.wait(&stopping) {
-            // The housekeeping first (its storage-bytes script killed, its
-            // thread drained), then the fleet's own pending pushes.
-            // A thread still in a call is said and left: the drop below
-            // waits for it no more.
-            let _ = housekeeping.stop_within(DRAIN);
+            fleet
+                .notify
+                .tell(Notice::Stopping("stopping: pending pushes are made first"));
             eprintln!("spawn loop: stopping; pending pushes are made first");
             return Ok(0);
         }
     }
 }
 
-/// Whether the runtime's sessions can be used, or must be opened again first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Sessions {
-    /// No step has failed for want of the database since they were opened.
-    Open,
-    /// A step could not reach the database: nothing later in the pass uses
-    /// the Bridge or the Observer (the Bridge's poll of its screens, its
-    /// wait on its files), and the next pass opens them again
-    /// ([`crate::runtime::Runtime::reconnect`]) and leaves both alone until
-    /// that succeeds.
-    Lost,
-}
-
-impl Sessions {
-    /// The sessions after one of the runtime's steps failed with `error`:
-    /// lost at once when it could not reach the database. Another session
-    /// may own the Bridge's worker by now, so this process must not go on
-    /// acting for it, not even on its own host.
-    fn after(self, error: &spawn_core::port::StoreError) -> Self {
-        if matches!(error, spawn_core::port::StoreError::Unreachable(_)) {
-            Self::Lost
-        } else {
-            self
-        }
-    }
-}
-
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
-struct Fleet {
-    /// The Bridge and the Observer, built once at the start: an outage of
-    /// the database reconnects their stores and rebuilds neither.
-    runtime: crate::runtime::Runtime,
-    /// Whether the runtime's sessions are usable ([`Sessions`]).
-    sessions: Sessions,
-    /// The store's connection, reopened after a failed pass.
-    store: Option<std::sync::Arc<PostgresStore>>,
+struct Fleet<'a> {
+    /// The command line, for the Bridge and the Observer rebuilt after an
+    /// outage of the database.
+    flags: &'a Flags,
+    /// The Bridge and the Observer, built again after such an outage: each
+    /// holds its own connection, and the store does not reconnect. None
+    /// while the loop stands by: a standby builds no Bridge.
+    running: Option<(spawn_core::bridge::Bridge, spawn_core::observe::Observer)>,
+    /// The store's connection, reopened after a failed pass, and whether it
+    /// holds the leader lock ([`leader`]).
+    session: Session,
     /// The connection that listens for `spawn_events`, on its own session.
     listener: Option<spawn_postgres::Listener>,
     schedule: Schedule,
@@ -644,6 +666,21 @@ struct Fleet {
     spawn: String,
     workspace_root: Option<std::path::PathBuf>,
     disk: disk::Monitor,
+    /// The `host.storage` samples: at the loop's start, then hourly
+    /// ([`crate::storage::Sampler`]).
+    storage: crate::storage::Sampler,
+    /// The daily `host.storage_bytes` readings (objective 180): the real
+    /// bytes on disk of each storage source, read beside the passes and
+    /// outside every owner hold ([`crate::storage_bytes::Sampler`]).
+    storage_bytes: crate::storage_bytes::Sampler,
+    /// The `host.core_lines` samples (objective 090): at the loop's start,
+    /// then every `SPAWN_CORE_LINES_SAMPLE_SECS`, read beside the passes
+    /// ([`crate::core_lines_sample::Sampler`]).
+    core_lines: crate::core_lines_sample::Sampler,
+    /// Agent grading's upkeep (docs/agent-grading.md, "Upkeep"): calibration
+    /// applied and the presets due an anti-starvation re-probe listed, on
+    /// its own clock (`SPAWN_GRADING_UPKEEP_SECS`, [`crate::grading::Upkeep`]).
+    grading: crate::grading::Upkeep,
     /// The terminal host the recovery asks whether a native session's
     /// terminal server lives on (an end found with it gone is a host
     /// restart).
@@ -663,6 +700,13 @@ struct Fleet {
     /// `SPAWN_REISSUE_AFTER_SECS` and `SPAWN_DELIVERY_NOT_READY_MS` set
     /// ([`crate::deliver::Waits`]).
     waits: crate::deliver::Waits,
+    /// The loop's own alerts ([`alerts::Monitor`]): its records decide
+    /// whether this pass has anything to do, on the same watermark and
+    /// due-time rule as the other steps.
+    alerting: alerts::Monitor,
+    /// The prices the cost step records each model call at
+    /// (`SPAWN_MODEL_PRICES`, read once at start).
+    prices: cost::Prices,
     interval: Duration,
     /// The run-time resolver (`SPAWN_AUTO_APPROVE`, [`crate::resolve`]):
     /// a step each pass, which reads and submits nothing unless the switch
@@ -673,102 +717,186 @@ struct Fleet {
     /// notifications inside one interval is one pass's work, not one run per
     /// event.
     steps_at: Option<std::time::Instant>,
-    /// The last pass read a watermark an open transaction held back: an
-    /// event committed meanwhile (a command's acceptance) is under it as
-    /// soon as that transaction ends, so the wait is short
-    /// ([`WATERMARK_HELD_WAIT`]); a notification may already have come.
-    watermark_held: bool,
+    /// Set by SIGHUP: the next pass reloads at its top ([`reload`]).
+    reloading: Arc<AtomicBool>,
+    /// The settings a SIGHUP reload swaps, and the startup-only ones it
+    /// guards ([`reload::Reloader`]).
+    reloader: reload::Reloader,
+    /// The service manager (`NOTIFY_SOCKET`; nobody outside a unit).
+    notify: Notify,
+    /// The role last said to the journal and the manager, so each change is
+    /// said once.
+    told: Role,
 }
 
-impl Fleet {
-    /// One pass: open the runtime's sessions again if the last pass lost
-    /// them ([`Sessions::Lost`]) and the store if it was closed, read
-    /// the watermark once, run the steps it names, and read the Bridge's
-    /// screens and transcripts — which no append announces, so they are read
-    /// every pass. The pass's failures are [`Pace`]d: one that could only
-    /// not reach the database never ends the loop.
+impl Fleet<'_> {
+    /// Before the runtime is built: stand by until this loop holds the
+    /// leader lock (true), or until a stop (false). A store that cannot be
+    /// opened here stops the loop, naming why, as a runtime that could not
+    /// be built at start always did; systemd starts it again.
+    fn lead(&mut self, stopping: &AtomicBool) -> Result<bool, String> {
+        loop {
+            self.claim()?;
+            if self.session.leading().is_some() {
+                return Ok(true);
+            }
+            if pause_unless_stopped(self.interval, stopping) {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Open the store if it is closed and take the leader lock on its
+    /// session if this loop does not hold it ([`Session::claim`]); a change
+    /// of role is said once, to the journal and the service manager.
+    fn claim(&mut self) -> Result<(), String> {
+        let session = std::mem::replace(&mut self.session, Session::Closed);
+        let claimed = session
+            .claim(open_store)
+            .map(|session| self.session = session);
+        if claimed.is_err() {
+            self.listener = None;
+        }
+        let role = self.session.role();
+        if role != Role::Closed && role != self.told {
+            eprintln!("spawn loop: {}", role.said());
+            self.notify.tell(Notice::Ready(role.said()));
+            self.told = role;
+        }
+        claimed
+    }
+
+    /// A pass that does nothing: another loop holds the leader lock. A
+    /// Bridge this loop built while it led is dropped (its queued pushes
+    /// made, its worker lock released) so the leader can build its own; the
+    /// schedule starts over, as at a start, for when this loop leads again.
+    fn stand_by(&mut self) {
+        self.running = None;
+        self.listener = None;
+        self.schedule = Schedule::new();
+        self.steps_at = None;
+        self.pause = self.pace.stood_by(self.interval);
+    }
+
+    /// SIGHUP's turn, at the top of a pass where nothing is under way: the
+    /// file read again and the settings swapped whole ([`reload`]), or
+    /// kept; the line in the journal, the manager told.
+    fn reload(&mut self) {
+        self.notify.tell(Notice::Reloading);
+        let outcome = self.reloader.reload(&crate::config::process_env_for_config);
+        if let crate::config_reload::Outcome::Reloaded { .. } = &outcome {
+            let settings = self.reloader.settings();
+            self.bounds = settings.bounds;
+            self.alerting
+                .set_disk_thresholds(settings.disk.low_gb, settings.disk.ok_gb);
+            if let Some((bridge, _)) = self.running.as_mut() {
+                settings.relay.apply(bridge);
+            }
+        }
+        let line = outcome.line();
+        eprintln!("spawn loop: {line}");
+        self.notify.tell(Notice::Ready(&line));
+    }
+
+    /// Pace the loop after a pass that had `errors` ([`Pace`]), and close
+    /// what a failed pass leaves behind: the store session (with the leader
+    /// lock on it) is opened and claimed again next pass, and the Bridge and
+    /// the Observer are built again when it was the database that could
+    /// not be reached.
+    fn paced(&mut self, errors: &[String]) -> Result<(), String> {
+        let paused = self.pace.after(errors, self.interval, &mut self.recovery)?;
+        self.pause = paused.wait;
+        if !errors.is_empty() {
+            self.session = Session::Closed;
+            self.listener = None;
+            if paused.unreachable {
+                self.running = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// One pass: reload if SIGHUP asked, open the store if it was closed
+    /// and claim the leader lock on it — a loop that does not hold it does
+    /// nothing else ([`Fleet::stand_by`]) — build the runtime if it is
+    /// gone, read the watermark once, run the steps it names, and read the
+    /// Bridge's screens and transcripts — which no append announces, so they
+    /// are read every pass. The pass's failures are [`Pace`]d: one that
+    /// could only not reach the database never ends the loop.
     fn pass(&mut self) -> Result<(), String> {
+        if self.reloading.swap(false, Ordering::SeqCst) {
+            self.reload();
+        }
         let now = now_ms();
-        let mut laps = Laps::start();
         let mut lines: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         // What the Bridge measured (each end's kill and its wait), logged.
         let mut notes: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if self.sessions == Sessions::Lost {
-            match self.runtime.reconnect() {
-                Ok(()) => self.sessions = Sessions::Open,
+        if let Err(error) = self.claim() {
+            Fleet::fail(&mut errors, "store", &error);
+            return self.paced(&errors);
+        }
+        let Some(open) = self.session.leading().cloned() else {
+            self.stand_by();
+            return Ok(());
+        };
+        // The pass's first statement on the leader's session: a session that
+        // does not answer may have lost the lock with it, so nothing else
+        // runs this pass (no runtime is built either), and the next one
+        // claims again on a new session.
+        let watermark = match open.watermark() {
+            Ok(watermark) => watermark,
+            Err(error) => {
+                Fleet::fail(&mut errors, "watermark", &error.to_string());
+                return self.paced(&errors);
+            }
+        };
+        if self.running.is_none() {
+            match runtime(self.flags) {
+                Ok(mut built) => {
+                    self.reloader.settings().relay.apply(&mut built.0);
+                    self.running = Some(built);
+                }
                 Err(error) => Fleet::fail(&mut errors, "runtime", &error),
             }
         }
-        if self.store.is_none() {
-            match open_store().map(std::sync::Arc::new) {
-                Ok(open) => self.store = Some(open),
-                Err(error) => {
-                    Fleet::fail(&mut errors, "store", &error);
-                }
-            }
-            self.listener = None;
-        }
-        // The watermark, and whether an open transaction holds it back
-        // (the wait after this pass is short then: [`WATERMARK_HELD_WAIT`]).
-        self.watermark_held = false;
-        let watermark = match &self.store {
-            Some(open) => match open.watermark_status() {
-                Ok(status) => {
-                    self.watermark_held = status.held;
-                    Some(status.watermark)
-                }
-                Err(error) => {
-                    Fleet::fail(&mut errors, "watermark", &error.to_string());
-                    None
-                }
-            },
-            None => None,
-        };
-        laps.lap("open+watermark");
         // A time the records named runs its step now, never behind the pass
         // interval; a change of the log may wait for that interval, so a
         // burst of appends inside one interval is one pass's work.
         let due =
             self.schedule.due(now) || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval);
-        if let (Some(open), Some(watermark)) = (self.store.clone(), watermark) {
-            self.bridge_work(
-                &open,
-                watermark,
-                now,
-                (&mut warnings, &mut notes),
-                &mut errors,
-            );
-            laps.lap("bridge.work");
-            if due {
-                self.steps_at = Some(std::time::Instant::now());
-                self.steps(&open, watermark, now, (&mut lines, &mut errors), &mut laps);
-            }
+        self.bridge_work(
+            &open,
+            watermark,
+            now,
+            (&mut warnings, &mut notes),
+            &mut errors,
+        );
+        if due {
+            self.steps_at = Some(std::time::Instant::now());
+            self.steps(&open, watermark, now, &mut lines, &mut errors);
+            // An agy at a version Spawn was not checked against: one notice
+            // per version, refusing nothing.
+            lines.extend(crate::serve::capabilities::alert_untested(&open));
         }
         // The screens and transcripts the Bridge reads are not announced by
         // an append: this is what keeps them on the pass interval, and what
         // keeps an engine's turn end seen as soon as it is written.
-        if self.sessions == Sessions::Open {
-            match self.runtime.bridge.poll() {
+        if let Some((bridge, _)) = self.running.as_mut() {
+            match bridge.poll() {
                 Ok(report) => {
                     warnings.extend(report.warnings);
                     notes.extend(report.notes);
                 }
-                Err(error) => {
-                    self.sessions = self.sessions.after(&error);
-                    Fleet::fail(&mut errors, "bridge", &error.to_string());
-                }
+                Err(error) => Fleet::fail(&mut errors, "bridge", &error.to_string()),
             }
-            laps.lap("bridge.poll");
         }
         // The resolver, each pass, after the Bridge has read the screens: a
         // dialog the table answers gets its keys as commands of
         // `spawn-resolve`, which the Bridge presses at its next work. It
         // never fails a pass: an error is said and tried next pass.
-        if self.resolver.runs()
-            && let Some(open) = self.store.clone()
-        {
+        if self.resolver.runs() {
             let world = crate::resolve::Fleet {
                 store: &open,
                 host: &self.terminals,
@@ -777,12 +905,7 @@ impl Fleet {
                 Ok(more) => lines.extend(more),
                 Err(error) => lines.push(format!("resolve: {error}")),
             }
-            laps.lap("resolve");
         }
-        // A pass that held up the Bridge's claims and deliveries says where
-        // its time went (over a remote database, each statement is a round
-        // trip).
-        lines.extend(laps.slow(SLOW_PASS));
         for warning in &warnings {
             eprintln!("spawn loop warning: {warning}");
         }
@@ -792,32 +915,16 @@ impl Fleet {
         for line in &lines {
             println!("{line}");
         }
-        let paused = self
-            .pace
-            .after(&errors, self.interval, &mut self.recovery)?;
-        self.pause = paused.wait;
-        if !errors.is_empty() {
-            // A broken connection is reopened on the next pass, and the
-            // runtime's sessions too when it was the database that could not
-            // be reached: what the Bridge and the Observer hold stays.
-            self.store = None;
-            self.listener = None;
-            if paused.unreachable {
-                self.sessions = Sessions::Lost;
-            }
-        }
-        Ok(())
+        // A broken connection is reopened on the next pass, and the Bridge
+        // and the Observer are built again when it was the database that
+        // could not be reached.
+        self.paced(&errors)
     }
 
     /// The Bridge's reading of the log and its claims of the queue: a few
     /// reads, and the one step that turns a submitted command into work, so
     /// it runs whenever the watermark moved or its lease says so, never
     /// behind the pass interval the heavier steps keep to.
-    ///
-    /// A transaction open beside the passes (a cost fold that wrote) holds
-    /// the watermark back, fail-closed; a command committed meanwhile is
-    /// claimed at the first pass after it commits, which comes
-    /// [`WATERMARK_HELD_WAIT`] after a pass that saw the watermark held.
     fn bridge_work(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
@@ -827,40 +934,36 @@ impl Fleet {
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
-        if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
+        if !self.schedule.bridge.runs(watermark, now) || self.running.is_none() {
             return;
         }
         let mut final_due = None;
         for round in 0..MAX_WORK_ROUNDS {
-            let (report, more) = match self.runtime.bridge.work() {
+            let Some((bridge, _)) = self.running.as_mut() else {
+                return;
+            };
+            let (report, more) = match bridge.work() {
                 Ok(worked) => worked,
                 Err(error) => {
-                    self.sessions = self.sessions.after(&error);
                     Fleet::fail(errors, "bridge", &error.to_string());
                     return;
                 }
             };
             warnings.extend(report.warnings);
             notes.extend(report.notes);
-            let lease = match open.next_lease_ms() {
-                Ok(due) => Lease::Read(due),
+            let (next_due, lease_ok) = match open.next_lease_ms() {
+                Ok(due) => (due, true),
                 Err(error) => {
                     Fleet::fail(errors, "bridge", &error.to_string());
-                    Lease::Unread
+                    (None, false)
                 }
             };
-            let at = now_ms();
-            let due_now = matches!(lease, Lease::Read(Some(due_ms)) if due_ms <= at);
-            final_due = bridge_due(
-                Worked {
-                    now,
-                    at,
-                    more,
-                    commands: report.commands,
-                },
-                lease,
-                self.interval,
-            );
+            let due_now = next_due.is_some_and(|due_ms| due_ms <= now_ms());
+            final_due = if more && (!lease_ok || due_now) {
+                Some(now)
+            } else {
+                next_due
+            };
             let ready_now = more && report.commands > 0 && due_now;
             if !ready_now || round + 1 == MAX_WORK_ROUNDS {
                 break;
@@ -872,29 +975,25 @@ impl Fleet {
     /// The steps whose input is the store besides the Bridge's own reads:
     /// the Observer's judgements, the disk watch, the recovery, the
     /// dispatcher and the liveness rule. Each runs when the watermark moved
-    /// or its own time came, and records both. The housekeeping is not
-    /// here: it runs beside the passes ([`Housekeeping`]).
+    /// or its own time came, and records both.
     fn steps(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
         watermark: i64,
         now: i64,
-        (lines, errors): (&mut Vec<String>, &mut Vec<String>),
-        laps: &mut Laps,
+        lines: &mut Vec<String>,
+        errors: &mut Vec<String>,
     ) {
-        if self.schedule.observer.runs(watermark, now) && self.sessions == Sessions::Open {
-            let observer = &mut self.runtime.observer;
+        if self.schedule.observer.runs(watermark, now)
+            && let Some((_, observer)) = self.running.as_mut()
+        {
             match observer.tick() {
                 Ok(_) => self
                     .schedule
                     .observer
                     .ran(watermark, observer.next_due_ms()),
-                Err(error) => {
-                    self.sessions = self.sessions.after(&error);
-                    Fleet::fail(errors, "observer", &error.to_string());
-                }
+                Err(error) => Fleet::fail(errors, "observer", &error.to_string()),
             }
-            laps.lap("observer");
         }
         // The disk watch never fails a pass: a fleet must not stop because it
         // cannot record a warning. It reads free space on its own clock
@@ -904,14 +1003,40 @@ impl Fleet {
                 .check(open)
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
-        laps.lap("disk");
+        // The storage sample never fails a pass either: one that could not
+        // be written is tried again a minute later.
+        match self.storage.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor the Core lines sample: its reading runs beside the passes and
+        // one that could not be read or written is tried a minute later.
+        match self.core_lines.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor the daily storage reading (objective 180): its script runs
+        // beside the passes, and a reading held off, or one that could not
+        // be taken or written, is looked at again ten minutes later.
+        match self
+            .storage_bytes
+            .check(open, self.workspace_root.as_deref(), now)
+        {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor agent grading's upkeep: bounded to one run a period, and a run
+        // that failed is said and tried again a minute later.
+        match self.grading.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
         // takes the one way back that cause has. The dispatcher's
         // one-resume rule and the liveness rule's revival give way to what
         // it has recorded (docs/fleet-architecture.md §3.1).
         self.recovery_step(open, watermark, now, lines, errors);
-        laps.lap("recovery");
         if self.dispatching && self.schedule.dispatch.runs(watermark, now) {
             match dispatch::step(
                 open,
@@ -928,7 +1053,6 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "dispatch", &error),
             }
-            laps.lap("dispatch");
         }
         // Under the disk floor no resident is revived (a new execution); the
         // supervisor still is, to act on the warning.
@@ -940,7 +1064,6 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "residents", &error),
             }
-            laps.lap("residents");
         }
         if self.supervised && self.schedule.alive.runs(watermark, now) {
             match supervise::keep_alive(open) {
@@ -950,7 +1073,35 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "supervise", &error),
             }
-            laps.lap("supervise");
+        }
+        // The cost step before the alerts, so a budget's reading sees the
+        // calls recorded so far. Only the Bridge's records give it work; it
+        // never fails a pass: an error is said and tried again at the next
+        // change of the log.
+        if self.schedule.cost.runs(watermark, now) {
+            match cost::record(open, &self.prices) {
+                Ok(line) => lines.extend(line),
+                Err(error) => lines.push(error),
+            }
+            self.schedule.cost.ran(watermark, None);
+        }
+        // The alerts never fail a pass either: an error is said and tried
+        // again at the next check, like the disk watch's.
+        if self.schedule.alerts.runs(watermark, now) {
+            match self.alerting.check(open) {
+                Ok(more) => {
+                    lines.extend(more);
+                    self.schedule
+                        .alerts
+                        .ran(watermark, Some(self.alerting.due_ms()));
+                }
+                Err(error) => {
+                    lines.push(format!("alerts: {error}"));
+                    self.schedule
+                        .alerts
+                        .ran(watermark, Some(self.alerting.due_ms()));
+                }
+            }
         }
     }
 
@@ -1039,6 +1190,11 @@ impl Fleet {
     /// pass's backoff — ended early by a notification, a watched-file change,
     /// or a stop. True when the loop must stop.
     fn wait(&mut self, stopping: &AtomicBool) -> bool {
+        if let Session::Standby(_) = self.session {
+            // A standby listens to nothing (the leader's appends are not its
+            // work) and asks for the lock again one interval later.
+            return pause_unless_stopped(self.pause, stopping);
+        }
         let pause = if self.pace.failures > 0 || self.pace.outages > 0 {
             // The pause [`Pace`] put after the last failed pass: a database
             // outage paces the loop, the pass interval per pass at first and
@@ -1051,13 +1207,12 @@ impl Fleet {
                 ))
             })
         };
-        let pause = held_wait(pause, self.watermark_held);
         // A notification on the log ends the wait at once: a hint that the
         // watermark moved, never the record that it did. Without a listener
         // the wait is the interval, and the watermark is still read every
         // pass.
         if self.listener.is_none()
-            && let Some(open) = &self.store
+            && let Some(open) = self.session.leading()
         {
             match open.listen() {
                 Ok(listener) => self.listener = Some(listener),
@@ -1066,7 +1221,7 @@ impl Fleet {
                 }
             }
         }
-        let bridge = (self.sessions == Sessions::Open).then_some(&self.runtime.bridge);
+        let bridge = self.running.as_ref().map(|(bridge, _)| bridge);
         match wait_unless_stopped(self.listener.as_mut(), bridge, pause, stopping) {
             Waited::Stopped => true,
             Waited::Notified | Waited::FilesChanged | Waited::TimedOut => false,
@@ -1082,439 +1237,11 @@ impl Fleet {
     }
 }
 
-/// What one round of the Bridge's work did, for [`bridge_due`].
-#[derive(Debug, Clone, Copy)]
-struct Worked {
-    /// The pass's time.
-    now: i64,
-    /// The time the round ended.
-    at: i64,
-    /// Its claim stopped at the per-tick limit.
-    more: bool,
-    /// Commands it claimed.
-    commands: usize,
-}
-
-/// The queue's earliest lease, as a round of the Bridge's work read it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lease {
-    /// It could not be read.
-    Unread,
-    /// Read: the earliest lease's time (`None`: no command unfinished).
-    Read(Option<i64>),
-}
-
-/// When the Bridge's step is next due after a round, by the queue's earliest
-/// `lease`. A round that claimed something and may claim more runs
-/// again at once; a lease still to come is waited for. A lease already due
-/// that the round claimed nothing of (a command waiting behind one in
-/// flight, or another shard's: `0`) is looked at again a pass interval
-/// later, never at once: the loop must not spin on a command it cannot
-/// claim (the append that frees it moves the watermark anyway).
-fn bridge_due(round: Worked, lease: Lease, interval: Duration) -> Option<i64> {
-    let later = round
-        .at
-        .saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
-    match lease {
-        Lease::Unread if round.more && round.commands > 0 => Some(round.now),
-        Lease::Unread if round.more => Some(later),
-        Lease::Unread => None,
-        Lease::Read(Some(due)) if due <= round.at => {
-            if round.commands > 0 {
-                Some(round.now)
-            } else {
-                Some(later)
-            }
-        }
-        Lease::Read(due) => due,
-    }
-}
-
-/// The longest wait after a pass whose watermark an open transaction held
-/// back (a cost fold, any writer): the event it holds back is read this soon
-/// after that transaction commits, not a pass interval later, and the
-/// notification that announced it, already spent, is not waited for.
-const WATERMARK_HELD_WAIT: Duration = Duration::from_millis(100);
-
-/// The wait after a pass: `pause`, at most [`WATERMARK_HELD_WAIT`] when the
-/// watermark was `held`.
-fn held_wait(pause: Duration, held: bool) -> Duration {
-    if held {
-        pause.min(WATERMARK_HELD_WAIT)
-    } else {
-        pause
-    }
-}
-
-/// A pass at least this long says where its time went ([`Laps::slow`]).
-const SLOW_PASS: Duration = Duration::from_secs(5);
-
-/// Where one pass's time went: each phase that ran, and how long it took.
-struct Laps {
-    started: std::time::Instant,
-    last: std::time::Instant,
-    phases: Vec<(&'static str, Duration)>,
-}
-
-impl Laps {
-    fn start() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            started: now,
-            last: now,
-            phases: Vec::new(),
-        }
-    }
-
-    /// The phase `name` ended now: it took the time since the last one.
-    fn lap(&mut self, name: &'static str) {
-        let now = std::time::Instant::now();
-        self.phases
-            .push((name, now.saturating_duration_since(self.last)));
-        self.last = now;
-    }
-
-    /// The pass's line for the log when it took `at_least` or longer: its
-    /// total and each phase's share, slowest first.
-    fn slow(&self, at_least: Duration) -> Option<String> {
-        said(self.started.elapsed(), &self.phases, at_least)
-    }
-}
-
-/// [`Laps::slow`]'s line for a pass of `total` made of `laps`.
-fn said(total: Duration, laps: &[(&str, Duration)], at_least: Duration) -> Option<String> {
-    if total < at_least {
-        return None;
-    }
-    let mut slowest: Vec<&(&str, Duration)> = laps.iter().collect();
-    slowest.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    let phases: Vec<String> = slowest
-        .iter()
-        .map(|(name, took)| format!("{name} {} ms", took.as_millis()))
-        .collect();
-    Some(format!(
-        "loop: slow pass {} ms: {}",
-        total.as_millis(),
-        phases.join(", ")
-    ))
-}
-
-/// The loop's housekeeping: the steps that only record what happened (the
-/// cost step, the alerts, the storage, Core lines and storage-bytes samples,
-/// agent grading's upkeep, the untested-agy notice), none of which the
-/// Bridge, the recovery or the dispatcher waits for. They run beside the
-/// passes on a thread of their own, with a connection of their own
-/// ([`beside`]): a statement that takes minutes over a remote database, or a
-/// wait for the cost record's lock while the archive or the sessions are
-/// counted, holds up none of the passes' claims, deliveries and screens.
-/// Each keeps the rule it had: it runs when its own watermark read moved or
-/// its own time came, at most once a pass interval, and never fails a pass.
-struct Housekeeping {
-    /// The `host.storage` samples: at the loop's start, then hourly
-    /// ([`crate::storage::Sampler`]).
-    storage: crate::storage::Sampler,
-    /// The daily `host.storage_bytes` readings (objective 180): the real
-    /// bytes on disk of each storage source, read outside every owner hold
-    /// ([`crate::storage_bytes::Sampler`]).
-    storage_bytes: crate::storage_bytes::Sampler,
-    /// The `host.core_lines` samples (objective 090): at the loop's start,
-    /// then every `SPAWN_CORE_LINES_SAMPLE_SECS`
-    /// ([`crate::core_lines_sample::Sampler`]).
-    core_lines: crate::core_lines_sample::Sampler,
-    /// Agent grading's upkeep (docs/agent-grading.md, "Upkeep"): calibration
-    /// applied and the presets due an anti-starvation re-probe listed, on
-    /// its own clock (`SPAWN_GRADING_UPKEEP_SECS`, [`crate::grading::Upkeep`]).
-    grading: crate::grading::Upkeep,
-    /// The loop's own alerts ([`alerts::Monitor`]): its records decide
-    /// whether this pass has anything to do, on the same watermark and
-    /// due-time rule as the other steps.
-    alerting: alerts::Monitor,
-    /// The prices the cost step records each model call at
-    /// (`SPAWN_MODEL_PRICES`, read once at start).
-    prices: cost::Prices,
-    workspace_root: Option<std::path::PathBuf>,
-    cost: Step,
-    alerts: Step,
-    interval: Duration,
-}
-
-/// The longest the loop's stop waits for what runs beside the passes to
-/// end (a statement in flight, the storage-bytes script): a thread still
-/// in a call past it is left to the process's exit, and the database rolls
-/// back its open transaction.
-const DRAIN: Duration = Duration::from_secs(10);
-
-/// A failed cost fold is tried again this long after, at the latest (the
-/// next change of the log tries it sooner).
-const COST_RETRY_MS: i64 = 30_000;
-
-impl Housekeeping {
-    /// Run beside the passes until the [`Running`] it returns is dropped.
-    fn start(self) -> Result<Running, String> {
-        let cancel = self.storage_bytes.canceller();
-        let interval = self.interval;
-        beside(
-            "loop-housekeeping",
-            interval,
-            self,
-            Box::new(move || cancel.cancel()),
-        )
-    }
-
-    /// One pass over `open`: its watermark read (an error ends the pass),
-    /// then every step due. A step that could not reach the database is
-    /// said, and the connection is opened again before the next pass.
-    fn run_steps(&mut self, open: &Arc<PostgresStore>) -> Passed {
-        let mut passed = Passed::default();
-        let watermark = match open.watermark() {
-            Ok(watermark) => watermark,
-            Err(error) => {
-                passed.lost = Some(format!("watermark: {error}"));
-                return passed;
-            }
-        };
-        let now = now_ms();
-        // The storage sample never fails a pass either: one that could not
-        // be written is tried again a minute later.
-        let storage = self.storage.check(open, now);
-        passed.said(storage);
-        // Nor the Core lines sample: its reading runs beside the passes and
-        // one that could not be read or written is tried a minute later.
-        let core_lines = self.core_lines.check(open, now);
-        passed.said(core_lines);
-        // Nor the daily storage reading (objective 180): its script runs
-        // beside the passes, and a reading held off, or one that could not
-        // be taken or written, is looked at again ten minutes later.
-        let storage_bytes = self
-            .storage_bytes
-            .check(open, self.workspace_root.as_deref(), now);
-        passed.said(storage_bytes);
-        // Nor agent grading's upkeep: bounded to one run a period, and a run
-        // that failed is said and tried again a minute later.
-        let grading = self.grading.check(open, now);
-        passed.said(grading);
-        // The cost step before the alerts, so a budget's reading sees the
-        // calls recorded so far.
-        let prices = &self.prices;
-        let cost = cost_step(&mut self.cost, watermark, now, || {
-            cost::record(open, prices)
-        });
-        passed.said(cost);
-        // The alerts: an error is said and tried again at the next check,
-        // like the disk watch's.
-        if self.alerts.runs(watermark, now) {
-            let checked = self.alerting.check(open);
-            self.alerts.ran(watermark, Some(self.alerting.due_ms()));
-            match checked {
-                Ok(more) => passed.lines.extend(more),
-                Err(error) => passed.said(Err(format!("alerts: {error}"))),
-            }
-        }
-        // An agy at a version Spawn was not checked against: one notice per
-        // version, refusing nothing.
-        passed
-            .lines
-            .extend(crate::serve::capabilities::alert_untested(open));
-        passed
-    }
-}
-
-impl Beside for Housekeeping {
-    type Store = Arc<PostgresStore>;
-
-    fn open(&mut self) -> Result<Self::Store, String> {
-        open_store().map(Arc::new)
-    }
-
-    fn pass(&mut self, store: &Self::Store) -> Passed {
-        self.run_steps(store)
-    }
-
-    fn finish(&mut self, bound: Duration) {
-        if !self.storage_bytes.settle(bound) {
-            eprintln!(
-                "spawn loop: loop-housekeeping: the storage-bytes reading did not end within {} s",
-                bound.as_secs()
-            );
-        }
-    }
-}
-
-/// The cost step on `step`: `record` runs when the step runs at
-/// `watermark`. Its mark moves to `watermark` only when the fold succeeded;
-/// one that failed keeps the mark it had, so the next pass folds again
-/// (and, on the same watermark, [`COST_RETRY_MS`] later at the latest).
-fn cost_step(
-    step: &mut Step,
-    watermark: i64,
-    now: i64,
-    record: impl FnOnce() -> Result<Option<String>, String>,
-) -> Result<Option<String>, String> {
-    if !step.runs(watermark, now) {
-        return Ok(None);
-    }
-    match record() {
-        Ok(line) => {
-            step.ran(watermark, None);
-            Ok(line)
-        }
-        Err(error) => {
-            step.due = Some(now.saturating_add(COST_RETRY_MS));
-            Err(error)
-        }
-    }
-}
-
-/// What one pass beside the loop said, and whether it lost its connection.
-#[derive(Debug, Default)]
-struct Passed {
-    lines: Vec<String>,
-    /// The connection could not reach the database: said, and opened again
-    /// before the next pass.
-    lost: Option<String>,
-}
-
-impl Passed {
-    /// A step's answer: its line, or its error as a line (an error that
-    /// could not reach the database also loses the connection).
-    fn said(&mut self, answer: Result<Option<String>, String>) {
-        match answer {
-            Ok(line) => self.lines.extend(line),
-            Err(error) => {
-                if spawn_core::port::is_unreachable(&error) && self.lost.is_none() {
-                    self.lost = Some(error.clone());
-                }
-                self.lines.push(error);
-            }
-        }
-    }
-}
-
-/// What runs beside the loop's passes on a thread of its own ([`beside`]).
-trait Beside: Send + 'static {
-    /// Its connection.
-    type Store;
-    /// Open a connection.
-    fn open(&mut self) -> Result<Self::Store, String>;
-    /// One pass over `store`.
-    fn pass(&mut self, store: &Self::Store) -> Passed;
-    /// The loop stops: end what it started beside itself, within `bound`.
-    fn finish(&mut self, bound: Duration);
-}
-
-/// A thread beside the passes. Dropped (the loop's stop, or its exit on an
-/// error), it is stopped: its stop flag set, `cancel` called (which reaches
-/// work the thread started, even while the thread waits in a call), and the
-/// thread waited for, at most [`DRAIN`].
-struct Running {
-    name: String,
-    stop: Arc<AtomicBool>,
-    cancel: Box<dyn Fn() + Send>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Running {
-    /// Stop it and wait, at most `bound`, for its thread to end. True when
-    /// it ended (or had ended, or was already left); false when it is still
-    /// in a call: said once, and the thread left to the process's exit, so
-    /// no later stop (the drop) waits for it again.
-    fn stop_within(&mut self, bound: Duration) -> bool {
-        self.stop.store(true, Ordering::SeqCst);
-        (self.cancel)();
-        let Some(thread) = self.thread.take() else {
-            return true;
-        };
-        let until = std::time::Instant::now() + bound;
-        while !thread.is_finished() {
-            if std::time::Instant::now() >= until {
-                eprintln!(
-                    "spawn loop: {}: still in a call after {} ms; left to the exit",
-                    self.name,
-                    bound.as_millis()
-                );
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if thread.join().is_err() {
-            eprintln!("spawn loop: {}: its thread panicked", self.name);
-        }
-        true
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        // Said by `stop_within` when the thread is left.
-        let _ = self.stop_within(DRAIN);
-    }
-}
-
-/// Run `work` on a thread named `name`, beside the loop's passes, until the
-/// [`Running`] it returns is stopped: a pass once an `interval` over a
-/// connection [`Beside::open`] makes, each line printed for the loop's log.
-/// A pass that lost its connection (or a connection that cannot be opened)
-/// is said, and the connection opened again after a pause that grows to
-/// [`MAX_OUTAGE_INTERVALS`] intervals. Stopped, it calls
-/// [`Beside::finish`]. Returns once the thread runs: nothing `work` waits
-/// for holds up the caller.
-fn beside<B: Beside>(
-    name: &str,
-    interval: Duration,
-    mut work: B,
-    cancel: Box<dyn Fn() + Send>,
-) -> Result<Running, String> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = Arc::clone(&stop);
-    let label = name.to_string();
-    let thread = std::thread::Builder::new()
-        .name(label.clone())
-        .spawn(move || {
-            let mut store: Option<B::Store> = None;
-            let mut failures = 0_u32;
-            while !stopped.load(Ordering::SeqCst) {
-                if store.is_none() {
-                    match work.open() {
-                        Ok(opened) => store = Some(opened),
-                        Err(error) => eprintln!("spawn loop: {label}: {error}"),
-                    }
-                }
-                let lost = match &store {
-                    Some(opened) => {
-                        let passed = work.pass(opened);
-                        for line in &passed.lines {
-                            println!("{line}");
-                        }
-                        if let Some(error) = &passed.lost {
-                            eprintln!("spawn loop: {label}: {error}; opening a new connection");
-                        }
-                        passed.lost.is_some()
-                    }
-                    None => true,
-                };
-                if lost {
-                    store = None;
-                    failures = failures.saturating_add(1);
-                } else {
-                    failures = 0;
-                }
-                if pause_unless_stopped(
-                    backoff(interval, failures.min(MAX_OUTAGE_INTERVALS)),
-                    &stopped,
-                ) {
-                    break;
-                }
-            }
-            work.finish(DRAIN);
-        })
-        .map_err(|error| format!("start the {name} thread: {error}"))?;
-    Ok(Running {
-        name: name.to_string(),
-        stop,
-        cancel,
-        thread: Some(thread),
-    })
-}
+/// Process-wide signal handlers share delivery: the unit tests that raise
+/// a real signal in this process (here and in `spawn integrate`'s) hold
+/// this, so parallel test threads do not race each other's flags.
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1528,9 +1255,9 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        Beside, COST_RETRY_MS, Lease, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule,
-        Step, WATERMARK_HELD_WAIT, Waited, Worked, backoff, beside, bridge_due, cost_step,
-        held_wait, pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
+        MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, SIGNAL_TEST_LOCK, Schedule, Step, Waited,
+        backoff, pause_unless_stopped, reload_on_signal, stop_on_signal, tick_bridge,
+        wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1615,324 +1342,12 @@ mod tests {
             &mut schedule.dispatch,
             &mut schedule.residents,
             &mut schedule.alive,
+            &mut schedule.cost,
+            &mut schedule.alerts,
         ] {
             step.ran(watermark, None);
         }
         schedule
-    }
-
-    /// A pass under the bound says nothing; one at or over it says its
-    /// total and every phase, slowest first.
-    #[test]
-    fn a_slow_pass_says_where_its_time_went() {
-        let laps = [
-            ("bridge.work", Duration::from_millis(1_200)),
-            ("dispatch", Duration::from_secs(58)),
-            ("observer", Duration::from_millis(300)),
-        ];
-        let bound = Duration::from_secs(5);
-        assert_eq!(said(Duration::from_millis(4_999), &laps, bound), None);
-        assert_eq!(
-            said(Duration::from_mins(1), &laps, bound).as_deref(),
-            Some(
-                "loop: slow pass 60000 ms: dispatch 58000 ms, bridge.work 1200 ms, observer 300 ms"
-            )
-        );
-    }
-
-    /// Work beside the passes for the tests: each pass sends `entered`,
-    /// waits for `release` when it has one, and loses its connection while
-    /// `failing` passes remain (and fails its first `failing_opens` opens);
-    /// `finish` is recorded.
-    struct Probe {
-        opens: Arc<AtomicUsize>,
-        passes: Arc<AtomicUsize>,
-        finished: Arc<AtomicBool>,
-        entered: Option<std::sync::mpsc::Sender<()>>,
-        release: Option<std::sync::mpsc::Receiver<()>>,
-        failing_opens: usize,
-        failing: usize,
-    }
-
-    impl Probe {
-        fn new() -> Self {
-            Self {
-                opens: Arc::new(AtomicUsize::new(0)),
-                passes: Arc::new(AtomicUsize::new(0)),
-                finished: Arc::new(AtomicBool::new(false)),
-                entered: None,
-                release: None,
-                failing_opens: 0,
-                failing: 0,
-            }
-        }
-    }
-
-    impl Beside for Probe {
-        type Store = usize;
-
-        fn open(&mut self) -> Result<usize, String> {
-            let opened = self.opens.fetch_add(1, Ordering::SeqCst);
-            if opened < self.failing_opens {
-                Err("unreachable".to_string())
-            } else {
-                Ok(opened)
-            }
-        }
-
-        fn pass(&mut self, connection: &usize) -> Passed {
-            if let Some(entered) = &self.entered {
-                let _ = entered.send(());
-            }
-            if let Some(release) = &self.release {
-                // Waits as a lock wait would, until the test lets it go.
-                let _ = release.recv();
-            }
-            let pass = self.passes.fetch_add(1, Ordering::SeqCst);
-            Passed {
-                lines: Vec::new(),
-                lost: (pass < self.failing)
-                    .then(|| format!("pass {pass} over connection {connection}")),
-            }
-        }
-
-        fn finish(&mut self, _bound: Duration) {
-            self.finished.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// Whether `what` holds within 10 s.
-    fn within(what: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !what() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
-    }
-
-    /// The housekeeping runs beside the passes: a pass of it that waits
-    /// (a lock held for minutes, a remote database) holds up neither its
-    /// start nor its caller, and once the wait is over it goes on.
-    #[test]
-    fn housekeeping_that_waits_holds_up_nothing() {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let mut probe = Probe::new();
-        probe.release = Some(held);
-        let passes = Arc::clone(&probe.passes);
-        let started = Instant::now();
-        let mut running = beside(
-            "test-housekeeping-waits",
-            Duration::from_millis(10),
-            probe,
-            Box::new(|| {}),
-        )
-        .expect("the thread starts");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "starting it waits for no pass"
-        );
-        // The caller's own work goes on while the housekeeping waits.
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(passes.load(Ordering::SeqCst), 0, "still waiting");
-        release.send(()).expect("release");
-        assert!(within(|| passes.load(Ordering::SeqCst) == 1));
-        // The next pass waits again; a closed channel ends that wait.
-        drop(release);
-        assert!(running.stop_within(Duration::from_secs(10)));
-    }
-
-    /// A housekeeping pass that lost its connection opens a new one next
-    /// time, as a connection that cannot be opened is tried again.
-    #[test]
-    fn housekeeping_that_fails_opens_its_connection_again() {
-        let mut probe = Probe::new();
-        probe.failing_opens = 1;
-        probe.failing = 3;
-        let (opens, passes) = (Arc::clone(&probe.opens), Arc::clone(&probe.passes));
-        let mut running = beside(
-            "test-housekeeping-fails",
-            Duration::from_millis(1),
-            probe,
-            Box::new(|| {}),
-        )
-        .expect("the thread starts");
-        // One failed open, one open per lost pass, then one that holds.
-        assert!(within(|| passes.load(Ordering::SeqCst) >= 6));
-        assert!(running.stop_within(Duration::from_secs(10)));
-        assert_eq!(
-            opens.load(Ordering::SeqCst),
-            5,
-            "1 failed + 3 lost + 1 kept"
-        );
-    }
-
-    /// The loop's stop while the housekeeping waits in a call: the cancel
-    /// reaches it at once (the storage-bytes script is killed), the wait
-    /// for its thread is bounded, and once the call returns the thread
-    /// ends and finishes what it started.
-    #[test]
-    fn a_stop_while_housekeeping_waits_is_bounded_and_cancels_it() {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let (entered, inside) = std::sync::mpsc::channel::<()>();
-        let mut probe = Probe::new();
-        probe.release = Some(held);
-        probe.entered = Some(entered);
-        let finished = Arc::clone(&probe.finished);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&cancelled);
-        let mut running = beside(
-            "test-housekeeping-stop",
-            Duration::from_millis(10),
-            probe,
-            Box::new(move || cancel.store(true, Ordering::SeqCst)),
-        )
-        .expect("the thread starts");
-        inside
-            .recv_timeout(Duration::from_secs(10))
-            .expect("in its pass");
-        let asked = Instant::now();
-        assert!(
-            !running.stop_within(Duration::from_millis(200)),
-            "still in its call"
-        );
-        assert!(asked.elapsed() < Duration::from_secs(2), "bounded");
-        assert!(cancelled.load(Ordering::SeqCst), "cancelled at once");
-        assert!(!finished.load(Ordering::SeqCst));
-        // Left once: the drop waits for it no more (not a second bound).
-        let dropped = Instant::now();
-        drop(running);
-        assert!(
-            dropped.elapsed() < Duration::from_millis(100),
-            "the drop did not wait again: {:?}",
-            dropped.elapsed()
-        );
-        // Once its call returns, the thread ends and finishes what it began.
-        release.send(()).expect("release");
-        assert!(within(|| finished.load(Ordering::SeqCst)), "and finishes");
-    }
-
-    /// After a pass whose watermark an open transaction held back, the
-    /// wait is [`WATERMARK_HELD_WAIT`] at most; otherwise the pause stands.
-    #[test]
-    fn a_held_watermark_shortens_the_wait() {
-        let interval = Duration::from_millis(500);
-        assert_eq!(held_wait(interval, true), WATERMARK_HELD_WAIT);
-        assert_eq!(held_wait(interval, false), interval);
-        let short = Duration::from_millis(20);
-        assert_eq!(held_wait(short, true), short, "never longer than it was");
-    }
-
-    /// A cost fold that failed keeps the step's mark: the next pass, on the
-    /// same watermark, folds again; one that succeeded is not run again
-    /// until the watermark moves.
-    #[test]
-    fn a_failed_cost_fold_is_folded_again_at_the_same_watermark() {
-        let mut step = Step::new();
-        let failed = cost_step(&mut step, 7, 1_000, || Err("cost: gone".to_string()));
-        assert_eq!(failed, Err("cost: gone".to_string()));
-        assert_eq!(step.mark(), None, "the mark did not move");
-        let mut ran = false;
-        let again = cost_step(&mut step, 7, 1_001, || {
-            ran = true;
-            Ok(Some("cost: recorded 2 model calls".to_string()))
-        });
-        assert!(ran, "the same watermark folds again");
-        assert_eq!(again, Ok(Some("cost: recorded 2 model calls".to_string())));
-        assert_eq!(step.mark(), Some(7));
-        let quiet = cost_step(&mut step, 7, 1_002, || panic!("not run"));
-        assert_eq!(quiet, Ok(None));
-        // A failure on a later watermark keeps the earlier mark: due again.
-        let failed = cost_step(&mut step, 8, 2_000, || Err("cost: gone".to_string()));
-        assert!(failed.is_err());
-        assert_eq!(step.mark(), Some(7));
-        assert!(step.runs(8, 2_001));
-
-        // A step that had acted on the watermark and was due by its clock:
-        // a failure on that same watermark is tried again COST_RETRY_MS
-        // later, not before.
-        let mut step = Step::new();
-        step.ran(9, Some(3_000));
-        let failed = cost_step(&mut step, 9, 3_000, || Err("cost: gone".to_string()));
-        assert!(failed.is_err());
-        let early = cost_step(&mut step, 9, 3_000 + COST_RETRY_MS - 1, || {
-            panic!("not before its retry")
-        });
-        assert_eq!(early, Ok(None));
-        let mut retried = false;
-        let on_time = cost_step(&mut step, 9, 3_000 + COST_RETRY_MS, || {
-            retried = true;
-            Ok(None)
-        });
-        assert_eq!(on_time, Ok(None));
-        assert!(retried, "tried again at its retry");
-    }
-
-    /// The Bridge's next due time after a round: never "now" for a lease
-    /// already due that the round claimed nothing of (a command waiting
-    /// behind one in flight: lease 0), so the loop does not spin; a round
-    /// that claimed and may claim more runs again at once; a lease to come
-    /// is waited for exactly.
-    #[test]
-    fn the_bridge_never_spins_on_a_command_it_cannot_claim() {
-        let interval = Duration::from_secs(1);
-        let round = |more, commands| Worked {
-            now: 1_000,
-            at: 1_010,
-            more,
-            commands,
-        };
-        assert_eq!(
-            bridge_due(round(false, 0), Lease::Read(Some(0)), interval),
-            Some(2_010),
-            "lease 0, nothing claimed: a pass interval later"
-        );
-        assert_eq!(
-            bridge_due(round(true, 0), Lease::Read(Some(0)), interval),
-            Some(2_010)
-        );
-        assert_eq!(
-            bridge_due(round(true, 2), Lease::Read(Some(0)), interval),
-            Some(1_000),
-            "claimed, more to claim: at once"
-        );
-        assert_eq!(
-            bridge_due(round(false, 0), Lease::Read(Some(5_000)), interval),
-            Some(5_000),
-            "a lease to come, exactly"
-        );
-        assert_eq!(
-            bridge_due(round(false, 0), Lease::Read(None), interval),
-            None
-        );
-        assert_eq!(
-            bridge_due(round(true, 1), Lease::Unread, interval),
-            Some(1_000)
-        );
-        assert_eq!(
-            bridge_due(round(true, 0), Lease::Unread, interval),
-            Some(2_010)
-        );
-        assert_eq!(bridge_due(round(false, 0), Lease::Unread, interval), None);
-    }
-
-    /// A step's answer that could not reach the database loses the
-    /// connection; any other error is a line alone.
-    #[test]
-    fn an_unreachable_step_loses_the_housekeeping_connection() {
-        let mut passed = Passed::default();
-        passed.said(Ok(Some("storage: sampled".to_string())));
-        passed.said(Err("grading: refused".to_string()));
-        assert!(passed.lost.is_none());
-        let unreachable = format!(
-            "cost: {}",
-            spawn_core::port::StoreError::Unreachable("x".to_string())
-        );
-        passed.said(Err(unreachable.clone()));
-        assert_eq!(passed.lost.as_deref(), Some(unreachable.as_str()));
-        assert_eq!(passed.lines.len(), 3);
     }
 
     /// A step that saw a moved watermark and had nothing to do keeps the
@@ -2038,10 +1453,6 @@ mod tests {
         assert_eq!(schedule.earliest(), None);
     }
 
-    /// Process-wide signal handlers share delivery; serialize tests that raise
-    /// real process signals so parallel test threads do not race `stop` flags.
-    static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A deploy's SIGTERM ends the loop's pause instead of the process, so
     /// the loop returns and its pending pushes are made.
     #[test]
@@ -2072,6 +1483,30 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         stop.store(false, Ordering::SeqCst);
         assert!(!pause_unless_stopped(Duration::from_millis(10), &stop));
+    }
+
+    /// `systemctl reload` (SIGHUP) sets the reload flag the next pass reads at
+    /// its top, and neither ends the process nor stops the loop.
+    #[test]
+    fn sighup_asks_a_reload_and_neither_ends_the_process_nor_stops_the_loop() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stop = stop_on_signal().expect("stop handlers");
+        let reload = reload_on_signal().expect("the reload handler");
+        signal_hook::low_level::raise(signal_hook::consts::SIGHUP).expect("raise SIGHUP");
+        let started = Instant::now();
+        while !reload.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            reload.swap(false, Ordering::SeqCst),
+            "the next pass reloads"
+        );
+        assert!(
+            !pause_unless_stopped(Duration::from_millis(10), &stop),
+            "a reload is no stop"
+        );
     }
 
     /// SIGUSR1 also exits `wait_unless_stopped` cleanly with `Waited::Stopped`
@@ -2336,6 +1771,31 @@ mod tests {
         );
     }
 
+    /// A pass that stood by (another loop holds the leader lock) counts
+    /// toward nothing: however long the leader lives, the standby never
+    /// reaches [`MAX_FAILURES`], waits one interval between tries, and a
+    /// streak of failures before it ends with it.
+    #[test]
+    fn standing_by_never_counts_toward_the_exit_and_ends_a_failure_streak() {
+        let interval = Duration::from_millis(100);
+        let other = vec!["storage backend failure: permission denied".to_string()];
+        let mut pace = Pace::default();
+        let mut recovery = crate::recover::Recovery::new();
+        for _ in 1..MAX_FAILURES {
+            pace.after(&other, interval, &mut recovery)
+                .expect("under the bound");
+        }
+        assert_eq!(pace.failures, MAX_FAILURES - 1);
+        for _ in 0..(MAX_FAILURES * 30) {
+            assert_eq!(pace.stood_by(interval), interval, "one interval per try");
+        }
+        assert_eq!(pace.failures, 0, "a standby's waits are no failures");
+        assert_eq!(pace.outages, 0);
+        pace.after(&other, interval, &mut recovery)
+            .expect("one failure after leading again is the first of a new streak");
+        assert_eq!(pace.failures, 1);
+    }
+
     #[test]
     fn backoff_waits_one_interval_per_failure_between_one_and_thirty() {
         let interval = Duration::from_millis(100);
@@ -2450,261 +1910,5 @@ mod tests {
                     .as_deref()
                     .is_some_and(|msg| msg.contains("already runs an execution"))
         }));
-    }
-
-    /// A loop over `runtime` as `resident_loop` makes it, with the default
-    /// settings, its workspace root `root`, and no dispatching.
-    fn fleet_over(runtime: crate::runtime::Runtime, root: &std::path::Path) -> super::Fleet {
-        let (bounds, _) = super::dispatch::Bounds::from_env();
-        let (waits, _) = crate::deliver::Waits::from_env();
-        let (approve, _) = crate::resolve::Mode::from_env();
-        super::Fleet {
-            runtime,
-            sessions: super::Sessions::Open,
-            store: None,
-            listener: None,
-            schedule: Schedule::new(),
-            supervised: false,
-            dispatching: false,
-            spawn: "spawn".to_string(),
-            workspace_root: Some(root.to_path_buf()),
-            disk: super::disk::Monitor::new(Some(root)),
-            terminals: crate::config::terminal_host().expect("terminals"),
-            config: crate::recover::Config::from_env().expect("recover config"),
-            recovery: crate::recover::Recovery::new(),
-            pace: Pace::default(),
-            pause: crate::config::loop_interval(),
-            bounds,
-            waits,
-            interval: crate::config::loop_interval(),
-            steps_at: None,
-            watermark_held: false,
-            resolver: crate::resolve::Resolver::new(approve),
-        }
-    }
-
-    /// Review R1 of PR #356: a Bridge step that could not reach the database
-    /// marks the runtime's sessions lost at once, not at the end of the
-    /// pass: another session may own the worker by now, so the same pass
-    /// neither polls the Bridge's screens nor waits on its files, and the
-    /// next pass reconnects first.
-    #[test]
-    fn a_bridge_step_that_cannot_reach_the_database_loses_the_sessions_at_once() {
-        let schema = spawn_postgres::testing::TestSchema::new("loop_lost");
-        let store = Arc::new(schema.store());
-        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
-        let mut config = BridgeConfig::new("spawn-loop-lost");
-        config.recover_worker_leases = true;
-        let bridge = Bridge::new(store.clone(), store.clone(), memory.clone(), memory, config);
-        let observer = spawn_core::observe::Observer::new(store.clone());
-        let runtime =
-            crate::runtime::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        let root = std::env::temp_dir().join(format!("spawn-loop-lost-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("root");
-        let mut fleet = fleet_over(runtime, &root);
-
-        // The database ends the runtime's session.
-        let mut admin = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
-        let pid: i32 = admin
-            .query_one(
-                "select pid from pg_stat_activity where application_name = $1",
-                &[&schema.name()],
-            )
-            .expect("the runtime's session")
-            .get(0);
-        admin
-            .execute("select pg_terminate_backend($1, 2000)", &[&pid])
-            .expect("terminate");
-
-        let (mut warnings, mut notes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        // A step that never ran runs whatever the watermark.
-        fleet.bridge_work(
-            &store,
-            0,
-            super::now_ms(),
-            (&mut warnings, &mut notes),
-            &mut errors,
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|error| spawn_core::port::is_unreachable(error)),
-            "{errors:?}"
-        );
-        assert_eq!(fleet.sessions, super::Sessions::Lost);
-        std::fs::remove_dir_all(&root).expect("remove the root");
-    }
-
-    /// Review H1 of PR #391: a cost fold held open beside the passes (a
-    /// real `spawn_cost_record`) holds the committed watermark back,
-    /// fail-closed, and the pass says so (`watermark_status().held`); the
-    /// wait after it is short, and once the fold commits the command
-    /// submitted meanwhile is read and claimed by `Bridge::work`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn a_command_is_claimed_soon_after_a_cost_fold_commits() {
-        use spawn_core::command::{CommandAction, Submission};
-        use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
-        use spawn_core::id::{
-            AgentId, CommandId, ExecutionId, IdempotencyKey, Principal, SessionId, WorkspaceId,
-        };
-        use spawn_core::port::{CommandQueue, EventLog};
-
-        let schema = spawn_postgres::testing::TestSchema::new("loop_claim_fold");
-        let store = Arc::new(schema.store());
-        // Every connection the test needs, opened before the fold: a store
-        // opened later migrates, and waits for the fold's locks.
-        let submitter = store.new_connection().expect("the submitter");
-        let mut fold = postgres::Client::connect(schema.url(), postgres::NoTls).expect("fold");
-        fold.batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-        let mut watch = postgres::Client::connect(schema.url(), postgres::NoTls).expect("watch");
-        watch
-            .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-
-        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
-        let mut config = BridgeConfig::new("spawn-loop-claim");
-        config.recover_worker_leases = true;
-        let bridge = Bridge::new(store.clone(), store.clone(), memory.clone(), memory, config);
-        let observer = spawn_core::observe::Observer::new(store.clone());
-        let runtime =
-            crate::runtime::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        let root = std::env::temp_dir().join(format!("spawn-loop-claim-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("root");
-        let mut fleet = fleet_over(runtime, &root);
-
-        // A usage event to fold, for an execution of its own.
-        let (agent, session) = ("agent_fold_1", "session_fold_1");
-        let event = |key: &str, kind: EventKind| NewEvent {
-            agent_id: AgentId::new(agent).expect("agent"),
-            session_id: SessionId::new(session).expect("session"),
-            execution_id: Some(ExecutionId::for_command(CommandId(1))),
-            source: Source::Claude,
-            source_event_id: Some(key.to_string()),
-            kind,
-        };
-        store
-            .append(event(
-                "start-1",
-                EventKind::ExecutionStarted {
-                    engine: ENGINE.to_string(),
-                    workspace: WorkspaceId::new("1:/workspaces/1").expect("workspace"),
-                    command_id: CommandId(1),
-                    fork: None,
-                    model: ModelProfile::Default,
-                    transcript_from: None,
-                    launch: None,
-                },
-            ))
-            .expect("started");
-        store
-            .append(event(
-                "usage-1",
-                EventKind::ModelUsage {
-                    message_id: "msg_fold_1".to_string(),
-                    model: "model-x".to_string(),
-                    at_ms: super::now_ms(),
-                    input_tokens: 10,
-                    output_tokens: 1,
-                    cache_write_tokens: 0,
-                    cache_read_tokens: 0,
-                },
-            ))
-            .expect("usage");
-        let (mut warnings, mut notes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        let before = store.watermark().expect("watermark");
-        fleet.bridge_work(
-            &store,
-            before,
-            super::now_ms(),
-            (&mut warnings, &mut notes),
-            &mut errors,
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-
-        let before = store.watermark().expect("watermark");
-        // The cost fold, open: it holds the watermark back, fail-closed.
-        let mut held = fold.transaction().expect("begin");
-        let folded: i32 = held
-            .query_one(
-                "select spawn_cost_record($1)",
-                &[&serde_json::json!({"model-x": {"input": 1, "output": 1,
-                                                  "cache_write": 1, "cache_read": 1}})],
-            )
-            .expect("the fold")
-            .get(0);
-        assert_eq!(folded, 1, "the fold wrote");
-        // A command, submitted and committed on the second connection.
-        submitter
-            .submit(
-                &Principal::new("human").expect("principal"),
-                &Submission {
-                    agent_id: AgentId::new("agent_claim_1").expect("agent"),
-                    session_id: SessionId::new("session_claim_1").expect("session"),
-                    idempotency_key: IdempotencyKey::new("claim-fold-1").expect("key"),
-                    action: CommandAction::Input {
-                        text: "hello".to_string(),
-                        tags: Vec::new(),
-                    },
-                },
-            )
-            .expect("submit");
-        let pending = |watch: &mut postgres::Client| -> i64 {
-            watch
-                .query_one(
-                    "select count(*) from spawn_commands
-                      where session_id = 'session_claim_1' and state = 'pending'
-                        and lease_attempt = 0",
-                    &[],
-                )
-                .expect("pending")
-                .get(0)
-        };
-        assert_eq!(pending(&mut watch), 1);
-        let status = store.watermark_status().expect("status");
-        assert!(status.held, "the open fold holds the watermark back");
-        assert_eq!(status.watermark, before, "and nothing past it is read");
-
-        // The pass that saw it held waits a short while, not an interval:
-        // no step waits on a clock and no pass failed, so without the hold
-        // this wait would be the whole 5 s interval.
-        fleet.interval = Duration::from_secs(5);
-        fleet.schedule = settled(status.watermark);
-        assert_eq!(fleet.schedule.earliest(), None);
-        assert_eq!((fleet.pace.failures, fleet.pace.outages), (0, 0));
-        fleet.watermark_held = status.held;
-        let stop = AtomicBool::new(false);
-        let waited = Instant::now();
-        assert!(!fleet.wait(&stop));
-        assert!(
-            waited.elapsed() < Duration::from_secs(2),
-            "a short wait: {:?}",
-            waited.elapsed()
-        );
-
-        // The fold commits: a pass soon after reads past it and claims
-        // (polled: other schemas' transactions may hold it a moment).
-        held.commit().expect("commit");
-        let mut status = store.watermark_status().expect("status");
-        let until = Instant::now() + Duration::from_secs(2);
-        while status.watermark <= before && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-            status = store.watermark_status().expect("status");
-        }
-        assert!(
-            status.watermark > before,
-            "the command's acceptance is read"
-        );
-        fleet.bridge_work(
-            &store,
-            status.watermark,
-            super::now_ms(),
-            (&mut warnings, &mut notes),
-            &mut errors,
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(pending(&mut watch), 0, "claimed once the fold committed");
-        std::fs::remove_dir_all(&root).expect("remove the root");
     }
 }

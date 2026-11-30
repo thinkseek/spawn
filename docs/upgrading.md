@@ -44,8 +44,10 @@ These hold no state that is not rebuildable.
   default profile on Claude Code's own settings, and cheap starts fail and
   reach the supervisor (docs/fleet-architecture.md §3.3). Restart it when
   the engines are idle if a cut turn matters. Setting or changing `SPAWN_MODEL_RELAY`,
-  `SPAWN_CHEAP_MODEL` or `SPAWN_SMALL_MODEL` takes a `spawn-loop` restart and
-  applies to engines started after it.
+  `SPAWN_CHEAP_MODEL` or `SPAWN_SMALL_MODEL` in `spawn.env` takes
+  `systemctl --user reload spawn-loop` (no restart) and applies to engines
+  started after it; so do the stall bounds and the free-space alert
+  (deploy/systemd/README.md, "spawn-loop").
 
 ## Cold: needs the execution to end
 
@@ -473,7 +475,9 @@ zero-downtime protocol:
    (`KillMode=process`; `Bridge::recover()` adopts live Agent turns across loop
    restarts), and enforces a post-restart stability window
    (`--worker-settle-secs`, default `5`) to catch crash-looping binaries before
-   recording `status = "active"`.
+   recording `status = "active"`. Passes never overlap across the restart: a
+   loop that starts while another still holds the leader lock stands by
+   (no Bridge, no step, no append) until that loop's sessions close.
 5. **Independent external watchdog (`deploy/upgrade-watchdog.sh`)**:
    Installed standalone outside `current/` into `~/.local/share/spawn-rsi/ops/`
    alongside `spawn-upgrade-watchdog.{service,timer}` (`deploy/sync-units.sh`

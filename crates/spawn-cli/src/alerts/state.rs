@@ -375,6 +375,19 @@ impl Monitor {
         (Self::with(settings), warnings)
     }
 
+    /// The free-space thresholds in force: `SPAWN_ALERT_DISK_LOW_GB` (0:
+    /// never read) and `SPAWN_ALERT_DISK_OK_GB`, the margin it clears at.
+    pub(crate) fn disk_thresholds(&self) -> (u64, u64) {
+        (self.settings.disk_low_gb, self.settings.disk_ok_gb)
+    }
+
+    /// The free-space thresholds a SIGHUP reload of `spawn loop` set
+    /// (commands/loops/reload.rs): the next reading compares with them.
+    pub(crate) fn set_disk_thresholds(&mut self, low_gb: u64, ok_gb: u64) {
+        self.settings.disk_low_gb = low_gb;
+        self.settings.disk_ok_gb = ok_gb;
+    }
+
     pub(crate) fn with(settings: Settings) -> Self {
         let logs = vec![
             LogWatch::new("test", settings.test_log.clone()),

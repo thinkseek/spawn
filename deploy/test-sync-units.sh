@@ -15,8 +15,11 @@
 # unit's text is ever printed (a value planted in a unit and a drop-in is
 # never in the output); the repo's deploy/systemd and host-local agree (no
 # name in both); spawn-node-gateway.service is in deploy/systemd and reads
-# its own node-gateway.env, never spawn.env; and deploy.sh syncs before it
-# restarts the services.
+# its own node-gateway.env, never spawn.env; deploy.sh syncs before it
+# restarts the services; spawn-loop.service reloads on SIGHUP (Type=simple,
+# NotifyAccess=main, KillMode=process, TimeoutStopSec=120) and
+# spawn-integrate.service drains on stop (SPAWN_INTEGRATE_TERM=drain,
+# KillMode=mixed, a stop timeout past the default 7200 s drain).
 #
 # TEST_SYNC_UNITS_SCRIPT=<path> runs that script instead of the checkout's.
 set -euo pipefail
@@ -382,6 +385,26 @@ check "sync-units preserved control-plane snapshot drop-ins" \
 check "sync-units never adds snapshot drop-ins to live/worker host" \
   bash -c '[ ! -e "$1/spawn-serve.service.d" ] && [ ! -e "$1/spawn-core.service.d" ]' \
   _ "$snap_units_live"
+
+# Hot reload PR-B: the loop rereads spawn.env on SIGHUP without a wait for
+# READY=1 (a rollback target older than it never says it), keeps the agents
+# on a restart and leaves its pass and push flush room to end; the
+# integrator's stop drains its child gates to its own bound.
+loop_unit=$repo_units/spawn-loop.service integrate_unit=$repo_units/spawn-integrate.service
+check "spawn-loop.service reloads spawn.env on SIGHUP (ExecReload, SPAWN_RELOAD_FILE)" \
+  bash -c 'grep -qx "ExecReload=/bin/kill -HUP \$MAINPID" "$1" &&
+    grep -qx "Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env" "$1"' _ "$loop_unit"
+check "spawn-loop.service is Type=simple with NotifyAccess=main" \
+  bash -c '! grep -q "^Type=" "$1" && grep -qx "NotifyAccess=main" "$1"' _ "$loop_unit"
+check "spawn-loop.service keeps KillMode=process and TimeoutStopSec=120" \
+  bash -c 'grep -qx "KillMode=process" "$1" && grep -qx "TimeoutStopSec=120" "$1"' _ "$loop_unit"
+check "spawn-loop.service no longer says Herdr always lives in its cgroup" \
+  bash -c '! grep -q "lives in this cgroup" "$1"' _ "$loop_unit"
+check "spawn-integrate.service drains on stop (SPAWN_INTEGRATE_TERM=drain, KillMode=mixed)" \
+  bash -c 'grep -qx "Environment=SPAWN_INTEGRATE_TERM=drain" "$1" && grep -qx "KillMode=mixed" "$1"' _ "$integrate_unit"
+integrate_stop=$(sed -n 's/^TimeoutStopSec=\([0-9][0-9]*\)$/\1/p' "$integrate_unit")
+check "spawn-integrate.service TimeoutStopSec (${integrate_stop:-unset}) outlasts the default drain bound (7200 s)" \
+  [ "${integrate_stop:-0}" -gt 7200 ]
 
 echo "sync-units: $passed passed, $failures failed"
 [ "$failures" = 0 ] && echo "sync-units: all cases pass"

@@ -431,7 +431,12 @@
 //! not the work's; objective 008), and a later pass judges the task again.
 //! TERM stops the process at once, as before: the gate under it dies
 //! before any record, and the next integrator judges the task again from
-//! nothing.
+//! nothing (with gates in units of their own, the next integrator adopts
+//! them instead). Only `SPAWN_INTEGRATE_TERM=drain`, which
+//! `spawn-integrate.service` sets beside `KillMode=mixed`, makes TERM (the
+//! unit's stop or restart) ask the drain below as SIGUSR1 does, and only
+//! for gates that are this process's children ([`term_drains`]): they
+//! finish instead of dying mid-run.
 //!
 //! **A drain finishes what the integrator started** (objective 37: a deploy
 //! restart cost a running gate, 22-40 minutes each). A drain request
@@ -2314,6 +2319,7 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
     }
     // The drain's bound is checked before anything is judged or recorded.
     let drain_bound = drain_secs(crate::config::env_value(DRAIN_ENV).as_deref())?;
+    let on_term = OnTerm::parse(crate::config::env_value(TERM_ENV).as_deref())?;
     // A drain request (SIGUSR1, `spawn integrate --drain`) from now on: its
     // default action would end the process like TERM.
     let drain_asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2359,6 +2365,10 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
             "integrate: no systemd user manager answers: gates run as this process's children, \
              and a restart stops them"
         );
+    }
+    if term_drains(on_term, units, mode) {
+        take_term_as_drain(&drain_asked)?;
+        println!("integrate: {TERM_ENV}=drain: a stop or restart (SIGTERM) drains the gates");
     }
     let mut integrator = Integrator::new(root, gate, gate_env, host_room, gates)
         .with_host_env(owner_database_url, pg_passfile, host_load_env)
@@ -2672,7 +2682,8 @@ fn take_lock_at_start(
 
 /// Pass after pass, until a drain asked by `drain_asked` ends (drained, or
 /// at its bound of `drain_bound` seconds): then Ok(0). TERM ends the
-/// process at once, wherever it is.
+/// process at once, wherever it is, unless its unit made it ask the drain
+/// too ([`term_drains`]).
 fn run_passes(
     integrator: &Integrator,
     drain_asked: &std::sync::atomic::AtomicBool,
@@ -2743,6 +2754,53 @@ pub(crate) fn drain_secs(text: Option<&str>) -> Result<u64, String> {
                  '{text}'; the integrator does not start"
             )
         })
+}
+
+/// What SIGTERM does to a resident integrator: `SPAWN_INTEGRATE_TERM`.
+const TERM_ENV: &str = "SPAWN_INTEGRATE_TERM";
+
+/// What SIGTERM asks of a resident integrator ([`TERM_ENV`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnTerm {
+    /// End at once, as TERM always did (unset, or `exit`).
+    Exit,
+    /// Drain as SIGUSR1 does, while the gates are this process's children
+    /// (`drain`: spawn-integrate.service, with `KillMode=mixed` so the stop
+    /// signals the integrator alone).
+    Drain,
+}
+
+impl OnTerm {
+    /// [`TERM_ENV`] from its text: `exit` (or unset) or `drain`; anything
+    /// else refuses to start, naming the variable.
+    fn parse(text: Option<&str>) -> Result<Self, String> {
+        match text.map(str::trim) {
+            None | Some("exit") => Ok(Self::Exit),
+            Some("drain") => Ok(Self::Drain),
+            Some(other) => Err(format!(
+                "{TERM_ENV} is exit or drain, not '{other}'; the integrator does not start"
+            )),
+        }
+    }
+}
+
+/// Whether SIGTERM asks this integrator's drain (the flag SIGUSR1 sets):
+/// only when its unit asked for it ([`OnTerm::Drain`]), for a resident
+/// integrator (not `--once`, which has no drain to finish) whose gates are
+/// its own children, which a stop or restart would end mid-run. Gates in
+/// units of their own outlive a restart and the next integrator adopts
+/// them, so TERM keeps ending that integrator at once, as
+/// deploy/deploy.sh's stop expects (`units_supported`).
+fn term_drains(on_term: OnTerm, units: bool, mode: RunMode) -> bool {
+    on_term == OnTerm::Drain && !units && mode == RunMode::Loop
+}
+
+/// From now on SIGTERM sets `drain_asked`, the flag SIGUSR1 sets, instead
+/// of ending the process ([`term_drains`]).
+fn take_term_as_drain(drain_asked: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(drain_asked))
+        .map(drop)
+        .map_err(|error| format!("cannot take a stop as a drain request (SIGTERM): {error}"))
 }
 
 /// What the integrator says at start when its gates run in units of their

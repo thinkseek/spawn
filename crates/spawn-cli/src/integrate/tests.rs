@@ -37,6 +37,62 @@ fn the_drain_bound_is_a_whole_number_of_seconds_up_to_a_day() {
     }
 }
 
+/// SPAWN_INTEGRATE_TERM: unset or `exit` keeps TERM's default (an end at
+/// once), `drain` asks the drain; anything else refuses to start, naming
+/// the variable.
+#[test]
+fn what_term_asks_is_an_end_at_once_unless_the_unit_says_drain() {
+    use super::OnTerm;
+    assert_eq!(OnTerm::parse(None), Ok(OnTerm::Exit));
+    assert_eq!(OnTerm::parse(Some("exit")), Ok(OnTerm::Exit));
+    assert_eq!(OnTerm::parse(Some(" drain ")), Ok(OnTerm::Drain));
+    for bad in ["", "Drain", "1", "stop", "drain,exit"] {
+        let error = OnTerm::parse(Some(bad)).expect_err(bad);
+        assert!(error.contains("SPAWN_INTEGRATE_TERM"), "{error}");
+    }
+}
+
+/// TERM drains only a resident integrator whose unit asks for it and whose
+/// gates are its own children: gates in units outlive a restart (the next
+/// integrator adopts them), and `--once` has no drain to finish.
+#[test]
+fn term_drains_only_where_a_stop_would_end_the_gates_and_the_unit_asks() {
+    use super::{OnTerm, RunMode, term_drains};
+    assert!(term_drains(OnTerm::Drain, false, RunMode::Loop));
+    for (on_term, units, mode) in [
+        (OnTerm::Exit, false, RunMode::Loop),
+        (OnTerm::Drain, true, RunMode::Loop),
+        (OnTerm::Drain, false, RunMode::Once),
+        (OnTerm::Exit, true, RunMode::Once),
+    ] {
+        assert!(
+            !term_drains(on_term, units, mode),
+            "{on_term:?} units={units} {mode:?}"
+        );
+    }
+}
+
+/// Once taken as a drain request, SIGTERM sets the flag SIGUSR1 sets and
+/// does not end the process: the passes finish what they started.
+#[test]
+fn sigterm_taken_as_a_drain_sets_the_drain_flag_and_ends_nothing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let _guard = crate::commands::loops::SIGNAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let drain_asked = Arc::new(AtomicBool::new(false));
+    super::take_term_as_drain(&drain_asked).expect("the handler");
+    signal_hook::low_level::raise(signal_hook::consts::SIGTERM).expect("raise SIGTERM");
+    let started = Instant::now();
+    while !drain_asked.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(drain_asked.load(Ordering::SeqCst), "the drain is asked");
+}
+
 /// The integrator's pid file is its pid and start time, nothing else.
 #[test]
 fn a_pid_file_names_a_pid_and_its_start_time() {

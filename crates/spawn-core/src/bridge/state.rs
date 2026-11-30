@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::archive_state::{ArchiveEvents, EndedArchive};
-use super::config::BridgeConfig;
+use super::config::{BridgeConfig, ModelRelay};
 use super::mounts::{AbandonedMount, PendingMount};
 use super::prompt_state::{PreparedStart, PromptProgress};
 use super::view::SessionView;
@@ -114,6 +114,16 @@ pub struct Bridge {
     /// [`ask_runner`](Self::ask_runner)): the pass saw not every engine, so
     /// it records no engine check and renews none.
     pub(super) lookup_failed: std::sync::atomic::AtomicBool,
+}
+
+impl Bridge {
+    /// The model relay the engines launched from now on go through (`spawn
+    /// loop`'s SIGHUP reload, at a pass boundary). An engine already
+    /// running keeps the one it started with, and whether the relay
+    /// answers is still asked at each launch ([`ModelRelay::reachable`]).
+    pub fn set_model_relay(&mut self, relay: Option<ModelRelay>) {
+        self.config.model_relay = relay;
+    }
 }
 
 /// How long a Bridge that goes away waits for its kills still under way

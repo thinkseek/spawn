@@ -26,15 +26,14 @@
 //!   (`config.reloaded`, `config.reload_refused`, `config.reload_failed`),
 //!   and the service manager is told (`RELOADING=1`, then `READY=1`).
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use spawn_host::systemd::{Notice, Notify};
 
 use super::Slots;
 use super::stream::{SSE_SLOTS, STREAMS_PER_PEER};
+use crate::config_reload::{Immutable, Lookup, Outcome, overlay, read};
 
 /// The settings a reload may not change: each is taken once, at start.
 const IMMUTABLE: [&str; 18] = [
@@ -60,9 +59,6 @@ const IMMUTABLE: [&str; 18] = [
 
 /// The most stream slots the start or a reload sets.
 const MAX_SSE_SLOTS: usize = 4096;
-
-/// A setting's value by name; `None` for one unset or empty.
-type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// The stream slots' limits: streams at once, and from one far address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,79 +108,6 @@ fn whole(lookup: Lookup<'_>, key: &str, default: usize, max: usize) -> Result<us
         .ok_or_else(|| format!("{key} must be a whole number from 1 to {max}"))
 }
 
-/// The settings a reload may not change, as they were at start: a SHA-256
-/// of each one's value (none for one unset), never the value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Immutable(BTreeMap<&'static str, Option<Vec<u8>>>);
-
-impl Immutable {
-    fn from_lookup(lookup: Lookup<'_>) -> Self {
-        Self(
-            IMMUTABLE
-                .iter()
-                .map(|&key| {
-                    let digest = lookup(key).map(|value| Sha256::digest(value.as_bytes()).to_vec());
-                    (key, digest)
-                })
-                .collect(),
-        )
-    }
-
-    /// The keys whose values differ in `next`.
-    fn changed(&self, next: &Self) -> Vec<&'static str> {
-        self.0
-            .iter()
-            .filter(|&(key, digest)| next.0.get(key) != Some(digest))
-            .map(|(&key, _)| key)
-            .collect()
-    }
-}
-
-/// How one reload ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Outcome {
-    /// Swapped in: the generation now in force and the keys that changed.
-    Reloaded {
-        generation: u64,
-        keys: Vec<&'static str>,
-    },
-    /// Settings a restart changes were changed: nothing is swapped.
-    Refused { keys: Vec<&'static str> },
-    /// The file could not be read, or a value does not parse: nothing is
-    /// swapped.
-    Failed { reason: String },
-}
-
-impl Outcome {
-    /// The journal's line: key names only, never a value.
-    pub(super) fn line(&self) -> String {
-        match self {
-            Self::Reloaded { generation, keys } => {
-                format!(
-                    "config.reloaded generation={generation} keys={}",
-                    names(keys)
-                )
-            }
-            Self::Refused { keys } => format!(
-                "config.reload_refused keys={} (a restart changes them; the settings in force stay)",
-                names(keys)
-            ),
-            Self::Failed { reason } => {
-                format!("config.reload_failed: {reason} (the settings in force stay)")
-            }
-        }
-    }
-}
-
-/// Key names for the journal; `none` for no key.
-fn names(keys: &[&str]) -> String {
-    if keys.is_empty() {
-        "none".to_string()
-    } else {
-        keys.join(",")
-    }
-}
-
 /// One process's reload state (module doc).
 pub(super) struct Reloader {
     file: Option<PathBuf>,
@@ -208,7 +131,7 @@ impl Reloader {
         let set = |key: &str| environment(key).filter(|value| !value.is_empty());
         Self {
             file,
-            immutable: Immutable::from_lookup(&set),
+            immutable: Immutable::from_lookup(&IMMUTABLE, &set),
             limits,
             streams,
             generation: 0,
@@ -218,18 +141,14 @@ impl Reloader {
     /// Read the file again and swap what changed, or keep everything
     /// (module doc). `environment` is this process's.
     pub(super) fn reload(&mut self, environment: Lookup<'_>) -> Outcome {
-        let values = match self.read() {
+        let values = match read(self.file.as_deref()) {
             Ok(values) => values,
             Err(reason) => return Outcome::Failed { reason },
         };
-        let lookup = |key: &str| {
-            values
-                .get(key)
-                .cloned()
-                .or_else(|| environment(key))
-                .filter(|value| !value.is_empty())
-        };
-        let refused = self.immutable.changed(&Immutable::from_lookup(&lookup));
+        let lookup = overlay(&values, environment);
+        let refused = self
+            .immutable
+            .changed(&Immutable::from_lookup(&IMMUTABLE, &lookup));
         if !refused.is_empty() {
             return Outcome::Refused { keys: refused };
         }
@@ -261,13 +180,6 @@ impl Reloader {
         let line = self.reload(environment).line();
         eprintln!("{who}: {line}");
         notify.tell(Notice::Ready(&line));
-    }
-
-    fn read(&self) -> Result<BTreeMap<String, String>, String> {
-        let Some(path) = &self.file else {
-            return Err("SPAWN_RELOAD_FILE is not set: there is no file to read again".to_string());
-        };
-        spawn_host::env_file::read(path).map_err(|rule| format!("SPAWN_RELOAD_FILE {rule}"))
     }
 }
 

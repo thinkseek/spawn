@@ -110,6 +110,44 @@ impl Bounds {
         Self::read(crate::config::env_value)
     }
 
+    /// The bounds `lookup` sets for a SIGHUP reload of `spawn loop`
+    /// (commands/loops/reload.rs), refused whole at the first value that is
+    /// not a non-negative whole number: the reason names the variable,
+    /// never its value.
+    pub(crate) fn strict(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let unread = VARIABLES
+            .iter()
+            .find(|(name, _)| lookup(name).is_some_and(|text| text.trim().parse::<u64>().is_err()));
+        if let Some((name, _)) = unread {
+            return Err(format!("{name} must be a whole number of seconds"));
+        }
+        Ok(Self::read(lookup).0)
+    }
+
+    /// The variables whose bounds differ in `next`.
+    pub(crate) fn changed(&self, next: &Self) -> Vec<&'static str> {
+        VARIABLES
+            .iter()
+            .zip(self.values().into_iter().zip(next.values()))
+            .filter(|(_, (was, now))| was != now)
+            .map(|((name, _), _)| *name)
+            .collect()
+    }
+
+    /// The bounds in [`VARIABLES`]' order.
+    fn values(&self) -> [i64; VARIABLES.len()] {
+        [
+            self.delivery,
+            self.activity,
+            self.review,
+            self.gate,
+            self.landing,
+            self.stop,
+            self.halted,
+            self.job,
+        ]
+    }
+
     pub(super) fn read(lookup: impl Fn(&str) -> Option<String>) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let mut values = [0_i64; VARIABLES.len()];

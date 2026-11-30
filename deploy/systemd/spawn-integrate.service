@@ -20,6 +20,18 @@ Environment=SPAWN_GATE=%h/.local/share/spawn-rsi/controllers/spawn/scripts/rsi/g
 # is unreadable; this 0600 file under ~/.config/spawn is what the deploy reads.
 Environment=SPAWN_GATE_ENV_FILE=%h/.config/spawn/gate-env
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn integrate
+# A stop or restart drains instead of killing the gates the integrator runs
+# as its own children (no user manager answers): SIGTERM goes to the main
+# process alone (KillMode=mixed), which asks the drain as SIGUSR1 does
+# (SPAWN_INTEGRATE_TERM=drain), lets the running gates record their
+# verdicts and exits 0; what is left in the cgroup is killed after it. The
+# drain is bounded by SPAWN_INTEGRATE_DRAIN_SECS (default 7200), so the stop
+# timeout leaves it a minute more. With gates in units of their own (a user
+# manager answers) TERM still ends the integrator at once: they keep
+# running and the next integrator adopts them.
+Environment=SPAWN_INTEGRATE_TERM=drain
+KillMode=mixed
+TimeoutStopSec=7260
 # A halt is per mission and recorded in the log; the process keeps running.
 Restart=always
 RestartSec=10

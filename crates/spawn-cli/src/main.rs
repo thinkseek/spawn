@@ -74,6 +74,7 @@ mod commit_map;
 mod commit_now;
 mod config;
 mod config_file;
+mod config_reload;
 mod context;
 mod coord_cli;
 mod coord_view;
