@@ -129,7 +129,7 @@ function gpuText(gpu: unknown): string | null {
   return mb === null ? name : `${name} ${Math.round(mb / 1024)}G`;
 }
 
-/** Normalize an array of node payloads (from `/api/nodes` or `/api/fleet`),
+/** Normalize an array of node payloads (`/api/nodes`' `nodes`),
  * sorted by name. Returns `[]` when `raw` is not an array; entries without a
  * name or a known state are dropped. */
 export function normalizeNodeList(raw: unknown): NodeRow[] {
@@ -205,43 +205,11 @@ export function normalizeNodes(raw: unknown): NodeRow[] {
   return normalizeNodeList(nodes);
 }
 
-/** Merge node rows from `/api/nodes` (`primary`) with optional `/api/fleet`
- * node payloads (`fallback`), filling absent telemetry fields by node name. */
-export function mergeNodeRows(
-  primary: readonly NodeRow[] | null | undefined,
-  fallback: readonly NodeRow[] | null | undefined,
-): NodeRow[] {
-  const main = primary ?? [];
-  const extra = fallback ?? [];
-  if (extra.length === 0) return [...main];
-  if (main.length === 0) return [...extra].sort((left, right) => left.name.localeCompare(right.name));
-  const byName = new Map(extra.map((row) => [row.name, row]));
-  const merged = main.map((row) => {
-    const peer = byName.get(row.name);
-    if (!peer) return row;
-    byName.delete(row.name);
-    return {
-      ...row,
-      arch: row.arch ?? peer.arch,
-      os: row.os ?? peer.os,
-      labels: row.labels.length > 0 ? row.labels : peer.labels,
-      cores: row.cores ?? peer.cores,
-      mem_bytes: row.mem_bytes ?? peer.mem_bytes,
-      mem_available_bytes: row.mem_available_bytes ?? peer.mem_available_bytes,
-      mem_used_bytes: row.mem_used_bytes ?? peer.mem_used_bytes,
-      mem_used_pct: row.mem_used_pct ?? peer.mem_used_pct,
-      disk_total_bytes: row.disk_total_bytes ?? peer.disk_total_bytes,
-      disk_free_bytes: row.disk_free_bytes ?? peer.disk_free_bytes,
-      load1: row.load1 ?? peer.load1,
-      cpu_pct: row.cpu_pct ?? peer.cpu_pct,
-      tmpfs_free_mb: row.tmpfs_free_mb ?? peer.tmpfs_free_mb,
-      tmpfs_total_mb: row.tmpfs_total_mb ?? peer.tmpfs_total_mb,
-      build_sha: row.build_sha ?? peer.build_sha,
-      node_version: row.node_version ?? peer.node_version,
-    };
-  });
-  for (const remaining of byName.values()) merged.push(remaining);
-  return merged.sort((left, right) => left.name.localeCompare(right.name));
+/** `GET /api/nodes`, the board that owns the nodes (Home's status reads
+ * it; `/api/fleet` sends none, issue #339). */
+export async function fetchNodes(signal: AbortSignal): Promise<NodeRow[]> {
+  const { readApi } = await import("./api.ts");
+  return readApi("/api/nodes", signal, normalizeNodes);
 }
 
 /** A node's `power`, or null: not an object, or no `on_ac` said. */

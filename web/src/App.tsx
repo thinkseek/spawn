@@ -26,7 +26,7 @@ import {
 } from "./api";
 import { PAGE_EVENTS } from "./sessionWindow";
 import type { PollResult, SessionTail } from "./api";
-import { actionCount, mergeActions } from "./approvals";
+import { fetchActions } from "./actions";
 import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
@@ -41,15 +41,15 @@ import {
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
-import { tr, useLocale, useNow } from "./components/ui";
+import { tr, useLocale } from "./components/ui";
 import { getLocale } from "./i18n";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
 import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
-import { fleetContext, missingAlwaysOn } from "./ordering";
-import { actionableHomeNeeds, agentNames, needsYou } from "./home";
+import { fleetContext } from "./ordering";
+import { agentNames } from "./home";
 import { registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
@@ -411,7 +411,8 @@ function DashboardShell({
     live: ["attention"],
     initial: peekAttention,
   });
-  // The open alerts: Home's "Needs you" (and so the badge) folds them in.
+  // The open alerts: `/api/actions` (Home's list and the badge) folds them
+  // in from the answer this read leaves shared on the server.
   const alerts = usePoll("alerts:active", fetchActiveAlerts, 5_000, {
     live: ["alerts"],
     initial: peekActiveAlerts,
@@ -524,43 +525,29 @@ function DashboardShell({
     { live: ["missions"], checked: true, initial: missionsInitial },
   );
   const context = useMemo(() => fleetContext(missions.data), [missions.data]);
-  // The Home badge counts what needs the owner's action: the home page's
-  // "Needs you" items to act on, nothing it only reports.
-  const missing = useMemo(
-    () => missingAlwaysOn(fleetPoll.data?.agents ?? [], context),
-    [fleetPoll.data, context],
-  );
-  // "Needs you" is computed here, once: the Home card lists these items and
-  // the Home badge counts their actions, so the two never disagree.
-  // To the minute: a hold's expiry moves once a minute, not each render.
-  const minute = useNow(60_000);
   // One name per agent (design §4.5), unique across the board.
   const pollNames = useMemo(() => agentNames(fleetPoll.data?.agents ?? [], context), [fleetPoll.data, context]);
-  const needItems = useMemo(
-    () =>
-      needsYou({
-        attention: attention.data,
-        missions: missions.data,
-        alerts: alerts.data,
-        agents: fleetPoll.data?.agents ?? null,
-        health: fleetPoll.data?.health ?? null,
-        missingAlwaysOn: missing.length,
-        now: minute,
-        locale,
-        nameOf: (session) => pollNames.get(session) ?? null,
-      }),
-    [attention.data, missions.data, alerts.data, fleetPoll.data, missing, minute, locale, pollNames],
-  );
-  const homeNeeds = useMemo(() => actionableHomeNeeds(needItems), [needItems]);
-  // The approvals queue, read once here: Home's Action Required card shows it
-  // folded with the needs, and the badge counts the same folded list.
+  // The approvals queue, polled as before: `/api/actions` folds it in from
+  // the answer this read leaves shared on the server.
   const approvals = usePoll("approvals", fetchApprovals, 10_000, { live: ["approvals"] });
+  // Home's one action list (`/api/actions`, issue #338): the server makes it
+  // from the boards above as this page last read them, so it is read again
+  // whenever one of their answers changes (and each minute, for its ages).
+  // The Action Required card lists it, the Overview's status and the badge
+  // count it: they never disagree.
+  const actionInputs = useMemo(
+    () => ({}),
+    [attention.data, missions.data, alerts.data, fleetPoll.data, approvals.data],
+  );
+  const actions = usePoll(`actions:${locale}`, (signal) => fetchActions(locale, signal), 60_000, {
+    refreshOn: actionInputs,
+  });
   const humanCount = useMemo(
     () => ({
-      count: actionCount(mergeActions(homeNeeds, approvals.data?.items ?? [])),
-      error: attention.data ? null : attention.error,
+      count: actions.data?.counts.act ?? 0,
+      error: actions.data ? null : actions.error,
     }),
-    [homeNeeds, approvals.data, attention.data, attention.error],
+    [actions.data, actions.error],
   );
   const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
   const showAgents = useCallback(() => setView("agents"), [setView]);
@@ -663,8 +650,7 @@ function DashboardShell({
           attention={attention}
           context={context}
           missions={missions.data}
-          actionableNeeds={homeNeeds}
-          approvals={approvals}
+          actions={actions}
           onShowMissions={showMissions}
           onShowAgents={showAgents}
           selectedId={route.detail}

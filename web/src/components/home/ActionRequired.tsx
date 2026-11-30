@@ -1,20 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CircleAlert, CircleCheck, Flag, Info, ShieldQuestion } from "lucide-react";
 
+import type { ActionNeed, Actions } from "../../actions";
+import { needTitle, shownActions } from "../../actions";
 import { postApprovalAct, postResume } from "../../api";
 import type { PollResult } from "../../api";
-import type { Approval, ApprovalOption, Approvals } from "../../approvals";
-import {
-  actBody,
-  actVerdict,
-  actionCount,
-  kindText,
-  mergeActions,
-  probeWritable,
-  resumeVerdict,
-} from "../../approvals";
+import type { Approval, ApprovalOption } from "../../approvals";
+import { actBody, actVerdict, kindText, probeWritable, resumeVerdict } from "../../approvals";
 import { relativeTime } from "../../format";
-import type { NeedItem } from "../../home";
 import { newKey } from "../../input";
 import { HomeCard } from "../aui/HomeCard";
 import { Button } from "../aui/kit";
@@ -93,7 +86,7 @@ type Outcome = { state: "sending" } | { state: "done"; text: string } | { state:
  * it, it shows again, marked sent but still showing. */
 const HIDE_MS = 12_000;
 
-function NeedDetail({ item }: { item: NeedItem }) {
+function NeedDetail({ item }: { item: ActionNeed }) {
   const { locale } = useLocale();
   const [open, setOpen] = useState(false);
   if (!item.detail) return null;
@@ -128,7 +121,15 @@ function OpenAgent({ session, onOpenAgent }: { session: string; onOpenAgent: (se
   );
 }
 
-function NeedRow({ item, onOpenAgent }: { item: NeedItem; onOpenAgent: (session: string) => void }) {
+function NeedRow({
+  item,
+  title,
+  onOpenAgent,
+}: {
+  item: ActionNeed;
+  title: string;
+  onOpenAgent: (session: string) => void;
+}) {
   const { locale } = useLocale();
   return (
     <li className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 py-2.5 first:pt-0 last:pb-0">
@@ -139,7 +140,7 @@ function NeedRow({ item, onOpenAgent }: { item: NeedItem; onOpenAgent: (session:
       )}
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="min-w-0 truncate text-label font-medium text-foreground">{item.title}</span>
+          <span className="min-w-0 truncate text-label font-medium text-foreground">{title}</span>
           {item.since_ms !== null && (
             <span className="tnum shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
           )}
@@ -160,26 +161,30 @@ function NeedRow({ item, onOpenAgent }: { item: NeedItem; onOpenAgent: (session:
 }
 
 /**
- * Home's one "Action Required" card: the owner's "Needs you" items and the
- * approvals queue (`GET /api/approvals`: prompts to answer on a live pane,
- * one button per answer), both read by App, folded so each thing shows once
- * (approvals.ts `mergeActions`); the sidebar badge counts the same fold.
- * An answer is `POST /api/approvals/<session_id>/act` with the item's
- * `approval_id` and an idempotency key, sent once more with the same key
- * when the server was not reached. An answered item hides for at most 12 s.
- * Nothing renders while nothing waits.
+ * Home's one "Action Required" card: `GET /api/actions` (App reads it), the
+ * owner's "Needs you" items and the approvals queue (prompts to answer on a
+ * live pane, one button per answer), folded by the server so each thing
+ * shows once; the sidebar badge counts the same list. An alert's title
+ * names its session's agent (`names`). An answer is `POST
+ * /api/approvals/<session_id>/act` with the item's `approval_id` and an
+ * idempotency key, sent once more with the same key when the server was not
+ * reached. An answered item hides for at most 12 s, and a need its prompt
+ * answered shows again meanwhile (actions.ts `shownActions`). Nothing
+ * renders while nothing waits.
  */
 export function ActionRequired({
-  needs,
-  approvals,
+  actions,
+  names,
   onOpenAgent,
 }: {
-  needs: NeedItem[];
-  approvals: PollResult<Approvals>;
+  actions: PollResult<Actions>;
+  names: ReadonlyMap<string, string>;
   onOpenAgent: (session: string) => void;
 }) {
   const { locale } = useLocale();
-  const { data, error } = approvals;
+  const { data } = actions;
+  const unread = data?.unread.map((entry) => `${entry.board}: ${entry.error}`).join("; ") || null;
+  const error = actions.error ?? unread;
   // Each answered item and when its answer was taken.
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
   const [clock, setClock] = useState(() => Date.now());
@@ -187,15 +192,10 @@ export function ActionRequired({
   // One key per item and answer: a click again (after no answer) sends the
   // same key, so the server presses it once.
   const keys = useRef(new Map<string, string>());
-  const queue = useMemo(
-    () =>
-      (data?.items ?? []).filter((item) => {
-        const at = answered.get(item.id);
-        return at === undefined || clock - at >= HIDE_MS;
-      }),
-    [data, answered, clock],
-  );
-  const merged = useMemo(() => mergeActions(needs, queue), [needs, queue]);
+  const shown = useMemo(() => {
+    const hidden = new Set([...answered].filter(([, at]) => clock - at < HIDE_MS).map(([id]) => id));
+    return data ? shownActions(data, hidden) : { approvals: [], needs: [], act: 0, know: 0 };
+  }, [data, answered, clock]);
   // Show a hidden item again when its time is up.
   useEffect(() => {
     if (answered.size === 0) return;
@@ -204,15 +204,15 @@ export function ActionRequired({
     const timer = window.setTimeout(() => setClock(Date.now()), next - Date.now() + 50);
     return () => window.clearTimeout(timer);
   }, [answered, clock]);
-  const probes = useProbes(merged.approvals);
+  const probes = useProbes(shown.approvals);
   // A new reading of the queue is the truth: forget what it no longer lists.
   useEffect(() => {
     if (!data) return;
-    const listed = new Set(data.items.map((item) => item.id));
+    const listed = new Set(data.approvals.map((item) => item.id));
     setAnswered((map) => new Map([...map].filter(([id]) => listed.has(id))));
   }, [data]);
 
-  const total = merged.approvals.length + merged.needs.length;
+  const total = shown.approvals.length + shown.needs.length;
   if (!error && total === 0) return null;
 
   const setOutcome = (id: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(id, outcome));
@@ -255,9 +255,8 @@ export function ActionRequired({
     }
   };
 
-  // The same count as the sidebar badge (approvals.ts actionCount).
-  const act = actionCount(merged);
-  const know = total - act;
+  // The server's counts, as the sidebar badge reads them.
+  const { act, know } = shown;
   const summary = [
     act > 0 ? tr(locale, `${act} 项待处理`, `${act} to act on`) : null,
     know > 0 ? tr(locale, `${know} 项仅知悉`, `${know} to know`) : null,
@@ -274,13 +273,13 @@ export function ActionRequired({
       {error && (
         <p role="status" className="mb-2 text-caption text-destructive">
           {data
-            ? tr(locale, `待回答列表未更新：${error}`, `Approvals not updated: ${error}`)
-            : tr(locale, `无法读取待回答列表：${error}`, `Could not read approvals: ${error}`)}
+            ? tr(locale, `待处理列表未更新：${error}`, `Action list not updated: ${error}`)
+            : tr(locale, `无法读取待处理列表：${error}`, `Could not read the action list: ${error}`)}
         </p>
       )}
       {total > 0 && (
         <ul className="divide-y divide-surface-border">
-          {merged.approvals.map((item) => {
+          {shown.approvals.map((item) => {
             const target = item.resume ? `mission:${item.resume.mission}` : item.session_id;
             const probe: Probe = target ? (probes.get(target) ?? { state: "checking" }) : { state: "no", reason: "" };
             const answeredAt = answered.get(item.id);
@@ -374,8 +373,13 @@ export function ActionRequired({
               </li>
             );
           })}
-          {merged.needs.map((item) => (
-            <NeedRow key={item.key} item={item} onOpenAgent={onOpenAgent} />
+          {shown.needs.map((item) => (
+            <NeedRow
+              key={item.key}
+              item={item}
+              title={needTitle(item, (session) => names.get(session) ?? null)}
+              onOpenAgent={onOpenAgent}
+            />
           ))}
         </ul>
       )}

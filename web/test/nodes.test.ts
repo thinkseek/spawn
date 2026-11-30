@@ -5,7 +5,6 @@ import {
   buildShaBadge,
   coresText,
   cpuLimit,
-  mergeNodeRows,
   nodeVersionText,
   normalizeNodeList,
   normalizeNodes,
@@ -309,31 +308,6 @@ test("shortBuildSha, buildShaBadge, and nodeVersionText format telemetry and han
   assert.equal(nodeVersionText({ node_version: null }), null);
   assert.equal(nodeVersionText({ node_version: "" }), null);
   assert.equal(nodeVersionText({ node_version: "   " }), null);
-});
-
-test("mergeNodeRows combines /api/nodes and /api/fleet node payloads without losing telemetry", () => {
-  const apiNodes = normalizeNodeList([
-    { name: "alpha", state: "live", build_sha: null, node_version: null },
-    { name: "beta", state: "live", build_sha: "1111222233334444", node_version: "0.2.0" },
-  ]);
-  const fleetNodes = normalizeNodeList([
-    { name: "alpha", state: "live", build_sha: "aaaa1111bbbb2222", node_version: "0.1.0" },
-    { name: "beta", state: "live", build_sha: "9999888877776666", node_version: "0.1.0" },
-    { name: "gamma", state: "drained", build_sha: "cccc3333dddd4444", node_version: "0.1.5" },
-  ]);
-
-  const merged = mergeNodeRows(apiNodes, fleetNodes);
-  assert.deepEqual(
-    merged.map((row) => [row.name, row.build_sha, row.node_version]),
-    [
-      ["alpha", "aaaa1111bbbb2222", "0.1.0"],
-      ["beta", "1111222233334444", "0.2.0"],
-      ["gamma", "cccc3333dddd4444", "0.1.5"],
-    ],
-  );
-  assert.deepEqual(mergeNodeRows(null, fleetNodes).map((row) => row.name), ["alpha", "beta", "gamma"]);
-  assert.deepEqual(mergeNodeRows(apiNodes, undefined).map((row) => row.name), ["alpha", "beta"]);
-  assert.deepEqual(mergeNodeRows(null, null), []);
 });
 
 test("enrolled v1 nodes from PR #203 /api/nodes normalize state, last_beat_ms, drained, and telemetry", () => {

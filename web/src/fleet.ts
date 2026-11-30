@@ -7,8 +7,6 @@ import type { Labels } from "./label.ts";
 import type { CommandMessage, MessageActed } from "./messages.ts";
 import { labels } from "./label.ts";
 import { peekApi, readApi } from "./api";
-import type { NodeRow } from "./nodes";
-import { normalizeNodeList } from "./nodes";
 import type { Backups, GateRoom, Memory, Storage } from "./resources";
 import {
   normalizeBackups,
@@ -190,8 +188,6 @@ export interface Fleet {
   generated_at_ms?: number | null;
   agents: FleetAgent[];
   health: FleetHealth;
-  /** Optional node payloads when `/api/fleet` includes them; empty when omitted. */
-  nodes: NodeRow[];
 }
 
 export interface JudgementRecord {
@@ -527,9 +523,9 @@ export function normalizeFleet(value: unknown): Fleet {
         left.session_id.localeCompare(right.session_id),
     );
   const health = normalizeHealth(raw.health, agents);
-  const nodes = normalizeNodeList(raw.nodes ?? object(raw.health).nodes);
   const generated_at_ms = optionalNumber(raw.generated_at_ms) ?? health.generated_at_ms;
-  return { generated_at_ms, agents, health, nodes };
+  // `/api/fleet` sends no nodes (issue #339): their rows are `/api/nodes`' (nodes.ts).
+  return { generated_at_ms, agents, health };
 }
 
 export function normalizeJudgements(value: unknown): JudgementRecord[] {

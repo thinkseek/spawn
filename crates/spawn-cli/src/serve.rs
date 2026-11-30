@@ -157,6 +157,7 @@
 //! second among the pages that poll, the lists' first lines) is
 //! [`answers`]'s.
 
+mod actions;
 pub(crate) mod agent_queue;
 mod answers;
 pub(crate) mod approvals;
@@ -2035,6 +2036,9 @@ fn handle_api_request(
     }
     if is_storage_read_route(path) {
         return respond_storage_read(request, path, query, shared).map(|()| None);
+    }
+    if path == actions::PATH {
+        return actions::respond(request, query, shared).map(|()| None);
     }
     if path == "/api/hardware" {
         if !matches!(request.method(), Method::Get | Method::Head) {
