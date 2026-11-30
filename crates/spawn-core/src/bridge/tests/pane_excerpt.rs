@@ -225,3 +225,57 @@ fn pr357_review_key_stays_out_of_pane_excerpt_at_200_columns() {
 fn pr357_review_wrapped_key_stays_out_of_pane_excerpt() {
     assert_review_key_stays_out_of_pane_excerpt(58);
 }
+
+fn pr357_round3_excerpt(lines: &[&str]) -> String {
+    use crate::tui::{RawStyledSnapshot, SnapshotObservation, TerminalLiveState, TuiSnapshot};
+
+    assert!(lines.iter().all(|line| line.chars().count() < 200));
+    let paint = format!("\x1b[H\x1b[2J{}\x1b[?9001l", lines.join("\r\n"));
+    let snapshot = TuiSnapshot::from_styled_vt(
+        RawStyledSnapshot {
+            address: "t1",
+            cols: 200,
+            rows: 24,
+            live_state: TerminalLiveState::Live { pid: None },
+            title: None,
+            raw_vt: &paint,
+        },
+        SnapshotObservation::default(),
+    );
+    let pane = snapshot.plain_text();
+    assert_eq!(pane, lines.join("\n"));
+    super::format_pane_tail_excerpt(&pane).unwrap()
+}
+
+#[test]
+fn pr357_round3_inline_end() {
+    // The last two rows of a 121-byte SHA-256-counter fixture, as printed
+    // by tail -n 3 fake-ec.pem | paste -sd ' ' -.
+    let full = "clpZXRr1uYEgZwhFbD5mseYod1hfhpZBjRIVFiAlWS0zGeCcDqfiMPnkNB80lPte";
+    let tail = "95h5fzQ26zUcP92uE3t93LfIrNlI1Vr0gQ==";
+    let output = format!("{full} {tail} -----END EC PRIVATE KEY-----");
+    let excerpt = pr357_round3_excerpt(&["$ tail -n 3 fake-ec.pem | paste -sd ' ' -", &output]);
+    assert!(
+        !excerpt.contains(full) && !excerpt.contains(tail.trim_end_matches('=')),
+        "{excerpt:?}"
+    );
+}
+
+#[test]
+fn pr357_round3_pgp_end_with_checksum() {
+    // Final two payload rows and CRC-24 of 400 SHA-256-counter bytes.
+    let full = "cSK2M+wNblVk50lykvXL0q6mb+NFKPTO0b6+6JKbVLxafxpigv1vXuP5AcpRTcl2";
+    let tail = "5sEJFu/sT3n7eidbBJge1g==";
+    let excerpt =
+        pr357_round3_excerpt(&[full, tail, "=HCeX", "-----END PGP PRIVATE KEY BLOCK-----"]);
+    assert!(!excerpt.contains(tail.trim_end_matches('=')), "{excerpt:?}");
+}
+
+#[test]
+fn pr357_round3_preserves_prose_after_begin() {
+    let line = "42:An RSA key begins with -----BEGIN RSA PRIVATE KEY----- and ends with a matching footer.";
+    assert_eq!(
+        crate::redact::redact(line),
+        "42:An RSA key begins with [redacted] and ends with a matching footer."
+    );
+}
