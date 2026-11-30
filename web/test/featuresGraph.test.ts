@@ -1170,6 +1170,15 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindMap, /x: transformRef\.current\.x \+ deltaX/);
   assert.match(mindMap, /gesture\.flushedClientX = gesture\.currentClientX/);
   assert.doesNotMatch(mindMap, /gesture\.start[XY]/);
+  // A wheel arriving before the pan rAF must first consume that pending pan.
+  // Otherwise zoom uses the pre-pan origin and pointerup adds an unscaled delta.
+  const wheelHandler = mindMap.slice(
+    mindMap.indexOf("const onWheel ="),
+    mindMap.indexOf('el.addEventListener("wheel"'),
+  );
+  const wheelFlush = wheelHandler.indexOf("flushPanGesture();");
+  const wheelPrev = wheelHandler.indexOf("const prev = transformRef.current;");
+  assert.ok(wheelFlush >= 0 && wheelPrev > wheelFlush, "wheel flushes pending pan before reading prev");
   assert.doesNotMatch(mindMap, /setTransform/);
   assert.match(mindMap, /Minimize2/);
   assert.match(mindMap, /"退出全屏"/);

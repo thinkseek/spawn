@@ -342,31 +342,6 @@ export function FeatureMindMap({
     [applyViewportTransform],
   );
 
-  // Attach a non-passive wheel listener so preventDefault reliably suppresses
-  // parent scrolling while zooming the mind map.
-  useEffect(() => {
-    const el = viewportRef.current;
-    if (!el) return;
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      userTransformedRef.current = true;
-      const rect = el.getBoundingClientRect();
-      const pointerX = event.clientX - rect.left;
-      const pointerY = event.clientY - rect.top;
-      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-      const prev = transformRef.current;
-      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
-      const ratio = nextScale / prev.scale;
-      applyViewportTransform({
-        scale: nextScale,
-        x: pointerX - (pointerX - prev.x) * ratio,
-        y: pointerY - (pointerY - prev.y) * ratio,
-      });
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, [applyViewportTransform]);
-
   const flushPanGesture = useCallback(() => {
     const gesture = panGestureRef.current;
     if (!gesture) return;
@@ -388,6 +363,34 @@ export function FeatureMindMap({
       y: transformRef.current.y + deltaY,
     });
   }, [applyViewportTransform]);
+
+  // Attach a non-passive wheel listener so preventDefault reliably suppresses
+  // parent scrolling while zooming the mind map.
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      userTransformedRef.current = true;
+      // Preserve event order: apply an already-recorded pan before deriving
+      // the wheel anchor, rather than adding its unscaled delta after zoom.
+      flushPanGesture();
+      const rect = el.getBoundingClientRect();
+      const pointerX = event.clientX - rect.left;
+      const pointerY = event.clientY - rect.top;
+      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+      const prev = transformRef.current;
+      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
+      const ratio = nextScale / prev.scale;
+      applyViewportTransform({
+        scale: nextScale,
+        x: pointerX - (pointerX - prev.x) * ratio,
+        y: pointerY - (pointerY - prev.y) * ratio,
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [applyViewportTransform, flushPanGesture]);
 
   useEffect(
     () => () => {
