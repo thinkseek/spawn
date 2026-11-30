@@ -402,6 +402,7 @@ before PR-3, and any `N-1` node of a mixed-version fleet, hits
 and node that reads the log before, or together with, the release that
 ingests it, and roll forward rather than back once a compaction is in the
 log.
+
 Rolling back from a binary whose gates run in units (gate v2 step 2) to one
 that runs them as children: stop the gates first (`systemctl --user stop
 'spawn-gate-*'`) and remove `$SPAWN_WORKSPACE_ROOT/judgings/`, with

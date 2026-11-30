@@ -137,8 +137,8 @@ impl Cited {
                 let handoffs = store
                     .mission_handoffs(mission)
                     .map_err(|error| error.to_string())?;
-                let (facts, _) = crate::coord_cli::bundle::bounded_facts(&handoffs)?;
-                Ok(entry.insert(cited(&facts)))
+                let (ranked, _) = crate::coord_cli::bundle::bounded_facts(&handoffs)?;
+                Ok(entry.insert(cited(&ranked.into_iter().collect())))
             }
         }
     }

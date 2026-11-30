@@ -147,7 +147,8 @@ select coalesce(jsonb_agg(jsonb_build_object(
        order by k.id, e.id), '[]'::jsonb)
   from spawn_events e
   join mission_tasks k on k.id = spawn_record_id(e.kind -> 'detail' -> 'record' ->> 'id')
-  cross join lateral (select l.valid_digests from coord_contracts l where l.task = k.id
+  cross join lateral (select spawn_coord_held_digests(l.valid_digests, l.digest) as valid_digests
+                        from coord_contracts l where l.task = k.id
                        order by l.revision desc limit 1) c
  where e.session_id = 'session_control' and e.event_name = 'control.recorded'
    and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.drifted'
