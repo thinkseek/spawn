@@ -215,7 +215,7 @@ impl PostgresStore {
     pub fn connector(&self, timeout: Duration) -> StoreConnector {
         StoreConnector {
             url: self.url.clone(),
-            passfile: self.passfile.clone(),
+            passfile: self.options.passfile.clone(),
             schema: self.schema.clone(),
             timeout,
         }
@@ -240,7 +240,7 @@ impl PostgresStore {
     /// The joined nodes' membership (`MEMBERS`), an array; prepared
     /// once, since the heartbeat worker reads it again and again.
     pub fn node_members(&self) -> Result<Value, StoreError> {
-        self.query_json_prepared(MEMBERS, &[])
+        self.query_json(MEMBERS, &[])
     }
 
     /// The open `node_lost` alerts (`NODE_ALERTS`), `{key: subject}`.

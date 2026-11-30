@@ -202,29 +202,29 @@ pub(crate) const COMMANDS_BY: &str = "select coalesce(jsonb_agg(c order by c.id 
                            from spawn_commands where principal = $1
                           order by id desc limit $2) c";
 
-/// Prompt of the newest start, resume or input command. `$1` session.
-pub(crate) const LATEST_TASK: &str =
-    "select coalesce(action ->> 'prompt', action ->> 'text') as task
-                   from spawn_commands
-                  where session_id = $1
-                    and action ->> 'type' in ('start', 'resume', 'input')
-                    and coalesce(action ->> 'prompt', action ->> 'text') is not null
-                  order by id desc limit 1";
-
-/// The engine of a session's newest `start` command: its `engine`, or
-/// Claude Code's (`claude`, the wire default) for a start that names none;
-/// no row when the session has no start. `$1` session.
-pub(crate) const LATEST_ENGINE: &str = "select coalesce(action ->> 'engine', 'claude') as engine
-                   from spawn_commands
-                  where session_id = $1 and action ->> 'type' = 'start'
-                  order by id desc limit 1";
-
-/// The newest execution and its workspace. `$1` session.
-pub(crate) const LATEST_TERMINAL: &str = "select execution_id,
-                        kind -> 'detail' ->> 'workspace' as workspace
-                   from spawn_events
-                  where session_id = $1 and event_name = 'execution.started'
-                  order by id desc limit 1";
+/// A session's newest execution and its workspace, the engine of its
+/// newest `start` command (its `engine`, or Claude Code's, `claude`, the
+/// wire default, for a start that names none; null with no start), and its
+/// latest task (the prompt or text of its newest start, resume or input),
+/// in one statement: what the Observer shows the model judge of a session
+/// costs one round trip to the store. `$1` session.
+pub(crate) const SESSION_LATEST: &str = "select t.execution_id, t.workspace,
+                        (select coalesce(c.action ->> 'engine', 'claude')
+                           from spawn_commands c
+                          where c.session_id = $1 and c.action ->> 'type' = 'start'
+                          order by c.id desc limit 1) as engine,
+                        (select coalesce(c.action ->> 'prompt', c.action ->> 'text')
+                           from spawn_commands c
+                          where c.session_id = $1
+                            and c.action ->> 'type' in ('start', 'resume', 'input')
+                            and coalesce(c.action ->> 'prompt', c.action ->> 'text') is not null
+                          order by c.id desc limit 1) as task
+                   from (select 1) one
+                   left join lateral (
+                        select e.execution_id, e.kind -> 'detail' ->> 'workspace' as workspace
+                          from spawn_events e
+                         where e.session_id = $1 and e.event_name = 'execution.started'
+                         order by e.id desc limit 1) t on true";
 
 /// Executions of one session, newest first. `$1` session.
 pub(crate) const EXECUTIONS: &str =
@@ -302,6 +302,19 @@ pub struct LogEntry {
     pub detail: Option<serde_json::Value>,
     /// Time the event was recorded.
     pub recorded_at: Timestamp,
+}
+
+/// A session's latest, as [`PostgresStore::session_latest`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLatest {
+    /// The terminal and workspace of the session's newest execution: the
+    /// execution's own terminal ([`TerminalName::for_execution`]).
+    pub terminal: Option<(TerminalName, String)>,
+    /// The engine of the session's newest start; `None` with no start.
+    pub engine: Option<String>,
+    /// The latest task typed into the session: the prompt or text of its
+    /// newest start, resume or input.
+    pub task: Option<String>,
 }
 
 /// What the supervisor's liveness rule knows about its session.
@@ -522,7 +535,7 @@ impl PostgresStore {
         session: &SessionId,
         reviver: &str,
     ) -> Result<LivenessFacts, StoreError> {
-        let row = self.query_one_prepared(LIVENESS_FACTS, &[&session.as_str(), &reviver])?;
+        let row = self.query_one(LIVENESS_FACTS, &[&session.as_str(), &reviver])?;
         Ok(LivenessFacts {
             open_command: row.get("open_command"),
             execution_id: row.get("execution_id"),
@@ -544,11 +557,20 @@ impl PostgresStore {
         self.query_json(COMMANDS_BY, &[&principal, &limit])
     }
 
-    /// The latest task typed into a session: the prompt of its newest start,
-    /// resume or input command.
-    pub fn latest_task(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
-        let row = self.query_opt(LATEST_TASK, &[&session.as_str()])?;
-        Ok(row.and_then(|row| row.get("task")))
+    /// What the store knows of a session's latest: the terminal and
+    /// workspace of its newest execution, the engine of its newest start,
+    /// and its latest task, in one read (`SESSION_LATEST`).
+    pub fn session_latest(&self, session: &SessionId) -> Result<SessionLatest, StoreError> {
+        let row = self.query_one(SESSION_LATEST, &[&session.as_str()])?;
+        let terminal = execution_id(&row)?.and_then(|execution| {
+            row.get::<_, Option<String>>("workspace")
+                .map(|workspace| (TerminalName::for_execution(&execution), workspace))
+        });
+        Ok(SessionLatest {
+            terminal,
+            engine: row.get("engine"),
+            task: row.get("task"),
+        })
     }
 
     /// The engine of a session's newest `start` command (design decision
@@ -557,8 +579,7 @@ impl PostgresStore {
     /// (`spawn_core::driver::excerpt_for`). `None` when the session has no
     /// start; a caller treats that, and an error, as not Claude Code's.
     pub fn latest_engine(&self, session: &SessionId) -> Result<Option<String>, StoreError> {
-        let row = self.query_opt(LATEST_ENGINE, &[&session.as_str()])?;
-        Ok(row.and_then(|row| row.get("engine")))
+        Ok(self.session_latest(session)?.engine)
     }
 
     /// Terminal and workspace of a session's newest execution. The terminal
@@ -568,15 +589,7 @@ impl PostgresStore {
         &self,
         session: &SessionId,
     ) -> Result<Option<(TerminalName, String)>, StoreError> {
-        let Some(row) = self.query_opt(LATEST_TERMINAL, &[&session.as_str()])? else {
-            return Ok(None);
-        };
-        let Some(execution) = execution_id(&row)? else {
-            return Ok(None);
-        };
-        Ok(row
-            .get::<_, Option<String>>("workspace")
-            .map(|workspace| (TerminalName::for_execution(&execution), workspace)))
+        Ok(self.session_latest(session)?.terminal)
     }
 
     /// Executions of one session, newest first.

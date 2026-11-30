@@ -133,7 +133,6 @@ pub(super) fn sent(id: i64, key: &str, finished: i64, error: Option<&str>) -> Se
     Sent {
         id: Some(id),
         key: key.to_string(),
-        text: None,
         created_at_ms: finished - 1,
         finished_at_ms: Some(finished),
         succeeded: Some(error.is_none()),

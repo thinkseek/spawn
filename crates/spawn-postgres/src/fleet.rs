@@ -253,10 +253,14 @@ select jsonb_build_object(
 )";
 
 /// What the dispatcher decides from: every worker session and the
-/// supervisor, with the latest judgement, the episode (latest command from
+/// supervisor, with the latest judgement (without the `evidence` the model
+/// was shown, which no rule reads: it is most of a judgement's bytes, and
+/// these facts are read every pass), the episode (latest command from
 /// someone other than the dispatcher, or a task it delivered), whether a command is in flight, the
 /// model profile of its latest execution, what the dispatcher already sent
-/// there in the last day, and however old what a decision still rests on:
+/// there in the last day (each command's key, times and outcome, not the
+/// text it typed: no rule reads it), and however old what a decision still
+/// rests on:
 /// its deliveries (a delivery is confirmed from its command), its restarts'
 /// Stops and resumes (`restart-<task>-<n>[-stop]`, each sent once), its
 /// cancel notices (`cancel-notice-<task>-<n>`: a failed one goes again under
@@ -336,7 +340,7 @@ from (
     case when s.live then spawn_watched(s.session_id, s.execution_id) else false end
       as watched,
     ec.cause as end_cause,
-    p.observation,
+    p.observation - 'evidence' as observation,
     p.observation_event_id,
     p.observation_at_ms,
     ev.evidence_seq,
@@ -364,7 +368,6 @@ from (
     (select coalesce(jsonb_agg(jsonb_build_object(
               'id', c.id,
               'key', c.idempotency_key,
-              'text', c.action ->> 'text',
               'created_at_ms', c.created_at_ms,
               'finished_at_ms', c.finished_at_ms,
               'succeeded', c.succeeded,
@@ -723,7 +726,7 @@ impl PostgresStore {
 
     /// Facts for the dispatcher, as JSON rows.
     pub fn dispatch_facts(&self) -> Result<Value, StoreError> {
-        self.query_json_prepared(DISPATCH_FACTS, &[&spawn_core::bridge::MAY_HAVE_TYPED])
+        self.query_json(DISPATCH_FACTS, &[&spawn_core::bridge::MAY_HAVE_TYPED])
     }
 
     /// The plan the dispatcher's facts read, as `EXPLAIN (FORMAT JSON)` gives

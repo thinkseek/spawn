@@ -8,7 +8,8 @@ use super::state::Bridge;
 use super::steps_state::mount_released_key;
 use super::view::SessionView;
 use crate::event::{
-    ArtifactRef, CheckpointReason, CommandStep, EventKind, GlobalPosition, NewEvent, Source,
+    ArtifactRef, CheckpointReason, CommandStep, EventKind, EventRecord, GlobalPosition, NewEvent,
+    Source,
 };
 use crate::id::{AgentId, BranchName, CommitId, ExecutionId, SessionId, WorkspaceId};
 use crate::port::StoreError;
@@ -20,6 +21,20 @@ impl Bridge {
     /// With [`BridgeConfig::recover_worker_leases`](super::config::BridgeConfig::recover_worker_leases) off it takes no ownership
     /// and expires no lease.
     pub fn recover(&mut self) -> Result<(), StoreError> {
+        self.recover_beside(&mut |_| {})
+    }
+
+    /// [`Self::recover`], handing each batch of records its replay reads to
+    /// `beside`, in the log's order: a second reader of the whole log is
+    /// rebuilt from this one reading instead of a replay of its own (the
+    /// Observer's, [`crate::observe::Observer::recover_from`]). The records
+    /// the recovery itself appends after its replay (a released orphan
+    /// mount) are not handed on: that reader reads them from the log at its
+    /// next catch-up, as any later record.
+    pub fn recover_beside(
+        &mut self,
+        beside: &mut dyn FnMut(&[EventRecord]),
+    ) -> Result<(), StoreError> {
         self.validate_config()?;
         if self.config.recover_worker_leases && self.ownership.is_none() {
             let (ownership, recovered) = self
@@ -36,7 +51,7 @@ impl Bridge {
         self.cursor = GlobalPosition(0);
         self.sessions.clear();
         self.preexisting.clear();
-        self.catch_up()?;
+        self.catch_up_beside(beside)?;
         self.recover_archives();
         self.rederive_unrecorded();
         self.release_orphan_mounts()?;

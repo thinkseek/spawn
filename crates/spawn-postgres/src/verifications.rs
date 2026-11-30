@@ -164,7 +164,7 @@ impl PostgresStore {
     /// them landed at or before `old_at_ms` (`UNVERIFIED`): `{unverified,
     /// old, newest_old_ms}`. The alert step reads it at every reading.
     pub fn unverified_landings(&self, since_ms: i64, old_at_ms: i64) -> Result<Value, StoreError> {
-        self.query_json_prepared(UNVERIFIED, &[&since_ms, &old_at_ms])
+        self.query_json(UNVERIFIED, &[&since_ms, &old_at_ms])
     }
 
     /// Which of the claimed folders' `(mission, objective)` pairs landed
@@ -179,7 +179,7 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         Ok(self
-            .query_prepared(CLAIMED_LANDED, &[&missions, &objectives])?
+            .query(CLAIMED_LANDED, &[&missions, &objectives])?
             .iter()
             .map(|row| (row.get::<_, i64>(0), i64::from(row.get::<_, i32>(1))))
             .collect())

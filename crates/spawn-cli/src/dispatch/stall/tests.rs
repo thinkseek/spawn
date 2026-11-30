@@ -115,7 +115,6 @@ fn failed(id: i64, key: &str, ago_ms: i64, error: &str) -> Sent {
     Sent {
         id: Some(id),
         key: key.to_string(),
-        text: None,
         created_at_ms: NOW - ago_ms - 500,
         finished_at_ms: Some(NOW - ago_ms),
         succeeded: Some(false),

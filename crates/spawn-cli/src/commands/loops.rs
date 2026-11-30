@@ -140,7 +140,11 @@ pub(crate) const LOOP_USAGE: &str = "usage: spawn loop [--repo <bare repo>] [--r
                                      send SIGUSR1 only to $MAINPID / --kill-whom=main, never --kill-whom=all)";
 
 pub(crate) fn tick(flags: &Flags) -> Result<i32, String> {
-    let (mut bridge, mut observer) = tick_runtime(flags)?;
+    let crate::runtime::Runtime {
+        mut bridge,
+        mut observer,
+        ..
+    } = tick_runtime(flags)?;
     let report = tick_bridge(&mut bridge)?;
     for warning in &report.warnings {
         eprintln!("spawn tick warning: {warning}");
@@ -494,8 +498,10 @@ impl Pace {
 ///
 /// The loop holds its connections and one in-memory cursor, so its cost does
 /// not grow with the event log. A failed pass is logged and retried with a
-/// growing pause; the store, and with it the Bridge and the Observer, are
-/// rebuilt after a pass that could not reach the database. After
+/// growing pause; after a pass that could not reach the database, the
+/// stores open new sessions ([`crate::runtime::Runtime::reconnect`]) and the
+/// Bridge and the Observer keep what they folded of the log: an outage costs
+/// no replay. After
 /// [`MAX_FAILURES`] failed passes in a row the loop exits with an error and
 /// systemd starts it again — but a pass that failed only because the
 /// database could not be reached is [`Pace`]d, never counted: the engines
@@ -538,8 +544,8 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     let monitor = disk::Monitor::new(root.as_deref());
     let sampler = crate::storage::Sampler::new(root.as_deref());
     let mut fleet = Fleet {
-        flags,
-        running: Some(runtime(flags)?),
+        runtime: runtime(flags)?,
+        sessions: Sessions::Open,
         store: None,
         listener: None,
         schedule: Schedule::new(),
@@ -574,15 +580,25 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     }
 }
 
+/// Whether the runtime's sessions can be used, or must be opened again first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sessions {
+    /// No pass has failed for want of the database since they were opened.
+    Open,
+    /// The last pass could not reach the database: the next one opens them
+    /// again ([`crate::runtime::Runtime::reconnect`]) before it uses the
+    /// Bridge or the Observer, and leaves both alone until that succeeds.
+    Lost,
+}
+
 /// The loop between passes: the Bridge, the Observer and the reads over the
 /// store, and the marks that say what each has acted on.
-struct Fleet<'a> {
-    /// The command line, for the Bridge and the Observer rebuilt after an
-    /// outage of the database.
-    flags: &'a Flags,
-    /// The Bridge and the Observer, built again after such an outage: each
-    /// holds its own connection, and the store does not reconnect.
-    running: Option<(spawn_core::bridge::Bridge, spawn_core::observe::Observer)>,
+struct Fleet {
+    /// The Bridge and the Observer, built once at the start: an outage of
+    /// the database reconnects their stores and rebuilds neither.
+    runtime: crate::runtime::Runtime,
+    /// Whether the runtime's sessions are usable ([`Sessions`]).
+    sessions: Sessions,
     /// The store's connection, reopened after a failed pass.
     store: Option<std::sync::Arc<PostgresStore>>,
     /// The connection that listens for `spawn_events`, on its own session.
@@ -646,8 +662,9 @@ struct Fleet<'a> {
     steps_at: Option<std::time::Instant>,
 }
 
-impl Fleet<'_> {
-    /// One pass: open the store and the runtime if they were closed, read
+impl Fleet {
+    /// One pass: open the runtime's sessions again if the last pass lost
+    /// them ([`Sessions::Lost`]) and the store if it was closed, read
     /// the watermark once, run the steps it names, and read the Bridge's
     /// screens and transcripts — which no append announces, so they are read
     /// every pass. The pass's failures are [`Pace`]d: one that could only
@@ -659,9 +676,9 @@ impl Fleet<'_> {
         // What the Bridge measured (each end's kill and its wait), logged.
         let mut notes: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if self.running.is_none() {
-            match runtime(self.flags) {
-                Ok(built) => self.running = Some(built),
+        if self.sessions == Sessions::Lost {
+            match self.runtime.reconnect() {
+                Ok(()) => self.sessions = Sessions::Open,
                 Err(error) => Fleet::fail(&mut errors, "runtime", &error),
             }
         }
@@ -708,8 +725,8 @@ impl Fleet<'_> {
         // The screens and transcripts the Bridge reads are not announced by
         // an append: this is what keeps them on the pass interval, and what
         // keeps an engine's turn end seen as soon as it is written.
-        if let Some((bridge, _)) = self.running.as_mut() {
-            match bridge.poll() {
+        if self.sessions == Sessions::Open {
+            match self.runtime.bridge.poll() {
                 Ok(report) => {
                     warnings.extend(report.warnings);
                     notes.extend(report.notes);
@@ -748,12 +765,12 @@ impl Fleet<'_> {
         self.pause = paused.wait;
         if !errors.is_empty() {
             // A broken connection is reopened on the next pass, and the
-            // Bridge and the Observer are built again when it was the
-            // database that could not be reached.
+            // runtime's sessions too when it was the database that could not
+            // be reached: what the Bridge and the Observer hold stays.
             self.store = None;
             self.listener = None;
             if paused.unreachable {
-                self.running = None;
+                self.sessions = Sessions::Lost;
             }
         }
         Ok(())
@@ -772,15 +789,12 @@ impl Fleet<'_> {
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
-        if !self.schedule.bridge.runs(watermark, now) || self.running.is_none() {
+        if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
             return;
         }
         let mut final_due = None;
         for round in 0..MAX_WORK_ROUNDS {
-            let Some((bridge, _)) = self.running.as_mut() else {
-                return;
-            };
-            let (report, more) = match bridge.work() {
+            let (report, more) = match self.runtime.bridge.work() {
                 Ok(worked) => worked,
                 Err(error) => {
                     Fleet::fail(errors, "bridge", &error.to_string());
@@ -822,9 +836,8 @@ impl Fleet<'_> {
         lines: &mut Vec<String>,
         errors: &mut Vec<String>,
     ) {
-        if self.schedule.observer.runs(watermark, now)
-            && let Some((_, observer)) = self.running.as_mut()
-        {
+        if self.schedule.observer.runs(watermark, now) && self.sessions == Sessions::Open {
+            let observer = &mut self.runtime.observer;
             match observer.tick() {
                 Ok(_) => self
                     .schedule
@@ -1054,7 +1067,7 @@ impl Fleet<'_> {
                 }
             }
         }
-        let bridge = self.running.as_ref().map(|(bridge, _)| bridge);
+        let bridge = (self.sessions == Sessions::Open).then_some(&self.runtime.bridge);
         match wait_unless_stopped(self.listener.as_mut(), bridge, pause, stopping) {
             Waited::Stopped => true,
             Waited::Notified | Waited::FilesChanged | Waited::TimedOut => false,
