@@ -26,6 +26,8 @@ function makeAgent(overrides: Partial<FleetAgent> & Pick<FleetAgent, "agent_id">
     judged_at_ms: null,
     task: null,
     judgement: null,
+    status: { kind: "working", since_ms: null },
+    delivered_task: null,
     ...rest,
     activity: {
       current_tool: null,
@@ -147,7 +149,7 @@ test("idle hours by mission: paused hours are read, 0 from an older server (obje
   );
 });
 
-test("agentLiveness classifies all 6 states and never treats judged_at_ms as execution heartbeat (#63)", () => {
+test("agentLiveness words the server's status, grading a working agent by its silence and never by judged_at_ms (#63)", () => {
   const MIN = 60_000;
   const NOW = 10_000 * MIN;
 
@@ -200,12 +202,47 @@ test("agentLiveness classifies all 6 states and never treats judged_at_ms as exe
   assert.equal(stalled.pulse, false);
   assert.equal(stalled.silenceMs, 16 * MIN);
 
-  assert.equal(agentLiveness(makeAgent({ agent_id: "a_wait", state: "WAITING" }), NOW).state, "waiting_idle");
-  assert.equal(agentLiveness(makeAgent({ agent_id: "a_blocked", state: "BLOCKED" }), NOW).state, "blocked");
-  assert.equal(
-    agentLiveness(makeAgent({ agent_id: "a_offline", live: false, state: "COMPLETED" }), NOW).state,
-    "offline",
+  // Every other status is worded as everywhere else, whatever the judge
+  // said: idle is never "waiting for input", and only needs_owner waits on
+  // its owner.
+  const idle = agentLiveness(
+    makeAgent({ agent_id: "a_idle", state: "WAITING", status: { kind: "idle", since_ms: NOW - 98 * MIN } }),
+    NOW,
   );
+  assert.deepEqual([idle.state, idle.label, idle.tone], ["waiting_idle", "空闲", "muted"]);
+  const asks = agentLiveness(
+    makeAgent({
+      agent_id: "a_asks",
+      state: "BLOCKED",
+      status: { kind: "needs_owner", since_ms: NOW - MIN, ask: { what: "permission" } },
+    }),
+    NOW,
+  );
+  assert.deepEqual([asks.state, asks.label, asks.tone], ["blocked", "等你批准", "warning"]);
+  const ended = agentLiveness(
+    makeAgent({
+      agent_id: "a_ended",
+      live: false,
+      state: "COMPLETED",
+      status: { kind: "ended", at_ms: NOW - MIN, end: { how: "exited", code: 0 } },
+    }),
+    NOW,
+  );
+  assert.deepEqual([ended.state, ended.label, ended.silenceMs], ["offline", "已退出", null]);
+  // The supervisor of 2026-11-30 with its loop gone: recorded live, judged
+  // WAITING; no Bridge watches it, so it reads unreachable, never waiting.
+  const gone = agentLiveness(
+    makeAgent({
+      agent_id: "a_gone",
+      live: true,
+      state: "WAITING",
+      status: { kind: "unreachable", since_ms: NOW - 90 * MIN },
+      last_event_at_ms: NOW - 90 * MIN,
+    }),
+    NOW,
+  );
+  assert.deepEqual([gone.state, gone.label, gone.tone, gone.silenceMs], ["offline", "失联", "warning", null]);
+  assert.equal(agentLiveness(makeAgent({ agent_id: "a_none", status: null }), NOW, "en").label, "Status unknown");
 });
 
 test("snapshotFreshness detects fresh, aging (>=3m), frozen (>=10m), and node-heartbeat drift (#63)", () => {

@@ -3,6 +3,7 @@
 // so a server that omits one renders an empty value instead of crashing.
 
 import type { SessionState } from "./api";
+import { normalizeAgentStatus, type AgentStatus } from "./agentStatus.ts";
 import type { Labels } from "./label.ts";
 import type { CommandMessage, MessageActed } from "./messages.ts";
 import { labels } from "./label.ts";
@@ -127,6 +128,13 @@ export interface FleetAgent extends Labels {
   task: string | null;
   activity: Activity;
   judgement: Judgement | null;
+  /** What it is doing, the server's one closed state (agentStatus.ts):
+   * what every label reads, never the judge's `state`. Null only from a
+   * server that sends none. */
+  status: AgentStatus | null;
+  /** Its delivered task, the one a restart or reassign would move; null
+   * when it holds none. */
+  delivered_task: number | null;
   last_event_at_ms?: number | null;
   silence_ms?: number | null;
   liveness_state?: AgentLivenessState | null;
@@ -425,6 +433,8 @@ function normalizeAgent(value: unknown): FleetAgent | null {
       executions: optionalNumber(activity.executions),
     },
     judgement,
+    status: normalizeAgentStatus(raw.status),
+    delivered_task: optionalNumber(raw.delivered_task),
     last_event_at_ms:
       optionalNumber(raw.last_event_at_ms) ??
       activityLastEventAtMs ??

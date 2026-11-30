@@ -192,12 +192,17 @@ export function SystemStatusHero({
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
             {tr(
               locale,
-              `在线 ${status.agentsLive} · 等待 ${status.waitingCount}`,
-              `${status.agentsLive} live · ${status.waitingCount} waiting`,
+              `在线 ${status.agentsLive} · 空闲 ${status.idleCount}`,
+              `${status.agentsLive} live · ${status.idleCount} idle`,
             )}
-            {status.blockedCount > 0 && (
+            {status.needsOwnerCount > 0 && (
               <span className="ml-1 font-medium text-warning">
-                · {tr(locale, `受阻 ${status.blockedCount}`, `${status.blockedCount} blocked`)}
+                · {tr(locale, `等你处理 ${status.needsOwnerCount}`, `${status.needsOwnerCount} need you`)}
+              </span>
+            )}
+            {status.unreachableCount > 0 && (
+              <span className="ml-1 font-medium text-warning">
+                · {tr(locale, `失联 ${status.unreachableCount}`, `${status.unreachableCount} unreachable`)}
               </span>
             )}
           </p>
@@ -398,7 +403,7 @@ export function MissionCompletionCard({
  * agent at all the hero's 0 says it, so the card is not drawn. */
 export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpenAgent: (session: string) => void }) {
   const { locale } = useLocale();
-  if (model.working.length === 0 && model.idle.length === 0) return null;
+  if (model.working.length === 0 && model.idle.length === 0 && model.unreachable.length === 0) return null;
   return (
     <HomeCard
       icon={<Bot size={14} />}
@@ -450,6 +455,34 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpen
                 type="button"
                 onClick={() => onOpenAgent(agent.session_id)}
                 className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+              >
+                {agent.name}
+              </button>
+              {agent.since_ms !== null && ` ${sinceText(agent.since_ms, locale)}`}
+            </span>
+          ))}
+        </p>
+      )}
+      {model.unreachable.length > 0 && (
+        <p
+          className={cx(
+            "text-caption text-warning",
+            (model.working.length > 0 || model.idle.length > 0) && "border-t border-surface-border pt-2",
+          )}
+          title={tr(
+            locale,
+            "没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。",
+            "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run.",
+          )}
+        >
+          {tr(locale, "失联：", "Unreachable: ")}
+          {model.unreachable.map((agent, index) => (
+            <span key={agent.session_id}>
+              {index > 0 && tr(locale, "、", ", ")}
+              <button
+                type="button"
+                onClick={() => onOpenAgent(agent.session_id)}
+                className={cx("rounded-chip hover:underline", FOCUS_RING)}
               >
                 {agent.name}
               </button>

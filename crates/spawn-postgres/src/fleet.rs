@@ -5,9 +5,45 @@
 //! and nothing a process remembers.
 
 use serde_json::Value;
-use spawn_core::port::StoreError;
+use spawn_core::port::{ShardCoverage, StoreError};
 
 use crate::PostgresStore;
+
+/// The shards a Bridge watches now, of the topology's total
+/// ([`PostgresStore::bridge_watch`]): a Bridge holds its worker's session
+/// lock (`spawn_claim`'s advisory lock, namespace 1399957338) in this
+/// database, and the lock's connection ran a statement within the last 10
+/// minutes (a Bridge reads on every tick, so a hung one or a half-open
+/// connection stops counting). The workers are the registered ones
+/// (`spawn_bridge_shards`) and the default names (`spawn-worker`,
+/// `spawn-worker-shard-<i>-of-<n>`), whose locks are found whether or not
+/// their row is there. A connection whose activity this login may not read
+/// counts by its lock. Which shard a session is in is the Bridge's own rule
+/// ([`spawn_core::port::BridgeShard::owns_session`]), applied by the caller:
+/// the dashboard's reader login may not run `spawn_fnv1a_shard_index`.
+pub(crate) const BRIDGE_WATCH: &str = r"
+with
+  topo as (select coalesce((select t.shard_total from spawn_shard_topology t where t.singleton), 1) as total),
+  workers as (
+      select b.worker, b.shard_index from spawn_bridge_shards b, topo where b.shard_total = topo.total
+    union
+      select case when topo.total = 1 then 'spawn-worker'
+                  else format('spawn-worker-shard-%s-of-%s', i, topo.total) end, i
+        from topo, generate_series(0, topo.total - 1) i)
+select topo.total,
+       array(select distinct w.shard_index from workers w
+              where exists (
+                select 1 from pg_locks l left join pg_stat_activity x on x.pid = l.pid
+                 where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
+                   and l.granted
+                   and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                   and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                               then 4294967296 else 0 end)::integer
+                       = hashtext(current_schema() || ':bridge:' || w.worker)
+                   and (x.state is distinct from 'idle' or x.state_change is null
+                        or x.state_change >= now() - interval '10 minutes'))
+              order by 1) as present
+  from topo";
 
 /// One row per session with its judgement, its task and what it is doing.
 pub(crate) const FLEET_BOARD: &str = r"
@@ -29,6 +65,24 @@ from (
     -- What the latest execution was launched with (issue #79): the
     -- relay's address, its models, its Claude Code directory; no secret.
     s.launch,
+    -- How the latest execution ended, once it has: the Bridge's end record.
+    (select jsonb_build_object('cause', x.cause, 'exit_code', x.exit_code,
+                               'signal', x.signal, 'evidence', x.evidence)
+       from agent_executions x
+      where x.session_id = s.session_id and x.execution_id = s.execution_id
+        and x.ended_at_ms is not null
+      limit 1) as ended,
+    -- The running execution's end that keeps failing: its work stays
+    -- mounted until a person settles it (`execution.end_stalled`).
+    (select max(e.recorded_at_ms) from spawn_events e
+      where s.live and e.session_id = s.session_id
+        and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
+      as end_stalled_at_ms,
+    -- Its delivered task, the one a person may restart or reassign
+    -- (`spawn_human_task` takes the latest); null when it holds none.
+    (select k.id from mission_tasks k
+      where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
+      order by k.id desc limit 1) as delivered_task,
     coalesce(s.state, 'UNKNOWN') as state,
     p.observation as judgement,
     p.observation_at_ms as judged_at_ms,
@@ -65,6 +119,11 @@ from (
                         where o.session_id = s.session_id
                           and o.execution_id = s.execution_id and s.live
                         order by o.session_seq desc limit 1),
+      -- When that call started.
+      'current_tool_at_ms', (select o.started_at_ms from agent_open_tools o
+                        where o.session_id = s.session_id
+                          and o.execution_id = s.execution_id and s.live
+                        order by o.session_seq desc limit 1),
       -- That call's key input in words (`tool.started`'s summary, redacted
       -- when stored; null for a tool without one or an older event).
       'current_tool_summary', (select e.kind -> 'detail' ->> 'summary'
@@ -95,6 +154,9 @@ from (
       -- read, a notification) does not reopen it.
       'turn_open', case when s.live then coalesce(t.event_name = 'message.received', false) end,
       'turn_at_ms', t.recorded_at_ms,
+      -- Where that record is in the session: a judgement that rests on it
+      -- or a later fact is one of this turn.
+      'turn_seq', t.session_seq,
       'event_count', p.event_count,
       'tool_calls', (select count(*) from spawn_events e
                       where e.session_id = s.session_id and e.event_name = 'tool.started'),
@@ -105,7 +167,7 @@ from (
   -- The live execution's latest turn record, newest first along
   -- (session_id, session_seq): a waiting session's is near its end.
   left join lateral (
-    select e.event_name, e.recorded_at_ms from spawn_events e
+    select e.event_name, e.recorded_at_ms, e.session_seq from spawn_events e
      where s.live and e.session_id = s.session_id and e.execution_id = s.execution_id
        and e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
      order by e.session_seq desc limit 1) t on true
@@ -686,6 +748,29 @@ impl PostgresStore {
     /// Every session with its judgement, task and activity, supervisor first.
     pub fn fleet_board(&self) -> Result<Value, StoreError> {
         self.query_json(FLEET_BOARD, &[])
+    }
+
+    /// The shards a Bridge watches now ([`BRIDGE_WATCH`]); `missing` the
+    /// shards none does.
+    pub fn bridge_watch(&self) -> Result<ShardCoverage, StoreError> {
+        let row = self.query_one(BRIDGE_WATCH, &[])?;
+        let shard = |raw: i32| {
+            u16::try_from(raw).map_err(|_| StoreError::Backend(format!("invalid shard {raw}")))
+        };
+        let total = shard(row.get("total"))?;
+        let present = row
+            .get::<_, Vec<i32>>("present")
+            .into_iter()
+            .map(shard)
+            .collect::<Result<Vec<u16>, _>>()?;
+        let missing = (0..total)
+            .filter(|index| !present.contains(index))
+            .collect();
+        Ok(ShardCoverage {
+            total,
+            present,
+            missing,
+        })
     }
 
     /// Fleet health and the decision ladder over the last hour and day.

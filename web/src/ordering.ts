@@ -9,6 +9,7 @@
  * four sections: in flight, landed or accepted, sent back, cancelled; the
  * retries of one objective are one group, its latest attempt the row. */
 
+import { reachable, statusWords } from "./agentStatus.ts";
 import type { AgentLivenessState, FleetAgent } from "./fleet";
 import type { Locale } from "./i18n.ts";
 import type { Mission, MissionTask, Missions, TaskState } from "./missions";
@@ -682,16 +683,16 @@ export interface SnapshotFreshnessView {
   driftMs: number | null;
 }
 
-const AGENT_LIVENESS_META: Record<
-  AgentLivenessState,
+/** How a working agent reads by its silence. */
+type WorkingGrade = "active_heartbeat" | "quiet_working" | "loop_stalled";
+
+const WORKING_META: Record<
+  WorkingGrade,
   { label: Record<Locale, string>; tone: AgentLivenessView["tone"]; pulse: boolean }
 > = {
   active_heartbeat: { label: { zh: "实时推进", en: "Active" }, tone: "success", pulse: true },
   quiet_working: { label: { zh: "静默运行", en: "Quiet" }, tone: "info", pulse: false },
   loop_stalled: { label: { zh: "疑似停滞", en: "Stalled?" }, tone: "warning", pulse: false },
-  waiting_idle: { label: { zh: "待命", en: "Idle" }, tone: "muted", pulse: false },
-  blocked: { label: { zh: "已阻塞", en: "Blocked" }, tone: "warning", pulse: false },
-  offline: { label: { zh: "已休眠", en: "Offline" }, tone: "muted", pulse: false },
 };
 
 const SNAPSHOT_LABEL: Record<SnapshotFreshnessLevel, Record<Locale, string>> = {
@@ -700,8 +701,10 @@ const SNAPSHOT_LABEL: Record<SnapshotFreshnessLevel, Record<Locale, string>> = {
   fresh: { zh: "实时心跳", en: "Live" },
 };
 
-/** Classify an agent's true execution liveness at `now`, using real
- * execution/turn/state timestamps and never periodic `judged_at_ms` (#63). */
+/** An agent's status pill at `now`: its status (agentStatus.ts) in words,
+ * the same as everywhere else; a working agent graded by how long it has
+ * been silent, from its last record and never a judgement's time (#63). A
+ * job of its own after its turn ended is work it waits on, never a stall. */
 export function agentLiveness(agent: FleetAgent, now = Date.now(), locale: Locale = "zh"): AgentLivenessView {
   const lastEventAtMs =
     agent.last_event_at_ms ??
@@ -709,49 +712,23 @@ export function agentLiveness(agent: FleetAgent, now = Date.now(), locale: Local
     agent.activity.turn_at_ms ??
     agent.state_since_ms ??
     agent.started_at_ms;
-  const silenceMs = agent.live
-    ? lastEventAtMs !== null
-      ? Math.max(0, now - lastEventAtMs)
-      : (agent.silence_ms ?? null)
-    : null;
-  const waitingOnOwnJob =
-    agent.live &&
-    agent.judgement?.reason === "WAITING_FOR_BACKGROUND_JOB" &&
-    agent.activity.jobs.length > 0;
-
-  let state: AgentLivenessState;
-  if (!agent.live) {
-    state = "offline";
-  } else if (agent.state === "BLOCKED") {
-    state = "blocked";
-  } else if (agent.state === "WAITING" || agent.state === "COMPLETED") {
-    state = "waiting_idle";
-  } else if (waitingOnOwnJob) {
-    state =
-      silenceMs !== null && silenceMs < LIVENESS_THRESHOLDS.agentQuietMs
+  const status = agent.status;
+  const silenceMs = reachable(status) && lastEventAtMs !== null ? Math.max(0, now - lastEventAtMs) : null;
+  if (status?.kind === "working") {
+    const onOwnJob = agent.activity.turn_open === false && agent.activity.jobs.length > 0;
+    const grade: WorkingGrade =
+      silenceMs === null || silenceMs < LIVENESS_THRESHOLDS.agentQuietMs
         ? "active_heartbeat"
-        : "quiet_working";
-  } else if (silenceMs !== null) {
-    if (silenceMs >= LIVENESS_THRESHOLDS.agentStalledMs) {
-      state = "loop_stalled";
-    } else if (silenceMs >= LIVENESS_THRESHOLDS.agentQuietMs) {
-      state = "quiet_working";
-    } else {
-      state = "active_heartbeat";
-    }
-  } else {
-    state = agent.liveness_state ?? "active_heartbeat";
+        : silenceMs >= LIVENESS_THRESHOLDS.agentStalledMs && !onOwnJob
+          ? "loop_stalled"
+          : "quiet_working";
+    const meta = WORKING_META[grade];
+    return { state: grade, label: meta.label[locale], tone: meta.tone, pulse: meta.pulse, lastEventAtMs, silenceMs };
   }
-
-  const meta = AGENT_LIVENESS_META[state];
-  return {
-    state,
-    label: meta.label[locale],
-    tone: meta.tone,
-    pulse: meta.pulse,
-    lastEventAtMs,
-    silenceMs,
-  };
+  const words = statusWords(status, locale);
+  const state: AgentLivenessState =
+    status?.kind === "idle" ? "waiting_idle" : status?.kind === "needs_owner" ? "blocked" : "offline";
+  return { state, label: words.label, tone: words.tone, pulse: false, lastEventAtMs, silenceMs };
 }
 
 /** Classify fleet/missions snapshot freshness at `now`, flagging stale/frozen
