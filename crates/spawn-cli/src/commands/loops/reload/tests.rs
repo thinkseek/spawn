@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use spawn_core::bridge::ModelRelay;
 
 use super::{Disk, Relay, Reloader, Settings};
-use crate::config_reload::Outcome;
+use crate::config_reload::{Lookup, Outcome};
 use crate::dispatch::Bounds;
+use crate::runtime::RelaySource;
 
 const OLD_URL: &str = "postgres://spawn:old-secret@127.0.0.1/spawn";
 
@@ -24,6 +25,11 @@ fn environment(name: &str) -> Option<String> {
     }
 }
 
+/// A relay check that answers: the relay as read.
+fn answers(relay: Option<ModelRelay>, _: Lookup<'_>) -> Result<Option<ModelRelay>, String> {
+    Ok(relay)
+}
+
 /// The settings in force at start over [`environment`].
 fn boot() -> Settings {
     Settings::boot(
@@ -36,13 +42,21 @@ fn boot() -> Settings {
     )
 }
 
-/// A reloader at start over [`environment`], whose reload file holds
-/// `text`, and the scratch directory.
-fn reloader_over(text: &str) -> (Reloader, PathBuf) {
+/// A reloader at start over [`environment`] and a reload file holding
+/// `at_start`, whose file then holds `text`, and the scratch directory.
+fn reloader_from(at_start: &str, text: &str) -> (Reloader, PathBuf) {
     let dir = crate::storage::tests::scratch("loop-reload");
     let file = dir.join("spawn.env");
+    std::fs::write(&file, at_start).expect("the reload file at start");
+    let reloader = Reloader::new(Some(file.clone()), boot());
     std::fs::write(&file, text).expect("the reload file");
-    (Reloader::new(Some(file), &environment, boot()), dir)
+    (reloader, dir)
+}
+
+/// [`reloader_from`] a file empty at start: what is in force is the
+/// process's environment alone.
+fn reloader_over(text: &str) -> (Reloader, PathBuf) {
+    reloader_from("", text)
 }
 
 #[test]
@@ -52,7 +66,7 @@ fn a_valid_reload_swaps_the_settings_whole_and_names_the_keys_only() {
          SPAWN_ALERT_DISK_LOW_GB=50\nSPAWN_ALERT_DISK_OK_GB = '60'\n\
          SPAWN_CHEAP_MODEL=deepseek-pro-secret-name\n"
     ));
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -83,7 +97,10 @@ fn a_valid_reload_swaps_the_settings_whole_and_names_the_keys_only() {
             ok_gb: 60
         }
     );
-    let Relay::Reloaded(Some(relay)) = &settings.relay else {
+    let Relay::Reloaded {
+        read: Some(relay), ..
+    } = &settings.relay
+    else {
         panic!("a changed relay is the reload's: {:?}", settings.relay);
     };
     assert_eq!(relay.cheap_model, "deepseek-pro-secret-name");
@@ -94,7 +111,7 @@ fn a_valid_reload_swaps_the_settings_whole_and_names_the_keys_only() {
 #[test]
 fn a_reload_that_changes_nothing_keeps_the_boot_relay_and_names_no_key() {
     let (mut reloader, dir) = reloader_over("SPAWN_ALERT_DISK_OK_GB=45\n");
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -115,7 +132,7 @@ fn a_margin_under_its_threshold_fails_the_reload_and_keeps_the_settings_whole() 
     let (mut reloader, dir) = reloader_over(
         "SPAWN_STALL_GATE_SECS=120\nSPAWN_ALERT_DISK_LOW_GB=70\nSPAWN_ALERT_DISK_OK_GB=60\n",
     );
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     assert_eq!(
         outcome,
         Outcome::Failed {
@@ -149,7 +166,7 @@ fn a_value_that_does_not_parse_fails_the_reload_naming_the_key_never_the_value()
         ),
     ] {
         let (mut reloader, dir) = reloader_over(text);
-        let outcome = reloader.reload(&environment);
+        let outcome = reloader.reload(&environment, &answers);
         let line = outcome.line();
         assert!(
             matches!(&outcome, Outcome::Failed { reason } if reason.starts_with(key)),
@@ -167,11 +184,13 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_whole() {
         "SPAWN_DATABASE_URL=postgres://spawn:new-secret@127.0.0.1/spawn\n\
          SPAWN_WORKER=loop-2\nSPAWN_ENGINES=claude,agy\nSPAWN_STALL_GATE_SECS=120\n",
     );
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     assert_eq!(
         outcome,
         Outcome::Refused {
-            keys: vec!["SPAWN_DATABASE_URL", "SPAWN_ENGINES", "SPAWN_WORKER"]
+            keys: ["SPAWN_DATABASE_URL", "SPAWN_ENGINES", "SPAWN_WORKER"]
+                .map(String::from)
+                .to_vec()
         }
     );
     let line = outcome.line();
@@ -189,13 +208,13 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_whole() {
 
 #[test]
 fn no_file_or_an_unreadable_line_fails_the_reload_and_names_no_path() {
-    let mut reloader = Reloader::new(None, &environment, boot());
+    let mut reloader = Reloader::new(None, boot());
     assert!(matches!(
-        reloader.reload(&environment),
+        reloader.reload(&environment, &answers),
         Outcome::Failed { reason } if reason.starts_with("SPAWN_RELOAD_FILE is not set")
     ));
     let (mut reloader, dir) = reloader_over("export SPAWN_STALL_GATE_SECS=120\n");
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     let line = outcome.line();
     assert!(
         matches!(&outcome, Outcome::Failed { reason } if reason.starts_with("SPAWN_RELOAD_FILE line 1: ")),
@@ -212,7 +231,7 @@ fn no_file_or_an_unreadable_line_fails_the_reload_and_names_no_path() {
 #[test]
 fn turning_the_relay_off_names_its_switch_alone_and_reloads_to_none() {
     let (mut reloader, dir) = reloader_over("SPAWN_MODEL_RELAY=off\n");
-    let outcome = reloader.reload(&environment);
+    let outcome = reloader.reload(&environment, &answers);
     assert_eq!(
         outcome,
         Outcome::Reloaded {
@@ -220,11 +239,131 @@ fn turning_the_relay_off_names_its_switch_alone_and_reloads_to_none() {
             keys: vec!["SPAWN_MODEL_RELAY"]
         }
     );
-    assert_eq!(reloader.settings().relay, Relay::Reloaded(None));
+    assert_eq!(
+        reloader.settings().relay,
+        Relay::Reloaded {
+            read: None,
+            checked: None
+        }
+    );
     let off: Option<ModelRelay> = None;
     assert_eq!(
         super::relay_changed(off.as_ref(), off.as_ref()),
         Vec::<&str>::new()
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_setting_outside_the_reloadable_ones_refuses_the_reload_whatever_it_is() {
+    let (mut reloader, dir) = reloader_over(
+        "SPAWN_STALL_GATE_SECS=120\nSPAWN_LOOP_INTERVAL_MS=250\nSPAWN_MODEL_PREFLIGHT=strict\n\
+         SPAWN_WORKER=loop-1\n",
+    );
+    let outcome = reloader.reload(&environment, &answers);
+    assert_eq!(
+        outcome,
+        Outcome::Refused {
+            keys: ["SPAWN_LOOP_INTERVAL_MS", "SPAWN_MODEL_PREFLIGHT"]
+                .map(String::from)
+                .to_vec()
+        },
+        "named whatever they are; an unchanged one (SPAWN_WORKER) is not"
+    );
+    assert_eq!(reloader.settings(), &boot(), "the stall bound neither");
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_malformed_relay_fails_the_reload_before_it_is_checked_and_keeps_the_old_one() {
+    for url in [
+        "127.0.0.1:8791",
+        "ftp://relay:8791",
+        "http://user:pw-secret@relay:8791",
+        "http://",
+    ] {
+        let (mut reloader, dir) = reloader_over(&format!(
+            "SPAWN_MODEL_RELAY={url}\nSPAWN_STALL_GATE_SECS=120\n"
+        ));
+        let never = |_: Option<ModelRelay>, _: Lookup<'_>| -> Result<Option<ModelRelay>, String> {
+            panic!("a malformed relay is never probed")
+        };
+        let outcome = reloader.reload(&environment, &never);
+        let line = outcome.line();
+        assert!(
+            matches!(&outcome, Outcome::Failed { reason } if reason.starts_with("SPAWN_MODEL_RELAY must be")),
+            "{line}"
+        );
+        assert!(
+            !line.contains("secret") && !line.contains("8791"),
+            "never a value: {line}"
+        );
+        assert_eq!(reloader.settings(), &boot(), "the old relay stays");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[test]
+fn a_changed_relay_is_checked_and_a_refusal_fails_the_reload_whole() {
+    let (mut reloader, dir) =
+        reloader_over("SPAWN_MODEL_RELAY=http://127.0.0.1:9999\nSPAWN_STALL_GATE_SECS=120\n");
+    let strict = |_: Option<ModelRelay>, _: Lookup<'_>| -> Result<Option<ModelRelay>, String> {
+        Err("model endpoint preflight failed (SPAWN_MODEL_PREFLIGHT=strict)".to_string())
+    };
+    let outcome = reloader.reload(&environment, &strict);
+    assert!(
+        matches!(&outcome, Outcome::Failed { reason } if reason.contains("SPAWN_MODEL_PREFLIGHT=strict")),
+        "{outcome:?}"
+    );
+    assert_eq!(reloader.settings(), &boot());
+    // Under `warn` a relay that does not answer is cleared for launches,
+    // and a runtime built later checks the relay the file read, not the
+    // start's.
+    let warn =
+        |_: Option<ModelRelay>, _: Lookup<'_>| -> Result<Option<ModelRelay>, String> { Ok(None) };
+    let outcome = reloader.reload(&environment, &warn);
+    assert!(matches!(outcome, Outcome::Reloaded { .. }), "{outcome:?}");
+    let relay = &reloader.settings().relay;
+    let Relay::Reloaded {
+        read: Some(read),
+        checked: None,
+    } = relay
+    else {
+        panic!("the read relay kept, launches behind none: {relay:?}");
+    };
+    assert_eq!(read.url, "http://127.0.0.1:9999");
+    assert_eq!(relay.source(), RelaySource::Reloaded(Some(read.clone())));
+    assert_eq!(Relay::Boot(None).source(), RelaySource::Environment);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_variable_the_unit_unsets_but_the_file_holds_refuses_nothing_while_it_stays() {
+    // spawn-loop.service unsets SPAWN_GATE_SANDBOX whatever spawn.env holds:
+    // the process never has it, the file does, at start and now.
+    let (mut reloader, dir) = reloader_from(
+        "SPAWN_GATE_SANDBOX=1\n",
+        "SPAWN_GATE_SANDBOX=1\nSPAWN_STALL_GATE_SECS=120\n",
+    );
+    let outcome = reloader.reload(&environment, &answers);
+    assert_eq!(
+        outcome,
+        Outcome::Reloaded {
+            generation: 1,
+            keys: vec!["SPAWN_STALL_GATE_SECS"]
+        }
+    );
+    // Changed in the file since, it is a restart's.
+    std::fs::write(
+        dir.join("spawn.env"),
+        "SPAWN_GATE_SANDBOX=2\nSPAWN_STALL_GATE_SECS=120\n",
+    )
+    .expect("the reload file");
+    assert_eq!(
+        reloader.reload(&environment, &answers),
+        Outcome::Refused {
+            keys: vec!["SPAWN_GATE_SANDBOX".to_string()]
+        }
     );
     std::fs::remove_dir_all(dir).ok();
 }

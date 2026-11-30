@@ -16,7 +16,8 @@
 # never in the output); the repo's deploy/systemd and host-local agree (no
 # name in both); spawn-node-gateway.service is in deploy/systemd and reads
 # its own node-gateway.env, never spawn.env; deploy.sh syncs before it
-# restarts the services; spawn-loop.service reloads on SIGHUP (Type=simple,
+# restarts the services; spawn-loop.service reloads on SIGHUP, only the pid
+# its reload-ready file names (Type=simple,
 # NotifyAccess=main, KillMode=process, TimeoutStopSec=120) and
 # spawn-integrate.service drains on stop (SPAWN_INTEGRATE_TERM=drain,
 # KillMode=mixed, a stop timeout past the default 7200 s drain).
@@ -392,8 +393,50 @@ check "sync-units never adds snapshot drop-ins to live/worker host" \
 # integrator's stop drains its child gates to its own bound.
 loop_unit=$repo_units/spawn-loop.service integrate_unit=$repo_units/spawn-integrate.service
 check "spawn-loop.service reloads spawn.env on SIGHUP (ExecReload, SPAWN_RELOAD_FILE)" \
-  bash -c 'grep -qx "ExecReload=/bin/kill -HUP \$MAINPID" "$1" &&
-    grep -qx "Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env" "$1"' _ "$loop_unit"
+  bash -c 'grep -q "^ExecReload=.*kill -HUP" "$1" &&
+    grep -qx "Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env" "$1" &&
+    grep -qx "Environment=SPAWN_RELOAD_READY_FILE=%t/spawn-loop.reload-ready" "$1"' _ "$loop_unit"
+# ExecReload as systemd runs it ($$ a dollar, %t the runtime directory,
+# $MAINPID the main pid): it signals the main pid only when the loop's
+# reload-ready file names it, else exits 1 saying so and signals nothing.
+reload_line=$(sed -n 's/^ExecReload=//p' "$loop_unit")
+run_reload() { # run_reload <ready file> <main pid>: ExecReload's status
+  local line=${reload_line//\$\$/\$}
+  line=${line//%t\/spawn-loop.reload-ready/$1}
+  line=${line//\$MAINPID/$2}
+  eval "$line" 2>>"$scratch/reload.err"
+}
+hup_target() { # a stand-in main process that records a SIGHUP in <file>
+  # Its own stdout and stderr, so the caller's $(...) does not wait for it.
+  # SIGHUP back to its default first: a shell started with it ignored (this
+  # suite under nohup) cannot trap it, as systemd's main process can.
+  local reset=
+  env --default-signal=HUP true 2>/dev/null && reset='env --default-signal=HUP'
+  $reset bash -c 'trap "echo hup >\"\$1\"; exit 0" HUP; while :; do sleep 0.1; done' _ "$1" \
+    >/dev/null 2>&1 </dev/null &
+  echo $!
+}
+: >"$scratch/reload.err"
+target=$(hup_target "$scratch/hup.ready")
+sleep 0.3
+printf '%s\n' "$target" >"$scratch/reload-ready"
+status=0; run_reload "$scratch/reload-ready" "$target" || status=$?
+for _ in $(seq 50); do [ -s "$scratch/hup.ready" ] && break; sleep 0.1; done
+check "ExecReload signals the main pid the ready file names (status $status)" \
+  bash -c '[ "$1" = 0 ] && grep -qx hup "$2"' _ "$status" "$scratch/hup.ready"
+kill "$target" 2>/dev/null || true # still there when it was never signalled
+target=$(hup_target "$scratch/hup.stale")
+sleep 0.3
+printf '1\n' >"$scratch/reload-ready"
+status=0; run_reload "$scratch/reload-ready" "$target" || status=$?
+check "ExecReload refuses a ready file naming another pid (status $status), signalling nothing" \
+  bash -c '[ "$1" = 1 ] && sleep 0.5 && kill -0 "$2" && [ ! -s "$3" ]' _ "$status" "$target" "$scratch/hup.stale"
+status=0; run_reload "$scratch/no-such-ready" "$target" || status=$?
+check "ExecReload refuses with no ready file (status $status), signalling nothing" \
+  bash -c '[ "$1" = 1 ] && sleep 0.5 && kill -0 "$2" && [ ! -s "$3" ]' _ "$status" "$target" "$scratch/hup.stale"
+check "ExecReload says why it refused" grep -q "spawn-loop: not reload-ready" "$scratch/reload.err"
+kill "$target" 2>/dev/null || true
+wait 2>/dev/null || true
 check "spawn-loop.service is Type=simple with NotifyAccess=main" \
   bash -c '! grep -q "^Type=" "$1" && grep -qx "NotifyAccess=main" "$1"' _ "$loop_unit"
 check "spawn-loop.service keeps KillMode=process and TimeoutStopSec=120" \

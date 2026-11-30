@@ -1,47 +1,56 @@
 //! Layer-1 reload for `spawn loop`: on SIGHUP (`ExecReload=`) the unit's
 //! environment file (`SPAWN_RELOAD_FILE`) is read again, its values over
 //! this process's environment, at the top of the next pass, where nothing
-//! is under way. The reload is all or nothing ([`crate::config_reload`]).
+//! is under way, a standby's pass too. The reload is all or nothing
+//! ([`crate::config_reload`]).
 //!
-//! - What a reload changes, from that pass on ([`Settings`]):
+//! - What a reload may change, from that pass on, and nothing else
+//!   ([`reloadable`], [`Settings`]):
 //!   - the dispatcher's stall bounds, `SPAWN_STALL_*_SECS`
-//!     ([`dispatch::Bounds`]);
+//!     ([`dispatch::Bounds`]): the dispatcher runs again at that pass, so a
+//!     shortened bound is acted on at once;
 //!   - the free-space alert, `SPAWN_ALERT_DISK_LOW_GB` and
 //!     `SPAWN_ALERT_DISK_OK_GB` (the margin it clears at, never under the
-//!     threshold);
+//!     threshold): the free space is read again at that pass;
 //!   - the model relay engines launch behind, `SPAWN_MODEL_RELAY` and its
-//!     models ([`RELAY_KEYS`]), for the engines launched after it: one
-//!     already running keeps its own.
-//! - What it may not change ([`IMMUTABLE`]): the database URL, the
-//!   Bridge's worker and shard (the key of its lock), the Herdr session and
-//!   shards, the workspace root and repository, the engines (the
-//!   transcript archive's mask is built over their homes at start) and the
-//!   credentials directory. A change to any refuses the whole reload; a
-//!   restart applies it. Any other setting changes nothing until a restart.
-//! - A value that does not parse, or a margin under its threshold, fails
-//!   the whole reload, naming the key and the rule, never the value.
-//!   Refused or failed, the settings in force stay.
+//!     models ([`RELAY_KEYS`]), for the engines launched after it, a start
+//!     already prepared and waiting for its mount too: one already running
+//!     keeps its own. A changed relay must be an http(s) URL naming a host,
+//!     and is checked as the startup preflight checks one
+//!     (`SPAWN_MODEL_PREFLIGHT`: `strict` refuses a relay that does not
+//!     answer, `warn` launches the cheap profile's fallback, `off` asks
+//!     nothing); a runtime built after the reload checks and uses it too.
+//! - Any other variable whose value differs from the one in force refuses
+//!   the whole reload, naming it; a restart applies it. The one in force
+//!   is the file's as read at start (or at the last reload), else this
+//!   process's: a variable the unit unsets (`UnsetEnvironment=`) but the
+//!   file holds is in force as the file holds it, and refuses nothing
+//!   while it stays so. Only SHA-256 digests of it are kept, never values.
+//! - A value that does not parse, a margin under its threshold, or a relay
+//!   that is malformed or refused fails the whole reload, naming the key
+//!   and the rule, never the value. Refused or failed, the settings in
+//!   force stay.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use sha2::{Digest, Sha256};
 use spawn_core::bridge::{Bridge, ModelRelay};
 
-use crate::config_reload::{Immutable, Lookup, Outcome, overlay, read};
+use crate::config_reload::{Lookup, Outcome, overlay, read};
 use crate::dispatch;
+use crate::runtime::RelaySource;
 
-/// The settings a reload may not change: each is taken once, at start.
-const IMMUTABLE: [&str; 10] = [
-    "CREDENTIALS_DIRECTORY",
-    "SPAWN_BRIDGE_SHARD",
-    "SPAWN_DATABASE_URL",
-    "SPAWN_ENGINES",
-    "SPAWN_GIT_REPO",
-    "SPAWN_HERDR_SESSION",
-    "SPAWN_HERDR_SHARDS",
-    "SPAWN_WORKER",
-    "SPAWN_WORKSPACE_BACKEND",
-    "SPAWN_WORKSPACE_ROOT",
-];
+/// The free-space alert's settings.
+const DISK_KEYS: [&str; 2] = ["SPAWN_ALERT_DISK_LOW_GB", "SPAWN_ALERT_DISK_OK_GB"];
+
+/// Whether a reload may change `key`: the stall bounds, the free-space
+/// alert and the relay ([`RELAY_KEYS`]); every other key is a restart's.
+fn reloadable(key: &str) -> bool {
+    dispatch::Bounds::variables().contains(&key)
+        || DISK_KEYS.contains(&key)
+        || RELAY_KEYS.contains(&key)
+}
 
 /// The settings of the model relay ([`crate::runtime::resolve_model_relay`]),
 /// in [`relay_changed`]'s order.
@@ -67,28 +76,46 @@ pub(super) struct Disk {
 /// The model relay the next engine launches behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Relay {
-    /// As the runtime built it at start, through its preflight (which may
-    /// have moved the cheap profile): the settings it read, for a reload to
-    /// compare with. Nothing is set on a Bridge.
+    /// As the environment set it at start: the runtime reads and checks it
+    /// itself (the startup preflight, which may move the cheap profile).
+    /// The settings it read, for a reload to compare with.
     Boot(Option<ModelRelay>),
-    /// As a reload set it: every Bridge, a rebuilt one too, gets it.
-    Reloaded(Option<ModelRelay>),
+    /// As a reload set it: the settings the file read (what a later reload
+    /// compares with and a rebuilt runtime checks again), and the relay
+    /// their check left (what a running Bridge launches behind).
+    Reloaded {
+        read: Option<ModelRelay>,
+        checked: Option<ModelRelay>,
+    },
 }
 
 impl Relay {
     fn settings(&self) -> Option<&ModelRelay> {
         match self {
-            Self::Boot(relay) | Self::Reloaded(relay) => relay.as_ref(),
+            Self::Boot(relay) | Self::Reloaded { read: relay, .. } => relay.as_ref(),
         }
     }
 
     /// Set a reloaded relay on `bridge`; a boot one is the Bridge's own.
     pub(super) fn apply(&self, bridge: &mut Bridge) {
-        if let Self::Reloaded(relay) = self {
-            bridge.set_model_relay(relay.clone());
+        if let Self::Reloaded { checked, .. } = self {
+            bridge.set_model_relay(checked.clone());
+        }
+    }
+
+    /// Where a runtime built now takes its relay from.
+    pub(super) fn source(&self) -> RelaySource {
+        match self {
+            Self::Boot(_) => RelaySource::Environment,
+            Self::Reloaded { read, .. } => RelaySource::Reloaded(read.clone()),
         }
     }
 }
+
+/// How a reload checks a changed relay ([`crate::runtime::check_relay`]):
+/// the relay engines launch behind, or why the reload fails.
+pub(super) type Check<'a> =
+    &'a dyn for<'l> Fn(Option<ModelRelay>, Lookup<'l>) -> Result<Option<ModelRelay>, String>;
 
 /// What a reload swaps, in force as one value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,8 +137,13 @@ impl Settings {
     }
 
     /// The settings `lookup` sets after `self`, and the keys that changed;
-    /// an error names the key and its rule, never the value.
-    fn next(&self, lookup: Lookup<'_>) -> Result<(Self, Vec<&'static str>), String> {
+    /// a changed relay is checked with `check`. An error names the key and
+    /// its rule, never the value.
+    fn next(
+        &self,
+        lookup: Lookup<'_>,
+        check: Check<'_>,
+    ) -> Result<(Self, Vec<&'static str>), String> {
         let bounds = dispatch::Bounds::strict(lookup)?;
         let disk = Disk {
             low_gb: gib(lookup, "SPAWN_ALERT_DISK_LOW_GB", 0)?,
@@ -134,7 +166,11 @@ impl Settings {
         let relay = if moved.is_empty() {
             self.relay.clone()
         } else {
-            Relay::Reloaded(read)
+            if let Some(relay) = &read {
+                crate::runtime::valid_relay(relay)?;
+            }
+            let checked = check(read.clone(), lookup)?;
+            Relay::Reloaded { read, checked }
         };
         keys.extend(moved);
         Ok((
@@ -184,22 +220,39 @@ fn relay_changed(was: Option<&ModelRelay>, now: Option<&ModelRelay>) -> Vec<&'st
         .collect()
 }
 
+/// A value's SHA-256; none for one unset or empty.
+fn digest(value: Option<String>) -> Option<Vec<u8>> {
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| Sha256::digest(value.as_bytes()).to_vec())
+}
+
+/// The file's variables as digests ([`digest`]), the empty ones left out.
+fn digests(values: &BTreeMap<String, String>) -> BTreeMap<String, Vec<u8>> {
+    values
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), digest(Some(value.clone()))?)))
+        .collect()
+}
+
 /// One loop's reload state (module doc).
 pub(super) struct Reloader {
     file: Option<PathBuf>,
-    immutable: Immutable,
+    /// The file's variables in force, as digests: as read at start (none
+    /// when it could not be read then), or at the last reload.
+    base: Option<BTreeMap<String, Vec<u8>>>,
     settings: Settings,
     generation: u64,
 }
 
 impl Reloader {
-    /// At start: `environment` is this process's, `settings` the ones in
-    /// force.
-    pub(super) fn new(file: Option<PathBuf>, environment: Lookup<'_>, settings: Settings) -> Self {
-        let set = |key: &str| environment(key).filter(|value| !value.is_empty());
+    /// At start: `settings` are the ones in force, and the file is read
+    /// once for the values in force beside them.
+    pub(super) fn new(file: Option<PathBuf>, settings: Settings) -> Self {
+        let base = read(file.as_deref()).ok().map(|values| digests(&values));
         Self {
             file,
-            immutable: Immutable::from_lookup(&IMMUTABLE, &set),
+            base,
             settings,
             generation: 0,
         }
@@ -211,24 +264,37 @@ impl Reloader {
     }
 
     /// Read the file again and swap the settings in whole, or keep them
-    /// (module doc). `environment` is this process's.
-    pub(super) fn reload(&mut self, environment: Lookup<'_>) -> Outcome {
+    /// (module doc). `environment` is this process's, `check` how a
+    /// changed relay is checked.
+    pub(super) fn reload(&mut self, environment: Lookup<'_>, check: Check<'_>) -> Outcome {
         let values = match read(self.file.as_deref()) {
             Ok(values) => values,
             Err(reason) => return Outcome::Failed { reason },
         };
         let lookup = overlay(&values, environment);
-        let refused = self
-            .immutable
-            .changed(&Immutable::from_lookup(&IMMUTABLE, &lookup));
+        let now = digests(&values);
+        let base = self.base.clone().unwrap_or_default();
+        let in_force = |key: &str| base.get(key).cloned().or_else(|| digest(environment(key)));
+        let refused: Vec<String> = base
+            .keys()
+            .chain(now.keys())
+            .collect::<BTreeSet<&String>>()
+            .into_iter()
+            .filter(|key| {
+                let key = key.as_str();
+                !reloadable(key) && digest(lookup(key)) != in_force(key)
+            })
+            .cloned()
+            .collect();
         if !refused.is_empty() {
             return Outcome::Refused { keys: refused };
         }
-        let (next, keys) = match self.settings.next(&lookup) {
+        let (next, keys) = match self.settings.next(&lookup, check) {
             Ok(next) => next,
             Err(reason) => return Outcome::Failed { reason },
         };
         self.settings = next;
+        self.base = Some(now);
         self.generation += 1;
         Outcome::Reloaded {
             generation: self.generation,

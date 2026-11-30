@@ -99,7 +99,7 @@ pub(super) fn agent_error_tuple(err: GlobalHerdrError) -> (u16, String) {
 
 pub(super) fn store_error_tuple(err: &StoreError) -> (u16, String) {
     match err {
-        StoreError::LeaseLost { .. } => (409, err.to_string()),
+        StoreError::LeaseLost { .. } | StoreError::Fenced(_) => (409, err.to_string()),
         StoreError::Rejected(msg) => (403, msg.clone()),
         StoreError::Unreachable(msg) => (503, msg.clone()),
         StoreError::Corrupt(msg) | StoreError::Backend(msg) => (500, msg.clone()),

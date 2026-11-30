@@ -84,8 +84,9 @@ pub(crate) enum Outcome {
         generation: u64,
         keys: Vec<&'static str>,
     },
-    /// Settings a restart changes were changed: nothing is swapped.
-    Refused { keys: Vec<&'static str> },
+    /// Settings a restart changes were changed: nothing is swapped. The
+    /// keys are names only (a file's variable names), never values.
+    Refused { keys: Vec<String> },
     /// The file could not be read, or a value does not parse: nothing is
     /// swapped.
     Failed { reason: String },
@@ -113,10 +114,13 @@ impl Outcome {
 }
 
 /// Key names for the journal; `none` for no key.
-fn names(keys: &[&str]) -> String {
+fn names(keys: &[impl AsRef<str>]) -> String {
     if keys.is_empty() {
         "none".to_string()
     } else {
-        keys.join(",")
+        keys.iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<&str>>()
+            .join(",")
     }
 }

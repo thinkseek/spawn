@@ -140,11 +140,15 @@ activation, drain and reload".
 | `SPAWN_MODEL_RELAY`, `SPAWN_CHEAP_MODEL`, `SPAWN_SMALL_MODEL`, `SPAWN_DEFAULT_MODEL`, `SPAWN_SONNET_MODEL`, `SPAWN_OPUS_MODEL`, `SPAWN_SUBAGENT_MODEL` | unset | `spawn loop` | The model relay engines launched after the reload go through |
 | `SPAWN_RELOAD_FILE` | unset | all four | The environment file a SIGHUP reads again; unset, a reload fails and changes nothing |
 
-`spawn loop` reloads at the top of its next pass and refuses a reload that
-changes `SPAWN_DATABASE_URL`, `SPAWN_WORKER`, `SPAWN_BRIDGE_SHARD`,
-`SPAWN_HERDR_SESSION`, `SPAWN_HERDR_SHARDS`, `SPAWN_WORKSPACE_ROOT`,
-`SPAWN_WORKSPACE_BACKEND`, `SPAWN_GIT_REPO`, `SPAWN_ENGINES` or
-`CREDENTIALS_DIRECTORY`.
+`spawn loop` reloads at the top of its next pass (a standby's too) and
+refuses a reload that changes any other variable of its file, whatever it
+is (`SPAWN_DATABASE_URL`, `SPAWN_WORKER`, `SPAWN_BRIDGE_SHARD`,
+`SPAWN_LOOP_INTERVAL_MS`, `SPAWN_MODEL_PREFLIGHT` and the rest), naming
+each. A changed relay must be an `http://` or `https://` URL naming a host
+with no user part, and is checked under `SPAWN_MODEL_PREFLIGHT` as at
+start; a malformed or refused relay fails the reload. `SPAWN_RELOAD_READY_FILE`
+(set by `spawn-loop.service`) is where the loop writes its pid once SIGHUP
+is handled; the unit's `ExecReload=` signals only that pid.
 
 `SPAWN_INTEGRATE_TERM` (`spawn integrate`, read at start): `exit` (unset)
 keeps SIGTERM an end at once; `drain` (set by `spawn-integrate.service`)

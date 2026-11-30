@@ -124,6 +124,12 @@ impl Bounds {
         Ok(Self::read(lookup).0)
     }
 
+    /// The variables that set the bounds, which a SIGHUP reload of `spawn
+    /// loop` may change.
+    pub(crate) fn variables() -> [&'static str; VARIABLES.len()] {
+        VARIABLES.map(|(name, _)| name)
+    }
+
     /// The variables whose bounds differ in `next`.
     pub(crate) fn changed(&self, next: &Self) -> Vec<&'static str> {
         VARIABLES

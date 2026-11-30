@@ -18,72 +18,93 @@ use crate::config::{
 };
 use crate::{context, sources, supervise};
 
-/// The Bridge and the Observer, and the database session they read and
-/// write through.
-pub(crate) struct Runtime {
-    pub(crate) bridge: Bridge,
-    pub(crate) observer: Observer,
-    /// The one store the two hold: the Bridge's log and queue, the
-    /// Observer's log and context, the workspaces and the judge's watch.
-    store: Arc<spawn_postgres::PostgresStore>,
-}
-
-impl Runtime {
-    /// The Bridge and the Observer rebuilt from one replay of the log: the
-    /// Observer folds each batch the Bridge's recovery reads, so a start
-    /// reads the log once, not once each.
-    pub(crate) fn recovered(
-        mut bridge: Bridge,
-        mut observer: Observer,
-        store: Arc<spawn_postgres::PostgresStore>,
-    ) -> Result<Self, String> {
-        observer
-            .recover_from(|fold| bridge.recover_beside(fold))
-            .map_err(|error| error.to_string())?;
-        Ok(Self {
-            bridge,
-            observer,
-            store,
-        })
-    }
-
-    /// After a pass that could not reach the database: the store opens a
-    /// new session in place of its old one, the Bridge's worker taken again
-    /// on it ([`spawn_postgres::PostgresStore::reconnect`]). The Bridge and
-    /// the Observer keep what they folded of the log, which is still the
-    /// log: an outage costs no replay. The worker's new registration has no
-    /// engine check yet (`spawn_watched` trusts only the lock holder's own),
-    /// so the Bridge's next pass records one from the new session
-    /// ([`Bridge::name_retaken`]).
-    pub(crate) fn reconnect(&mut self) -> Result<(), String> {
-        self.store.reconnect().map_err(|error| error.to_string())?;
-        self.bridge.name_retaken();
-        Ok(())
-    }
-}
-
 /// Build the Bridge and the Observer over one store.
 ///
 /// Both keep the event-log cursor in memory, so the resident loop builds
-/// them once, from one replay of the log the two fold together. Rebuilding
-/// them per step would replay the whole log on every tick, and that cost
-/// grows with the log.
+/// them once. Rebuilding them per step would replay the whole log on every
+/// tick, and that cost grows with the log.
 ///
 /// The resident loop's Bridge owns its worker and makes its previous
 /// process's unfinished leases claimable at once
 /// ([`BridgeConfig::recover_worker_leases`]).
-pub(crate) fn runtime(flags: &Flags) -> Result<Runtime, String> {
-    runtime_with(flags, true)
+///
+/// The model relay is the one `relay` names: the environment's at start, or
+/// the one a SIGHUP reload set (commands/loops/reload.rs), and the startup
+/// preflight (`SPAWN_MODEL_PREFLIGHT`) checks that one.
+pub(crate) fn runtime(flags: &Flags, relay: &RelaySource) -> Result<(Bridge, Observer), String> {
+    runtime_with(flags, true, relay)
 }
 
 /// The runtime of one `spawn tick`: its Bridge takes no ownership of the
 /// worker and expires no lease, so a tick beside a live holder (a loop, or a
 /// claim made without the ownership protocol) leaves that lease to run out.
-pub(crate) fn tick_runtime(flags: &Flags) -> Result<Runtime, String> {
-    runtime_with(flags, false)
+pub(crate) fn tick_runtime(flags: &Flags) -> Result<(Bridge, Observer), String> {
+    runtime_with(flags, false, &RelaySource::Environment)
 }
 
-fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, String> {
+/// Where a runtime's model relay comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RelaySource {
+    /// `SPAWN_MODEL_RELAY` and its models in this process's environment.
+    Environment,
+    /// The settings a SIGHUP reload of `spawn loop` read (none: off).
+    Reloaded(Option<ModelRelay>),
+}
+
+/// What `spawn loop` checks before it asks for the lead, so a setting a
+/// runtime could never be built with stops it at once, naming it, rather
+/// than after failed passes: git, the repository and the workspace root,
+/// the workspace backend's settings and the Bridge's scaling and shard.
+pub(crate) fn validate(flags: &Flags) -> Result<(), String> {
+    crate::config::require_git()?;
+    flags
+        .get("repo")
+        .or_else(|| env_value("SPAWN_GIT_REPO"))
+        .ok_or_else(|| "--repo or SPAWN_GIT_REPO is required".to_string())?;
+    let root = workspace_root(flags)
+        .ok_or_else(|| "--root or SPAWN_WORKSPACE_ROOT is required".to_string())?;
+    WorkspaceSettings::from_env(std::path::Path::new(&root))?;
+    parse_bridge_scaling(&env_value).map(drop)
+}
+
+/// The Bridge shard this host's loop owns (`SPAWN_BRIDGE_SHARD`; unset is
+/// every session): its scope's key with the event log's schema.
+pub(crate) fn bridge_shard() -> Result<BridgeShard, String> {
+    parse_bridge_shard(&env_value)
+}
+
+/// Whether `relay`'s endpoint is one an engine can be pointed at: an
+/// `http://` or `https://` URL with a host (and port), and no user part.
+/// The reason names the setting and the rule, never the value.
+pub(crate) fn valid_relay(relay: &ModelRelay) -> Result<(), String> {
+    let web = relay.url.starts_with("http://") || relay.url.starts_with("https://");
+    if web && spawn_core::event::LaunchSummary::relay_origin(&relay.url).is_some() {
+        Ok(())
+    } else {
+        Err(
+            "SPAWN_MODEL_RELAY must be an http:// or https:// URL naming a host, with no user part"
+                .to_string(),
+        )
+    }
+}
+
+/// A reloaded relay through the startup preflight's rules
+/// (`SPAWN_MODEL_PREFLIGHT` as `lookup` reads it): the relay engines then
+/// launch behind (cleared when it is down and the cheap profile falls
+/// back), and the preflight's lines; an error under `strict`.
+pub(crate) fn check_relay(
+    relay: Option<ModelRelay>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Option<ModelRelay>, Vec<String>), String> {
+    preflight_model_endpoints_with(relay, None, lookup, &spawn_jev::probe_http_endpoint)
+        .map(|outcome| (outcome.model_relay, outcome.warnings))
+}
+
+fn runtime_with(
+    flags: &Flags,
+    recover_worker_leases: bool,
+    relay: &RelaySource,
+) -> Result<(Bridge, Observer), String> {
     // The Bridge merges main into branches with `git --attr-source`.
     crate::config::require_git()?;
     let store = Arc::new(open_store()?);
@@ -112,8 +133,12 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     let herdr_backend = true;
     let mut config = bridge_config_for(herdr_backend, std::path::Path::new(&root))?;
     let judge_url = resolve_judge_url(flags, env_value);
+    let configured = match relay {
+        RelaySource::Environment => config.model_relay.take(),
+        RelaySource::Reloaded(reloaded) => reloaded.clone(),
+    };
     let preflight = preflight_model_endpoints_with(
-        config.model_relay.take(),
+        configured,
         judge_url.as_deref(),
         &env_value,
         &spawn_jev::probe_http_endpoint,
@@ -182,7 +207,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     if let Err(error) = store.host_record(&marked) {
         eprintln!("spawn: host.messages_marked: {error}");
     }
-    let bridge = Bridge::new(
+    let mut bridge = Bridge::new(
         Arc::clone(&log),
         queue,
         workspaces,
@@ -192,8 +217,9 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     .with_transcript_archive(Arc::new(transcripts))
     .with_archive_mask(Arc::new(archive_mask))
     .with_start_workspace_hook(context_start_hook(&store, root_path)?);
+    bridge.recover().map_err(|error| error.to_string())?;
 
-    let context = context::HostContext::new(Arc::clone(&store), terminals);
+    let context = context::HostContext::new(open_store()?, terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
     if let Some(judge) = judge(flags) {
         // Every call watched: its crossings between answering and failing
@@ -201,7 +227,8 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
         let watched = crate::judge_watch::WatchedJudge::new(judge, store.clone());
         observer = observer.with_judge(Arc::new(watched));
     }
-    Runtime::recovered(bridge, observer, store)
+    observer.recover().map_err(|error| error.to_string())?;
+    Ok((bridge, observer))
 }
 
 /// The Bridge's workspace hook: a contracted task's context is written
@@ -1296,26 +1323,13 @@ fn write_file_atomic_noclobber_0600(dst: &Path, bytes: &[u8]) -> Result<(), Stri
 /// creates `managed_dir` (`0700`), extracts only authentication keys from host
 /// `settings.json` (never model slots or plugins, and never `ANTHROPIC_BASE_URL`
 /// when `relay_configured` is true), and noclobber-copies `.credentials.json`
-/// (`0600`). Never logs or prints file contents or auth values. It also
-/// noclobber-writes `.claude.json` containing exactly
-/// `{"hasCompletedOnboarding":true,"theme":"dark"}` (mode `0600`) before the
-/// host-dir early return, so a fresh managed config starts with onboarding
-/// done and never blocks on the first-run theme picker, while an existing
-/// `.claude.json` stays byte-identical because Claude Code owns it once it
-/// exists.
+/// (`0600`). Never logs or prints file contents or auth values.
 fn bootstrap_managed_claude_config(
     managed_dir: &Path,
     host_claude_dir: Option<&Path>,
     relay_configured: bool,
 ) -> Result<(), String> {
     ensure_dir_0700(managed_dir, "managed Claude config directory")?;
-    // The onboarding marker is not auth: it is needed with or without a host
-    // dir, and the noclobber writer leaves any existing `.claude.json` alone.
-    let dst_claude_json = managed_dir.join(".claude.json");
-    write_file_atomic_noclobber_0600(
-        &dst_claude_json,
-        b"{\"hasCompletedOnboarding\":true,\"theme\":\"dark\"}\n",
-    )?;
     let Some(host_dir) = host_claude_dir else {
         return Ok(());
     };
@@ -2043,91 +2057,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(managed_relay.join(".credentials.json")).expect("creds"),
             r#"{"oauth":"cred-1"}"#
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_writes_onboarding_marker_fresh() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let assert_onboarding_marker = |path: &std::path::Path| {
-            let bytes = std::fs::read(path).expect(".claude.json readable");
-            let text = std::str::from_utf8(&bytes).expect(".claude.json is utf-8");
-            assert_eq!(
-                text, "{\"hasCompletedOnboarding\":true,\"theme\":\"dark\"}\n",
-                "exact onboarding bytes"
-            );
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&bytes).expect(".claude.json parses as JSON");
-            assert_eq!(parsed["hasCompletedOnboarding"].as_bool(), Some(true));
-            assert_eq!(parsed["theme"].as_str(), Some("dark"));
-            assert_eq!(
-                std::fs::metadata(path)
-                    .expect(".claude.json metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        };
-
-        let base = std::env::temp_dir().join(format!("spawn-b1-onb-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-
-        // With a host Claude dir: the marker is written alongside the auth copies.
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        std::fs::write(host_claude.join("settings.json"), r"{}").expect("host settings");
-        let managed_with_host = base.join("managed-with-host");
-        super::bootstrap_managed_claude_config(&managed_with_host, Some(&host_claude), false)
-            .expect("bootstrap with host dir");
-        assert_onboarding_marker(&managed_with_host.join(".claude.json"));
-
-        // Without a host dir: the marker is still written before the early return.
-        let managed_without_host = base.join("managed-without-host");
-        super::bootstrap_managed_claude_config(&managed_without_host, None, false)
-            .expect("bootstrap without host dir");
-        assert_onboarding_marker(&managed_without_host.join(".claude.json"));
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn bootstrap_managed_claude_config_preserves_existing_claude_json_bytes() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let base =
-            std::env::temp_dir().join(format!("spawn-b1-onb-clobber-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let host_claude = base.join("host/.claude");
-        std::fs::create_dir_all(&host_claude).expect("host dir");
-        let managed = base.join("managed");
-        std::fs::create_dir_all(&managed).expect("managed dir");
-        let claude_json = managed.join(".claude.json");
-        let original = br#"{"projects":{}}"#;
-        std::fs::write(&claude_json, original).expect("pre-existing .claude.json");
-        std::fs::set_permissions(&claude_json, std::fs::Permissions::from_mode(0o644))
-            .expect("set pre-existing mode");
-
-        super::bootstrap_managed_claude_config(&managed, Some(&host_claude), true)
-            .expect("bootstrap with existing .claude.json");
-
-        let after = std::fs::read(&claude_json).expect("re-read .claude.json");
-        assert_eq!(
-            after,
-            original.to_vec(),
-            "existing .claude.json must stay byte-identical"
-        );
-        assert_eq!(
-            std::fs::metadata(&claude_json)
-                .expect(".claude.json metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o644,
-            "Claude Code-owned mode must not be rewritten"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -3142,250 +3071,5 @@ mod tests {
         assert!(resolve_shared_build_cache(&no_ws, None).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// A log that counts the records its readers are handed.
-    struct Counted {
-        store: Arc<spawn_postgres::PostgresStore>,
-        records: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Counted {
-        /// Records read since the last call.
-        fn take(&self) -> usize {
-            self.records.swap(0, std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    impl spawn_core::port::EventLog for Counted {
-        fn append(
-            &self,
-            event: spawn_core::event::NewEvent,
-        ) -> Result<spawn_core::event::Appended, spawn_core::port::StoreError> {
-            self.store.append(event)
-        }
-
-        fn read_global(
-            &self,
-            after: spawn_core::event::GlobalPosition,
-            limit: usize,
-        ) -> Result<Vec<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
-            let batch = self.store.read_global(after, limit)?;
-            self.records
-                .fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-            Ok(batch)
-        }
-
-        fn open_execution(
-            &self,
-            session: &spawn_core::id::SessionId,
-        ) -> Result<Option<spawn_core::event::EventRecord>, spawn_core::port::StoreError> {
-            self.store.open_execution(session)
-        }
-    }
-
-    /// The backends holding `worker`'s Bridge lock in `client`'s schema.
-    fn bridge_lock_holders(client: &mut postgres::Client, worker: &str) -> Vec<i32> {
-        client
-            .query(
-                "select pid from pg_locks
-                  where locktype = 'advisory' and granted and objsubid = 2
-                    and classid::bigint = 1399957338
-                    and objid::bigint
-                        = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
-                &[&worker],
-            )
-            .expect("the lock's holders")
-            .iter()
-            .map(|row| row.get(0))
-            .collect()
-    }
-
-    /// End the server session `pid`, as a lost connection does, and wait
-    /// until it is gone.
-    fn drop_session(client: &mut postgres::Client, pid: i32) {
-        client
-            .execute("select pg_terminate_backend($1)", &[&pid])
-            .expect("terminate");
-        for _ in 0..500 {
-            let alive: bool = client
-                .query_one(
-                    "select exists (select 1 from pg_stat_activity where pid = $1)",
-                    &[&pid],
-                )
-                .expect("the session")
-                .get(0);
-            if !alive {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("session {pid} outlived its termination");
-    }
-
-    /// After an outage the loop's runtime opens a new session in place of
-    /// the one the database dropped (`Runtime::reconnect`) and keeps what
-    /// the Bridge and the Observer folded: no replay, only what was appended
-    /// since is read, and the Bridge's worker is owned on the new session.
-    #[test]
-    fn a_runtime_reconnects_without_a_replay() {
-        use spawn_core::event::{EventKind, NewEvent, Source};
-        use spawn_core::id::{AgentId, SessionId};
-        use spawn_core::port::EventLog;
-
-        const WORKER: &str = "spawn-loop-reconnect";
-        let schema = spawn_postgres::testing::TestSchema::new("runtime_reconnect");
-        let store = Arc::new(schema.store());
-        let append = |count: usize| {
-            for _ in 0..count {
-                store
-                    .append(NewEvent {
-                        agent_id: AgentId::new("agent_reconnect").expect("agent"),
-                        session_id: SessionId::new("session_reconnect").expect("session"),
-                        execution_id: None,
-                        source: Source::Observer,
-                        source_event_id: None,
-                        kind: EventKind::MessageReceived,
-                    })
-                    .expect("append");
-            }
-        };
-        append(300);
-        let log = Arc::new(Counted {
-            store: store.clone(),
-            records: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let shared: Arc<dyn EventLog> = log.clone();
-        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
-            "spawn",
-            Arc::new(spawn_core::time::SystemClock),
-        ));
-        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
-        config.recover_worker_leases = true;
-        let bridge = spawn_core::bridge::Bridge::new(
-            shared.clone(),
-            store.clone(),
-            memory.clone(),
-            memory,
-            config,
-        );
-        let observer = spawn_core::observe::Observer::new(shared);
-        let mut runtime =
-            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        assert!(log.take() >= 300, "the start replays the log once");
-        let folded = (
-            runtime.bridge.session_count(),
-            runtime.observer.session_count(),
-        );
-        assert!(folded.1 >= 1, "{folded:?}");
-
-        // The database drops the runtime's session: the pass fails.
-        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
-        client
-            .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-        let lost = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(lost.len(), 1, "{lost:?}");
-        drop_session(&mut client, lost[0]);
-        assert!(runtime.bridge.work().is_err(), "the pass fails");
-
-        runtime.reconnect().expect("reconnect");
-        let held = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(held.len(), 1, "{held:?}");
-        assert_ne!(held, lost, "the new session owns the worker");
-        append(2);
-        runtime
-            .bridge
-            .work()
-            .expect("the Bridge works on the new session");
-        runtime.observer.tick().expect("the Observer reads on");
-        let read = log.take();
-        assert!(
-            (2..20).contains(&read),
-            "only what was appended since is read, not the log again: {read}"
-        );
-        assert_eq!(
-            (
-                runtime.bridge.session_count(),
-                runtime.observer.session_count()
-            ),
-            folded
-        );
-    }
-
-    /// PR #352's engine check across a reconnect: the reconnected session
-    /// is a new backend, so the worker is registered afresh, without the
-    /// check the old backend wrote, and the Bridge's next pass writes its
-    /// check from the new backend (the lock holder `spawn_watched` matches
-    /// by pid and start time). It does so even though the engines it sees
-    /// are unchanged and the renewal interval has not run out. Both after a
-    /// session still alive and after one the database ended.
-    #[test]
-    fn a_reconnected_runtime_writes_its_engine_check_from_the_new_backend() {
-        const WORKER: &str = "spawn-loop-checked";
-        let schema = spawn_postgres::testing::TestSchema::new("runtime_checked");
-        let store = Arc::new(schema.store());
-        let memory = Arc::new(spawn_core::memory::MemoryStore::new(
-            "spawn",
-            Arc::new(spawn_core::time::SystemClock),
-        ));
-        let mut config = spawn_core::bridge::BridgeConfig::new(WORKER);
-        config.recover_worker_leases = true;
-        let bridge = spawn_core::bridge::Bridge::new(
-            store.clone(),
-            store.clone(),
-            memory.clone(),
-            memory,
-            config,
-        );
-        let observer = spawn_core::observe::Observer::new(store.clone());
-        let mut runtime =
-            super::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
-        let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
-        client
-            .batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("the schema");
-        // The worker's check: the backend that wrote it, and whether that
-        // backend is the one alive with that pid (same start time).
-        let checked = |client: &mut postgres::Client| -> (Option<i32>, bool) {
-            let row = client
-                .query_one(
-                    "select b.checked_pid,
-                            coalesce(b.checked_backend_start = (
-                                select a.backend_start from pg_stat_activity a
-                                 where a.pid = b.checked_pid), false)
-                       from spawn_bridge_shards b where b.worker = $1",
-                    &[&WORKER],
-                )
-                .expect("the registration");
-            (row.get(0), row.get(1))
-        };
-        runtime.bridge.poll().expect("the first pass");
-        let first = bridge_lock_holders(&mut client, WORKER);
-        assert_eq!(first.len(), 1, "{first:?}");
-        assert_eq!(checked(&mut client), (Some(first[0]), true));
-
-        for cut in [false, true] {
-            let before = bridge_lock_holders(&mut client, WORKER);
-            if cut {
-                drop_session(&mut client, before[0]);
-                assert!(runtime.bridge.work().is_err(), "the pass fails");
-            }
-            runtime.reconnect().expect("reconnect");
-            let holder = bridge_lock_holders(&mut client, WORKER);
-            assert_eq!(holder.len(), 1, "{holder:?}");
-            assert_ne!(holder, before, "a new backend holds the worker");
-            assert_eq!(
-                checked(&mut client),
-                (None, false),
-                "registered afresh: no check is inherited"
-            );
-            runtime.bridge.poll().expect("the next pass");
-            assert_eq!(
-                checked(&mut client),
-                (Some(holder[0]), true),
-                "the next pass writes its check from the new backend"
-            );
-        }
     }
 }

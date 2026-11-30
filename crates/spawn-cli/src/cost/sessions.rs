@@ -32,6 +32,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, Read as _, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use spawn_postgres::{PostgresStore, SessionFile, SessionMessage};
@@ -61,22 +63,29 @@ const MOST_WAIT: Duration = Duration::from_mins(5);
 
 /// Count the sessions' transcripts under `$HOME/.claude/projects` beside the
 /// loop's passes, on a thread of its own at nice 19 with its own
-/// connection: once at start, then every [`EVERY`]. The engines' project
+/// connection: once at the loop's lead, then every [`EVERY`], until `stop`
+/// is set (the lead given up: commands/loops/term.rs). The engines' project
 /// directories (those of `root`, the workspace root) are skipped.
-pub(crate) fn start(home: Option<PathBuf>, root: Option<&Path>, prices: &Prices) {
+pub(crate) fn start(
+    home: Option<PathBuf>,
+    root: Option<&Path>,
+    prices: &Prices,
+    stop: &Arc<AtomicBool>,
+) {
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
         return;
     };
     let projects = home.join(".claude").join("projects");
     let skip = root.map(engine_prefix);
     let prices = prices.clone();
+    let stop = Arc::clone(stop);
     let spawned = std::thread::Builder::new()
         .name("cost-sessions".to_string())
         .spawn(move || {
             lower_priority();
             let mut wait = Duration::from_secs(5);
-            loop {
-                match crate::config::open_store() {
+            while !stop.load(Ordering::SeqCst) {
+                let rest = match crate::config::open_store() {
                     Ok(store) => {
                         wait = Duration::from_secs(5);
                         for line in
@@ -84,16 +93,20 @@ pub(crate) fn start(home: Option<PathBuf>, root: Option<&Path>, prices: &Prices)
                         {
                             println!("{line}");
                         }
-                        std::thread::sleep(EVERY);
+                        EVERY
                     }
                     Err(error) => {
                         eprintln!(
                             "spawn loop: cost sessions: {error}; trying again in {} s",
                             wait.as_secs()
                         );
-                        std::thread::sleep(wait);
+                        let rest = wait;
                         wait = (wait * 2).min(MOST_WAIT);
+                        rest
                     }
+                };
+                if super::rest(&stop, rest) {
+                    return;
                 }
             }
         });

@@ -17028,3 +17028,85 @@ begin
         spawn_login_role('spawn_supervisor'));
 end
 $$;
+
+-- `spawn loop`'s fencing epochs (loop_fence.rs): one row per scope, the
+-- schema `spawn_events` resolves in (by OID) and a Bridge shard,
+-- `<oid>:<i>/<n>` (an unsharded loop is `0/1`). A loop that takes the
+-- scope's leader lock moves its epoch one up in the same statement, on the
+-- same session, and every connection it opens while it leads carries
+-- `<scope>@<epoch>` in the session setting `spawn.loop_fence`.
+create table if not exists spawn_loop_fences (
+    scope  text primary key,
+    epoch  bigint not null check (epoch > 0),
+    led_at timestamptz not null default now()
+);
+
+-- Every statement that writes a table of this schema, on a connection that
+-- carries `spawn.loop_fence`, is checked here before it changes a row: the
+-- scope's epoch is read `for share`, so a successor's epoch move waits for
+-- this statement's transaction, and a statement after that move sees it.
+-- An epoch other than the connection's refuses the statement (SQLSTATE
+-- SPF01, `StoreError::Fenced`), and its transaction writes nothing. A
+-- connection without the setting (`spawn serve`, the CLI, the integrator,
+-- the restricted logins) is never checked.
+create or replace function spawn_loop_fence_check() returns trigger
+language plpgsql as $$
+declare
+    v_fence text := current_setting('spawn.loop_fence', true);
+    v_scope text;
+    v_epoch bigint;
+    v_now   bigint;
+begin
+    if v_fence is null or v_fence = '' then
+        return null;
+    end if;
+    v_scope := split_part(v_fence, '@', 1);
+    v_epoch := nullif(split_part(v_fence, '@', 2), '')::bigint;
+    execute format('select epoch from %I.spawn_loop_fences where scope = $1 for share',
+                   tg_table_schema)
+       into v_now using v_scope;
+    if v_epoch is null or v_now is distinct from v_epoch then
+        raise exception 'loop scope % is at epoch %, past this connection''s %',
+            v_scope, coalesce(v_now::text, 'none'), coalesce(v_epoch::text, 'none')
+            using errcode = 'SPF01';
+    end if;
+    return null;
+end
+$$;
+
+-- The check on every table of this schema but the epochs' own, made where
+-- it is missing (a table added by a later apply gets it then). Last in this
+-- file, so every table above has been made.
+do $$
+declare
+    v_table text;
+    v_login text;
+begin
+    -- A trigger function is checked for EXECUTE when its trigger is made,
+    -- never when it fires: nobody calls it directly.
+    execute 'revoke all on function spawn_loop_fence_check() from public';
+    -- The epochs are the loops' own: no login reads or writes them, on any
+    -- apply (the reader's `grant select on all tables` above runs again on
+    -- the next apply, and would reach this table then).
+    foreach v_login in array array[
+        'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway'] loop
+        execute format('revoke all on table spawn_loop_fences from %I',
+                       spawn_login_role(v_login));
+    end loop;
+    for v_table in
+        select c.relname
+          from pg_class c
+         where c.relnamespace = (quote_ident(current_schema())::regnamespace)
+           and c.relkind in ('r', 'p')
+           and c.relname <> 'spawn_loop_fences'
+           and not exists (select 1 from pg_trigger t
+                            where t.tgrelid = c.oid and t.tgname = 'spawn_loop_fence')
+         order by c.relname
+    loop
+        execute format(
+            'create trigger spawn_loop_fence before insert or update or delete on %I '
+            'for each statement execute function spawn_loop_fence_check()',
+            v_table);
+    end loop;
+end
+$$;

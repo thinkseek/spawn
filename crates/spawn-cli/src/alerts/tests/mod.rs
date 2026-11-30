@@ -128,6 +128,25 @@ fn fires(events: &[Event]) -> Vec<&str> {
 /// Objective 092: `spawn alert judge <key> right|false|stale|duplicate`
 /// (`right`, objective 148), its usage and what it refuses before
 /// reaching the store, for one key.
+/// A reload that moves the free-space thresholds reads the host at the
+/// next check, not at the reading planned under the old ones; one that
+/// keeps them keeps that plan.
+#[test]
+fn moved_disk_thresholds_make_the_next_check_read_the_host_at_once() {
+    let mut monitor = Monitor::with(settings());
+    monitor.next_reading_ms = 1_000_000;
+    let (low, ok) = monitor.disk_thresholds();
+    monitor.set_disk_thresholds(low, ok);
+    assert_eq!(
+        monitor.due_ms(),
+        1_000_000,
+        "unchanged: the planned reading"
+    );
+    monitor.set_disk_thresholds(low + 10, ok + 10);
+    assert_eq!(monitor.due_ms(), 0, "moved: read at once");
+    assert_eq!(monitor.disk_thresholds(), (low + 10, ok + 10));
+}
+
 #[test]
 fn the_judge_verb_takes_a_key_and_one_of_three_verdicts() {
     let words = |list: &[&str]| -> Vec<String> { list.iter().map(ToString::to_string).collect() };

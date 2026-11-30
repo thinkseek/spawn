@@ -476,8 +476,17 @@ zero-downtime protocol:
    restarts), and enforces a post-restart stability window
    (`--worker-settle-secs`, default `5`) to catch crash-looping binaries before
    recording `status = "active"`. Passes never overlap across the restart: a
-   loop that starts while another still holds the leader lock stands by
-   (no Bridge, no step, no append) until that loop's sessions close.
+   loop that starts while another of its scope (the event log's schema and
+   `SPAWN_BRIDGE_SHARD`) still holds the leader lock stands by (no Bridge,
+   no collector, no step, no append) until that loop's sessions close, and
+   a write the old loop still makes after the new one led is refused by
+   the scope's fencing epoch. A loop from before the leader lock takes no
+   lock and carries no epoch, so the first upgrade to it must stop the old
+   loop before the new one starts: `systemctl --user restart spawn-loop`
+   (what deploy.sh and self-upgrade.sh run) does; never start a new
+   `spawn loop` by hand beside an old one. The schema apply (`spawn
+   init-db`, the unit's `ExecStartPre=`) adds `spawn_loop_fences` and the
+   check on every table first.
 5. **Independent external watchdog (`deploy/upgrade-watchdog.sh`)**:
    Installed standalone outside `current/` into `~/.local/share/spawn-rsi/ops/`
    alongside `spawn-upgrade-watchdog.{service,timer}` (`deploy/sync-units.sh`

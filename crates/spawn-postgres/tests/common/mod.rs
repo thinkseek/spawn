@@ -14,6 +14,12 @@ pub fn url() -> String {
         .expect("SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip")
 }
 
+/// A variable a test passes to a child process of its own (the test
+/// binary run again with a role), read here at the tests' boundary.
+pub fn child_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// A schema name of its own. Not named by the pid alone: in the gate's PID
 /// namespace the pid is the same on every run, and a schema an earlier run
 /// left would be reused.

@@ -200,6 +200,13 @@ pub(crate) fn reload_file() -> Option<PathBuf> {
     env_value("SPAWN_RELOAD_FILE").map(PathBuf::from)
 }
 
+/// Where `spawn loop` writes its pid once its SIGHUP handler is installed
+/// (`SPAWN_RELOAD_READY_FILE`: the unit's `ExecReload=` signals only the
+/// pid this file names), if one is named.
+pub(crate) fn reload_ready_file() -> Option<PathBuf> {
+    env_value("SPAWN_RELOAD_READY_FILE").map(PathBuf::from)
+}
+
 /// Closed sum type selecting how `spawn serve` obtains feature-coverage data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FeatureCoverageSource {
@@ -719,10 +726,36 @@ pub(crate) fn libpq_defaults() -> LibpqDefaults {
     }
 }
 
+/// The leader's term this `spawn loop` process holds, or last held
+/// (commands/loops/leader.rs): every store it opens from then on carries it
+/// ([`PostgresStore::fenced`]), wherever it is opened (the Bridge's, the
+/// Observer's, a mount worker's, a collector's). It only ever moves to a
+/// newer term and is never cleared, so a store opened after this loop lost
+/// its lead still carries the old one and writes nothing a newer leader's
+/// epoch refuses. Unset in every other process.
+static LOOP_FENCE: std::sync::Mutex<Option<spawn_postgres::LoopFence>> =
+    std::sync::Mutex::new(None);
+
+/// From now on every store this process opens carries `fence`
+/// ([`LOOP_FENCE`]).
+pub(crate) fn fence_connections(fence: &spawn_postgres::LoopFence) {
+    *LOOP_FENCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence.clone());
+}
+
 pub(crate) fn open_store() -> Result<PostgresStore, String> {
     let url = database_url_secret()?;
-    PostgresStore::connect_with_options(url.expose_secret(), &pg_connect_options(None))
-        .map_err(|error| error.to_string())
+    let store = PostgresStore::connect_with_options(url.expose_secret(), &pg_connect_options(None))
+        .map_err(|error| error.to_string())?;
+    let fence = LOOP_FENCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match fence {
+        Some(fence) => store.fenced(fence).map_err(|error| error.to_string()),
+        None => Ok(store),
+    }
 }
 
 /// Whether this host runs the supervisor (`SPAWN_SUPERVISOR` is set).

@@ -71,29 +71,6 @@ const UNLOCK_HELD: &str = concat!(
     worker_held!()
 );
 
-/// Two-key advisory-lock namespace for `spawn loop`'s leader lock, a key of
-/// its own beside the Bridges' ([`WORKER_LOCK_NAMESPACE`]) and every lock in
-/// `schema.sql`. The second key names the schema alone: one loop leads a
-/// schema, whatever its worker or host, and test schemas stay apart.
-const LOOP_LOCK_NAMESPACE: i32 = 1_399_957_339;
-const LOOP_LOCK: &str = "select pg_try_advisory_lock(
-    $1, hashtext(current_schema() || ':loop')) as held";
-
-impl PostgresStore {
-    /// Take `spawn loop`'s leader lock on this store's own session, without
-    /// waiting: true when this session holds it now. It is held on the same
-    /// session as every other statement of the store, as the Bridge's lock
-    /// is: when the session ends (the loop exits, is killed, or loses the
-    /// connection), the lock goes with it, and the next loop's try takes
-    /// it. A session that already holds it takes it again (session advisory
-    /// locks nest), so the loop asks only while it does not lead. The query
-    /// reads and writes no table.
-    pub fn loop_leader_try_lock(&self) -> Result<bool, StoreError> {
-        let row = self.query_one(LOOP_LOCK, &[&LOOP_LOCK_NAMESPACE])?;
-        Ok(row.get::<_, bool>("held"))
-    }
-}
-
 /// Holds the same server session as the store, not a separate connection: if
 /// this session dies, both the ownership lock and every queue operation die
 /// together. SIGKILL therefore frees the lock without running Rust destructors.

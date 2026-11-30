@@ -150,7 +150,9 @@ impl Reloader {
             .immutable
             .changed(&Immutable::from_lookup(&IMMUTABLE, &lookup));
         if !refused.is_empty() {
-            return Outcome::Refused { keys: refused };
+            return Outcome::Refused {
+                keys: refused.into_iter().map(str::to_string).collect(),
+            };
         }
         let next = match StreamLimits::from_lookup(&lookup) {
             Ok(next) => next,

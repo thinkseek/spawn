@@ -42,6 +42,13 @@ pub enum StoreError {
     /// store waits for it instead of ending ([`UNREACHABLE`]).
     #[error("{UNREACHABLE}: {0}")]
     Unreachable(String),
+    /// A write of a `spawn loop` that no longer leads its scope: another
+    /// loop took the leader lock and moved the scope's fencing epoch past
+    /// the one this connection carries, so the database refused the
+    /// statement and wrote nothing ([`FENCED`]). The loop stops acting and
+    /// stands by; the write is the new leader's to make.
+    #[error("{FENCED}: {0}")]
+    Fenced(String),
 }
 
 impl StoreError {
@@ -55,6 +62,7 @@ impl StoreError {
             Self::Corrupt(message) => Self::Corrupt(format!("{what}: {message}")),
             Self::Backend(message) => Self::Backend(format!("{what}: {message}")),
             Self::Unreachable(message) => Self::Unreachable(format!("{what}: {message}")),
+            Self::Fenced(message) => Self::Fenced(format!("{what}: {message}")),
             lost @ Self::LeaseLost { .. } => lost,
         }
     }
@@ -77,6 +85,17 @@ pub fn is_unreachable(error: &str) -> bool {
 /// batch to a database a network away, so a batch is large; a reader that is
 /// caught up reads the few records since its last batch whatever this is.
 pub const READ_BATCH: usize = 5_000;
+
+/// The prefix of every [`StoreError::Fenced`]: what a caller holding only
+/// the error's text reads to tell "this loop no longer leads" from any
+/// other failure (`is_fenced`).
+pub const FENCED: &str = "leadership lost";
+
+/// Whether an error's text is a [`StoreError::Fenced`]: a newer leader's
+/// epoch refused the write, so the loop that made it must stop acting.
+pub fn is_fenced(error: &str) -> bool {
+    error.contains(FENCED)
+}
 
 /// Append-only event log with per-session and global order.
 pub trait EventLog: Send + Sync {

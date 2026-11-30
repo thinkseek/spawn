@@ -205,12 +205,18 @@
 # exits 0. The deploy waits at most SPAWN_DEPLOY_DRAIN_SECS (default 3600,
 # a whole number from 1 to 86400, refused before anything else otherwise),
 # then stops the unit at once either way: it restarts an integrator that
-# exited after RestartSec (10 s), and a stop in that wait cancels it. A
+# exited after RestartSec (10 s), and a stop in that wait cancels it. That
+# stop never drains again: spawn-integrate.service makes a SIGTERM a drain
+# request (SPAWN_INTEGRATE_TERM=drain), so the deploy sends SIGKILL to the
+# integrator's main process first, and the drain's bound is the deploy's
+# whole wait, whatever the binary and its gate mode (stop_unit_now). A
 # drain past the bound stops the gates still running, as a stop always did,
 # and is said, not a failure; a binary that cannot drain, or a drain that
-# fails, gets the plain stop, and the deploy says what it costs. Hold the
-# missions repo first (deploy/hold.sh, as for the owner gate): a Spawn task
-# landing during the drain moves main, and the deploy then stops (step 6).
+# fails, gets the plain stop, and the deploy says what it costs. Landings
+# are held first (hold_landings: the owner's hold, under the integrator's
+# landing lock, released on every exit path; deploy/hold.sh's, when
+# active, is kept), so no Spawn task lands during the drain; one that does
+# all the same moves main, and the deploy then stops (step 6).
 # Every other source's gates drain too; while draining, no new gate starts
 # anywhere, so the bound is also how long the fleet's queue waits.
 # The integrator bounds its drain itself (SPAWN_INTEGRATE_DRAIN_SECS, read
@@ -219,11 +225,12 @@
 # deploy's (or is no bound the integrator accepts), a drain that ends proves
 # nothing about the gates: the deploy warns before it waits and does not say
 # every gate recorded its verdict. A deploy that finds a pending deploy
-# (step 2) does not drain for it: landings go on during a drain, and one on
-# the pending deploy's head would move main past it (complete_pending then
-# stops: "main is elsewhere"), so that stop is the plain one, at once, and
-# the deploy says what it costs. A deploy killed outright leaves the
-# integrator stopped, so there is rarely a gate to lose there.
+# (step 2) does not drain for it: it holds landings, then stops the
+# integrator at once (SIGKILL to its main process, never a drain: a gate
+# landing on the pending deploy's head would move main past it, and
+# complete_pending would then stop: "main is elsewhere"), and says what it
+# costs. A deploy killed outright leaves the integrator stopped, so there
+# is rarely a gate to lose there.
 #
 # The mirror. With SPAWN_DEPLOY_MIRROR set (a URL, or a remote of the
 # missions repo; in the environment or in $live/spawn.env, the environment's
@@ -1859,10 +1866,41 @@ drain_supported() {
   LC_ALL=C grep -aqE 'usage: spawn integrate [][a-z<> |-]*--drain' "$live/bin/spawn" 2>/dev/null
 }
 
+# hold_landings: no task lands on the missions repo while the integrator
+# drains or stops, nor until this deploy ends (header, "Draining"): the
+# owner's hold (`spawn mission hold`, recorded under the integrator's
+# landing lock, so a landing whose push began records its outcome first),
+# unless one is active already (deploy/hold.sh's). release_hold ends it on
+# every exit path. Run before `stopped=1`: a hold that cannot be taken
+# stops the deploy with the integrator untouched.
+hold_landings() {
+  local holds held
+  holds=$(set -a && . "$live/spawn.env" && set +a && "$live/bin/spawn" mission list 2>/dev/null) || holds=""
+  [ -z "$(printf '%s' "$holds" | jq -r --arg s "$missions" '[.holds[]? | select(.source == $s)] | first | .hold // empty' 2>/dev/null)" ] ||
+    return 0
+  held=$(set -a && . "$live/spawn.env" && set +a &&
+    "$live/bin/spawn" mission hold --source "$missions" --reason "deploy: no landing while the integrator drains and stops") ||
+    die "could not hold landings on $missions before stopping the integrator (above); the integrator was not touched"
+  say "held landings on $missions until the deploy ends (hold $(printf '%s' "$held" | jq -r '.hold // "?"' 2>/dev/null))"
+}
+
+# stop_unit_now: stop spawn-integrate without a drain, whatever its binary
+# and its gate mode: SIGKILL to its main process first (a SIGTERM may be a
+# drain request, SPAWN_INTEGRATE_TERM=drain, which would hold the stop for
+# up to the unit's TimeoutStopSec), then the stop, which ends what is left
+# in its cgroup. Gates in units of their own are outside it and keep
+# running.
+stop_unit_now() {
+  systemctl --user kill --kill-whom=main --signal=SIGKILL spawn-integrate 2>/dev/null || true
+  systemctl --user stop spawn-integrate
+}
+
 # stop_integrator [now]: stop the unit at once when its binary runs gates in
 # units of their own (they keep running, and the next integrator adopts
 # them); else drain it when its binary can (header, "Draining"), then stop
-# it; `now`: no drain, whatever the binary can. Its status is the stop's.
+# it at once: the drain's bound (SPAWN_DEPLOY_DRAIN_SECS) is the deploy's
+# whole wait. `now`: no drain, whatever the binary can. Its status is the
+# stop's. Landings are held first (hold_landings).
 stop_integrator() {
   local code=0 own=${SPAWN_INTEGRATE_DRAIN_SECS:-7200} short=""
   if ! systemctl --user is-active --quiet spawn-integrate; then
@@ -1896,7 +1934,7 @@ stop_integrator() {
   else
     say "the installed binary cannot drain (no \`spawn integrate --drain\`): stopping the integrator; its running gates are lost"
   fi
-  systemctl --user stop spawn-integrate
+  stop_unit_now
 }
 
 # complete_pending: finish a deploy that pushed main but did not record
@@ -2045,6 +2083,7 @@ install_build() {
 
 if [ -f "$pending" ]; then
   say "a deploy is pending ($(cat "$pending")); completing it"
+  hold_landings
   stopped=1 completing_at_start=1
   stop_integrator now
   complete_pending
@@ -2154,6 +2193,8 @@ cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
 rm -rf "$live/web.staged"
 cp -r "$export_dir/web-dist" "$live/web.staged"
 
+# No landing from here to the deploy's end (released on exit).
+hold_landings
 # From here on, a failure must not leave the integrator stopped (on_exit).
 stopped=1
 stop_integrator

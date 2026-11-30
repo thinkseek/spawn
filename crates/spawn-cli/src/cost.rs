@@ -29,6 +29,23 @@ use spawn_postgres::PostgresStore;
 pub(crate) mod archive;
 pub(crate) mod sessions;
 
+/// Wait `wait` on a collector's thread, or less once `stop` is set (the
+/// loop gave up its lead: commands/loops/term.rs): true when it was. The
+/// flag is read each second, so a stopped collector ends within one.
+pub(crate) fn rest(stop: &std::sync::atomic::AtomicBool, wait: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(std::time::Duration::from_secs(1)));
+    }
+}
+
 use crate::config::env_value;
 
 /// The setting's name.

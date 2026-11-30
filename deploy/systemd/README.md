@@ -44,29 +44,59 @@ still queued in its memory are made; `TimeoutStopSec` leaves room for that.
 A loop killed outright loses none either: the next one publishes again the
 branch of every agent with an open task.
 
-One loop leads a database. Each pass first takes a PostgreSQL advisory lock
-on the loop's own store session (namespace `1399957339`, one key per
-schema); a second loop (a restart's successor started early, a stray
-`spawn loop`, another host) finds it held and stands by: it builds no
-Bridge, runs no step and appends nothing, asks again each interval, and
-counts none of it toward the loop's failure limit. The leader's exit (or a
-SIGKILL at `TimeoutStopSec`) closes its sessions, releasing the leader lock
-and the Bridge's worker lock, and the standby leads from its next pass.
-`systemctl --user status spawn-loop` shows the role in `STATUS=`.
+One loop leads each scope: the schema the event log (`spawn_events`)
+resolves in through the database URL's search path, and the loop's Bridge
+shard (`SPAWN_BRIDGE_SHARD`; unsharded is `0/1`). Each pass first takes the
+scope's PostgreSQL advisory lock on the loop's own store session (namespace
+`1399957339`, one key per scope); a second loop of the same scope (a
+restart's successor started early, a stray `spawn loop`, another host)
+finds it held and stands by: it builds no Bridge, starts no collector, runs
+no step and appends nothing, asks again each interval, and counts none of
+it toward the loop's failure limit. Loops of different shards lead side by
+side. A session where the event log resolves in no schema stops the loop at
+once, naming it.
 
-`systemctl --user reload spawn-loop` (SIGHUP) rereads `spawn.env`
-(`SPAWN_RELOAD_FILE`) at the top of the next pass, where nothing is under
-way, in the same grammar and all-or-nothing rule as the fronts below. It
-changes the stall bounds (`SPAWN_STALL_*_SECS`), the free-space alert
-(`SPAWN_ALERT_DISK_LOW_GB`, `SPAWN_ALERT_DISK_OK_GB`, refused when the
-margin is under the threshold) and the model relay engines launch behind
-from then on (`SPAWN_MODEL_RELAY`, `SPAWN_CHEAP_MODEL`, `SPAWN_SMALL_MODEL`,
+Taking the lock moves the scope's fencing epoch (`spawn_loop_fences`) in
+the same statement. The loop then builds its runtime (the Bridge, the
+Observer, the transcript and sessions cost counts, the capability probe),
+and every connection it opens carries `<scope>@<epoch>`; every write on
+such a connection is checked against the scope's epoch inside the
+statement. A loop whose lock session died while its other connections
+lived (a lost connection, an administrator's kill) therefore writes nothing
+once a successor has led: its writes are refused (`leadership lost`), and it
+gives its runtime up and stands by. A pass that fails for any other reason
+keeps the lead, the lock session and the Bridge. Giving the lead up drops
+the runtime first (pushes made, the worker lock released, the collectors
+stopped) while the lock is still held, then the session. The leader's exit
+(or a SIGKILL at `TimeoutStopSec`) closes its sessions, releasing the
+leader lock and the Bridge's worker lock, and the standby leads from its
+next pass. `systemctl --user status spawn-loop` shows the role in
+`STATUS=`, after a reload's line too. A loop from before the leader lock
+takes no lock and carries no epoch: never run one beside a current one
+(docs/upgrading.md).
+
+`systemctl --user reload spawn-loop` reads `spawn.env`
+(`SPAWN_RELOAD_FILE`) again at the top of the next pass, where nothing is
+under way, a standby's pass too, in the same grammar and all-or-nothing
+rule as the fronts below. `ExecReload=` signals the loop only when its
+`SPAWN_RELOAD_READY_FILE` (`%t/spawn-loop.reload-ready`) names the main
+pid, which the loop writes once its SIGHUP handler is installed: a reload
+asked while the loop starts, or of a binary from before reloads (a
+rollback's), fails with `not reload-ready` and signals nothing. It changes
+the stall bounds (`SPAWN_STALL_*_SECS`: the dispatcher runs at that pass),
+the free-space alert (`SPAWN_ALERT_DISK_LOW_GB`, `SPAWN_ALERT_DISK_OK_GB`,
+refused when the margin is under the threshold: the host is read again at
+that pass) and the model relay engines launch behind from then on
+(`SPAWN_MODEL_RELAY`, `SPAWN_CHEAP_MODEL`, `SPAWN_SMALL_MODEL`,
 `SPAWN_DEFAULT_MODEL`, `SPAWN_SONNET_MODEL`, `SPAWN_OPUS_MODEL`,
-`SPAWN_SUBAGENT_MODEL`; a running engine keeps its own). Changing the
-database URL, the worker or shard, the Herdr session or shards, the
-workspace root, backend or repository, the engines or the credentials
-directory refuses the whole reload; a restart applies those. Set reloadable
-values in `spawn.env`: its values win over the unit's `Environment=` lines.
+`SPAWN_SUBAGENT_MODEL`; a running engine keeps its own, a start waiting for
+its mount takes the new one). A changed relay must be an http(s) URL naming
+a host, and is checked as at start (`SPAWN_MODEL_PREFLIGHT`: `strict`
+refuses one that does not answer); a malformed or refused one fails the
+reload and the old relay stays. A runtime built later uses and checks the
+reloaded relay. Changing any other setting of the file refuses the whole
+reload, naming it; a restart applies it. Set reloadable values in
+`spawn.env`: its values win over the unit's `Environment=` lines.
 
 `spawn-integrate` drains on a stop or restart: `KillMode=mixed` sends SIGTERM
 to the integrator alone, and `SPAWN_INTEGRATE_TERM=drain` makes it ask its
@@ -76,7 +106,15 @@ verdicts, and exits 0 within `SPAWN_INTEGRATE_DRAIN_SECS` (7200 s by
 default); `TimeoutStopSec=7260` leaves that bound a minute. Raising the
 bound above 7200 s needs a drop-in raising `TimeoutStopSec` too. With gates
 in units of their own (the usual case under a user manager) TERM still ends
-the integrator at once, and the next one adopts them.
+the integrator at once, and the next one adopts them. `deploy/deploy.sh`
+never waits on that stop: it holds landings first (`spawn mission hold`,
+under the integrator's landing lock), runs its own drain within
+`SPAWN_DEPLOY_DRAIN_SECS`, then sends SIGKILL to the integrator's main
+process before `systemctl --user stop`, so the drain's bound is its whole
+wait; completing a pending deploy stops it the same way, without a drain.
+A plain `systemctl --user restart spawn-integrate` (self-upgrade.sh's,
+after its own `--drain`) still drains whatever the integrator runs then,
+for up to `TimeoutStopSec`.
 
 Install: copy to `~/.config/systemd/user/`, then
 `systemctl --user daemon-reload && systemctl --user enable --now spawn-loop spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path spawn-model-relay`.

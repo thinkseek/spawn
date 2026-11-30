@@ -635,15 +635,20 @@ pub(crate) fn current_engines() -> Engines {
     engines
 }
 
-/// Probe at once and then hourly, on a thread of its own, for as long as
-/// the process lives (`spawn loop`): no pass waits on an engine's program.
-pub(crate) fn start() {
+/// Probe at once and then hourly, on a thread of its own, while `spawn
+/// loop` leads (commands/loops/term.rs): no pass waits on an engine's
+/// program, and `stop` set (the lead given up) ends it within a second of
+/// its wait.
+pub(crate) fn start(stop: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let stop = std::sync::Arc::clone(stop);
     let started = std::thread::Builder::new()
         .name("spawn-capabilities".to_string())
-        .spawn(|| {
-            loop {
+        .spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 keep(&probe_now());
-                std::thread::sleep(PROBE_AGE);
+                if crate::cost::rest(&stop, PROBE_AGE) {
+                    return;
+                }
             }
         });
     if let Err(error) = started {

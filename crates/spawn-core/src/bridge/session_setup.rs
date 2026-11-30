@@ -12,6 +12,25 @@ use crate::event::{EndCause, EventKind, Fork, LaunchSummary, ModelProfile, Sourc
 use crate::id::{BranchName, SessionId, WorkspaceId};
 use crate::port::{Branch, StoreError};
 
+/// What an engine on `model` launches with behind `relay` (none: Claude
+/// Code's own settings) and with `config_dir`: the relay, the directory,
+/// and the summary for the record.
+pub(super) fn launch_settings(
+    relay: Option<&ModelRelay>,
+    model: ModelProfile,
+    config_dir: Option<String>,
+) -> (Option<ModelRelay>, Option<String>, LaunchSummary) {
+    let summary = LaunchSummary {
+        relay_url: relay.and_then(|relay| LaunchSummary::relay_origin(&relay.url)),
+        model: relay
+            .and_then(|relay| relay.main_model(model))
+            .map(str::to_string),
+        small_model: relay.map(|relay| relay.small_model.clone()),
+        config_dir: config_dir.clone(),
+    };
+    (relay.cloned(), config_dir, summary)
+}
+
 impl Bridge {
     /// What an engine on `model` launches with: the relay it goes through
     /// and its configuration directory, which its driver makes its settings
@@ -30,17 +49,8 @@ impl Bridge {
         let relay = self.config.model_relay.as_ref();
         let reachable = relay.filter(|relay| relay.reachable());
         let config_dir = self.claude_config_dir(&claimed.session_id);
-        let settings = |relay: Option<&ModelRelay>| {
-            let summary = LaunchSummary {
-                relay_url: relay.and_then(|relay| LaunchSummary::relay_origin(&relay.url)),
-                model: relay
-                    .and_then(|relay| relay.main_model(model))
-                    .map(str::to_string),
-                small_model: relay.map(|relay| relay.small_model.clone()),
-                config_dir: config_dir.clone(),
-            };
-            (relay.cloned(), config_dir.clone(), summary)
-        };
+        let settings =
+            |relay: Option<&ModelRelay>| launch_settings(relay, model, config_dir.clone());
         match (model, relay, reachable) {
             (_, _, Some(relay)) => Ok(settings(Some(relay))),
             (ModelProfile::Default, Some(relay), None) => {

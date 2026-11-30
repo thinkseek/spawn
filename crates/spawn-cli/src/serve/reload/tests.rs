@@ -41,7 +41,7 @@ fn a_reload_that_changes_a_setting_taken_at_start_is_refused_and_swaps_nothing()
     assert_eq!(
         outcome,
         Outcome::Refused {
-            keys: vec!["SPAWN_DATABASE_URL"]
+            keys: vec!["SPAWN_DATABASE_URL".to_string()]
         }
     );
     let line = outcome.line();
@@ -247,7 +247,9 @@ fn a_reload_that_changes_a_startup_only_path_is_refused() {
         let (mut reloader, _streams, dir) = reloader_over(&format!("{key}=/elsewhere\n"));
         assert_eq!(
             reloader.reload(&environment),
-            Outcome::Refused { keys: vec![key] },
+            Outcome::Refused {
+                keys: vec![key.to_string()]
+            },
             "{key} is taken once, at start"
         );
         std::fs::remove_dir_all(dir).ok();

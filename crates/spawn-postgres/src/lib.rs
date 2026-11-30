@@ -263,6 +263,7 @@ mod gateway;
 pub mod gc;
 mod grading;
 mod host;
+mod loop_fence;
 mod missions;
 mod nodes;
 mod passfile;
@@ -308,6 +309,7 @@ pub use host::{
     DatabaseIdentity, HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults,
     test_database_size_with_passfile, test_schemas_with_passfile,
 };
+pub use loop_fence::{Lead, LoopFence, LoopScope};
 pub use missions::{ActivityEvent, ControlRecordStream, LandingHold, PushRequest};
 pub use nodes::StoreConnector;
 pub use passfile::resolve_passfile_path;
@@ -373,6 +375,11 @@ pub(crate) fn passfile_store_error(error: &passfile::PassfileConfigError) -> Sto
 /// Conversion of a driver error.
 fn backend(error: &postgres::Error) -> StoreError {
     if let Some(db) = error.as_db_error() {
+        // A loop's write under an epoch a newer leader moved past
+        // (`spawn_loop_fence_check`, [`loop_fence`]): refused, typed.
+        if db.code().code() == loop_fence::FENCED_SQLSTATE {
+            return StoreError::Fenced(db.message().to_string());
+        }
         return match db.code() {
             // Not allowed, or a second active execution of one session. The
             // SQLSTATE is embedded in the message so callers that must
@@ -575,6 +582,10 @@ pub struct PostgresStore {
     /// The schema a test store moved into ([`Self::connect_in_schema_with_options`]),
     /// for a connection of its own made elsewhere (nodes.rs `StoreConnector`).
     schema: SchemaScope,
+    /// The loop leader's term this session's writes are checked against
+    /// ([`PostgresStore::fenced`]); a connection made from this store
+    /// carries it too. None for every store but a leading loop's.
+    fence: Option<LoopFence>,
 }
 
 impl std::fmt::Debug for PostgresStore {
@@ -620,6 +631,7 @@ impl PostgresStore {
             options: Box::new(options.clone()),
             statements: Mutex::new(Statements::default()),
             schema: SchemaScope::Default,
+            fence: None,
         })
     }
 
@@ -777,7 +789,10 @@ impl PostgresStore {
                 .map_err(|error| backend(&error))?;
         }
         store.schema = resolved_scope;
-        Ok(store)
+        match self.fence.clone() {
+            Some(fence) => store.fenced(fence),
+            None => Ok(store),
+        }
     }
 
     /// Install or refresh the schema, and set the logins' passwords.

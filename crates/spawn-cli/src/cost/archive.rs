@@ -36,6 +36,8 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use spawn_core::event::EventKind;
@@ -53,18 +55,22 @@ const MOST_WAIT: Duration = Duration::from_mins(5);
 
 /// Count the archive under `root` beside the loop's passes: on its own
 /// thread and its own connection, tried again (with a doubling wait) until
-/// the database answers, once per start of the loop.
-pub(crate) fn start(root: Option<&Path>, prices: &Prices) {
+/// the database answers, once per lead of the loop (commands/loops/term.rs).
+/// `stop` set (the lead given up) ends it at its next try or wait; a write
+/// it makes after a newer loop led is refused by the fence its connection
+/// carries.
+pub(crate) fn start(root: Option<&Path>, prices: &Prices, stop: &Arc<AtomicBool>) {
     let Some(root) = root else {
         return;
     };
     let archive = root.join(spawn_host::TRANSCRIPT_DIRECTORY);
     let prices = prices.clone();
+    let stop = Arc::clone(stop);
     let spawned = std::thread::Builder::new()
         .name("cost-archive".to_string())
         .spawn(move || {
             let mut wait = Duration::from_secs(5);
-            loop {
+            while !stop.load(Ordering::SeqCst) {
                 match crate::config::open_store() {
                     Ok(store) => {
                         for line in count(&store, &archive, &prices) {
@@ -77,7 +83,9 @@ pub(crate) fn start(root: Option<&Path>, prices: &Prices) {
                             "spawn loop: cost archive: {error}; trying again in {} s",
                             wait.as_secs()
                         );
-                        std::thread::sleep(wait);
+                        if super::rest(&stop, wait) {
+                            return;
+                        }
                         wait = (wait * 2).min(MOST_WAIT);
                     }
                 }

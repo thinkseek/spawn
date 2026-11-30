@@ -382,8 +382,13 @@ impl Monitor {
     }
 
     /// The free-space thresholds a SIGHUP reload of `spawn loop` set
-    /// (commands/loops/reload.rs): the next reading compares with them.
+    /// (commands/loops/reload.rs). A change makes the next check read the
+    /// host at once ([`Monitor::due_ms`] is now), rather than at the reading
+    /// it had planned under the old thresholds.
     pub(crate) fn set_disk_thresholds(&mut self, low_gb: u64, ok_gb: u64) {
+        if (low_gb, ok_gb) != self.disk_thresholds() {
+            self.next_reading_ms = 0;
+        }
         self.settings.disk_low_gb = low_gb;
         self.settings.disk_ok_gb = ok_gb;
     }
