@@ -986,6 +986,9 @@ export interface PollOptions<T = unknown> {
   live?: readonly LiveTopic[];
   /** Optional synchronous hydrate reader for instant initial & tab-switch paint. */
   initial?: () => T | null;
+  /** A value whose change reads again at once (shared, not fresh): a read
+   * made of other boards' answers (`/api/actions`) follows those boards. */
+  refreshOn?: unknown;
 }
 
 /** Poll a read endpoint every `intervalMs`, starting immediately. While
@@ -1011,6 +1014,8 @@ export function usePoll<T>(
   const lastCheckedAtRef = useRef<number | null>(checkedAt);
   const checked = options.checked === true;
   const liveTopics = (options.live ?? []).join(",");
+  // Read again now, set by the polling effect: `refreshOn` changed.
+  const refreshRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -1033,6 +1038,7 @@ export function usePoll<T>(
     let lastAt = 0;
     let liveTimer: number | undefined;
     let stale = false;
+    let refresh = false;
     const tick = async (force = false, fresh = false) => {
       if (pageHidden(document)) return;
       if (inFlight) {
@@ -1094,8 +1100,15 @@ export function usePoll<T>(
         if (stale && !cancelled) {
           stale = false;
           onLive();
+        } else if (refresh && !cancelled) {
+          refresh = false;
+          void tick(true);
         }
       }
+    };
+    refreshRef.current = () => {
+      if (inFlight) refresh = true;
+      else void tick(true);
     };
     const onVisibility = () => {
       if (!pageHidden(document)) void tick(true);
@@ -1122,6 +1135,7 @@ export function usePoll<T>(
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
+      refreshRef.current = null;
       controller?.abort();
       window.clearInterval(timer);
       window.clearTimeout(liveTimer);
@@ -1129,6 +1143,15 @@ export function usePoll<T>(
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [key, intervalMs, checked, liveTopics]);
+
+  // The first value is the first read's; each later one reads again.
+  const refreshOn = options.refreshOn;
+  const refreshSeen = useRef(refreshOn);
+  useEffect(() => {
+    if (refreshSeen.current === refreshOn) return;
+    refreshSeen.current = refreshOn;
+    refreshRef.current?.();
+  }, [refreshOn]);
 
   return { data, error, checkedAt };
 }

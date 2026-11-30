@@ -2,9 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import type { Alert } from "../src/api.ts";
 import type { Attention } from "../src/attention.ts";
-import type { FleetAgent, FleetHealth } from "../src/fleet.ts";
+import type { FleetAgent } from "../src/fleet.ts";
 import {
   currentToolText,
   agentMatches,
@@ -13,14 +12,9 @@ import {
   agentNames,
   agentSearchFields,
   agentsNow,
-  alertMoot,
-  alertStale,
-  alertRowWords,
-  alertTitle,
   doingWords,
   latestNotes,
   allNotes,
-  liveAlerts,
   missionsToday,
   noWorkText,
   quietText,
@@ -28,11 +22,6 @@ import {
   taskLabelText,
   earlierConflictCount,
   missionProgressSummary,
-  needsSummary,
-  needsYou,
-  judgeCommand,
-  openAlertsLine,
-  oneLine,
 } from "../src/home.ts";
 import { normalizeMissions, type Mission, type Missions, type MissionTask } from "../src/missions.ts";
 import { fleetContext, heldTask } from "../src/ordering.ts";
@@ -40,7 +29,6 @@ import { fleetContext, heldTask } from "../src/ordering.ts";
 const NOW = 1_794_224_000_000;
 const MIN = 60_000;
 const HOUR = 60 * MIN;
-const GIB = 1024 ** 3;
 
 function agent(session: string, fields: Partial<FleetAgent> = {}): FleetAgent {
   return {
@@ -133,23 +121,6 @@ function missions(list: Mission[], holds: Missions["holds"] = []): Missions {
   return { missions: list, residents: [], holds };
 }
 
-function alert(key: string, kind: string, subject: string, fields: Partial<Alert> = {}): Alert {
-  return {
-    key,
-    kind,
-    subject,
-    state: "open",
-    fired_event_id: 1,
-    fired_at_ms: NOW - HOUR,
-    evidence: {},
-    cleared_event_id: null,
-    cleared_at_ms: null,
-    cleared_evidence: null,
-    text: `${subject}: ${kind}`,
-    ...fields,
-  };
-}
-
 function attention(fields: Partial<Attention> = {}): Attention {
   return {
     generated_at_ms: NOW,
@@ -162,222 +133,6 @@ function attention(fields: Partial<Attention> = {}): Attention {
     ...fields,
   } as Attention;
 }
-
-const HEALTHY = {
-  disk: [{ label: "workspace", path: "/w", free_bytes: 150 * GIB, warn_bytes: 20 * GIB, floor_bytes: 2 * GIB }],
-  memory: { available_bytes: 10 * GIB, total_bytes: 17 * GIB, warn_bytes: 4 * GIB },
-} as unknown as FleetHealth;
-
-const base = {
-  attention: attention(),
-  missions: missions([]),
-  alerts: [] as Alert[],
-  agents: [] as FleetAgent[],
-  health: HEALTHY,
-  missingAlwaysOn: 0,
-  now: NOW,
-};
-
-test("a stuck alert about a session that has ended is moot; a live one or an unknown one is not", () => {
-  const agents = [agent("session_a", { live: false }), agent("session_b")];
-  assert.equal(alertMoot(alert("k1", "agent_stuck", "session_a"), agents), true);
-  assert.equal(alertMoot(alert("k2", "agent_stuck", "session_b"), agents), false);
-  assert.equal(alertMoot(alert("k3", "agent_stuck", "session_gone"), agents), false, "not guessed");
-  assert.equal(alertMoot(alert("k4", "agent_stuck", "session_a"), null), false, "no fleet yet");
-  assert.equal(alertMoot(alert("k5", "judge_down", "session_a"), agents), false, "only agent_stuck");
-  const open = liveAlerts(
-    [alert("k1", "agent_stuck", "session_a"), alert("k2", "agent_stuck", "session_b"), alert("k6", "x", "y", { state: "cleared" })],
-    agents,
-  );
-  assert.deepEqual(open.map((entry) => entry.key), ["k2"]);
-});
-
-test("nothing needs you on a quiet day", () => {
-  assert.deepEqual(needsYou(base), []);
-});
-
-test("a halted mission is one item to act on, with its resume command, and its halt alert is not said twice", () => {
-  const items = needsYou({
-    ...base,
-    missions: missions([mission(6, "Supply PA", [], { halted: "3 gate rejections in a row" })]),
-    alerts: [alert("mission_halted:9", "mission_halted", "mission #6")],
-  });
-  assert.equal(items.length, 1);
-  assert.equal(items[0].tone, "act");
-  assert.equal(items[0].command, "spawn mission resume --id 6");
-  assert.match(items[0].title, /#6 Supply PA is halted/);
-});
-
-test("a halted mission's item reads its reason from halted and its resume, time and gone scenarios from halt", () => {
-  // As /api/missions writes it: `halt.reason` is the same column as `halted`.
-  const read = normalizeMissions({
-    missions: [
-      {
-        id: 6,
-        text: "Supply PA",
-        state: "active",
-        halted: "scenario floor: 2 scenarios gone",
-        halt: { event: 991, reason: "scenario floor: 2 scenarios gone", at_ms: NOW - 2 * HOUR, gone: ["010.sh", "011.sh"] },
-        tasks: [],
-      },
-      // An old halt with no event to resume: still one item, with its command.
-      { id: 7, text: "Old", state: "active", halted: "3 rejections", halt: { event: null, reason: "3 rejections" }, tasks: [] },
-    ],
-  });
-  assert.equal(read.missions.find((m) => m.id === 6)?.halt?.event, 991);
-  assert.equal(read.missions.find((m) => m.id === 7)?.halt, null);
-  const items = needsYou({ ...base, missions: read });
-  const six = items.find((item) => item.key === "halted:6");
-  assert.deepEqual(six?.resume, { mission: 6, halt: 991 });
-  assert.equal(six?.since_ms, NOW - 2 * HOUR);
-  assert.match(six?.detail ?? "", /^scenario floor: 2 scenarios gone/);
-  assert.match(six?.detail ?? "", /010\.sh, 011\.sh/);
-  const seven = items.find((item) => item.key === "halted:7");
-  assert.equal(seven?.resume, null);
-  assert.equal(seven?.detail, "3 rejections");
-  assert.equal(seven?.command, "spawn mission resume --id 7");
-});
-
-test("a held source asks for the owner when it expires soon or a task waits on it, with the release command", () => {
-  const hold = (expires: number | null, waiting: number[]) => ({
-    source: "/src/supply.git",
-    hold: 7,
-    main: null,
-    by: "human",
-    reason: null,
-    held_at_ms: NOW - HOUR,
-    expires_ms: expires,
-    waiting,
-  });
-  const far = needsYou({ ...base, missions: missions([], [hold(NOW + 2 * HOUR, [])]) });
-  assert.deepEqual(far, [], "far from expiry, nothing waiting");
-  const soon = needsYou({ ...base, missions: missions([], [hold(NOW + 10 * MIN, [])]) });
-  assert.equal(soon.length, 1);
-  assert.equal(soon[0].command, "spawn mission release --source /src/supply.git");
-  assert.match(soon[0].title, /expires in 10 min/);
-  const waiting = needsYou({ ...base, missions: missions([], [hold(NOW + 2 * HOUR, [221])]) });
-  assert.match(waiting[0].detail ?? "", /1 task waiting/);
-});
-
-test("actions come before what is only worth knowing; told escalations and a short disk are to know", () => {
-  const item = (session: string, why: string, told: boolean, since: number) => ({
-    session_id: session,
-    agent_id: session.replace("session_", "agent_"),
-    why,
-    line: `${why} line`,
-    tag: `${session} 1`,
-    since_ms: since,
-    told,
-    told_at_ms: told ? since : null,
-    label: null,
-    task_title: null,
-    mission_name: null,
-  });
-  const items = needsYou({
-    ...base,
-    attention: attention({
-      pending: [item("session_w1", "attention", false, NOW - 5 * MIN)],
-      told: [item("session_w2", "stalled", true, NOW - 50 * MIN)],
-    }),
-    health: {
-      ...HEALTHY,
-      disk: [{ label: "tmpdir", path: "/t", free_bytes: 5 * GIB, warn_bytes: 20 * GIB, floor_bytes: 2 * GIB }],
-    } as unknown as FleetHealth,
-  });
-  assert.deepEqual(
-    items.map((entry) => [entry.tone, entry.title]),
-    [
-      ["act", "Attention"],
-      ["know", "Stalled"],
-      ["know", "Disk tmpdir: 5.0 GiB free"],
-    ],
-  );
-  assert.equal(items[0].session, "session_w1", "an agent's escalation opens it");
-});
-
-test("an alert about a live session names the agent and opens it; a moot one is absent", () => {
-  const agents = [agent("session_supervisor", { role: "supervisor" }), agent("session_old", { live: false })];
-  const context = fleetContext(missions([]));
-  const items = needsYou({
-    ...base,
-    agents,
-    alerts: [alert("s1", "agent_stuck", "session_supervisor"), alert("s2", "agent_stuck", "session_old")],
-    nameOf: (session) => {
-      const found = agents.find((entry) => entry.session_id === session);
-      return found ? agentName(found, context) : null;
-    },
-  });
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, "An agent looks stuck · supervisor");
-  assert.equal(items[0].session, "session_supervisor");
-});
-
-test("a mission_idle item says how long the mission has been without work as of now, from its since_ms (objective 071)", () => {
-  const since = NOW - 31 * HOUR;
-  const fired = (how: string) =>
-    `mission #6 has had no task in work for ${how} since its last task ended: its objective backlog has nothing open to assign`;
-  const idle = alert("mission_idle:6:40", "mission_idle", "mission #6", {
-    fired_at_ms: since + 15 * MIN,
-    evidence: { mission: 6, since_ms: since, event_id: 40, idle_ms: 15 * MIN, reading_ms: since + 15 * MIN },
-    text: fired("15 min"),
-  });
-  const detail = (now: number, list: Alert[] = [idle]) =>
-    needsYou({ ...base, now, alerts: list }).find((item) => item.key === "alert:mission_idle:6:40")?.detail;
-  assert.equal(detail(NOW), fired("31 h"));
-  assert.equal(detail(since + 72 * HOUR), fired("3 d"));
-  assert.equal(detail(since + 25 * MIN), fired("25 min"));
-  assert.equal(detail(since + 21 * HOUR + 25 * MIN), fired("21 h"));
-});
-
-test("an alert without a numeric since_ms keeps its text, and other alerts are as today (objective 071)", () => {
-  const text = "mission #6 has had no task in work for 15 min since its last task ended: its objective backlog has nothing open to assign";
-  for (const since_ms of [null, "1000", undefined]) {
-    const idle = alert("mission_idle:6:40", "mission_idle", "mission #6", { evidence: { mission: 6, since_ms }, text });
-    assert.equal(needsYou({ ...base, alerts: [idle] })[0].detail, text);
-  }
-  const bare = alert("mission_idle:6:41", "mission_idle", "mission #6", { evidence: null, text });
-  assert.equal(needsYou({ ...base, alerts: [bare] })[0].detail, text);
-  const other = alert("disk:/", "disk_low", "/", { evidence: { since_ms: NOW - 31 * HOUR }, text: "disk is low" });
-  assert.equal(needsYou({ ...base, alerts: [other] })[0].detail, "disk is low");
-});
-
-test("openAlertsLine: none is null; one mission_idle alert counts on as of now (objective 080)", () => {
-  assert.equal(openAlertsLine([], NOW), null);
-  const since = NOW - 31 * HOUR;
-  const words = (how: string) =>
-    `mission #6 has had no task in work for ${how} since its last task ended: its objective backlog has nothing open to assign`;
-  const idle = alert("mission_idle:6:40", "mission_idle", "mission #6", {
-    fired_at_ms: since + 15 * MIN,
-    evidence: { mission: 6, since_ms: since, event_id: 40, idle_ms: 15 * MIN, reading_ms: since + 15 * MIN },
-    text: words("15 min"),
-  });
-  assert.deepEqual(openAlertsLine([idle], NOW), { count: 1, text: words("31 h"), fired_at_ms: since + 15 * MIN });
-  assert.deepEqual(openAlertsLine([idle], since + 72 * HOUR), { count: 1, text: words("3 d"), fired_at_ms: since + 15 * MIN });
-});
-
-test("openAlertsLine: of two kinds, the newest speaks, in its own words or the mission's as of now (objective 080)", () => {
-  const since = NOW - 31 * HOUR;
-  const words = (how: string) =>
-    `mission #6 has had no task in work for ${how} since its last task ended: its objective backlog has nothing open to assign`;
-  const idle = alert("mission_idle:6:40", "mission_idle", "mission #6", {
-    fired_at_ms: since + 15 * MIN,
-    evidence: { mission: 6, since_ms: since },
-    text: words("15 min"),
-  });
-  const newer = alert("disk:/", "disk_low", "/", { fired_at_ms: since + 16 * MIN, evidence: { since_ms: since }, text: "disk is low" });
-  assert.deepEqual(openAlertsLine([idle, newer], NOW), { count: 2, text: "disk is low", fired_at_ms: since + 16 * MIN });
-  const older = { ...newer, fired_at_ms: since + 14 * MIN };
-  assert.deepEqual(openAlertsLine([older, idle], NOW), { count: 2, text: words("31 h"), fired_at_ms: since + 15 * MIN });
-});
-
-test("an Alerts row: open mission_idle counts on; cleared or notice keeps its stored text (objective 080)", () => {
-  const since = NOW - 31 * HOUR;
-  const text = "mission #6 has had no task in work for 15 min since its last task ended: its objective backlog has nothing open to assign";
-  const idle = alert("mission_idle:6:40", "mission_idle", "mission #6", { evidence: { mission: 6, since_ms: since }, text });
-  assert.equal(alertRowWords(idle, NOW), text.replace("15 min", "31 h"));
-  assert.equal(alertRowWords({ ...idle, state: "cleared", cleared_at_ms: NOW - HOUR }, NOW), text);
-  assert.equal(alertRowWords({ ...idle, state: "notice" }, NOW), text);
-});
 
 test("missions today: open work as a row, today's landings and the latest send-back; nothing open folds; closed is counted", () => {
   const rejected = { stage: "gated", verdict: "rejected", at_ms: NOW - 4 * HOUR, took_ms: null } as MissionTask["stages"][number];
@@ -697,73 +452,6 @@ test("the full list keeps every line, an earlier turn's marked not current (obje
   assert.equal(rows[1]?.tasks, "T3 accepted");
 });
 
-test("a dispatcher stall reads as one line; another line keeps its first clause; the whole text is kept for expanding", () => {
-  assert.equal(
-    oneLine(
-      "task #221 (mission #6) has not moved from step judgement for 1h31m (bound 1h00m): the gate of mission #6 judges it next; ready since task.reported",
-    ),
-    "T221 waiting for its judgement 1h31m (bound 1h)",
-  );
-  assert.equal(oneLine("disk space on this host: 1.2 GiB free"), "disk space on this host");
-  assert.equal(oneLine("no colon here"), "no colon here");
-  const items = needsYou({
-    ...base,
-    attention: attention({
-      told: [
-        {
-          session_id: "session_resident_supply",
-          agent_id: "agent_resident_supply",
-          why: "stalled",
-          line: "task #221 (mission #6) has not moved from step judgement for 1h31m (bound 1h00m): the gate judges it next",
-          tag: "t 1",
-          since_ms: NOW - 50 * MIN,
-          told: true,
-          told_at_ms: NOW - 50 * MIN,
-          label: null,
-          task_title: null,
-          mission_name: null,
-        },
-      ],
-    }),
-  });
-  assert.equal(items[0].detail, "T221 waiting for its judgement 1h31m (bound 1h) · the supervisor was told");
-  assert.match(items[0].full ?? "", /the gate judges it next \(the supervisor was told\)$/);
-});
-
-test("a stuck alert not scored since it fired is stale: to know, not to act, and out of the band; a fresh score keeps it", () => {
-  const fired = NOW - 9 * HOUR;
-  const stuck = alert("agent_stuck:session_supervisor:1", "agent_stuck", "session_supervisor", {
-    fired_at_ms: fired,
-    evidence: { stuck: 0.52 },
-  });
-  const judged = (stuckScore: number | null, at: number) =>
-    agent("session_supervisor", {
-      role: "supervisor",
-      judged_at_ms: at,
-      judgement: { state: "WAITING", stuck: stuckScore, judge: "jev", reason: stuckScore === null ? "JUDGE_UNAVAILABLE" : null } as FleetAgent["judgement"],
-    });
-  const unscored = [judged(null, NOW - 52 * MIN)];
-  assert.notEqual(alertStale(stuck, unscored), null);
-  const items = needsYou({ ...base, agents: unscored, alerts: [stuck] });
-  assert.equal(items[0].tone, "know");
-  assert.equal(
-    items[0].detail,
-    "scored stuck 0.52 9 h ago; not scored since (its latest judgement, 52 min ago, has no score: JUDGE_UNAVAILABLE)",
-  );
-  const rescored = [judged(0.7, NOW - 52 * MIN)];
-  assert.equal(alertStale(stuck, rescored), null, "a later score of 0.7: still stuck");
-  assert.equal(needsYou({ ...base, agents: rescored, alerts: [stuck] })[0].tone, "act");
-  const before = [judged(null, fired - MIN)];
-  assert.equal(alertStale(stuck, before), null, "judged before it fired: the alert's own score");
-});
-
-test("the header and the card say the same", () => {
-  assert.equal(needsSummary([]), "Nothing needs you");
-  const item = (tone: "act" | "know") => ({ key: tone, tone, title: "t", detail: null, since_ms: null, command: null, session: null });
-  assert.equal(needsSummary([item("act"), item("know")]), "1 to act on · 1 to know");
-  assert.equal(needsSummary([item("know"), item("know")]), "2 to know");
-});
-
 test("a resident on a task is named by its mission, as a worker is; without one, by its own name", () => {
   const supply = mission(6, "Supply PA", [
     task(221, "reported", { session_id: "session_resident_supply", agent_id: "agent_resident_supply" }),
@@ -843,68 +531,6 @@ test("the search matches every word, case aside, in the name, the ids, the T-num
     assert.equal(agentMatches(query, fields), true, query);
   }
   for (const query of ["T221", "supply truck", "rsi"]) assert.equal(agentMatches(query, fields), false, query);
-});
-
-test("a source away from this host has its own title in Needs you (P12)", () => {
-  assert.equal(
-    alertTitle({ kind: "source_away", subject: "mission #4" }),
-    "A mission's source is not a directory on this host · mission #4",
-  );
-});
-
-test("a controller without the owner's landing has its own title in Needs you (P22)", () => {
-  assert.equal(
-    alertTitle({ kind: "controller_behind", subject: "mission #4" }),
-    "A landing waits for its deploy · mission #4",
-  );
-});
-
-test("a deploy that failed has its own title in Needs you (#54)", () => {
-  assert.equal(
-    alertTitle({ kind: "deploy_failed", subject: "deploy" }),
-    "A deploy failed · deploy",
-  );
-});
-
-test("a validator that fails on main too has its own title in Needs you", () => {
-  assert.equal(
-    alertTitle({ kind: "validator_defect", subject: "mission #4" }),
-    "A validator fails on main too · mission #4",
-  );
-});
-
-test("an owner landing's old per-mission validator alerts are one item in Needs you, naming every mission; once cleared, none", () => {
-  // The live shape of 2026-11-11 23:33: two alerts of request #129675's
-  // landing (event 130068) about 003.sh, one per mission, from before
-  // objective 056 made them one per source.
-  const old = (mission: number) =>
-    alert(`validator_defect:${mission}:003.sh:130068`, "validator_defect", `mission #${mission}`, {
-      evidence: { event_id: 130068, mission, owner: true, request: 129675, scenario: "003.sh" },
-      text: `mission #${mission}: the owner's landing (request #129675) was accepted without 003.sh`,
-    });
-  const perSource = alert("validator_defect:/s:v1.sh:20", "validator_defect", "/s (mission #4)", {
-    evidence: { event_id: 20, source: "/s", missions: [4], owner: true, scenario: "v1.sh" },
-  });
-  const task = (mission: number) =>
-    alert(`validator_defect:${mission}:028.sh:11`, "validator_defect", `mission #${mission}`, {
-      evidence: { event_id: 11, mission, owner: false, scenario: "028.sh" },
-    });
-  const items = needsYou({ ...base, alerts: [old(7), old(4), perSource, task(4), task(5)] });
-  const titles = items.filter((item) => item.key.startsWith("alert:validator_defect")).map((item) => item.title);
-  assert.deepEqual(titles, [
-    "A validator fails on main too · mission #4, mission #7",
-    "A validator fails on main too · /s (mission #4)",
-    "A validator fails on main too · mission #4",
-    "A validator fails on main too · mission #5",
-  ]);
-  const folded = items.find((item) => item.title.endsWith("mission #4, mission #7"));
-  assert.equal(folded?.session, null, "a mission list is no session");
-  const cleared = [old(4), old(7)].map((entry) => ({ ...entry, state: "cleared" }));
-  assert.deepEqual(
-    needsYou({ ...base, alerts: cleared }).filter((item) => item.key.startsWith("alert:")),
-    [],
-    "cleared, Needs you holds no validator item",
-  );
 });
 
 test("missions today: each task in flight counts its conflict verdicts and says so from two (objective 069)", () => {
@@ -1022,68 +648,6 @@ test("Home's in-flight line shows the conflict text beside the task's state, in 
   assert.match(line, /const conflict = conflictText\(task\.conflicts, task\.earlierConflicts, locale\)/);
   assert.match(line, /\{conflict && \(\s*<span className="[^"]*text-warning[^"]*"[^>]*>\s*\{conflict\}/);
   assert.ok(line.indexOf("{conflict &&") < line.indexOf("taskLabelText(task.state, locale)"), "the text sits beside the state");
-});
-
-test("an owner's landing request waiting for its verdict has its own title, and the withdrawal as its command (S24)", () => {
-  const waiting = alert("owner_request_waiting:135555", "owner_request_waiting", "/live/missions/spawn.git", {
-    evidence: {
-      request: 135555,
-      commit: "a9e3c0c7",
-      withdraw: "spawn mission push --withdraw 135555",
-      // A command field it does not have must not be read instead.
-    },
-    text: "the owner's landing request #135555 (a9e3c0c7) on /live/missions/spawn.git has had no outcome for 1 h",
-  });
-  const items = needsYou({ ...base, alerts: [waiting] });
-  assert.equal(items.length, 1);
-  assert.equal(items[0].title, "An owner's landing waits for its verdict · /live/missions/spawn.git");
-  assert.equal(items[0].command, "spawn mission push --withdraw 135555");
-  assert.equal(items[0].tone, "act");
-  assert.equal(items[0].detail, waiting.text);
-  // Another kind's `withdraw` is no command of its own.
-  const other = alert("x:1", "deploy_failed", "deploy", { evidence: { withdraw: "spawn mission push --withdraw 1" } });
-  assert.equal(needsYou({ ...base, alerts: [other] })[0].command, null);
-});
-
-test("a message not taken says whether Spawn read the transcript since it was typed, from the alert's own evidence (S17)", () => {
-  const unread = alert("message_not_taken:41", "message_not_taken", "session_resident", {
-    evidence: { command: 41, typed: true, read_since_typed: 0 },
-  });
-  const heard = alert("message_not_taken:42", "message_not_taken", "session_worker", {
-    evidence: { command: 42, typed: true, read_since_typed: 3 },
-  });
-  const older = alert("message_not_taken:43", "message_not_taken", "session_old", {
-    evidence: { command: 43, typed: true },
-  });
-  assert.equal(alertTitle(unread), "Spawn has read nothing of a transcript since a message was typed · session_resident");
-  assert.equal(alertTitle(heard), "A message was not taken · session_worker");
-  assert.equal(alertTitle(older), "A message was not taken · session_old", "no evidence: said as before, never guessed");
-  assert.equal(alertTitle({ kind: "message_not_taken", subject: "s" }), "A message was not taken · s");
-  const titles = needsYou({ ...base, alerts: [unread, heard] }).map((item) => item.title);
-  assert.deepEqual(titles, [
-    "Spawn has read nothing of a transcript since a message was typed · session_resident",
-    "A message was not taken · session_worker",
-  ]);
-});
-
-test("a guardrail out of its range has its own title in Needs you (objective 089)", () => {
-  assert.equal(
-    alertTitle({ kind: "guardrail_out_of_range", subject: "guardrail storage.free_bytes" }),
-    "A guardrail is out of its range · guardrail storage.free_bytes",
-  );
-});
-
-// Objective 092: the owner may judge an alert that should not have been
-// raised; Needs you names the verb beside each alert.
-test("each alert in Needs you names the verb that judges it", () => {
-  assert.equal(judgeCommand("bb:a3"), "spawn alert judge bb:a3 false|stale|duplicate");
-  const items = needsYou({ ...base, alerts: [alert("memory_low:1", "memory_low", "host")] });
-  const item = items.find((entry) => entry.key === "alert:memory_low:1");
-  assert.ok(item, JSON.stringify(items));
-  assert.equal(item.judge, "spawn alert judge memory_low:1 false|stale|duplicate");
-  // Other items name none.
-  const halted = needsYou({ ...base, alerts: [] });
-  assert.ok(halted.every((entry) => !entry.judge));
 });
 
 test("closed mission progress matches between full /api/missions and ?summary=1 payload (PR #285 R3)", () => {

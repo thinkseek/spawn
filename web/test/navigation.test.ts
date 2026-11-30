@@ -14,17 +14,7 @@ import {
   routeFromHash,
   shouldExpandDiagnostics,
 } from "../src/navigation.ts";
-import {
-  actionableHomeNeeds,
-  alertTitle,
-  buildSystemStatusModel,
-  countOutageAlerts,
-  missionProgressSummary,
-  needsSummary,
-  needsYou,
-  type NeedItem,
-} from "../src/home.ts";
-import type { Alert } from "../src/api.ts";
+import { buildSystemStatusModel, missionProgressSummary } from "../src/home.ts";
 import type { FleetAgent } from "../src/fleet.ts";
 import { normalizeMissions } from "../src/missions.ts";
 import { agentGroupLabel } from "../src/ordering.ts";
@@ -132,8 +122,11 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
 
   assert.equal(appSrc.includes("<OpenAlerts"), false, "global OpenAlerts red bar must be removed");
   assert.equal(homeSrc.includes("MissionsTodayCard"), false, "unused MissionsTodayCard dead code must be removed");
-  assert.ok(appSrc.includes("actionableHomeNeeds"), "App uses actionable-only Home badge counts");
-  // One alerts read: the open alerts Home's "Needs you" folds in.
+  assert.ok(appSrc.includes("fetchActions(locale, signal)"), "App reads Home's action list from the server");
+  for (const gone of ["needsYou", "actionableHomeNeeds", "mergeActions", "actionCount("]) {
+    assert.equal(appSrc.includes(gone), false, `App computes no ${gone}`);
+  }
+  // One alerts read: the open alerts /api/actions folds in.
   assert.equal((appSrc.match(/usePoll\("alerts/g) ?? []).length, 1);
   assert.ok(appSrc.includes('usePoll("alerts:active", fetchActiveAlerts'));
   for (const gone of ["fetchAlerts,", "openAlerts", "actionableAlerts", "AlertsView", "StorageTreeView", "RsiView", "CoveragePage"]) {
@@ -185,132 +178,29 @@ test("the shell: no session tree, no host/online line, no RSI badge or Diagnosti
   }
 });
 
-test("actionableHomeNeeds retains critical/outage/owner alerts and real halted:<id> keys while silencing noisy alerts", () => {
+test("the Overview's status reads the server's counts: outages make it degraded, an owner's action attention", () => {
+  // The counts as `/api/actions` sends them (its golden test,
+  // crates/spawn-cli/src/serve/actions/tests.rs, builds these from the
+  // alerts that made them: deploy_failed and integrator_down are outages).
   const now = 1_794_224_000_000;
-  const mkAlert = (
-    key: string,
-    kind: string,
-    subject: string,
-    text: string,
-    evidence: unknown = null,
-    fired_at_ms = now - 60_000,
-  ): Alert => ({
-    key,
-    kind,
-    subject,
-    severity: "high",
-    state: "open",
-    text,
-    evidence,
-    fired_at_ms,
-    cleared_at_ms: null,
-    cleared_evidence: null,
-    scored_at_ms: null,
-  });
-
-  const agents: FleetAgent[] = [
-    {
-      session_id: "s1",
-      agent_id: "w1",
-      live: true,
-      judged_at_ms: now - 10_000,
-      judgement: { stuck: 0.9, reason: "looping" },
-    } as unknown as FleetAgent,
-    {
-      session_id: "s_stale",
-      agent_id: "w_stale",
-      live: true,
-      judged_at_ms: now - 5_000,
-      judgement: { stuck: null, reason: "judge skipped" },
-    } as unknown as FleetAgent,
-  ];
-
-  const rawItems = needsYou({
-    attention: null,
-    missions: normalizeMissions({
-      missions: [
-        {
-          id: 4,
-          text: "Mission Four",
-          state: "active",
-          halted: "scenario failed",
-          halt: { event: 99, at_ms: now - 30_000, gone: null },
-          tasks: [],
-        },
-      ],
-      residents: [],
-      holds: [],
-    }),
-    alerts: [
-      mkAlert("deploy_failed:abc", "deploy_failed", "deploy", "deploy failed on v1"),
-      mkAlert("integrator_down", "integrator_down", "integrator", "integrator unreachable"),
-      mkAlert("owner_request_waiting:7", "owner_request_waiting", "landing #7", "waiting for verdict", {
-        withdraw: "spawn mission push --withdraw 7",
-      }),
-      mkAlert("agent_stuck:s1", "agent_stuck", "s1", "worker stuck", {
-        stuck: 0.9,
-        command: "spawn task restart --id 12",
-      }, now - 120_000),
-      mkAlert("agent_stuck:s_stale", "agent_stuck", "s_stale", "stale stuck alert", {
-        stuck: 0.7,
-      }, now - 180_000),
-      mkAlert("mission_idle:6:40", "mission_idle", "mission #6", "idle"),
-      mkAlert("backup_stale:pg", "backup_stale", "pg", "backup stale"),
-      mkAlert("admission_wait:w", "admission_wait", "pool", "waiting"),
-      mkAlert("validator_defect:1", "validator_defect", "main", "defect"),
-      mkAlert("message_not_taken:s1", "message_not_taken", "s1", "unread"),
-      mkAlert("source_away:4", "source_away", "mission #4", "away"),
-      mkAlert("guardrail_out_of_range:disk", "guardrail_out_of_range", "disk", "range"),
-    ],
-    agents,
-    health: null,
-    missingAlwaysOn: 0,
-    now,
-    locale: "zh",
-  });
-
-  const filtered = actionableHomeNeeds(rawItems);
-  assert.deepEqual(
-    filtered.map((item) => item.key),
-    [
-      "alert:agent_stuck:s1",
-      "alert:deploy_failed:abc",
-      "alert:integrator_down",
-      "alert:owner_request_waiting:7",
-      "halted:4",
-    ],
-  );
-  assert.equal(countOutageAlerts(filtered), 2, "deploy_failed and integrator_down count as outages");
-  assert.match(filtered[1].title, /部署失败/);
-  assert.equal(agentGroupLabel("always_on", "zh"), "常驻");
-  assert.equal(needsSummary(filtered, "zh"), "5 项待处理");
-  assert.match(alertTitle({ kind: "integrator_down", subject: "integrator" }, null, "zh"), /集成器离线/);
-
+  const agents = [
+    { session_id: "s1", agent_id: "w1", live: true, judged_at_ms: now - 10_000, judgement: { stuck: 0.9, reason: "looping" } },
+  ] as unknown as FleetAgent[];
   const progress = missionProgressSummary(normalizeMissions({ missions: [], residents: [], holds: [] }), now);
-  const outageHero = buildSystemStatusModel({
-    health: null,
-    liveness: { total: 1, up: 1 },
-    agents,
-    nodes: [{ state: "live" }],
-    missionProgress: progress,
-    actionCount: filtered.filter((item) => item.tone === "act").length,
-    criticalOutageCount: countOutageAlerts(filtered),
-    freshnessLevel: "fresh",
-  });
-  assert.equal(outageHero.tone, "degraded", "critical outage alerts elevate hero to degraded");
-
-  const approvalOnly: NeedItem[] = filtered.filter((item) => item.key === "alert:owner_request_waiting:7");
-  const approvalHero = buildSystemStatusModel({
-    health: null,
-    liveness: { total: 1, up: 1 },
-    agents,
-    nodes: [{ state: "live" }],
-    missionProgress: progress,
-    actionCount: approvalOnly.length,
-    criticalOutageCount: countOutageAlerts(approvalOnly),
-    freshnessLevel: "fresh",
-  });
-  assert.equal(approvalHero.tone, "attention", "owner-approval alerts elevate hero to attention");
+  const status = (actionCount: number, criticalOutageCount: number) =>
+    buildSystemStatusModel({
+      health: null,
+      liveness: { total: 1, up: 1 },
+      agents,
+      nodes: [{ state: "live" }],
+      missionProgress: progress,
+      actionCount,
+      criticalOutageCount,
+      freshnessLevel: "fresh",
+    });
+  assert.equal(status(5, 2).tone, "degraded", "critical outage alerts elevate hero to degraded");
+  assert.equal(status(1, 0).tone, "attention", "owner-approval alerts elevate hero to attention");
+  assert.equal(agentGroupLabel("always_on", "zh"), "常驻");
 });
 
 test("missionProgressSummary and buildSystemStatusModel compute accurate completion percentages and health tones", () => {
@@ -390,11 +280,13 @@ test("Overview is one page of answers: no details drawer, one Action Required ca
   }
   assert.ok(!homeView.includes("MasterComposer") && !homeView.includes("NeedsYou"));
   assert.equal((fleetView.match(/<ActionRequired/g) ?? []).length, 1, "one merged Action Required card");
-  assert.match(action, /mergeActions\(needs, queue\)/);
-  // The sidebar badge counts the very list the card shows.
+  assert.match(action, /shownActions\(data, hidden\)/);
+  // The sidebar badge counts the very list the card shows: the server's.
   const app = read("App.tsx");
-  assert.match(app, /count: actionCount\(mergeActions\(homeNeeds, approvals\.data\?\.items \?\? \[\]\)\)/);
-  assert.match(action, /const act = actionCount\(merged\)/);
+  assert.match(app, /count: actions\.data\?\.counts\.act \?\? 0/);
+  assert.match(action, /const \{ act, know \} = shown/);
+  assert.match(fleetView, /actionCount: actions\.data\?\.counts\.needs_act \?\? 0/);
+  assert.match(fleetView, /criticalOutageCount: actions\.data\?\.counts\.outages \?\? 0/);
   for (const gone of ["KeyCap", "showJudgeHint", "`presses ", "No prompt on its pane", "the queue is read again"]) {
     assert.ok(!action.includes(gone), `ActionRequired drops ${gone}`);
   }

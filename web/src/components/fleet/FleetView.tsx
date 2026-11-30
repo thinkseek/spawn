@@ -1,24 +1,25 @@
 import { Suspense, useCallback, useMemo } from "react";
 
 import type { PollResult } from "../../api";
-import type { Approvals } from "../../approvals";
+import { usePoll } from "../../api";
+import type { Actions } from "../../actions";
 import { freshAt } from "../../validated";
 import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
-import type { NeedItem, SystemLivenessInput } from "../../home";
+import type { SystemLivenessInput } from "../../home";
 import {
   agentNames,
   agentsNow,
   allNotes,
   buildSystemStatusModel,
-  countOutageAlerts,
   latestNotes,
   missionProgressSummary,
   nameTask,
 } from "../../home";
 import { tr } from "../../i18n";
 import type { Missions } from "../../missions";
+import { fetchNodes } from "../../nodes";
 import type { FleetContext } from "../../ordering";
 import { effectiveSnapshotFreshness, groupAgents, missingAlwaysOn } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
@@ -45,10 +46,9 @@ interface FleetViewProps {
   context: FleetContext;
   /** The missions themselves, for completion progress rows. */
   missions: Missions | null;
-  /** App's actionable "Needs you" items: the same list the sidebar badge counts. */
-  actionableNeeds: NeedItem[];
-  /** `/api/approvals` (App polls it): folded into Action Required. */
-  approvals: PollResult<Approvals>;
+  /** Home's one action list, `/api/actions` (App polls it): the Action
+   * Required card and the status read it, the sidebar badge counts it. */
+  actions: PollResult<Actions>;
   onShowMissions: () => void;
   onShowAgents: () => void;
   selectedId: string | null;
@@ -66,8 +66,7 @@ export function FleetView({
   attention,
   context,
   missions,
-  actionableNeeds,
-  approvals,
+  actions,
   selectedId,
   onSelect,
   onOpenTimeline,
@@ -90,16 +89,21 @@ export function FleetView({
     };
   }, [agents, context]);
 
+  // The nodes from the board that owns them, `/api/nodes` (`/api/fleet`
+  // sends none, issue #339), every 15 s: the status counts them online and
+  // dates the control plane by their newest heartbeat.
+  const nodePoll = usePoll("nodes", fetchNodes, 15_000);
+  const nodes = nodePoll.data;
   const latestNodeBeatMs = useMemo(() => {
-    if (!data?.nodes.length) return null;
+    if (!nodes?.length) return null;
     let max: number | null = null;
-    for (const node of data.nodes) {
+    for (const node of nodes) {
       if (node.sampled_ms !== null && (max === null || node.sampled_ms > max)) {
         max = node.sampled_ms;
       }
     }
     return max;
-  }, [data?.nodes]);
+  }, [nodes]);
   const rawSnapshotAt = data?.generated_at_ms ?? updated;
   const snapshotAt = rawSnapshotAt !== null ? freshAt(rawSnapshotAt, fleet.checkedAt) : null;
   const displayUpdated = updated !== null ? freshAt(updated, fleet.checkedAt) : null;
@@ -143,13 +147,13 @@ export function FleetView({
         health: data?.health ?? null,
         liveness,
         agents: agents ?? null,
-        nodes: data?.nodes ?? [],
+        nodes: nodes ?? [],
         missionProgress,
-        actionCount: actionableNeeds.filter((item) => item.tone === "act").length,
-        criticalOutageCount: countOutageAlerts(actionableNeeds),
+        actionCount: actions.data?.counts.needs_act ?? 0,
+        criticalOutageCount: actions.data?.counts.outages ?? 0,
         freshnessLevel: freshness.level,
       }),
-    [data?.health, data?.nodes, liveness, agents, missionProgress, actionableNeeds, freshness.level],
+    [data?.health, nodes, liveness, agents, missionProgress, actions.data, freshness.level],
   );
 
   return (
@@ -208,7 +212,7 @@ export function FleetView({
               systemStatus={systemStatus}
               missionProgress={missionProgress}
               actionRequired={
-                <ActionRequired needs={actionableNeeds} approvals={approvals} onOpenAgent={openAgent} />
+                <ActionRequired actions={actions} names={names} onOpenAgent={openAgent} />
               }
               notes={<SupervisorNotes model={notes} all={noteRows} />}
               agents={agentsNowModel}

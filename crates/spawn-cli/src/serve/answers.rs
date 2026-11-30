@@ -5,7 +5,7 @@
 //!   hash of what it says; a request whose `If-None-Match` names it gets
 //!   `304 Not Modified` and no body. Pure freshness clocks (`generated_at_ms`
 //!   or `captured_at_ms` across [`CLOCKS`] and [`PATTERN_CLOCKS`] — covering
-//!   `/api/overview`, `/api/fleet`, `/api/missions`, `/api/objectives`,
+//!   `/api/overview`, `/api/actions`, `/api/fleet`, `/api/missions`, `/api/objectives`,
 //!   `/api/approvals`, `/api/context/digest`, `/api/attention`,
 //!   `/api/features`, `/api/objectives/pane`, and `/api/sessions/*/pane`,
 //!   plus sub-minute/sub-MB `health` bucketing in `normalize_fleet_etag`) are
@@ -116,8 +116,9 @@ fn fits(pattern: &str, path: &str) -> bool {
 }
 
 /// [`clocks`]' table: a canonical path (`*` for one segment) and its clocks.
-const CLOCKS: [(&str, &[&str]); 10] = [
+const CLOCKS: [(&str, &[&str]); 11] = [
     ("/api/overview", &["generated_at_ms"]),
+    ("/api/actions", &["generated_at_ms"]),
     ("/api/fleet", &["generated_at_ms"]),
     ("/api/missions", &["generated_at_ms"]),
     ("/api/objectives", &["generated_at_ms"]),
@@ -336,6 +337,17 @@ impl Answers {
             answer: Arc::clone(&answer),
         });
         answer
+    }
+
+    /// The answer kept for `key` from at most `accepted` ago, with when its
+    /// reads began; none otherwise, and nothing is computed (the action
+    /// list, `super::actions`, takes the newer of a board's two forms).
+    pub(super) fn kept(&self, key: &str, accepted: Duration) -> Option<(Instant, Arc<Answer>)> {
+        let slot = self.slot(key);
+        let kept = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.as_ref()
+            .filter(|kept| kept.at.elapsed() <= accepted)
+            .map(|kept| (kept.at, Arc::clone(&kept.answer)))
     }
 
     /// `key`'s slot, made when it has none. Past [`SWEEP_PAST`] keys, the
