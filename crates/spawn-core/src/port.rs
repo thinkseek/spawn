@@ -319,7 +319,7 @@ pub trait CommandQueue: Send + Sync {
     /// the engines of `running` (none of them being ended) running: the
     /// record a reader of the fleet trusts a running record by, for that
     /// execution only, and only while this owner holds the name
-    /// (spawn-postgres `spawn_watched_executions`). Taking the name clears
+    /// (spawn-postgres `spawn_watched`). Taking the name clears
     /// it. A queue that keeps no worker registry records nothing.
     fn record_engine_check(
         &self,

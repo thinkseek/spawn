@@ -513,10 +513,12 @@ create table if not exists spawn_shard_topology (
 -- Live worker partition slot registrations verified against PG session
 -- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`). The worker's last
 -- engine check (`Bridge::poll`, `record_engine_check`): when
--- (`checked_ms`), by which connection (`checked_pid`, the backend that
--- holds the worker's lock), and the executions whose engines it saw
+-- (`checked_ms`), by which connection (`checked_pid` and
+-- `checked_backend_start`: the backend that holds the worker's lock, a pid
+-- PostgreSQL may give again to a later backend only with a later start),
+-- and the executions whose engines it saw
 -- running (`checked_executions`); all null from its registration until its
--- first. What the fleet reads as watched ([`spawn_watched_executions`]),
+-- first. What the fleet reads as watched ([`spawn_watched`]),
 -- never the lock alone, which a restarted Bridge holds before it has looked
 -- at any engine.
 create table if not exists spawn_bridge_shards (
@@ -527,33 +529,46 @@ create table if not exists spawn_bridge_shards (
     registered_ms       bigint  not null,
     checked_ms          bigint,
     checked_pid         integer,
+    checked_backend_start timestamptz,
     checked_executions  text[],
     check (shard_index < shard_total)
 );
 alter table spawn_bridge_shards add column if not exists checked_ms bigint;
 alter table spawn_bridge_shards add column if not exists checked_pid integer;
+alter table spawn_bridge_shards add column if not exists checked_backend_start timestamptz;
 alter table spawn_bridge_shards add column if not exists checked_executions text[];
 
--- The executions a Bridge vouches for now: ones its latest engine check saw
--- running, a check written within the last 2 minutes by the connection that
--- holds its worker's lock in this database now. A check of a Bridge that
--- died, and one a replacement has not yet overwritten, matches no lock
--- holder (its backend is gone), so a replacement vouches for nothing until
--- its own first pass; an execution being ended is in no check. The fleet
--- board and the dispatcher's facts read it in the statement that reads the
--- executions, so an execution row and a check are never of two moments.
-create or replace function spawn_watched_executions() returns setof text
-language sql stable as $$
-    select distinct x
-      from spawn_bridge_shards b, unnest(b.checked_executions) x
-     where b.checked_ms >= spawn_now_ms() - 120000
-       and exists (
-         select 1 from pg_locks l
-          where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
-            and l.granted and l.pid = b.checked_pid
-            and l.database = (select d.oid from pg_database d where d.datname = current_database())
-            and (l.objid::bigint - case when l.objid::bigint >= 2147483648
-                                        then 4294967296 else 0 end)::integer = b.lock_key)
+-- Whether a Bridge vouches now for execution `p_execution` of session
+-- `p_session`: its worker's latest engine check saw it running, the check is
+-- at most 2 minutes old, and its writer is the backend that holds the
+-- worker's lock in this database now, by pid and start time (a backend that
+-- died, a replacement not yet registered, one given the dead one's pid:
+-- none is its writer). Never an execution whose end is under way in the
+-- log (`execution.unmounting`, `execution.end_stalled`), whatever the
+-- check's age. The fleet board and the dispatcher's facts read it in the
+-- statement that reads the execution row. A definer: the reader sees no
+-- other login's `backend_start`; it is told only yes or no.
+drop function if exists spawn_watched_executions();
+create or replace function spawn_watched(p_session text, p_execution text) returns boolean
+language sql stable security definer as $$
+    select exists (
+             select 1
+               from spawn_bridge_shards b
+               join pg_stat_activity a
+                 on a.pid = b.checked_pid and a.backend_start = b.checked_backend_start
+              where b.checked_ms >= spawn_now_ms() - 120000
+                and p_execution = any(b.checked_executions)
+                and exists (
+                  select 1 from pg_locks l
+                   where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
+                     and l.granted and l.pid = b.checked_pid
+                     and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                     and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                                 then 4294967296 else 0 end)::integer = b.lock_key))
+       and not exists (
+             select 1 from spawn_events e
+              where e.session_id = p_session and e.execution_id = p_execution
+                and e.event_name in ('execution.unmounting', 'execution.end_stalled'))
 $$;
 
 -- A session's latest commands, finished or not: the fleet board's task.
@@ -954,6 +969,7 @@ begin
         registered_ms = excluded.registered_ms,
         checked_ms = null,
         checked_pid = null,
+        checked_backend_start = null,
         checked_executions = null;
 end
 $$;
@@ -11008,10 +11024,10 @@ $$;
 -- Bridge vouches for: the reader runs them.
 do $$
 begin
-    execute format('alter function spawn_watched_executions() set search_path = %I, pg_temp',
+    execute format('alter function spawn_watched(text, text) set search_path = %I, pg_temp',
                    current_schema());
-    execute 'revoke execute on function spawn_watched_executions() from public';
-    execute format('grant execute on function spawn_watched_executions() to %I',
+    execute 'revoke execute on function spawn_watched(text, text) from public';
+    execute format('grant execute on function spawn_watched(text, text) to %I',
                    spawn_login_role('spawn_reader'));
     execute format('alter function spawn_task_may_reassign(bigint) set search_path = %I, pg_temp',
                    current_schema());

@@ -690,6 +690,83 @@ fn an_execution_is_watched_only_by_the_lock_holders_own_check_that_saw_it_run() 
 }
 
 #[test]
+fn a_fresh_check_never_vouches_for_an_execution_whose_end_is_under_way() {
+    // PR #352 round 3 review: an end that stalled while the last check was
+    // fresh and its Bridge still held the lock read watched, with input
+    // open. An end under way in the log is no engine to vouch for, whatever
+    // the check's age.
+    let (store, schema) = store("board_ending");
+    let execution = ExecutionId::new("exec_ending").expect("valid execution");
+    store
+        .append(event(
+            Some(&execution),
+            Source::Bridge,
+            Some("s1"),
+            started(),
+        ))
+        .expect("append succeeds");
+    let worker_session = SessionId::new("session_worker_ending").expect("valid session");
+    let worker_agent = AgentId::new("agent_worker_ending").expect("valid agent");
+    let worker_execution = ExecutionId::new("exec_worker_ending").expect("valid execution");
+    let worker_event = |key: &str, kind: EventKind| NewEvent {
+        agent_id: worker_agent.clone(),
+        session_id: worker_session.clone(),
+        ..event(Some(&worker_execution), Source::Bridge, Some(key), kind)
+    };
+    store
+        .append(worker_event("w1", started()))
+        .expect("append succeeds");
+    let dispatch_watched = |store: &PostgresStore| {
+        store
+            .dispatch_facts()
+            .expect("the dispatcher's facts")
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["session_id"] == "session_worker_ending")
+                    .cloned()
+            })
+            .expect("the worker's facts")["watched"]
+            == true
+    };
+    let bridge = schema.store();
+    let (ownership, _) = bridge
+        .recover_worker("spawn-worker")
+        .expect("the Bridge takes its name");
+    bridge
+        .record_engine_check(
+            "spawn-worker",
+            &[execution.clone(), worker_execution.clone()],
+        )
+        .expect("a check that saw both run");
+    assert!(watched(&store) && dispatch_watched(&store));
+
+    store
+        .append(event(
+            Some(&execution),
+            Source::Bridge,
+            Some("x1"),
+            EventKind::ExecutionEndStalled {
+                cause: EndCause::Lost,
+                exit_code: None,
+                failures: 2,
+                error: "the final checkpoint failed".to_string(),
+            },
+        ))
+        .expect("append succeeds");
+    let row = row(&store.fleet_board().expect("the board reads"));
+    assert!(row["end_stalled_at_ms"].is_i64(), "{row}");
+    assert_eq!(row["watched"], false, "a stalled end, its check fresh");
+    assert!(dispatch_watched(&store), "the other execution still is");
+
+    store
+        .append(worker_event("x2", EventKind::ExecutionUnmounting))
+        .expect("append succeeds");
+    assert!(!dispatch_watched(&store), "an end unmounting its work");
+    drop(ownership);
+}
+
+#[test]
 fn a_killed_or_replaced_bridges_check_vouches_for_nothing() {
     let (store, schema) = store("board_replaced");
     let execution = ExecutionId::new("exec_replaced").expect("valid execution");
@@ -744,9 +821,10 @@ fn a_killed_or_replaced_bridges_check_vouches_for_nothing() {
         !watched(&store),
         "the old Bridge's check is no check of the new lock holder"
     );
-    // PostgreSQL reused the dead Bridge's backend pid for the replacement:
-    // the old check now names the lock holder. Registering clears it, so
-    // the window is the one call between lock and registration.
+    // PR #352 round 3 review: PostgreSQL gave the dead Bridge's backend pid
+    // to the replacement, which holds the lock and has not registered: the
+    // old check names the holder's pid, not its start, so it vouches for
+    // nothing, before registration as after.
     replacement
         .execute(
             "update spawn_bridge_shards set checked_pid = pg_backend_pid(), checked_ms = spawn_now_ms()
@@ -754,7 +832,21 @@ fn a_killed_or_replaced_bridges_check_vouches_for_nothing() {
             &[],
         )
         .expect("the pid reused");
-    assert!(watched(&store), "a reused pid matches the old check");
+    assert!(
+        !watched(&store),
+        "a reused pid is another backend: its start differs"
+    );
+    // A check the holder itself wrote is cleared when it registers.
+    replacement
+        .execute(
+            "update spawn_bridge_shards
+                set checked_backend_start = (select backend_start from pg_stat_activity
+                                              where pid = pg_backend_pid())
+              where worker = 'spawn-worker'",
+            &[],
+        )
+        .expect("the holder's own check");
+    assert!(watched(&store), "the holder's own check vouches");
     replacement
         .execute(
             "select spawn_register_bridge_shard('spawn-worker', 0, 1,
@@ -762,10 +854,7 @@ fn a_killed_or_replaced_bridges_check_vouches_for_nothing() {
             &[],
         )
         .expect("the replacement registers");
-    assert!(
-        !watched(&store),
-        "registering clears the old check, a reused pid's too"
-    );
+    assert!(!watched(&store), "registering clears any check");
     replacement
         .query("select pg_advisory_unlock_all()", &[])
         .expect("unlock");

@@ -214,7 +214,7 @@ pub(crate) struct Facts {
     #[serde(default)]
     pub(crate) execution_id: Option<String>,
     /// A Bridge vouches for the live execution's engine now (spawn-postgres
-    /// `spawn_watched_executions`, as the fleet board reads it).
+    /// `spawn_watched`, as the fleet board reads it).
     #[serde(default)]
     pub(crate) watched: bool,
     #[serde(default)]

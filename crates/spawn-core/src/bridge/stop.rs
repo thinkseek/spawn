@@ -36,7 +36,7 @@ impl Bridge {
         // or hosting no runner) still writes the end the log waits for, and
         // says what it found.
         if active.reported_end.is_none() && !active.unmounting && active.follow.evidence.is_none() {
-            let seen = match self.terminals.runner(&active.terminal(), &active.workspace) {
+            let seen = match self.ask_runner(&active.terminal(), &active.workspace) {
                 Ok(Runner::Gone) => Some(format!("its terminal {} is gone", active.terminal())),
                 Ok(Runner::Untracked(seen)) => Some(seen),
                 Ok(Runner::Running) | Err(_) => None,

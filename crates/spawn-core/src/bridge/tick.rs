@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use super::config::ENGINE_CHECK_RECORD_MS;
 use super::report::TickReport;
@@ -161,6 +162,7 @@ impl Bridge {
         // next pass, as before, without a tmux call per agent. Scope `runners`
         // strictly to this `poll()` pass so a terminal started in a subsequent
         // `work()` pass is never checked against a stale snapshot.
+        self.lookup_failed.store(false, Ordering::SeqCst);
         self.runners = self.fleet_runners();
         let acted = self.act(&mut report);
         let runners = self.runners.take();
@@ -173,13 +175,13 @@ impl Bridge {
     /// The executions of this shard whose engines run now, by `runners` (the
     /// pass's fleet answer) or else by asking each terminal: none being
     /// ended (an end reported, under way or failing, a stale screen), each
-    /// one's runner seen running. `None` when a runner could not be looked
-    /// up: such a pass vouches for nothing.
+    /// one's runner seen running. A lookup that fails marks the pass
+    /// ([`ask_runner`](Self::ask_runner)), which then vouches for nothing.
     fn running_engines(
         &self,
         runners: Option<&HashMap<TerminalName, Runner>>,
         report: &mut TickReport,
-    ) -> Option<Vec<ExecutionId>> {
+    ) -> Vec<ExecutionId> {
         let mut running = Vec::new();
         for (session, view) in &self.sessions {
             let Some(active) = view.active.as_ref() else {
@@ -198,14 +200,13 @@ impl Bridge {
             }
             let runner = match runners {
                 Some(runners) => runners.get(&active.terminal()).cloned(),
-                None => match self.terminals.runner(&active.terminal(), &active.workspace) {
+                None => match self.ask_runner(&active.terminal(), &active.workspace) {
                     Ok(runner) => Some(runner),
                     Err(error) => {
-                        report.warnings.push(format!(
-                            "runner {}: {error}; no engine check is recorded this pass",
-                            active.terminal()
-                        ));
-                        return None;
+                        report
+                            .warnings
+                            .push(format!("runner {}: {error}", active.terminal()));
+                        None
                     }
                 },
             };
@@ -214,7 +215,7 @@ impl Bridge {
             }
         }
         running.sort();
-        Some(running)
+        running
     }
 
     /// Record which engines this Bridge saw running
@@ -230,9 +231,15 @@ impl Bridge {
         if self.ownership.is_none() {
             return Ok(());
         }
-        let Some(running) = self.running_engines(runners, report) else {
+        let running = self.running_engines(runners, report);
+        // Any lookup of this pass that failed (the fleet's one call, a
+        // terminal advanced, this one): the pass saw not every engine.
+        if self.lookup_failed.load(Ordering::SeqCst) {
+            report
+                .warnings
+                .push("a runner lookup failed this pass; no engine check is recorded".to_string());
             return Ok(());
-        };
+        }
         let now = self.clock.now().0;
         if self
             .engine_check_recorded

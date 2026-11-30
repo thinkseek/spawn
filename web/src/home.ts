@@ -10,7 +10,7 @@
 
 import type { Alert } from "./api";
 import type { Attention, AttentionItem } from "./attention";
-import { itemSince, questionSummary } from "./attention.ts";
+import { itemSince, questionSummary, supervisorAsks } from "./attention.ts";
 import type { Activity, FleetAgent, FleetHealth } from "./fleet";
 import { statusSince, statusWords, type StatusKind } from "./agentStatus.ts";
 import type { Locale } from "./i18n.ts";
@@ -305,14 +305,15 @@ export function needsYou(input: NeedsInput): NeedItem[] {
   const items: NeedItem[] = [];
   const { attention, missions, health } = input;
   const supervisor = attention?.supervisor ?? null;
-  if (supervisor?.question) {
-    const summary = questionSummary(supervisor.question);
+  const question = supervisorAsks(attention, input.agents);
+  if (supervisor && question) {
+    const summary = questionSummary(question);
     items.push({
       key: "question",
       tone: "act",
       title: locale === "zh" ? "主控 Agent 向你提问" : "The supervisor asks you",
       detail: summary.text,
-      since_ms: supervisor.question.asked_at_ms,
+      since_ms: question.asked_at_ms,
       command: null,
       session: supervisor.session_id,
     });
