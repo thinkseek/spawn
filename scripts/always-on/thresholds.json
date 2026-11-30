@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "thresholds_version": "2026-11-30.1",
+  "source": "owner roadmap: Always-On Go/No-Go, four dimensions (docs/always-on-gates.md)",
+  "provisional": {
+    "control_plane.claims_per_sec_min": "no owner number yet; a regression floor at about 40% of the 2026-11-28 N252 PG16 baseline (123.7 claims/s), not a capacity claim",
+    "d6.p95_spread_max": "owner said 'p95 stable' without a number; the largest p95 of the repeats may be at most this multiple of the smallest",
+    "d6.merge_p95_ms_max": "owner said 'stable' without a ceiling; set to the checkpoint ceilings, about 5x the 2026-11-28 baseline (103 ms / 211 ms)"
+  },
+  "d6": {
+    "branch_counts": [8, 16],
+    "bytes_per_landing_max_exclusive": 52428800,
+    "checkpoint_p95_ms_max": {"8": 500, "16": 1000},
+    "merge_p95_ms_max": {"8": 500, "16": 1000},
+    "land_p95_ms_max": {"8": 500, "16": 500},
+    "p95_spread_max": 2.5,
+    "crash_commits_before_kill_min": 6,
+    "cdc_dedup_ratio_min": 2.0,
+    "fixed_block_dedup_ratio_max_exclusive": 1.2,
+    "l1_fs_types": ["tmpfs"]
+  },
+  "control_plane": {
+    "pg_major": 17,
+    "max_connections": 30,
+    "accepted_envelopes": ["systemd"],
+    "cpu_cores_max": 1.0,
+    "memory_max_bytes": 1073741824,
+    "peak_connections_max_exclusive": 22,
+    "monitor_samples_min": 3,
+    "events_min": 1024,
+    "xid8_deterministic_inversions_min": 4,
+    "xid8_inversions_min": 4,
+    "xmin_holdbacks_min": 2,
+    "claims_per_sec_min": 50,
+    "serve_burst_requests": 1000
+  },
+  "provenance": {
+    "completeness_pct_min": 100.0,
+    "negative_cases_min": 12,
+    "fields": [
+      "agent_id",
+      "execution_id",
+      "task_id",
+      "model_label",
+      "transcript_ref",
+      "duration_ms",
+      "cost_or_tokens",
+      "landing_record"
+    ]
+  },
+  "cross_node": {
+    "blocked_on": ["hot-reload PR-B #333", "PR-C1", "PR-C2"]
+  }
+}

@@ -395,6 +395,10 @@ from ever being removed.
 
 ## AI-era smooth self-upgrade (`deploy/self-upgrade.sh` & external watchdog)
 
+Gate 3 of the Always-On gates ([always-on-gates.md](always-on-gates.md))
+will prove this path across nodes: in-flight tasks surviving a graceful
+upgrade, and the watchdog. Those checks wait for the hot-reload PRs.
+
 When promoting prebuilt immutable releases (`$SPAWN_RSI_DIR/releases/<tag>/`,
 holding `spawn`, optional `spawn-node-gateway` / `spawn-hc` / `spawn-node`,
 `web/dist/` or `web.tar.gz`, and `SHA256SUMS`), upgrades follow a four-layer
