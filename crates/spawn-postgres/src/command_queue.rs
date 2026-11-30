@@ -85,13 +85,17 @@ struct PostgresOwnership {
 impl CommandOwnership for PostgresOwnership {}
 
 impl Drop for PostgresOwnership {
+    /// Under the session lock, as a reconnect takes the store's workers
+    /// ([`PostgresStore::reconnect`]): the worker leaves the map only once
+    /// its lock is let go, so a reconnect finds it either held or gone.
     fn drop(&mut self) {
         let mut client = self
             .client
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let_worker_go(&mut client, &self.worker);
-        drop(client);
+        if let Err(error) = let_worker_go(&mut client, &self.worker) {
+            eprintln!("spawn: {error}");
+        }
         self.workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -101,11 +105,23 @@ impl Drop for PostgresOwnership {
 
 /// Unregister `worker`'s shard and let its lock go, on `client`'s session,
 /// if that session holds the lock: one that does not (a reconnect another
-/// owner beat to the worker) leaves that owner's registration alone.
-/// Errors are ignored: a session already gone holds neither.
-pub(crate) fn let_worker_go(client: &mut Client, worker: &str) {
-    let _ = client.query(UNREGISTER_HELD, &[&WORKER_LOCK_NAMESPACE, &worker]);
-    let _ = client.query(UNLOCK_HELD, &[&WORKER_LOCK_NAMESPACE, &worker]);
+/// owner beat to the worker) leaves that owner's registration alone. A
+/// session already gone holds neither: that is no failure. Both steps are
+/// tried; the first that failed on a live session is the error, naming the
+/// worker and the step (a registration left behind is read as absent, its
+/// lock gone: `spawn_shard_coverage`).
+pub(crate) fn let_worker_go(client: &mut Client, worker: &str) -> Result<(), StoreError> {
+    let mut failed = None;
+    for (step, sql) in [("unregister", UNREGISTER_HELD), ("unlock", UNLOCK_HELD)] {
+        if let Err(error) = client.query(sql, &[&WORKER_LOCK_NAMESPACE, &worker]) {
+            let error = crate::backend(&error);
+            if client.is_closed() || matches!(error, StoreError::Unreachable(_)) {
+                return Ok(());
+            }
+            failed.get_or_insert(error.during(&format!("Bridge worker {worker}: {step}")));
+        }
+    }
+    failed.map_or(Ok(()), Err)
 }
 
 /// What taking a Bridge worker on a store's session came to.
@@ -124,19 +140,39 @@ pub(crate) fn still_owned(worker: &str) -> StoreError {
     ))
 }
 
+/// A worker's shard registered, under the lock key it holds.
+const REGISTER: &str = "select spawn_register_bridge_shard($1, $2, $3, $4)";
+
+/// A worker's live leases made claimable at once. Deliberately a direct
+/// owner-only update, not a definer function a restricted queue login could
+/// use to steal leases.
+const EXPIRE_LEASES: &str = "update spawn_commands
+    set lease_until_ms = spawn_now_ms()
+  where state not in ('finished', 'failed', 'cancelled')
+    and lease_worker = $1
+    and lease_until_ms > spawn_now_ms()";
+
 impl PostgresStore {
-    /// A Bridge's ownership of `worker`, on this store's session: the
-    /// worker's lock, its shard registered, and its live leases claimable at
-    /// once, as the first recover takes it and as a reconnect takes it again
-    /// on a new session ([`PostgresStore::reconnect`]). A failure after the
-    /// lock lets the lock and the registration go again.
+    /// A Bridge's ownership of `worker`, on `client`, this store's session
+    /// under its lock: the worker's lock, its shard registered, and its live
+    /// leases claimable at once, as the first recover takes it and as a
+    /// reconnect takes it again on a new session
+    /// ([`PostgresStore::reconnect`]). A failure after the lock lets the lock
+    /// and the registration go again. An error names the worker and the
+    /// step that failed.
     pub(crate) fn take_worker(
         &self,
+        client: &mut Client,
         worker: &str,
         shard: BridgeShard,
     ) -> Result<Taken, StoreError> {
         let (index, total) = shard.index_and_total();
-        let row = self.query_one(WORKER_LOCK, &[&WORKER_LOCK_NAMESPACE, &worker])?;
+        let step = |what: &str| format!("Bridge worker {worker}: {what}");
+        let row = self
+            .with_statement(client, WORKER_LOCK, |client, statement| {
+                client.query_one(statement, &[&WORKER_LOCK_NAMESPACE, &worker])
+            })
+            .map_err(|error| error.during(&step("take its lock")))?;
         if !row.get::<_, bool>("held") {
             return Ok(Taken::ElsewhereHeld);
         }
@@ -144,26 +180,22 @@ impl PostgresStore {
         let shard_index = i32::from(index);
         let shard_total = i32::from(total);
         let registered = self
-            .query(
-                "select spawn_register_bridge_shard($1, $2, $3, $4)",
-                &[&worker, &shard_index, &shard_total, &lock_key],
-            )
+            .with_statement(client, REGISTER, |client, statement| {
+                client.query(statement, &[&worker, &shard_index, &shard_total, &lock_key])
+            })
+            .map_err(|error| error.during(&step("register its shard")))
             .and_then(|_| {
-                // Deliberately a direct owner-only update, not a definer
-                // function a restricted queue login could use to steal leases.
-                self.execute(
-                    "update spawn_commands
-                        set lease_until_ms = spawn_now_ms()
-                      where state not in ('finished', 'failed', 'cancelled')
-                        and lease_worker = $1
-                        and lease_until_ms > spawn_now_ms()",
-                    &[&worker],
-                )
+                self.with_statement(client, EXPIRE_LEASES, |client, statement| {
+                    client.execute(statement, &[&worker])
+                })
+                .map_err(|error| error.during(&step("make its leases claimable")))
             });
         match registered {
             Ok(recovered) => Ok(Taken::Owned(recovered)),
             Err(error) => {
-                let_worker_go(&mut self.lock(), worker);
+                if let Err(also) = let_worker_go(client, worker) {
+                    eprintln!("spawn: {also}");
+                }
                 Err(error)
             }
         }
@@ -178,11 +210,14 @@ impl CommandQueue for PostgresStore {
         self.recover_worker_for_shard(worker, BridgeShard::All)
     }
 
+    /// Under the session lock, as a reconnect takes the store's workers
+    /// ([`PostgresStore::reconnect`]).
     fn recover_worker_for_shard(
         &self,
         worker: &str,
         shard: BridgeShard,
     ) -> Result<(Box<dyn CommandOwnership>, usize), StoreError> {
+        let mut client = self.lock();
         match self
             .workers
             .lock()
@@ -194,7 +229,7 @@ impl CommandQueue for PostgresStore {
                 free.insert(shard);
             }
         }
-        let taken = self.take_worker(worker, shard);
+        let taken = self.take_worker(&mut client, worker, shard);
         if let Ok(Taken::Owned(recovered)) = taken {
             return Ok((
                 Box::new(PostgresOwnership {

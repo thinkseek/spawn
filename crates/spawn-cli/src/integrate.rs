@@ -3656,7 +3656,7 @@ impl Integrator {
         }
         let steps = self.steps(store, &pending, &owner_moved, owner_judge);
         let mut sync_lines = Vec::new();
-        let _ = crate::dispatch::digest::sync_external_main(store, "integrate", &mut sync_lines);
+        crate::dispatch::digest::sync_external_main(store, "integrate", &mut sync_lines);
         for line in sync_lines {
             println!("{line}");
         }

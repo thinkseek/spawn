@@ -44,6 +44,22 @@ pub enum StoreError {
     Unreachable(String),
 }
 
+impl StoreError {
+    /// The same error, its message led by `what` was being done: the kind
+    /// stays, so an unreachable database is still read as one
+    /// ([`is_unreachable`]). A lost lease names its command already.
+    #[must_use]
+    pub fn during(self, what: &str) -> Self {
+        match self {
+            Self::Rejected(message) => Self::Rejected(format!("{what}: {message}")),
+            Self::Corrupt(message) => Self::Corrupt(format!("{what}: {message}")),
+            Self::Backend(message) => Self::Backend(format!("{what}: {message}")),
+            Self::Unreachable(message) => Self::Unreachable(format!("{what}: {message}")),
+            lost @ Self::LeaseLost { .. } => lost,
+        }
+    }
+}
+
 /// The prefix of every [`StoreError::Unreachable`]: what a caller holding
 /// only the error's text reads to tell "the database is not there" from
 /// "the database said no" (`is_unreachable`).

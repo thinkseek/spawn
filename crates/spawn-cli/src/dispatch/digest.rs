@@ -1160,36 +1160,11 @@ pub(crate) const SOURCE_MAIN_SYNCED_KIND: &str = "source_main_synced";
 /// `refs/heads/main` advances outside `spawn integrate`'s own landing path.
 pub(crate) const SOURCE_MAIN_ADVANCED_KIND: &str = "source_main_advanced";
 
-/// The kinds of alert row a dispatcher pass reads: the main-movement
-/// notices ([`sync_external_main`] anchors on both, [`main_advanced_news`]
-/// tells the second).
+/// The kinds of alert row the dispatcher reads: the main-movement notices
+/// ([`sync_external_main`] anchors on both, [`main_advanced_news`] tells
+/// the second). Each reads only these, not every alert row.
 pub(crate) const MAIN_NOTICE_KINDS: [&str; 2] =
     [SOURCE_MAIN_SYNCED_KIND, SOURCE_MAIN_ADVANCED_KIND];
-
-/// The main-movement notices among the alert rows
-/// ([`MAIN_NOTICE_KINDS`]), read at most once a dispatcher pass: the
-/// external-main sync reads them first and hands them on to the digest's
-/// news, unless a notice it recorded may have changed them.
-pub(crate) enum MainNotices {
-    /// Read this pass, and nothing recorded since.
-    Read(Vec<Value>),
-    /// Not read this pass, or a notice may have been recorded since: the
-    /// reader reads them.
-    Unread,
-}
-
-impl MainNotices {
-    /// The notices: the rows at hand, or read now.
-    pub(crate) fn rows(
-        self,
-        store: &PostgresStore,
-    ) -> Result<Vec<Value>, spawn_core::port::StoreError> {
-        match self {
-            Self::Read(rows) => Ok(rows),
-            Self::Unread => store.alert_rows_of(&MAIN_NOTICE_KINDS),
-        }
-    }
-}
 
 const EXTERNAL_MAIN_SUBJECT_LIMIT: usize = 5;
 const EXTERNAL_MAIN_SUBJECT_CHARS: usize = 120;
@@ -1534,41 +1509,32 @@ fn record_notice_idempotent(store: &PostgresStore, record: &Value) -> Result<Opt
 /// Detect external `refs/heads/main` movements across open/active local mission
 /// repositories outside `spawn integrate`'s own landing path and record
 /// deduplicated durable notices for the supervisor digest. Returns the count of
-/// watched local sources, and the main-movement notices it read, while no
-/// notice it recorded since may have changed them ([`MainNotices`]).
+/// watched local sources.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn sync_external_main(
     store: &PostgresStore,
     caller: &str,
     lines: &mut Vec<String>,
-) -> (usize, MainNotices) {
+) -> usize {
     let watched = match watched_local_sources(store) {
         Ok(watched) => watched,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: {error}"));
-            return (0, MainNotices::Unread);
+            return 0;
         }
     };
     if watched.is_empty() {
-        return (0, MainNotices::Unread);
+        return 0;
     }
     let rows = match store.alert_rows_of(&MAIN_NOTICE_KINDS) {
         Ok(rows) => rows,
         Err(error) => {
             lines.push(format!("{caller}: external main sync: alert_rows: {error}"));
-            return (watched.len(), MainNotices::Unread);
+            return watched.len();
         }
     };
     let anchors = latest_sync_anchors(&rows);
     let gated_states = gated_source_states(store);
-    // Whether a notice may have been recorded since `rows` were read: one
-    // recorded now, or a record whose outcome is not known.
-    let mut recorded = false;
-    let mut record = |record: &Value| {
-        let outcome = record_notice_idempotent(store, record);
-        recorded |= !matches!(outcome, Ok(None));
-        outcome
-    };
 
     for (source, missions) in &watched {
         let current_head = match read_local_main(source) {
@@ -1601,7 +1567,7 @@ pub(crate) fn sync_external_main(
                     "missions": missions,
                 },
             });
-            if let Err(error) = record(&init_record) {
+            if let Err(error) = record_notice_idempotent(store, &init_record) {
                 lines.push(format!("{caller}: external main sync {source}: {error}"));
             }
             continue;
@@ -1648,7 +1614,7 @@ pub(crate) fn sync_external_main(
                         "missions": missions,
                     },
                 });
-                if let Err(error) = record(&synced_record) {
+                if let Err(error) = record_notice_idempotent(store, &synced_record) {
                     lines.push(format!("{caller}: external main sync {source}: {error}"));
                 }
                 continue;
@@ -1678,7 +1644,7 @@ pub(crate) fn sync_external_main(
                     "missions": missions,
                 },
             });
-            if let Err(error) = record(&synced_record) {
+            if let Err(error) = record_notice_idempotent(store, &synced_record) {
                 lines.push(format!("{caller}: external main sync {source}: {error}"));
             }
             continue;
@@ -1713,7 +1679,7 @@ pub(crate) fn sync_external_main(
                 "missions": missions,
             },
         });
-        match record(&adv_record) {
+        match record_notice_idempotent(store, &adv_record) {
             Ok(Some(event_id)) => lines.push(format!(
                 "{caller}: external main advance on {source} ({}..{}, {}): recorded event \
                  #{event_id}",
@@ -1728,12 +1694,7 @@ pub(crate) fn sync_external_main(
         }
     }
 
-    let notices = if recorded {
-        MainNotices::Unread
-    } else {
-        MainNotices::Read(rows)
-    };
-    (watched.len(), notices)
+    watched.len()
 }
 
 /// Digest news items for external `refs/heads/main` movements stored in

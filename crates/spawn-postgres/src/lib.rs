@@ -543,7 +543,9 @@ pub struct PostgresStore {
     /// Bridge workers owned on this session, with the shard each serves.
     /// PostgreSQL advisory locks are re-entrant on one session, so this map
     /// still refuses a second Bridge; [`Self::reconnect`] takes their locks
-    /// again on a new session.
+    /// again on a new session. Read and changed only under the session lock
+    /// (`client`), with the locks it names taken or let go in the same
+    /// stretch.
     workers: Arc<Mutex<std::collections::HashMap<String, spawn_core::port::BridgeShard>>>,
     /// The password in the URL this store connected with: the owner's, when
     /// it migrates, and the key the logins' passwords are derived from.
@@ -647,33 +649,53 @@ impl PostgresStore {
     /// not be reached: everyone holding this store goes on with it, and
     /// nothing they built from what it read is read again.
     ///
-    /// The new session is opened first, so a database still out of reach
-    /// leaves the old one as it was. Then the old one lets each Bridge
-    /// worker the store owns go, as the owner's guard does when dropped, and
-    /// is closed: a session still alive (the pass failed on another
-    /// connection) frees its locks before the new one asks for them, and one
-    /// already gone refuses at once. What it held is taken again on the new
-    /// one: its schema, and each of those workers, as
+    /// The new session is opened first ([`Self::open_session`]), so a
+    /// database still out of reach leaves the old one as it was, and the
+    /// store's users go on with the old one meanwhile. Then it is put in
+    /// place under the session lock ([`Self::put_session`]): the old session
+    /// lets each Bridge worker the store owns go, as the owner's guard does
+    /// when dropped, and is closed, so a session still alive (the pass
+    /// failed on another connection) frees its locks before the new one asks
+    /// for them, and one already gone refuses at once. What it held is taken
+    /// again on the new one: its schema, and each of those workers, as
     /// [`CommandQueue::recover_worker_for_shard`] takes it (the lock, the
     /// shard's registration, the worker's live leases claimable at once).
     /// A worker whose lock another session holds meanwhile is refused, as a
     /// second owner's recover is: the caller must not use the worker's queue
     /// until a later reconnect takes it. The statements the old session
-    /// prepared went with it.
+    /// prepared went with it. An error names the step that failed.
     ///
     /// [`CommandQueue::recover_worker_for_shard`]: spawn_core::port::CommandQueue::recover_worker_for_shard
     pub fn reconnect(&self) -> Result<(), StoreError> {
-        let fresh = session_config(self.url.expose_secret(), &self.options)?
-            .connect(NoTls)
-            .map_err(|error| backend(&error))?;
+        self.put_session(self.open_session()?)
+    }
+
+    /// A new session for this store, from its URL and options; the store's
+    /// own session stays in use meanwhile.
+    fn open_session(&self) -> Result<Client, StoreError> {
+        session_config(self.url.expose_secret(), &self.options)
+            .and_then(|config| config.connect(NoTls).map_err(|error| backend(&error)))
+            .map_err(|error| error.during("reconnect: connect"))
+    }
+
+    /// Put `fresh` in place of the store's session, all under the session
+    /// lock: the Bridge workers it owns are read, let go on the old session,
+    /// and taken on the new one in one stretch that no ownership guard's
+    /// drop and no other reconnect can enter, so a worker whose guard is
+    /// gone is never taken again, and no session takes a worker twice.
+    fn put_session(&self, fresh: Client) -> Result<(), StoreError> {
+        let mut client = self.lock();
         let workers = self
             .workers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut client = self.lock();
         for worker in workers.keys() {
-            command_queue::let_worker_go(&mut client, worker);
+            // Said, and the session closed all the same: closing it lets
+            // its locks go.
+            if let Err(error) = command_queue::let_worker_go(&mut client, worker) {
+                eprintln!("spawn: {}", error.during("reconnect"));
+            }
         }
         drop(std::mem::replace(&mut *client, fresh));
         self.statements
@@ -682,12 +704,15 @@ impl PostgresStore {
             .0
             .clear();
         if let Some(schema) = self.schema.schema_name() {
-            enter_schema(&mut client, schema)?;
+            enter_schema(&mut client, schema)
+                .map_err(|error| error.during("reconnect: enter the schema"))?;
         }
-        drop(client);
         for (worker, shard) in workers {
-            if let command_queue::Taken::ElsewhereHeld = self.take_worker(&worker, shard)? {
-                return Err(command_queue::still_owned(&worker));
+            let taken = self
+                .take_worker(&mut client, &worker, shard)
+                .map_err(|error| error.during("reconnect"))?;
+            if let command_queue::Taken::ElsewhereHeld = taken {
+                return Err(command_queue::still_owned(&worker).during("reconnect"));
             }
         }
         Ok(())
@@ -1409,17 +1434,17 @@ impl Statements {
 }
 
 /// Whether the server refused a prepared statement it would have run
-/// parsed afresh: one prepared before a migration changed what it returns
-/// ("cached plan must not change result type"), or one the session no longer
-/// has. Both are refused before the statement runs.
+/// parsed afresh: one the session no longer has (`26000`), or one prepared
+/// before a migration changed what it returns (`0A000` from the plan cache's
+/// `RevalidateCachedQuery`, "cached plan must not change result type").
+/// Both are refused before the statement runs. Told by code and the
+/// server's routine, never by the message, which the server translates
+/// (`lc_messages`).
 fn stale_statement(error: &postgres::Error) -> bool {
-    error.code().is_some_and(|code| {
-        *code == postgres::error::SqlState::INVALID_SQL_STATEMENT_NAME
-            || (*code == postgres::error::SqlState::FEATURE_NOT_SUPPORTED
-                && error.as_db_error().is_some_and(|db| {
-                    db.message()
-                        .contains("cached plan must not change result type")
-                }))
+    error.as_db_error().is_some_and(|db| {
+        *db.code() == postgres::error::SqlState::INVALID_SQL_STATEMENT_NAME
+            || (*db.code() == postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+                && db.routine() == Some("RevalidateCachedQuery"))
     })
 }
 
@@ -1767,6 +1792,291 @@ mod tests {
             store.query(READ, &[]).expect("read in its schema")[0].len(),
             2
         );
+    }
+
+    /// An owner connection in `schema`, beside the stores a case runs.
+    fn admin_in(schema: &crate::testing::TestSchema) -> postgres::Client {
+        let mut client =
+            postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin connection");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("enter the schema");
+        client
+    }
+
+    /// The sessions holding `worker`'s Bridge lock in `client`'s schema
+    /// (`pg_locks` shows a two-key advisory lock's keys as unsigned).
+    fn worker_holders(client: &mut postgres::Client, worker: &str) -> Vec<i32> {
+        client
+            .query(
+                "select pid from pg_locks
+                  where locktype = 'advisory' and granted and objsubid = 2
+                    and classid::bigint = 1399957338
+                    and objid::bigint
+                        = hashtext(current_schema() || ':bridge:' || $1)::bigint & 4294967295",
+                &[&worker],
+            )
+            .expect("the lock's holders")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// A reconnect reads the Bridge workers its store owns, lets them go on
+    /// the old session and takes them on the new one in one stretch under
+    /// the session lock (PR #356 review, round 2): an ownership guard
+    /// dropped while a reconnect is under way, its new session open and not
+    /// yet in place, is gone from what the reconnect takes, so no session
+    /// is left holding a worker with no guard to let it go. Reconnects in
+    /// turn, and from two threads at once, hold the worker once each: the
+    /// guard dropped after them lets it go. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_reconnect_never_takes_a_worker_whose_guard_was_dropped() {
+        use spawn_core::port::{CommandQueue, StoreError};
+        const WORKER: &str = "guard-dropped";
+        // Dropped after the stores (declared before them).
+        let schema = crate::testing::TestSchema::new("reconnect_guard");
+        let store = schema.store();
+        let other = schema.store();
+        let mut admin = admin_in(&schema);
+        let refused = |taken: Result<(), StoreError>| matches!(taken, Err(StoreError::Rejected(why)) if why.contains("still owned"));
+
+        let (guard, _) = store.recover_worker(WORKER).expect("own the worker");
+        for _ in 0..2 {
+            store.reconnect().expect("reconnect");
+            assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+            assert!(refused(other.recover_worker(WORKER).map(drop)));
+        }
+        // Reconnects from two threads at once: each puts its session in
+        // place and takes the worker on it in turn, never on another's.
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..3 {
+                        store.reconnect().expect("reconnect");
+                    }
+                });
+            }
+        });
+        assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+        assert!(refused(other.recover_worker(WORKER).map(drop)));
+        drop(guard);
+        assert!(worker_holders(&mut admin, WORKER).is_empty(), "held once");
+
+        // The guard drops while a reconnect is under way, and the worker
+        // is taken and let go elsewhere meanwhile.
+        let (guard, _) = store.recover_worker(WORKER).expect("own the worker again");
+        let fresh = store.open_session().expect("the reconnect's new session");
+        drop(guard);
+        let (meanwhile, _) = other
+            .recover_worker(WORKER)
+            .expect("the guard let the worker go");
+        drop(meanwhile);
+        store.put_session(fresh).expect("the new session in place");
+        assert!(
+            worker_holders(&mut admin, WORKER).is_empty(),
+            "the reconnect took a worker whose guard was dropped"
+        );
+        let (taken, _) = other.recover_worker(WORKER).expect("the worker is free");
+        assert!(refused(store.recover_worker(WORKER).map(drop)));
+        drop(taken);
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
+    }
+
+    /// The server's refusal of a stale plan is told by its code and the
+    /// routine that raised it, never by its words, which the server writes
+    /// in the session's language (PR #356 review, round 2): under French
+    /// messages, a statement prepared before its table changed is prepared
+    /// again and run, as in English; and a function that raises the same
+    /// code with the English words of a stale plan runs once, its error
+    /// returned. The French part needs a server with French messages (an
+    /// `fr_FR` locale, translations, a login that may set `lc_messages`);
+    /// without one it says so, and the rest runs in the server's language.
+    /// Needs `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_stale_plan_is_told_by_its_code_and_routine_not_its_words() {
+        const READ: &str = "select * from stale_probe";
+        const STALE_WORDS: &str = "cached plan must not change result type";
+        // Dropped after the store (declared before it).
+        let schema = crate::testing::TestSchema::new("stale_words");
+        let store = schema.store();
+        store
+            .lock()
+            .batch_execute(&format!(
+                "create table stale_probe (a int); insert into stale_probe values (1);
+                 create sequence stale_like_runs;
+                 create function stale_like() returns int language plpgsql as $$
+                 begin
+                     perform nextval('stale_like_runs');
+                     raise exception using errcode = '0A000', message = '{STALE_WORDS}';
+                 end $$"
+            ))
+            .expect("the probe's table and function");
+        let french = ["fr_FR.UTF-8", "fr_FR.utf8"].into_iter().any(|locale| {
+            store
+                .lock()
+                .batch_execute(&format!("set lc_messages to '{locale}'"))
+                .is_ok()
+        });
+        assert_eq!(store.query(READ, &[]).expect("read")[0].len(), 1);
+
+        // What the server says to a statement prepared before the change.
+        let mut client = store.lock();
+        let before = client.prepare(READ).expect("prepare");
+        client
+            .batch_execute("alter table stale_probe add column b text")
+            .expect("a column more");
+        let stale = client.query(&before, &[]).expect_err("a stale plan");
+        drop(client);
+        let said = stale.as_db_error().expect("the server's refusal");
+        assert_eq!(
+            said.code(),
+            &postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(said.routine(), Some("RevalidateCachedQuery"));
+        let in_french = french && said.message() != STALE_WORDS;
+        if !in_french {
+            eprintln!(
+                "a_stale_plan_is_told_by_its_code_and_routine_not_its_words: \
+                 no French messages on this server; the stale plan was read in English"
+            );
+        }
+
+        assert_eq!(
+            store
+                .query(READ, &[])
+                .expect("prepared again and run, whatever the words")[0]
+                .len(),
+            2
+        );
+        let raised = store
+            .query("select stale_like()", &[])
+            .expect_err("the function's own error");
+        assert!(raised.to_string().contains("0A000"), "{raised}");
+        let runs: i64 = store
+            .lock()
+            .query_one(
+                "select case when is_called then last_value else 0 end from stale_like_runs",
+                &[],
+            )
+            .expect("the runs")
+            .get(0);
+        assert_eq!(runs, 1, "an error worded like a stale plan was run again");
+    }
+
+    /// A live session that cannot let its worker go says so, naming the
+    /// worker and the step, and still lets the lock go (PR #356 review,
+    /// round 2: the failure was dropped unsaid); the registration left
+    /// behind is read as absent, its lock gone. A session already gone has
+    /// nothing to let go: that is no failure. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_worker_a_live_session_cannot_let_go_is_reported_by_name() {
+        use spawn_core::port::CommandQueue;
+        const WORKER: &str = "cannot-let-go";
+        // Dropped after the store (declared before it).
+        let schema = crate::testing::TestSchema::new("let_go_report");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+        let mut blocker = admin_in(&schema);
+        blocker
+            .batch_execute("begin; lock table spawn_bridge_shards in share mode")
+            .expect("hold the registrations still");
+        store
+            .lock()
+            .batch_execute("set lock_timeout to '40ms'")
+            .expect("a short wait");
+        let failed = super::command_queue::let_worker_go(&mut store.lock(), WORKER)
+            .expect_err("the unregistration waited past its timeout");
+        let said = failed.to_string();
+        assert!(
+            said.contains(&format!("Bridge worker {WORKER}: unregister: ")),
+            "{said}"
+        );
+        assert!(
+            worker_holders(&mut admin, WORKER).is_empty(),
+            "the lock is let go all the same"
+        );
+        blocker.batch_execute("rollback").expect("let go");
+        let left: i64 = admin
+            .query_one(
+                "select count(*) from spawn_bridge_shards where worker = $1",
+                &[&WORKER],
+            )
+            .expect("the registrations")
+            .get(0);
+        assert_eq!(left, 1, "the registration is left behind");
+        let coverage = store
+            .shard_coverage()
+            .expect("the coverage")
+            .expect("a registered cluster");
+        assert_eq!(coverage.missing, [0], "read as absent: its lock is gone");
+
+        // A session already gone.
+        let pid: i32 = store
+            .lock()
+            .query_one("select pg_backend_pid()", &[])
+            .expect("the store's session")
+            .get(0);
+        let ended: bool = admin
+            .query_one("select pg_terminate_backend($1, 5000)", &[&pid])
+            .expect("end the store's session")
+            .get(0);
+        assert!(ended);
+        super::command_queue::let_worker_go(&mut store.lock(), WORKER)
+            .expect("nothing to let go on a session already gone");
+        drop(owned);
+    }
+
+    /// A reconnect that fails says which step failed (PR #356 review, round
+    /// 2): one whose new session cannot register its worker's shard names
+    /// the reconnect, the worker and the step, and leaves the worker's lock
+    /// free; the next reconnect takes the worker. Needs
+    /// `SPAWN_TEST_DATABASE_URL`, like the integration tests.
+    #[test]
+    fn a_failed_reconnect_names_its_step() {
+        use spawn_core::port::{CommandQueue, StoreError};
+        const WORKER: &str = "reconnect-step";
+        // Dropped after the stores (declared before them).
+        let schema = crate::testing::TestSchema::new("reconnect_step");
+        let store = super::PostgresStore::connect_in_schema_with_options(
+            schema.url(),
+            schema.name(),
+            &ConnectOptions {
+                passfile: crate::testing::test_passfile(),
+                statement_timeout: Some(std::time::Duration::from_secs(1)),
+            },
+        )
+        .expect("a store whose statements give up after a second");
+        let other = schema.store();
+        let mut admin = admin_in(&schema);
+        let (owned, _) = store.recover_worker(WORKER).expect("own the worker");
+        let mut blocker = admin_in(&schema);
+        blocker
+            .batch_execute("begin; lock table spawn_bridge_shards in share mode")
+            .expect("hold the registrations still");
+        let failed = store
+            .reconnect()
+            .expect_err("the new session could not register the shard");
+        let said = failed.to_string();
+        assert!(
+            said.contains(&format!(
+                "reconnect: Bridge worker {WORKER}: register its shard: "
+            )),
+            "{said}"
+        );
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
+        blocker.batch_execute("rollback").expect("let go");
+        store.reconnect().expect("the next reconnect");
+        assert_eq!(worker_holders(&mut admin, WORKER).len(), 1);
+        assert!(matches!(
+            other.recover_worker(WORKER),
+            Err(StoreError::Rejected(why)) if why.contains("still owned")
+        ));
+        drop(owned);
+        assert!(worker_holders(&mut admin, WORKER).is_empty());
     }
 
     /// [`a_migration_without_the_owner_password_turns_the_logins_off`]'s check

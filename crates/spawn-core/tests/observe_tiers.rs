@@ -64,13 +64,13 @@ impl StateJudge for Scripted {
 struct Context;
 
 impl ObservationContext for Context {
-    fn shown(&self, _session: &SessionId) -> Shown {
-        Shown {
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
             screen_tail: Some(
                 "claude: Should I delete the old parser? Please confirm.\n$ ".to_string(),
             ),
             task: Some("Speed up ingest".to_string()),
-        }
+        })
     }
 }
 
@@ -272,6 +272,53 @@ fn an_idle_prompt_goes_to_the_model_with_screen_and_task() {
     assert_eq!(last.needs_human, Some(0.96));
     assert!(last.attention, "a blocked agent asks for attention");
     assert!(last.evidence.is_some(), "the evidence is kept for audit");
+}
+
+/// A context whose store is cut for its first read, and answers as
+/// [`Context`] after.
+struct CutOnce(AtomicUsize);
+
+impl ObservationContext for CutOnce {
+    fn shown(&self, session: &SessionId) -> Result<Shown, StoreError> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(StoreError::Unreachable(
+                "the context's session was cut".into(),
+            ));
+        }
+        Context.shown(session)
+    }
+}
+
+/// A context the store could not read ends the tick before the model is
+/// asked: no judgement is written without the task and screen it rests on,
+/// and the session stays due, judged with its context at the next tick.
+#[test]
+fn a_context_that_cannot_be_read_ends_the_tick_before_any_judgement() {
+    let judge = Scripted::new(Ok(blocked_answer()));
+    let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+    let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+    let log: Arc<dyn EventLog> = store.clone();
+    let mut observer = Observer::new(log)
+        .with_judge(judge.clone())
+        .with_clock(clock)
+        .with_context(Arc::new(CutOnce(AtomicUsize::new(0))));
+    started(&store);
+    turn_stopped(&store);
+
+    let cut = observer.tick().expect_err("the context could not be read");
+    assert!(matches!(cut, StoreError::Unreachable(_)), "{cut}");
+    assert_eq!(
+        judge.calls(),
+        0,
+        "the model is not asked without its context"
+    );
+    assert!(observations(&store).is_empty(), "no judgement is written");
+
+    assert_eq!(observer.tick().expect("the context reads again"), 1);
+    assert_eq!(judge.calls(), 1);
+    let seen = judge.seen.lock().expect("lock").clone().expect("input");
+    assert_eq!(seen.task.as_deref(), Some("Speed up ingest"));
+    assert_eq!(observations(&store).len(), 1);
 }
 
 #[test]
@@ -725,14 +772,14 @@ fn a_restarted_observer_corrects_a_stale_row() {
 struct Supervisor;
 
 impl ObservationContext for Supervisor {
-    fn shown(&self, _session: &SessionId) -> Shown {
-        Shown {
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
             screen_tail: Some(
                 "you: deploy it\nclaude: The build is green.\nclaude: HUMAN: which region?\n$ "
                     .to_string(),
             ),
             task: None,
-        }
+        })
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -749,15 +796,15 @@ impl ObservationContext for Supervisor {
 struct ToolOutput;
 
 impl ObservationContext for ToolOutput {
-    fn shown(&self, _session: &SessionId) -> Shown {
-        Shown {
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown {
             screen_tail: Some(
                 "you: show the notes\ntool: Bash (cat NOTES.md)\nHUMAN: ask about the region\n\
                  claude: Those are the notes.\n$ "
                     .to_string(),
             ),
             task: None,
-        }
+        })
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -796,8 +843,8 @@ fn a_human_line_in_a_tools_output_asks_nobody() {
 struct Perpetual;
 
 impl ObservationContext for Perpetual {
-    fn shown(&self, _session: &SessionId) -> Shown {
-        Shown::default()
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown::default())
     }
 
     fn perpetual(&self, _session: &SessionId) -> bool {
@@ -925,9 +972,9 @@ struct Counting {
 }
 
 impl ObservationContext for Counting {
-    fn shown(&self, _session: &SessionId) -> Shown {
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
         self.shown.fetch_add(1, Ordering::SeqCst);
-        Shown::default()
+        Ok(Shown::default())
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
@@ -1025,8 +1072,8 @@ fn a_perpetual_session_is_never_completed() {
 struct ReplyOnly(String);
 
 impl ObservationContext for ReplyOnly {
-    fn shown(&self, _session: &SessionId) -> Shown {
-        Shown::default()
+    fn shown(&self, _session: &SessionId) -> Result<Shown, StoreError> {
+        Ok(Shown::default())
     }
 
     fn reply(&self, _workspace: &WorkspaceId, _transcript: &str) -> Option<String> {
