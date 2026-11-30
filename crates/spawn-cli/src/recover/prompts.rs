@@ -1,6 +1,8 @@
 //! What the agent is told: the revival's text, the nudge, and a handoff's
 //! prompt, each naming the interruption.
 
+use spawn_core::mission::TaskState;
+
 use super::names::CauseExt;
 use super::one::One;
 use super::records::Interrupted;
@@ -77,6 +79,16 @@ impl One<'_> {
             let summary = supervise::handoff(self.store);
             return (format!("{text}{summary}{interruption}"), Some(hash));
         }
+        // A worker holding a contracted task (a resident's included) gets
+        // its stub, the interruption one of its notes: one binding, within
+        // the stub's bound, which the revival's header never doubles
+        // (`deliver::under_held_contract`).
+        if let Some(task) = self.row_task().filter(|task| {
+            task.contract.is_some()
+                && matches!(task.state, TaskState::Delivered | TaskState::Revise)
+        }) {
+            return (deliver::task_prompt_with(task, &[&interruption]), None);
+        }
         if let Some(charter) = self.residents.get(&self.row.session_id) {
             let name = self
                 .row
@@ -88,11 +100,11 @@ impl One<'_> {
                 None,
             );
         }
-        let brief = self.row_task().map_or_else(
-            || "You are a Spawn worker. Continue your task.".to_string(),
-            deliver::task_prompt,
+        let prompt = self.row_task().map_or_else(
+            || format!("You are a Spawn worker. Continue your task.{interruption}"),
+            |task| deliver::task_prompt_with(task, &[&interruption]),
         );
-        (format!("{brief}{interruption}"), None)
+        (prompt, None)
     }
 
     /// The session's latest delivered task, if any.

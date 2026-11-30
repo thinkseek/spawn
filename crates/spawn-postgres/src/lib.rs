@@ -246,7 +246,9 @@ mod commit_map;
 pub mod control_mask;
 mod coord;
 mod coord_assign;
+mod coord_drift;
 mod coord_read;
+mod coord_view;
 mod cost;
 pub mod d6_refs;
 mod device_tokens;
@@ -264,6 +266,7 @@ mod passfile;
 pub mod provenance;
 mod recovery;
 mod remote_jobs;
+mod replay_cache;
 mod row;
 mod scorecard;
 mod sessions;
@@ -277,6 +280,7 @@ pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMat
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
+pub use coord_drift::{DriftTarget, MissionHandoff, PendingDrift};
 pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,
@@ -311,6 +315,7 @@ pub use remote_jobs::{
     MIN_NODE_LOST_MS, NodeAction, NodeEnroll, NodeFailoverPolicy, NodeStatus, NodeV1, RemoteJob,
     RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, SweepOutcome,
 };
+pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;
 pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionState, TimelineEntry,

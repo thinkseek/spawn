@@ -73,7 +73,8 @@ use serde_json::json;
 use spawn_postgres::PostgresStore;
 
 use super::{
-    Mission, TITLE_CHARS, commit_landing, cut, git, merged_tree, record, source_head, unlandable,
+    Mission, TITLE_CHARS, commit_landing, cut, git, merged_tree, record, record_id, source_head,
+    unlandable,
 };
 use crate::sources;
 
@@ -537,7 +538,8 @@ fn moved(
     moved_with(store, request, from, to, &json!({}))
 }
 
-/// [`moved`], with `extra` on the record (an owner judging's `verdict`).
+/// [`moved`], with `extra` on the record (an owner judging's `verdict`),
+/// then the drift it causes ([`crate::drift::main_moved`]).
 pub(super) fn moved_with(
     store: &PostgresStore,
     request: &Request,
@@ -550,7 +552,14 @@ pub(super) fn moved_with(
     if let (Some(target), Some(extra)) = (move_record.as_object_mut(), extra.as_object()) {
         target.extend(extra.clone());
     }
-    record(store, &move_record)?;
+    let event = record_id(store, &move_record)?;
+    // What the owner's move means for the open contracted tasks on the
+    // source, judged under the hold the caller still holds, so the `to` a
+    // drift names is this recorded move's (crate::drift). Never fails the
+    // move: what goes wrong is said.
+    for line in crate::drift::main_moved(store, &request.source, (from, to), event, None) {
+        println!("integrate: {line}");
+    }
     Ok(Outcome::Applied {
         from: from.to_string(),
         to: to.to_string(),

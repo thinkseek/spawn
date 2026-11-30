@@ -73,7 +73,9 @@ These are not about process lifetime. They break when two versions meet.
    text, read whatever it names. A field added to a variant is optional
    (`serde(default)`, left out when unset), so a record from before it
    reads, and a reader from before it ignores it: `session.native_started`
-   gained `engine_version` this way.
+   gained `engine_version` this way. The newest variant is `session.compacted`
+   (`EventKind::SessionCompacted`, written when a Claude session compacts its
+   context): see the rollback paragraph under [Deploying](#deploying).
 2. **The schema.** `migrate()` runs `create or replace` on every connect. An
    additive column or view is safe for a reader built before it. A removed or renamed
    column is not. `spawn loop` holds one connection, so a migrated schema takes
@@ -373,6 +375,17 @@ previous binary cannot decode the log. For example, a binary whose
 `notice.received` halts on the first one in the log, as one that lacks
 `message.typed` or `message.taken` (objective 045) does (and one whose
 `CommandAction` lacks `discard` fails that command); roll forward instead.
+
+`session.compacted` (`EventKind::SessionCompacted`, super-agent context
+PR-3) makes a deploy roll-forward-only. The Observer writes it for Claude
+Code's `compact_boundary` line, which any Claude session prints at its first
+automatic compaction, so the first one usually lands within hours of the
+deploy. From then on a binary without the variant halts: `spawn.prev` from
+before PR-3, and any `N-1` node of a mixed-version fleet, hits
+`StoreError::Corrupt` on its next tick and exits 1. Upgrade every process
+and node that reads the log before, or together with, the release that
+ingests it, and roll forward rather than back once a compaction is in the
+log.
 Rolling back from a binary whose gates run in units (gate v2 step 2) to one
 that runs them as children: stop the gates first (`systemctl --user stop
 'spawn-gate-*'`) and remove `$SPAWN_WORKSPACE_ROOT/judgings/`, with

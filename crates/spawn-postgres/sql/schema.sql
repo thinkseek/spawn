@@ -2482,6 +2482,10 @@ create index if not exists mission_tasks_agent on mission_tasks (agent_id, id);
 -- `coord_contracts`: every revision of every task's contract
 -- (`task.contracted`), as recorded: `digest` is the sha256 of its
 -- canonical spawn-context-v1 bytes, `contract` their JSON.
+-- `valid_digests`: the contract digests a drift of the task may name while
+-- this revision is its latest (spawn_coord_valid_digests): this one's, and
+-- those of the revisions it only extends with shared leases (an automatic
+-- extension answers no drift); a substantive revision starts it again.
 create table if not exists coord_contracts (
     task     bigint  not null,
     revision integer not null check (revision >= 1),
@@ -2491,8 +2495,11 @@ create table if not exists coord_contracts (
     contract jsonb   not null,
     event    bigint  not null,
     at_ms    bigint  not null,
+    valid_digests text[] not null default array[]::text[],
     primary key (task, revision)
 );
+alter table coord_contracts add column if not exists valid_digests text[] not null
+    default array[]::text[];
 create index if not exists coord_contracts_digest on coord_contracts (digest);
 
 -- `coord_leases`: the leases of each open task's latest contract revision,
@@ -2544,6 +2551,62 @@ language sql stable as $$
                 or (k.state = 'accepted' and m.gate is not null)))
 $$;
 revoke execute on function spawn_coord_task_open(bigint) from public;
+
+-- Whether contract `p_next` only extends `p_prev` with shared leases, as
+-- the dispatcher's automatic extension does (crate spawn-cli's
+-- `drift::checkpoints`): every field but `revision` and `leases` the same,
+-- every lease of `p_prev` kept, and at least one lease added, each shared.
+-- Leases are canonical objects, so array containment is set inclusion.
+create or replace function spawn_coord_shared_extension(p_prev jsonb, p_next jsonb)
+returns boolean language sql immutable as $$
+    select (p_prev - 'revision' - 'leases') = (p_next - 'revision' - 'leases')
+       and (p_next -> 'leases') @> (p_prev -> 'leases')
+       and jsonb_array_length(p_next -> 'leases') > jsonb_array_length(p_prev -> 'leases')
+       and not exists (
+           select 1 from jsonb_array_elements(p_next -> 'leases') as l(lease)
+            where not (p_prev -> 'leases') @> jsonb_build_array(l.lease)
+              and l.lease ->> 'mode' is distinct from 'shared')
+$$;
+revoke execute on function spawn_coord_shared_extension(jsonb, jsonb) from public;
+
+-- `valid_digests` of revision `p_revision` of task `p_task`'s contract
+-- (digest `p_digest`, JSON `p_contract`), as spawn_control_apply folds it:
+-- the previous revision's with this digest appended when this revision
+-- only extends it with shared leases (spawn_coord_shared_extension), else
+-- this digest alone. A drift written under any of them stays the task's
+-- until it is answered (a merge, a note, a substantive revision, the
+-- task's close); spawn_task_drifted takes any of them.
+create or replace function spawn_coord_valid_digests(p_task bigint, p_revision integer,
+                                                     p_digest text, p_contract jsonb)
+returns text[] language sql stable as $$
+    select coalesce(
+        (select p.valid_digests || p_digest from coord_contracts p
+          where p.task = p_task and p.revision = p_revision - 1
+            and cardinality(p.valid_digests) > 0
+            and spawn_coord_shared_extension(p.contract, p_contract) is true),
+        array[p_digest])
+$$;
+revoke execute on function spawn_coord_valid_digests(bigint, integer, text, jsonb) from public;
+
+-- Rows from before `valid_digests`, filled in revision order with what
+-- spawn_control_apply writes for a new row (a refold writes the same);
+-- a row already filled is left alone, and with none to fill (every connect
+-- after the first) the chain is not walked at all.
+with recursive chain (task, revision, valid) as (
+    select c.task, c.revision, array[c.digest] from coord_contracts c
+     where c.revision = 1
+       and exists (select 1 from coord_contracts e where cardinality(e.valid_digests) = 0)
+    union all
+    select n.task, n.revision,
+           case when spawn_coord_shared_extension(p.contract, n.contract) is true
+                then ch.valid || n.digest else array[n.digest] end
+      from chain ch
+      join coord_contracts p on p.task = ch.task and p.revision = ch.revision
+      join coord_contracts n on n.task = ch.task and n.revision = ch.revision + 1)
+update coord_contracts c set valid_digests = ch.valid
+  from chain ch
+ where c.task = ch.task and c.revision = ch.revision and cardinality(c.valid_digests) = 0;
+update coord_contracts set valid_digests = array[digest] where cardinality(valid_digests) = 0;
 
 -- Whether lease (`p_kind`, `p_root`) covers `p_path`: the file itself, or
 -- the directory or anything below it, component by component (`src/a`
@@ -4234,12 +4297,17 @@ begin
         -- continuation's contract takes over the leases its predecessor
         -- kept when it went over budget (spawn_coord_handover_predecessor,
         -- the rule spawn_task_contract exempts it by).
+        -- `valid_digests` carries the previous revision's forward when this
+        -- one only extends it with shared leases (spawn_coord_valid_digests).
         insert into coord_contracts (task, revision, mission, source, digest, contract,
-                                     event, at_ms)
+                                     valid_digests, event, at_ms)
         values (v_id, (p_record ->> 'revision')::integer,
                 (p_record -> 'contract' ->> 'mission')::bigint,
                 p_record -> 'contract' ->> 'source', p_record ->> 'digest',
-                p_record -> 'contract', p_event, p_at)
+                p_record -> 'contract',
+                spawn_coord_valid_digests(v_id, (p_record ->> 'revision')::integer,
+                                          p_record ->> 'digest', p_record -> 'contract'),
+                p_event, p_at)
         on conflict (task, revision) do nothing;
         delete from coord_leases
          where task = v_id or task = spawn_coord_handover_predecessor(v_id);
@@ -5321,13 +5389,16 @@ revoke execute on function spawn_coord_refuse(text, text), spawn_coord_fields(js
     spawn_coord_canonical_handoff(jsonb) from public;
 
 -- The repository task `p_task`'s worker mounts, by the workspace router's
--- rule (`AGENT_SOURCE`): the first source of the mission behind its
--- agent's first task, unless the agent ran before that task; `default`
--- otherwise (the default repository, or a mission with no source). A
--- source is an absolute path or a URL, never `default`; the two
--- repositories `default` stands for share one lease namespace, which only
--- ever adds collisions. A contract's source must be this: its leases are
--- taken where its worker works.
+-- rule (`AGENT_SOURCE`): the first source of the mission behind the first
+-- task that came to its agent, unless the agent ran before that task came;
+-- `default` otherwise (the default repository, or a mission with no
+-- source). A task came to its agent when it was created, or when it was
+-- last stolen (`stolen_at_ms`, objective 239): never by lowest id, which
+-- would move a taker's repository to that of an older task stolen from a
+-- busy worker after the taker was mounted elsewhere. A source is an absolute path or a URL, never
+-- `default`; the two repositories `default` stands for share one lease
+-- namespace, which only ever adds collisions. A contract's source must be
+-- this: its leases are taken where its worker works.
 create or replace function spawn_coord_task_repo(p_task bigint) returns text
 language sql stable as $$
     select coalesce((select m.sources ->> 0
@@ -5336,8 +5407,10 @@ language sql stable as $$
                         and not exists (select 1 from spawn_events e
                                          where e.agent_id = t.agent_id
                                            and e.event_name = 'execution.started'
-                                           and e.recorded_at_ms < k.created_at_ms)
-                      order by k.id limit 1), 'default')
+                                           and e.recorded_at_ms
+                                               < coalesce(k.stolen_at_ms, k.created_at_ms))
+                      order by coalesce(k.stolen_at_ms, k.created_at_ms), k.id limit 1),
+                    'default')
       from mission_tasks t where t.id = p_task
 $$;
 revoke execute on function spawn_coord_task_repo(bigint) from public;
@@ -5502,6 +5575,95 @@ begin
     return spawn_control_record_keyed(jsonb_build_object(
         'type', 'decision.recorded', 'digest', v_digest, 'decision', v_decision),
         'decision-' || v_digest);
+end $$;
+
+-- Record a drift under an open task (`task.drifted`, a
+-- `coord::DriftRecord` whose `task` is the record's `id`): what a move under
+-- it means for it, decided when the move happens. Owner only: the
+-- integrator writes it for a move of main, the dispatcher for a sibling's
+-- checkpoint. Every drift names the contract it was judged against, which
+-- must be the task's latest (a newer revision already answers it), and
+-- the event that caused it, which must be recorded (docs/design.md §14):
+-- - `main_moved` names a `task.landed` or `source.moved` record whose
+--   `from` and `to` are the drift's: an integrator stopped between its
+--   push and its record has no landing to name, so no drift is written;
+--   keyed `drift-<task>-main-<to>`;
+-- - `sibling_touched` names the `artifact.committed` of the sibling's
+--   checkpoint `commit`, in the sibling's session; keyed
+--   `drift-<task>-sib-<event>`.
+-- The same key again is the record already made: a restarted integrator or
+-- dispatcher judges the same move again under the same key. Anything else
+-- is refused with 22023. Folded into no table: the dispatcher reads it.
+create or replace function spawn_task_drifted(p_record jsonb)
+returns bigint language plpgsql security definer as $$
+declare
+    v_task bigint;
+    v_lock_mission bigint;
+    v_digest text;
+    v_valid text[];
+    v_cause jsonb := p_record -> 'cause';
+    v_event bigint;
+    v_caused jsonb;
+    v_key text;
+    v_sibling mission_tasks;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not record drifts', session_user using errcode = '42501';
+    end if;
+    if p_record ->> 'type' is distinct from 'task.drifted'
+       or jsonb_typeof(p_record -> 'id') is distinct from 'number'
+       or jsonb_typeof(v_cause -> 'event') is distinct from 'number'
+       or p_record -> 'action' ->> 'type' is null
+       or p_record -> 'action' ->> 'type' not in ('refresh_facts', 'rebase', 'replan') then
+        raise exception 'task.drifted names its task, its cause''s event and its action: %', p_record
+            using errcode = '22023';
+    end if;
+    v_task := (p_record ->> 'id')::bigint;
+    v_event := (v_cause ->> 'event')::bigint;
+    select mission_id into v_lock_mission from mission_tasks where id = v_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if not spawn_coord_task_open(v_task) then
+        raise exception 'task % is closed: nothing drifts under it', v_task using errcode = '22023';
+    end if;
+    -- The latest revision, or one it only extends with shared leases: an
+    -- automatic extension written while the integrator judged answers no
+    -- drift (coord_contracts.valid_digests).
+    select c.digest, c.valid_digests into v_digest, v_valid from coord_contracts c
+     where c.task = v_task order by c.revision desc limit 1;
+    if v_digest is null or (p_record ->> 'contract' = any(v_valid)) is not true then
+        raise exception 'task %''s drift names contract %, not its latest (%) nor one the latest only extends with shared leases',
+            v_task, p_record ->> 'contract', coalesce(v_digest, 'none') using errcode = '22023';
+    end if;
+    if v_cause ->> 'type' = 'main_moved' then
+        select e.kind -> 'detail' -> 'record' into v_caused from spawn_events e
+         where e.id = v_event and e.session_id = 'session_control'
+           and e.event_name = 'control.recorded';
+        if v_caused ->> 'type' is null
+           or v_caused ->> 'type' not in ('task.landed', 'source.moved')
+           or v_caused ->> 'from' is distinct from v_cause ->> 'from'
+           or v_caused ->> 'to' is distinct from v_cause ->> 'to' then
+            raise exception 'task %''s drift names event %, which records no move of main from % to %',
+                v_task, v_event, v_cause ->> 'from', v_cause ->> 'to' using errcode = '22023';
+        end if;
+        v_key := format('drift-%s-main-%s', v_task, v_cause ->> 'to');
+    elsif v_cause ->> 'type' = 'sibling_touched' then
+        select * into v_sibling from mission_tasks
+         where id = spawn_record_id(v_cause ->> 'task');
+        if not found or v_sibling.id = v_task or not exists (
+               select 1 from spawn_events e
+                where e.id = v_event and e.session_id = v_sibling.session_id
+                  and e.event_name = 'artifact.committed'
+                  and e.kind -> 'detail' -> 'artifact' ->> 'commit' = v_cause ->> 'commit') then
+            raise exception 'task %''s drift names event %, which is no checkpoint % of task %',
+                v_task, v_event, v_cause ->> 'commit', v_cause ->> 'task' using errcode = '22023';
+        end if;
+        v_key := format('drift-%s-sib-%s', v_task, v_event);
+    else
+        raise exception 'a drift''s cause is main_moved or sibling_touched, not %', v_cause ->> 'type'
+            using errcode = '22023';
+    end if;
+    return spawn_control_record_keyed(p_record, v_key);
 end $$;
 
 -- Whether a report of `p_task` whose content has digest `p_digest` was
@@ -11308,8 +11470,9 @@ from spawn_task_spans t
 where t.outcome is not null;
 
 -- Every escalation: each distinct tag of the dispatcher's inputs into the
--- supervisor (`Escalation::tag`, `<session> <id>`; a charter's tag is not
--- one), once, at the first command that carried it.
+-- supervisor (`Escalation::tag`, `<session> <id>`; a charter's tag and a
+-- coordinator view's, `context <digest>`, are not one), once, at the first
+-- command that carried it.
 create or replace view spawn_escalations as
 select distinct on (g.tag) c.created_at_ms as at_ms, g.tag, c.id as command_id
 from spawn_commands c
@@ -11318,6 +11481,7 @@ cross join lateral jsonb_array_elements_text(
          else '[]'::jsonb end) g(tag)
 where c.principal = 'spawn-dispatch' and c.session_id = 'session_supervisor'
   and c.action ->> 'type' = 'input' and g.tag like '% %' and g.tag not like 'charter %'
+  and g.tag not like 'context %'
 order by g.tag, c.id;
 
 revoke all on mission_missions, mission_residents, mission_tasks, mission_source_holds,
@@ -11343,6 +11507,7 @@ begin
         'spawn_task_delivered(bigint, bigint)', 'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)',
+        'spawn_task_drifted(jsonb)',
         'spawn_task_report_unfinished(bigint, text, jsonb, text, bigint)',
         'spawn_task_report_unfinished_recorded(bigint, text)',
         'spawn_task_fork_failed(bigint, bigint, text, text)',

@@ -178,3 +178,38 @@ fn old_side_meta_and_unknown_lines_give_nothing() {
         vec![("turn.stopped".into(), Some("u9".into()))]
     );
 }
+
+/// Claude Code writes a `compact_boundary` system line when it compacts
+/// the session's context: it is `session.compacted`, keyed by the line, so
+/// reading the transcript again records it once; the trigger and the tokens
+/// before it come from its `compactMetadata` when it has one. A
+/// sub-agent's compaction is the sub-agent's.
+#[test]
+fn a_compact_boundary_line_is_session_compacted_once() {
+    let line = format!(
+        r#"{{"type":"system","subtype":"compact_boundary","uuid":"c1",{AT},"content":"Conversation compacted","compactMetadata":{{"trigger":"auto","preTokens":155000}}}}"#
+    );
+    assert_eq!(
+        kinds(&line),
+        vec![("session.compacted".into(), Some("c1:compacted".into()))]
+    );
+    assert_eq!(
+        claude_line(&line)[0].kind,
+        EventKind::SessionCompacted {
+            trigger: Some("auto".into()),
+            pre_tokens: Some(155_000),
+        }
+    );
+    let bare = format!(r#"{{"type":"system","subtype":"compact_boundary","uuid":"c2",{AT}}}"#);
+    assert_eq!(
+        claude_line(&bare)[0].kind,
+        EventKind::SessionCompacted {
+            trigger: None,
+            pre_tokens: None,
+        }
+    );
+    let sidechain = format!(
+        r#"{{"type":"system","subtype":"compact_boundary","uuid":"c3","isSidechain":true,{AT}}}"#
+    );
+    assert!(claude_line(&sidechain).is_empty());
+}

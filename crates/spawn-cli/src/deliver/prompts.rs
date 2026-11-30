@@ -96,6 +96,21 @@ pub(crate) fn task_prompt(task: &TaskRow) -> String {
     )
 }
 
+/// [`task_prompt`] with `notes` after it (what a new native session is told
+/// of the session it replaces): a contracted task's go inside its stub's
+/// bound, as its notes, so the start stays within [`super::stub::STUB_CAP`]
+/// and opens with one binding; a brief-only task's follow its prompt.
+pub(crate) fn task_prompt_with(task: &TaskRow, notes: &[&str]) -> String {
+    if let Some(held) = &task.contract {
+        return contracted(task, held, Delivery::Start, notes);
+    }
+    let mut prompt = task_prompt(task);
+    for note in notes {
+        prompt.push_str(note);
+    }
+    prompt
+}
+
 /// What a live worker gets typed for a task: a new task, or a revision. A
 /// revision opens with a header no one can read as the answer to a question
 /// the worker left open (it may be typed at a BLOCKED worker's prompt).

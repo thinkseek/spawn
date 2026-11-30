@@ -1789,20 +1789,41 @@ select coalesce(jsonb_agg(jsonb_build_object('name', name, 'agent_id', agent_id,
 pub(crate) const RETIRED_RESIDENTS: &str =
     "select agent_id, session_id from mission_residents where state = 'retired'";
 
-/// First source of the mission behind an agent's first task. `$1` agent.
+/// When a task (aliased `k`) came to its agent: its creation, or its
+/// latest `task.stolen` (`stolen_at_ms`, work stealing, objective 239).
+/// SQL's `spawn_coord_task_repo` reads the same.
+macro_rules! arrival {
+    () => {
+        "coalesce(k.stolen_at_ms, k.created_at_ms)"
+    };
+}
+
+/// First source of the mission behind the first task that came to an
+/// agent. `$1` agent.
 ///
-/// An agent whose first execution started before its first task was
+/// An agent whose first execution started before its first task came was
 /// mounted from the default repository (`SPAWN_GIT_REPO`), where its branch
 /// lives (a resident started before it had work): it stays there, read from
-/// the records (`execution.started` against the task's creation, one clock),
+/// the records (`execution.started` against the task's arrival, one clock),
 /// so its checkpoints find the branch it was mounted on. No row then.
-pub(crate) const AGENT_SOURCE: &str = "select m.sources ->> 0
+///
+/// A task's arrival, not its id, orders the agent's tasks: a queued task
+/// stolen from a busy worker is older than the taker's own, and read by id
+/// it would move the taker's workspace to its mission's repository after
+/// the taker was mounted elsewhere (and the giver's to its next task's).
+pub(crate) const AGENT_SOURCE: &str = concat!(
+    "select m.sources ->> 0
                    from mission_tasks k join mission_missions m on m.id = k.mission_id
                   where k.agent_id = $1
                     and not exists (select 1 from spawn_events e
                                      where e.agent_id = $1 and e.event_name = 'execution.started'
-                                       and e.recorded_at_ms < k.created_at_ms)
-                  order by k.id limit 1";
+                                       and e.recorded_at_ms < ",
+    arrival!(),
+    ")
+                  order by ",
+    arrival!(),
+    ", k.id limit 1"
+);
 
 /// Agents with a task still open (not cancelled, not landed) and the
 /// source their workspace comes from, by [`AGENT_SOURCE`]'s rule (the
@@ -1810,19 +1831,25 @@ pub(crate) const AGENT_SOURCE: &str = "select m.sources ->> 0
 /// the default repository, published by no mission): the branches a
 /// restarted Bridge publishes again, since its pusher's queue lived in
 /// memory.
-pub(crate) const PUBLISHING_AGENTS: &str = "select a.agent_id,
+pub(crate) const PUBLISHING_AGENTS: &str = concat!(
+    "select a.agent_id,
                         (select m.sources ->> 0
                            from mission_tasks k join mission_missions m on m.id = k.mission_id
                           where k.agent_id = a.agent_id
-                          order by k.id limit 1)
+                          order by ",
+    arrival!(),
+    ", k.id limit 1)
                    from (select distinct agent_id from mission_tasks
                           where state not in ('cancelled', 'landed')) a
                   where not exists (
                           select 1 from spawn_events e
                            where e.agent_id = a.agent_id and e.event_name = 'execution.started'
-                             and e.recorded_at_ms < (select min(k.created_at_ms) from mission_tasks k
+                             and e.recorded_at_ms < (select min(",
+    arrival!(),
+    ") from mission_tasks k
                                                       where k.agent_id = a.agent_id))
-                  order by a.agent_id";
+                  order by a.agent_id"
+);
 
 /// The owner's landing requests (`source.push_requested`, `spawn mission
 /// push`) that have no outcome yet (a `source.moved` or a
@@ -3147,6 +3174,7 @@ impl PostgresStore {
         }
 
         let meta = json!({
+            "through_seq": rows.last().map(|row| row.get::<_, i64>(0)),
             "total_rows": total_rows,
             "parsed_rows": records.len(),
             "warnings": warnings,
@@ -3160,18 +3188,19 @@ impl PostgresStore {
     /// Replay `session_control` into deterministic [`TaskEpisode`] projections
     /// and summary counts, optionally filtered to `mission_id` after full
     /// stream folding so mission and resident closure rules remain exact.
+    /// Folds the whole stream; [`Self::replay_episodes_cached`] resumes from
+    /// a checkpoint instead.
     pub fn replay_episodes(
         &self,
         mission_id: Option<i64>,
         strict: bool,
     ) -> Result<(Vec<TaskEpisode>, Value), StoreError> {
         let (records, stream_meta) = self.control_record_stream(strict)?;
-        let mut episodes = replay_task_episodes(&records);
-        if let Some(mid) = mission_id {
-            episodes.retain(|ep| ep.mission_id == mid);
-        }
-        let summary = summarize_episodes(&episodes, &stream_meta);
-        Ok((episodes, summary))
+        Ok(episodes_summary(
+            replay_task_episodes(&records),
+            mission_id,
+            &stream_meta,
+        ))
     }
 
     /// Compare replayed [`TaskEpisode`] projections against `mission_tasks` SQL
@@ -3247,6 +3276,20 @@ select id, mission_id, state, revisions, quality_rejections, difficulty,
   from mission_tasks
  where ($1::bigint is null or mission_id = $1)
  order by id";
+
+/// The episodes of `mission_id` (every one for `None`) among `episodes`,
+/// folded from the whole stream, and their summary over `stream_meta`.
+pub(crate) fn episodes_summary(
+    mut episodes: Vec<TaskEpisode>,
+    mission_id: Option<i64>,
+    stream_meta: &Value,
+) -> (Vec<TaskEpisode>, Value) {
+    if let Some(mid) = mission_id {
+        episodes.retain(|ep| ep.mission_id == mid);
+    }
+    let summary = summarize_episodes(&episodes, stream_meta);
+    (episodes, summary)
+}
 
 fn summarize_episodes(episodes: &[TaskEpisode], stream_meta: &Value) -> Value {
     let mut landed: u64 = 0;

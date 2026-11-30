@@ -6486,9 +6486,14 @@ fn expire_holds(store: &PostgresStore) -> Result<(), String> {
 }
 
 pub(crate) fn record(store: &PostgresStore, value: &Value) -> Result<(), String> {
+    record_id(store, value).map(|_| ())
+}
+
+/// [`record`], returning the record's event id: what a drift caused by the
+/// record names (`crate::drift`).
+pub(crate) fn record_id(store: &PostgresStore, value: &Value) -> Result<i64, String> {
     store
         .integrator_record(&judging::named(&bound(value)))
-        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
