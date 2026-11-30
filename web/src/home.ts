@@ -12,7 +12,7 @@ import type { Alert } from "./api";
 import type { Attention, AttentionItem } from "./attention";
 import { itemSince, questionSummary } from "./attention.ts";
 import type { Activity, FleetAgent, FleetHealth } from "./fleet";
-import { reachable, statusSince, statusWords, type StatusKind } from "./agentStatus.ts";
+import { statusSince, statusWords, type StatusKind } from "./agentStatus.ts";
 import type { Locale } from "./i18n.ts";
 import type { Mission, Missions, MissionTask } from "./missions";
 import type { FleetContext, TaskRef } from "./ordering";
@@ -1378,7 +1378,7 @@ export function buildSystemStatusModel(input: SystemStatusInput): SystemStatusMo
   // By status (agentStatus.ts), never the judge's states: live is what a
   // Bridge watches running.
   const count = (kind: StatusKind) => agents?.filter((agent) => agent.status?.kind === kind).length ?? 0;
-  const agentsLive = agents ? agents.filter((agent) => reachable(agent.status)).length : (health?.live ?? 0);
+  const agentsLive = agents ? agents.filter((agent) => agent.watched).length : (health?.live ?? 0);
   const agentsTotal = health?.agents_total ?? (agents?.length ?? 0);
   const workingCount = count("working");
   const idleCount = count("idle");

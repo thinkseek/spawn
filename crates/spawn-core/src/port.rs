@@ -315,12 +315,17 @@ pub trait CommandQueue: Send + Sync {
     }
 
     /// Record that `worker`, which owns its name ([`Self::recover_worker`]),
-    /// has just finished a pass over its engines: every execution of its
-    /// shard still recorded running had a live engine, or its end is under
-    /// way. The record a reader of the fleet trusts a running record by
-    /// (spawn-postgres `bridge_watch`); taking the name clears it. A queue
-    /// that keeps no worker registry records nothing.
-    fn record_engine_check(&self, _worker: &str) -> Result<(), StoreError> {
+    /// has just looked up the runner of every execution of its shard and saw
+    /// the engines of `running` (none of them being ended) running: the
+    /// record a reader of the fleet trusts a running record by, for that
+    /// execution only, and only while this owner holds the name
+    /// (spawn-postgres `spawn_watched_executions`). Taking the name clears
+    /// it. A queue that keeps no worker registry records nothing.
+    fn record_engine_check(
+        &self,
+        _worker: &str,
+        _running: &[crate::id::ExecutionId],
+    ) -> Result<(), StoreError> {
         Ok(())
     }
 

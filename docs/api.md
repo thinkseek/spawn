@@ -130,8 +130,9 @@ writes nothing, so the page knows before it offers the box.
 | POST | `/api/features/associate` | Associates one file with features and saves the registry | `spawn features associate --path <file> --feature <id>` | web (Coverage) |
 
 A refused restart or reassign is 409 with `{"error", "refused"}`:
-`refused` is `no_task_to_move` (the session holds no delivered task: there
-is nothing to restart or reassign) or `key_used` (the request's key was
+`refused` is `not_movable` (the session holds no delivered task, or its
+task stopped being delivered or its mission or worker closed, perhaps while
+the page looked) or `key_used` (the request's key was
 used for another move), and `error` says so in plain words. A page shows
 its own words for the kind, never `error`; `/api/fleet`'s
 `delivered_task` and `status` say beforehand whether a move can be made
@@ -493,9 +494,7 @@ The row's other facts for it: `ended` (`{"cause", "exit_code", "signal",
 restart or reassign would move, and whether the store lets it be
 reassigned, by the reassign's own rule `spawn_task_may_reassign`, false
 for a gated mission closed `done`; null when none) and `activity.turn_seq`,
-`activity.current_tool_at_ms`. `liveness_state` (`active_heartbeat`,
-`quiet_working`, `loop_stalled`, `waiting_idle`, `blocked`, `offline`) is
-worded from `status`. An agent card offers restart and reassign only with
+`activity.current_tool_at_ms`. An agent card offers restart and reassign only with
 a `delivered_task` and a status other than `unreachable`, reassign only
 when `may_reassign`, and otherwise says why in plain words.
 

@@ -3,7 +3,13 @@
 // words the same way, and the moves an agent card offers in each state.
 // The judge's state (`state`, `judgement`) is its opinion, shown as such
 // in the Jev panel, never as the agent's status: only `needs_owner`, a fact
-// of the agent's records, reads "waiting for you".
+// of the agent's records, reads "Needs you".
+//
+// A page shows four states, each with one plain reason and one next
+// action: Working, Idle, Needs you, Offline. Offline covers `ended` and
+// `unreachable`, kept apart in the data (history, recovery) and in the
+// reason. Whether a message reaches the agent now is the server's
+// `watched` (a Bridge vouches for its engine), never read from the status.
 //
 // Pure: no runtime imports, so `node --test` loads it as it is
 // (test/agentStatus.test.ts).
@@ -26,7 +32,7 @@ export type End =
   | { how: "killed"; signal: number }
   | { how: "stopped" }
   /** The Bridge found no runner of its own running it, and no exit status. */
-  | { how: "lost"; evidence: string | null }
+  | { how: "lost" }
   | { how: "never_started" };
 
 export type AgentStatus =
@@ -84,7 +90,7 @@ function normalizeEnd(value: unknown): End | null {
     case "stopped":
       return { how: "stopped" };
     case "lost":
-      return { how: "lost", evidence: words(end.evidence) };
+      return { how: "lost" };
     case "never_started":
       return { how: "never_started" };
     default:
@@ -120,70 +126,65 @@ export function statusSince(status: AgentStatus | null): number | null {
   return status.kind === "ended" ? status.at_ms : status.since_ms;
 }
 
-/** Whether a Bridge watches it and its engine runs: a message typed now
- * reaches it. */
-export function reachable(status: AgentStatus | null): boolean {
-  return status?.kind === "working" || status?.kind === "idle" || status?.kind === "needs_owner";
-}
-
 export type StatusTone = "success" | "info" | "warning" | "muted";
 
-/** A status in words: its one label, its tone, and what more there is to
- * say (null when nothing). */
+/** A status in words: one of four labels, its tone, its reason in one
+ * plain line, and the one thing the owner may do next. */
 export interface StatusWords {
   label: string;
   tone: StatusTone;
-  detail: string | null;
+  reason: string;
+  action: string;
 }
 
-function endWords(end: End, locale: Locale): StatusWords {
+function offline(reason: string, action: string, locale: Locale): StatusWords {
+  return { label: tr(locale, "离线", "Offline"), tone: "muted", reason, action };
+}
+
+function endReason(end: End, locale: Locale): string {
   switch (end.how) {
     case "exited":
       return end.code === null || end.code === 0
-        ? { label: tr(locale, "已退出", "Exited"), tone: "muted", detail: null }
-        : {
-            label: tr(locale, `已退出（${end.code}）`, `Exited (${end.code})`),
-            tone: "warning",
-            detail: tr(locale, `引擎以退出码 ${end.code} 退出`, `The engine exited with status ${end.code}`),
-          };
+        ? tr(locale, "它的引擎已正常退出", "Its engine exited")
+        : tr(locale, `它的引擎以退出码 ${end.code} 退出`, `Its engine exited with status ${end.code}`);
     case "killed":
-      return {
-        label: tr(locale, `已终止（信号 ${end.signal}）`, `Killed (signal ${end.signal})`),
-        tone: "warning",
-        detail: tr(locale, `引擎被信号 ${end.signal} 终止`, `A signal (${end.signal}) killed the engine`),
-      };
+      return tr(locale, `它的引擎被信号 ${end.signal} 终止`, `A signal (${end.signal}) killed its engine`);
     case "stopped":
-      return { label: tr(locale, "已停止", "Stopped"), tone: "muted", detail: null };
+      return tr(locale, "它被停止了", "It was stopped");
     case "lost":
-      return {
-        label: tr(locale, "引擎已消失", "Engine gone"),
-        tone: "warning",
-        detail: end.evidence ?? tr(locale, "Bridge 找不到它的终端，也没有退出码", "The Bridge found its terminal gone, with no exit status"),
-      };
+      return tr(locale, "它的引擎消失了，没有留下退出码", "Its engine disappeared without an exit status");
     case "never_started":
-      return { label: tr(locale, "未启动", "Not started"), tone: "muted", detail: null };
+      return tr(locale, "它从未启动", "It never started");
   }
 }
 
 function askWords(ask: Ask, locale: Locale): StatusWords {
+  const label = tr(locale, "等你处理", "Needs you");
   switch (ask.what) {
     case "permission":
       return {
-        label: tr(locale, "等你批准", "Needs your approval"),
+        label,
         tone: "warning",
-        detail: tr(locale, "它的屏幕上开着一个权限确认", "A permission prompt is open on its screen"),
+        reason: tr(locale, "它的屏幕上开着一个权限确认", "A permission prompt is open on its screen"),
+        action: tr(locale, "批准或拒绝", "Approve or deny it"),
       };
     case "question":
-      return { label: tr(locale, "等你回答", "Waiting for your answer"), tone: "warning", detail: ask.text };
+      return {
+        label,
+        tone: "warning",
+        reason: ask.text ?? tr(locale, "它问了你一个问题", "It asked you a question"),
+        action: tr(locale, "回答它", "Answer it"),
+      };
     case "end_stalled":
       return {
-        label: tr(locale, "等你处理", "Needs you"),
+        label,
         tone: "warning",
-        detail: tr(
+        reason: tr(
           locale,
-          "它的执行一直结束不了，工作还挂在工作区里，需要人来处理",
-          "Its execution's end keeps failing; its work stays mounted until a person settles it",
+          "它的引擎已停下，但收尾一直失败，工作还挂在工作区里",
+          "Its engine stopped but its end keeps failing; its work stays mounted",
         ),
+        action: tr(locale, "处理它的工作区", "Settle its work"),
       };
   }
 }
@@ -192,28 +193,50 @@ function askWords(ask: Ask, locale: Locale): StatusWords {
  * got no status from its server says so rather than guess. */
 export function statusWords(status: AgentStatus | null, locale: Locale): StatusWords {
   if (status === null) {
-    return { label: tr(locale, "状态未知", "Status unknown"), tone: "muted", detail: null };
+    return offline(
+      tr(locale, "服务器没有给出它的状态", "The server sent no status for it"),
+      tr(locale, "刷新页面", "Refresh the page"),
+      locale,
+    );
   }
   switch (status.kind) {
     case "working":
-      return { label: tr(locale, "工作中", "Working"), tone: "success", detail: null };
+      return {
+        label: tr(locale, "工作中", "Working"),
+        tone: "success",
+        reason: tr(locale, "它正在跑一轮、一个工具调用或它自己的后台任务", "A turn, a tool call or a job of its own is running"),
+        action: tr(locale, "看它在做什么", "Watch it work"),
+      };
     case "idle":
-      return { label: tr(locale, "空闲", "Idle"), tone: "muted", detail: null };
+      return {
+        label: tr(locale, "空闲", "Idle"),
+        tone: "info",
+        reason: tr(locale, "它这一轮已结束，没有待办", "Its turn ended and nothing is pending"),
+        action: tr(locale, "给它安排工作", "Give it work"),
+      };
     case "needs_owner":
       return askWords(status.ask, locale);
     case "ended":
-      return endWords(status.end, locale);
+      return offline(endReason(status.end, locale), tr(locale, "查看它做过什么", "See what it did"), locale);
     case "unreachable":
-      return {
-        label: tr(locale, "失联", "Unreachable"),
-        tone: "warning",
-        detail: tr(
+      return offline(
+        tr(
           locale,
-          "没有 Bridge 在看它：工厂循环停了，或它的主机断了。它的引擎是否还在运行无从得知，发给它的消息也送不到。",
-          "No Bridge watches it: the factory loop is down or its host is cut off. Nothing can tell whether its engine still runs, and nothing typed reaches it.",
+          "近 2 分钟没有 Bridge 确认它的引擎在运行：工厂循环停了、在重启，或断开了",
+          "No Bridge has seen its engine run in the last 2 minutes: the factory loop is down, restarting or cut off",
         ),
-      };
+        tr(locale, "检查工厂循环", "Check the factory loop"),
+        locale,
+      );
   }
+}
+
+/** Why nothing typed (a message, a key) reaches the agent now, or null
+ * when something does: only while a Bridge vouches for its live execution
+ * (the server's `watched`), whatever its status says. A stalled end, an
+ * ended or unreachable agent is never watched. */
+export function closedReason(watched: boolean, status: AgentStatus | null, locale: Locale): string | null {
+  return watched ? null : statusWords(status, locale).reason;
 }
 
 /** A move a person makes on an agent card (`POST /api/sessions/<id>/restart`,
@@ -266,23 +289,18 @@ export function cardMoves(
 
 /** Why a move was refused, in plain words, never the server's raw text:
  * by the server's closed `refused` kind on a 409, else by the answer's
- * status. `status` is the agent's status as the page shows it. */
-export function moveRefusalWords(
-  httpStatus: number | null,
-  body: unknown,
-  status: AgentStatus | null,
-  locale: Locale,
-): string {
+ * status. */
+export function moveRefusalWords(httpStatus: number | null, body: unknown, locale: Locale): string {
   if (httpStatus === null) return tr(locale, "连不上服务器，请稍后再试", "Cannot reach the server; try again shortly");
   if (httpStatus === 401 || httpStatus === 403) {
     return tr(locale, "这个页面只读，不能重启或改派", "This page is read-only here: it cannot restart or reassign");
   }
   const refused = object(body)?.refused;
-  if (httpStatus === 409 && refused === "no_task_to_move") {
+  if (httpStatus === 409 && refused === "not_movable") {
     return tr(
       locale,
-      `${statusWords(status, locale).label}：没有进行中的任务，无需重启或改派`,
-      `${statusWords(status, locale).label}: no task in progress, so there is nothing to restart or reassign`,
+      "现在不能重启或改派：它没有进行中的任务，或它的任务、任务组刚变了；请刷新后再看",
+      "It cannot be restarted or reassigned now: it holds no task in progress, or its task or mission just changed; refresh and look again",
     );
   }
   if (httpStatus === 409 && refused === "key_used") {

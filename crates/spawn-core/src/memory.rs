@@ -227,6 +227,9 @@ impl Drop for Held {
 #[derive(Default)]
 struct MemoryOwners {
     workers: HashSet<String>,
+    /// Per worker, the engine checks it recorded since it last took its
+    /// name ([`CommandQueue::record_engine_check`]), oldest first.
+    engine_checks: std::collections::HashMap<String, Vec<Vec<ExecutionId>>>,
     live_shards: std::collections::HashMap<String, (u16, u16)>,
     shard_total: Option<u16>,
 }
@@ -393,6 +396,18 @@ impl MemoryStore {
     /// Every terminal start so far, in order. Test helper.
     pub fn launches(&self) -> Vec<Launch> {
         self.lock().launches.clone()
+    }
+
+    /// The engine checks `worker` recorded since it last took its name,
+    /// oldest first. Test helper.
+    pub fn engine_checks(&self, worker: &str) -> Vec<Vec<ExecutionId>> {
+        self.owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine_checks
+            .get(worker)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Make the next text submitted to a terminal fail, as a send whose
@@ -589,6 +604,8 @@ impl CommandQueue for MemoryStore {
             owners
                 .live_shards
                 .insert(worker.to_string(), (index, total));
+            // Taking the name clears its engine checks.
+            owners.engine_checks.insert(worker.to_string(), Vec::new());
             MemoryOwnership {
                 owners: self.owners.clone(),
                 worker: worker.to_string(),
@@ -608,6 +625,17 @@ impl CommandQueue for MemoryStore {
             }
         }
         Ok((Box::new(ownership), recovered))
+    }
+
+    fn record_engine_check(&self, worker: &str, running: &[ExecutionId]) -> Result<(), StoreError> {
+        self.owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine_checks
+            .entry(worker.to_string())
+            .or_default()
+            .push(running.to_vec());
+        Ok(())
     }
 
     fn shard_coverage(&self) -> Result<Option<ShardCoverage>, StoreError> {

@@ -108,10 +108,11 @@ pub struct Bridge {
     /// Per session, most recent liveness recovery timestamp (`execution.cleared`
     /// or succeeded `spawn-liveness` input/resume) for cooldown gating (#109).
     pub(super) liveness_recoveries: HashMap<SessionId, i64>,
-    /// When this Bridge last recorded a finished pass over its engines
+    /// When this Bridge last recorded its engine check, and the executions
+    /// it saw running then
     /// ([`ENGINE_CHECK_RECORD_MS`](super::config::ENGINE_CHECK_RECORD_MS)); `None` until
     /// its first since it took its name.
-    pub(super) engine_check_recorded: Option<i64>,
+    pub(super) engine_check_recorded: Option<(i64, Vec<ExecutionId>)>,
 }
 
 /// How long a Bridge that goes away waits for its kills still under way

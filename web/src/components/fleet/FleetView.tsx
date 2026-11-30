@@ -21,7 +21,6 @@ import { tr } from "../../i18n";
 import type { Missions } from "../../missions";
 import type { FleetContext } from "../../ordering";
 import { effectiveSnapshotFreshness, groupAgents, missingAlwaysOn } from "../../ordering";
-import { reachable } from "../../agentStatus";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import { LiveStatus, PageHeader, useLocale, useNow } from "../ui";
 import { HomeView } from "../home/HomeView";
@@ -87,7 +86,7 @@ export function FleetView({
     const alwaysOn = groupAgents(agents ?? [], context)[0].agents;
     return {
       total: alwaysOn.length + missingAlwaysOn(agents ?? [], context).length,
-      up: alwaysOn.filter((agent) => reachable(agent.status)).length,
+      up: alwaysOn.filter((agent) => agent.watched).length,
     };
   }, [agents, context]);
 

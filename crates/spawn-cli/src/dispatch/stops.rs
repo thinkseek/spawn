@@ -158,6 +158,7 @@ mod tests {
             agent_id: "agent_resident_core".to_string(),
             live: true,
             execution_id: Some("exec_1".to_string()),
+            watched: true,
             end_cause: None,
             observation: None,
             observation_event_id: None,

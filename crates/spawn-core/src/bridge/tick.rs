@@ -3,11 +3,14 @@
 
 use std::time::Duration;
 
+use std::collections::HashMap;
+
 use super::config::ENGINE_CHECK_RECORD_MS;
 use super::report::TickReport;
 use super::state::{Bridge, Handled};
 use crate::command::{Claimed, Outcome};
-use crate::port::{ShardCoveragePolicy, StoreError};
+use crate::id::{ExecutionId, TerminalName};
+use crate::port::{Runner, ShardCoveragePolicy, StoreError};
 
 impl Bridge {
     /// Handle queued commands and advance running executions: the whole
@@ -160,30 +163,89 @@ impl Bridge {
         // `work()` pass is never checked against a stale snapshot.
         self.runners = self.fleet_runners();
         let acted = self.act(&mut report);
-        self.runners = None;
+        let runners = self.runners.take();
         acted?;
-        self.record_engine_check()?;
+        self.record_engine_check(runners.as_ref(), &mut report)?;
         report.notes.append(&mut self.stray_notes);
         Ok(report)
     }
 
-    /// Record the pass over the engines just finished, on the first pass
-    /// since this Bridge took its name and then every
-    /// [`ENGINE_CHECK_RECORD_MS`]: what a reader of the fleet trusts a
-    /// running record by. A Bridge that owns no name records nothing.
-    fn record_engine_check(&mut self) -> Result<(), StoreError> {
+    /// The executions of this shard whose engines run now, by `runners` (the
+    /// pass's fleet answer) or else by asking each terminal: none being
+    /// ended (an end reported, under way or failing, a stale screen), each
+    /// one's runner seen running. `None` when a runner could not be looked
+    /// up: such a pass vouches for nothing.
+    fn running_engines(
+        &self,
+        runners: Option<&HashMap<TerminalName, Runner>>,
+        report: &mut TickReport,
+    ) -> Option<Vec<ExecutionId>> {
+        let mut running = Vec::new();
+        for (session, view) in &self.sessions {
+            let Some(active) = view.active.as_ref() else {
+                continue;
+            };
+            if !self.config.shard.owns_session(session) {
+                continue;
+            }
+            let ending = active.reported_end.is_some()
+                || active.unmounting
+                || active.follow.end_failures > 0
+                || active.follow.killing.is_some()
+                || active.follow.stale.is_some();
+            if ending {
+                continue;
+            }
+            let runner = match runners {
+                Some(runners) => runners.get(&active.terminal()).cloned(),
+                None => match self.terminals.runner(&active.terminal(), &active.workspace) {
+                    Ok(runner) => Some(runner),
+                    Err(error) => {
+                        report.warnings.push(format!(
+                            "runner {}: {error}; no engine check is recorded this pass",
+                            active.terminal()
+                        ));
+                        return None;
+                    }
+                },
+            };
+            if matches!(runner, Some(Runner::Running)) {
+                running.push(active.execution_id.clone());
+            }
+        }
+        running.sort();
+        Some(running)
+    }
+
+    /// Record which engines this Bridge saw running
+    /// ([`CommandQueue::record_engine_check`](crate::port::CommandQueue::record_engine_check)):
+    /// on the first pass since it took its name, whenever that set changes,
+    /// and otherwise every [`ENGINE_CHECK_RECORD_MS`]. Nothing when a runner
+    /// could not be looked up, or when it owns no name.
+    fn record_engine_check(
+        &mut self,
+        runners: Option<&HashMap<TerminalName, Runner>>,
+        report: &mut TickReport,
+    ) -> Result<(), StoreError> {
         if self.ownership.is_none() {
             return Ok(());
         }
+        let Some(running) = self.running_engines(runners, report) else {
+            return Ok(());
+        };
         let now = self.clock.now().0;
         if self
             .engine_check_recorded
-            .is_some_and(|at| now.saturating_sub(at) < ENGINE_CHECK_RECORD_MS)
+            .as_ref()
+            .is_some_and(|(at, seen)| {
+                *seen == running && now.saturating_sub(*at) < ENGINE_CHECK_RECORD_MS
+            })
         {
             return Ok(());
         }
-        self.queue.record_engine_check(&self.config.worker)?;
-        self.engine_check_recorded = Some(now);
+        self.queue
+            .record_engine_check(&self.config.worker, &running)?;
+        self.engine_check_recorded = Some((now, running));
         Ok(())
     }
 

@@ -287,7 +287,11 @@ fn the_page_restarts_and_reassigns_through_its_own_function_alone() {
     else {
         panic!("the supervisor holds no delivered task");
     };
-    assert_eq!(why, MoveRefusal::NoTaskToMove);
+    assert_eq!(why, MoveRefusal::NotMovable);
+    assert!(
+        why.words().contains("or its task or mission changed"),
+        "a refusal that may come from a closure raced with the page never claims only that no task runs"
+    );
     assert!(
         page.human_task(&session, "stop", None, &key("k-bad-action"))
             .is_err(),

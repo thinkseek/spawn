@@ -73,7 +73,7 @@
 //! the old one's last checkpoint), `by` `human`. It answers 202 with
 //! `{"task", "session_id", "agent_id", "principal": "human"}`, the task and
 //! the worker that now carry the work, or 409 `{"error", "refused"}` when
-//! there is no task in progress to move (`refused` `no_task_to_move`) or the
+//! its task cannot be moved now (`refused` `not_movable`) or the
 //! key was another move's (`key_used`), and nothing is recorded. `GET
 //! /api/sessions/<id>` links old and new: each execution's `restart_of` (the
 //! execution of the same session a restart's resume replaced, else null),
@@ -3359,7 +3359,7 @@ const MAX_REASON: usize = 2000;
 /// worker that now carry the work (replaying the same answer when the same
 /// key is sent again with the same session, action and reason), `(409,
 /// {error, refused})` when the store refuses it (`refused`, the closed
-/// [`spawn_postgres::MoveRefusal`]: `no_task_to_move` or `key_used`; `error`,
+/// [`spawn_postgres::MoveRefusal`]: `not_movable` or `key_used`; `error`,
 /// its plain words), or `(status, why)` when a check refuses it.
 fn move_task(
     request: &mut Request,
@@ -6245,8 +6245,7 @@ fn fleet() -> Result<Value, String> {
     health["backups"] = backups(&store)?;
     let mut agents = store.fleet_board().map_err(err)?;
     labels::label_fleet(&mut agents, &label_context(&store)?);
-    let watch = store.bridge_watch().map_err(err)?;
-    agent_status::with_status(&mut agents, &watch, until);
+    agent_status::with_status(&mut agents);
     Ok(json!({
         "generated_at_ms": until,
         "agents": agents,

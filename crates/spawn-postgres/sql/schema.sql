@@ -511,21 +511,50 @@ create table if not exists spawn_shard_topology (
 );
 
 -- Live worker partition slot registrations verified against PG session
--- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`). `checked_ms`: when
--- the worker last finished a pass over its engines (`Bridge::poll`), null
--- from its registration until its first: the fleet's `watched` reads it
--- (spawn-postgres `fleet::BRIDGE_WATCH`), never the lock alone, which a
--- restarted Bridge holds before it has looked at any engine.
+-- advisory locks (`WORKER_LOCK_NAMESPACE = 1399957338`). The worker's last
+-- engine check (`Bridge::poll`, `record_engine_check`): when
+-- (`checked_ms`), by which connection (`checked_pid`, the backend that
+-- holds the worker's lock), and the executions whose engines it saw
+-- running (`checked_executions`); all null from its registration until its
+-- first. What the fleet reads as watched ([`spawn_watched_executions`]),
+-- never the lock alone, which a restarted Bridge holds before it has looked
+-- at any engine.
 create table if not exists spawn_bridge_shards (
-    worker         text    primary key,
-    shard_index    integer not null check (shard_index >= 0),
-    shard_total    integer not null check (shard_total >= 1 and shard_total <= 65535),
-    lock_key       integer not null,
-    registered_ms  bigint  not null,
-    checked_ms     bigint,
+    worker              text    primary key,
+    shard_index         integer not null check (shard_index >= 0),
+    shard_total         integer not null check (shard_total >= 1 and shard_total <= 65535),
+    lock_key            integer not null,
+    registered_ms       bigint  not null,
+    checked_ms          bigint,
+    checked_pid         integer,
+    checked_executions  text[],
     check (shard_index < shard_total)
 );
 alter table spawn_bridge_shards add column if not exists checked_ms bigint;
+alter table spawn_bridge_shards add column if not exists checked_pid integer;
+alter table spawn_bridge_shards add column if not exists checked_executions text[];
+
+-- The executions a Bridge vouches for now: ones its latest engine check saw
+-- running, a check written within the last 2 minutes by the connection that
+-- holds its worker's lock in this database now. A check of a Bridge that
+-- died, and one a replacement has not yet overwritten, matches no lock
+-- holder (its backend is gone), so a replacement vouches for nothing until
+-- its own first pass; an execution being ended is in no check. The fleet
+-- board and the dispatcher's facts read it in the statement that reads the
+-- executions, so an execution row and a check are never of two moments.
+create or replace function spawn_watched_executions() returns setof text
+language sql stable as $$
+    select distinct x
+      from spawn_bridge_shards b, unnest(b.checked_executions) x
+     where b.checked_ms >= spawn_now_ms() - 120000
+       and exists (
+         select 1 from pg_locks l
+          where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
+            and l.granted and l.pid = b.checked_pid
+            and l.database = (select d.oid from pg_database d where d.datname = current_database())
+            and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                        then 4294967296 else 0 end)::integer = b.lock_key)
+$$;
 
 -- A session's latest commands, finished or not: the fleet board's task.
 create index if not exists spawn_commands_session
@@ -923,7 +952,9 @@ begin
         shard_total = excluded.shard_total,
         lock_key = excluded.lock_key,
         registered_ms = excluded.registered_ms,
-        checked_ms = null;
+        checked_ms = null,
+        checked_pid = null,
+        checked_executions = null;
 end
 $$;
 
@@ -10973,9 +11004,15 @@ begin
 end
 $$;
 
--- The reassign's rule, offered on the fleet board: the reader runs it.
+-- The reassign's rule, offered on the fleet board, and the executions a
+-- Bridge vouches for: the reader runs them.
 do $$
 begin
+    execute format('alter function spawn_watched_executions() set search_path = %I, pg_temp',
+                   current_schema());
+    execute 'revoke execute on function spawn_watched_executions() from public';
+    execute format('grant execute on function spawn_watched_executions() to %I',
+                   spawn_login_role('spawn_reader'));
     execute format('alter function spawn_task_may_reassign(bigint) set search_path = %I, pg_temp',
                    current_schema());
     execute 'revoke execute on function spawn_task_may_reassign(bigint) from public';

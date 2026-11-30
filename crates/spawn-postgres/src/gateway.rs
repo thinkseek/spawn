@@ -193,10 +193,10 @@ pub enum HumanTask {
 /// one of the store's two refusals, by its SQLSTATE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveRefusal {
-    /// There is no task in progress to move: the session holds no delivered
-    /// task, or its task stopped being delivered, or its mission or worker
-    /// is closed (SQLSTATE 55000).
-    NoTaskToMove,
+    /// Its task cannot be moved now (SQLSTATE 55000): the session holds no
+    /// delivered task, or its task stopped being delivered or its mission
+    /// or worker closed, perhaps while the page looked.
+    NotMovable,
     /// The idempotency key was used for another restart or reassign
     /// (SQLSTATE 23505): the same move with a new key is taken.
     KeyUsed,
@@ -208,7 +208,7 @@ impl MoveRefusal {
     #[must_use]
     pub const fn key(self) -> &'static str {
         match self {
-            Self::NoTaskToMove => "no_task_to_move",
+            Self::NotMovable => "not_movable",
             Self::KeyUsed => "key_used",
         }
     }
@@ -217,7 +217,9 @@ impl MoveRefusal {
     #[must_use]
     pub const fn words(self) -> &'static str {
         match self {
-            Self::NoTaskToMove => "Nothing to restart or reassign: it holds no task in progress.",
+            Self::NotMovable => {
+                "It cannot be restarted or reassigned now: it holds no task in progress, or its task or mission changed."
+            }
             Self::KeyUsed => {
                 "This request was already used for another restart or reassign; send it again."
             }
@@ -398,7 +400,7 @@ impl PostgresStore {
             Ok(row) => Ok(HumanTask::Moved(row.get::<_, serde_json::Value>(0))),
             Err(error) => match error.as_db_error().map(postgres::error::DbError::code) {
                 Some(&postgres::error::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) => {
-                    Ok(HumanTask::Refused(MoveRefusal::NoTaskToMove))
+                    Ok(HumanTask::Refused(MoveRefusal::NotMovable))
                 }
                 Some(&postgres::error::SqlState::UNIQUE_VIOLATION) => {
                     Ok(HumanTask::Refused(MoveRefusal::KeyUsed))

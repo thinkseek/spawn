@@ -1,6 +1,6 @@
 //! An agent's status on `/api/fleet`: the one closed state a person reads
 //! first about an agent, derived from the agent's records and from whether
-//! a Bridge watches it now.
+//! a Bridge vouches for its engine now.
 //!
 //! ```text
 //! "status": {"kind": "working",     "since_ms": 1793957000000 | null}
@@ -12,50 +12,43 @@
 //!                                   "end": {"how": "exited", "code": 0 | null}
 //!                                        | {"how": "killed", "signal": 9}
 //!                                        | {"how": "stopped"}
-//!                                        | {"how": "lost", "evidence": "..." | null}
+//!                                        | {"how": "lost"}
 //!                                        | {"how": "never_started"}}
 //!         | {"kind": "unreachable", "since_ms": ...}
 //! ```
 //!
 //! - `ended`: the session's latest execution ended (the Bridge's
-//!   `execution.ended`: how, and when), or it never had one.
-//! - `unreachable`: its execution is recorded running, but no Bridge watches
-//!   it now (`watched`: a Bridge of the session's shard holds its lock in
-//!   this database and recorded a finished pass over its engines since it
-//!   took its name, within the last 2 minutes; spawn-postgres
-//!   `BRIDGE_WATCH`). Nothing can tell whether its engine still runs, and
-//!   nothing typed reaches it. `since_ms` is the last record heard from it.
-//!   A Bridge's pass ends an engine that exited or vanished
-//!   (`execution.ended`; an end that keeps failing is `end_stalled`) before
-//!   the pass is recorded, so while one watches, a running record means a
-//!   running engine as of its last pass, a restarted Bridge included.
-//! - `needs_owner`: it waits on its owner, by a fact of its records: a
-//!   permission dialog (the Observer's judgement of this turn says so), a
+//!   `execution.ended`: how, and when), or it never had one. What the
+//!   Bridge saw of a lost one stays on the row (`ended.evidence`), never in
+//!   the status a page words.
+//! - `needs_owner` `end_stalled`: its execution's end keeps failing
+//!   (`execution.end_stalled`): its engine is gone or being killed, and its
+//!   work stays mounted until a person settles it. No engine runs for it, so
+//!   it is never `watched`.
+//! - `unreachable`: its execution is recorded running, but no Bridge vouches
+//!   for its engine now (`watched`, read by the board in the statement that
+//!   reads the execution: spawn-postgres `spawn_watched_executions`, the
+//!   latest engine check of the Bridge that holds its worker's lock now,
+//!   within 2 minutes, saw that execution's runner running and was not
+//!   ending it). Nothing can tell whether its engine still runs, and nothing
+//!   typed reaches it. `since_ms` is the last record heard from it.
+//! - `needs_owner`, otherwise: it waits on its owner, by a fact of its
+//!   records: a permission dialog (the latest of the live execution's
+//!   screen reading and the Observer's judgement of this turn shows one), a
 //!   question (a `HUMAN:` line the Observer read in the reply its turn
-//!   ended on, or an open call of a question tool, [`QUESTION_TOOLS`]), or
-//!   an end that keeps failing (`execution.end_stalled`, which only a person
-//!   can settle). The judge's opinions (`attention`, `needs_human`) are no
-//!   such fact, and neither is a `For the owner:` line: the supervisor names
-//!   those and moves on (serve/attention.rs). Only this state reads
-//!   "waiting for you".
+//!   ended on, or an open call of a question tool in the active turn,
+//!   [`QUESTION_TOOLS`]). The judge's opinions (`attention`,
+//!   `needs_human`) are no such fact, and neither is a `For the owner:`
+//!   line: the supervisor names those and moves on (serve/attention.rs,
+//!   which asks by the same facts). Only this state reads "waiting for you".
 //! - `working`: a turn runs (the live execution's latest turn record is its
-//!   start), a tool call is open, or a background job it started runs.
+//!   start), a tool call of the active turn is open, or a background job it
+//!   started runs.
 //! - `idle`: its turn ended and nothing is pending; `since_ms` is the
 //!   turn's end (the execution's start before any turn).
-//!
-//! `liveness_state` (`active_heartbeat`, `quiet_working`, `loop_stalled`,
-//! `waiting_idle`, `blocked`, `offline`: the levels and thresholds of
-//! spawn-android's `FleetLivenessModel.kt`, which still works them out on
-//! its own from `state` and `live`, spawn-android#13) is worded from the
-//! status, so the two never disagree: an unreachable or ended agent is
-//! `offline`, one that needs its owner `blocked`, an idle one
-//! `waiting_idle`, and a working one is graded by how long it has been
-//! silent.
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use spawn_core::id::SessionId;
-use spawn_core::port::{BridgeShard, ShardCoverage};
 
 /// Tools whose open call is a question to a person: the engine waits for
 /// its answer (Claude Code's `AskUserQuestion`).
@@ -65,11 +58,17 @@ const QUESTION_TOOLS: [&str; 1] = ["AskUserQuestion"];
 /// (`spawn_core::observation::WaitReason::WaitingForUserPermission`).
 const PERMISSION_REASON: &str = "WAITING_FOR_USER_PERMISSION";
 
-/// Silence after which a working agent reads `quiet_working`, and then
-/// `loop_stalled` (`liveness_state`; aligned with spawn-android
-/// `FleetLivenessModel.kt`, `#63`).
-const QUIET_MS: i64 = 5 * 60_000;
-const STALLED_MS: i64 = 15 * 60_000;
+/// The screen reader's state of a permission dialog
+/// (`spawn_core::screen::ScreenState::Permission`, as `screen.observed`
+/// records it).
+const PERMISSION_SCREEN: &str = "permission";
+
+/// A dialog shown on the agent's screen, since when the reading that saw
+/// it was taken (null when that reading has no time).
+#[derive(Debug, Clone, Copy)]
+struct Shown {
+    since_ms: Option<i64>,
+}
 
 /// What an agent is doing ([module docs](self)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,7 +98,7 @@ pub(crate) enum AgentStatus {
         /// How.
         end: End,
     },
-    /// Recorded running, but no Bridge watches it.
+    /// Recorded running, but no Bridge vouches for its engine.
     Unreachable {
         /// The last record heard from it.
         since_ms: Option<i64>,
@@ -140,10 +139,7 @@ pub(crate) enum End {
     /// A stop command ended it.
     Stopped,
     /// The Bridge found no runner of its own running it, and no exit status.
-    Lost {
-        /// What the Bridge saw.
-        evidence: Option<String>,
-    },
+    Lost,
     /// The session has no execution.
     NeverStarted,
 }
@@ -152,18 +148,20 @@ pub(crate) enum End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Facts {
     execution: Execution,
-    /// A Bridge holds this session's shard now.
+    /// A Bridge vouches for the running execution's engine now.
     watched: bool,
     /// The running execution's `execution.end_stalled`.
     end_stalled_at: Option<i64>,
     turn: Turn,
-    /// The open tool call, by name, and when it started.
+    /// The active turn's open tool call, by name, and when it started.
     tool: Option<(String, Option<i64>)>,
     /// The background jobs it started that still run.
     jobs: Jobs,
     /// The latest judgement's facts.
     judged: Option<Judged>,
-    /// The last record heard from the session.
+    /// The live execution's latest screen reading.
+    screen: Option<Screen>,
+    /// The last record heard from the session (never a judgement).
     last_event_at: Option<i64>,
 }
 
@@ -199,6 +197,16 @@ impl Turn {
             Self::Open { seq, .. } | Self::Ended { seq, .. } => seq,
         }
     }
+
+    /// Whether a fact at session position `seq` is of this turn: at or
+    /// after its latest record (any fact, before a turn began).
+    fn holds(self, seq: Option<i64>) -> bool {
+        match (seq, self.seq()) {
+            (Some(seq), Some(turn)) => seq >= turn,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
 }
 
 /// What the status reads of the latest judgement.
@@ -214,9 +222,18 @@ struct Judged {
     at: Option<i64>,
 }
 
+/// The live execution's latest screen reading (`screen.observed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Screen {
+    /// It shows a permission dialog.
+    permission: bool,
+    seq: Option<i64>,
+    at: Option<i64>,
+}
+
 impl Facts {
-    /// Read one row of the fleet board, `watched` or not.
-    fn of(row: &Value, watched: bool) -> Self {
+    /// Read one row of the fleet board.
+    fn of(row: &Value) -> Self {
         let activity = &row["activity"];
         let ended = &row["ended"];
         let execution = if row["execution_id"].is_null() {
@@ -229,9 +246,7 @@ impl Facts {
             let at = row["ended_at_ms"].as_i64();
             let end = match ended["cause"].as_str() {
                 Some("stopped") => End::Stopped,
-                Some("lost") => End::Lost {
-                    evidence: ended["evidence"].as_str().map(str::to_string),
-                },
+                Some("lost") => End::Lost,
                 _ => match ended["signal"].as_i64() {
                     Some(signal) => End::Killed { signal },
                     None => End::Exited {
@@ -272,7 +287,7 @@ impl Facts {
             Judged {
                 permission: judgement["reason"].as_str() == Some(PERMISSION_REASON)
                     || evidence["permission_pending"].as_bool() == Some(true)
-                    || evidence["screen"].as_str() == Some("permission"),
+                    || evidence["screen"].as_str() == Some(PERMISSION_SCREEN),
                 question: judgement["human_question"]
                     .as_str()
                     .filter(|text| !text.trim().is_empty())
@@ -281,15 +296,50 @@ impl Facts {
                 at: row["judged_at_ms"].as_i64(),
             }
         });
+        let screen = activity["screen_state"].as_str().map(|state| Screen {
+            permission: state == PERMISSION_SCREEN,
+            seq: activity["screen_seq"].as_i64(),
+            at: activity["screen_at_ms"].as_i64(),
+        });
         Self {
             execution,
-            watched,
+            watched: row["watched"].as_bool() == Some(true),
             end_stalled_at: row["end_stalled_at_ms"].as_i64(),
             turn,
             tool,
             jobs,
             judged,
+            screen,
             last_event_at: last_event_at(row),
+        }
+    }
+
+    /// Whether a permission dialog shows now, by the latest of this turn's
+    /// screen reading and judgement, and since when that one saw it: a newer
+    /// reading of a prompt or a running turn clears a judgement's dialog,
+    /// and a newer judgement decides over an older reading.
+    fn permission(&self) -> Option<Shown> {
+        let judged = self
+            .judged
+            .as_ref()
+            .filter(|judged| self.turn.holds(judged.based_on_seq));
+        let screen = self
+            .screen
+            .as_ref()
+            .filter(|screen| self.turn.holds(screen.seq));
+        match (screen, judged) {
+            (Some(screen), Some(judged)) if screen.seq > judged.based_on_seq => {
+                screen.permission.then_some(Shown {
+                    since_ms: screen.at,
+                })
+            }
+            (_, Some(judged)) => judged.permission.then_some(Shown {
+                since_ms: judged.at,
+            }),
+            (Some(screen), None) => screen.permission.then_some(Shown {
+                since_ms: screen.at,
+            }),
+            (None, None) => None,
         }
     }
 
@@ -310,15 +360,15 @@ impl Facts {
             }
             Execution::Running { started_at } => *started_at,
         };
-        if !self.watched {
-            return AgentStatus::Unreachable {
-                since_ms: self.last_event_at,
-            };
-        }
         if let Some(at) = self.end_stalled_at {
             return AgentStatus::NeedsOwner {
                 since_ms: Some(at),
                 ask: Ask::EndStalled,
+            };
+        }
+        if !self.watched {
+            return AgentStatus::Unreachable {
+                since_ms: self.last_event_at,
             };
         }
         if let Some((_, at)) = self
@@ -331,27 +381,25 @@ impl Facts {
                 ask: Ask::Question { text: None },
             };
         }
-        // A judgement counts only when it rests on this turn's latest
-        // record or a later fact: one of an earlier turn (or an earlier
-        // execution) says nothing of this one.
-        let of_this_turn = self.judged.as_ref().filter(|judged| {
-            matches!((judged.based_on_seq, self.turn.seq()), (Some(based), Some(turn)) if based >= turn)
-        });
-        if let Some(judged) = of_this_turn {
-            if judged.permission {
-                return AgentStatus::NeedsOwner {
-                    since_ms: judged.at,
-                    ask: Ask::Permission,
-                };
-            }
-            if let (Some(text), Turn::Ended { .. }) = (&judged.question, self.turn) {
-                return AgentStatus::NeedsOwner {
-                    since_ms: judged.at,
-                    ask: Ask::Question {
-                        text: Some(text.clone()),
-                    },
-                };
-            }
+        if let Some(Shown { since_ms }) = self.permission() {
+            return AgentStatus::NeedsOwner {
+                since_ms,
+                ask: Ask::Permission,
+            };
+        }
+        // A question counts only from a judgement of this turn, once it
+        // ended: one of an earlier turn (or an earlier execution) was
+        // answered or dropped since.
+        if let (Some(judged), Turn::Ended { .. }) = (&self.judged, self.turn)
+            && self.turn.holds(judged.based_on_seq)
+            && let Some(text) = &judged.question
+        {
+            return AgentStatus::NeedsOwner {
+                since_ms: judged.at,
+                ask: Ask::Question {
+                    text: Some(text.clone()),
+                },
+            };
         }
         match self.turn {
             Turn::Open { at, .. } => AgentStatus::Working { since_ms: at },
@@ -372,75 +420,27 @@ impl Facts {
     }
 }
 
-/// When the session was last heard from: its latest record, else its
-/// turn's, its state's or its execution's start; never a judgement's time.
+/// When the session was last heard from: its latest record that is no
+/// judgement, else its turn's or its execution's start; never a
+/// judgement's time.
 fn last_event_at(row: &Value) -> Option<i64> {
     let activity = &row["activity"];
     activity["last_event_at_ms"]
         .as_i64()
         .or_else(|| activity["turn_at_ms"].as_i64())
-        .or_else(|| row["state_since_ms"].as_i64())
         .or_else(|| row["started_at_ms"].as_i64())
 }
 
-/// `liveness_state` worded from `status` ([module docs](self)): a working
-/// agent by its `silence` (a job of its own after its turn ended counts as
-/// heard from while it runs, so it is never `loop_stalled`).
-fn liveness_state(status: &AgentStatus, facts: &Facts, silence: Option<i64>) -> &'static str {
-    match status {
-        AgentStatus::Working { .. } => {
-            let on_own_job = matches!(facts.turn, Turn::Ended { .. }) && facts.jobs != Jobs::None;
-            match silence {
-                Some(silence) if silence >= STALLED_MS && !on_own_job => "loop_stalled",
-                Some(silence) if silence >= QUIET_MS => "quiet_working",
-                _ => "active_heartbeat",
-            }
-        }
-        AgentStatus::Idle { .. } => "waiting_idle",
-        AgentStatus::NeedsOwner { .. } => "blocked",
-        AgentStatus::Ended { .. } | AgentStatus::Unreachable { .. } => "offline",
-    }
-}
-
-/// Whether a Bridge watches `session`: one holds the lock of the shard the
-/// session is in, by the Bridge's own rule ([`BridgeShard::owns_session`]).
-fn watched(watch: &ShardCoverage, session: &str) -> bool {
-    let Ok(session) = SessionId::new(session) else {
-        return false;
-    };
-    watch.present.iter().any(|&index| {
-        BridgeShard::partition(index, watch.total).is_ok_and(|shard| shard.owns_session(&session))
-    })
-}
-
-/// Give each row of the fleet board (`agents`) `watched` (by `watch`, the
-/// shards a Bridge watches now), its `status`, and `liveness_state`,
-/// `last_event_at_ms` and `silence_ms` (how long since its last record,
-/// while its execution is recorded running; null otherwise), at `now_ms`.
-pub(crate) fn with_status(agents: &mut Value, watch: &ShardCoverage, now_ms: i64) {
+/// Give each row of the fleet board (`agents`, each with its `watched`)
+/// its `status`.
+pub(crate) fn with_status(agents: &mut Value) {
     let Some(rows) = agents.as_array_mut() else {
         return;
     };
     for row in rows {
-        let watched = row["session_id"]
-            .as_str()
-            .is_some_and(|session| watched(watch, session));
-        let facts = Facts::of(row, watched);
-        let status = facts.status();
-        let silence = matches!(facts.execution, Execution::Running { .. })
-            .then(|| {
-                facts
-                    .last_event_at
-                    .map(|at| now_ms.saturating_sub(at).max(0))
-            })
-            .flatten();
-        let liveness = liveness_state(&status, &facts, silence);
+        let status = Facts::of(row).status();
         if let Some(fields) = row.as_object_mut() {
-            fields.insert("watched".to_string(), json!(watched));
             fields.insert("status".to_string(), json!(status));
-            fields.insert("liveness_state".to_string(), json!(liveness));
-            fields.insert("last_event_at_ms".to_string(), json!(facts.last_event_at));
-            fields.insert("silence_ms".to_string(), json!(silence));
         }
     }
 }
@@ -452,23 +452,12 @@ mod tests {
     const NOW: i64 = 1_796_050_000_000;
     const MIN: i64 = 60_000;
 
-    /// One Bridge, of one shard, watching: the factory loop of 2026-11-30.
-    fn watching() -> ShardCoverage {
-        ShardCoverage {
-            total: 1,
-            present: vec![0],
-            missing: Vec::new(),
-        }
-    }
+    /// A Bridge vouches for its engine: the factory loop of 2026-11-30.
+    const WATCHING: bool = true;
 
-    /// No Bridge holds its lock: the loop is down or cut off.
-    fn nobody() -> ShardCoverage {
-        ShardCoverage {
-            total: 1,
-            present: Vec::new(),
-            missing: vec![0],
-        }
-    }
+    /// No Bridge vouches for it: the loop is down, cut off, restarting, or
+    /// ending its engine.
+    const NOBODY: bool = false;
 
     /// A live session whose turn ended at its prompt `ago` ms ago (seq 40),
     /// judged WAITING on that turn: the supervisor of 2026-11-30.
@@ -477,6 +466,7 @@ mod tests {
             "session_id": "session_supervisor",
             "execution_id": "exec_5118",
             "live": true,
+            "watched": true,
             "started_at_ms": NOW - 2 * ago,
             "ended_at_ms": null,
             "ended": null,
@@ -505,16 +495,18 @@ mod tests {
         })
     }
 
-    /// `row` with the fields [`with_status`] gives it, under `watch`.
-    fn fields_in(row: &Value, watch: &ShardCoverage) -> Value {
+    /// `row` with the fields [`with_status`] gives it, `watched` or not.
+    fn fields_in(row: &Value, watched: bool) -> Value {
+        let mut row = row.clone();
+        row["watched"] = json!(watched);
         let mut agents = json!([row]);
-        with_status(&mut agents, watch, NOW);
+        with_status(&mut agents);
         agents[0].clone()
     }
 
-    /// `row` with its fields, a Bridge watching.
+    /// `row` with its fields, a Bridge vouching for it.
     fn fields_of(row: &Value) -> Value {
-        fields_in(row, &watching())
+        fields_in(row, WATCHING)
     }
 
     fn status_of(row: &Value) -> Value {
@@ -533,8 +525,6 @@ mod tests {
         );
         let fields = fields_of(&row);
         assert_eq!(fields["watched"], true);
-        assert_eq!(fields["liveness_state"], "waiting_idle");
-        assert_eq!(fields["silence_ms"], 98 * MIN);
     }
 
     #[test]
@@ -545,7 +535,6 @@ mod tests {
             status_of(&turn),
             json!({"kind": "working", "since_ms": NOW - 3 * MIN})
         );
-        assert_eq!(fields_of(&turn)["liveness_state"], "active_heartbeat");
 
         let mut tool = idle_row(3 * MIN);
         tool["activity"]["current_tool"] = json!("Bash");
@@ -566,18 +555,18 @@ mod tests {
             status_of(&job),
             json!({"kind": "working", "since_ms": NOW - 35 * MIN})
         );
-        assert_eq!(fields_of(&job)["liveness_state"], "quiet_working");
     }
 
     #[test]
-    fn a_silent_running_turn_reads_quiet_then_stalled() {
-        let mut quiet = idle_row(7 * MIN);
-        quiet["activity"]["turn_open"] = json!(true);
-        assert_eq!(fields_of(&quiet)["liveness_state"], "quiet_working");
+    fn a_silent_running_turn_is_still_working() {
+        // No grade of silence of its own (PR #352 round 3): a turn that
+        // runs is working however long it has been quiet.
         let mut stalled = idle_row(16 * MIN);
         stalled["activity"]["turn_open"] = json!(true);
-        assert_eq!(fields_of(&stalled)["liveness_state"], "loop_stalled");
-        assert_eq!(status_of(&stalled)["kind"], "working");
+        let fields = fields_of(&stalled);
+        assert_eq!(fields["status"]["kind"], "working");
+        assert!(fields.get("liveness_state").is_none());
+        assert!(fields.get("silence_ms").is_none());
     }
 
     #[test]
@@ -592,7 +581,6 @@ mod tests {
             status_of(&permission),
             json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN, "ask": {"what": "permission"}})
         );
-        assert_eq!(fields_of(&permission)["liveness_state"], "blocked");
 
         // A `HUMAN:` question in the reply its turn ended on.
         let mut question = idle_row(5 * MIN);
@@ -636,45 +624,15 @@ mod tests {
         // host lost): the record still says running, the judgement still
         // says WAITING with attention. Nothing can tell or reach it.
         let mut row = idle_row(26 * 60 * MIN);
-        let fields = fields_in(&row, &nobody());
+        let fields = fields_in(&row, NOBODY);
         assert_eq!(fields["watched"], false);
         assert_eq!(
             fields["status"],
             json!({"kind": "unreachable", "since_ms": NOW - 26 * 60 * MIN})
         );
-        assert_eq!(fields["liveness_state"], "offline");
         // Even with a question on record: no Bridge, no owner's turn.
         row["judgement"]["human_question"] = json!("Deploy?");
-        assert_eq!(fields_in(&row, &nobody())["status"]["kind"], "unreachable");
-    }
-
-    #[test]
-    fn a_session_is_watched_when_a_bridge_holds_the_shard_it_is_in() {
-        // Two shards, only shard 0's Bridge up: a session of shard 1 is
-        // unreachable, by the rule the Bridges split sessions with.
-        let half = ShardCoverage {
-            total: 2,
-            present: vec![0],
-            missing: vec![1],
-        };
-        let owner = |index: u16| {
-            let shard = BridgeShard::partition(index, 2).expect("a shard");
-            (0..64)
-                .map(|n| format!("session_worker_w_{n}"))
-                .find(|id| shard.owns_session(&SessionId::new(id.as_str()).expect("an id")))
-                .expect("a session of the shard")
-        };
-        let mut first = idle_row(5 * MIN);
-        first["session_id"] = json!(owner(0));
-        let mut second = idle_row(5 * MIN);
-        second["session_id"] = json!(owner(1));
-        assert_eq!(fields_in(&first, &half)["status"]["kind"], "idle");
-        assert_eq!(fields_in(&second, &half)["status"]["kind"], "unreachable");
-        assert_eq!(fields_in(&second, &half)["watched"], false);
-        // An id the store would not hold is watched by no Bridge.
-        let mut odd = idle_row(5 * MIN);
-        odd["session_id"] = json!("");
-        assert_eq!(fields_of(&odd)["status"]["kind"], "unreachable");
+        assert_eq!(fields_in(&row, NOBODY)["status"]["kind"], "unreachable");
     }
 
     #[test]
@@ -704,16 +662,14 @@ mod tests {
             )),
             json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "stopped"}})
         );
+        // What the Bridge saw of a lost engine is a host's words: it stays
+        // on the row, never in the status.
         let lost = ended(json!({"cause": "lost", "exit_code": null, "signal": null,
                                 "evidence": "its terminal spawn-exec_1 is gone; its runner wrote no exit status"}));
         assert_eq!(
             status_of(&lost),
-            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "lost",
-                   "evidence": "its terminal spawn-exec_1 is gone; its runner wrote no exit status"}})
+            json!({"kind": "ended", "at_ms": NOW - MIN, "end": {"how": "lost"}})
         );
-        let fields = fields_of(&lost);
-        assert_eq!(fields["liveness_state"], "offline");
-        assert!(fields["silence_ms"].is_null());
 
         let mut never = idle_row(5 * MIN);
         never["execution_id"] = json!(null);
@@ -728,18 +684,18 @@ mod tests {
     fn a_dead_engine_never_reads_as_waiting_in_any_state() {
         // Every way an engine is gone, each with the judgement that made the
         // page say "等待输入": none is idle or needs its owner.
-        let mut cases = vec![(idle_row(60 * MIN), nobody())];
+        let mut cases = vec![(idle_row(60 * MIN), NOBODY)];
         for cause in ["exited", "stopped", "lost"] {
             let mut row = idle_row(60 * MIN);
             row["live"] = json!(false);
             row["ended_at_ms"] = json!(NOW - 30 * MIN);
             row["ended"] =
                 json!({"cause": cause, "exit_code": null, "signal": null, "evidence": null});
-            cases.push((row.clone(), watching()));
-            cases.push((row, nobody()));
+            cases.push((row.clone(), WATCHING));
+            cases.push((row, NOBODY));
         }
         for (row, watch) in cases {
-            let fields = fields_in(&row, &watch);
+            let fields = fields_in(&row, watch);
             let kind = fields["status"]["kind"]
                 .as_str()
                 .expect("a kind")
@@ -748,7 +704,6 @@ mod tests {
                 kind == "ended" || kind == "unreachable",
                 "a dead engine reads {kind}: {row}"
             );
-            assert_eq!(fields["liveness_state"], "offline", "{row}");
         }
     }
 
@@ -756,10 +711,10 @@ mod tests {
     fn a_session_without_the_board_facts_still_gets_a_closed_status() {
         // Rows with no activity or judgement at all (a just-made session).
         let mut agents = json!([
-            {"session_id": "session_s1", "execution_id": "exec_1", "live": true},
+            {"session_id": "session_s1", "execution_id": "exec_1", "live": true, "watched": true},
             {"session_id": "session_s2"}
         ]);
-        with_status(&mut agents, &watching(), NOW);
+        with_status(&mut agents);
         assert_eq!(
             agents[0]["status"],
             json!({"kind": "idle", "since_ms": null})
@@ -768,22 +723,96 @@ mod tests {
             agents[1]["status"],
             json!({"kind": "ended", "at_ms": null, "end": {"how": "never_started"}})
         );
-        assert!(agents[0]["silence_ms"].is_null());
     }
 
     #[test]
-    fn silence_counts_from_the_last_record_and_never_below_zero() {
-        let mut skew = idle_row(5 * MIN);
-        skew["activity"]["last_event_at_ms"] = json!(NOW + 5_000);
-        skew["activity"]["turn_open"] = json!(true);
-        let fields = fields_of(&skew);
-        assert_eq!(fields["silence_ms"], 0);
-        assert_eq!(fields["liveness_state"], "active_heartbeat");
-        // No record time: the turn's, then the state's, then the start.
+    fn an_unreachable_agent_is_so_since_its_last_record_never_a_judgement() {
+        // No record time: the turn's, then the execution's start; never a
+        // judgement's time (`state_since_ms`, `judged_at_ms`).
         let mut bare = idle_row(5 * MIN);
         bare["activity"]["last_event_at_ms"] = json!(null);
         bare["activity"]["turn_at_ms"] = json!(null);
-        bare["state_since_ms"] = json!(NOW - 9 * MIN);
-        assert_eq!(fields_of(&bare)["last_event_at_ms"], NOW - 9 * MIN);
+        bare["state_since_ms"] = json!(NOW - MIN);
+        assert_eq!(
+            fields_in(&bare, NOBODY)["status"],
+            json!({"kind": "unreachable", "since_ms": NOW - 10 * MIN})
+        );
+        bare["activity"]["last_event_at_ms"] = json!(NOW - 2 * MIN);
+        assert_eq!(
+            fields_in(&bare, NOBODY)["status"]["since_ms"],
+            NOW - 2 * MIN
+        );
+    }
+
+    /// PR #352 review round 2: an end that keeps failing (its engine gone or
+    /// being killed) needs its owner, and no engine runs for it: no Bridge
+    /// vouches for an execution it is ending.
+    #[test]
+    fn a_stalled_end_needs_its_owner_and_is_never_watched() {
+        let mut stalled = idle_row(5 * MIN);
+        stalled["end_stalled_at_ms"] = json!(NOW - 3 * MIN);
+        let fields = fields_in(&stalled, NOBODY);
+        assert_eq!(
+            fields["status"],
+            json!({"kind": "needs_owner", "since_ms": NOW - 3 * MIN, "ask": {"what": "end_stalled"}})
+        );
+        assert_eq!(
+            fields["watched"], false,
+            "input and the live tally read this"
+        );
+    }
+
+    /// PR #352 review round 2: a permission judgement of this turn (seq 41)
+    /// and a newer screen reading at the prompt (seq 45): the dialog was
+    /// answered, the reading decides. A newer reading of the dialog asks,
+    /// judged or not, and a newer judgement decides over an older reading.
+    #[test]
+    fn the_latest_of_screen_and_judgement_decides_a_permission_dialog() {
+        let permission = |judged_seq: i64, screen: Option<(&str, i64)>| {
+            let mut row = idle_row(5 * MIN);
+            row["activity"]["turn_open"] = json!(true);
+            row["judgement"]["reason"] = json!(PERMISSION_REASON);
+            row["judgement"]["evidence"]["permission_pending"] = json!(true);
+            row["judgement"]["based_on_seq"] = json!(judged_seq);
+            if let Some((state, seq)) = screen {
+                row["activity"]["screen_state"] = json!(state);
+                row["activity"]["screen_seq"] = json!(seq);
+                row["activity"]["screen_at_ms"] = json!(NOW - MIN);
+            }
+            status_of(&row)["kind"]
+                .as_str()
+                .expect("a kind")
+                .to_string()
+        };
+        assert_eq!(permission(41, None), "needs_owner");
+        assert_eq!(
+            permission(41, Some(("ready", 45))),
+            "working",
+            "answered since"
+        );
+        assert_eq!(permission(41, Some(("busy", 45))), "working");
+        assert_eq!(
+            permission(41, Some(("ready", 39))),
+            "needs_owner",
+            "an older reading"
+        );
+        assert_eq!(
+            permission(46, Some(("ready", 45))),
+            "needs_owner",
+            "a newer judgement"
+        );
+        // A reading of the dialog with no judgement of it: the screen says so.
+        let mut seen = idle_row(5 * MIN);
+        seen["activity"]["turn_open"] = json!(true);
+        seen["activity"]["screen_state"] = json!("permission");
+        seen["activity"]["screen_seq"] = json!(44);
+        seen["activity"]["screen_at_ms"] = json!(NOW - 2 * MIN);
+        assert_eq!(
+            status_of(&seen),
+            json!({"kind": "needs_owner", "since_ms": NOW - 2 * MIN, "ask": {"what": "permission"}})
+        );
+        // A reading of an earlier turn (before seq 40) says nothing of this one.
+        seen["activity"]["screen_seq"] = json!(30);
+        assert_eq!(status_of(&seen)["kind"], "working");
     }
 }
