@@ -1280,6 +1280,10 @@ pub(crate) struct Task {
     /// The pushed commit the bound parked: not judged again until a new
     /// commit is pushed or a person releases it.
     pub(crate) gate_parked_pushed: Option<String>,
+    /// It has a contract, and its report is not a handoff sealed under the
+    /// latest one (`GATED`'s `unsealed`): no gate judges it, whatever its
+    /// state, so a candidate is judged only under the contract it passed.
+    pub(crate) unsealed: bool,
 }
 
 #[derive(Deserialize)]
@@ -1316,6 +1320,8 @@ struct RawTask {
     gate_load_sensitive_scenarios: Option<Vec<String>>,
     #[serde(default)]
     gate_parked_pushed: Option<String>,
+    #[serde(default)]
+    unsealed: bool,
 }
 
 impl From<RawTask> for Task {
@@ -1339,6 +1345,7 @@ impl From<RawTask> for Task {
             gate_load_sensitive_pushed: raw.gate_load_sensitive_pushed,
             gate_load_sensitive_scenarios: raw.gate_load_sensitive_scenarios,
             gate_parked_pushed: raw.gate_parked_pushed,
+            unsealed: raw.unsealed,
         }
     }
 }
@@ -1436,13 +1443,15 @@ impl Mission {
     }
 
     fn can_judge(&self, task: &Task) -> bool {
-        task.state == TaskState::Accepted
-            || (self.accept_policy().ok() == Some(AcceptPolicy::Gate)
-                && task.state == TaskState::Reported)
+        !task.unsealed
+            && (task.state == TaskState::Accepted
+                || (self.accept_policy().ok() == Some(AcceptPolicy::Gate)
+                    && task.state == TaskState::Reported))
     }
 
     /// The task the gate judges next: one the supervisor accepted, or, when
-    /// the gate alone accepts, also one just reported.
+    /// the gate alone accepts, also one just reported; never one whose
+    /// report is not sealed under its latest contract ([`Task::unsealed`]).
     fn ready(&self) -> Option<&Task> {
         self.tasks.iter().find(|task| {
             // A task the load-sensitive bound parked is not judged; the

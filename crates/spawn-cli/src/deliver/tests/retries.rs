@@ -5,7 +5,7 @@ use super::super::news::news_items;
 use super::super::reports::{delivery_mark, mark_delivery};
 use super::super::rows::TaskRow;
 use super::super::waits::{DELIVERY_RETRIES, NOT_READY_FREE, Waits};
-use super::{marked_workspace, sent, task, work, worker};
+use super::{bare, marked_workspace, sent, task, work, worker};
 use crate::dispatch::{Order, Why};
 use spawn_core::command::CommandAction;
 use spawn_core::mission::TaskState;
@@ -166,7 +166,7 @@ fn a_retry_keeps_the_deliverys_mark() {
         key: format!("{}-retry-1", order.key),
         ..order
     };
-    mark_delivery(&root, &retry).expect("mark");
+    mark_delivery(&bare(&root), &retry).expect("mark");
     assert!(!workspace.join(delivery_mark(&retry.key).as_path()).exists());
     assert_eq!(
         std::fs::metadata(&mark)

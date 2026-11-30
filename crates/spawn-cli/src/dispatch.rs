@@ -1145,8 +1145,10 @@ pub(crate) fn step(
     waits: deliver::Waits,
 ) -> Result<(Vec<String>, Option<i64>), String> {
     let (mut rows, mut work) = load(store, waits)?;
-    let mut lines = root.map_or_else(Vec::new, |root| {
-        deliver::collect_reports(store, &work, &rows, root, now_ms())
+    // Where each worker's workspace is mounted: under the root, or in L1.
+    let mounts = root.map(deliver::Mounts::of_host);
+    let mut lines = mounts.as_ref().map_or_else(Vec::new, |mounts| {
+        deliver::collect_reports(store, &work, &rows, mounts, now_ms())
     });
     if !lines.is_empty() {
         // Collecting a report changed a task's state.
@@ -1154,6 +1156,12 @@ pub(crate) fn step(
     }
     // Work stealing (objective 239), before deliveries are planned.
     (rows, work) = steal_first(store, waits, (rows, work), &mut lines)?;
+    // The context files of the contracted task each worker holds, for a
+    // workspace a start or a resume mounted since the last pass (a task's
+    // own order writes them right before it is sent: `run_orders`).
+    if let Some(mounts) = &mounts {
+        lines.extend(deliver::materialize_contexts(&work, mounts));
+    }
     // The agents' answers to their messages and the reports' answers to
     // their deliveries: changing no task and nothing this pass decides.
     lines.extend(crate::ack::answers(store, &rows, root, now_ms()));
@@ -1188,7 +1196,14 @@ pub(crate) fn step(
     apply_delivered_and_reissues(store, plan.delivered, plan.reissues, &mut lines)?;
     let principal = Principal::new(DISPATCHER).map_err(|error| error.to_string())?;
     persist_accepted_worker_commits(store, root, &work, &mut lines);
-    run_orders(store, &principal, root, &work, plan.orders, &mut lines)?;
+    run_orders(
+        store,
+        &principal,
+        mounts.as_ref(),
+        &work,
+        plan.orders,
+        &mut lines,
+    )?;
     // A `recovered` disk record stops being a digest item after its day
     // without a record of its own: that moment is a time this step waits for.
     let at = now_ms();
@@ -1210,12 +1225,15 @@ pub(crate) fn step(
 fn run_orders(
     store: &std::sync::Arc<PostgresStore>,
     principal: &Principal,
-    root: Option<&Path>,
+    mounts: Option<&deliver::Mounts>,
     work: &Work,
     orders: Vec<Order>,
     lines: &mut Vec<String>,
 ) -> Result<(), String> {
+    let root = mounts.map(deliver::Mounts::root);
     for mut order in orders {
+        // Where the steps below start appending to the order's text.
+        let own_text = deliver::text_len(&order.action);
         // A cancelled task's work is set aside before its resident is told
         // ([`crate::set_aside`]); a set-aside that fails holds the notice,
         // and so the resident's next task, until a later pass.
@@ -1255,11 +1273,14 @@ fn run_orders(
                 }
             }
         }
+        if !prepare_context(work, mounts, &mut order, own_text, lines) {
+            continue;
+        }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
         // Before the command exists, so the worker's report for it comes
         // after the mark (the mark decides which report is new).
-        if let Some(root) = root
-            && let Err(error) = deliver::mark_delivery(root, &order)
+        if let Some(mounts) = mounts
+            && let Err(error) = deliver::mark_delivery(mounts, &order)
         {
             lines.push(format!("deliver: {error}"));
         }
@@ -1267,6 +1288,51 @@ fn run_orders(
         lines.push(line);
     }
     Ok(())
+}
+
+/// A contracted task's context written where its worker's workspace is
+/// mounted (`mounts`), right before `order`'s text goes, and its text kept
+/// within the stub's bound with what the steps before added from byte
+/// `own_text` on (`deliver::prepare`). Whether the order goes: a context
+/// that cannot be written, or a typed task whose worker is mounted
+/// nowhere, holds it until a later pass, said in `lines`.
+fn prepare_context(
+    work: &Work,
+    mounts: Option<&deliver::Mounts>,
+    order: &mut Order,
+    own_text: usize,
+    lines: &mut Vec<String>,
+) -> bool {
+    let mount = mounts.map_or(deliver::Mount::Unknown, |mounts| {
+        mounts.mount(&order.agent_id)
+    });
+    let context = || {
+        mounts.map_or_else(
+            || Err("no workspace root".to_string()),
+            |mounts| deliver::context_store(mounts.root()),
+        )
+    };
+    match deliver::prepare(
+        work,
+        order.task,
+        &mut order.action,
+        own_text,
+        &mount,
+        context,
+    ) {
+        Ok(line) => {
+            lines.extend(line);
+            true
+        }
+        Err(error) => {
+            lines.push(format!(
+                "deliver: {} waits: its task's context is not written ({error}); tried again \
+                 next pass",
+                order.key
+            ));
+            false
+        }
+    }
 }
 
 fn persist_accepted_worker_commits(

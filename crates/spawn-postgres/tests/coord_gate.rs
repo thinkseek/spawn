@@ -18,10 +18,13 @@ use spawn_core::port::StoreError;
 use spawn_postgres::PostgresStore;
 
 mod common;
-use common::coord::{contract, lease, refusal};
+use common::coord::{contract, lease, refusal, report};
 use common::{admin, store};
 
 const GATE: &str = "/tmp/gate.sh";
+
+/// The repository every task here is worked in: its mission's source.
+const SOURCE: &str = "/tmp/spawn-coord-repo";
 
 fn mission(store: &PostgresStore, text: &str) -> i64 {
     store
@@ -46,10 +49,11 @@ fn hold(
     store.task_contract(&contract(task, mission, source, 1, leases))
 }
 
-/// Delivered, reported and accepted by review.
+/// Delivered, reported (sealed, when it has a contract) and accepted by
+/// review.
 fn accept(store: &PostgresStore, task: i64) {
     store.task_delivered(task, 1).expect("deliver");
-    assert!(store.task_reported(task, "done").expect("report"));
+    assert!(report(store, task));
     store.task_review(task, true, "", None).expect("accept");
 }
 
@@ -114,14 +118,7 @@ fn a_gate_removed_frees_accepted_leases_and_restored_takes_them_back_or_is_refus
     let mut client = admin(&schema);
     configure(&mut client, m, Some(GATE)).expect("a gate");
     let accepted = task(&store, m, "accepted");
-    hold(
-        &store,
-        m,
-        accepted,
-        "spawn",
-        &[lease("src/x.rs", Exclusive)],
-    )
-    .expect("holds src/x.rs");
+    hold(&store, m, accepted, SOURCE, &[lease("src/x.rs", Exclusive)]).expect("holds src/x.rs");
     accept(&store, accepted);
     assert_eq!(leases_of(&mut client, accepted), 1, "a gate still lands it");
 
@@ -132,7 +129,7 @@ fn a_gate_removed_frees_accepted_leases_and_restored_takes_them_back_or_is_refus
 
     // Meanwhile another task takes an overlapping lease: no gate comes back.
     let other = task(&store, m, "other");
-    hold(&store, m, other, "spawn", &[lease("src/", Shared)]).expect("the path is free");
+    hold(&store, m, other, SOURCE, &[lease("src/", Shared)]).expect("the path is free");
     assert_refused_gate(&mut client, m, other);
     assert_eq!(leases_of(&mut client, accepted), 0);
 
@@ -142,9 +139,9 @@ fn a_gate_removed_frees_accepted_leases_and_restored_takes_them_back_or_is_refus
     refold(&mut client);
     assert_eq!(leases_of(&mut client, accepted), 1, "taken back on refold");
     let late = task(&store, m, "late");
-    match hold(&store, m, late, "spawn", &[lease("src/x.rs", Shared)]) {
+    match hold(&store, m, late, SOURCE, &[lease("src/x.rs", Shared)]) {
         Err(StoreError::Rejected(message)) => assert!(
-            message.contains(&format!("those task {accepted} holds on spawn")),
+            message.contains(&format!("those task {accepted} holds on {SOURCE}")),
             "{message}"
         ),
         other => panic!("expected a collision with task {accepted}, got {other:?}"),
@@ -159,7 +156,7 @@ fn a_gate_is_refused_when_two_reopened_tasks_collide() {
     // Accepted with no gate, each closes and frees its lease for the next.
     let [first, second] = ["first", "second"].map(|brief| task(&store, m, brief));
     for t in [first, second] {
-        hold(&store, m, t, "pair", &[lease("src/a.rs", Exclusive)]).expect("free");
+        hold(&store, m, t, SOURCE, &[lease("src/a.rs", Exclusive)]).expect("free");
         accept(&store, t);
         assert_eq!(leases_of(&mut client, t), 0, "closed: no gate lands it");
     }
@@ -196,9 +193,12 @@ fn reported_past_its_gate(store: &PostgresStore, client: &mut Client) -> i64 {
     let m = mission(store, "gated");
     configure_by(client, m, Some(GATE), "gate").expect("a gate it accepts by");
     let reported = task(store, m, "reported");
-    hold(store, m, reported, "spawn", &[lease("src/x.rs", Exclusive)]).expect("holds");
+    hold(store, m, reported, SOURCE, &[lease("src/x.rs", Exclusive)]).expect("holds");
     store.task_delivered(reported, 1).expect("deliver");
-    assert!(store.task_reported(reported, "done").expect("report"));
+    assert!(
+        report(store, reported),
+        "a handoff sealed under its contract"
+    );
     configure(client, m, None).expect("the gate removed, accepted by review");
     assert_eq!(leases_of(client, reported), 1, "still reported: open");
     reported
@@ -224,7 +224,7 @@ fn assert_freed(store: &PostgresStore, client: &mut Client, freed: i64) {
         .expect("the task")
         .get(0);
     let other = task(store, m, "other");
-    hold(store, m, other, "spawn", &[lease("src/x.rs", Exclusive)]).expect("the path is free");
+    hold(store, m, other, SOURCE, &[lease("src/x.rs", Exclusive)]).expect("the path is free");
 }
 
 #[test]

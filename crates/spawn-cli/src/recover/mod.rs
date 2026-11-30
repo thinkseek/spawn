@@ -106,8 +106,9 @@ const RESUME_CAP: u32 = 64;
 const MODEL_CAP: u32 = 4;
 
 /// Principal the recovery submits as (Spawn's own loop: its inputs do not
-/// wait for a turn, they retry on the loop's schedule).
-const RECOVERER: &str = "spawn-liveness";
+/// wait for a turn, they retry on the loop's schedule). The Bridge's
+/// workspace hook trusts its starts and resumes as the dispatcher's.
+pub(crate) const RECOVERER: &str = "spawn-liveness";
 
 /// Prefix of every command the recovery submits: its own stops and retries
 /// are told from anyone else's by it, and a stop that is part of a revival

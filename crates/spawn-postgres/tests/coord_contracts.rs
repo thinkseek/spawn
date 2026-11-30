@@ -21,8 +21,12 @@ mod common;
 use common::coord::{contract, contract_on, lease, refusal, text};
 use common::{admin, store};
 
-/// The source every contract here is on, unless a case names another.
-const SOURCE: &str = "spawn";
+/// The source every contract here is on, unless a case names another:
+/// the repository its mission's tasks are worked in.
+const SOURCE: &str = "/tmp/spawn-coord-repo";
+
+/// Another mission's repository.
+const OTHER: &str = "/tmp/spawn-coord-other-repo";
 
 fn mission(store: &PostgresStore, text: &str) -> i64 {
     store
@@ -110,9 +114,29 @@ fn leases_collide_by_component_and_mode_and_never_shared_with_shared() {
         hold(&store, m, t6, &[lease("src/b", Exclusive)]),
         &t5.to_string(),
     );
+    // A task worked in another repository collides with nothing here; a
+    // contract naming a source its worker does not mount is refused, so
+    // its leases are never taken where no one checks them.
+    let elsewhere = store
+        .mission_add("elsewhere", &json!([OTHER]), "human")
+        .expect("a mission");
+    let there = task(&store, elsewhere, "there");
     store
-        .task_contract(&contract(t6, m, "other", 1, &[lease("src/a/", Exclusive)]))
-        .expect("another source collides with nothing here");
+        .task_contract(&contract(
+            there,
+            elsewhere,
+            OTHER,
+            1,
+            &[lease("src/a/", Exclusive)],
+        ))
+        .expect("another repository collides with nothing here");
+    let error = store
+        .task_contract(&contract(t6, m, OTHER, 1, &[lease("src/a/", Exclusive)]))
+        .expect_err("not the repository t6's worker mounts");
+    assert!(
+        error.to_string().contains(&format!("mounts {SOURCE}")),
+        "{error}"
+    );
     assert_eq!(
         leases_of(&schema, t5),
         [

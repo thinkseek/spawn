@@ -6,12 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use spawn_core::command::CommandAction;
 use spawn_core::mission::TaskState;
 
-use super::REPORT;
 use super::attempts::{Attempts, attempts, moved_attempt, reissue_due};
 use super::cancel::cancel_order;
 use super::engines::{Engines, Runs, delivery_runs, switches_engine};
 use super::pause::pause_orders;
-use super::prompts::{one_line, resume_prompt, task_prompt, typed};
+use super::prompts::{restart_prompt, resume_prompt, task_prompt, typed};
 use super::rows::{
     Predecessor, Restart, TaskRow, reassign_stop_key, restart_key, restart_stop_key,
 };
@@ -418,24 +417,4 @@ fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Ord
             model: Some(task.model),
         },
     ))
-}
-
-/// What a restarted worker is told when its session is resumed: the
-/// restart, who asked and why, and that its workspace is as it left it.
-pub(crate) fn restart_prompt(task: &TaskRow, restart: &Restart) -> String {
-    let by = restart.by.as_deref().unwrap_or("the owner");
-    let reason = restart
-        .reason
-        .as_deref()
-        .map_or_else(|| "no reason given".to_string(), |text| one_line(text, 500));
-    format!(
-        "[Task #{id} restarted — this is the same task, not a new one]\nSpawn restarted your \
-engine (restart {n} of task #{id}, asked by {by}: {reason}). Your previous execution was stopped \
-and its work checkpointed; your workspace and this conversation are as you left them. Check \
-where you were (a command that hung may have to be run differently) and continue task #{id} \
-of mission #{mission}. When it is done, write `{REPORT}` as the task asked, once.",
-        id = task.id,
-        n = restart.n,
-        mission = task.mission_id,
-    )
 }

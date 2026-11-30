@@ -113,6 +113,12 @@ pub(crate) struct TaskRow {
     /// launch runs (the start's `model_label`).
     #[serde(default)]
     pub(crate) preset_model_label: Option<String>,
+    /// Its latest contract, if it has one: it is given a stub prompt
+    /// naming the contract ([`stub`](super::stub)), its context is written
+    /// into its workspace ([`context_files`](super::context_files)) and its
+    /// handoff is sealed against it ([`handoffs`](super::handoffs)).
+    #[serde(default)]
+    pub(crate) contract: Option<spawn_postgres::HeldContract>,
 }
 
 /// A resident of the roster (objective 239): its state and pool.
