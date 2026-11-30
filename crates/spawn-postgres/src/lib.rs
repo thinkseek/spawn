@@ -283,8 +283,8 @@ pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMat
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted};
-pub use coord_drift::{DriftTarget, MissionHandoff, PendingDrift};
-pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
+pub use coord_drift::{DriftTarget, PendingDrift};
+pub use coord_read::{BundleSource, BundleTotals, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
     SessionMessage,

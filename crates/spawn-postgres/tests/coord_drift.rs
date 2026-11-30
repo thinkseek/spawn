@@ -9,8 +9,10 @@
 //!   answers no drift: the drifts under the revision it extends stay
 //!   pending and a drift naming that revision is still taken, until a
 //!   substantive revision retires them; a refold rebuilds the same
-//!   `valid_digests`, and a row an older binary folded with none holds its
-//!   own digest;
+//!   `valid_digests`. A row an older binary folded with none holds what
+//!   the fold's rule gives it: while it is the latest, and to the revision
+//!   folded after it, so a drift under an earlier revision stays pending;
+//!   the schema refills it, and the revisions an older fold took from it;
 //! - its keys (`drift-<task>-main-<to>`, `drift-<task>-sib-<event>`) make
 //!   the same drift one record, on another connection too (a restart);
 //! - pending drifts answer to a merge of main and to a new revision;
@@ -425,48 +427,135 @@ fn an_automatic_extension_keeps_drifts_pending_until_a_substantive_revision() {
     assert_eq!(valid_digests(&schema, t), before);
 }
 
-#[test]
-fn a_contract_row_with_no_valid_digests_holds_its_own_digest() {
-    let (store, schema) = store("drift_no_valid");
-    let m = mission(&store, SOURCE);
-    let t = task(&store, m, "older");
-    let held = contract(t, m, SOURCE, 1, &[lease("src/a/", Exclusive)]);
-    store.task_contract(&held).expect("revision 1");
-    let one = held.digest().expect("a digest");
-    // A row as an older binary's fold writes it: the column left empty.
-    admin(&schema)
+/// Set revision `revision` of task `task`'s `valid_digests` to `held`, as
+/// an older binary's fold left it.
+fn set_valid(schema: &str, task: i64, revision: i32, held: &[String]) {
+    let changed = admin(schema)
         .execute(
-            "update coord_contracts set valid_digests = '{}' where task = $1",
-            &[&t],
+            "update coord_contracts set valid_digests = $3 where task = $1 and revision = $2",
+            &[&task, &revision, &held],
         )
         .expect("an older row");
-    assert_eq!(valid_digests(&schema, t), [(1, Vec::<String>::new())]);
+    assert_eq!(changed, 1);
+}
+
+/// The action of task `task`'s drift in the coordinator view.
+fn viewed(store: &PostgresStore) -> serde_json::Value {
+    store.coordinator_view_inputs().expect("read")["tasks"][0]["drift"]["action"].clone()
+}
+
+#[test]
+fn an_extension_after_a_row_an_older_binary_folded_keeps_the_earlier_drift() {
+    // The review's sequence on PostgreSQL 16: a rebase under revision 1;
+    // revision 2 only adds a shared lease and its row is left empty, as an
+    // older binary folds it; revision 3 adds another.
+    let (store, schema) = store("drift_legacy_chain");
+    let m = mission(&store, SOURCE);
+    let task = task(&store, m, "chained");
+    let mut leases = vec![lease("src/a/", Exclusive)];
+    let first = contract(task, m, SOURCE, 1, &leases);
+    store.task_contract(&first).expect("revision 1");
+    let one = first.digest().expect("a digest");
     let cause = move_main(&store, &schema, 'a', 'b');
-    let drifted = store
-        .task_drifted(&drift(t, one, cause, rebase(&["src/a/x.rs"])))
-        .expect("a drift under its own digest");
-    assert_eq!(pending_events(&store), [drifted]);
-    let view = store.coordinator_view_inputs().expect("read");
-    assert_eq!(view["tasks"][0]["drift"]["action"], json!("rebase"));
-    // An extension of it carries its digest forward.
-    let leases = [
-        lease("src/a/", Exclusive),
-        lease("docs/feature-map/registry.json", Shared),
+    let rebased = store
+        .task_drifted(&drift(task, one, cause, rebase(&["src/a/x.rs"])))
+        .expect("a rebase under revision 1");
+    leases.push(lease("docs/feature-map/registry.json", Shared));
+    let second = contract(task, m, SOURCE, 2, &leases);
+    store.task_contract(&second).expect("revision 2");
+    let two = second.digest().expect("a digest");
+    set_valid(&schema, task, 2, &[]);
+    // Latest and empty, it holds what the fold gives it: the rebase stays
+    // pending and in the view, and a drift naming revision 1 is taken.
+    assert_eq!(pending_events(&store), [rebased]);
+    assert_eq!(viewed(&store), json!("rebase"));
+    leases.push(lease("docs/upgrading.md", Shared));
+    let third = contract(task, m, SOURCE, 3, &leases);
+    store.task_contract(&third).expect("revision 3");
+    let three = third.digest().expect("a digest");
+    // Revision 3, folded now, carries revision 1 across the empty row.
+    let chain = |digests: &[Sha256]| digests.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        valid_digests(&schema, task),
+        [
+            (1, chain(&[one])),
+            (2, Vec::new()),
+            (3, chain(&[one, two, three]))
+        ]
+    );
+    assert_eq!(
+        pending_events(&store),
+        [rebased],
+        "the rebase is still pending"
+    );
+    assert_eq!(viewed(&store), json!("rebase"));
+    let cause = move_main(&store, &schema, 'b', 'c');
+    let raced = store
+        .task_drifted(&drift(task, one, cause, rebase(&["src/a/y.rs"])))
+        .expect("a drift naming revision 1");
+    assert_eq!(pending_events(&store), [rebased, raced]);
+    // The schema again fills the empty row; a refold writes the same.
+    store.migrate().expect("the schema again");
+    let filled = [
+        (1, chain(&[one])),
+        (2, chain(&[one, two])),
+        (3, chain(&[one, two, three])),
     ];
-    let next = contract(t, m, SOURCE, 2, &leases);
-    store.task_contract(&next).expect("revision 2");
-    let two = next.digest().expect("a digest");
-    assert_eq!(pending_events(&store), [drifted]);
-    let chain = vec![one.to_string(), two.to_string()];
-    assert_eq!(valid_digests(&schema, t)[1], (2, chain.clone()));
-    // A refold rebuilds the rows from the log: none is empty after it.
+    assert_eq!(valid_digests(&schema, task), filled);
     admin(&schema)
         .batch_execute("select spawn_control_refold()")
         .expect("refold");
-    assert_eq!(
-        valid_digests(&schema, t),
-        [(1, vec![one.to_string()]), (2, chain)]
+    assert_eq!(valid_digests(&schema, task), filled);
+    assert_eq!(pending_events(&store), [rebased, raced]);
+}
+
+#[test]
+fn the_schema_refills_the_revisions_an_older_fold_took_from_an_empty_row() {
+    let (store, schema) = store("drift_legacy_backfill");
+    let m = mission(&store, SOURCE);
+    let task = task(&store, m, "chained");
+    // A rebase under revision 1, then two revisions that each only add a
+    // shared lease.
+    let mut leases = vec![lease("src/a/", Exclusive)];
+    let first = contract(task, m, SOURCE, 1, &leases);
+    store.task_contract(&first).expect("revision 1");
+    let mut digests = vec![first.digest().expect("a digest")];
+    let cause = move_main(&store, &schema, 'a', 'b');
+    let rebased = store
+        .task_drifted(&drift(task, digests[0], cause, rebase(&["src/a/x.rs"])))
+        .expect("a rebase under revision 1");
+    for (revision, path) in [
+        (2, "docs/feature-map/registry.json"),
+        (3, "docs/upgrading.md"),
+    ] {
+        leases.push(lease(path, Shared));
+        let next = contract(task, m, SOURCE, revision, &leases);
+        store.task_contract(&next).expect("an extension");
+        digests.push(next.digest().expect("a digest"));
+    }
+    let held = |through: usize| -> Vec<String> {
+        digests[..through].iter().map(ToString::to_string).collect()
+    };
+    let full = [(1, held(1)), (2, held(2)), (3, held(3))];
+    assert_eq!(valid_digests(&schema, task), full);
+    // As an older binary left them: revision 2 empty, and revision 3 folded
+    // from it, without revision 1's digest.
+    set_valid(&schema, task, 2, &[]);
+    set_valid(&schema, task, 3, &held(3)[1..]);
+    assert!(
+        pending_events(&store).is_empty(),
+        "revision 3 hides the rebase"
     );
+    // The schema again refills both by the fold's rule, and the rebase is
+    // pending again; a refold writes the same.
+    store.migrate().expect("the schema again");
+    assert_eq!(valid_digests(&schema, task), full);
+    assert_eq!(pending_events(&store), [rebased]);
+    assert_eq!(viewed(&store), json!("rebase"));
+    admin(&schema)
+        .batch_execute("select spawn_control_refold()")
+        .expect("refold");
+    assert_eq!(valid_digests(&schema, task), full);
 }
 
 #[test]
@@ -513,11 +602,14 @@ fn drift_targets_handoffs_and_holders_read_back() {
     store.task_delivered(t, 1).expect("delivered");
     let packet = sealed(t, &under);
     assert!(store.task_reported_handoff(&packet).expect("sealed"));
-    let handoffs = store.mission_handoffs(m).expect("read");
-    assert_eq!(handoffs.len(), 1);
-    assert_eq!(handoffs[0].packet, packet);
-    assert!(handoffs[0].event > 0);
-    assert!(handoffs[0].open, "a reported task is open");
+    let (handoffs, totals) = store
+        .fold_bundle(m, u, |source| {
+            let handoffs = source.handoffs(0, 5).map_err(|error| error.to_string())?;
+            Ok((handoffs, source.totals))
+        })
+        .expect("read");
+    assert_eq!(handoffs, std::slice::from_ref(&packet));
+    assert_eq!(totals.facts, packet.facts.len());
 }
 
 /// A cache in memory, as the CLI's is in the context store.

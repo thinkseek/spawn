@@ -34,7 +34,6 @@ mod tests;
 pub(crate) use landing::main_moved;
 pub(crate) use sibling::checkpoints;
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use spawn_core::coord::{RepoPath, Sha256, cited};
@@ -118,30 +117,22 @@ impl<'a> Measured<'a> {
     }
 }
 
-/// The facts each mission's bundle names that cite a file (the same
-/// bounded fold a bundle takes, `coord_cli::bundle::bounded_facts`), folded
-/// once per mission per judgement.
-#[derive(Default)]
-pub(crate) struct Cited(BTreeMap<i64, BTreeMap<Sha256, RepoPath>>);
-
-impl Cited {
-    /// The cited files of mission `mission`'s facts.
-    pub(crate) fn of(
-        &mut self,
-        store: &PostgresStore,
-        mission: i64,
-    ) -> Result<&BTreeMap<Sha256, RepoPath>, String> {
-        match self.0.entry(mission) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let handoffs = store
-                    .mission_handoffs(mission)
-                    .map_err(|error| error.to_string())?;
-                let (ranked, _) = crate::coord_cli::bundle::bounded_facts(&handoffs)?;
-                Ok(entry.insert(cited(&ranked.into_iter().collect())))
-            }
-        }
-    }
+/// The files the facts of `target`'s context bundle cite: the bundle
+/// [`crate::coord_cli::bundle::fold`] makes for it now, under its
+/// contract's invariants, the fold its refresh note names its bundle by.
+/// Only facts that fit the bundle are cited, so a drift never asks about a
+/// fact the bundle leaves out.
+pub(crate) fn cited_by(
+    store: &PostgresStore,
+    target: &DriftTarget,
+) -> Result<BTreeMap<Sha256, RepoPath>, String> {
+    let folded = crate::coord_cli::bundle::fold(
+        store,
+        target.mission,
+        target.task,
+        target.held.contract.invariants.clone(),
+    )?;
+    Ok(cited(&folded.facts))
 }
 
 /// Whether some path of `delta` nests with one of `touched`: only then can
