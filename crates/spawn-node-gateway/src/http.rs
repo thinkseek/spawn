@@ -11,13 +11,26 @@
 //! `Content-Length` is silently taken for no body. Here a request the
 //! handler did not read to its end closes the connection, and the
 //! `Content-Length` is the handler's to judge.
+//!
+//! A drain ([`crate::http::Server::drain`], SIGTERM) stops the accept loop
+//! within `ACCEPT_LOOK` (250 ms), so its listener is closed: under socket
+//! activation that is this process's copy only, and systemd's keeps the
+//! queue, so a node that connects while the gateway restarts waits for the
+//! next one and is never refused. Each connection already taken (one still
+//! queued for a worker included) is owed one answer: its first request is
+//! read and answered until the drain's deadline, saying `Connection:
+//! close`. One idle between requests is closed within `IDLE_LOOK` (250 ms),
+//! and no request after the one under way is read.
 
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The request line and headers together: at most this many bytes.
@@ -41,6 +54,13 @@ const BACKLOG_PER_WORKER: usize = 256;
 /// Minimum socket queue capacity so a 1C/1G gateway (`workers = 6`) absorbs
 /// simultaneous bursts (1,000+ connections) cleanly without dropping sockets.
 const MIN_BACKLOG: usize = 1024;
+/// How long the accept loop waits for a connection before it looks at its
+/// stop flag again: a drain is seen within this.
+const ACCEPT_LOOK: Duration = Duration::from_millis(250);
+/// How long one wait for a kept-alive connection's next request lasts
+/// before the stop flag is looked at again: a drain closes an idle
+/// connection within this.
+const IDLE_LOOK: Duration = Duration::from_millis(250);
 
 /// How long a connection may take, so that slow or idle peers cannot hold
 /// the workers: every wait is bounded by a deadline, not only per read.
@@ -260,15 +280,86 @@ pub trait Handler: Send {
     fn malformed(&mut self, peer: IpAddr) -> Response;
 }
 
+/// A drain as the accept loop and the workers see it: asked or not, and
+/// until when the connections taken before it are served.
+#[derive(Debug, Default)]
+struct Stop {
+    asked: AtomicBool,
+    until: OnceLock<Instant>,
+}
+
+impl Stop {
+    /// Ask the drain, the connections taken served until `until`.
+    fn ask(&self, until: Instant) {
+        let _ = self.until.set(until);
+        self.asked.store(true, Ordering::Release);
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
+    }
+
+    /// Whether a connection's next request is still waited for: always
+    /// before a drain; during one only its `first` (a connection taken
+    /// before the drain is owed one answer, however long it waited for a
+    /// worker), and only until the drain's deadline.
+    fn waits(&self, first: bool) -> bool {
+        !self.asked()
+            || (first
+                && self
+                    .until
+                    .get()
+                    .is_some_and(|until| Instant::now() < *until))
+    }
+}
+
+/// A running server ([`spawn`]): its address, and its drain.
+pub struct Server {
+    addr: SocketAddr,
+    stop: Arc<Stop>,
+    accepting: JoinHandle<()>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Server {
+    /// The address served.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Drain (module doc): take no more connections, answer one request of
+    /// each taken (queued ones included) until `within` has passed, each
+    /// answer saying `Connection: close`. Returns whether every worker
+    /// ended within `within`; one that did not is left to the process's
+    /// exit.
+    pub fn drain(self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        self.stop.ask(until);
+        // Within ACCEPT_LOOK; its sender goes with it, so each worker ends
+        // once the connections queued are served.
+        let _ = self.accepting.join();
+        for worker in self.workers {
+            while !worker.is_finished() {
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = worker.join();
+        }
+        true
+    }
+}
+
 /// Serve `listener` with `workers` threads, each with the handler `make`
-/// gives it; returns the bound address. The threads run until the process
-/// exits.
+/// gives it; returns the running server. The threads run until it is
+/// drained or the process exits.
 pub fn spawn<H, F>(
     listener: TcpListener,
     workers: usize,
     timeouts: Timeouts,
     make: F,
-) -> io::Result<SocketAddr>
+) -> io::Result<Server>
 where
     H: Handler + 'static,
     F: Fn() -> H,
@@ -284,25 +375,39 @@ fn spawn_with_backlog<H, F>(
     capacity: usize,
     timeouts: Timeouts,
     make: F,
-) -> io::Result<SocketAddr>
+) -> io::Result<Server>
 where
     H: Handler + 'static,
     F: Fn() -> H,
 {
     let addr = listener.local_addr()?;
+    // The accept loop waits at most ACCEPT_LOOK at a time, then looks at
+    // its stop flag; an accept never blocks it.
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(Stop::default());
     let (sender, receiver) = sync_channel::<TcpStream>(capacity);
     let receiver = Arc::new(Mutex::new(receiver));
+    let mut threads = Vec::with_capacity(workers);
     for index in 0..workers {
         let receiver = Arc::clone(&receiver);
+        let stop = Arc::clone(&stop);
         let handler = make();
-        std::thread::Builder::new()
-            .name(format!("gateway-worker-{index}"))
-            .spawn(move || worker(&receiver, handler, timeouts))?;
+        threads.push(
+            std::thread::Builder::new()
+                .name(format!("gateway-worker-{index}"))
+                .spawn(move || worker(&receiver, handler, timeouts, &stop))?,
+        );
     }
-    std::thread::Builder::new()
+    let accept_stop = Arc::clone(&stop);
+    let accepting = std::thread::Builder::new()
         .name("gateway-accept".into())
-        .spawn(move || accept(&listener, &sender))?;
-    Ok(addr)
+        .spawn(move || accept(&listener, &sender, &accept_stop))?;
+    Ok(Server {
+        addr,
+        stop,
+        accepting,
+        workers: threads,
+    })
 }
 
 fn write_overload_503(mut stream: TcpStream) {
@@ -319,14 +424,41 @@ fn write_overload_503(mut stream: TcpStream) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn accept(listener: &TcpListener, sender: &SyncSender<TcpStream>) {
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => match sender.try_send(stream) {
-                Ok(()) => {}
-                Err(TrySendError::Full(stream)) => write_overload_503(stream),
-                Err(TrySendError::Disconnected(_)) => return,
-            },
+fn accept(listener: &TcpListener, sender: &SyncSender<TcpStream>, stop: &Stop) {
+    while !stop.asked() {
+        match spawn_host::systemd::readable(listener.as_fd(), ACCEPT_LOOK) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                eprintln!("spawn-node-gateway: accept: {error}");
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        }
+        // A drain begun during the wait leaves a queued connection in the
+        // socket's queue (systemd's, under socket activation) for the next
+        // process, not taken here and dropped.
+        if stop.asked() {
+            return;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // The listener does not block; a connection must (some
+                // systems hand the mode on): its reads wait with timeouts.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                match sender.try_send(stream) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(stream)) => write_overload_503(stream),
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => {
                 eprintln!("spawn-node-gateway: accept: {error}");
                 // EMFILE and its kin: do not spin.
@@ -336,7 +468,12 @@ fn accept(listener: &TcpListener, sender: &SyncSender<TcpStream>) {
     }
 }
 
-fn worker<H: Handler>(receiver: &Mutex<Receiver<TcpStream>>, mut handler: H, timeouts: Timeouts) {
+fn worker<H: Handler>(
+    receiver: &Mutex<Receiver<TcpStream>>,
+    mut handler: H,
+    timeouts: Timeouts,
+    stop: &Stop,
+) {
     loop {
         let stream = {
             let receiver = receiver
@@ -345,7 +482,7 @@ fn worker<H: Handler>(receiver: &Mutex<Receiver<TcpStream>>, mut handler: H, tim
             receiver.recv()
         };
         let Ok(stream) = stream else { return };
-        if let Err(error) = connection(stream, &mut handler, timeouts)
+        if let Err(error) = connection(stream, &mut handler, timeouts, stop)
             && !matches!(
                 error.kind(),
                 io::ErrorKind::BrokenPipe
@@ -378,6 +515,7 @@ fn connection<H: Handler>(
     stream: TcpStream,
     handler: &mut H,
     timeouts: Timeouts,
+    stop: &Stop,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
@@ -387,18 +525,22 @@ fn connection<H: Handler>(
         stream,
         deadline: Cell::new(None),
     });
-    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
-        // Idle until a request's first byte, then the whole head within
-        // its deadline.
-        reader.get_ref().set_deadline(timeouts.idle);
-        match reader.fill_buf() {
-            Ok([]) => return Ok(()),
-            Ok(_) => {}
-            Err(error) if is_idle_end(&error) => return Ok(()),
-            Err(error) => return Err(error),
+    for served in 0..MAX_REQUESTS_PER_CONNECTION {
+        // Idle until a request's first byte (a drain ends the wait, but
+        // for the first request of a connection taken before it), then the
+        // whole head within its deadline.
+        if !next_request(&mut reader, timeouts.idle, stop, served == 0)? {
+            return Ok(());
         }
         reader.get_ref().set_deadline(timeouts.head);
-        let (method, target, headers, http10) = match read_head(&mut reader)? {
+        let head = read_head(&mut reader)?;
+        // Admitted again now the request is here, before anything handles
+        // it: a drain asked while it was awaited or read lets in only a
+        // connection's first, and only before the deadline.
+        if !stop.waits(served == 0) {
+            return Ok(());
+        }
+        let (method, target, headers, http10) = match head {
             Head::Request {
                 method,
                 target,
@@ -442,7 +584,8 @@ fn connection<H: Handler>(
         // A client told to wait for `100 Continue` and never told sends no
         // body: nothing to drain.
         let body_coming = unread && !request.continue_pending;
-        let close = wants_close || unread;
+        // Draining: this answer is the connection's last.
+        let close = wants_close || unread || stop.asked();
         drop(request);
         write_response(&mut writer, response, close)?;
         if close {
@@ -453,6 +596,44 @@ fn connection<H: Handler>(
         }
     }
     Ok(())
+}
+
+/// Wait at most `idle` for a connection's next request, looking at `stop`
+/// every `IDLE_LOOK`: whether its first byte came. An idle connection, or
+/// a peer that closed or went away, ends the wait; so does a drain, but
+/// for a connection's `first` request, which is waited for until the
+/// drain's deadline ([`Stop::waits`]). A request that comes during a look
+/// the drain began in is admitted or not after its head is read
+/// ([`connection`]).
+fn next_request(
+    reader: &mut BufReader<TimedStream>,
+    idle: Duration,
+    stop: &Stop,
+    first: bool,
+) -> io::Result<bool> {
+    let until = Instant::now() + idle;
+    loop {
+        if !stop.waits(first) {
+            return Ok(false);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        reader.get_ref().set_deadline(left.min(IDLE_LOOK));
+        match reader.fill_buf() {
+            Ok([]) => return Ok(false),
+            Ok(_) => return Ok(true),
+            // This look is over, not the wait: look at the flag again.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) if is_idle_end(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Reads and discards what the client still sends of a refused body, up to
@@ -742,7 +923,7 @@ mod tests {
         let (entered_tx, entered_rx) = sync_channel::<()>(4);
         let (release_tx, release_rx) = sync_channel::<()>(4);
         let release_rx = Arc::new(Mutex::new(release_rx));
-        let addr = spawn_with_backlog(listener, 1, 1, Timeouts::default(), move || GateHandler {
+        let server = spawn_with_backlog(listener, 1, 1, Timeouts::default(), move || GateHandler {
             entered: entered_tx.clone(),
             release: {
                 let (tx, rx) = sync_channel::<()>(1);
@@ -755,6 +936,7 @@ mod tests {
             },
         })
         .expect("spawn server");
+        let addr = server.addr();
 
         let send = |path: &str| {
             let mut s = TcpStream::connect(addr).expect("connect");
@@ -801,5 +983,279 @@ mod tests {
         req2.read_to_string(&mut b2).unwrap();
         assert!(b1.starts_with("HTTP/1.1 200 OK"), "{b1:?}");
         assert!(b2.starts_with("HTTP/1.1 200 OK"), "{b2:?}");
+    }
+
+    /// SIGTERM's drain: the request under way is answered with
+    /// `Connection: close`, a kept-alive connection idle between requests is
+    /// closed, every worker ends within the grace, and no connection is
+    /// taken afterwards (the listener this process held is closed).
+    #[test]
+    fn a_drain_answers_the_request_under_way_with_connection_close_and_takes_no_more() {
+        use std::sync::mpsc::sync_channel;
+
+        struct Held {
+            entered: SyncSender<()>,
+            release: Arc<Mutex<Receiver<()>>>,
+        }
+
+        impl Handler for Held {
+            fn handle(&mut self, request: &mut Request<'_>) -> Response {
+                if request.target == "/held" {
+                    let _ = self.entered.send(());
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                Response::bytes(200, b"ok".to_vec())
+            }
+            fn malformed(&mut self, _peer: IpAddr) -> Response {
+                Response::bytes(400, Vec::new())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (entered_tx, entered_rx) = sync_channel::<()>(4);
+        let (release_tx, release_rx) = sync_channel::<()>(4);
+        let release = Arc::new(Mutex::new(release_rx));
+        let server = spawn_with_backlog(listener, 2, 16, Timeouts::default(), move || Held {
+            entered: entered_tx.clone(),
+            release: Arc::clone(&release),
+        })
+        .expect("spawn server");
+        let addr = server.addr();
+
+        // One kept-alive client, answered once and idle since.
+        let mut idle = TcpStream::connect(addr).expect("connect");
+        idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(idle, "GET /quick HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut first = Vec::new();
+        let mut byte = [0u8; 1];
+        while !first.ends_with(b"\r\n\r\nok") {
+            idle.read_exact(&mut byte).expect("the first answer");
+            first.push(byte[0]);
+        }
+        assert!(
+            !String::from_utf8_lossy(&first).contains("Connection: close"),
+            "kept alive before the drain"
+        );
+        // One under way.
+        let mut held = TcpStream::connect(addr).expect("connect");
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(held, "GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the held request is under way");
+
+        let draining = std::thread::spawn(move || server.drain(Duration::from_secs(10)));
+        let mut rest = Vec::new();
+        idle.read_to_end(&mut rest)
+            .expect("the idle connection is closed, not left to its 65 s");
+        assert!(rest.is_empty(), "{rest:?}");
+        release_tx.send(()).unwrap();
+        let mut answer = String::new();
+        held.read_to_string(&mut answer)
+            .expect("the held answer, then the close");
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n")
+                && answer.contains("\r\nConnection: close\r\n"),
+            "{answer:?}"
+        );
+        assert!(
+            draining.join().unwrap(),
+            "every worker ended within the grace"
+        );
+        assert!(
+            TcpStream::connect(addr).is_err(),
+            "nothing takes a connection after the drain"
+        );
+    }
+
+    /// A connection taken before the drain but still queued behind a busy
+    /// worker is owed its answer: once the worker is free it reads that
+    /// connection's first request and answers it with `Connection: close`,
+    /// within the grace.
+    #[test]
+    fn a_drain_answers_a_connection_still_queued_for_a_worker() {
+        use std::sync::mpsc::sync_channel;
+
+        struct Held {
+            entered: SyncSender<()>,
+            release: Arc<Mutex<Receiver<()>>>,
+        }
+
+        impl Handler for Held {
+            fn handle(&mut self, request: &mut Request<'_>) -> Response {
+                if request.target == "/held" {
+                    let _ = self.entered.send(());
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                Response::bytes(200, b"ok".to_vec())
+            }
+            fn malformed(&mut self, _peer: IpAddr) -> Response {
+                Response::bytes(400, Vec::new())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let (entered_tx, entered_rx) = sync_channel::<()>(4);
+        let (release_tx, release_rx) = sync_channel::<()>(4);
+        let release = Arc::new(Mutex::new(release_rx));
+        // One worker: the queued client waits for it in the channel.
+        let server = spawn_with_backlog(listener, 1, 16, Timeouts::default(), move || Held {
+            entered: entered_tx.clone(),
+            release: Arc::clone(&release),
+        })
+        .expect("spawn server");
+        let addr = server.addr();
+
+        let mut held = TcpStream::connect(addr).expect("connect");
+        held.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(held, "GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the held request is under way");
+        let mut queued = TcpStream::connect(addr).expect("connect");
+        queued
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(queued, "GET /queued HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        // Accepted (the loop looks every ACCEPT_LOOK) and queued: the one
+        // worker is held.
+        std::thread::sleep(ACCEPT_LOOK * 3);
+
+        let draining = std::thread::spawn(move || server.drain(Duration::from_secs(10)));
+        // The drain is asked before the worker is free.
+        std::thread::sleep(ACCEPT_LOOK * 2);
+        release_tx.send(()).unwrap();
+        for (name, stream) in [("held", &mut held), ("queued", &mut queued)] {
+            let mut answer = String::new();
+            stream
+                .read_to_string(&mut answer)
+                .unwrap_or_else(|error| panic!("the {name} answer, then the close: {error}"));
+            assert!(
+                answer.starts_with("HTTP/1.1 200 OK\r\n")
+                    && answer.contains("\r\nConnection: close\r\n")
+                    && answer.ends_with("\r\n\r\nok"),
+                "{name}: {answer:?}"
+            );
+        }
+        assert!(
+            draining.join().unwrap(),
+            "every worker ended within the grace"
+        );
+    }
+
+    /// One connection served by [`connection`] on its own thread against
+    /// `stop`: the client's end, the requests handled, and the thread.
+    fn served_against(
+        stop: &Arc<Stop>,
+    ) -> (
+        TcpStream,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl Handler for Counting {
+            fn handle(&mut self, _request: &mut Request<'_>) -> Response {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Response::bytes(200, b"ok".to_vec())
+            }
+            fn malformed(&mut self, _peer: IpAddr) -> Response {
+                Response::bytes(400, Vec::new())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (stream, _) = listener.accept().expect("accept");
+        let handled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (counted, stop) = (Arc::clone(&handled), Arc::clone(stop));
+        let serving = std::thread::spawn(move || {
+            let _ = connection(stream, &mut Counting(counted), Timeouts::default(), &stop);
+        });
+        (client, handled, serving)
+    }
+
+    /// What the server wrote until it closed (a reset counts as closed).
+    fn answered(client: &mut TcpStream) -> String {
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        String::from_utf8_lossy(&rest).into_owned()
+    }
+
+    /// A kept-alive connection's next request that comes while the worker
+    /// waits for it, after the drain was asked, is never handled: the
+    /// connection closes unanswered.
+    #[test]
+    fn a_kept_alive_request_coming_after_the_drain_is_asked_is_not_handled() {
+        let stop = Arc::new(Stop::default());
+        let (mut client, handled, serving) = served_against(&stop);
+        write!(client, "GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut first = Vec::new();
+        let mut byte = [0u8; 1];
+        while !first.ends_with(b"\r\n\r\nok") {
+            client.read_exact(&mut byte).expect("the first answer");
+            first.push(byte[0]);
+        }
+        // The worker waits for the next request, inside one IDLE_LOOK.
+        std::thread::sleep(IDLE_LOOK / 5);
+        stop.ask(Instant::now() + Duration::from_mins(1));
+        let _ = write!(client, "GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let rest = answered(&mut client);
+        serving.join().expect("no panic");
+        assert!(!rest.contains("HTTP/1.1"), "{rest:?}");
+        assert_eq!(
+            handled.load(Ordering::Acquire),
+            1,
+            "only the request before the drain"
+        );
+    }
+
+    /// A connection's first request that comes after the drain's deadline,
+    /// while the worker waits for it, is never handled; one that comes
+    /// before the deadline is answered, with `Connection: close`.
+    #[test]
+    fn a_first_request_is_handled_only_when_it_comes_before_the_drain_deadline() {
+        let stop = Arc::new(Stop::default());
+        let (mut late, handled, serving) = served_against(&stop);
+        // The worker waits for the first request, inside one IDLE_LOOK; the
+        // deadline passes before that look ends, and then the request comes.
+        std::thread::sleep(IDLE_LOOK / 10);
+        stop.ask(Instant::now() + IDLE_LOOK / 5);
+        std::thread::sleep(IDLE_LOOK / 2);
+        let _ = write!(late, "GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let rest = answered(&mut late);
+        serving.join().expect("no panic");
+        assert!(!rest.contains("HTTP/1.1"), "{rest:?}");
+        assert_eq!(handled.load(Ordering::Acquire), 0, "past the deadline");
+
+        let stop = Arc::new(Stop::default());
+        let (mut on_time, handled, serving) = served_against(&stop);
+        stop.ask(Instant::now() + Duration::from_mins(1));
+        write!(on_time, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let answer = answered(&mut on_time);
+        serving.join().expect("no panic");
+        assert!(
+            answer.starts_with("HTTP/1.1 200 OK\r\n")
+                && answer.contains("\r\nConnection: close\r\n")
+                && answer.ends_with("\r\n\r\nok"),
+            "{answer:?}"
+        );
+        assert_eq!(handled.load(Ordering::Acquire), 1, "the first, in time");
+    }
+
+    #[test]
+    fn a_drain_waits_for_a_first_request_only_until_its_deadline() {
+        let stop = Stop::default();
+        assert!(stop.waits(true) && stop.waits(false), "before a drain");
+        stop.ask(Instant::now() + Duration::from_mins(1));
+        assert!(stop.asked());
+        assert!(stop.waits(true), "a connection's first request, in time");
+        assert!(!stop.waits(false), "no request after the first");
+        let late = Stop::default();
+        late.ask(Instant::now());
+        assert!(!late.waits(true), "past the deadline nothing is waited for");
     }
 }

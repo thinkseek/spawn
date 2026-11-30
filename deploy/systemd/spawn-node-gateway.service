@@ -1,6 +1,10 @@
 [Unit]
 Description=Spawn: signed HTTP gateway for spawn-node v1 (restricted ledger login)
-After=network-online.target docker.service
+After=network-online.target docker.service spawn-node-gateway.socket
+# With spawn-node-gateway.socket installed (README.md, "Socket activation")
+# systemd holds the port and passes it (LISTEN_FDS): a node beating while the
+# gateway restarts waits, never refused, so its leases are not fenced.
+Wants=spawn-node-gateway.socket
 
 [Service]
 # Not the owner's checkout: nothing live reads it (deploy/deploy.sh).
@@ -20,9 +24,30 @@ Environment=SPAWN_NODE_GATEWAY_CELLS=c0
 # ~/.config/spawn). Never the owner's environment file: this unit must never
 # hold the owner database URL or model keys.
 EnvironmentFile=%h/.config/spawn/node-gateway.env
+# What SIGHUP reads again (ExecReload): the pacing allowances change in place,
+# and any other setting refuses the reload (journal: config.*).
+Environment=SPAWN_RELOAD_FILE=%h/.config/spawn/node-gateway.env
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node-gateway
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM drains: no new connection, those taken served (Connection: close)
+# for at most 10 s, then exit 0.
+KillMode=mixed
+TimeoutStopSec=20
+# Type=simple (the default) with NotifyAccess=main: the process says
+# READY=1 once it serves, and RELOADING=1, STOPPING=1 and STATUS=, but
+# systemd does not wait for READY=1, so a rollback to a binary older than
+# this (self-upgrade.sh, upgrade-watchdog.sh, by hand), which never says
+# it, does not hang its restart. deploy/deploy.sh checks that the front
+# itself serves. Type=notify can follow once every rollback target says
+# READY=1.
+NotifyAccess=main
+StandardOutput=journal
+StandardError=journal
 Restart=always
 RestartSec=3
+# 78 = a Keep credential refused, or the socket systemd passed is not on
+# SPAWN_NODE_GATEWAY_LISTEN: do not retry-loop.
+RestartPreventExitStatus=78 243
 
 [Install]
 WantedBy=default.target

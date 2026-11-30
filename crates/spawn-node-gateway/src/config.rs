@@ -11,11 +11,20 @@
 //! | `SPAWN_NODE_GATEWAY_CELLS` | `c0` | the cells served, comma separated |
 //! | `SPAWN_NODE_GATEWAY_PUBLIC_PREFIX` | empty | a path prefix a reverse proxy keeps |
 //! | `SPAWN_NODE_GATEWAY_WORKERS` | `6` | bounded worker threads & PostgreSQL connections |
+//! | `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | API requests per 10 s, per source and per node (SIGHUP reloads it) |
+//! | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | artifact and manifest GETs per 10 s (SIGHUP reloads it) |
+//! | `SPAWN_RELOAD_FILE` | unset | the environment file a SIGHUP reads again (the unit's `EnvironmentFile=`) |
+//!
+//! A SIGHUP changes the two allowances only: any other setting a reload
+//! finds changed refuses it ([`crate::config::Config::immutable_changes`],
+//! [`crate::reload`]).
 
 use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+use crate::limits::{API_PER_WINDOW, ARTIFACT_PER_WINDOW, Rates};
 
 /// Environment variable holding the systemd `LoadCredential=` runtime directory.
 pub const ENV_CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
@@ -49,6 +58,18 @@ pub const ENV_CELLS: &str = "SPAWN_NODE_GATEWAY_CELLS";
 pub const ENV_PUBLIC_PREFIX: &str = "SPAWN_NODE_GATEWAY_PUBLIC_PREFIX";
 /// Environment variable overriding the worker thread and DB connection pool count.
 pub const ENV_WORKERS: &str = "SPAWN_NODE_GATEWAY_WORKERS";
+/// Environment variable setting the API requests per window
+/// ([`crate::limits::Rates::api`]).
+pub const ENV_API_PER_WINDOW: &str = "SPAWN_NODE_GATEWAY_API_PER_WINDOW";
+/// Environment variable setting the artifact GETs per window
+/// ([`crate::limits::Rates::artifact`]).
+pub const ENV_ARTIFACT_PER_WINDOW: &str = "SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW";
+/// Environment variable naming the file a SIGHUP reload reads again.
+pub const ENV_RELOAD_FILE: &str = "SPAWN_RELOAD_FILE";
+/// Environment variable systemd sets to its notification socket (sd_notify(3)).
+pub const ENV_NOTIFY_SOCKET: &str = "NOTIFY_SOCKET";
+/// The largest allowance per window a setting may give.
+pub const MAX_PER_WINDOW: u32 = 100_000;
 
 /// Default listen socket address when [`ENV_LISTEN`] is unset.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:18096";
@@ -78,6 +99,12 @@ pub struct Config {
     pub workers: usize,
     /// Optional libpq passfile path resolved from `PGPASSFILE` or `$HOME/.pgpass`.
     pub passfile: Option<PathBuf>,
+    /// The pacing allowances: the only settings a SIGHUP reload changes.
+    pub rates: Rates,
+    /// The environment file a SIGHUP reload reads again, if one is named.
+    pub reload_file: Option<PathBuf>,
+    /// The service manager's notification socket, if systemd set one.
+    pub notify_socket: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -92,6 +119,9 @@ impl std::fmt::Debug for Config {
             .field("public_prefix", &self.public_prefix)
             .field("workers", &self.workers)
             .field("passfile", &self.passfile)
+            .field("rates", &self.rates)
+            .field("reload_file", &self.reload_file)
+            .field("notify_socket", &self.notify_socket)
             .finish()
     }
 }
@@ -161,7 +191,7 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
         let listen = listen
             .parse()
-            .map_err(|_| format!("{ENV_LISTEN}={listen:?} is not host:port"))?;
+            .map_err(|_| format!("{ENV_LISTEN} is not host:port"))?;
         let cells: Vec<String> = env(ENV_CELLS)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_CELL.to_string())
@@ -180,7 +210,11 @@ impl Config {
                 .parse::<usize>()
                 .ok()
                 .filter(|value| *value >= 1)
-                .ok_or_else(|| format!("{ENV_WORKERS}={raw:?} must be an integer >= 1"))?,
+                .ok_or_else(|| format!("{ENV_WORKERS} must be an integer >= 1"))?,
+        };
+        let rates = Rates {
+            api: per_window(&env, ENV_API_PER_WINDOW, API_PER_WINDOW)?,
+            artifact: per_window(&env, ENV_ARTIFACT_PER_WINDOW, ARTIFACT_PER_WINDOW)?,
         };
         let pgpassfile = env("PGPASSFILE");
         let home = env("HOME");
@@ -198,8 +232,51 @@ impl Config {
             public_prefix: normalize_prefix(&public_prefix)?,
             workers,
             passfile,
+            rates,
+            reload_file: env(ENV_RELOAD_FILE)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            notify_socket: env(ENV_NOTIFY_SOCKET).filter(|value| !value.is_empty()),
         })
     }
+
+    /// The settings `next` (a reload's) changes that only a restart may
+    /// change: their variables' names, never their values. The allowances
+    /// ([`Config::rates`]) change in place; the process's own plumbing (the
+    /// reload file, the manager's socket) is not compared.
+    pub fn immutable_changes(&self, next: &Config) -> Vec<&'static str> {
+        [
+            (ENV_DATABASE_URL, self.database_url != next.database_url),
+            (ENV_KEY_FILE, self.key_file != next.key_file),
+            (ENV_LISTEN, self.listen != next.listen),
+            (ENV_ARTIFACTS, self.artifacts != next.artifacts),
+            (ENV_RESULTS, self.results != next.results),
+            (ENV_CELLS, self.cells != next.cells),
+            (ENV_PUBLIC_PREFIX, self.public_prefix != next.public_prefix),
+            (ENV_WORKERS, self.workers != next.workers),
+            ("PGPASSFILE", self.passfile != next.passfile),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+}
+
+/// `name`'s allowance per window, from 1 to [`MAX_PER_WINDOW`]; `default`
+/// when unset. The error names the variable, never its value.
+fn per_window(
+    env: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    default: u32,
+) -> Result<u32, String> {
+    let Some(raw) = env(name).filter(|value| !value.trim().is_empty()) else {
+        return Ok(default);
+    };
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (1..=MAX_PER_WINDOW).contains(value))
+        .ok_or_else(|| format!("{name} must be a whole number from 1 to {MAX_PER_WINDOW}"))
 }
 
 fn read_credential_value(cred_dir: &Path, id: &str) -> Result<Option<String>, String> {
@@ -253,6 +330,7 @@ fn is_cell_id(cell: &str) -> bool {
 
 /// A prefix as the gateway strips it: empty, or `/seg/seg` of the target
 /// grammar's path characters, no trailing `/`, no `.` or `..` segment.
+/// The error names the setting, never its value.
 pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
@@ -269,7 +347,9 @@ pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
     if ok {
         Ok(prefix.to_string())
     } else {
-        Err(format!("public prefix {prefix:?} is not /path/segments"))
+        Err(format!(
+            "{ENV_PUBLIC_PREFIX} (or --public-prefix) is not /path/segments"
+        ))
     }
 }
 

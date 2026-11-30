@@ -792,6 +792,19 @@ append_upgrade_audit() {
     }' >>"$rsi_dir/upgrade-audit.jsonl"
 }
 
+# canonical_unit_name <name>: <name> as systemd names the unit: one
+# without a unit-type suffix is a service (systemctl reads spawn-serve as
+# spawn-serve.service). Selection, health checks and rollback-stopped-units
+# all compare these.
+canonical_unit_name() {
+  case $1 in
+  *.service | *.socket | *.path | *.timer | *.target | *.mount | *.automount | *.swap | *.slice | *.scope | *.device)
+    printf '%s\n' "$1"
+    ;;
+  *) printf '%s.service\n' "$1" ;;
+  esac
+}
+
 resolve_units_for_role() {
   local target_role=$1 out_name=$2 mode=${3:-active}
   local -a sysctl_arr=() raw_units=() resolved=()
@@ -812,9 +825,13 @@ resolve_units_for_role() {
     item=${item#"${item%%[![:space:]]*}"}
     item=${item%"${item##*[![:space:]]}"}
     [ -n "$item" ] || continue
+    item=$(canonical_unit_name "$item")
+    ! unit_list_has "$item" ${resolved[@]+"${resolved[@]}"} || continue
     if [ "$mode" = "active" ]; then
-      # Only manage currently active units; never start units intentionally stopped by the operator.
-      if ! "${sysctl_arr[@]}" is-active --quiet "$item" 2>/dev/null; then
+      # Only manage currently active units; never start units intentionally
+      # stopped by the operator (a unit a rollback of this role left down
+      # is not one: rollback-stopped-units).
+      if ! "${sysctl_arr[@]}" is-active --quiet "$item" 2>/dev/null && ! unit_needs_recovery "$target_role" "$item"; then
         continue
       fi
     elif [ "$units_set" -eq 0 ]; then
@@ -871,13 +888,242 @@ unit_is_cleanly_stopped() {
   [ "$active_state" = "inactive" ] && [ "$sub_state" = "dead" ] && [ "$result" = "success" ]
 }
 
+# rollback-stopped-units in the RSI dir: the units a rollback stopped (with
+# their socket or watcher) and has not yet brought back verified healthy,
+# one `<role> <state> <unit>` line each: the role of the run (control-plane
+# or worker-node), the unit's canonical name (canonical_unit_name), and
+#   stopping   the rollback is about to stop it (written before its stop),
+#              or its stop failed and its outcome is unknown: left by a
+#              run killed during that stop, or by a failed stop call after
+#              which the unit's ActiveState could not be read (or could
+#              not be read before it). Down from that stop while the unit
+#              does not run (systemd finishes a stop job its client
+#              abandoned), so brought back; running, the stop never took
+#              effect, and the line is dropped
+#              (settle_rollback_stopped_units).
+#   stopped    stopped by the rollback, its restart not yet done (or
+#              failed): still down from the rollback's own stop, inactive,
+#              dead and successful as an owner's stop leaves it, so always
+#              brought back (unit_needs_recovery). A stop call that fails
+#              records this only when the unit ran before the call and,
+#              read again after it, no longer runs: its stop took effect
+#              though the call failed (another unit named in it did not
+#              stop). A unit that did not run before the call (crashed,
+#              say), or still runs after it, gets back the line it had
+#              before (none, restarted or stopped). Found running by a
+#              later run (its owner started it), it is an ordinary unit
+#              again: recorded restarted (settle_rollback_stopped_units).
+#   restarted  restarted, after a rollback stopped it, by a rollback or an
+#              upgrade that then failed (or was killed) before verifying
+#              it, or started by its owner since: from then on an ordinary unit, active (selected as any
+#              other), crashed (brought back) or stopped cleanly, which is
+#              its owner's stop (left stopped, and the line dropped:
+#              settle_rollback_stopped_units).
+# A run reads and changes only its own role's lines: a worker-node run never
+# restarts, nor removes, a control-plane unit recorded here, nor the other
+# way round. A rollback or an upgrade that succeeds removes only the units
+# it restarted and verified healthy. Written whole (a temporary file, then
+# mv -f) under self-upgrade.lock, mode 0644; removed once empty. A line of
+# any other shape is ignored (and dropped at the next write).
+rollback_stopped_file() { printf '%s/rollback-stopped-units\n' "$rsi_dir"; }
+
+# read_rollback_stopped_entries <out-array>: the record's lines, each
+# `<role> <state> <unit>` with the unit canonical, one per role and unit
+# (the last line wins).
+read_rollback_stopped_entries() {
+  local f r st u extra e
+  local -a found=() kept=()
+  f=$(rollback_stopped_file)
+  if [ -f "$f" ]; then
+    while IFS=' ' read -r r st u extra || [ -n "$r" ]; do
+      case $r in control-plane | worker-node) ;; *) continue ;; esac
+      case $st in stopping | stopped | restarted) ;; *) continue ;; esac
+      if [ -z "$u" ] || [ -n "$extra" ]; then continue; fi
+      u=$(canonical_unit_name "$u")
+      kept=()
+      for e in ${found[@]+"${found[@]}"}; do
+        [ "${e%% *} ${e##* }" = "$r $u" ] || kept+=("$e")
+      done
+      found=(${kept[@]+"${kept[@]}"} "$r $st $u")
+    done <"$f"
+  fi
+  eval "$1=(\${found[@]+\"\${found[@]}\"})"
+}
+
+# write_rollback_stopped_entries <entry>...: the record, exactly these
+# lines (removed when none).
+write_rollback_stopped_entries() {
+  local f tmp
+  f=$(rollback_stopped_file)
+  if [ "$#" -eq 0 ]; then
+    rm -f -- "$f"
+    return
+  fi
+  tmp=$(mktemp "$rsi_dir/.rollback-stopped-units.XXXXXX") || return 1
+  if ! printf '%s\n' "$@" >"$tmp" || ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$f"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# rollback_stopped_state <role> <unit>: prints the unit's recorded state
+# for <role>; fails when it has none.
+rollback_stopped_state() {
+  local e u
+  local -a entries=()
+  u=$(canonical_unit_name "$2")
+  read_rollback_stopped_entries entries
+  for e in ${entries[@]+"${entries[@]}"}; do
+    if [ "${e%% *} ${e##* }" = "$1 $u" ]; then
+      e=${e#* }
+      printf '%s\n' "${e%% *}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# set_rollback_stopped_state <role> <unit> <state>
+set_rollback_stopped_state() {
+  local e u
+  local -a entries=() kept=()
+  u=$(canonical_unit_name "$2")
+  read_rollback_stopped_entries entries
+  for e in ${entries[@]+"${entries[@]}"}; do
+    [ "${e%% *} ${e##* }" = "$1 $u" ] || kept+=("$e")
+  done
+  write_rollback_stopped_entries ${kept[@]+"${kept[@]}"} "$1 $3 $u"
+}
+
+# unmark_rollback_stopped_units <role> <unit>...: the record without these
+# units' <role> lines; every other line stays.
+unmark_rollback_stopped_units() {
+  local role=$1 e u
+  shift
+  local -a entries=() kept=() drop=()
+  for u in "$@"; do drop+=("$(canonical_unit_name "$u")"); done
+  read_rollback_stopped_entries entries
+  [ "${#entries[@]}" -gt 0 ] || return 0
+  for e in "${entries[@]}"; do
+    if [ "${e%% *}" = "$role" ] && unit_list_has "${e##* }" ${drop[@]+"${drop[@]}"}; then
+      continue
+    fi
+    kept+=("$e")
+  done
+  [ "${#kept[@]}" -ne "${#entries[@]}" ] || return 0
+  write_rollback_stopped_entries ${kept[@]+"${kept[@]}"}
+}
+
+# unit_run_state <unit>: prints `runs` (ActiveState active, activating or
+# reloading), `down` (any other ActiveState) or `unknown` (the query fails
+# or answers nothing).
+unit_run_state() {
+  local st
+  local -a sysctl_arr=()
+  split_cmd_array "$systemctl_cmd" sysctl_arr
+  if ! st=$("${sysctl_arr[@]}" show -p ActiveState --value "$1" 2>/dev/null); then
+    st=""
+  fi
+  case $st in
+  active | activating | reloading) echo runs ;;
+  "") echo unknown ;;
+  *) echo down ;;
+  esac
+}
+
+# unit_runs <unit>: whether it runs (unit_run_state; a query that fails
+# answers no).
+unit_runs() { [ "$(unit_run_state "$1")" = runs ]; }
+
+# unit_recorded_down <role> <unit>: whether <unit> is recorded down from a
+# rollback's own stop: stopped, or stopping (a unit that runs is selected
+# anyway, and settle_rollback_stopped_units drops its stopping line).
+unit_recorded_down() {
+  case $(rollback_stopped_state "$1" "$2") in
+  stopped | stopping) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+# unit_needs_recovery <role> <unit>: whether the record says a run of
+# <role> must bring <unit> back: down from a rollback's own stop
+# (unit_recorded_down), or recorded restarted and not stopped cleanly
+# since (crashed, say).
+unit_needs_recovery() {
+  unit_recorded_down "$1" "$2" && return 0
+  [ "$(rollback_stopped_state "$1" "$2")" = restarted ] && ! unit_is_cleanly_stopped "$2"
+}
+
+# settle_rollback_stopped_units <role>: drop <role>'s lines no run acts on:
+# a unit restarted since a rollback stopped it, stopped cleanly since (its
+# owner's stop, which no run overrides), and a unit recorded stopping that
+# runs (that stop never took effect). A unit recorded stopped that runs
+# (its owner started it) is no longer down from the rollback's stop: it is
+# recorded restarted, an ordinary unit again.
+settle_rollback_stopped_units() {
+  local e u
+  local -a entries=() kept=()
+  read_rollback_stopped_entries entries
+  [ "${#entries[@]}" -gt 0 ] || return 0
+  for e in "${entries[@]}"; do
+    u=${e##* }
+    if [ "$e" = "$1 restarted $u" ] && unit_is_cleanly_stopped "$u"; then
+      say "rollback-stopped-units: $u was restarted after a rollback stopped it, and stopped cleanly since; left stopped as its owner's stop"
+      continue
+    fi
+    if [ "$e" = "$1 stopping $u" ] && unit_runs "$u"; then
+      say "rollback-stopped-units: $u runs; the rollback's stop of it never took effect"
+      continue
+    fi
+    if [ "$e" = "$1 stopped $u" ] && unit_runs "$u"; then
+      say "rollback-stopped-units: $u runs again since a rollback stopped it; recorded restarted, an ordinary unit"
+      kept+=("$1 restarted $u")
+      continue
+    fi
+    kept+=("$e")
+  done
+  [ "${kept[*]-}" != "${entries[*]}" ] || return 0
+  write_rollback_stopped_entries ${kept[@]+"${kept[@]}"}
+}
+
+# restore_rollback_stopped_state <role> <unit> <state>: the unit's <role>
+# line back to <state>, or no line when <state> is empty.
+restore_rollback_stopped_state() {
+  if [ -n "$3" ]; then
+    set_rollback_stopped_state "$1" "$2" "$3"
+  else
+    unmark_rollback_stopped_units "$1" "$2"
+  fi
+}
+
+# add_rollback_stopped_units <role> <array-name>: append the units the
+# record says <role> must bring back (unit_needs_recovery) that the array
+# lacks (a full run, no --units, brings back the units an earlier rollback
+# of its role left down, though a later --units run left them out of
+# upgrade-state.json).
+add_rollback_stopped_units() {
+  local role=$1 e u
+  local -a cur=() entries=()
+  eval "cur=(\${${2}[@]+\"\${${2}[@]}\"})"
+  read_rollback_stopped_entries entries
+  for e in ${entries[@]+"${entries[@]}"}; do
+    u=${e##* }
+    unit_list_has "$u" ${cur[@]+"${cur[@]}"} && continue
+    ! unit_needs_recovery "$role" "$u" || cur+=("$u")
+  done
+  eval "$2=(\${cur[@]+\"\${cur[@]}\"})"
+}
+
+# filter_out_cleanly_stopped_units <role> <array-name>: drop the units an
+# owner stopped cleanly (inactive, dead, success); a unit down from a
+# rollback's own stop (unit_recorded_down) stays.
 filter_out_cleanly_stopped_units() {
-  local arr_name=$1
+  local role=$1 arr_name=$2
   local -a orig=() kept=()
   eval "orig=(\${${arr_name}[@]+\"\${${arr_name}[@]}\"})"
   local u
   for u in ${orig[@]+"${orig[@]}"}; do
-    if ! unit_is_cleanly_stopped "$u"; then
+    if unit_recorded_down "$role" "$u" || ! unit_is_cleanly_stopped "$u"; then
       kept+=("$u")
     fi
   done
@@ -888,7 +1134,12 @@ filter_out_cleanly_stopped_units() {
   fi
 }
 
+# restart_units <role> <unit>...: restart each <unit>; one recorded for
+# <role> (rollback-stopped-units) is recorded restarted once its restart
+# succeeds, before the next.
 restart_units() {
+  local role=$1
+  shift
   local -a sysctl_arr=()
   split_cmd_array "$systemctl_cmd" sysctl_arr
   local unit
@@ -896,6 +1147,153 @@ restart_units() {
     # Isolate each unit restart from Wants=/Requires= so restarting e.g. spawn-integrate never pulls up an owner-stopped spawn-loop.
     if ! run_without_lock_fd "${sysctl_arr[@]}" restart --job-mode=ignore-requirements "$unit"; then
       LAST_PROBE_REASON="systemctl restart $unit failed"
+      return 1
+    fi
+    if rollback_stopped_state "$role" "$unit" >/dev/null && ! set_rollback_stopped_state "$role" "$unit" restarted; then
+      LAST_PROBE_REASON="cannot update $(rollback_stopped_file)"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# socket_unit_for_service <unit>: the socket unit that can hold <unit>'s
+# listener (deploy/systemd/spawn-{serve,node-gateway,core}.socket); fails
+# for a unit that has none.
+socket_unit_for_service() {
+  case $1 in
+  spawn-serve.service | spawn-serve) printf 'spawn-serve.socket\n' ;;
+  spawn-node-gateway.service | spawn-node-gateway) printf 'spawn-node-gateway.socket\n' ;;
+  spawn-core.service | spawn-core) printf 'spawn-core.socket\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+# path_unit_for_service <unit>: the credential watcher that starts <unit>
+# when Keep writes its credential (deploy/systemd/spawn-node-gateway.path);
+# fails for a unit that has none.
+path_unit_for_service() {
+  case $1 in
+  spawn-node-gateway.service | spawn-node-gateway) printf 'spawn-node-gateway.path\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+# unit_installed_state <unit>: prints its ActiveState and returns 0 when
+# systemctl show answers LoadState=loaded; returns 1 when it answers
+# not-found or masked (not installed); returns 2 when it cannot tell: the
+# query fails, or answers an empty or other LoadState, or no ActiveState.
+unit_installed_state() {
+  local load active
+  local -a sysctl_arr=()
+  split_cmd_array "$systemctl_cmd" sysctl_arr
+  load=$("${sysctl_arr[@]}" show -p LoadState --value "$1" 2>/dev/null) || return 2
+  case $load in
+  loaded) ;;
+  not-found | masked) return 1 ;;
+  *) return 2 ;;
+  esac
+  active=$("${sysctl_arr[@]}" show -p ActiveState --value "$1" 2>/dev/null) && [ -n "$active" ] || return 2
+  printf '%s\n' "$active"
+}
+
+# rollback_stop_and_restart_units <prev-tag> <role> <unit>...: bring each <unit>
+# back on <prev-tag>, one at a time, so a failure leaves every unit before
+# it serving. Where the unit's socket unit is installed (neither not found
+# nor masked) and either it, or the unit's credential watcher (installed
+# too), is not inactive, the watcher (when not inactive), the socket and
+# the unit stop together in one call (never the unit first: a connection
+# queued on the socket, or a credential written, in between would start it
+# again through Wants=), recorded in rollback-stopped-units first: a
+# release older than socket activation binds its listener itself, and
+# finds it held by the socket unit; one with it binds itself too when no
+# socket is passed. Then the unit restarts with
+# --job-mode=ignore-requirements, which does not start the socket again.
+# The socket and the watcher stay stopped: a plain
+# restart of the unit, a credential written with the watcher started
+# again, or a reboot would start the socket again, which the warning says.
+# Fails, LAST_PROBE_REASON set, before the unit's restart when its socket
+# or watcher cannot be inspected (unit_installed_state 2), and at the first
+# stop or restart that fails. Each unit stopped is recorded for <role>:
+# stopping before its stop, stopped once it is stopped, restarted once its
+# restart succeeds, until the caller removes it once verified healthy
+# (unmark_rollback_stopped_units). A stop call that fails records stopped
+# only for a unit that ran before it and does not run after it; stopping
+# when either reading is unknown and the unit may have gone down; else the
+# line the unit had before.
+rollback_stop_and_restart_units() {
+  local prev_tag=$1 role=$2 unit sock path state stop_sock stop_path rc prev_line ran_before after
+  shift 2
+  local -a sysctl_arr=() stop=()
+  split_cmd_array "$systemctl_cmd" sysctl_arr
+  for unit in "$@"; do
+    stop=() stop_sock=0 stop_path=0
+    if sock=$(socket_unit_for_service "$unit"); then
+      rc=0
+      state=$(unit_installed_state "$sock") || rc=$?
+      if [ "$rc" -ge 2 ]; then
+        LAST_PROBE_REASON="cannot inspect $sock (systemctl show LoadState/ActiveState failed); $unit not restarted"
+        return 1
+      fi
+      if [ "$rc" -eq 0 ]; then
+        [ "$state" = inactive ] || stop_sock=1
+        if path=$(path_unit_for_service "$unit"); then
+          rc=0
+          state=$(unit_installed_state "$path") || rc=$?
+          if [ "$rc" -ge 2 ]; then
+            LAST_PROBE_REASON="cannot inspect $path (systemctl show LoadState/ActiveState failed); $unit not restarted"
+            return 1
+          fi
+          [ "$rc" -ne 0 ] || [ "$state" = inactive ] || stop_path=1
+        fi
+        if [ "$stop_sock" = 1 ] || [ "$stop_path" = 1 ]; then
+          [ "$stop_path" = 0 ] || stop=("$path")
+          stop+=("$sock" "$unit")
+        fi
+      fi
+    fi
+    if [ "${#stop[@]}" -gt 0 ]; then
+      prev_line=$(rollback_stopped_state "$role" "$unit") || prev_line=""
+      ran_before=$(unit_run_state "$unit")
+      if ! set_rollback_stopped_state "$role" "$unit" stopping; then
+        LAST_PROBE_REASON="cannot record $unit in $(rollback_stopped_file)"
+        return 1
+      fi
+      if [ "$stop_path" = 1 ]; then
+        warn "rollback: stopping $path and $sock with $unit so $prev_tag can bind its listener itself; both stay stopped: a credential written while $path watches, a plain restart of $unit (Wants=$sock) or a reboot starts $sock again, which a release older than socket activation cannot share: mask $sock until a release that takes the socket is back, then start $path again (deploy/systemd/README.md, \"Socket activation\"), or hand $sock the port again now if $prev_tag takes it"
+      else
+        warn "rollback: stopping $sock with $unit so $prev_tag can bind its listener itself; $sock stays stopped, but a plain restart of $unit (Wants=$sock) or a reboot starts it again, which a release older than socket activation cannot share: mask it until a release that takes the socket is back (deploy/systemd/README.md, \"Socket activation\"), or hand it the port again now if $prev_tag takes it"
+      fi
+      if ! run_without_lock_fd "${sysctl_arr[@]}" stop "${stop[@]}"; then
+        LAST_PROBE_REASON="systemctl stop ${stop[*]} failed"
+        # Down from this stop only if it ran before and does not now; not
+        # running before (crashed, say), or running still, the stop did
+        # not bring it down: its line as it was. Unknown either way: left
+        # stopping, for the next run to settle from a fresh ActiveState.
+        after=unknown
+        [ "$ran_before" = down ] || after=$(unit_run_state "$unit")
+        if [ "$ran_before" = down ] || [ "$after" = runs ]; then
+          restore_rollback_stopped_state "$role" "$unit" "$prev_line" || LAST_PROBE_REASON+="; cannot update $(rollback_stopped_file)"
+        elif [ "$ran_before" = runs ] && [ "$after" = down ]; then
+          set_rollback_stopped_state "$role" "$unit" stopped || LAST_PROBE_REASON+="; cannot update $(rollback_stopped_file)"
+        fi
+        return 1
+      fi
+      if ! set_rollback_stopped_state "$role" "$unit" stopped; then
+        LAST_PROBE_REASON="cannot record $unit in $(rollback_stopped_file)"
+        return 1
+      fi
+    fi
+    # Isolated from Wants=/Requires=: restarting e.g. spawn-integrate never
+    # pulls up an owner-stopped spawn-loop, nor a unit its stopped socket.
+    if ! run_without_lock_fd "${sysctl_arr[@]}" restart --job-mode=ignore-requirements "$unit"; then
+      LAST_PROBE_REASON="systemctl restart $unit failed"
+      return 1
+    fi
+    # Recorded (now, or by an earlier attempt): no longer down from a
+    # rollback's stop.
+    if rollback_stopped_state "$role" "$unit" >/dev/null && ! set_rollback_stopped_state "$role" "$unit" restarted; then
+      LAST_PROBE_REASON="cannot update $(rollback_stopped_file)"
       return 1
     fi
   done
@@ -1180,10 +1578,14 @@ perform_rollback() {
   atomic_symlink "releases/$prev_tag" "$rsi_dir/previous"
 
   # Never start units that the owner cleanly stopped prior to or during the rollback window.
+  settle_rollback_stopped_units "$target_role" || warn "could not update $(rollback_stopped_file)"
   local -a rollback_units=(${units[@]+"${units[@]}"})
-  filter_out_cleanly_stopped_units rollback_units
+  filter_out_cleanly_stopped_units "$target_role" rollback_units
 
-  if ! sync_control_plane_feature_snapshot_dropins "$prev_tag" "$target_role" "${#rollback_units[@]}" || ! restart_units ${rollback_units[@]+"${rollback_units[@]}"} || ! probe_role_health "$target_role" "$probe_retries" "$probe_interval" ${rollback_units[@]+"${rollback_units[@]}"}; then
+  # Each unit comes back in turn, its socket unit (and watcher) holding its
+  # listener stopped with it first (a cleanly stopped unit's are left as
+  # they are).
+  if ! sync_control_plane_feature_snapshot_dropins "$prev_tag" "$target_role" "${#rollback_units[@]}" || ! rollback_stop_and_restart_units "$prev_tag" "$target_role" ${rollback_units[@]+"${rollback_units[@]}"} || ! probe_role_health "$target_role" "$probe_retries" "$probe_interval" ${rollback_units[@]+"${rollback_units[@]}"}; then
     local full_reason="$reason_raw; rollback recovery failed: ${LAST_PROBE_REASON:-restart error}"
     warn "rollback recovery failed ($actor): $full_reason"
     write_upgrade_state "rollback_failed" "$target_role" "$prev_tag" "$prev_tag" \
@@ -1192,6 +1594,9 @@ perform_rollback() {
     return 1
   fi
 
+  # Only the units this rollback restarted and verified healthy leave the
+  # record; one a --units rollback left out stays.
+  unmark_rollback_stopped_units "$target_role" ${rollback_units[@]+"${rollback_units[@]}"} || warn "could not update $(rollback_stopped_file)"
   write_upgrade_state "rolled_back" "$target_role" "$prev_tag" "$prev_tag" \
     "$started_iso" "$started_ep" 0 0 "$from_tag" "$reason_raw"
   append_upgrade_audit "$actor" "rolled_back" "$target_role" "$from_tag" "$prev_tag" "$reason_raw"
@@ -1316,7 +1721,9 @@ read_state_units_if_available() {
   local -a loaded=()
   local u
   while IFS= read -r u; do
-    [ -n "$u" ] && loaded+=("$u")
+    [ -n "$u" ] || continue
+    u=$(canonical_unit_name "$u")
+    unit_list_has "$u" ${loaded[@]+"${loaded[@]}"} || loaded+=("$u")
   done < <(jq -r '(.units // [])[]' "$state_file" 2>/dev/null || true)
   [ "${#loaded[@]}" -gt 0 ] || return 1
   eval "$out_var=(\"\${loaded[@]}\")"
@@ -1338,15 +1745,20 @@ main() {
   flock -n "$LOCK_FD" || die_refuse "another upgrade or watchdog holds $rsi_dir/self-upgrade.lock"
 
   local -a units=()
+  # A unit restarted since a rollback stopped it, stopped cleanly since, is
+  # its owner's stop; a stop recorded but never taken effect is no stop.
+  [ "$dry_run" -eq 1 ] || settle_rollback_stopped_units "$role" || warn "could not update $(rollback_stopped_file)"
   if [ "$rollback" -eq 1 ]; then
     if [ "$units_set" -eq 1 ]; then
       resolve_units_for_role "$role" units installed
     elif ! read_state_units_if_available units; then
       resolve_units_for_role "$role" units installed
     fi
-    filter_out_cleanly_stopped_units units
+    [ "$units_set" -eq 1 ] || add_rollback_stopped_units "$role" units
+    filter_out_cleanly_stopped_units "$role" units
   else
     resolve_units_for_role "$role" units active
+    [ "$units_set" -eq 1 ] || add_rollback_stopped_units "$role" units
   fi
 
   if [ "$rollback" -eq 0 ] && [ "${#units[@]}" -eq 0 ] && [ "$allow_no_active_units" -eq 0 ]; then
@@ -1411,7 +1823,7 @@ main() {
     fail_reason=${LAST_PROBE_REASON:-"control-plane feature snapshot drop-in sync failed"}
   elif ! run_init_db; then
     fail_reason=${LAST_PROBE_REASON:-"init-db failed"}
-  elif ! restart_units ${units[@]+"${units[@]}"}; then
+  elif ! restart_units "$role" ${units[@]+"${units[@]}"}; then
     fail_reason=${LAST_PROBE_REASON:-"unit restart failed"}
   elif ! probe_role_health "$role" "$probe_retries" "$probe_interval" ${units[@]+"${units[@]}"}; then
     fail_reason=${LAST_PROBE_REASON:-"health probe failed"}
@@ -1436,6 +1848,9 @@ main() {
     active_reason="staged (0 active units; no units restarted or verified)"
     state_reason=$active_reason
   fi
+  # Only the units this upgrade restarted and verified healthy leave the
+  # record; one a --units upgrade left out stays.
+  unmark_rollback_stopped_units "$role" ${units[@]+"${units[@]}"} || warn "could not update $(rollback_stopped_file)"
   write_upgrade_state "active" "$role" "$version" "$prev_for_state" \
     "$started_iso" "$started_ep" "$watch_until" 0 "" "$state_reason"
   append_upgrade_audit "self-upgrade" "active" "$role" "${cur_tag:-none}" "$version" "$active_reason"

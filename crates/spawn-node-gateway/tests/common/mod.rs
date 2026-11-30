@@ -148,7 +148,9 @@ impl Harness {
             connector,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = spawn_with(listener, &gateway, workers, timeouts).unwrap();
+        let addr = spawn_with(listener, &gateway, workers, timeouts)
+            .unwrap()
+            .addr();
         Self {
             addr,
             gateway,

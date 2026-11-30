@@ -26,6 +26,10 @@
 #   (l) #4: Full secret redaction across state, audit, stdout, stderr, and captured hook/init-db output
 #   (m) #5: Flock FD closed before running hooks (background child never wedges lock)
 #   (n) R4: Owner clean-stop vs crash distinction in watchdog and manual --rollback
+#   (p) The first rollback across socket activation's units: spawn-serve,
+#       spawn-node-gateway and spawn-core stay Type=simple (NotifyAccess=main),
+#       so manual --rollback and the watchdog's rollback to a release that
+#       never says READY=1 restart cleanly
 
 set -euo pipefail
 
@@ -105,11 +109,29 @@ done
 cmd=${1-}
 shift || true
 
+# As systemctl: a name without a unit-type suffix is a service.
+norm() {
+  case $1 in
+  *.service | *.socket | *.path | *.timer | *.target) printf '%s\n' "$1" ;;
+  *) printf '%s.service\n' "$1" ;;
+  esac
+}
+
+# A socket or path unit is not installed unless a scenario says so
+# (loadstate.<unit>).
+load_state() {
+  if [ -f "$state_dir/loadstate.$1" ]; then
+    cat "$state_dir/loadstate.$1"
+  elif [ "${1%.socket}" != "$1" ] || [ "${1%.path}" != "$1" ]; then
+    echo not-found
+  else
+    echo loaded
+  fi
+}
+
 unit_is_loaded_and_active() {
   local unit=$1
-  if [ -f "$state_dir/loadstate.$unit" ] && [ "$(cat "$state_dir/loadstate.$unit")" = "not-found" ]; then
-    return 1
-  fi
+  case $(load_state "$unit") in not-found | masked) return 1 ;; esac
   if [ -f "$state_dir/activestate.$unit" ] && [ "$(cat "$state_dir/activestate.$unit")" != "active" ]; then
     return 1
   fi
@@ -120,8 +142,37 @@ unit_is_loaded_and_active() {
 }
 
 activate_unit() {
-  local action=$1 unit=$2
+  local action=$1 unit=$2 sock=""
   if [ -f "$state_dir/fail_restart.$unit" ]; then
+    return 1
+  fi
+  # `needs_bin.<unit>` names the binary the unit runs: with no such link in
+  # $MOCK_RSI_DIR/bin (a release without it), the start fails.
+  if [ -f "$state_dir/needs_bin.$unit" ] && [ -n "${MOCK_RSI_DIR-}" ] &&
+    [ ! -e "$MOCK_RSI_DIR/bin/$(cat "$state_dir/needs_bin.$unit")" ]; then
+    printf 'systemctl:no-binary:%s\n' "$unit" >>"$log_file"
+    return 1
+  fi
+  # As a release older than socket activation (its release holds
+  # `no_listen_fds`): it binds its listener itself, and fails to while the
+  # unit's socket unit holds it ("Address already in use").
+  case $unit in spawn-serve.service | spawn-node-gateway.service | spawn-core.service) sock=${unit%.service}.socket ;; esac
+  if [ -n "$sock" ] && [ -n "${MOCK_RSI_DIR-}" ] && [ -e "$MOCK_RSI_DIR/current/no_listen_fds" ] &&
+    unit_is_loaded_and_active "$sock"; then
+    printf 'systemctl:addr-in-use:%s\n' "$unit" >>"$log_file"
+    echo "failed" >"$state_dir/activestate.$unit"
+    echo "failed" >"$state_dir/substate.$unit"
+    echo "exit-code" >"$state_dir/result.$unit"
+    return 1
+  fi
+  # As systemd: a Type=notify unit (installed in MOCK_UNIT_DIR) whose binary
+  # never says READY=1 (its release holds `no_sd_notify`) times out starting.
+  if [ -n "${MOCK_UNIT_DIR-}" ] && [ -f "$MOCK_UNIT_DIR/$unit" ] && grep -qx 'Type=notify' "$MOCK_UNIT_DIR/$unit" &&
+    [ -n "${MOCK_RSI_DIR-}" ] && [ -e "$MOCK_RSI_DIR/current/no_sd_notify" ]; then
+    printf 'systemctl:ready-timeout:%s\n' "$unit" >>"$log_file"
+    echo "failed" >"$state_dir/activestate.$unit"
+    echo "failed" >"$state_dir/substate.$unit"
+    echo "timeout" >"$state_dir/result.$unit"
     return 1
   fi
   if [ -f "$state_dir/execstartpre.$unit" ]; then
@@ -198,9 +249,12 @@ case "$cmd" in
       case "$1" in
         -p) prop=$2; shift 2 ;;
         --value) shift ;;
-        *) unit=$1; shift ;;
+        *) unit=$(norm "$1"); shift ;;
       esac
     done
+    # `fail_show.<unit>`: the query fails (the bus times out, say), no
+    # output.
+    [ ! -f "$state_dir/fail_show.$unit" ] || exit 1
     case "$prop" in
       ActiveState)
         maybe_trigger_crash_poll "$unit"
@@ -235,13 +289,7 @@ case "$cmd" in
           echo 0
         fi
         ;;
-      LoadState)
-        if [ -f "$state_dir/loadstate.$unit" ]; then
-          cat "$state_dir/loadstate.$unit"
-        else
-          echo loaded
-        fi
-        ;;
+      LoadState) load_state "$unit" ;;
       ExecStartPre)
         if [ -f "$state_dir/execstartpre.$unit" ]; then
           cat "$state_dir/execstartpre.$unit"
@@ -268,18 +316,51 @@ case "$cmd" in
     ;;
   is-active)
     [ "${1-}" = "--quiet" ] && shift || true
-    unit=${1-}
+    unit=$(norm "${1-}")
     unit_is_loaded_and_active "$unit"
     ;;
   stop)
-    unit=${1-}
-    printf 'systemctl:stop:%s\n' "$unit" >>"$log_file"
-    echo "inactive" >"$state_dir/active.$unit"
-    echo "inactive" >"$state_dir/activestate.$unit"
-    echo "dead" >"$state_dir/substate.$unit"
-    echo "success" >"$state_dir/result.$unit"
-    echo 0 >"$state_dir/nrestarts.$unit"
-    rm -f "$state_dir/crash_after_polls.$unit"
+    # Every unit named, in one call (logged as one line); one named in
+    # `fail_stop.<unit>` fails the whole call, and nothing stops.
+    units=()
+    for unit in "$@"; do units+=("$(norm "$unit")"); done
+    set -- "${units[@]}"
+    printf 'systemctl:stop:%s\n' "$*" >>"$log_file"
+    # `kill_run_on_stop.<unit>` (once): SIGKILL to this process group, the
+    # run that asked (started under setsid), before anything stops.
+    for unit in "$@"; do
+      if [ -f "$state_dir/kill_run_on_stop.$unit" ]; then
+        rm -f "$state_dir/kill_run_on_stop.$unit"
+        kill -KILL 0
+      fi
+    done
+    # `fail_show_after_stop.<unit>` (once): from this stop on, that unit's
+    # queries fail (`fail_show.<unit>`).
+    for unit in "$@"; do
+      if [ -f "$state_dir/fail_show_after_stop.$unit" ]; then
+        rm -f "$state_dir/fail_show_after_stop.$unit"
+        : >"$state_dir/fail_show.$unit"
+      fi
+    done
+    for unit in "$@"; do
+      [ ! -f "$state_dir/fail_stop.$unit" ] || exit 1
+    done
+    # `partial_stop_fail.<unit>`: every other unit named stops, that one
+    # does not, and the call fails.
+    partial=""
+    for unit in "$@"; do
+      [ ! -f "$state_dir/partial_stop_fail.$unit" ] || partial=$unit
+    done
+    for unit in "$@"; do
+      [ "$unit" != "$partial" ] || continue
+      echo "inactive" >"$state_dir/active.$unit"
+      echo "inactive" >"$state_dir/activestate.$unit"
+      echo "dead" >"$state_dir/substate.$unit"
+      echo "success" >"$state_dir/result.$unit"
+      echo 0 >"$state_dir/nrestarts.$unit"
+      rm -f "$state_dir/crash_after_polls.$unit"
+    done
+    [ -z "$partial" ] || exit 1
     ;;
   restart | start)
     unit=""
@@ -287,10 +368,27 @@ case "$cmd" in
       case "$1" in
         --job-mode=*) job_mode=${1#--job-mode=}; shift ;;
         --job-mode) job_mode=${2-}; shift 2 ;;
-        *) unit=$1; shift ;;
+        *) unit=$(norm "$1"); shift ;;
       esac
     done
     printf 'systemctl:%s:%s\n' "$cmd" "$unit" >>"$log_file"
+    # `kill_run_on_restart.<unit>` (once): SIGKILL to this process group,
+    # the run that asked (started under setsid), before the restart.
+    if [ -f "$state_dir/kill_run_on_restart.$unit" ]; then
+      rm -f "$state_dir/kill_run_on_restart.$unit"
+      kill -KILL 0
+    fi
+    # As systemd: Wants=<its socket> starts an installed socket unit with
+    # the unit, unless --job-mode=ignore-requirements is passed.
+    case $unit in spawn-serve.service | spawn-node-gateway.service | spawn-core.service)
+      sock=${unit%.service}.socket
+      if [ "$job_mode" != "ignore-requirements" ] && [ "$(load_state "$sock")" = loaded ] && ! unit_is_loaded_and_active "$sock"; then
+        printf 'systemctl:wants-start:%s\n' "$sock" >>"$log_file"
+        echo "active" >"$state_dir/activestate.$sock"
+        echo "active" >"$state_dir/active.$sock"
+      fi
+      ;;
+    esac
     activate_unit "$cmd" "$unit" || exit 1
     # Simulate real systemd Wants=spawn-loop.service on spawn-integrate.service unless --job-mode=ignore-requirements is passed.
     if [ "$unit" = "spawn-integrate.service" ] && [ "$job_mode" != "ignore-requirements" ]; then
@@ -299,6 +397,22 @@ case "$cmd" in
           printf 'systemctl:wants-start:%s\n' "spawn-loop.service" >>"$log_file"
           activate_unit "start" "spawn-loop.service" || true
         fi
+      fi
+    fi
+    ;;
+  mock-credential-written)
+    # Keep writes <service>'s credential: its watcher, while active, starts
+    # the service in an ordinary job, which starts an installed socket unit
+    # with it (Wants=).
+    unit=$(norm "${1-}")
+    path=${unit%.service}.path sock=${unit%.service}.socket
+    printf 'systemctl:credential-written:%s\n' "$unit" >>"$log_file"
+    if unit_is_loaded_and_active "$path"; then
+      printf 'systemctl:path-start:%s\n' "$unit" >>"$log_file"
+      if [ "$(load_state "$sock")" = loaded ] && ! unit_is_loaded_and_active "$sock"; then
+        printf 'systemctl:wants-start:%s\n' "$sock" >>"$log_file"
+        echo "active" >"$state_dir/activestate.$sock"
+        echo "active" >"$state_dir/active.$sock"
       fi
     fi
     ;;
@@ -1592,6 +1706,992 @@ SPAWN_UNIT_DIR="$cp_units_dry" \
 check "(o7) --dry-run on snapshot release leaves drop-ins untouched and runs no systemctl (got $rc)" \
   bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/spawn-serve.service.d/50-feature-coverage-snapshot.conf" ] && [ ! -e "$2/spawn-core.service.d/50-feature-coverage-snapshot.conf" ] && [ ! -s "$3" ]' \
   _ "$rc" "$cp_units_dry" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p): the first rollback across socket activation's units. The
+# installed spawn-serve, spawn-node-gateway and spawn-core units stay
+# Type=simple with NotifyAccess=main: a manual --rollback, and the
+# watchdog's, to a release older than READY=1 (`no_sd_notify`) restart its
+# units cleanly. The mock times out a Type=notify unit on such a release,
+# which (p3) shows on the same rollback with Type=notify units installed.
+# -----------------------------------------------------------------------------
+for p_unit in spawn-serve spawn-node-gateway spawn-core; do
+  check "(p0) $p_unit.service is Type=simple with NotifyAccess=main" \
+    bash -c '! grep -q "^Type=" "$1" && grep -qx "NotifyAccess=main" "$1"' _ "$repo/deploy/systemd/$p_unit.service"
+done
+p_units=$scratch/units-p
+p_units_notify=$scratch/units-p-notify
+mkdir -p "$p_units" "$p_units_notify"
+for p_unit in spawn-serve spawn-node-gateway spawn-core; do
+  cp "$repo/deploy/systemd/$p_unit.service" "$p_units/"
+  sed 's/^NotifyAccess=main$/Type=notify\nNotifyAccess=main/' "$repo/deploy/systemd/$p_unit.service" >"$p_units_notify/$p_unit.service"
+done
+check "(p0) the negative control's units say Type=notify" grep -qx "Type=notify" "$p_units_notify/spawn-serve.service"
+
+# p_seed <rsi> <units>: v1 a release older than READY=1 and socket
+# activation, v2 one with both, current v2.
+p_seed() {
+  local rsi=$1 rc=0
+  seed_initial_v1 "$rsi" "control-plane"
+  : >"$rsi/releases/v1/no_sd_notify"
+  : >"$rsi/releases/v1/no_listen_fds"
+  rehash_release "$rsi/releases/v1"
+  make_release "$rsi" "v2" "control-plane" "dir"
+  export MOCK_RSI_DIR="$rsi"
+  rm -rf "${MOCK_SYSCTL_STATE:?}"/*
+  SPAWN_UPGRADE_NOW_EPOCH=1000 MOCK_UNIT_DIR=$2 \
+    bash "$upgrade_sh" --rsi-dir "$rsi" --role control-plane --version v2 \
+    --watch-window-secs 600 --probe-retries 1 --probe-interval 0 \
+    --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$rsi.upgrade.out" 2>&1 || rc=$?
+  return "$rc"
+}
+
+# p1: manual --rollback with this commit's units.
+rsi_p1="$scratch/rsi-p1"
+rc=0
+p_seed "$rsi_p1" "$p_units" || rc=$?
+check "(p1) v1 (no READY=1) -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p1" --role control-plane --rollback \
+  --reason "drill across the READY=1 change" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p1.out" 2>&1 || rc=$?
+check "(p1) manual --rollback to a release without READY=1 exits 0 (got $rc)" [ "$rc" -eq 0 ]
+check "(p1) manual --rollback restored current -> releases/v1, status rolled_back" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v1" ] && jq -e ".status == \"rolled_back\" and .current_version == \"v1\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_p1"
+check "(p1) both units restarted on v1, none timed out" \
+  bash -c 'grep -qx "systemctl:restart:spawn-serve.service" "$1" && grep -qx "systemctl:restart:spawn-node-gateway.service" "$1" && ! grep -q "ready-timeout" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# p2: the watchdog's rollback, with this commit's units.
+rsi_p2="$scratch/rsi-p2"
+rc=0
+p_seed "$rsi_p2" "$p_units" || rc=$?
+check "(p2) v1 (no READY=1) -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+: >"$MOCK_EVENTS_LOG"
+echo "v2" >"$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+SPAWN_STUB_FORBID_CALL=1 SPAWN_UPGRADE_NOW_EPOCH=1080 MOCK_UNIT_DIR=$p_units \
+  bash "$watchdog_sh" --rsi-dir "$rsi_p2" --failure-threshold 1 --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p2.out" 2>&1 || rc=$?
+check "(p2) the watchdog rolls back to the release without READY=1 cleanly" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v1" ] && jq -e ".status == \"rolled_back\" and .current_version == \"v1\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_p2"
+check "(p2) the watchdog restarted both units on v1, none timed out" \
+  bash -c 'grep -qx "systemctl:restart:spawn-serve.service" "$1" && grep -qx "systemctl:restart:spawn-node-gateway.service" "$1" && ! grep -q "ready-timeout" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# p3: the negative control: the same manual rollback with Type=notify units
+# installed times out on the first unit and fails.
+rsi_p3="$scratch/rsi-p3"
+rc=0
+p_seed "$rsi_p3" "$p_units_notify" || rc=$?
+check "(p3) v1 -> v2 upgrade exits 0 with Type=notify units (v2 says READY=1) (got $rc)" [ "$rc" -eq 0 ]
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units_notify bash "$upgrade_sh" --rsi-dir "$rsi_p3" --role control-plane --rollback \
+  --reason "drill with Type=notify units" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p3.out" 2>&1 || rc=$?
+check "(p3) with Type=notify units the same rollback fails on a READY=1 timeout (got $rc)" \
+  bash -c '[ "$1" -ne 0 ] && grep -q "ready-timeout" "$2" && jq -e ".status == \"rollback_failed\"" "$3/upgrade-state.json" >/dev/null' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p3"
+
+# -----------------------------------------------------------------------------
+# Scenario (p4)-(p7): a rollback while socket units hold the listeners. A
+# release older than socket activation (`no_listen_fds`) binds its port
+# itself, which the mock fails ("addr-in-use") while the unit's socket unit
+# is active. The rollback stops each active socket with its unit in one
+# call before restarting the unit with --job-mode=ignore-requirements (so
+# Wants= does not start the socket again), and says so; a cleanly stopped
+# unit's socket is left as it is; a failed stop fails the rollback.
+# -----------------------------------------------------------------------------
+# p_sockets <unit>...: each unit's socket unit installed and active.
+p_sockets() {
+  local u
+  for u in "$@"; do
+    echo loaded >"$MOCK_SYSCTL_STATE/loadstate.$u.socket"
+    echo active >"$MOCK_SYSCTL_STATE/activestate.$u.socket"
+    echo active >"$MOCK_SYSCTL_STATE/active.$u.socket"
+  done
+}
+p_sock_state() { cat "$MOCK_SYSCTL_STATE/activestate.$1" 2>/dev/null || echo none; }
+
+check "(p4) the mock fails a release older than socket activation while its socket is active" \
+  bash -c 'd=$(mktemp -d) && mkdir -p "$d/state" "$d/rsi/releases/v1" && : >"$d/rsi/releases/v1/no_listen_fds" && ln -s releases/v1 "$d/rsi/current" &&
+    echo loaded >"$d/state/loadstate.spawn-serve.socket" && echo active >"$d/state/activestate.spawn-serve.socket" &&
+    ! MOCK_SYSCTL_STATE=$d/state MOCK_EVENTS_LOG=$d/log MOCK_RSI_DIR=$d/rsi "$1" --user restart --job-mode=ignore-requirements spawn-serve.service &&
+    grep -qx "systemctl:addr-in-use:spawn-serve.service" "$d/log"; rc=$?; rm -rf "$d"; exit $rc' _ "$mock_bin/systemctl"
+check "(p4) and a plain restart starts an installed, stopped socket again (Wants=)" \
+  bash -c 'd=$(mktemp -d) && mkdir -p "$d/state" "$d/rsi/releases/v1" && : >"$d/rsi/releases/v1/no_listen_fds" && ln -s releases/v1 "$d/rsi/current" &&
+    echo loaded >"$d/state/loadstate.spawn-serve.socket" && echo inactive >"$d/state/activestate.spawn-serve.socket" &&
+    ! MOCK_SYSCTL_STATE=$d/state MOCK_EVENTS_LOG=$d/log MOCK_RSI_DIR=$d/rsi "$1" --user restart spawn-serve.service &&
+    grep -qx "systemctl:wants-start:spawn-serve.socket" "$d/log"; rc=$?; rm -rf "$d"; exit $rc' _ "$mock_bin/systemctl"
+
+# p4: manual --rollback with both sockets active.
+rsi_p4="$scratch/rsi-p4"
+rc=0
+p_seed "$rsi_p4" "$p_units" || rc=$?
+check "(p4) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-serve spawn-node-gateway
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p4" --role control-plane --rollback \
+  --reason "drill with socket units holding the ports" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p4.out" 2>&1 || rc=$?
+check "(p4) manual --rollback with active socket units exits 0, status rolled_back (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && [ "$(readlink "$2/current")" = "releases/v1" ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null' _ "$rc" "$rsi_p4"
+for p_unit in spawn-serve spawn-node-gateway; do
+  check "(p4) $p_unit.socket stopped with $p_unit.service in one call, then the service restarted, no address in use" \
+    bash -c 'awk -v stop="systemctl:stop:$2.socket $2.service" -v restart="systemctl:restart:$2.service" -v alone="systemctl:stop:$2.service" "
+        \$0 == stop && !s { s = NR }
+        \$0 == restart && !r { r = NR }
+        \$0 == alone { a = 1 }
+        END { exit !(s && r > s && !a) }" "$1" && ! grep -q "addr-in-use\|wants-start" "$1"' _ "$MOCK_EVENTS_LOG" "$p_unit"
+  check "(p4) $p_unit.socket stays stopped after the rollback" [ "$(p_sock_state "$p_unit.socket")" = inactive ]
+done
+check "(p4) the rollback says it stopped the sockets, and how to keep them off" \
+  bash -c 'grep -q "stopping spawn-serve.socket with spawn-serve.service so v1 can bind its listener itself" "$1" && grep -q "mask it until" "$1"' _ "$scratch/p4.out"
+
+# p5: the watchdog's rollback with both sockets active.
+rsi_p5="$scratch/rsi-p5"
+rc=0
+p_seed "$rsi_p5" "$p_units" || rc=$?
+check "(p5) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-serve spawn-node-gateway
+: >"$MOCK_EVENTS_LOG"
+echo "v2" >"$MOCK_SYSCTL_STATE/serve_code_by_unitver"
+rc=0
+SPAWN_STUB_FORBID_CALL=1 SPAWN_UPGRADE_NOW_EPOCH=1080 MOCK_UNIT_DIR=$p_units \
+  bash "$watchdog_sh" --rsi-dir "$rsi_p5" --failure-threshold 1 --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p5.out" 2>&1 || rc=$?
+check "(p5) the watchdog rolls back cleanly with active socket units" \
+  bash -c '[ "$(readlink "$1/current")" = "releases/v1" ] && jq -e ".status == \"rolled_back\" and .current_version == \"v1\"" "$1/upgrade-state.json" >/dev/null' _ "$rsi_p5"
+check "(p5) the watchdog stopped each socket with its service in one call, then restarted both, no address in use" \
+  bash -c 'grep -qx "systemctl:stop:spawn-serve.socket spawn-serve.service" "$1" && grep -qx "systemctl:stop:spawn-node-gateway.socket spawn-node-gateway.service" "$1" &&
+    grep -qx "systemctl:restart:spawn-serve.service" "$1" && grep -qx "systemctl:restart:spawn-node-gateway.service" "$1" && ! grep -q "addr-in-use\|wants-start" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(p5) both sockets stay stopped" \
+  bash -c '[ "$1" = inactive ] && [ "$2" = inactive ]' _ "$(p_sock_state spawn-serve.socket)" "$(p_sock_state spawn-node-gateway.socket)"
+
+# p6: a unit the owner stopped cleanly keeps its socket as it is; a masked
+# or uninstalled socket is never stopped.
+rsi_p6="$scratch/rsi-p6"
+rc=0
+p_seed "$rsi_p6" "$p_units" || rc=$?
+check "(p6) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-serve spawn-node-gateway
+echo masked >"$MOCK_SYSCTL_STATE/loadstate.spawn-core.socket"
+for p_state in "activestate:inactive" "active:inactive" "substate:dead" "result:success"; do
+  echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.spawn-node-gateway.service"
+done
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p6" --role control-plane --rollback \
+  --units spawn-serve.service,spawn-node-gateway.service,spawn-core.service \
+  --reason "drill with a cleanly stopped gateway" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p6.out" 2>&1 || rc=$?
+check "(p6) the rollback succeeds (got $rc) and stops spawn-serve.socket with spawn-serve.service" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:stop:spawn-serve.socket spawn-serve.service" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+check "(p6) the cleanly stopped gateway and its active socket are left as they are" \
+  bash -c '! grep -q "spawn-node-gateway" "$1" && [ "$2" = active ]' _ "$MOCK_EVENTS_LOG" "$(p_sock_state spawn-node-gateway.socket)"
+check "(p6) the masked spawn-core.socket is never stopped" \
+  bash -c '! grep -q "spawn-core.socket" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# p7: a socket unit that does not stop fails the rollback, its unit not
+# restarted.
+rsi_p7="$scratch/rsi-p7"
+rc=0
+p_seed "$rsi_p7" "$p_units" || rc=$?
+check "(p7) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-serve
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-serve.socket"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p7" --role control-plane --rollback \
+  --reason "drill with a socket that does not stop" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p7.out" 2>&1 || rc=$?
+check "(p7) a failed socket stop fails the rollback and says why (got $rc)" \
+  bash -c '[ "$1" -ne 0 ] && jq -e ".status == \"rollback_failed\" and (.reason | contains(\"systemctl stop spawn-serve.socket spawn-serve.service failed\"))" "$2/upgrade-state.json" >/dev/null' _ "$rc" "$rsi_p7"
+check "(p7) the service is not restarted after the failed stop" \
+  bash -c '! grep -q "systemctl:restart:spawn-serve.service" "$1"' _ "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p8): a rollback that fails partway. Units come back one at a
+# time, so the gateway, rolled back before the failure, serves on v1; a
+# unit a rollback stopped and has not brought back verified healthy is
+# recorded in rollback-stopped-units, which keeps a retry (and --dry-run)
+# from taking it for one its owner stopped; a retry that succeeds removes
+# the record.
+# -----------------------------------------------------------------------------
+p_record=rollback-stopped-units
+# p8a: both sockets active; spawn-serve.socket does not stop.
+rsi_p8a="$scratch/rsi-p8a"
+rc=0
+p_seed "$rsi_p8a" "$p_units" || rc=$?
+check "(p8a) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway spawn-serve
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-serve.socket"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8a" --role control-plane --rollback \
+  --reason "drill with a socket that does not stop" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8a.out" 2>&1 || rc=$?
+check "(p8a) the rollback fails at spawn-serve.socket (got $rc), status rollback_failed" \
+  bash -c '[ "$1" -ne 0 ] && jq -e ".status == \"rollback_failed\"" "$2/upgrade-state.json" >/dev/null' _ "$rc" "$rsi_p8a"
+check "(p8a) the gateway, before it, was stopped with its socket and serves again on v1" \
+  bash -c 'grep -qx "systemctl:stop:spawn-node-gateway.socket spawn-node-gateway.service" "$1" &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$1" &&
+    [ "$(cat "$2/activestate.spawn-node-gateway.service")" = active ] && [ "$(basename "$(cat "$2/unitver.spawn-node-gateway.service")")" = v1 ]' \
+  _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+check "(p8a) spawn-serve is not restarted, and nothing found its address in use" \
+  bash -c '! grep -q "systemctl:restart:spawn-serve.service" "$1" && ! grep -q "addr-in-use" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(p8a) the gateway stays recorded restarted (never verified healthy); spawn-serve, whose stop failed before touching it, is not recorded" \
+  bash -c '[ "$(cat "$1/$2")" = "control-plane restarted spawn-node-gateway.service" ] && [ "$(stat -c %a "$1/$2")" = 644 ]' _ "$rsi_p8a" "$p_record"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-serve.socket"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8a" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8a-retry.out" 2>&1 || rc=$?
+check "(p8a) the retry rolls both units back to v1 (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\" and .current_version == \"v1\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:stop:spawn-serve.socket spawn-serve.service" "$3" && grep -qx "systemctl:restart:spawn-serve.service" "$3" &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && ! grep -q "addr-in-use" "$3" && [ ! -e "$2/$4" ]' \
+  _ "$rc" "$rsi_p8a" "$MOCK_EVENTS_LOG" "$p_record"
+
+# p8b: the gateway's stop succeeds and its restart fails: inactive, dead
+# and successful, as an owner's stop leaves it, but recorded.
+rsi_p8b="$scratch/rsi-p8b"
+rc=0
+p_seed "$rsi_p8b" "$p_units" || rc=$?
+check "(p8b) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8b" --role control-plane --rollback \
+  --reason "drill with a restart that fails" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8b.out" 2>&1 || rc=$?
+check "(p8b) the rollback fails at the gateway's restart (got $rc), the gateway left inactive/dead/success" \
+  bash -c '[ "$1" -ne 0 ] && [ "$(cat "$2/activestate.spawn-node-gateway.service")/$(cat "$2/substate.spawn-node-gateway.service")/$(cat "$2/result.spawn-node-gateway.service")" = inactive/dead/success ]' \
+  _ "$rc" "$MOCK_SYSCTL_STATE"
+check "(p8b) rollback-stopped-units names spawn-node-gateway.service, stopped, for control-plane" grep -qx "control-plane stopped spawn-node-gateway.service" "$rsi_p8b/$p_record"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8b" --role control-plane --rollback --dry-run \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8b-dry.out" 2>&1 || rc=$?
+check "(p8b) --rollback --dry-run still counts the gateway (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "units=.*spawn-node-gateway.service" "$2"' _ "$rc" "$scratch/p8b-dry.out"
+rm -f "$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8b" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8b-retry.out" 2>&1 || rc=$?
+check "(p8b) the retry restarts both units on v1 (got $rc), rolled_back, the record removed" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && grep -qx "systemctl:restart:spawn-serve.service" "$3" && [ ! -e "$2/$4" ]' \
+  _ "$rc" "$rsi_p8b" "$MOCK_EVENTS_LOG" "$p_record"
+
+# p8c: an upgrade after such a failed rollback restarts the gateway it
+# left stopped (recorded, though not active) with the rest, and removes
+# the record once the upgrade is active.
+rsi_p8c="$scratch/rsi-p8c"
+rc=0
+p_seed "$rsi_p8c" "$p_units" || rc=$?
+check "(p8c) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8c" --role control-plane --rollback \
+  --reason "drill with a restart that fails" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8c-rb.out" 2>&1 || rc=$?
+check "(p8c) the rollback fails with the gateway recorded (got $rc)" \
+  bash -c '[ "$1" -ne 0 ] && grep -qx "control-plane stopped spawn-node-gateway.service" "$2/rollback-stopped-units"' _ "$rc" "$rsi_p8c"
+rm -f "$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p8c" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p8c-up.out" 2>&1 || rc=$?
+check "(p8c) the upgrade restarts the recorded gateway too (got $rc), active, the record removed" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\" and .current_version == \"v2\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p8c" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p9): the gateway's credential watcher. With spawn-node-gateway.socket
+# installed, an active spawn-node-gateway.path is stopped with the socket and
+# the service in one call (a credential written while it watches would start
+# the service in an ordinary job, and the socket with it), and both stay
+# stopped; with no socket installed, or a gateway its owner stopped, the
+# watcher is left as it is; a watcher that does not stop fails the rollback.
+# -----------------------------------------------------------------------------
+# p9_run <name> <setup>: seed, run <setup> (a function), roll back; rc in rc.
+p9_run() {
+  local name=$1
+  rc=0
+  p_seed "$scratch/rsi-$name" "$p_units" || rc=$?
+  check "($name) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+  "$2"
+  : >"$MOCK_EVENTS_LOG"
+  rc=0
+  MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$scratch/rsi-$name" --role control-plane --rollback \
+    --reason "drill with the gateway's watcher" --probe-retries 2 --probe-interval 0 \
+    --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/$name.out" 2>&1 || rc=$?
+}
+p_path_active() {
+  echo loaded >"$MOCK_SYSCTL_STATE/loadstate.spawn-node-gateway.path"
+  echo active >"$MOCK_SYSCTL_STATE/activestate.spawn-node-gateway.path"
+  echo active >"$MOCK_SYSCTL_STATE/active.spawn-node-gateway.path"
+}
+p9a_setup() { p_sockets spawn-node-gateway; p_path_active; }
+p9_run p9a p9a_setup
+check "(p9a) the rollback succeeds (got $rc), the watcher, socket and gateway stopped in one call" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:stop:spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service" "$2" &&
+    [ "$(grep -c "^systemctl:stop:.*spawn-node-gateway" "$2")" -eq 1 ]' _ "$rc" "$MOCK_EVENTS_LOG"
+check "(p9a) the watcher and the socket stay stopped, and the warning names the watcher" \
+  bash -c '[ "$(cat "$1/activestate.spawn-node-gateway.path")" = inactive ] && [ "$(cat "$1/activestate.spawn-node-gateway.socket")" = inactive ] &&
+    grep -q "stopping spawn-node-gateway.path and spawn-node-gateway.socket with spawn-node-gateway.service" "$2"' _ "$MOCK_SYSCTL_STATE" "$scratch/p9a.out"
+"$mock_bin/systemctl" --user mock-credential-written spawn-node-gateway.service
+check "(p9a) a credential written with the watcher stopped does not bring the socket back" \
+  bash -c '! grep -q "path-start\|wants-start" "$1" && [ "$(cat "$2/activestate.spawn-node-gateway.socket")" = inactive ]' _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+check "(p9a) the mock's control: with the watcher active, the same write starts the socket" \
+  bash -c 'd=$(mktemp -d) && for f in loadstate.spawn-node-gateway.path:loaded active.spawn-node-gateway.path:active activestate.spawn-node-gateway.path:active loadstate.spawn-node-gateway.socket:loaded activestate.spawn-node-gateway.socket:inactive; do echo "${f#*:}" >"$d/${f%%:*}"; done &&
+    MOCK_SYSCTL_STATE=$d MOCK_EVENTS_LOG=$d/log "$1" --user mock-credential-written spawn-node-gateway.service &&
+    grep -qx "systemctl:wants-start:spawn-node-gateway.socket" "$d/log"; rc=$?; rm -rf "$d"; exit $rc' _ "$mock_bin/systemctl"
+
+p9b_setup() {
+  p_path_active
+  echo loaded >"$MOCK_SYSCTL_STATE/loadstate.spawn-node-gateway.socket"
+  echo inactive >"$MOCK_SYSCTL_STATE/activestate.spawn-node-gateway.socket"
+  echo inactive >"$MOCK_SYSCTL_STATE/active.spawn-node-gateway.socket"
+}
+p9_run p9b p9b_setup
+check "(p9b) an inactive installed socket with an active watcher: the watcher still stops with them, in one call (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:stop:spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service" "$2" &&
+    [ "$(cat "$3/activestate.spawn-node-gateway.path")" = inactive ] && [ "$(cat "$3/activestate.spawn-node-gateway.socket")" = inactive ]' \
+  _ "$rc" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+
+for p_sock_load in not-found masked; do
+  eval "p9c_setup() { p_path_active; echo $p_sock_load >\"\$MOCK_SYSCTL_STATE/loadstate.spawn-node-gateway.socket\"; }"
+  p9_run "p9c-$p_sock_load" p9c_setup
+  check "(p9c) with the socket $p_sock_load, the active watcher is left as it is (got $rc)" \
+    bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:stop:" "$2" && [ "$(cat "$3/activestate.spawn-node-gateway.path")" = active ] &&
+      grep -qx "systemctl:restart:spawn-node-gateway.service" "$2"' _ "$rc" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+done
+
+p9d_setup() {
+  p9a_setup
+  for p_state in "activestate:inactive" "active:inactive" "substate:dead" "result:success"; do
+    echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.spawn-node-gateway.service"
+  done
+}
+p9_run p9d p9d_setup
+check "(p9d) a gateway its owner stopped keeps its watcher and socket as they are (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "spawn-node-gateway" "$2" &&
+    [ "$(cat "$3/activestate.spawn-node-gateway.path")" = active ] && [ "$(cat "$3/activestate.spawn-node-gateway.socket")" = active ]' \
+  _ "$rc" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+
+p9e_setup() { p9a_setup; : >"$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.path"; }
+p9_run p9e p9e_setup
+check "(p9e) a watcher that does not stop fails the rollback (got $rc), the gateway not restarted" \
+  bash -c '[ "$1" -ne 0 ] && jq -e ".status == \"rollback_failed\" and (.reason | contains(\"systemctl stop spawn-node-gateway.path spawn-node-gateway.socket spawn-node-gateway.service failed\"))" "$2/upgrade-state.json" >/dev/null &&
+    ! grep -q "systemctl:restart:spawn-node-gateway.service" "$3"' _ "$rc" "$scratch/rsi-p9e" "$MOCK_EVENTS_LOG"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.path"
+
+# -----------------------------------------------------------------------------
+# Scenario (p10): a run with --units removes from rollback-stopped-units only
+# the units it restarted and verified healthy; the record and --units match
+# by the canonical name (spawn-node-gateway is spawn-node-gateway.service).
+# -----------------------------------------------------------------------------
+# p10_fail_gateway <rsi>: seed v1 -> v2, then a rollback whose gateway
+# restart fails, leaving spawn-node-gateway.service recorded.
+p10_fail_gateway() {
+  rc=0
+  p_seed "$1" "$p_units" || rc=$?
+  check "(p10) $(basename "$1"): v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+  p_sockets spawn-node-gateway
+  : >"$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+  rc=0
+  MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$1" --role control-plane --rollback \
+    --reason "drill with a restart that fails" --probe-retries 1 --probe-interval 0 \
+    --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/$(basename "$1")-rb.out" 2>&1 || rc=$?
+  check "(p10) $(basename "$1"): the gateway's restart fails it (got $rc), the gateway recorded" \
+    bash -c '[ "$1" -ne 0 ] && grep -qx "control-plane stopped spawn-node-gateway.service" "$2/rollback-stopped-units"' _ "$rc" "$1"
+  rm -f "$MOCK_SYSCTL_STATE/fail_restart.spawn-node-gateway.service"
+}
+
+# p10a: then a rollback scoped to spawn-serve.service succeeds; the gateway
+# stays recorded, and a full retry (no --units) brings it back.
+rsi_p10a="$scratch/rsi-p10a"
+p10_fail_gateway "$rsi_p10a"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10a" --role control-plane --rollback --units spawn-serve.service \
+  --reason "serve only" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10a-serve.out" 2>&1 || rc=$?
+check "(p10a) the --units spawn-serve.service rollback succeeds (got $rc), never touching the gateway" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-serve.service" "$3" && ! grep -q "spawn-node-gateway" "$3"' _ "$rc" "$rsi_p10a" "$MOCK_EVENTS_LOG"
+check "(p10a) and keeps spawn-node-gateway.service recorded, the only unit there" \
+  bash -c '[ "$(cat "$1/rollback-stopped-units")" = "control-plane stopped spawn-node-gateway.service" ]' _ "$rsi_p10a"
+check "(p10a) the gateway is still inactive/dead/success, as an owner's stop leaves it" \
+  bash -c '[ "$(cat "$1/activestate.spawn-node-gateway.service")/$(cat "$1/substate.spawn-node-gateway.service")/$(cat "$1/result.spawn-node-gateway.service")" = inactive/dead/success ]' _ "$MOCK_SYSCTL_STATE"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10a" --role control-plane --rollback \
+  --reason "full retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10a-full.out" 2>&1 || rc=$?
+check "(p10a) a full retry (upgrade-state.json names only spawn-serve.service) restarts the recorded gateway on v1 (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" &&
+    [ "$(cat "$4/activestate.spawn-node-gateway.service")" = active ] && [ "$(basename "$(cat "$4/unitver.spawn-node-gateway.service")")" = v1 ] &&
+    [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p10a" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+
+# p10b: the same with a forward upgrade scoped to spawn-serve.service.
+rsi_p10b="$scratch/rsi-p10b"
+p10_fail_gateway "$rsi_p10b"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10b" --role control-plane --version v2 \
+  --units spawn-serve.service --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10b-up.out" 2>&1 || rc=$?
+check "(p10b) the --units spawn-serve.service upgrade is active (got $rc), the gateway untouched and still recorded" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-serve.service" "$3" && ! grep -q "spawn-node-gateway" "$3" &&
+    [ "$(cat "$2/rollback-stopped-units")" = "control-plane stopped spawn-node-gateway.service" ]' _ "$rc" "$rsi_p10b" "$MOCK_EVENTS_LOG"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2100 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10b" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10b-full.out" 2>&1 || rc=$?
+check "(p10b) a full upgrade then restarts the recorded gateway (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p10b" "$MOCK_EVENTS_LOG"
+
+# p10c: --units spawn-node-gateway (no suffix) is the recorded
+# spawn-node-gateway.service: restarted, verified, the record removed.
+rsi_p10c="$scratch/rsi-p10c"
+p10_fail_gateway "$rsi_p10c"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10c" --role control-plane --rollback --dry-run --units spawn-node-gateway \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10c-dry.out" 2>&1 || rc=$?
+check "(p10c) --rollback --dry-run --units spawn-node-gateway counts the recorded spawn-node-gateway.service (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "units=spawn-node-gateway.service)" "$2"' _ "$rc" "$scratch/p10c-dry.out"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10c" --role control-plane --rollback --units spawn-node-gateway \
+  --reason "gateway only, short name" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10c.out" 2>&1 || rc=$?
+check "(p10c) the --units spawn-node-gateway rollback restarts spawn-node-gateway.service on v1 (got $rc) and removes its record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\" and .units == [\"spawn-node-gateway.service\"]" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p10c" "$MOCK_EVENTS_LOG"
+check "(p10c) the short name gets the gateway's HTTP probe too" grep -qx "curl:http://127.0.0.1:18096/" "$MOCK_EVENTS_LOG"
+
+# p10d: a record written with a short name matches the canonical unit.
+rsi_p10d="$scratch/rsi-p10d"
+p10_fail_gateway "$rsi_p10d"
+printf 'control-plane stopped spawn-node-gateway\n' >"$rsi_p10d/rollback-stopped-units"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p10d" --role control-plane --rollback --units spawn-node-gateway.service \
+  --reason "short name in the record" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p10d.out" 2>&1 || rc=$?
+check "(p10d) a record naming spawn-node-gateway keeps spawn-node-gateway.service from the owner-stopped filter (got $rc), and is removed" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p10d" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p11): a socket or watcher whose LoadState cannot be read
+# (systemctl show fails, or answers nothing) fails the rollback before the
+# service restarts; it is never taken for not installed.
+# -----------------------------------------------------------------------------
+check "(p11) the mock's fail_show fails the query with no output" \
+  bash -c 'd=$(mktemp -d) && : >"$d/fail_show.spawn-node-gateway.socket" &&
+    out=$(MOCK_SYSCTL_STATE=$d MOCK_EVENTS_LOG=$d/log "$1" --user show -p LoadState --value spawn-node-gateway.socket); rc=$?;
+    rm -rf "$d"; [ "$rc" -ne 0 ] && [ -z "$out" ]' _ "$mock_bin/systemctl"
+p11a_setup() { p9a_setup; : >"$MOCK_SYSCTL_STATE/fail_show.spawn-node-gateway.socket"; }
+p11b_setup() { p9a_setup; : >"$MOCK_SYSCTL_STATE/fail_show.spawn-node-gateway.path"; }
+p11c_setup() { p9a_setup; : >"$MOCK_SYSCTL_STATE/loadstate.spawn-node-gateway.socket"; }
+p11d_setup() { p9a_setup; : >"$MOCK_SYSCTL_STATE/loadstate.spawn-node-gateway.path"; }
+for p11 in "p11a:socket:spawn-node-gateway.socket" "p11b:watcher:spawn-node-gateway.path" \
+  "p11c:socket (empty LoadState):spawn-node-gateway.socket" "p11d:watcher (empty LoadState):spawn-node-gateway.path"; do
+  p11_name=${p11%%:*} p11_rest=${p11#*:}
+  p11_what=${p11_rest%%:*} p11_unit=${p11_rest#*:}
+  p9_run "$p11_name" "${p11_name}_setup"
+  check "($p11_name) a $p11_what lookup that fails fails the rollback (got $rc) and says which unit" \
+    bash -c '[ "$1" -ne 0 ] && jq -e --arg u "$3" ".status == \"rollback_failed\" and (.reason | contains(\"cannot inspect \" + \$u))" "$2/upgrade-state.json" >/dev/null' \
+    _ "$rc" "$scratch/rsi-$p11_name" "$p11_unit"
+  check "($p11_name) nothing is stopped or restarted for the gateway, the watcher and socket left active" \
+    bash -c '! grep -q "systemctl:stop:.*spawn-node-gateway\|systemctl:restart:spawn-node-gateway" "$1" &&
+      [ "$(cat "$2/activestate.spawn-node-gateway.path")" = active ] && [ "$(cat "$2/activestate.spawn-node-gateway.socket")" = active ]' \
+    _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+  rm -f "$MOCK_SYSCTL_STATE/fail_show.spawn-node-gateway.socket" "$MOCK_SYSCTL_STATE/fail_show.spawn-node-gateway.path"
+done
+
+# -----------------------------------------------------------------------------
+# Scenario (p12): rollback-stopped-units is scoped to the run's role. A
+# control-plane rollback leaves spawn-node-gateway.service recorded; a
+# worker-node run on the same host (its release without spawn-node-gateway,
+# whose bin/ link activation removes) neither restarts nor removes it, with
+# or without --units; the next control-plane run brings it back. And the
+# other way round for a worker-node line.
+# -----------------------------------------------------------------------------
+p_record_is() { [ "$(cat "$1/rollback-stopped-units" 2>/dev/null)" = "$2" ]; }
+# p_owner_stop <unit>: inactive, dead and successful, as its owner's stop.
+p_owner_stop() {
+  local p_state
+  for p_state in "activestate:inactive" "active:inactive" "substate:dead" "result:success"; do
+    echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.$1"
+  done
+}
+rsi_p12="$scratch/rsi-p12"
+p10_fail_gateway "$rsi_p12"
+make_release "$rsi_p12" "w3" "worker-node" "none"
+echo spawn-node-gateway >"$MOCK_SYSCTL_STATE/needs_bin.spawn-node-gateway.service"
+check "(p12) the mock fails the gateway's start without its binary" \
+  bash -c 'd=$(mktemp -d) && mkdir -p "$d/state" "$d/rsi/bin" && echo spawn-node-gateway >"$d/state/needs_bin.spawn-node-gateway.service" &&
+    ! MOCK_SYSCTL_STATE=$d/state MOCK_EVENTS_LOG=$d/log MOCK_RSI_DIR=$d/rsi "$1" --user restart spawn-node-gateway.service &&
+    grep -qx "systemctl:no-binary:spawn-node-gateway.service" "$d/log"; rc=$?; rm -rf "$d"; exit $rc' _ "$mock_bin/systemctl"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3000 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role worker-node --version w3 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 --worker-settle-secs 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12a.out" 2>&1 || rc=$?
+check "(p12a) a full worker-node upgrade to a release without spawn-node-gateway is active (got $rc)" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\" and .current_version == \"w3\" and .role == \"worker-node\"" "$2/upgrade-state.json" >/dev/null &&
+    [ ! -e "$2/bin/spawn-node-gateway" ] && [ ! -L "$2/bin/spawn-node-gateway" ]' _ "$rc" "$rsi_p12"
+check "(p12a) it restarted the worker units and never touched spawn-node-gateway.service" \
+  bash -c 'grep -qx "systemctl:restart:spawn-loop.service" "$1" && grep -qx "systemctl:restart:spawn-node.service" "$1" && ! grep -q "spawn-node-gateway" "$1"' _ "$MOCK_EVENTS_LOG"
+check "(p12a) the control-plane line for spawn-node-gateway.service is kept" p_record_is "$rsi_p12" "control-plane stopped spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role worker-node --rollback --units spawn-loop.service \
+  --reason "worker subset" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12b.out" 2>&1 || rc=$?
+check "(p12b) a worker-node --rollback --units spawn-loop.service succeeds (got $rc), the gateway untouched, its line kept" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null && ! grep -q "spawn-node-gateway" "$3"' _ "$rc" "$rsi_p12" "$MOCK_EVENTS_LOG"
+check "(p12b) the control-plane line is still there" p_record_is "$rsi_p12" "control-plane stopped spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3100 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12c.out" 2>&1 || rc=$?
+check "(p12c) the next control-plane run restarts the recorded gateway (got $rc) and removes its line" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\" and .role == \"control-plane\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && ! grep -q "no-binary" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p12" "$MOCK_EVENTS_LOG"
+# p12d: the other way round: a worker-node line survives a control-plane run.
+printf 'worker-node stopped spawn-node.service\n' >"$rsi_p12/rollback-stopped-units"
+for p_state in "activestate:inactive" "active:inactive" "substate:dead" "result:success"; do
+  echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.spawn-node.service"
+done
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3200 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12d.out" 2>&1 || rc=$?
+check "(p12d) a full control-plane run (got $rc) never touches the worker-node line's spawn-node.service, and keeps the line" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "spawn-node.service" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+check "(p12d) the worker-node line is still there" p_record_is "$rsi_p12" "worker-node stopped spawn-node.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3300 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role worker-node --version w3 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 --worker-settle-secs 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12e.out" 2>&1 || rc=$?
+check "(p12e) the next worker-node run brings spawn-node.service back (got $rc) and removes the line" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node.service" "$3" && ! grep -q "spawn-node-gateway" "$3" && [ ! -e "$2/rollback-stopped-units" ]' \
+  _ "$rc" "$rsi_p12" "$MOCK_EVENTS_LOG"
+# p12f/p12g: the same unit recorded for the other role. A worker-node line
+# for spawn-node-gateway.service (a worker-node rollback given it in
+# --units) is not control-plane's: a control-plane run leaves the gateway
+# its owner stopped as it is, and restarting it while active does not
+# remove that line.
+printf 'worker-node stopped spawn-node-gateway.service\n' >"$rsi_p12/rollback-stopped-units"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3400 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12f.out" 2>&1 || rc=$?
+check "(p12f) a control-plane run (got $rc) leaves the owner-stopped gateway, recorded only for worker-node, as it is" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:restart:spawn-node-gateway" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+check "(p12f) the worker-node line is kept" p_record_is "$rsi_p12" "worker-node stopped spawn-node-gateway.service"
+rm -f "$MOCK_SYSCTL_STATE/activestate.spawn-node-gateway.service" "$MOCK_SYSCTL_STATE/active.spawn-node-gateway.service" \
+  "$MOCK_SYSCTL_STATE/substate.spawn-node-gateway.service" "$MOCK_SYSCTL_STATE/result.spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=3500 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p12" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p12g.out" 2>&1 || rc=$?
+check "(p12g) a control-plane run restarting the active gateway (got $rc) keeps the worker-node line for it" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+check "(p12g) the worker-node line is still there" p_record_is "$rsi_p12" "worker-node stopped spawn-node-gateway.service"
+
+# -----------------------------------------------------------------------------
+# Scenario (p13): after a rollback that failed partway (as (p8a): the
+# gateway restarted on v1, spawn-serve.socket refusing to stop, so
+# spawn-serve still runs, unrecorded), a unit the rollback restarted is an
+# ordinary unit again: stopped cleanly by its owner it is left stopped and
+# forgotten, crashed it is brought back.
+# -----------------------------------------------------------------------------
+# p13_partial <rsi>: (p8a)'s failed rollback; then spawn-serve.socket stops.
+p13_partial() {
+  rc=0
+  p_seed "$1" "$p_units" || rc=$?
+  check "(p13) $(basename "$1"): v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+  p_sockets spawn-node-gateway spawn-serve
+  : >"$MOCK_SYSCTL_STATE/fail_stop.spawn-serve.socket"
+  rc=0
+  MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$1" --role control-plane --rollback \
+    --reason "drill with a socket that does not stop" --probe-retries 1 --probe-interval 0 \
+    --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/$(basename "$1")-rb.out" 2>&1 || rc=$?
+  check "(p13) $(basename "$1"): the rollback fails (got $rc): the gateway recorded restarted, spawn-serve (still running) not recorded" \
+    bash -c '[ "$1" -ne 0 ] && [ "$(cat "$2/rollback-stopped-units")" = "control-plane restarted spawn-node-gateway.service" ]' _ "$rc" "$1"
+  rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-serve.socket"
+}
+# p13a: the owner stops the restarted gateway cleanly; a retry leaves it.
+rsi_p13a="$scratch/rsi-p13a"
+p13_partial "$rsi_p13a"
+p_owner_stop spawn-node-gateway.service
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p13a" --role control-plane --rollback --dry-run \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p13a-dry.out" 2>&1 || rc=$?
+check "(p13a) --rollback --dry-run counts spawn-serve.service only (got $rc), and changes no record" \
+  bash -c '[ "$1" -eq 0 ] && grep -q "units=spawn-serve.service)" "$2" && grep -qx "control-plane restarted spawn-node-gateway.service" "$3/rollback-stopped-units"' \
+  _ "$rc" "$scratch/p13a-dry.out" "$rsi_p13a"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p13a" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p13a.out" 2>&1 || rc=$?
+check "(p13a) the retry succeeds (got $rc), rolling spawn-serve back with its socket" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:stop:spawn-serve.socket spawn-serve.service" "$3" && grep -qx "systemctl:restart:spawn-serve.service" "$3"' _ "$rc" "$rsi_p13a" "$MOCK_EVENTS_LOG"
+check "(p13a) the gateway its owner stopped is left stopped, said, and the record removed" \
+  bash -c '! grep -q "systemctl:restart:spawn-node-gateway" "$1" && [ "$(cat "$2/activestate.spawn-node-gateway.service")" = inactive ] &&
+    grep -q "spawn-node-gateway.service was restarted after a rollback stopped it, and stopped cleanly since" "$3" && [ ! -e "$4/rollback-stopped-units" ]' \
+  _ "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE" "$scratch/p13a.out" "$rsi_p13a"
+# p13b: the restarted gateway crashed; a retry brings it back.
+rsi_p13b="$scratch/rsi-p13b"
+p13_partial "$rsi_p13b"
+for p_state in "activestate:failed" "active:failed" "substate:failed" "result:exit-code"; do
+  echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.spawn-node-gateway.service"
+done
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p13b" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p13b.out" 2>&1 || rc=$?
+check "(p13b) after the restarted gateway crashed, the retry brings back both (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && grep -qx "systemctl:restart:spawn-serve.service" "$3" &&
+    [ "$(cat "$4/activestate.spawn-node-gateway.service")" = active ] && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p13b" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+# p13c: the owner stops the restarted gateway cleanly; the next upgrade
+# leaves it, and brings back spawn-serve.
+rsi_p13c="$scratch/rsi-p13c"
+p13_partial "$rsi_p13c"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p13c" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p13c.out" 2>&1 || rc=$?
+check "(p13c) the next upgrade is active (got $rc): spawn-serve restarted, the owner-stopped gateway left, the record removed" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"active\"" "$2/upgrade-state.json" >/dev/null &&
+    grep -qx "systemctl:restart:spawn-serve.service" "$3" && ! grep -q "systemctl:restart:spawn-node-gateway" "$3" && [ ! -e "$2/rollback-stopped-units" ]' \
+  _ "$rc" "$rsi_p13c" "$MOCK_EVENTS_LOG"
+
+# p13d: the restarted gateway crashed (not active, so not selected as an
+# active unit); the next upgrade still brings it back.
+rsi_p13d="$scratch/rsi-p13d"
+p13_partial "$rsi_p13d"
+for p_state in "activestate:failed" "active:failed" "substate:failed" "result:exit-code"; do
+  echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.spawn-node-gateway.service"
+done
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p13d" --role control-plane --version v2 \
+  --units spawn-node-gateway.service --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p13d.out" 2>&1 || rc=$?
+check "(p13d) an upgrade with --units spawn-node-gateway.service restarts the crashed gateway (got $rc), leaves spawn-serve, and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && ! grep -q "spawn-serve" "$3" &&
+    [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p13d" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p14): a stop that fails, or is interrupted. The rollback records
+# a unit stopping before its stop and stopped once it is stopped. A stop
+# call that fails before touching the service (it still runs) leaves no
+# line, so an owner's clean stop afterwards is respected; one that stopped
+# the service and failed on another unit (a partial stop) leaves it
+# stopped, and a retry brings it back. A stopping line left by a killed
+# run counts as down while the unit does not run, and is dropped once it
+# runs.
+# -----------------------------------------------------------------------------
+# p14a: the gateway's stop call fails, nothing stopped; then its owner
+# stops it cleanly; the retry leaves it.
+rsi_p14a="$scratch/rsi-p14a"
+rc=0
+p_seed "$rsi_p14a" "$p_units" || rc=$?
+check "(p14a) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14a" --role control-plane --rollback \
+  --reason "drill with a stop systemd refuses" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14a-rb.out" 2>&1 || rc=$?
+check "(p14a) the refused stop fails the rollback (got $rc); the gateway still runs and is not recorded" \
+  bash -c '[ "$1" -ne 0 ] && grep -qx "systemctl:stop:spawn-node-gateway.socket spawn-node-gateway.service" "$3" &&
+    [ "$(cat "$4/activestate.spawn-node-gateway.service" 2>/dev/null || echo active)" = active ] && ! grep -qs "spawn-node-gateway" "$2/rollback-stopped-units"' \
+  _ "$rc" "$rsi_p14a" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14a" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14a.out" 2>&1 || rc=$?
+check "(p14a) the retry succeeds (got $rc), restarts spawn-serve, and leaves the gateway its owner stopped" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null && grep -qx "systemctl:restart:spawn-serve.service" "$3" &&
+    ! grep -q "systemctl:restart:spawn-node-gateway" "$3" && [ "$(cat "$4/activestate.spawn-node-gateway.service")" = inactive ] && [ ! -e "$2/rollback-stopped-units" ]' \
+  _ "$rc" "$rsi_p14a" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+# p14b: a partial stop: the gateway and its socket stop, its watcher does
+# not, and the call fails; the retry brings the gateway back.
+rsi_p14b="$scratch/rsi-p14b"
+rc=0
+p_seed "$rsi_p14b" "$p_units" || rc=$?
+check "(p14b) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p9a_setup
+: >"$MOCK_SYSCTL_STATE/partial_stop_fail.spawn-node-gateway.path"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14b" --role control-plane --rollback \
+  --reason "drill with a partial stop" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14b-rb.out" 2>&1 || rc=$?
+check "(p14b) the partial stop fails the rollback (got $rc), the gateway stopped and recorded stopped" \
+  bash -c '[ "$1" -ne 0 ] && [ "$(cat "$3/activestate.spawn-node-gateway.service")" = inactive ] && [ "$(cat "$3/activestate.spawn-node-gateway.path")" = active ] &&
+    [ "$(cat "$2/rollback-stopped-units")" = "control-plane stopped spawn-node-gateway.service" ]' _ "$rc" "$rsi_p14b" "$MOCK_SYSCTL_STATE"
+rm -f "$MOCK_SYSCTL_STATE/partial_stop_fail.spawn-node-gateway.path"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14b" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14b.out" 2>&1 || rc=$?
+check "(p14b) the retry brings the gateway back on v1 (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" &&
+    [ "$(cat "$4/activestate.spawn-node-gateway.service")" = active ] && [ "$(basename "$(cat "$4/unitver.spawn-node-gateway.service")")" = v1 ] && [ ! -e "$2/rollback-stopped-units" ]' \
+  _ "$rc" "$rsi_p14b" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+# p14c: a stopping line a killed run left, the gateway down: brought back.
+rsi_p14c="$scratch/rsi-p14c"
+rc=0
+p_seed "$rsi_p14c" "$p_units" || rc=$?
+check "(p14c) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+printf 'control-plane stopping spawn-node-gateway.service\n' >"$rsi_p14c/rollback-stopped-units"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14c" --role control-plane --rollback \
+  --reason "after a killed rollback" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14c.out" 2>&1 || rc=$?
+check "(p14c) a stopping line with the gateway down: the rollback brings it back (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p14c" "$MOCK_EVENTS_LOG"
+# p14d: a stopping line, the gateway running: the stop never took effect;
+# the line is dropped, even by a run that leaves the gateway out.
+rsi_p14d="$scratch/rsi-p14d"
+rc=0
+p_seed "$rsi_p14d" "$p_units" || rc=$?
+check "(p14d) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+printf 'control-plane stopping spawn-node-gateway.service\n' >"$rsi_p14d/rollback-stopped-units"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14d" --role control-plane --rollback --units spawn-serve.service \
+  --reason "after a killed rollback" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14d.out" 2>&1 || rc=$?
+check "(p14d) a stopping line with the gateway running is dropped, said (got $rc), the gateway untouched" \
+  bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/rollback-stopped-units" ] && grep -q "spawn-node-gateway.service runs; the rollback.s stop of it never took effect" "$4" &&
+    ! grep -q "spawn-node-gateway" "$3"' _ "$rc" "$rsi_p14d" "$MOCK_EVENTS_LOG" "$scratch/p14d.out"
+# p14e: a rollback killed at the gateway's stop, before it stopped: the
+# line says stopping, the gateway runs; the next run drops the line, so its
+# owner's clean stop afterwards is respected.
+rsi_p14e="$scratch/rsi-p14e"
+rc=0
+p_seed "$rsi_p14e" "$p_units" || rc=$?
+check "(p14e) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/kill_run_on_stop.spawn-node-gateway.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units setsid -w bash "$upgrade_sh" --rsi-dir "$rsi_p14e" --role control-plane --rollback \
+  --reason "drill killed at a stop" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14e-rb.out" 2>&1 || rc=$?
+check "(p14e) the rollback is killed at the gateway's stop (got $rc): recorded stopping, the gateway running" \
+  bash -c '[ "$1" -eq 137 ] && [ "$(cat "$2/rollback-stopped-units")" = "control-plane stopping spawn-node-gateway.service" ] &&
+    [ "$(cat "$3/activestate.spawn-node-gateway.service" 2>/dev/null || echo active)" = active ]' _ "$rc" "$rsi_p14e" "$MOCK_SYSCTL_STATE"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14e" --role control-plane --rollback --units spawn-serve.service \
+  --reason "serve only" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14e-serve.out" 2>&1 || rc=$?
+check "(p14e) the next run (got $rc) drops the stopping line of the running gateway" \
+  bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p14e"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p14e" --role control-plane --rollback \
+  --reason "full retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p14e.out" 2>&1 || rc=$?
+check "(p14e) then its owner stops the gateway cleanly; a full retry (got $rc) leaves it stopped" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:restart:spawn-node-gateway" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p15): an upgrade restarting a unit a rollback left down records
+# it restarted as soon as its restart succeeds. Killed before it finishes
+# (at the next unit's restart), its owner then stopping the gateway
+# cleanly, a retry leaves the gateway stopped.
+# -----------------------------------------------------------------------------
+rsi_p15="$scratch/rsi-p15"
+p10_fail_gateway "$rsi_p15"
+: >"$MOCK_SYSCTL_STATE/kill_run_on_restart.spawn-serve.service"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+SPAWN_UPGRADE_NOW_EPOCH=2000 MOCK_UNIT_DIR=$p_units setsid -w bash "$upgrade_sh" --rsi-dir "$rsi_p15" --role control-plane --version v2 \
+  --watch-window-secs 600 --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p15-up.out" 2>&1 || rc=$?
+check "(p15) the upgrade is killed (got $rc) after restarting the gateway, at spawn-serve's restart" \
+  bash -c '[ "$1" -eq 137 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$2" && grep -qx "systemctl:restart:spawn-serve.service" "$2" &&
+    jq -e ".status == \"upgrading\"" "$3/upgrade-state.json" >/dev/null' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p15"
+check "(p15) the gateway, restarted, is recorded restarted" p_record_is "$rsi_p15" "control-plane restarted spawn-node-gateway.service"
+rm -f "$MOCK_SYSCTL_STATE/kill_run_on_restart.spawn-serve.service"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p15" --role control-plane --rollback \
+  --reason "after a killed upgrade" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p15.out" 2>&1 || rc=$?
+check "(p15) the retry succeeds (got $rc), leaves the gateway its owner stopped, and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null && grep -qx "systemctl:restart:spawn-serve.service" "$3" &&
+    ! grep -q "systemctl:restart:spawn-node-gateway" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p15" "$MOCK_EVENTS_LOG"
+
+# -----------------------------------------------------------------------------
+# Scenario (p16): what a failed stop call records. It records stopped only
+# for a unit that ran before the call and, read again after it, does not
+# run; a unit that did not run before (crashed) or still runs gets back the
+# line it had (none, or restarted); a reading that fails leaves stopping,
+# which the next run settles. A stopped unit its owner started is recorded
+# restarted by the next run, so its owner's later clean stop is respected.
+# -----------------------------------------------------------------------------
+# p_crash <unit>: failed, exit-code, as a crash leaves it.
+p_crash() {
+  local p_state
+  for p_state in "activestate:failed" "active:failed" "substate:failed" "result:exit-code"; do
+    echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.$1"
+  done
+}
+# p_owner_start <unit>: active and running, as its owner's start.
+p_owner_start() {
+  local p_state
+  for p_state in "activestate:active" "active:active" "substate:running" "result:success"; do
+    echo "${p_state#*:}" >"$MOCK_SYSCTL_STATE/${p_state%%:*}.$1"
+  done
+}
+# p16a: the gateway crashed (its socket active); the stop call fails, nothing
+# stopped. Not down from the rollback: no line. Its owner then stops it
+# cleanly (reset-failed); the retry leaves it.
+rsi_p16a="$scratch/rsi-p16a"
+rc=0
+p_seed "$rsi_p16a" "$p_units" || rc=$?
+check "(p16a) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+p_crash spawn-node-gateway.service
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16a" --role control-plane --rollback \
+  --reason "drill with a crashed gateway whose stop fails" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16a-rb.out" 2>&1 || rc=$?
+check "(p16a) the failed stop of the crashed gateway fails the rollback (got $rc), and records no line for it" \
+  bash -c '[ "$1" -ne 0 ] && grep -qx "systemctl:stop:spawn-node-gateway.socket spawn-node-gateway.service" "$3" &&
+    ! grep -qs "spawn-node-gateway" "$2/rollback-stopped-units"' _ "$rc" "$rsi_p16a" "$MOCK_EVENTS_LOG"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16a" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16a.out" 2>&1 || rc=$?
+check "(p16a) its owner stops it cleanly; the retry (got $rc) restarts spawn-serve, leaves the gateway, removes the record" \
+  bash -c '[ "$1" -eq 0 ] && jq -e ".status == \"rolled_back\"" "$2/upgrade-state.json" >/dev/null && grep -qx "systemctl:restart:spawn-serve.service" "$3" &&
+    ! grep -q "systemctl:restart:spawn-node-gateway" "$3" && [ "$(cat "$4/activestate.spawn-node-gateway.service")" = inactive ] && [ ! -e "$2/rollback-stopped-units" ]' \
+  _ "$rc" "$rsi_p16a" "$MOCK_EVENTS_LOG" "$MOCK_SYSCTL_STATE"
+# p16b: the gateway recorded restarted (an earlier rollback's) and running;
+# its stop call is refused: the restarted line is back; it crashes, and the
+# retry brings it back.
+rsi_p16b="$scratch/rsi-p16b"
+rc=0
+p_seed "$rsi_p16b" "$p_units" || rc=$?
+check "(p16b) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+printf 'control-plane restarted spawn-node-gateway.service\n' >"$rsi_p16b/rollback-stopped-units"
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16b" --role control-plane --rollback \
+  --reason "drill with a stop systemd refuses" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16b-rb.out" 2>&1 || rc=$?
+check "(p16b) the refused stop fails the rollback (got $rc), and the gateway's restarted line is back" \
+  bash -c '[ "$1" -ne 0 ] && [ "$(cat "$2/rollback-stopped-units")" = "control-plane restarted spawn-node-gateway.service" ]' _ "$rc" "$rsi_p16b"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+p_crash spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16b" --role control-plane --rollback \
+  --reason "retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16b.out" 2>&1 || rc=$?
+check "(p16b) the gateway crashed; the retry brings it back (got $rc) and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx "systemctl:restart:spawn-node-gateway.service" "$3" && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p16b" "$MOCK_EVENTS_LOG"
+# p16c: the gateway running; its stop call fails, and its ActiveState
+# cannot be read after: left stopping. Once readable and running, the next
+# run drops the line; its owner then stops it cleanly; a full retry leaves it.
+rsi_p16c="$scratch/rsi-p16c"
+rc=0
+p_seed "$rsi_p16c" "$p_units" || rc=$?
+check "(p16c) v1 -> v2 upgrade exits 0 (got $rc)" [ "$rc" -eq 0 ]
+p_sockets spawn-node-gateway
+: >"$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket"
+: >"$MOCK_SYSCTL_STATE/fail_show_after_stop.spawn-node-gateway.service"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16c" --role control-plane --rollback \
+  --reason "drill with a stop that fails, then a query that fails" --probe-retries 1 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16c-rb.out" 2>&1 || rc=$?
+check "(p16c) the failed stop, its outcome unreadable, fails the rollback (got $rc) and leaves the gateway stopping" \
+  bash -c '[ "$1" -ne 0 ] && [ "$(cat "$2/rollback-stopped-units")" = "control-plane stopping spawn-node-gateway.service" ]' _ "$rc" "$rsi_p16c"
+rm -f "$MOCK_SYSCTL_STATE/fail_stop.spawn-node-gateway.socket" "$MOCK_SYSCTL_STATE/fail_show.spawn-node-gateway.service"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16c" --role control-plane --rollback --units spawn-serve.service \
+  --reason "serve only" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16c-serve.out" 2>&1 || rc=$?
+check "(p16c) the next run (got $rc) drops the stopping line of the running gateway" \
+  bash -c '[ "$1" -eq 0 ] && [ ! -e "$2/rollback-stopped-units" ]' _ "$rc" "$rsi_p16c"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16c" --role control-plane --rollback \
+  --reason "full retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16c.out" 2>&1 || rc=$?
+check "(p16c) then its owner stops the gateway cleanly; a full retry (got $rc) leaves it stopped" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:restart:spawn-node-gateway" "$2"' _ "$rc" "$MOCK_EVENTS_LOG"
+# p16d: the gateway recorded stopped (its restart failed); its owner starts
+# it: the next run records it restarted; its owner then stops it cleanly,
+# and a full retry leaves it.
+rsi_p16d="$scratch/rsi-p16d"
+p10_fail_gateway "$rsi_p16d"
+p_owner_start spawn-node-gateway.service
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16d" --role control-plane --rollback --units spawn-serve.service \
+  --reason "serve only" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16d-serve.out" 2>&1 || rc=$?
+check "(p16d) its owner started the stopped gateway; the next run (got $rc) records it restarted, and says so" \
+  bash -c '[ "$1" -eq 0 ] && [ "$(cat "$2/rollback-stopped-units")" = "control-plane restarted spawn-node-gateway.service" ] &&
+    grep -q "spawn-node-gateway.service runs again since a rollback stopped it; recorded restarted" "$3"' _ "$rc" "$rsi_p16d" "$scratch/p16d-serve.out"
+p_owner_stop spawn-node-gateway.service
+: >"$MOCK_EVENTS_LOG"
+rc=0
+MOCK_UNIT_DIR=$p_units bash "$upgrade_sh" --rsi-dir "$rsi_p16d" --role control-plane --rollback \
+  --reason "full retry" --probe-retries 2 --probe-interval 0 \
+  --systemctl "$mock_bin/systemctl --user" --curl "$mock_bin/curl" >"$scratch/p16d.out" 2>&1 || rc=$?
+check "(p16d) then its owner stops it cleanly; a full retry (got $rc) leaves it stopped and removes the record" \
+  bash -c '[ "$1" -eq 0 ] && ! grep -q "systemctl:restart:spawn-node-gateway" "$2" && [ ! -e "$3/rollback-stopped-units" ]' _ "$rc" "$MOCK_EVENTS_LOG" "$rsi_p16d"
 
 echo "test-self-upgrade: $passed passed, $failures failed"
 [ "$failures" -eq 0 ]

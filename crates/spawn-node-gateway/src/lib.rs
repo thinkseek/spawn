@@ -26,6 +26,8 @@ pub mod http;
 pub mod limits;
 /// Primary Ed25519 signing key loading and creation.
 pub mod primary;
+/// SIGHUP reload of the pacing allowances (Layer 1); anything else refused.
+pub mod reload;
 /// Result log and metadata storage helpers.
 pub mod results;
 /// Bounded span/size parsing helpers.

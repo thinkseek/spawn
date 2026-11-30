@@ -90,6 +90,12 @@
 //!   the page afterwards, whenever it reads again. A quiet stream writes
 //!   its last probe at least [`PROBE`] before its deadline, so none is on
 //!   its way to the page when the deadline comes.
+//! - A restart ([`Hub::close_all`], SIGTERM's drain) ends every stream in
+//!   order: what its channel holds is sent, then `retry: 250` and `event:
+//!   restart` (`{"after_event_id"}`, [`restart`]) and the end. The page
+//!   reconnects a quarter second later, into the socket's queue that the
+//!   next serve takes over, and its `Last-Event-ID` (the restart frame
+//!   carries no id) replays what came meanwhile, at most [`REPLAY_MAX`].
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -132,6 +138,10 @@ const POLL: Duration = Duration::from_millis(250);
 /// (its socket buffer full) ends its stream after this, never holding a
 /// stream slot until the kernel gives up on the connection.
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How soon a page comes back after its stream ended for a restart
+/// ([`restart`]): the next serve takes its connection from the socket's
+/// queue.
+pub(super) const RESTART_RETRY: Duration = Duration::from_millis(250);
 /// The listener's pauses after a failed connection.
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -223,6 +233,8 @@ pub(crate) struct Subscription {
     receive: Receiver<Arc<Frame>>,
     alive: Arc<AtomicBool>,
     floor: Arc<AtomicI64>,
+    /// The hub's: set once serve restarts ([`Hub::close_all`]).
+    restarting: Arc<AtomicBool>,
 }
 
 impl Subscription {
@@ -237,6 +249,13 @@ impl Subscription {
 
     pub(crate) fn recv_timeout(&self, timeout: Duration) -> Result<Arc<Frame>, RecvTimeoutError> {
         self.receive.recv_timeout(timeout)
+    }
+
+    /// Whether the channel ended because serve restarts
+    /// ([`Hub::close_all`]), not because this stream fell behind: it is told
+    /// `event: restart` ([`restart`]), not `resync`.
+    pub(crate) fn restarting(&self) -> bool {
+        self.restarting.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -263,6 +282,8 @@ pub(crate) struct Hub {
     wake: Condvar,
     started: AtomicBool,
     stopped: AtomicBool,
+    /// Set once by [`Hub::close_all`]; every [`Subscription`] reads it.
+    restarting: Arc<AtomicBool>,
     buffer: usize,
 }
 
@@ -293,11 +314,13 @@ impl Hub {
             wake: Condvar::new(),
             started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            restarting: Arc::new(AtomicBool::new(false)),
             buffer,
         }
     }
 
-    /// A new stream's channel.
+    /// A new stream's channel. Once serve restarts ([`Hub::close_all`]) it
+    /// is ended at once: the stream is told `event: restart`.
     pub(crate) fn subscribe(&self) -> Subscription {
         let (send, receive) = std::sync::mpsc::sync_channel(self.buffer);
         let alive = Arc::new(AtomicBool::new(true));
@@ -306,17 +329,35 @@ impl Hub {
             .subscribers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        subscribers.push(Subscriber {
-            send,
-            alive: Arc::clone(&alive),
-            floor: Arc::clone(&floor),
-        });
-        self.wake.notify_all();
+        // Read under the lock `close_all` clears under: no stream joins after it.
+        if !self.restarting.load(Ordering::Acquire) {
+            subscribers.push(Subscriber {
+                send,
+                alive: Arc::clone(&alive),
+                floor: Arc::clone(&floor),
+            });
+            self.wake.notify_all();
+        }
         Subscription {
             receive,
             alive,
             floor,
+            restarting: Arc::clone(&self.restarting),
         }
+    }
+
+    /// End every stream so its page comes back to the next serve (SIGTERM's
+    /// drain): each sends what its channel holds, then `event: restart`
+    /// ([`restart`]) and its end; a stream that subscribes later is ended
+    /// the same way at once.
+    pub(crate) fn close_all(&self) {
+        self.restarting.store(true, Ordering::Release);
+        // Each sending end dropped: a channel's frames, then its end.
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.wake.notify_all();
     }
 
     pub(crate) fn stop(&self) {
@@ -466,6 +507,19 @@ impl StoreHandle for super::ipc::CheckedOutConn {
     fn mark_broken(&self) {
         super::ipc::CheckedOutConn::mark_broken(self);
     }
+}
+
+/// The last frame of a stream ended for a restart ([`Hub::close_all`]):
+/// `retry:` [`RESTART_RETRY`], so the page reconnects at once, then `event:
+/// restart` with the id it caught up to. No `id:` line, so the page's
+/// `Last-Event-ID` stays its last event's and its reconnect replays from
+/// there.
+pub(crate) fn restart(after_event_id: i64) -> String {
+    format!(
+        "retry: {}\n{}",
+        RESTART_RETRY.as_millis(),
+        Frame::note("restart", &json!({ "after_event_id": after_event_id })).render()
+    )
 }
 
 /// A `resync` frame: always `{reason, after_event_id, latest_event_id}`,
@@ -624,6 +678,9 @@ enum Ended {
     Resynced,
     /// A write failed, or the page is gone.
     Failed,
+    /// serve restarts ([`Hub::close_all`]): told `event: restart`, it ends
+    /// in order.
+    Restarted,
 }
 
 fn encode_chunk(text: &str) -> String {
@@ -748,6 +805,15 @@ fn pump_live_frames(
                     EmitOutcome::Expired => return Ended::Expired,
                     EmitOutcome::WriteFailed => return Ended::Failed,
                 }
+            }
+            Err(RecvTimeoutError::Disconnected) if live.restarting() => {
+                // Every frame the channel held is sent: the page comes back
+                // to the next serve, from `sent`.
+                return match emit_sse_bounded(writer, &restart(sent), chunked, deadline) {
+                    EmitOutcome::Sent => Ended::Restarted,
+                    EmitOutcome::Expired => Ended::Expired,
+                    EmitOutcome::WriteFailed => Ended::Failed,
+                };
             }
             Err(RecvTimeoutError::Disconnected) => {
                 // Dropped by the hub: too slow to keep up.
@@ -912,7 +978,9 @@ pub(super) fn serve_stream<S: StoreHandle>(
     }
     match pump_live_frames(&live, &mut writer, sent, keepalive, chunked, deadline) {
         Ended::Failed => {}
-        ended @ (Ended::Expired | Ended::Resynced) => finish_chunked(writer, chunked, ended),
+        ended @ (Ended::Expired | Ended::Resynced | Ended::Restarted) => {
+            finish_chunked(writer, chunked, ended);
+        }
     }
     Ok(())
 }

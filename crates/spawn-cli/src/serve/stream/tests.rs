@@ -21,9 +21,9 @@ use super::super::auth_token::{
 };
 use super::super::transport::BoundServer;
 use super::{
-    Clocks, EmitOutcome, Ended, Frame, Hub, REPLAY_MAX, StreamWindow, TimedWriter, catch_up,
-    cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, resync, serve_stream,
-    sse_word, stream_head, stream_window,
+    Clocks, EmitOutcome, Ended, Frame, Hub, KEEPALIVE, REPLAY_MAX, StreamWindow, TimedWriter,
+    catch_up, cursor, emit_raw_bounded, emit_sse_bounded, finish_chunked, listen, pump_live_frames,
+    restart, resync, serve_stream, sse_word, stream_head, stream_window,
 };
 
 /// The front door production serves through, on a port of its own.
@@ -357,6 +357,91 @@ fn every_resync_has_one_shape() {
         assert_eq!(data["latest_event_id"], latest);
         assert_eq!(frame.event, "resync");
     }
+}
+
+/// A writer whose bytes the test reads afterwards.
+struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `live`'s frames as a stream from `sent` writes them, and how it ended.
+fn pumped(live: &super::Subscription, sent: i64) -> (Ended, String) {
+    let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut writer = TimedWriter::new(
+        Box::new(Kept(Arc::clone(&kept))),
+        Duration::from_secs(5),
+        None,
+    );
+    let ended = pump_live_frames(
+        live,
+        &mut writer,
+        sent,
+        KEEPALIVE,
+        false,
+        StreamDeadline::Unbounded,
+    );
+    let text = String::from_utf8(
+        kept.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("utf-8");
+    (ended, text)
+}
+
+/// SIGTERM's drain (`Hub::close_all`): each stream sends what its channel
+/// holds, then `retry: 250` and `event: restart` with the id it reached
+/// (no `id:` line, so the page's `Last-Event-ID` stays its last event's),
+/// and ends in order; one that subscribes afterwards is ended so at once.
+#[test]
+fn a_restart_ends_each_stream_with_a_short_retry_after_its_frames() {
+    let hub = Hub::new(8);
+    let live = hub.subscribe();
+    hub.publish(&Arc::new(Frame {
+        id: Some(7),
+        event: "tool.started".to_string(),
+        data: "{}".to_string(),
+    }));
+    hub.close_all();
+    assert_eq!(hub.subscribers(), 0);
+    assert!(live.restarting());
+    let (ended, text) = pumped(&live, 3);
+    assert_eq!(ended, Ended::Restarted);
+    assert_eq!(
+        text,
+        "id: 7\nevent: tool.started\ndata: {}\n\n\
+         retry: 250\nevent: restart\ndata: {\"after_event_id\":7}\n\n"
+    );
+    let late = hub.subscribe();
+    assert_eq!(hub.subscribers(), 0, "no stream joins a hub that restarts");
+    assert_eq!(pumped(&late, 9), (Ended::Restarted, restart(9)));
+    assert_eq!(
+        restart(9),
+        "retry: 250\nevent: restart\ndata: {\"after_event_id\":9}\n\n"
+    );
+    // A stream dropped for falling behind is still told `resync`.
+    let other = Hub::new(1);
+    let slow = other.subscribe();
+    other.publish(&Arc::new(Frame::note("x", &json!(1))));
+    other.publish(&Arc::new(Frame::note("x", &json!(2))));
+    assert!(!slow.restarting());
+    let (ended, text) = pumped(&slow, 0);
+    assert_eq!(ended, Ended::Resynced);
+    assert!(
+        text.contains("event: resync") && !text.contains("restart"),
+        "{text}"
+    );
 }
 
 #[test]

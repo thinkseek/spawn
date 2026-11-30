@@ -13,7 +13,7 @@ use super::node::handle_node_route;
 use crate::serve::{self, BAD_REQUEST, MAX_INPUT_TEXT, answers, approvals, route};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,9 +229,12 @@ pub(super) fn handle_connection_request(
         return Ok(false);
     }
 
-    let resp = dispatch_buffered(req, state).with_close(req.close);
-    write_response(stream, &resp)?;
-    Ok(!req.close)
+    let resp = dispatch_buffered(req, state);
+    // Read once the answer is made: a stop asked while it was made closes
+    // the connection, and the answer says so.
+    let close = req.close || shutdown.load(Ordering::Acquire);
+    write_response(stream, &resp.with_close(close))?;
+    Ok(!close)
 }
 
 fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
@@ -1004,6 +1007,7 @@ pub(in crate::serve) fn dispatch_ipc_with_pools_for_test(
         cas_root: std::env::temp_dir(),
         epoch: "test-epoch".to_string(),
         agent_socket: None,
+        admissions: Arc::new(super::admit::Admissions::default()),
     };
     let req = IpcRequest {
         method: method.to_string(),

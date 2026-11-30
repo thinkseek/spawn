@@ -30,8 +30,12 @@ sha2.workspace = true
 # descriptors (objective 145).
 rustix.workspace = true
 tiny_http = "0.12.0"
-# SIGTERM ends `spawn loop` between passes, so its pending pushes are made.
-signal-hook = { version = "0.3", default-features = false }
+# SIGTERM ends `spawn loop` between passes, so its pending pushes are made;
+# `spawn serve` drains on SIGTERM and reloads on SIGHUP.
+signal-hook.workspace = true
+# `spawn serve`'s port (and its `--ipc` core's socket) from systemd
+# (`spawn-serve.socket`, `spawn-core.socket`), so a restart refuses nothing.
+listenfd.workspace = true
 # Randomness (`commands/queue.rs`, `nodes/v1.rs`), secret zeroization
 # (`serve/ipc`) and base64 (`serve/ipc/node.rs`).
 ring.workspace = true
