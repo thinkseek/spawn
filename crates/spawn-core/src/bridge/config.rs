@@ -24,6 +24,13 @@ pub const END_RETRY_MS: i64 = 30_000;
 /// not spend one pass capturing every pane and holding the next command.
 pub const BACKSTOPS_PER_PASS: usize = 8;
 
+/// How often a Bridge records a finished pass over its engines
+/// ([`CommandQueue::record_engine_check`](crate::port::CommandQueue::record_engine_check)):
+/// on its first pass after it takes its name, then at most once per this
+/// interval. A reader trusts the record for four times as long
+/// (spawn-postgres `fleet::ENGINE_CHECK_TRUSTED_MS`).
+pub const ENGINE_CHECK_RECORD_MS: i64 = 30_000;
+
 /// The loopback relay engines reach their models through
 /// (`scripts/model-relay.py`), and the models each profile names. The relay
 /// routes `deepseek-*` models to DeepSeek with its own key and everything

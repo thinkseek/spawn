@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use super::config::ENGINE_CHECK_RECORD_MS;
 use super::report::TickReport;
 use super::state::{Bridge, Handled};
 use crate::command::{Claimed, Outcome};
@@ -161,8 +162,29 @@ impl Bridge {
         let acted = self.act(&mut report);
         self.runners = None;
         acted?;
+        self.record_engine_check()?;
         report.notes.append(&mut self.stray_notes);
         Ok(report)
+    }
+
+    /// Record the pass over the engines just finished, on the first pass
+    /// since this Bridge took its name and then every
+    /// [`ENGINE_CHECK_RECORD_MS`]: what a reader of the fleet trusts a
+    /// running record by. A Bridge that owns no name records nothing.
+    fn record_engine_check(&mut self) -> Result<(), StoreError> {
+        if self.ownership.is_none() {
+            return Ok(());
+        }
+        let now = self.clock.now().0;
+        if self
+            .engine_check_recorded
+            .is_some_and(|at| now.saturating_sub(at) < ENGINE_CHECK_RECORD_MS)
+        {
+            return Ok(());
+        }
+        self.queue.record_engine_check(&self.config.worker)?;
+        self.engine_check_recorded = Some(now);
+        Ok(())
     }
 
     pub(super) fn catch_up(&mut self) -> Result<(), StoreError> {

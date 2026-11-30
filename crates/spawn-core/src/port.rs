@@ -314,6 +314,16 @@ pub trait CommandQueue: Send + Sync {
         Ok(None)
     }
 
+    /// Record that `worker`, which owns its name ([`Self::recover_worker`]),
+    /// has just finished a pass over its engines: every execution of its
+    /// shard still recorded running had a live engine, or its end is under
+    /// way. The record a reader of the fleet trusts a running record by
+    /// (spawn-postgres `bridge_watch`); taking the name clears it. A queue
+    /// that keeps no worker registry records nothing.
+    fn record_engine_check(&self, _worker: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Insert a command and its `command.accepted` event atomically. A
     /// repeated `(principal, idempotency_key)` returns the first command and
     /// writes nothing.

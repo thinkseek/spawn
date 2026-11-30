@@ -17,6 +17,7 @@ import type { SessionDetail } from "../../api";
 import { keepsKey, newKey } from "../../input";
 import type {
   CommandRecord,
+  DeliveredTask,
   FleetAgent,
   Judgement,
   JudgementRecord,
@@ -280,14 +281,17 @@ function WorkerMoves({
   sessionId: string;
   to: string;
   status: AgentStatus | null;
-  deliveredTask: number | null;
+  deliveredTask: DeliveredTask | null;
   onOpenTimeline: (sessionId: string) => void;
 }) {
   const { locale } = useLocale();
   const words = (move: Move) => MOVE_WORDS[move][locale];
   const moves = cardMoves(status, deliveredTask, locale);
   const reasonId = useId();
-  const [asking, setAsking] = useState<Move | null>(null);
+  const [chosen, setAsking] = useState<Move | null>(null);
+  // A form open for a move the card no longer offers (its task moved, its
+  // mission closed, its Bridge went away) closes: nothing is sent for it.
+  const asking = chosen !== null && (moves.offered as readonly Move[]).includes(chosen) ? chosen : null;
   const [reason, setReason] = useState("");
   const [sending, setSending] = useState(false);
   const keyRef = useRef<string | null>(null);

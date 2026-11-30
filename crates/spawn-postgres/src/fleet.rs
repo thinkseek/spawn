@@ -9,39 +9,38 @@ use spawn_core::port::{ShardCoverage, StoreError};
 
 use crate::PostgresStore;
 
+/// How long a Bridge's record of a finished pass over its engines
+/// (`spawn_bridge_shards.checked_ms`) is trusted: four of its record
+/// intervals (spawn-core `ENGINE_CHECK_RECORD_MS`, 30 s).
+pub(crate) const ENGINE_CHECK_TRUSTED_MS: i64 = 120_000;
+
 /// The shards a Bridge watches now, of the topology's total
-/// ([`PostgresStore::bridge_watch`]): a Bridge holds its worker's session
-/// lock (`spawn_claim`'s advisory lock, namespace 1399957338) in this
-/// database, and the lock's connection ran a statement within the last 10
-/// minutes (a Bridge reads on every tick, so a hung one or a half-open
-/// connection stops counting). The workers are the registered ones
-/// (`spawn_bridge_shards`) and the default names (`spawn-worker`,
-/// `spawn-worker-shard-<i>-of-<n>`), whose locks are found whether or not
-/// their row is there. A connection whose activity this login may not read
-/// counts by its lock. Which shard a session is in is the Bridge's own rule
-/// ([`spawn_core::port::BridgeShard::owns_session`]), applied by the caller:
-/// the dashboard's reader login may not run `spawn_fnv1a_shard_index`.
+/// ([`PostgresStore::bridge_watch`]): a registered Bridge
+/// (`spawn_bridge_shards`, its own partition) holds its worker's session
+/// lock (`spawn_claim`'s advisory lock, namespace 1399957338, its
+/// registered key) in this database, and it recorded a finished pass over
+/// its engines within [`ENGINE_CHECK_TRUSTED_MS`] (`checked_ms`). Taking
+/// the name clears that record, so a restarted Bridge, which holds its lock
+/// before it has replayed the log or looked at an engine, watches nothing
+/// until its first pass has ended the engines that died while none
+/// watched; a hung Bridge stops counting when its record expires. `$1` is
+/// [`ENGINE_CHECK_TRUSTED_MS`]. Which shard a session is in is the
+/// Bridge's own rule ([`spawn_core::port::BridgeShard::owns_session`]),
+/// applied by the caller: the dashboard's reader login may not run
+/// `spawn_fnv1a_shard_index`.
 pub(crate) const BRIDGE_WATCH: &str = r"
-with
-  topo as (select coalesce((select t.shard_total from spawn_shard_topology t where t.singleton), 1) as total),
-  workers as (
-      select b.worker, b.shard_index from spawn_bridge_shards b, topo where b.shard_total = topo.total
-    union
-      select case when topo.total = 1 then 'spawn-worker'
-                  else format('spawn-worker-shard-%s-of-%s', i, topo.total) end, i
-        from topo, generate_series(0, topo.total - 1) i)
+with topo as (select coalesce((select t.shard_total from spawn_shard_topology t where t.singleton), 1) as total)
 select topo.total,
-       array(select distinct w.shard_index from workers w
-              where exists (
-                select 1 from pg_locks l left join pg_stat_activity x on x.pid = l.pid
-                 where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
-                   and l.granted
-                   and l.database = (select d.oid from pg_database d where d.datname = current_database())
-                   and (l.objid::bigint - case when l.objid::bigint >= 2147483648
-                                               then 4294967296 else 0 end)::integer
-                       = hashtext(current_schema() || ':bridge:' || w.worker)
-                   and (x.state is distinct from 'idle' or x.state_change is null
-                        or x.state_change >= now() - interval '10 minutes'))
+       array(select distinct b.shard_index from spawn_bridge_shards b
+              where b.shard_total = topo.total
+                and b.checked_ms >= spawn_now_ms() - $1
+                and exists (
+                  select 1 from pg_locks l
+                   where l.locktype = 'advisory' and l.classid = 1399957338::oid and l.objsubid = 2
+                     and l.granted
+                     and l.database = (select d.oid from pg_database d where d.datname = current_database())
+                     and (l.objid::bigint - case when l.objid::bigint >= 2147483648
+                                                 then 4294967296 else 0 end)::integer = b.lock_key)
               order by 1) as present
   from topo";
 
@@ -79,8 +78,13 @@ from (
         and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
       as end_stalled_at_ms,
     -- Its delivered task, the one a person may restart or reassign
-    -- (`spawn_human_task` takes the latest); null when it holds none.
-    (select k.id from mission_tasks k
+    -- (`spawn_human_task` takes the latest), `{id, may_reassign}`: a
+    -- delivered task may always be restarted, and reassigned only by the
+    -- rule the reassign applies (`spawn_task_may_reassign`: a gated
+    -- mission closed `done` keeps its task, which may not move). Null when
+    -- it holds none.
+    (select jsonb_build_object('id', k.id, 'may_reassign', spawn_task_may_reassign(k.id))
+       from mission_tasks k
       where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
       order by k.id desc limit 1) as delivered_task,
     coalesce(s.state, 'UNKNOWN') as state,
@@ -753,7 +757,7 @@ impl PostgresStore {
     /// The shards a Bridge watches now ([`BRIDGE_WATCH`]); `missing` the
     /// shards none does.
     pub fn bridge_watch(&self) -> Result<ShardCoverage, StoreError> {
-        let row = self.query_one(BRIDGE_WATCH, &[])?;
+        let row = self.query_one(BRIDGE_WATCH, &[&ENGINE_CHECK_TRUSTED_MS])?;
         let shard = |raw: i32| {
             u16::try_from(raw).map_err(|_| StoreError::Backend(format!("invalid shard {raw}")))
         };

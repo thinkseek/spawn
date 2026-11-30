@@ -20,12 +20,15 @@
 //! - `ended`: the session's latest execution ended (the Bridge's
 //!   `execution.ended`: how, and when), or it never had one.
 //! - `unreachable`: its execution is recorded running, but no Bridge watches
-//!   it now (`watched`: a Bridge holds the session lock of the session's
-//!   shard in this database; spawn-postgres `BRIDGE_WATCH`). Nothing can tell
-//!   whether its engine still runs, and nothing typed reaches it. `since_ms`
-//!   is the last record heard from it. A Bridge that watches ends an engine
-//!   that exited or vanished on its next tick (`execution.ended`), so while
-//!   one watches, a running record means a running engine.
+//!   it now (`watched`: a Bridge of the session's shard holds its lock in
+//!   this database and recorded a finished pass over its engines since it
+//!   took its name, within the last 2 minutes; spawn-postgres
+//!   `BRIDGE_WATCH`). Nothing can tell whether its engine still runs, and
+//!   nothing typed reaches it. `since_ms` is the last record heard from it.
+//!   A Bridge's pass ends an engine that exited or vanished
+//!   (`execution.ended`; an end that keeps failing is `end_stalled`) before
+//!   the pass is recorded, so while one watches, a running record means a
+//!   running engine as of its last pass, a restarted Bridge included.
 //! - `needs_owner`: it waits on its owner, by a fact of its records: a
 //!   permission dialog (the Observer's judgement of this turn says so), a
 //!   question (a `HUMAN:` line the Observer read in the reply its turn

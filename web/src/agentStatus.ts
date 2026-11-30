@@ -222,12 +222,21 @@ export type Move = "restart" | "reassign";
 
 export const MOVES: readonly Move[] = ["restart", "reassign"];
 
-/** The moves an agent card offers: all of them, or none and why not, in
- * plain words. A move needs a task in progress (`delivered_task`, the one
- * the store would move) and a Bridge to carry it out. */
-export type CardMoves = { offered: readonly Move[]; why: null } | { offered: readonly []; why: string };
+/** The moves an agent card offers, each by the store's own rule, and why
+ * not the others, in plain words: both; the restart alone (its mission is
+ * closed, so its task may not go to another worker); or none. A move needs
+ * a task in progress (`delivered_task`, the one the store would move) and a
+ * Bridge to carry it out. */
+export type CardMoves =
+  | { offered: typeof MOVES; why: null }
+  | { offered: readonly ["restart"]; why: string }
+  | { offered: readonly []; why: string };
 
-export function cardMoves(status: AgentStatus | null, deliveredTask: number | null, locale: Locale): CardMoves {
+export function cardMoves(
+  status: AgentStatus | null,
+  deliveredTask: { id: number; may_reassign: boolean } | null,
+  locale: Locale,
+): CardMoves {
   const label = statusWords(status, locale).label;
   if (status?.kind === "unreachable") {
     return {
@@ -241,6 +250,16 @@ export function cardMoves(status: AgentStatus | null, deliveredTask: number | nu
   }
   if (deliveredTask === null) {
     return { offered: [], why: tr(locale, `${label}：没有进行中的任务`, `${label}: no task in progress`) };
+  }
+  if (!deliveredTask.may_reassign) {
+    return {
+      offered: ["restart"],
+      why: tr(
+        locale,
+        "它的任务所属的任务组已关闭：可以重启，不能改派给别的 Worker",
+        "Its mission is closed: it can be restarted, not reassigned to another worker",
+      ),
+    };
   }
   return { offered: MOVES, why: null };
 }

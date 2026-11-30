@@ -475,24 +475,29 @@ Only `needs_owner` means "waiting for you". The judge's `state` and
 `judgement` stay on the row as its opinion; a page never shows them as the
 agent's status.
 
-`watched` is whether a Bridge watches the agent: a Bridge's session lock
-(namespace 1399957338, `hashtext(<schema>:bridge:<worker>)`) is held in
-this database for the shard the session is in, by a connection that ran a
-statement within the last 10 minutes. It is the factory host's own
-connection to this database, so a control plane with no terminals of its
-own (GCP) reads it; a Bridge that watches ends an engine that exited or
-vanished on its next tick, so a running record it watches is a running
-engine.
+`watched` is whether a Bridge watches the agent: a Bridge registered for
+the shard the session is in (`spawn_bridge_shards`) holds its session lock
+(namespace 1399957338, its registered key) in this database, and recorded
+a finished pass over its engines within the last 2 minutes
+(`checked_ms`, recorded on its first pass after it takes its name and then
+every 30 s). Taking the name clears that record, so a restarted Bridge
+watches nothing until its first pass has ended the engines that died while
+none watched: a dead engine reads `unreachable`, then `ended`, never
+running. It is the factory host's own record in this database, so a
+control plane with no terminals of its own (GCP) reads it; a running record
+a Bridge watches is a running engine as of that Bridge's last pass.
 
 The row's other facts for it: `ended` (`{"cause", "exit_code", "signal",
 "evidence"}` of the latest execution's end, null while it runs),
-`end_stalled_at_ms`, `delivered_task` (the task a restart or reassign
-would move, null when none) and `activity.turn_seq`,
+`end_stalled_at_ms`, `delivered_task` (`{id, may_reassign}`: the task a
+restart or reassign would move, and whether the store lets it be
+reassigned, by the reassign's own rule `spawn_task_may_reassign`, false
+for a gated mission closed `done`; null when none) and `activity.turn_seq`,
 `activity.current_tool_at_ms`. `liveness_state` (`active_heartbeat`,
 `quiet_working`, `loop_stalled`, `waiting_idle`, `blocked`, `offline`) is
 worded from `status`. An agent card offers restart and reassign only with
-a `delivered_task` and a status other than `unreachable`, and otherwise
-says why in plain words.
+a `delivered_task` and a status other than `unreachable`, reassign only
+when `may_reassign`, and otherwise says why in plain words.
 
 ## Fleet storage breakdown & shared build caches (`GET /api/fleet` `health.storage`, PR #180 / PR #184)
 

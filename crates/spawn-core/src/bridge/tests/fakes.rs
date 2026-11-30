@@ -120,6 +120,8 @@ impl WorkspaceStore for ConcurrentCommits {
 pub(super) struct RecordedQueue {
     pub(super) inner: Arc<MemoryStore>,
     pub(super) releases: Mutex<Vec<(CommandId, Duration)>>,
+    /// The workers whose engine checks were recorded, in order.
+    pub(super) engine_checks: Mutex<Vec<String>>,
 }
 
 impl RecordedQueue {
@@ -127,6 +129,7 @@ impl RecordedQueue {
         Arc::new(Self {
             inner,
             releases: Mutex::new(Vec::new()),
+            engine_checks: Mutex::new(Vec::new()),
         })
     }
 
@@ -153,6 +156,14 @@ impl CommandQueue for RecordedQueue {
 
     fn shard_coverage(&self) -> Result<Option<ShardCoverage>, StoreError> {
         self.inner.shard_coverage()
+    }
+
+    fn record_engine_check(&self, worker: &str) -> Result<(), StoreError> {
+        self.engine_checks
+            .lock()
+            .expect("engine checks")
+            .push(worker.to_string());
+        Ok(())
     }
 
     fn submit(
