@@ -473,6 +473,12 @@ impl Schedule {
     }
 }
 
+/// The `STATUS=` a reload leaves: its outcome, then the role the loop holds,
+/// so a reload never hides whether this loop leads.
+fn reload_status(line: &str, role: Role) -> String {
+    format!("{line}; {}", role.said())
+}
+
 /// What a pass's errors leave of the loop's term.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {
@@ -907,8 +913,8 @@ impl Fleet<'_> {
         }
         let line = outcome.line();
         eprintln!("spawn loop: {line}");
-        let status = format!("{line}; {}", self.session.role().said());
-        self.notify.tell(Notice::Ready(&status));
+        self.notify
+            .tell(Notice::Ready(&reload_status(&line, self.session.role())));
     }
 
     /// Pace the loop after a pass that had `errors` ([`Pace`]), and keep or
@@ -1376,9 +1382,9 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        Kept, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, SIGNAL_TEST_LOCK, Schedule, Step, Waited,
-        backoff, pause_unless_stopped, reload_on_signal, say_reload_ready, stop_on_signal,
-        tick_bridge, wait_unless_stopped,
+        Kept, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Role, SIGNAL_TEST_LOCK, Schedule, Step,
+        Waited, backoff, pause_unless_stopped, reload_on_signal, reload_status, say_reload_ready,
+        stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1966,6 +1972,20 @@ mod tests {
         assert_eq!(left.len(), 1, "no staged file left: {left:?}");
         say_reload_ready(None);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_reload_status_keeps_the_role_the_loop_holds() {
+        let line = "config.reloaded generation=2 keys=SPAWN_STALL_GATE_SECS";
+        for role in [Role::Closed, Role::Standby, Role::Leader] {
+            let status = reload_status(line, role);
+            assert!(status.starts_with(line), "{status}");
+            assert!(status.ends_with(role.said()), "{status}");
+        }
+        assert_ne!(
+            reload_status(line, Role::Standby),
+            reload_status(line, Role::Leader)
+        );
     }
 
     #[test]
