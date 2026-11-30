@@ -36,6 +36,7 @@ impl Bridge {
             warned: std::sync::Mutex::default(),
             transcripts: None,
             archive_mask: None,
+            start_hook: None,
             ended_archives: std::sync::Mutex::default(),
             archive_events: std::sync::Mutex::default(),
             archive_keys: std::sync::atomic::AtomicU64::new(0),
@@ -73,6 +74,21 @@ impl Bridge {
     #[must_use]
     pub fn with_archive_mask(mut self, mask: Arc<dyn crate::port::ArchiveMask>) -> Self {
         self.archive_mask = Some(mask);
+        self
+    }
+
+    /// Run `hook` in the workspace every start and resume mounted, after
+    /// the mount and before the execution is recorded and its engine
+    /// launched, and in a running execution's right before an input is
+    /// typed: a start whose hook fails gives its mount up and fails, and
+    /// launches nothing; an input whose hook fails fails, and types
+    /// nothing.
+    #[must_use]
+    pub fn with_start_workspace_hook(
+        mut self,
+        hook: Arc<dyn crate::port::StartWorkspaceHook>,
+    ) -> Self {
+        self.start_hook = Some(hook);
         self
     }
 

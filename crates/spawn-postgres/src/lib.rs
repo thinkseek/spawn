@@ -245,6 +245,8 @@ mod command_queue;
 mod commit_map;
 pub mod control_mask;
 mod coord;
+mod coord_assign;
+mod coord_read;
 mod cost;
 pub mod d6_refs;
 mod device_tokens;
@@ -273,6 +275,9 @@ mod wake;
 pub use acks::{AckRecord, ReportAnswer};
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use control_mask::stored_text as control_stored_text;
+pub use coord::credential_free;
+pub use coord_assign::{Assignment, Contracted};
+pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,
 };

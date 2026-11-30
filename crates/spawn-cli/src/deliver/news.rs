@@ -2,6 +2,7 @@
 //! approvals, human commands, and deliveries that failed ([`news_items`]).
 
 use serde::Deserialize;
+use spawn_core::coord::{Blocker, Failure, Outcome, Sha256};
 use spawn_core::mission::TaskState;
 
 use super::attempts::{Attempts, attempt_records, waiting_attempts};
@@ -29,6 +30,97 @@ pub(crate) struct ReportNote {
     #[serde(default)]
     pub(crate) revisions: i32,
     pub(crate) report: String,
+    /// The sealed handoff the report summarizes, if any.
+    #[serde(default)]
+    pub(crate) handoff: Option<HandoffNote>,
+}
+
+/// A sealed handoff, as a digest item cites it: its digest and outcome.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HandoffNote {
+    pub(crate) digest: Sha256,
+    pub(crate) outcome: Outcome,
+}
+
+/// What a report is, as its digest item reads it (the reading of
+/// `spawn_core::control::ReportBody`): prose, or a sealed handoff's
+/// summary.
+enum Body<'a> {
+    Prose,
+    Packet {
+        digest: Sha256,
+        outcome: &'a Outcome,
+    },
+}
+
+impl ReportNote {
+    fn body(&self) -> Body<'_> {
+        self.handoff
+            .as_ref()
+            .map_or(Body::Prose, |handoff| Body::Packet {
+                digest: handoff.digest,
+                outcome: &handoff.outcome,
+            })
+    }
+}
+
+/// A handoff's outcome in a few words.
+fn outcome_line(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Done => "done".to_string(),
+        Outcome::Blocked { on } => {
+            let first = match on.first() {
+                Some(Blocker::Decision { question }) => {
+                    format!("a decision: {}", one_line(question.as_str(), 160))
+                }
+                Some(Blocker::Lease { paths }) => format!("{} leased path(s)", paths.len()),
+                Some(Blocker::Dependency { task }) => format!("task #{task}"),
+                Some(Blocker::Environment { what }) => {
+                    format!("the environment: {}", one_line(what.as_str(), 160))
+                }
+                None => "nothing named".to_string(),
+            };
+            format!("blocked ({} blocker(s), first {first})", on.len())
+        }
+        Outcome::Failed { failure } => match failure {
+            Failure::Infeasible { why } => {
+                format!("failed, infeasible: {}", one_line(why.as_str(), 200))
+            }
+            Failure::Budget => "failed, out of budget".to_string(),
+            Failure::Engine { error } => {
+                format!("failed, engine: {}", one_line(error.as_str(), 160))
+            }
+        },
+    }
+}
+
+/// The digest item of a report waiting for review. The report is the
+/// worker's text, not the dispatcher's: framed as a quote, so an
+/// instruction in it reads as the worker's. The review names the revision
+/// read here: one that arrives after the task moved on is refused, not
+/// applied to a newer report. A sealed handoff is cited by its outcome and
+/// digest, with its summary quoted.
+pub(crate) fn report_line(report: &ReportNote) -> String {
+    let review = format!(
+        "task #{id} revision {revision} ({}, mission #{}): `task accept --id {id} --revision \
+         {revision}` or `task reject --id {id} --revision {revision} --note ...`",
+        report.kind,
+        report.mission_id,
+        id = report.id,
+        revision = report.revisions,
+    );
+    match report.body() {
+        Body::Prose => format!(
+            "{review}; the worker's report, quoted: «{}»",
+            one_line(&report.report, 400)
+        ),
+        Body::Packet { digest, outcome } => format!(
+            "{review}; outcome {}; handoff {digest} (`spawn context show {digest}`); its summary, \
+             quoted: «{}»",
+            outcome_line(outcome),
+            one_line(&report.report, 400)
+        ),
+    }
 }
 
 /// A resident a human approved.
@@ -108,20 +200,7 @@ pub(crate) fn news_items(work: &Work, rows: &[Facts]) -> Vec<Escalation> {
             session_id: report.session_id.clone(),
             id: format!("report-{}-{}", report.id, report.revisions),
             why: Why::Report,
-            // The report is the worker's text, not the dispatcher's: framed
-            // as a quote, so an instruction in it reads as the worker's.
-            // The review names the revision read here: one that arrives after
-            // the task moved on is refused, not applied to a newer report.
-            line: format!(
-                "task #{id} revision {revision} ({}, mission #{}): `task accept --id {id} \
-                 --revision {revision}` or `task reject --id {id} --revision {revision} --note \
-                 ...`; the worker's report, quoted: «{}»",
-                report.kind,
-                report.mission_id,
-                one_line(&report.report, 400),
-                id = report.id,
-                revision = report.revisions,
-            ),
+            line: report_line(report),
             since_ms: None,
         });
     }

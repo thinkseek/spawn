@@ -17,6 +17,7 @@ use spawn_core::grading::{
     classify_difficulty, route_preset, route_with_reprobe,
 };
 use spawn_core::mission::WorkspaceKind;
+use spawn_postgres::Assignment;
 
 use crate::{Flags, open_store};
 
@@ -127,8 +128,18 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
                     [--model default|cheap] [--engine <claude|agy>] [--model-label <label>] [--again] [--pin]
-                    [--difficulty l1|l2|l3] [--preset <preset_id>]
-      (--brief - reads the brief from stdin; --brief-file reads it from a file cleanly off the
+                    [--difficulty l1|l2|l3] [--preset <preset_id>] [--contract-file <path> [--cas-dir <dir>]]
+      (--contract-file: the task's contract, JSON: goal, and optionally source, base
+       {commit, snapshot}, non_goals, leases [{path: {file|dir: ...}, mode: exclusive|shared}],
+       invariants, protected (a gate-format protected list file) and acceptance (a review when
+       none). Its first revision is written right after the task (task.contracted), with the
+       mission's context bundle, the base the source's main is at (unless named) and the brief
+       its goal (unless --brief is given); its canonical bytes go into the D6 store's context
+       namespace (--cas-dir), pinned while the task is open. A lease that collides with one
+       another open task holds on the source is refused (23P01, naming the holders) and the
+       task is cancelled again. Prints the task's answer with its contract {revision, digest,
+       bundle, base, event}.
+       --brief - reads the brief from stdin; --brief-file reads it from a file cleanly off the
        command line. The supervisor's brief that a task of the mission in flight already has,
        trimmed of space, tab, CR and LF, is refused, naming that task; --again assigns it on
        purpose. Every duplicate assigned names the task it repeats in its record: duplicate_of.
@@ -183,6 +194,11 @@ pub(crate) const USAGE: &str = "usage:
       (lands the task's preserved ref onto refs/heads/main in the mission bare repository;
        defaults to --ff-only, --squash creates one clean commit without checkpoint history,
        --dry-run validates without updating refs/heads/main)
+  spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]
+      (the task's latest contract {task, revision, digest, contract}, written back into the
+       context namespace and pinned for the task; with --contract-file its next revision is
+       written first, keeping the source and base unless the file names its own, the bundle
+       folded again. Lease collisions are refused as with assign)
   spawn resident propose --name <name> --charter <text> [--pool <pool>]
   spawn resident approve --name <name>
   spawn resident retire --name <name>";
@@ -778,6 +794,24 @@ pub(crate) fn assign(
     assign_with_reader(store, flags, &mut lock)
 }
 
+/// [`assign`], the task written by `place` (`spawn task assign
+/// --contract-file`: in one transaction with its contract).
+pub(crate) fn assign_placing(
+    store: &spawn_postgres::PostgresStore,
+    flags: &Flags,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+) -> Result<Value, String> {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    assign_placed(
+        store,
+        flags,
+        &mut lock,
+        crate::grading::reprobe_interval_ms(),
+        place,
+    )
+}
+
 pub(crate) fn assign_with_reader(
     store: &spawn_postgres::PostgresStore,
     flags: &Flags,
@@ -792,8 +826,32 @@ pub(crate) fn assign_with_options(
     reader: &mut impl std::io::BufRead,
     reprobe_interval_ms: i64,
 ) -> Result<Value, String> {
+    assign_placed(
+        store,
+        flags,
+        reader,
+        reprobe_interval_ms,
+        &mut |assignment| store.task_assign_as(assignment),
+    )
+}
+
+/// [`assign_with_options`], the task written by `place`.
+fn assign_placed(
+    store: &spawn_postgres::PostgresStore,
+    flags: &Flags,
+    reader: &mut impl std::io::BufRead,
+    reprobe_interval_ms: i64,
+    place: &mut dyn FnMut(&Assignment<'_>) -> Result<i64, spawn_core::port::StoreError>,
+) -> Result<Value, String> {
     let err = |error: spawn_core::port::StoreError| error.to_string();
     let brief = resolve_text_or_file(flags, "brief", "brief-file", reader)?;
+    let target = || -> Result<(i64, String, String), String> {
+        Ok((
+            id(flags, "mission")?,
+            text(flags, "kind")?,
+            flags.get("worker").unwrap_or_default(),
+        ))
+    };
     let direct_engine = direct_engine(flags)?;
     let direct_label = direct_model_label(flags, direct_engine.as_deref())?;
     if direct_engine.is_some() || direct_label.is_some() {
@@ -805,19 +863,15 @@ pub(crate) fn assign_with_options(
             );
         }
         let model = model(flags)?;
-        let task = store
-            .task_assign_direct(
-                id(flags, "mission")?,
-                &text(flags, "kind")?,
-                &flags.get("worker").unwrap_or_default(),
-                &brief,
-                model.as_str(),
-                flags.switch("again"),
-                flags.switch("pin"),
-                direct_engine.as_deref(),
-                direct_label.as_deref(),
-            )
-            .map_err(err)?;
+        let (mission, kind, worker) = target()?;
+        let task = place(&Assignment {
+            again: flags.switch("again"),
+            pin: flags.switch("pin"),
+            engine: direct_engine.as_deref(),
+            model_label: direct_label.as_deref(),
+            ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
+        })
+        .map_err(err)?;
         let mut answer = json!({ "task": task, "model": model.as_str() });
         if let Some(engine) = direct_engine {
             answer["engine"] = json!(engine);
@@ -831,17 +885,13 @@ pub(crate) fn assign_with_options(
         Placement::Routed(decision, classified) => (decision, classified),
         Placement::Model { fallback } => {
             let model = model(flags)?;
-            let task = store
-                .task_assign_with(
-                    id(flags, "mission")?,
-                    &text(flags, "kind")?,
-                    &flags.get("worker").unwrap_or_default(),
-                    &brief,
-                    model.as_str(),
-                    flags.switch("again"),
-                    flags.switch("pin"),
-                )
-                .map_err(err)?;
+            let (mission, kind, worker) = target()?;
+            let task = place(&Assignment {
+                again: flags.switch("again"),
+                pin: flags.switch("pin"),
+                ..Assignment::new(mission, &kind, &worker, &brief, model.as_str())
+            })
+            .map_err(err)?;
             let mut answer = json!({ "task": task, "model": model.as_str() });
             if let Some(why) = fallback {
                 eprintln!("spawn: agent grading: task {task}: {why}");
@@ -853,20 +903,22 @@ pub(crate) fn assign_with_options(
     let classification = classified
         .as_ref()
         .map(|classified| crate::grading::classification_record(classified, &decision));
-    let task = store
-        .task_assign_classified(
-            id(flags, "mission")?,
-            &text(flags, "kind")?,
-            &flags.get("worker").unwrap_or_default(),
+    let (mission, kind, worker) = target()?;
+    let task = place(&Assignment {
+        again: flags.switch("again"),
+        pin: flags.switch("pin"),
+        difficulty: i32::from(decision.difficulty.rank()),
+        preset: Some(&decision.preset_id),
+        classification: classification.as_ref(),
+        ..Assignment::new(
+            mission,
+            &kind,
+            &worker,
             &brief,
             decision.model_profile.as_str(),
-            flags.switch("again"),
-            flags.switch("pin"),
-            decision.difficulty,
-            Some(&decision.preset_id),
-            classification.as_ref(),
         )
-        .map_err(err)?;
+    })
+    .map_err(err)?;
     let mut answer = json!({ "task": task, "model": decision.model_profile.as_str(),
                              "difficulty": decision.difficulty, "preset_id": decision.preset_id,
                              "preset_grade": decision.preset_grade });
@@ -2272,6 +2324,7 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             "commits" => return task_commits_cmd(tail),
             "diff" => return task_diff_cmd(tail),
             "land" => return task_land_cmd(tail),
+            "contract" => return crate::coord_cli::task_contract_command(tail),
             _ => {}
         }
     }
@@ -2279,7 +2332,18 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
     let store = open_store()?;
     let err = |error: spawn_core::port::StoreError| error.to_string();
     match verb {
-        "assign" => print(&assign(&store, &flags)?),
+        // A task assigned with its contract (`--contract-file`): its first
+        // revision is recorded in the same transaction, or neither is.
+        "assign" => match crate::coord_cli::ContractFile::from_flags(&flags)? {
+            None => print(&assign(&store, &flags)?),
+            Some(file) => print(&crate::coord_cli::assign_contracted(
+                &store,
+                &rest[1..],
+                flags,
+                &file,
+                |flags, place| assign_placing(&store, flags, place),
+            )?),
+        },
         "accept" => {
             let task = id(&flags, "id")?;
             store

@@ -13,8 +13,18 @@ use super::unfinished;
 use super::waits::{NOT_READY_FREE, Waits, not_ready_streak_diagnostic};
 use crate::dispatch::{Facts, Sent};
 
-/// The report notes among the commands the dispatcher sent into one session,
-/// by the note's own key, each with its attempts oldest first
+/// Idempotency-key prefix of the note that tells a worker its handoff was
+/// not taken ([`super::handoffs`]): `handoff-refused-<task>-<revision>-<digest>`.
+pub(super) const REFUSED_KEY: &str = "handoff-refused-";
+
+/// Whether `key` is a note's key: a report found unfinished, or a handoff
+/// not taken.
+fn is_note_key(key: &str) -> bool {
+    key.starts_with(UNFINISHED_KEY) || key.starts_with(REFUSED_KEY)
+}
+
+/// The report and handoff notes among the commands the dispatcher sent into
+/// one session, by the note's own key, each with its attempts oldest first
 /// ([`note_retry`]).
 pub(super) fn notes(sent: &[crate::dispatch::Sent]) -> BTreeMap<&str, Vec<&crate::dispatch::Sent>> {
     let mut notes: BTreeMap<&str, Vec<&crate::dispatch::Sent>> = BTreeMap::new();
@@ -23,11 +33,11 @@ pub(super) fn notes(sent: &[crate::dispatch::Sent]) -> BTreeMap<&str, Vec<&crate
             Some((base, number))
                 if !number.is_empty()
                     && number.bytes().all(|byte| byte.is_ascii_digit())
-                    && base.starts_with(UNFINISHED_KEY) =>
+                    && is_note_key(base) =>
             {
                 base
             }
-            _ if command.key.starts_with(UNFINISHED_KEY) => command.key.as_str(),
+            _ if is_note_key(&command.key) => command.key.as_str(),
             _ => continue,
         };
         notes.entry(key).or_default().push(command);
@@ -159,7 +169,7 @@ pub(super) fn note_retry(key: &str, facts: &Facts, waits: &Waits, now_ms: i64) -
 
 /// Submit the note `text` to `task`'s worker under `key`, as the dispatcher:
 /// the command's id. A key already used gives the command it named.
-fn send_note(
+pub(super) fn send_note(
     store: &PostgresStore,
     task: &TaskRow,
     key: &str,

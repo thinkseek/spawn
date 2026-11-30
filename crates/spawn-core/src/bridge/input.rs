@@ -167,6 +167,15 @@ impl Bridge {
             if !reading.state.accepts_input() {
                 return self.not_yet(claimed, active, reading.state, None, continue_nudge);
             }
+            // The host's preparation of the workspace (a contracted
+            // delivery's context, checked against the contract now) comes
+            // right before the text is typed; a refusal types nothing.
+            if let Some(hook) = &self.start_hook
+                && let Err(why) =
+                    hook.before_input(claimed, std::path::Path::new(active.workspace.path()))
+            {
+                return finished(Outcome::Failed(why));
+            }
             match self.type_once(claimed, active, text)? {
                 Ok(()) => return finished(Outcome::Succeeded),
                 Err(Untyped::Refused(error)) => {

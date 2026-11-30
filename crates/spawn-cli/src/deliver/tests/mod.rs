@@ -3,6 +3,7 @@
 
 use super::REPORT;
 use super::cancel::Cancelled;
+use super::mounts::Mounts;
 use super::reports::{collect_reports, mark_delivery};
 use super::rows::{Moved, TaskRow};
 use super::waits::Waits;
@@ -15,8 +16,15 @@ use spawn_core::mission::TaskState;
 use spawn_core::observation::{Ambiguity, Confidence, Observation, SemanticState};
 
 mod cancel;
+mod context_files;
+mod contracted_reports;
+mod d6_tree;
 mod digest;
 mod engines;
+mod hook_revivals;
+mod invariants;
+mod l1_mounts;
+mod news_packet;
 mod not_ready;
 mod pause;
 mod prompts;
@@ -26,8 +34,11 @@ mod report_turn;
 mod restart;
 mod retries;
 mod rows;
+mod seal;
 mod start;
+mod start_hook;
 mod stops;
+mod stub;
 mod turn_end;
 mod unfinished;
 
@@ -60,6 +71,7 @@ pub(super) fn task(id: i64, state: TaskState, kind: &str) -> TaskRow {
         preset_id: None,
         preset_engine: None,
         preset_model_label: None,
+        contract: None,
     }
 }
 
@@ -173,7 +185,7 @@ pub(super) fn marked_workspace(name: &str) -> (std::path::PathBuf, std::path::Pa
         action: CommandAction::Stop,
         task: Some(4),
     };
-    mark_delivery(&root, &order).expect("marked");
+    mark_delivery(&bare(&root), &order).expect("marked");
     std::fs::write(workspace.join(REPORT), "## Outcome\ndone").expect("report");
     (root, workspace, order)
 }
@@ -361,18 +373,35 @@ pub(super) fn delivered_task(db: &Db, label: &str) -> (TaskRow, Facts, std::path
     (row_task, facts, root)
 }
 
-/// One pass of report collection over `task` with `facts`.
+/// The workspaces under `root` alone, none in L1.
+pub(super) fn bare(root: &std::path::Path) -> Mounts {
+    Mounts::new(root.to_path_buf(), None)
+}
+
+/// One pass of report collection over `task` with `facts`, its worker's
+/// workspace under `root`.
 pub(super) fn collect(
     db: &Db,
     task: &TaskRow,
     facts: &Facts,
     root: &std::path::Path,
 ) -> Vec<String> {
+    collect_mounted(db, task, facts, &bare(root))
+}
+
+/// One pass of report collection over `task` with `facts`, its worker's
+/// workspace where `mounts` finds it.
+pub(super) fn collect_mounted(
+    db: &Db,
+    task: &TaskRow,
+    facts: &Facts,
+    mounts: &Mounts,
+) -> Vec<String> {
     collect_reports(
         &db.store,
         &work(vec![task.clone()]),
         std::slice::from_ref(facts),
-        root,
+        mounts,
         NOW,
     )
 }

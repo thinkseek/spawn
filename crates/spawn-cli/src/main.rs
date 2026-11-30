@@ -44,6 +44,9 @@
 //!   `cloud_iam`, `local`) across engines without storing plaintext secrets.
 //! - `agent` discovers and inspects global Herdr terminals and executes
 //!   screen-guarded TUI controls (`ls`, `snapshot`, `send`, `keys`, `interrupt`, `wait`).
+//! - `decide` records a decision of the supervisor or the owner; `context`
+//!   shows a coordination record by its digest (the shared context plane,
+//!   `spawn_core::coord`).
 //! - `version` prints `spawn <crate version>`.
 //!
 //! The nouns are as in docs/glossary.md.
@@ -69,6 +72,7 @@ mod commit_now;
 mod config;
 mod config_file;
 mod context;
+mod coord_cli;
 mod core_lines_sample;
 mod cost;
 mod deliver;
@@ -147,6 +151,8 @@ const MORE_USAGE: &str = concat!(
      spawn mask-hook --values <file>\n       \
      spawn verify <mission>/<objective> --by <name> --how <text> --result pass|fail\n       \
      spawn verify list\n       \
+     spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]\n       \
+     spawn context show <digest> [--cas-dir <dir>]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
      spawn scratch renew <dir> [--lease-hours <h>]\n       \
@@ -358,6 +364,18 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[verify::USAGE],
         run: verify::command,
+    },
+    Command {
+        name: "decide",
+        aliases: &[],
+        usage: &[coord_cli::DECIDE_USAGE],
+        run: coord_cli::decide_command,
+    },
+    Command {
+        name: "context",
+        aliases: &[],
+        usage: &[coord_cli::CONTEXT_USAGE],
+        run: coord_cli::context_command,
     },
     Command {
         name: "objective",
@@ -993,7 +1011,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 38, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 40, "the commands: {words:?}");
     }
 
     #[test]

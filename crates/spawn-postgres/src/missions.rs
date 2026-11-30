@@ -93,7 +93,8 @@ const RESTART_REASON_BYTES: usize = 2000;
 /// spent attempts, as its `task.cancelled` record keeps them
 /// (`reissued_attempts`), for the escalation if the re-issue is spent too.
 /// A task on a graded preset names it with its `engine_label` and
-/// `model_label` (`preset_engine`, `preset_model_label`).
+/// `model_label` (`preset_engine`, `preset_model_label`); a contracted task
+/// its latest contract (`contract`, a [`crate::HeldContract`]).
 pub(crate) const DELIVERY_TASKS: &str = r"
 select coalesce(jsonb_agg(row_to_json(t) order by t.id), '[]'::jsonb)
 from (
@@ -131,6 +132,19 @@ from (
                and e.kind -> 'detail' -> 'record' ->> 'id' = k.reissue_of::text
              order by e.session_seq desc limit 1)
          end as reissued_attempts,
+         -- The task's latest contract (`coord_contracts`) and the bundle its
+         -- session held before it: a contracted task is given a stub prompt
+         -- naming it, and its handoff is sealed against it.
+         (select jsonb_build_object(
+                   'revision', c.revision, 'digest', c.digest, 'contract', c.contract,
+                   'prior_bundle',
+                   (select p.contract -> 'context' ->> 'bundle'
+                      from coord_contracts p join mission_tasks pk on pk.id = p.task
+                     where pk.session_id = k.session_id
+                       and (p.task < c.task or (p.task = c.task and p.revision < c.revision))
+                     order by p.task desc, p.revision desc limit 1))
+            from coord_contracts c where c.task = k.id
+           order by c.revision desc limit 1) as contract,
          m.text as mission_text,
          m.gate is not null as gated,
          m.state as mission_state,
@@ -607,7 +621,19 @@ select jsonb_build_object(
   'reports', coalesce((select jsonb_agg(jsonb_build_object(
                  'id', k.id, 'mission_id', k.mission_id, 'kind', k.kind,
                  'session_id', k.session_id, 'revisions', k.revisions,
-                 'report', left(k.report, 600)) order by k.id)
+                 'report', left(k.report, 600),
+                 -- The sealed handoff the latest report summarizes, if any:
+                 -- its digest and outcome, which the digest item cites.
+                 'handoff', (select jsonb_build_object('digest', l.r ->> 'handoff_digest',
+                                                       'outcome', l.r -> 'handoff' -> 'outcome')
+                               from (select e.kind -> 'detail' -> 'record' as r
+                                       from spawn_events e
+                                      where e.session_id = 'session_control'
+                                        and e.event_name = 'control.recorded'
+                                        and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reported'
+                                        and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                                      order by e.session_seq desc limit 1) l
+                              where l.r ? 'handoff_digest')) order by k.id)
                from mission_tasks k join mission_missions m on m.id = k.mission_id
               where k.state = 'reported'
                 and not (m.gate is not null and m.accept = 'gate')), '[]'::jsonb),
@@ -1226,7 +1252,9 @@ select jsonb_build_object(
 /// base and candidate are read through the commit map (objective 173): the
 /// commits they are now, after a history rewrite (null for a dropped one),
 /// through `spawn_commit_now_rows` joined LATERAL, which PostgreSQL inlines
-/// (objective 190: no function call per row on this polled read).
+/// (objective 190: no function call per row on this polled read). Each task
+/// names `unsealed`: it has a contract and its report was not sealed under
+/// the latest one (`mission_tasks.report_contract`), so no gate judges it.
 pub(crate) const GATED: &str = r"
 select coalesce(jsonb_agg(row_to_json(x) order by x.id), '[]'::jsonb)
 from (
@@ -1265,7 +1293,8 @@ from (
                'gate_load_sensitive_pushed',
                coalesce(kl.now, k.gate_load_sensitive_pushed),
                'gate_load_sensitive_scenarios', k.gate_load_sensitive_scenarios,
-               'gate_parked_pushed', coalesce(kp.now, k.gate_parked_pushed))
+               'gate_parked_pushed', coalesce(kp.now, k.gate_parked_pushed),
+               'unsealed', kq.digest is not null and kq.digest is distinct from k.report_contract)
                order by k.id) as tasks
         from mission_tasks k
         left join mission_residents r on r.agent_id = k.agent_id
@@ -1273,6 +1302,8 @@ from (
         cross join lateral spawn_commit_now_rows(k.candidate) kc
         cross join lateral spawn_commit_now_rows(k.gate_load_sensitive_pushed) kl
         cross join lateral spawn_commit_now_rows(k.gate_parked_pushed) kp
+        left join lateral (select c.digest from coord_contracts c where c.task = k.id
+                            order by c.revision desc limit 1) kq on true
        where k.mission_id = m.id
          and k.state not in ('cancelled', 'landed')
          and spawn_task_may_continue(k.state, m.state, true, r.state)) t on true
@@ -2544,19 +2575,11 @@ impl PostgresStore {
         again: bool,
         pin: bool,
     ) -> Result<i64, StoreError> {
-        let row = self.query_one(
-            "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &mission,
-                &kind,
-                &worker,
-                &masked(brief),
-                &model,
-                &again,
-                &pin,
-            ],
-        )?;
-        Ok(row.get(0))
+        self.task_assign_as(&crate::Assignment {
+            again,
+            pin,
+            ..crate::Assignment::new(mission, kind, worker, brief, model)
+        })
     }
 
     /// As [`Self::task_assign_with`], specifying a direct engine (`claude`, `agy`)
@@ -2574,21 +2597,13 @@ impl PostgresStore {
         engine: Option<&str>,
         model_label: Option<&str>,
     ) -> Result<i64, StoreError> {
-        let row = self.query_one(
-            "select spawn_task_assign($1, $2, $3, $4, $5, $6, $7, 2, null, null, $8, $9)",
-            &[
-                &mission,
-                &kind,
-                &worker,
-                &masked(brief),
-                &model,
-                &again,
-                &pin,
-                &engine,
-                &model_label,
-            ],
-        )?;
-        Ok(row.get(0))
+        self.task_assign_as(&crate::Assignment {
+            again,
+            pin,
+            engine,
+            model_label,
+            ..crate::Assignment::new(mission, kind, worker, brief, model)
+        })
     }
 
     /// Move `task`, queued and unstarted, to the idle resident `to` of its

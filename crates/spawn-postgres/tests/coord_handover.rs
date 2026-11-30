@@ -21,7 +21,7 @@ mod common;
 use common::coord::{contract, lease, refusal};
 use common::{admin, store};
 
-const SOURCE: &str = "spawn";
+const SOURCE: &str = "/tmp/spawn-coord-repo";
 
 fn mission(store: &PostgresStore, text: &str) -> i64 {
     store

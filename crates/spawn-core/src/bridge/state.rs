@@ -45,6 +45,10 @@ pub struct Bridge {
     /// it a pass copies nothing. `None`: none is configured, copies are the
     /// transcript's bytes, as before 175.
     pub(super) archive_mask: Option<Arc<dyn crate::port::ArchiveMask>>,
+    /// Run in every workspace a start or a resume mounted, before its
+    /// engine is launched, and in a running execution's before an input is
+    /// typed ([`Bridge::with_start_workspace_hook`]). `None`: nothing is.
+    pub(super) start_hook: Option<Arc<dyn crate::port::StartWorkspaceHook>>,
     /// Ended executions whose transcripts the archive may lack, per agent
     /// and native session: copied again on every pass until the copy is
     /// made. Rebuilt after a restart from the progress records
