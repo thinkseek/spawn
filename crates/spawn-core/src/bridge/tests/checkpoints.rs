@@ -428,11 +428,12 @@ fn a_lost_database_under_a_running_sessions_waiting_record_ends_the_pass() {
         vec![waiting_checkpoint(&agent, &session, "waits-one")],
     );
     // A refusal holds up only its session: the flush and the session's own
-    // retry warn, and the pass goes on.
+    // retry warn, the pass goes on, and nothing of the session is read.
     log.fail_next([
         StoreError::Backend("refused".into()),
         StoreError::Backend("refused".into()),
     ]);
+    let held_up = world.terminal.captures();
     let refused = world.bridge.poll().expect("a refusal is no lost database");
     let warned = refused
         .warnings
@@ -441,6 +442,11 @@ fn a_lost_database_under_a_running_sessions_waiting_record_ends_the_pass() {
         .count();
     assert_eq!(warned, 2, "{:?}", refused.warnings);
     assert_eq!(waiting(&world.bridge, &session), 1);
+    assert_eq!(
+        world.terminal.captures(),
+        held_up,
+        "the session whose record the log refuses is not advanced"
+    );
     // The flush meets a refusal, then the session's own retry meets the
     // database gone: the pass ends there.
     let before = world.terminal.captures();
@@ -503,4 +509,35 @@ fn a_lost_database_under_a_waiting_record_ends_an_end_attempt() {
     );
     assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
     assert_eq!(waiting(&world.bridge, &session), 1);
+}
+
+#[test]
+fn a_pass_that_loses_the_database_leaves_the_watch_news_for_the_next() {
+    let mut world = super::rig::World::new();
+    let log = restart_over_failing_commits(&mut world);
+    world.engine_writes(&super::rig::call_line("before", 18));
+    world.bridge.poll().expect("a pass before the fault");
+    let before = world.engine_events().len();
+    assert!(before > 0, "the watch works before the outage");
+    let session = resumable_session(1);
+    world.bridge.unrecorded_commits_lock().insert(
+        session.clone(),
+        vec![waiting_checkpoint(
+            &resumable_agent(1),
+            &session,
+            "waits-watch",
+        )],
+    );
+    // The engine writes, the watch says so, and the pass that drains the
+    // watch loses the database at its first append.
+    world.engine_writes(&super::rig::call_line("during", 19));
+    log.fail_next([StoreError::Unreachable("cut".into())]);
+    let lost = world.bridge.poll();
+    assert!(matches!(lost, Err(StoreError::Unreachable(_))), "{lost:?}");
+    // The database is back and the watch says nothing more: the line is
+    // read all the same.
+    world.bridge.poll().expect("the pass after the reconnect");
+    assert!(recorded(&world.store, "waits-watch"));
+    let after = world.engine_events().len();
+    assert!(after > before, "model events {before} -> {after}");
 }

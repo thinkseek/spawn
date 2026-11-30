@@ -68,10 +68,6 @@ pub struct Bridge {
     /// shortcut: a restarted Bridge, which has none, fails them when it
     /// claims them next (the log says which wait and how the execution ended).
     pub(super) held: HashMap<CommandId, Claimed>,
-    /// The watch keys whose files changed since the last pass, drained at
-    /// the start of a pass: what an execution whose files are quiet is left
-    /// alone for.
-    pub(super) touched: HashSet<String>,
     /// Backstop captures taken this pass ([`BACKSTOPS_PER_PASS`](super::config::BACKSTOPS_PER_PASS)).
     pub(super) backstops: std::sync::atomic::AtomicUsize,
     /// Whether each live terminal hosts its runner, asked once this pass

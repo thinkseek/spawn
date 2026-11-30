@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use super::config::ENGINE_CHECK_RECORD_MS;
+use super::files::watch_key;
 use super::report::TickReport;
 use super::state::{Bridge, Handled};
 use crate::command::{Claimed, Outcome};
@@ -149,15 +150,7 @@ impl Bridge {
         self.validate_config()?;
         let mut report = TickReport::default();
         self.reap_cancelled_mounts();
-        // What changed in the engines' files since the last pass: a
-        // transcript or an exit status is read when it is here, not on every
-        // pass ([`Self::follow_output`]).
-        self.touched = self
-            .config
-            .watch
-            .as_ref()
-            .map(|watch| watch.drain().into_iter().collect())
-            .unwrap_or_default();
+        self.mark_changed_files();
         // One call for the fleet's liveness, its end detection included: a
         // terminal killed from outside ends its execution as lost on the
         // next pass, as before, without a tmux call per agent. Scope `runners`
@@ -171,6 +164,29 @@ impl Bridge {
         self.record_engine_check(runners.as_ref(), &mut report)?;
         report.notes.append(&mut self.stray_notes);
         Ok(report)
+    }
+
+    /// What changed in the engines' files since the last pass: a transcript
+    /// or an exit status is read when it is here, not on every pass
+    /// ([`Self::follow_output`]). The mark goes on the execution the Bridge
+    /// holds, and only a read takes it off: a pass that ends before the read
+    /// (the database lost) leaves it there, and the next pass reads the file
+    /// although the watch says nothing more.
+    fn mark_changed_files(&mut self) {
+        let Some(watch) = self.config.watch.as_ref() else {
+            return;
+        };
+        let changed: HashSet<String> = watch.drain().into_iter().collect();
+        if changed.is_empty() {
+            return;
+        }
+        for view in self.sessions.values_mut() {
+            if let Some(active) = view.active.as_mut()
+                && changed.contains(&watch_key(&active.execution_id))
+            {
+                active.follow.watch.dirty = true;
+            }
+        }
     }
 
     /// The executions of this shard whose engines run now, by `runners` (the
