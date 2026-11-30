@@ -204,10 +204,15 @@ fn normalize_brief(text: &str) -> String {
 /// another already `Delivered` task in the same mission, return that earlier
 /// in-flight task so delivery is held rather than dispatched blindly (#63).
 /// Explicit reassignments (`reassign_of`), reissues (`reissue_of`), and
-/// revisions (`Revise`) are never held here.
+/// revisions (`Revise`) are never held here, nor is a contracted task: its
+/// leases are its dedup (`spawn_task_contract` refuses an exclusive
+/// overlap with another open task, 23P01), and two contracts with one
+/// brief and disjoint leases are parallel work, not a duplicate. A
+/// brief-only task keeps the brief equality.
 pub(crate) fn duplicate_in_flight<'a>(work: &'a Work, task: &TaskRow) -> Option<&'a TaskRow> {
     if task.state != TaskState::Assigned
         || task.is_revision()
+        || task.contract.is_some()
         || !matches!(task.predecessor(), Ok(None))
     {
         return None;

@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
 
-use super::{Mission, Task, git, inputs, record, source_head, stop_worker};
+use super::{Mission, Task, git, inputs, record, record_id, source_head, stop_worker};
 use crate::sources;
 
 /// The main of `source` now, when it is no longer `main` (the base a gate
@@ -485,16 +485,28 @@ pub(super) fn land(
             candidate,
         ]);
     }
-    record(
+    let event = record_id(
         store,
         &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
     )?;
     println!("integrate: task {} landed {candidate} on {source}", task.id);
+    drift_after(store, source, task, (base, candidate), event);
     // Provenance (PV3a), only now that the push moved main and the landing
     // is recorded: it never fails or delays a landing. What goes wrong is
     // logged, and `spawn prov index` records the same rows later.
     crate::provenance::record_land_logged(store, mirror, source, task.id, candidate);
     Ok(Landing::Landed)
+}
+
+/// What the landing of `task` (main `from` -> `to`, recorded as `event`)
+/// means for the other open contracted tasks on `source` ([`crate::drift`]),
+/// judged while the caller still holds the landing hold, so the `to` a
+/// drift names is the recorded landing's. It never fails or delays the
+/// landing: what goes wrong is said.
+fn drift_after(store: &PostgresStore, source: &str, task: &Task, moved: (&str, &str), event: i64) {
+    for line in crate::drift::main_moved(store, source, moved, event, Some(task.id)) {
+        println!("integrate: {line}");
+    }
 }
 
 /// Why a stale landing's candidate is none: the history rewrite dropped it
@@ -582,10 +594,11 @@ fn land_held(
              hold {hold}",
             task.id
         );
-        record(
+        let event = record_id(
             store,
             &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
         )?;
+        drift_after(store, source, task, (base, candidate), event);
         return Ok(Landing::Landed);
     }
     if store

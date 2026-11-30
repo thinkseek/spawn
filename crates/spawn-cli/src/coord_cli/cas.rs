@@ -24,6 +24,15 @@ fn pin_name(task: i64) -> String {
     format!("task-{task}")
 }
 
+/// The pin name of the replay checkpoint of `stream`
+/// ([`spawn_postgres::ReplayCache`]): `replay-` and 16 hex digits of the
+/// stream name's digest, never `task-`, so the closed-task sweep leaves it.
+fn replay_pin(stream: &str) -> String {
+    let digest = Sha256::of(stream.as_bytes()).to_string();
+    let hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    format!("replay-{}", &hex[..16])
+}
+
 /// The D6 store, read and written in its `context` namespace only.
 pub(crate) struct ContextCas {
     store: Store,
@@ -193,5 +202,31 @@ impl ContextCas {
             .join("pins")
             .join(PIN_OWNER)
             .join(pin_name(task))
+    }
+}
+
+/// The episode replay's checkpoint, kept in the `context` namespace and
+/// pinned by its stream's name: a cache, so whatever goes wrong reading it
+/// (no pin, an evicted or damaged object) reads as none, and the replay
+/// folds the whole stream. A new checkpoint replaces the pin, and the one
+/// before may then be evicted.
+impl spawn_postgres::ReplayCache for ContextCas {
+    fn load(&self, stream: &str) -> Option<Vec<u8>> {
+        let path = self
+            .store
+            .root()
+            .join("pins")
+            .join(PIN_OWNER)
+            .join(replay_pin(stream));
+        let text = std::fs::read_to_string(path).ok()?;
+        let digest: Sha256 = text.lines().next()?.parse().ok()?;
+        self.get(&digest).ok().flatten()
+    }
+
+    fn save(&self, stream: &str, bytes: &[u8]) -> Result<(), String> {
+        let digest = self.put_bytes(bytes)?;
+        self.store
+            .pin(PIN_OWNER, &replay_pin(stream), &[digest_of(&digest)])
+            .map_err(|error| format!("pin the replay checkpoint: {error}"))
     }
 }

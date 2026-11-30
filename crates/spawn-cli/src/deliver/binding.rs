@@ -98,7 +98,8 @@ pub(crate) fn revival_header(task: i64, held: &HeldContract) -> String {
 }
 
 /// `action`, a revival the liveness loop starts in `session`, opened with
-/// [`revival_header`] when the session holds one contracted task; as it is
+/// [`revival_header`] when the session holds one contracted task
+/// ([`opened`]: never over a text that already claims a binding); as it is
 /// otherwise (no contracted task, or several, which its start refuses).
 ///
 /// # Errors
@@ -107,7 +108,7 @@ pub(crate) fn revival_header(task: i64, held: &HeldContract) -> String {
 pub(crate) fn under_held_contract(
     store: &PostgresStore,
     session: &str,
-    mut action: CommandAction,
+    action: CommandAction,
 ) -> Result<CommandAction, String> {
     if !matches!(
         action,
@@ -127,10 +128,23 @@ pub(crate) fn under_held_contract(
     else {
         return Ok(action);
     };
-    let header = revival_header(*task, &held);
+    Ok(opened(action, &revival_header(*task, &held)))
+}
+
+/// `action`, a start or a resume, opened with `header` (a revival header,
+/// whose first line is a binding), unless its text already claims a binding
+/// ([`claimed_binding`]): a contracted task's stub, or a text opened before
+/// (a liveness-loop restart revived again). Never two bindings, so a
+/// stub's start stays within its bound however often it is revived; the
+/// start hook holds the binding it has to the contract held now.
+pub(crate) fn opened(mut action: CommandAction, header: &str) -> CommandAction {
     match &mut action {
-        CommandAction::Start { prompt, .. } => *prompt = format!("{header}\n\n{prompt}"),
-        CommandAction::Resume { prompt, .. } => {
+        CommandAction::Start { prompt, .. } if claimed_binding(prompt).is_none() => {
+            *prompt = format!("{header}\n\n{prompt}");
+        }
+        CommandAction::Resume { prompt, .. }
+            if prompt.as_deref().and_then(claimed_binding).is_none() =>
+        {
             let rest = prompt
                 .take()
                 .map_or_else(String::new, |text| format!("\n\n{text}"));
@@ -138,5 +152,5 @@ pub(crate) fn under_held_contract(
         }
         _ => {}
     }
-    Ok(action)
+    action
 }

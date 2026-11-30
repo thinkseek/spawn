@@ -289,3 +289,75 @@ fn a_merge_or_fork_note_appended_to_a_contracted_order_stays_within_the_bound() 
     };
     assert!(bounded(prompt), "{prompt}");
 }
+
+/// PR-2's follow-up: a contracted worker revived by the recovery or the
+/// liveness loop, again and again, keeps one binding within the stub's
+/// bound. The new session's note (the interruption, however long) goes
+/// inside the stub, and the revival header never opens a text that
+/// already claims a binding; a resume, which has none, is opened once.
+#[test]
+fn a_revived_stub_keeps_one_binding_within_its_bound_across_restarts() {
+    use super::super::binding::{opened, revival_header};
+    use super::super::prompts::task_prompt_with;
+
+    let mut row = task(612, TaskState::Delivered, "resident");
+    row.charter = Some("Keep the registry tidy. ".repeat(400));
+    row.contract = Some(held(612, Some(Sha256::of(b"the bundle before"))));
+    let held = row.contract.clone().expect("held");
+    let interruption = format!(
+        "\n\nYour previous native session could not go on: lost ({}). This is a new native \
+         session in the same Spawn session, workspace and branch.",
+        "exit_code 137, ".repeat(100)
+    );
+    let start_text = task_prompt_with(&row, &[&interruption]);
+    assert!(start_text.len() <= STUB_CAP, "{} bytes", start_text.len());
+    assert!(claimed_binding(&start_text).is_some());
+    let header = revival_header(612, &held);
+    let start = CommandAction::Start {
+        engine: "claude".to_string(),
+        prompt: start_text.clone(),
+        parent_session_id: None,
+        from: None,
+        model: None,
+        charter: None,
+        model_label: None,
+    };
+    let mut revived = start;
+    for _ in 0..3 {
+        revived = opened(revived, &header);
+    }
+    let CommandAction::Start { prompt, .. } = &revived else {
+        panic!("a start");
+    };
+    assert_eq!(prompt, &start_text, "the stub is never opened again");
+    assert_eq!(
+        prompt.matches(") has a contract, revision ").count(),
+        1,
+        "one binding: {prompt}"
+    );
+    let resume = CommandAction::Resume {
+        prompt: Some("Spawn restarted your engine (execution exec_1 ended: lost).".to_string()),
+        model: None,
+    };
+    let once = opened(resume, &header);
+    assert_eq!(opened(once.clone(), &header), once, "opened once");
+    let CommandAction::Resume {
+        prompt: Some(prompt),
+        ..
+    } = &once
+    else {
+        panic!("a resume");
+    };
+    assert!(prompt.len() <= STUB_CAP, "{} bytes", prompt.len());
+    assert_eq!(
+        claimed_binding(prompt),
+        Some(binding(612, held.contract.mission, &held).as_str())
+    );
+    // A brief-only task keeps its prompt, the note after it.
+    let mut plain = task(613, TaskState::Delivered, "ephemeral");
+    plain.contract = None;
+    assert_eq!(
+        task_prompt_with(&plain, &[&interruption]),
+        format!("{}{interruption}", task_prompt(&plain))
+    );
+}

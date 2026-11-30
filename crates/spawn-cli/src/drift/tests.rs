@@ -1,0 +1,297 @@
+#![cfg(test)]
+
+//! Drift over real D6 trees: what a move of main asks of a task, from the
+//! task's touched paths (a Merkle diff from its effective base) and the
+//! write-free merge probe, classified by `coord::classify`:
+//!
+//! - a disjoint landing asks nothing (no record);
+//! - an overlapping landing that merges cleanly (another hunk of the
+//!   registry) asks a rebase;
+//! - an overlapping landing that conflicts (the same line) asks a replan,
+//!   naming the conflict;
+//! - a landing that changes only a file a fact cites asks a refresh;
+//!
+//! and the probe writes nothing into the store; and a holder a pending
+//! replan already asks about is not drifted again by the same sibling's
+//! next checkpoint.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use spawn_cas::{Digest, TreeEntryKind, TreeMutation, empty_tree_digest};
+use spawn_core::coord::{
+    DriftAction, DriftCause, FileLockLease, LeaseMode, LeasePath, NonEmpty, Replan, RepoPath,
+    Sha256, classify,
+};
+use spawn_core::id::CommitId;
+use spawn_host::CasMerkleStore;
+use spawn_postgres::PendingDrift;
+
+use super::sibling::{replans_asked, to_record};
+use super::{Measured, may_conflict};
+use crate::deliver::D6Tree;
+
+/// A scratch directory of its own, removed when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("spawn-drift-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a scratch directory");
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn file(cas: &CasMerkleStore, path: &str, text: &str) -> TreeMutation {
+    let (digest, size) = cas.put_bytes_blob(text.as_bytes()).expect("a blob");
+    TreeMutation::Upsert {
+        path: path
+            .split('/')
+            .map(|name| name.as_bytes().to_vec())
+            .collect(),
+        kind: TreeEntryKind::File,
+        id: digest.as_bytes(),
+        size,
+    }
+}
+
+fn tree(cas: &CasMerkleStore, from: &Digest, changes: &[TreeMutation]) -> Digest {
+    cas.apply_mutations(from, changes).expect("a tree")
+}
+
+fn paths(list: &[&str]) -> BTreeSet<RepoPath> {
+    list.iter()
+        .map(|path| RepoPath::new(*path).expect("a path"))
+        .collect()
+}
+
+fn lease(path: &str, mode: LeaseMode) -> FileLockLease {
+    FileLockLease {
+        path: LeasePath::File(RepoPath::new(path).expect("a path")),
+        mode,
+    }
+}
+
+/// Every file under `dir`, counted: what a write would add to.
+fn files(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() { files(&path) } else { 1 }
+            })
+            .sum()
+    })
+}
+
+const REGISTRY: &str = "docs/feature-map/registry.json";
+
+/// The registry's lines `a` to `j`, one changed: `line` set to `text`.
+fn registry(edits: &[(usize, &str)]) -> String {
+    let mut lines: Vec<String> = ('a'..='j').map(|c| format!("  \"{c}\": {{}},")).collect();
+    for (line, text) in edits {
+        lines[*line] = (*text).to_string();
+    }
+    format!("{{\n{}\n}}\n", lines.join("\n"))
+}
+
+/// A base, a task head (its own edits) and a main (the landing), with what
+/// the move asks of the task holding `leases`, whose facts cite `cited`.
+struct Case {
+    scratch: Scratch,
+    cas: CasMerkleStore,
+    base: Digest,
+}
+
+impl Case {
+    fn new(name: &str) -> Self {
+        let scratch = Scratch::new(name);
+        let cas = CasMerkleStore::open(scratch.0.join("cas")).expect("a store");
+        let base = tree(
+            &cas,
+            &empty_tree_digest(),
+            &[
+                file(&cas, REGISTRY, &registry(&[])),
+                file(&cas, "src/task.rs", "task 1\n"),
+                file(&cas, "src/other.rs", "other 1\n"),
+                file(&cas, "docs/cited.md", "cited 1\n"),
+            ],
+        );
+        Self { scratch, cas, base }
+    }
+
+    fn ask(
+        &self,
+        head: &[TreeMutation],
+        main: &[TreeMutation],
+        leases: &[FileLockLease],
+        cited: &BTreeMap<Sha256, RepoPath>,
+    ) -> Option<DriftAction> {
+        let head = tree(&self.cas, &self.base, head);
+        let main = tree(&self.cas, &self.base, main);
+        let base_tree = D6Tree::of_root(&self.cas, self.base.clone());
+        let main_tree = D6Tree::of_root(&self.cas, main);
+        let delta = base_tree.touched(&main_tree).expect("the move's paths");
+        let measured = Measured {
+            base: D6Tree::of_root(&self.cas, self.base.clone()),
+            head: D6Tree::of_root(&self.cas, head),
+        };
+        let touched = measured.touched().expect("the task's paths");
+        let before = files(&self.scratch.0);
+        let conflicts = if may_conflict(&delta, &touched) {
+            measured
+                .conflicts(&self.cas, &main_tree)
+                .expect("the probe")
+        } else {
+            BTreeSet::new()
+        };
+        assert_eq!(files(&self.scratch.0), before, "the probe writes nothing");
+        let leases: BTreeSet<FileLockLease> = leases.iter().cloned().collect();
+        classify(&delta, &leases, &touched, cited, &conflicts)
+    }
+}
+
+#[test]
+fn a_disjoint_landing_asks_nothing() {
+    let case = Case::new("disjoint");
+    let head = [file(&case.cas, "src/task.rs", "task 2\n")];
+    let main = [file(&case.cas, "src/other.rs", "other 2\n")];
+    let leases = [lease("src/task.rs", LeaseMode::Exclusive)];
+    assert_eq!(case.ask(&head, &main, &leases, &BTreeMap::new()), None);
+}
+
+#[test]
+fn an_overlapping_landing_that_merges_cleanly_asks_a_rebase() {
+    let case = Case::new("clean");
+    let head = [
+        file(&case.cas, "src/task.rs", "task 2\n"),
+        file(
+            &case.cas,
+            REGISTRY,
+            &registry(&[(8, "  \"i\": {\"task\": 1},")]),
+        ),
+    ];
+    let main = [file(
+        &case.cas,
+        REGISTRY,
+        &registry(&[(1, "  \"b\": {\"main\": 1},")]),
+    )];
+    let leases = [
+        lease("src/task.rs", LeaseMode::Exclusive),
+        lease(REGISTRY, LeaseMode::Shared),
+    ];
+    assert_eq!(
+        case.ask(&head, &main, &leases, &BTreeMap::new()),
+        Some(DriftAction::Rebase {
+            paths: spawn_core::coord::NonEmpty::new(paths(&[REGISTRY])).expect("paths"),
+        })
+    );
+}
+
+#[test]
+fn a_conflicting_landing_asks_a_replan_naming_the_conflict() {
+    let case = Case::new("conflict");
+    let head = [file(
+        &case.cas,
+        REGISTRY,
+        &registry(&[(4, "  \"e\": {\"task\": 1},")]),
+    )];
+    let main = [file(
+        &case.cas,
+        REGISTRY,
+        &registry(&[(4, "  \"e\": {\"main\": 1},")]),
+    )];
+    let leases = [lease(REGISTRY, LeaseMode::Shared)];
+    let Some(DriftAction::Replan(replan)) = case.ask(&head, &main, &leases, &BTreeMap::new())
+    else {
+        panic!("a replan");
+    };
+    assert_eq!(**replan.conflicts(), paths(&[REGISTRY]));
+}
+
+#[test]
+fn a_landing_under_an_exclusive_lease_asks_a_replan_even_when_clean() {
+    let case = Case::new("exclusive");
+    let main = [file(&case.cas, "src/task.rs", "task from main\n")];
+    let leases = [lease("src/task.rs", LeaseMode::Exclusive)];
+    let Some(DriftAction::Replan(replan)) = case.ask(&[], &main, &leases, &BTreeMap::new()) else {
+        panic!("a replan");
+    };
+    assert_eq!(**replan.conflicts(), paths(&["src/task.rs"]));
+}
+
+#[test]
+fn a_landing_that_changes_only_a_cited_file_asks_a_refresh() {
+    let case = Case::new("cited");
+    let fact = Sha256::of(b"a fact read from docs/cited.md");
+    let cited: BTreeMap<Sha256, RepoPath> =
+        [(fact, RepoPath::new("docs/cited.md").expect("a path"))]
+            .into_iter()
+            .collect();
+    let head = [file(&case.cas, "src/task.rs", "task 2\n")];
+    let main = [file(&case.cas, "docs/cited.md", "cited 2\n")];
+    let leases = [lease("src/task.rs", LeaseMode::Exclusive)];
+    assert_eq!(
+        case.ask(&head, &main, &leases, &cited),
+        Some(DriftAction::RefreshFacts {
+            stale: spawn_core::coord::NonEmpty::new([fact].into_iter().collect()).expect("a fact"),
+        })
+    );
+}
+
+/// The drift a sibling's checkpoint `event` writes for `holder`.
+fn sibling_drift(holder: i64, sibling: i64, event: i64, action: DriftAction) -> PendingDrift {
+    PendingDrift {
+        task: holder,
+        mission: 1,
+        agent_id: format!("agent_worker_{holder}"),
+        session_id: format!("session_worker_{holder}"),
+        event: event + 1,
+        cause: DriftCause::SiblingTouched {
+            task: sibling,
+            commit: CommitId::new("s".repeat(40)).expect("a commit"),
+            event,
+        },
+        action,
+        merged: false,
+    }
+}
+
+fn exclusive_replan() -> DriftAction {
+    let touched = NonEmpty::new(paths(&["web/public/sw.js"])).expect("paths");
+    DriftAction::Replan(Replan::new(touched.clone(), touched).expect("a replan"))
+}
+
+#[test]
+fn a_second_checkpoint_of_the_same_sibling_does_not_drift_the_holder_again() {
+    let (holder, sibling, other) = (7, 8, 9);
+    let replan = exclusive_replan();
+    // The first checkpoint: nothing pending, the replan is recorded.
+    let mut asked = replans_asked(&[]);
+    assert!(to_record(&mut asked, holder, sibling, &replan));
+    // The next pass reads it pending; the sibling's next checkpoint
+    // touches the same exclusive lease and records nothing.
+    let pending = [sibling_drift(holder, sibling, 100, replan.clone())];
+    let mut asked = replans_asked(&pending);
+    assert!(!to_record(&mut asked, holder, sibling, &replan));
+    assert!(
+        !to_record(&mut asked, holder, sibling, &replan),
+        "nor a third"
+    );
+    // Another sibling's touch is its own question.
+    assert!(to_record(&mut asked, holder, other, &replan));
+    // A pending rebase from that sibling asks nothing of the supervisor.
+    let rebase = DriftAction::Rebase {
+        paths: NonEmpty::new(paths(&["web/public/sw.js"])).expect("paths"),
+    };
+    let asked = replans_asked(&[sibling_drift(holder, sibling, 100, rebase)]);
+    assert!(asked.is_empty());
+}

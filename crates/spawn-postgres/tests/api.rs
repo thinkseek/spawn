@@ -2944,7 +2944,8 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     native("exec_1", "exec_1:native", "native-1");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": first, "given": "aa", "inputs": []})
+        serde_json::json!({"start": first, "given": "aa", "inputs": [], "compacted": null,
+                           "contexts": []})
     );
 
     // A digest (no charter tag), a person's input with a charter-like
@@ -3009,15 +3010,45 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     assert_eq!(inputs[1]["succeeded"], true);
     assert!(inputs[1]["finished_at_ms"].is_i64());
 
+    // The engine compacts the native session; the dispatcher types the
+    // coordinator view in, tagged `context <digest>`.
+    supervisor.event(
+        "exec_2",
+        "c1:compacted",
+        EventKind::SessionCompacted {
+            trigger: Some("auto".to_string()),
+            pre_tokens: Some(150_000),
+        },
+    );
+    let compacted = charter()["compacted"].as_i64().expect("the compaction");
+    let viewed = supervisor.send(
+        "spawn-dispatch",
+        &format!("dispatch-context-after-{compacted}"),
+        CommandAction::Input {
+            text: "Spawn dispatcher: your session's context was compacted.".to_string(),
+            tags: vec!["context sha256:00".to_string()],
+        },
+        Some(Outcome::Succeeded),
+    );
+    let read = charter();
+    assert_eq!(read["contexts"][0]["id"], viewed, "{read}");
+    assert_eq!(read["contexts"][0]["hash"], "sha256:00");
+    assert_eq!(
+        read["inputs"].as_array().map(Vec::len),
+        Some(2),
+        "not a charter input"
+    );
+
     // A handoff: a new native session, given `bb` by its start; the inputs
-    // typed into the one before are not its own.
+    // typed into the one before are not its own, nor its compactions.
     supervisor.ended("exec_2");
     let handoff = start("supervisor-start-handoff", Some("bb"));
     supervisor.started("exec_3", handoff);
     native("exec_3", "exec_3:native", "native-3");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": handoff, "given": "bb", "inputs": []})
+        serde_json::json!({"start": handoff, "given": "bb", "inputs": [], "compacted": null,
+                           "contexts": []})
     );
 
     // A start that recorded no charter (a person's, or one from before).
@@ -3027,7 +3058,8 @@ fn dispatch_facts_name_the_charter_the_supervisors_native_session_holds() {
     native("exec_4", "exec_4:native", "native-4");
     assert_eq!(
         charter(),
-        serde_json::json!({"start": plain, "given": null, "inputs": []})
+        serde_json::json!({"start": plain, "given": null, "inputs": [], "compacted": null,
+                           "contexts": []})
     );
 }
 
