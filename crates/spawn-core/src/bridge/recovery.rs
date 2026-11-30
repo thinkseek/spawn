@@ -58,6 +58,16 @@ impl Bridge {
         Ok(())
     }
 
+    /// This worker's name was taken again on a new database session, as a
+    /// restart takes it (the queue's store reconnected after an outage:
+    /// spawn-postgres `PostgresStore::reconnect`). Its registration starts
+    /// with no engine check, and the engine check this Bridge recorded last
+    /// came from the old session, so its next pass records one afresh, as
+    /// the first pass after a restart does. What it folded of the log stays.
+    pub fn name_retaken(&mut self) {
+        self.engine_check_recorded = None;
+    }
+
     /// A start that mounted its workspace and died before its execution was
     /// recorded (or before the mount's release was) left a mount no
     /// execution owns. After a restart, an unfinished command keeps its mount
