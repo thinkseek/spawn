@@ -4,7 +4,6 @@ import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
   visibleAgentsForRole,
-  type AgentDiscoveryState,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
 import { statusSince, statusWords, type StatusTone } from "../../agentStatus.ts";
@@ -33,7 +32,6 @@ export interface AgentDiscoverySidebarProps {
   terminalsRead: ReadState;
   /** This host's terminals no listed agent owns, as filtered. */
   visibleAgents: readonly DiscoveredTerminal[];
-  discovery: AgentDiscoveryState;
   selectedAddress: string | null;
   includeAll: boolean;
   isReadOnly: boolean;
@@ -173,25 +171,17 @@ function RosterAgentRow({
         <div className="flex min-w-0 items-center gap-1.5">
           <Bot size={13} aria-hidden="true" className="shrink-0 text-muted-foreground" />
           <span className="truncate font-mono text-label font-semibold text-foreground">{agent.agent_id}</span>
-          <Badge
-            tone={STATUS_TONE[words.tone]}
-            dot
-            className="ml-auto shrink-0"
-            title={words.detail ?? undefined}
-          >
+          <Badge tone={STATUS_TONE[words.tone]} dot className="ml-auto shrink-0" title={agent.session_id}>
             {words.label}
           </Badge>
         </div>
-        <div className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
-          <span className="min-w-0 flex-1 truncate font-mono">{agent.session_id}</span>
-          {since !== null && (
-            <span className="tnum shrink-0 text-micro text-faint-foreground">{relativeTime(since, locale)}</span>
+        <div className="line-clamp-2 text-caption text-muted-foreground">{words.reason}</div>
+        <div className="flex min-w-0 items-center gap-1.5 text-micro">
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{words.action}</span>
+          {terminal !== null && (
+            <span className="shrink-0 truncate font-mono text-faint-foreground">{terminal.address}</span>
           )}
-        </div>
-        <div className="truncate text-micro text-faint-foreground">
-          {terminal !== null
-            ? tr(locale, `终端 ${terminal.address}`, `Terminal ${terminal.address}`)
-            : tr(locale, "这台主机上没有它的终端 · 打开详情", "No terminal of it on this host · open its details")}
+          {since !== null && <span className="tnum shrink-0 text-faint-foreground">{relativeTime(since, locale)}</span>}
         </div>
       </button>
     </li>
@@ -210,7 +200,6 @@ export function AgentDiscoverySidebar({
   roster,
   terminalsRead,
   visibleAgents,
-  discovery,
   selectedAddress,
   includeAll,
   isReadOnly,
@@ -296,17 +285,9 @@ export function AgentDiscoverySidebar({
         <h2 className="px-1 pb-1 text-micro font-semibold tracking-wide text-faint-foreground uppercase">
           {tr(locale, "这台主机的终端", "This host's terminals")}
         </h2>
-        {discovery.kind === "loading" && rawAgents.length === 0 ? (
+        {terminalsRead.kind === "reading" && rawAgents.length === 0 ? (
           <div className="grid h-40 place-items-center text-caption text-faint-foreground">
             {tr(locale, "正在发现终端…", "Discovering terminals…")}
-          </div>
-        ) : discovery.kind === "unauthorized" ? (
-          <div className="rounded-control bg-fail-tint p-3 text-caption text-destructive">
-            {discovery.message}
-          </div>
-        ) : discovery.kind === "forbidden" ? (
-          <div className="rounded-control bg-fail-tint p-3 text-caption text-destructive">
-            {discovery.message}
           </div>
         ) : (
           <>
@@ -314,11 +295,7 @@ export function AgentDiscoverySidebar({
             {rawAgents.length === 0 && terminalsRead.kind !== "read" ? null : visibleAgents.length === 0 &&
               rawAgents.length === 0 ? (
               <p className="px-1 text-caption text-faint-foreground">
-                {tr(
-                  locale,
-                  "这台主机上没有终端：智能体在工厂主机上运行。上面的状态来自工厂主机写进数据库的记录；它们的屏幕和输入只在工厂主机上可用。",
-                  "This host has no terminals: the agents run on the factory host. The statuses above come from the records the factory host writes to the database; their screens and input are only available there.",
-                )}
+                {tr(locale, "这台主机上没有终端", "No terminals on this host")}
               </p>
             ) : visibleAgents.length === 0 ? (
               <EmptyState

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { agentRoster, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
+import { agentRoster, noTerminalPicked, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
 import { reduceDiscovery, classifyAgentHttpError, type AgentDiscoveryState } from "../src/agentRuntime.ts";
 import type { DiscoveredTerminal } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
@@ -200,4 +200,36 @@ test("a failed terminal discovery is a failure with its reason and age, never an
   assert.equal(failed.kind, "failed");
   assert.ok(failed.kind === "failed" && failed.lastReadAtMs === T, "its age carries over consecutive failures");
   assert.ok(failed.kind === "failed" && !failed.why.includes("connection refused"), "never the server's text");
+});
+
+test("a failed read again of the same list keeps when it was last read", () => {
+  // PR #353 review round 2: a retry's start erased the last read time.
+  let discovery: AgentDiscoveryState = { kind: "loading", includeAll: false };
+  discovery = reduceDiscovery(discovery, { type: "fetch_succeeded", includeAll: false, agents: [], nowMs: T });
+  const fail = () =>
+    reduceDiscovery(discovery, {
+      type: "fetch_failed",
+      includeAll: false,
+      error: classifyAgentHttpError(503, "down", "read"),
+    });
+  discovery = fail();
+  discovery = reduceDiscovery(discovery, { type: "fetch_started", includeAll: false });
+  assert.deepEqual(terminalsReadState(discovery, "en"), {
+    kind: "failed",
+    why: "This host's terminal service is not answering",
+    lastReadAtMs: T,
+  }, "the retry under way keeps the failure and its age");
+  discovery = fail();
+  assert.equal(terminalsReadState(discovery, "en").kind === "failed" && (terminalsReadState(discovery, "en") as { lastReadAtMs: number | null }).lastReadAtMs, T);
+  // Another list (含已退出) is read afresh.
+  assert.deepEqual(reduceDiscovery(discovery, { type: "fetch_started", includeAll: true }), { kind: "loading", includeAll: true });
+});
+
+test("the terminal pane says what the terminal list says", () => {
+  assert.equal(noTerminalPicked({ kind: "reading" }, false, "en").title, "Pick a terminal");
+  assert.equal(noTerminalPicked({ kind: "read" }, true, "en").title, "Pick a terminal");
+  assert.equal(noTerminalPicked({ kind: "read" }, false, "en").title, "No terminals on this host");
+  const failed = noTerminalPicked({ kind: "failed", why: "x", lastReadAtMs: null }, false, "en");
+  assert.equal(failed.title, "This host's terminals are unknown");
+  assert.match(failed.hint, /Open an agent on the left for its details/);
 });

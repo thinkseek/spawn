@@ -91,7 +91,7 @@ import {
   postGlobalAgentQueueReorder,
   postGlobalAgentQueueRequeue,
 } from "../../agentRuntimeApi";
-import { agentRoster, terminalsReadState, type FleetRead } from "../../agentRoster.ts";
+import { agentRoster, noTerminalPicked, terminalsReadState, type FleetRead } from "../../agentRoster.ts";
 import { relativeTime } from "../../format";
 import type { SessionRole } from "../../token.ts";
 import { pageHidden } from "../../validated";
@@ -521,7 +521,7 @@ export function AgentsConsoleView({
   );
   const terminalsRead = terminalsReadState(discovery, locale);
   // Only a discovery that answered may say this host has no terminals.
-  const noTerminalsHere = terminalsRead.kind === "read" && rawAgents.length === 0;
+  const unpicked = noTerminalPicked(terminalsRead, rawAgents.length > 0, locale);
 
   const visibleAgents = useMemo(() => {
     return roster.terminals.filter((agent) => {
@@ -1867,7 +1867,6 @@ export function AgentsConsoleView({
             <h1 className="truncate text-body font-semibold text-foreground">
               Agents
             </h1>
-            <Badge tone="neutral" count={(roster.agents?.length ?? 0) + visibleAgents.length} />
             {isReadOnly && (
               <Badge
                 tone="info"
@@ -1932,7 +1931,6 @@ export function AgentsConsoleView({
           roster={roster}
           terminalsRead={terminalsRead}
           visibleAgents={visibleAgents}
-          discovery={discovery}
           selectedAddress={selectedAddress}
           includeAll={includeAll}
           isReadOnly={isReadOnly}
@@ -1969,24 +1967,8 @@ export function AgentsConsoleView({
             <div className="grid min-h-60 flex-1 place-items-center">
               <EmptyState
                 icon={<SquareTerminal size={20} />}
-                title={
-                  noTerminalsHere
-                    ? tr(locale, "这台主机上没有终端", "No terminals on this host")
-                    : tr(locale, "选择一个终端", "Pick a terminal")
-                }
-                hint={
-                  noTerminalsHere
-                    ? tr(
-                        locale,
-                        "左侧的智能体和状态来自工厂主机写进数据库的记录；点一个打开它的详情。屏幕和输入只在工厂主机上可用。",
-                        "The agents and statuses on the left come from the records the factory host writes to the database; open one for its details. Screens and input are only available on the factory host.",
-                      )
-                    : tr(
-                        locale,
-                        "从左侧列表选择终端，查看实时屏幕并向它发送指令。",
-                        "Pick a terminal on the left to watch its screen and send it messages.",
-                      )
-                }
+                title={unpicked.title}
+                hint={unpicked.hint}
               />
             </div>
           ) : scopedSnapshotState.kind === "forbidden_external" ? (

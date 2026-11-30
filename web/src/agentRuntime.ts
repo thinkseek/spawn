@@ -2622,13 +2622,13 @@ export type AgentDiscoveryState =
       agents: DiscoveredTerminal[];
       refreshedAtMs: number;
     }
-  | { kind: "unauthorized"; includeAll: boolean; message: string }
-  | { kind: "forbidden"; includeAll: boolean; message: string }
+  | { kind: "unauthorized"; includeAll: boolean }
+  | { kind: "forbidden"; includeAll: boolean }
   | {
       kind: "error";
       includeAll: boolean;
-      message: string;
-      /** The failure's kind: what the page words it by, never `message`. */
+      /** The failure's kind: what the page words it by, never the server's
+       * text. */
       cause: AgentHttpError["kind"];
       previous: DiscoveredTerminal[] | null;
       /** When `previous` was read; null when nothing was. */
@@ -2659,7 +2659,9 @@ export function reduceDiscovery(
     state.kind === "ready" ? state.refreshedAtMs : state.kind === "error" ? state.lastReadAtMs : null;
   switch (event.type) {
     case "fetch_started":
-      if (state.kind === "ready" && state.includeAll === event.includeAll) {
+      // A read again of the same list keeps what is known of it: its last
+      // answer, or its failure and when it was last read.
+      if (state.includeAll === event.includeAll) {
         return state;
       }
       return { kind: "loading", includeAll: event.includeAll };
@@ -2672,26 +2674,17 @@ export function reduceDiscovery(
       };
     case "fetch_failed":
       if (event.error.kind === "unauthorized") {
-        return {
-          kind: "unauthorized",
-          includeAll: event.includeAll,
-          message: event.error.message,
-        };
+        return { kind: "unauthorized", includeAll: event.includeAll };
       }
       if (
         event.error.kind === "forbidden_origin" ||
         event.error.kind === "forbidden_readonly"
       ) {
-        return {
-          kind: "forbidden",
-          includeAll: event.includeAll,
-          message: event.error.message,
-        };
+        return { kind: "forbidden", includeAll: event.includeAll };
       }
       return {
         kind: "error",
         includeAll: event.includeAll,
-        message: event.error.message,
         cause: event.error.kind,
         previous,
         lastReadAtMs,
