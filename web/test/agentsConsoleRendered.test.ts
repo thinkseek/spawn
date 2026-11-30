@@ -18,6 +18,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { TuiAction, TuiSnapshot } from "../src/agentRuntime.ts";
+import type { AgentStatus } from "../src/agentStatus.ts";
+import type { FleetAgent } from "../src/fleet.ts";
 
 // ---------------------------------------------------------------------------
 // A DOM small enough to read, and just large enough for react-dom to render
@@ -890,8 +892,19 @@ interface MountedConsole {
   unmount(): Promise<void>;
 }
 
+/** What the page hands the console besides its terminal host: the log's
+ * agents (`/api/fleet`), and where an agent with no terminal here opens. */
+interface ConsoleContext {
+  fleet?: readonly FleetAgent[] | null;
+  onOpenAgent?: (sessionId: string) => void;
+}
+
 /** Render the console for `address` and wait for its first screen. */
-async function mountConsole(host: TerminalHost, address: string): Promise<MountedConsole> {
+async function mountConsole(
+  host: TerminalHost,
+  address: string | null,
+  context: ConsoleContext = {},
+): Promise<MountedConsole> {
   Object.defineProperty(globalThis, "fetch", { value: host.fetch, configurable: true, writable: true });
   const container = document.body.appendChild(document.createElement("div"));
   const root = createRoot(container as unknown as Element);
@@ -924,6 +937,7 @@ async function mountConsole(host: TerminalHost, address: string): Promise<Mounte
           role: { kind: "operator" },
           selectedAddress: selected,
           onSelectAddress: setSelected,
+          ...context,
         });
   }
 
@@ -2378,5 +2392,96 @@ test("a queue item's editor closes on the text it saved, and stays open on one t
   assert.equal(editors().length, 1, "the editor stays open");
   assert.equal(view.field(EDITOR).value, "edited again, and more");
   assert.deepEqual(said(view, "status"), ["已保存队列项 #1关闭"], "the save itself is reported");
+  await view.unmount();
+});
+
+// ---------------------------------------------------------------------------
+// The list on a control plane with no terminals of its own
+// ---------------------------------------------------------------------------
+
+/** One agent of `/api/fleet` with the status the server derived. */
+function fleetAgent(session: string, status: AgentStatus): FleetAgent {
+  return {
+    label: null,
+    task_title: null,
+    mission_name: null,
+    session_id: session,
+    agent_id: session.replace(/^session_/, "agent_"),
+    role: session === "session_supervisor" ? "supervisor" : "worker",
+    role_rank: session === "session_supervisor" ? 0 : 1,
+    engine: "claude",
+    live: status.kind !== "ended",
+    execution_id: `exec_${session.length}`,
+    started_at_ms: Date.now() - 3_600_000,
+    ended_at_ms: status.kind === "ended" ? status.at_ms : null,
+    // The judge's opinion, which the page of 2026-11-30 showed as
+    // "等待输入": the list never reads it.
+    state: "WAITING",
+    state_since_ms: null,
+    attention: true,
+    judged_at_ms: null,
+    task: null,
+    judgement: null,
+    status,
+    delivered_task: null,
+    activity: {
+      current_tool: null,
+      current_tool_summary: null,
+      jobs: [],
+      last_event_name: null,
+      last_event_at_ms: null,
+      turn_open: null,
+      turn_at_ms: null,
+      event_count: null,
+      tool_calls: null,
+      executions: null,
+    },
+  };
+}
+
+test("a control plane with no terminals of its own lists every agent of the log, the exited ones under 含已退出", async () => {
+  const ago = (ms: number) => Date.now() - ms;
+  const fleet = [
+    fleetAgent("session_supervisor", { kind: "idle", since_ms: ago(98 * 60_000) }),
+    fleetAgent("session_resident_flake", { kind: "idle", since_ms: ago(95 * 60_000) }),
+    fleetAgent("session_resident_rsi", { kind: "unreachable", since_ms: ago(3_600_000) }),
+    fleetAgent("session_worker_tests_599", { kind: "working", since_ms: ago(60_000) }),
+    fleetAgent("session_worker_docs_590", { kind: "ended", at_ms: ago(86_400_000), end: { how: "stopped" } }),
+    fleetAgent("session_worker_old_12", { kind: "ended", at_ms: null, end: { how: "never_started" } }),
+  ];
+  // GCP's `/api/agents`: no terminal on this host, with or without `?all=true`.
+  const host = terminalHost([]);
+  const opened: string[] = [];
+  const view = await mountConsole(host, null, { fleet, onOpenAgent: (session) => opened.push(session) });
+  const rows = () =>
+    view.container
+      .find("the agents list", (element) => element.nodeName === "SECTION" && element.getAttribute("aria-label") === "智能体")
+      .findAll((element) => element.nodeName === "BUTTON" && element.parentNode?.nodeName === "LI");
+  const listed = () => rows().map((row) => /^agent_[a-z0-9_]+/.exec(row.textContent)?.[0]);
+
+  assert.deepEqual(listed(), [
+    "agent_supervisor",
+    "agent_resident_flake",
+    "agent_resident_rsi",
+    "agent_worker_tests_599",
+  ]);
+  // Each in the server's words, none of them "waiting" on the judge's word.
+  const words = rows().map((row) => row.textContent);
+  assert.match(words[0], /空闲/);
+  assert.match(words[2], /失联/);
+  assert.match(words[3], /工作中/);
+  assert.ok(words.every((text) => !/等待/.test(text)), words.join(" | "));
+  assert.match(view.container.textContent, /另有 2 个已退出的智能体/);
+  assert.match(view.container.textContent, /这台主机上没有终端/);
+
+  await view.click(view.button("含已退出"));
+  assert.deepEqual(listed(), fleet.map((agent) => agent.agent_id));
+  assert.match(rows()[4].textContent, /已停止/);
+  assert.match(rows()[5].textContent, /未启动/);
+  assert.doesNotMatch(view.container.textContent, /另有 \d+ 个已退出的智能体/);
+
+  // An agent with no terminal here opens its Fleet page.
+  await view.click(rows()[0]);
+  assert.deepEqual(opened, ["session_supervisor"]);
   await view.unmount();
 });
