@@ -111,7 +111,10 @@ fn the_schema_applies_twice_and_only_the_owner_records() {
         )
         .expect("triggers")
         .get(0);
-    assert_eq!(triggers, 6, "one row and one truncate trigger per table");
+    assert_eq!(
+        triggers, 9,
+        "one row, one truncate and one loop-fence trigger per table"
+    );
 
     // The refold rebuilds the folds from the log; provenance is not one.
     client

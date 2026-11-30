@@ -1812,11 +1812,14 @@ cat >"$scratch/fakebin/systemctl" <<'EOF'
 echo "$*" >>"$SYSTEMCTL_LOG"
 [ -z "${SYSTEMCTL_TIMES-}" ] || echo "$(date +%s.%N) $*" >>"$SYSTEMCTL_TIMES"
 # FAKE_STOP_DRAINS: the unit's stop is a drain (SPAWN_INTEGRATE_TERM=drain):
-# it holds the caller unless the main process was killed before it.
+# it holds the caller unless the main process was killed before it, and a
+# stop that drained says so in $SYSTEMCTL_LOG.drained.
 case "$*" in "--user stop spawn-integrate")
   [ -z "${FAKE_STOP_DRAINS-}" ] ||
-    grep -qx -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$SYSTEMCTL_LOG" ||
+    grep -qx -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$SYSTEMCTL_LOG" || {
+    echo "$*" >>"$SYSTEMCTL_LOG.drained"
     sleep 600
+  }
   ;;
 esac
 # FAKE_INTEGRATOR_INACTIVE: the integrator unit is not running.
@@ -2534,7 +2537,7 @@ installed capable
 # the main it replaced, so this deploy stops once the pending one is complete.
 git --git-dir="$missions" update-ref refs/heads/main "$head"
 printf '%s %s\n' "$base" "$head" >"$live/deploy.pending"
-start=$(date +%s)
+rm -f "$SYSTEMCTL_LOG.drained"
 deploy FAKE_STOP_DRAINS=1
 check "refused after completing it (status $status)" [ "$status" -ne 0 ]
 check "says the verdict is over the old main" grep -q "the verdict judged against $base, the missions main is $head" "$out"
@@ -2544,7 +2547,7 @@ check "held landings before that stop" \
   bash -c 'grep -A99 "held landings on" "$1" | grep -q "stopping the integrator without a drain"' _ "$out"
 check "killed the integrator's main process before its stop, so the unit's drain never ran" \
   bash -c 'grep -x -A99 -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$1" | grep -qx -- "--user stop spawn-integrate"' _ "$SYSTEMCTL_LOG"
-check "a stop that would drain did not hold it ($(($(date +%s) - start)) s in all)" [ $(($(date +%s) - start)) -lt 300 ]
+check "a stop that would drain never drained" [ ! -s "$SYSTEMCTL_LOG.drained" ]
 check "released the deploy's hold" [ -z "$(missions_hold)" ]
 check "completed the pending deploy" grep -q "completed the pending deploy: main $base -> $head" "$out"
 check "deploy.pending is gone" [ ! -e "$live/deploy.pending" ]
@@ -2553,7 +2556,7 @@ check "the integrator was stopped, then started" \
 
 echo "-- landings are held before the drain, and the stop after it never drains again"
 installed capable
-start=$(date +%s)
+rm -f "$SYSTEMCTL_LOG.drained"
 deploy FAKE_GATE_SECS=1 FAKE_STOP_DRAINS=1
 check "succeeded (status $status)" [ "$status" -eq 0 ]
 check "held landings before the drain" \
@@ -2561,7 +2564,7 @@ check "held landings before the drain" \
 check "said so" grep -q "held landings on $missions until the deploy ends" "$out"
 check "killed the integrator's main process before its stop" \
   bash -c 'grep -x -A99 -- "--user kill --kill-whom=main --signal=SIGKILL spawn-integrate" "$1" | grep -qx -- "--user stop spawn-integrate"' _ "$SYSTEMCTL_LOG"
-check "the drain's bound was the whole wait, not the unit's stop ($(($(date +%s) - start)) s in all)" [ $(($(date +%s) - start)) -lt 300 ]
+check "the drain's bound was the whole wait: the unit's stop never drained again" [ ! -s "$SYSTEMCTL_LOG.drained" ]
 check "main moved to HEAD" [ "$(main)" = "$head" ]
 check "released the deploy's hold" [ -z "$(missions_hold)" ]
 

@@ -1865,7 +1865,6 @@ mod tests {
             .map(|_| {
                 pace.after(&dark, interval, &mut recovery)
                     .expect("an outage never ends the loop")
-                    .wait
             })
             .collect();
         assert_eq!(
