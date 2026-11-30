@@ -2628,7 +2628,11 @@ export type AgentDiscoveryState =
       kind: "error";
       includeAll: boolean;
       message: string;
+      /** The failure's kind: what the page words it by, never `message`. */
+      cause: AgentHttpError["kind"];
       previous: DiscoveredTerminal[] | null;
+      /** When `previous` was read; null when nothing was. */
+      lastReadAtMs: number | null;
     };
 
 export type DiscoveryEvent =
@@ -2651,6 +2655,8 @@ export function reduceDiscovery(
       : state.kind === "error"
         ? state.previous
         : null;
+  const lastReadAtMs =
+    state.kind === "ready" ? state.refreshedAtMs : state.kind === "error" ? state.lastReadAtMs : null;
   switch (event.type) {
     case "fetch_started":
       if (state.kind === "ready" && state.includeAll === event.includeAll) {
@@ -2686,7 +2692,9 @@ export function reduceDiscovery(
         kind: "error",
         includeAll: event.includeAll,
         message: event.error.message,
+        cause: event.error.kind,
         previous,
+        lastReadAtMs,
       };
   }
 }

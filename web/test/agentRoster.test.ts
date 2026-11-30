@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { agentRoster } from "../src/agentRoster.ts";
+import { agentRoster, terminalsReadState, type FleetRead } from "../src/agentRoster.ts";
+import { reduceDiscovery, classifyAgentHttpError, type AgentDiscoveryState } from "../src/agentRuntime.ts";
 import type { DiscoveredTerminal } from "../src/agentRuntime.ts";
 import type { AgentStatus } from "../src/agentStatus.ts";
 import type { FleetAgent } from "../src/fleet.ts";
@@ -79,10 +80,13 @@ const FLEET = [
   agent("session_worker_old_12", { kind: "ended", at_ms: null, end: { how: "never_started" } }),
 ];
 
+/** The fleet poll answered with `agents`. */
+const read = (agents: readonly FleetAgent[] | null): FleetRead => ({ agents, error: null, checkedAt: agents && T });
+
 const sessions = (roster: ReturnType<typeof agentRoster>) => (roster.agents ?? []).map((entry) => entry.agent.session_id);
 
 test("a control plane with no terminals of its own lists every agent, the exited ones on request", () => {
-  const live = agentRoster(FLEET, [], false);
+  const live = agentRoster(read(FLEET), [], false, "en");
   assert.deepEqual(sessions(live), [
     "session_supervisor",
     "session_resident_flake",
@@ -93,7 +97,7 @@ test("a control plane with no terminals of its own lists every agent, the exited
   assert.ok(live.agents?.every((entry) => entry.terminal === null));
   assert.deepEqual(live.terminals, []);
 
-  const all = agentRoster(FLEET, [], true);
+  const all = agentRoster(read(FLEET), [], true, "en");
   assert.deepEqual(sessions(all), FLEET.map((entry) => entry.session_id));
   assert.equal(all.exitedHidden, 0);
   // Each keeps the status the server derived, and nothing else stands in.
@@ -105,7 +109,7 @@ test("a control plane with no terminals of its own lists every agent, the exited
 
 test("the fleet unread yet lists no agent, and this host's terminals all stay listed", () => {
   const terminals = [terminal("spawn:t1", "session_supervisor"), terminal("other:t2", null)];
-  const roster = agentRoster(null, terminals, false);
+  const roster = agentRoster(read(null), terminals, false, "en");
   assert.equal(roster.agents, null);
   assert.equal(roster.exitedHidden, 0);
   assert.deepEqual(roster.terminals, terminals);
@@ -120,24 +124,80 @@ test("an agent carries this host's terminal of its session, the live one first; 
   const orphan = terminal("spawn:t5", "session_worker_docs_590");
   const terminals = [old, current, external, orphan];
 
-  const live = agentRoster(FLEET, terminals, false);
+  const live = agentRoster(read(FLEET), terminals, false, "en");
   assert.equal(live.agents?.[0].terminal, current);
   assert.ok(live.agents?.slice(1).every((entry) => entry.terminal === null));
-  assert.deepEqual(live.terminals, [external, orphan]);
+  // Only the terminal a row opens leaves the terminal list: the session's
+  // earlier one stays there, openable.
+  assert.deepEqual(live.terminals, [old, external, orphan]);
 
-  const all = agentRoster(FLEET, terminals, true);
+  const all = agentRoster(read(FLEET), terminals, true, "en");
   const docs = all.agents?.find((entry) => entry.agent.session_id === "session_worker_docs_590");
   assert.equal(docs?.terminal, orphan, "its status says ended, its terminal says live: both are shown");
-  assert.deepEqual(all.terminals, [external]);
+  assert.deepEqual(all.terminals, [old, external]);
 });
 
 test("the filter narrows agents by session or agent id, and counts the exited ones it hides", () => {
-  assert.deepEqual(sessions(agentRoster(FLEET, [], false, "RESIDENT")), [
+  assert.deepEqual(sessions(agentRoster(read(FLEET), [], false, "en", "RESIDENT")), [
     "session_resident_flake",
     "session_resident_rsi",
   ]);
-  const workers = agentRoster(FLEET, [], false, "agent_worker");
+  const workers = agentRoster(read(FLEET), [], false, "en", "agent_worker");
   assert.deepEqual(sessions(workers), ["session_worker_tests_599"]);
   assert.equal(workers.exitedHidden, 2);
-  assert.deepEqual(sessions(agentRoster(FLEET, [], true, "docs")), ["session_worker_docs_590"]);
+  assert.deepEqual(sessions(agentRoster(read(FLEET), [], true, "en", "docs")), ["session_worker_docs_590"]);
+});
+
+test("with Include exited, a session's earlier terminals stay listed beside the one its row opens", () => {
+  // PR #353 review: an exited terminal and its live successor of one
+  // session; the roster linked the live one and dropped both addresses.
+  const earlier = terminal("spawn:t1", "session_worker_docs_590", false);
+  const successor = terminal("spawn:t9", "session_worker_docs_590");
+  const all = agentRoster(read(FLEET), [earlier, successor], true, "en");
+  const docs = all.agents?.find((entry) => entry.agent.session_id === "session_worker_docs_590");
+  assert.equal(docs?.terminal, successor);
+  assert.deepEqual(all.terminals, [earlier]);
+});
+
+test("a failed fleet read says why and how old the list is, never that it is still reading", () => {
+  // Never read: the failure, no list.
+  const never = agentRoster({ agents: null, error: "HTTP 500: relation spawn_x does not exist", checkedAt: null }, [], false, "en");
+  assert.equal(never.agents, null);
+  assert.deepEqual(never.agentsRead, { kind: "failed", why: "Could not read the agents from the server", lastReadAtMs: null });
+  // Read once, then failed: the last list stays, marked with its time.
+  const stale = agentRoster({ agents: FLEET, error: "HTTP 502", checkedAt: T - 60_000 }, [], false, "en");
+  assert.equal(stale.agents?.length, 4);
+  assert.deepEqual(stale.agentsRead, { kind: "failed", why: "Could not read the agents from the server", lastReadAtMs: T - 60_000 });
+  assert.deepEqual(agentRoster(read(null), [], false, "en").agentsRead, { kind: "reading" });
+  assert.deepEqual(agentRoster(read(FLEET), [], false, "en").agentsRead, { kind: "read" });
+});
+
+test("a failed terminal discovery is a failure with its reason and age, never an empty host", () => {
+  // PR #353 review: a discovery 503 read as "No terminals on this host".
+  let discovery: AgentDiscoveryState = { kind: "loading", includeAll: false };
+  const fail = (status: number | null) =>
+    reduceDiscovery(discovery, {
+      type: "fetch_failed",
+      includeAll: false,
+      error: classifyAgentHttpError(status, "herdr-core: connection refused", "read"),
+    });
+  discovery = fail(503);
+  assert.deepEqual(terminalsReadState(discovery, "en"), {
+    kind: "failed",
+    why: "This host's terminal service is not answering",
+    lastReadAtMs: null,
+  });
+  discovery = reduceDiscovery(discovery, { type: "fetch_succeeded", includeAll: false, agents: [], nowMs: T });
+  assert.deepEqual(terminalsReadState(discovery, "en"), { kind: "read" }, "only now may it say empty");
+  discovery = fail(null);
+  assert.deepEqual(terminalsReadState(discovery, "en"), {
+    kind: "failed",
+    why: "Cannot reach the server to list this host's terminals",
+    lastReadAtMs: T,
+  });
+  discovery = fail(500);
+  const failed = terminalsReadState(discovery, "zh");
+  assert.equal(failed.kind, "failed");
+  assert.ok(failed.kind === "failed" && failed.lastReadAtMs === T, "its age carries over consecutive failures");
+  assert.ok(failed.kind === "failed" && !failed.why.includes("connection refused"), "never the server's text");
 });
