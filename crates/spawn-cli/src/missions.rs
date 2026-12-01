@@ -6370,6 +6370,7 @@ mod database_tests {
             f.task_id,
             &f.base_pub.git_oid.to_hex(),
             &f.task_pub.git_oid.to_hex(),
+            &f.project,
         );
         f.execute_land(super::LandMode::FfOnly, false)
             .expect("live d6 ff-only task land succeeds");
@@ -6865,6 +6866,7 @@ mod database_tests {
         task_id: i64,
         base_oid: &str,
         candidate_oid: &str,
+        project: &str,
     ) {
         store.task_delivered(task_id, 1).expect("delivered");
         assert!(store.task_reported(task_id, "done").expect("reported"));
@@ -6876,6 +6878,7 @@ mod database_tests {
                 "verdict": "accepted",
                 "base": base_oid,
                 "candidate": candidate_oid,
+                "project": project,
             }))
             .expect("accepted verdict");
     }
@@ -7108,6 +7111,7 @@ mod database_tests {
             adv_task,
             &m1.git_oid.to_hex(),
             &m2_cand.git_oid.to_hex(),
+            &project,
         );
         h.land(adv_task, super::LandMode::FfOnly)
             .expect("advance main to m2");
@@ -7162,6 +7166,7 @@ mod database_tests {
             div_task,
             &m2_cand.git_oid.to_hex(),
             &gated_squash.git_oid.to_hex(),
+            &project,
         );
         h.land(div_task, super::LandMode::Squash)
             .expect("live d6 squash land succeeds");
@@ -7204,7 +7209,13 @@ mod database_tests {
             1_700_000_300_000,
             "border v2",
         );
-        record_task_gate_acceptance(&h.store, task_id, &bare_main_v1, &cand.git_oid.to_hex());
+        record_task_gate_acceptance(
+            &h.store,
+            task_id,
+            &bare_main_v1,
+            &cand.git_oid.to_hex(),
+            &project,
+        );
 
         let ctx = super::load_task_repo(&h.store, task_id, Some(&h.root_str)).expect("load ctx");
         let resolved = super::resolve_task_refs(&h.store, &ctx).expect("resolve refs");
