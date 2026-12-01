@@ -144,15 +144,37 @@ fn claude_sandbox_views_the_fleet_owned_claude_directory() {
     );
 }
 
+/// A relay address whose `/healthz` says it serves CCR, answering every
+/// request so for the rest of the test run.
+fn ccr_ready_relay() -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                      {\"ok\":true,\"ccr_ready\":true}",
+                );
+            });
+        }
+    });
+    url
+}
+
 /// A `ccr` start (Claude Code on Seed Serving) on `store`, with its pane
-/// ready, and a config that enables ccr through a relay that listens.
-fn ccr_start(
-    store: &Arc<MemoryStore>,
-) -> (crate::id::CommandId, BridgeConfig, std::net::TcpListener) {
+/// ready, and a config that enables ccr through a relay that serves CCR.
+fn ccr_start(store: &Arc<MemoryStore>) -> (crate::id::CommandId, BridgeConfig) {
     use crate::command::{CommandAction, Submission};
     use crate::id::{AgentId, ExecutionId, IdempotencyKey, Principal, SessionId, TerminalName};
     use crate::port::CommandQueue;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let id = store
         .submit(
             &Principal::new("tester").expect("principal"),
@@ -180,7 +202,7 @@ fn ccr_start(
     config.claude_projects = "/home/tester/.claude/projects".to_string();
     config.claude_sandbox = true;
     config.model_relay = Some(crate::bridge::ModelRelay {
-        url: format!("http://{}", listener.local_addr().expect("address")),
+        url: ccr_ready_relay(),
         ..crate::bridge::ModelRelay::default()
     });
     config.engines = vec![(
@@ -193,7 +215,7 @@ fn ccr_start(
             isolate_brain: false,
         },
     )];
-    (id, config, listener)
+    (id, config)
 }
 
 /// `SPAWN_CLAUDE_SANDBOX=1` covers `ccr`, which is Claude Code: its launch
@@ -203,7 +225,7 @@ fn ccr_start(
 fn claude_sandbox_wraps_a_ccr_launch_as_claude_codes() {
     let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
     let store = Arc::new(MemoryStore::new("shop", clock.clone()));
-    let (id, mut config, _listener) = ccr_start(&store);
+    let (id, mut config) = ccr_start(&store);
     let view = Arc::new(FakeView::default());
     config.engine_view = EngineViewPolicy::Required(Ok(view.clone()));
     let mut bridge = Bridge::new(
@@ -244,7 +266,7 @@ fn claude_sandbox_refuses_a_ccr_start_without_a_view() {
     ] {
         let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
         let store = Arc::new(MemoryStore::new("shop", clock.clone()));
-        let (id, mut config, _listener) = ccr_start(&store);
+        let (id, mut config) = ccr_start(&store);
         config.engine_view = policy;
         let mut bridge = Bridge::new(
             store.clone(),

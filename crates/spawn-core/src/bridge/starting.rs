@@ -361,15 +361,24 @@ impl Bridge {
 impl Bridge {
     /// Why a `ccr` start on `label` through `relay` (the reachable one) is
     /// not made: its label is no Seed Serving label (any other would reach
-    /// another provider through the relay), or there is no relay (Seed
+    /// another provider through the relay), there is no relay (Seed
     /// Serving's labels would go to Claude Code's own gateway, which does
-    /// not serve them).
+    /// not serve them), or the relay serves no CCR route
+    /// ([`ModelRelay::ccr_ready`], the capability probe's check too).
     fn ccr_refusal(&self, label: Option<&str>, relay: Option<&ModelRelay>) -> Option<String> {
         if let Some(named) = label.filter(|named| !crate::driver::is_ccr_model_label(named)) {
             return Some(ccr_label_refused(named));
         }
-        if relay.is_some() {
-            return None;
+        if let Some(relay) = relay {
+            return relay.ccr_ready().err().map(|why| {
+                format!(
+                    "engine {} runs only through the model relay's CCR route, and the relay at \
+                     {} is not ready: {why}",
+                    crate::driver::CCR_ID,
+                    LaunchSummary::relay_origin(&relay.url)
+                        .unwrap_or_else(|| "(address withheld)".to_string())
+                )
+            });
         }
         let state = self.config.model_relay.as_ref().map_or_else(
             || "not configured".to_string(),

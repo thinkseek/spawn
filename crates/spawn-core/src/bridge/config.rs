@@ -83,6 +83,103 @@ impl ModelRelay {
             std::net::TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok()
         })
     }
+
+    /// Whether the relay serves Seed Serving's models (the `ccr` engine)
+    /// now: its `GET /healthz` answers `200` with `"ok": true` and
+    /// `"ccr_ready": true` (a CCR URL and a usable key on it,
+    /// `scripts/model-relay.py`), within [`CCR_HEALTH_LIMIT`]. The one
+    /// check the capability probe, the startup preflight and the Bridge's
+    /// `ccr` start all make. Why not names no address, path, credential or
+    /// body. Plain `http://` only, as the relay listens on loopback; the
+    /// request goes to the URL's host and port.
+    pub fn ccr_ready(&self) -> Result<(), String> {
+        use std::io::{Read as _, Write as _};
+        let rest = self
+            .url
+            .strip_prefix("http://")
+            .ok_or_else(|| "its URL is not http://".to_string())?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let authority = authority.rsplit('@').next().unwrap_or_default();
+        let deadline = std::time::Instant::now() + CCR_HEALTH_LIMIT;
+        let candidates = std::net::ToSocketAddrs::to_socket_addrs(authority)
+            .map_err(|error| format!("its address does not resolve ({})", error.kind()))?;
+        let mut stream = None;
+        for candidate in candidates {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(connected) = std::net::TcpStream::connect_timeout(&candidate, left) {
+                stream = Some(connected);
+                break;
+            }
+        }
+        let mut stream = stream.ok_or_else(|| "it refuses connections".to_string())?;
+        let left = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(1));
+        let failed = |error: std::io::Error| format!("its health check failed ({})", error.kind());
+        stream.set_read_timeout(Some(left)).map_err(failed)?;
+        stream.set_write_timeout(Some(left)).map_err(failed)?;
+        let request =
+            format!("GET /healthz HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).map_err(failed)?;
+        let mut answer = Vec::new();
+        stream
+            .take(CCR_HEALTH_MAX_BYTES)
+            .read_to_end(&mut answer)
+            .map_err(|error| format!("its health check did not answer ({})", error.kind()))?;
+        ccr_health_answer(&answer)
+    }
+}
+
+/// The longest a relay's `GET /healthz` may take, connect included
+/// ([`ModelRelay::ccr_ready`]).
+pub const CCR_HEALTH_LIMIT: Duration = Duration::from_secs(3);
+
+/// The most of a relay's `/healthz` answer [`ModelRelay::ccr_ready`] reads.
+const CCR_HEALTH_MAX_BYTES: u64 = 64 * 1024;
+
+/// Why a relay that answers is not ready for `ccr`.
+pub const CCR_NOT_READY: &str = "it serves no CCR route (its /healthz says no \"ccr_ready\": \
+                                 CCR_ANTHROPIC_URL or the CCR key is not set on it)";
+
+/// Whether a relay's `/healthz` `answer` (the HTTP response's bytes) says
+/// it serves CCR: status `200` and a JSON body with `"ok": true` and
+/// `"ccr_ready": true`. The status is named in why not only when it is
+/// three ASCII digits (else "an invalid status"), never the raw text.
+pub fn ccr_health_answer(answer: &[u8]) -> Result<(), String> {
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "its health check answer is not HTTP".to_string())?;
+    let (head, body) = (&answer[..split], &answer[split + 4..]);
+    let status = head
+        .split(|byte| *byte == b'\n')
+        .next()
+        .and_then(|line| {
+            line.split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty())
+                .nth(1)
+        })
+        .unwrap_or_default();
+    if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
+        return Err("its health check answered an invalid status".to_string());
+    }
+    if status != b"200".as_slice() {
+        return Err(format!(
+            "its health check answered HTTP {}",
+            String::from_utf8_lossy(status)
+        ));
+    }
+    let health: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| CCR_NOT_READY.to_string())?;
+    let says = |name: &str| health.get(name).and_then(serde_json::Value::as_bool) == Some(true);
+    if says("ok") && says("ccr_ready") {
+        Ok(())
+    } else {
+        Err(CCR_NOT_READY.to_string())
+    }
 }
 
 /// Bridge settings.

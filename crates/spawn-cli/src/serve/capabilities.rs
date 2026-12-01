@@ -29,7 +29,11 @@
 //! asked for its version as Claude Code is, and is up only while the model
 //! relay it goes through (`SPAWN_MODEL_RELAY`) answers `GET /healthz` with
 //! `200` and `"ccr_ready": true` (its CCR route has a URL and a key): its
-//! labels reach Seed Serving through the relay alone ([`ccr_health_now`]).
+//! labels reach Seed Serving through the relay alone
+//! ([`spawn_core::bridge::ModelRelay::ccr_ready`], the check the startup
+//! preflight and the Bridge's `ccr` start make too). With
+//! `SPAWN_CLAUDE_SANDBOX=1` its probe runs inside Claude Code's view, as
+//! the Bridge starts it, and with no view it is down and never run.
 //! It lists no models, so delivery takes any Seed Serving label for it
 //! ([`spawn_core::driver::is_ccr_model_label`]: `model_api/…`, `ark/…`).
 //!
@@ -205,14 +209,14 @@ impl Drop for Scratch {
 /// program (its standard output, or why not), whether a path exists
 /// (`stat`, never `open`), how a [`Guard::Sandbox`] engine's program
 /// runs (`view`, given the engine's id and home: [`view_with`]), and
-/// whether the model relay serves CCR (`ccr_health`: its `/healthz`
-/// `ccr_ready`, or why it did not answer: [`ccr_health_now`]).
+/// whether the model relay serves CCR (`ccr_health`:
+/// [`spawn_core::bridge::ModelRelay::ccr_ready`]).
 pub(crate) struct Host<'a> {
     pub(crate) lookup: &'a dyn Fn(&str) -> Option<String>,
     pub(crate) run: Run<'a>,
     pub(crate) exists: &'a dyn Fn(&Path) -> bool,
     pub(crate) view: &'a dyn Fn(&str, &EngineHome) -> Boxed,
-    pub(crate) ccr_health: &'a dyn Fn(&spawn_core::bridge::ModelRelay) -> Result<bool, String>,
+    pub(crate) ccr_health: &'a dyn Fn(&spawn_core::bridge::ModelRelay) -> Result<(), String>,
 }
 
 /// What builds the host's filesystem view ([`spawn_core::port::EngineView`])
@@ -392,6 +396,9 @@ fn probe_engine(
     // not at all: with none, it is down and its program never runs.
     let boxed = match configured {
         Some((_, home)) if driver.traits().guard == Guard::Sandbox => (host.view)(id, home),
+        Some((_, home)) if id == CCR_ID && crate::runtime::claude_sandbox_enabled(host.lookup) => {
+            claude_view(host, home)
+        }
         _ => Boxed::Off,
     };
     let prefix: Vec<&str> = match &boxed {
@@ -461,10 +468,31 @@ fn probe_engine(
     }
 }
 
+/// How `ccr` runs when `SPAWN_CLAUDE_SANDBOX=1` puts Claude Code in the
+/// view: as the Bridge starts it, inside Claude Code's view (asked for as
+/// Claude Code's) on Claude Code's directory (`SPAWN_CLAUDE_CONFIG_DIR`'s,
+/// else the one above its `projects`).
+fn claude_view(host: &Host<'_>, home: &EngineHome) -> Boxed {
+    let sessions = Path::new(&home.sessions);
+    let directory = match crate::runtime::claude_config_dir(host.lookup) {
+        Ok(Some(dir)) => dir,
+        _ if sessions.ends_with("projects") => sessions
+            .parent()
+            .map_or_else(|| home.sessions.clone(), |dir| dir.display().to_string()),
+        _ => home.sessions.clone(),
+    };
+    let claude_home = EngineHome {
+        sessions: directory,
+        ..home.clone()
+    };
+    (host.view)(DEFAULT, &claude_home)
+}
+
 /// Why `ccr` cannot start for want of its relay: none configured
-/// (`SPAWN_MODEL_RELAY`), one that does not answer its health check, or one
-/// whose CCR route is not set up (`"ccr_ready": false`). Its address is
-/// named only as an origin, never with a path or credentials.
+/// (`SPAWN_MODEL_RELAY`), or one that is not ready for it
+/// ([`spawn_core::bridge::ModelRelay::ccr_ready`]: no answer, or no CCR
+/// route on it). Its address is named only as an origin, never with a path
+/// or credentials.
 fn ccr_relay_down(host: &Host<'_>) -> Option<String> {
     let Some(relay) = crate::runtime::resolve_model_relay(host.lookup) else {
         return Some(format!(
@@ -472,83 +500,14 @@ fn ccr_relay_down(host: &Host<'_>) -> Option<String> {
              (SPAWN_MODEL_RELAY)"
         ));
     };
-    let origin = spawn_core::event::LaunchSummary::relay_origin(&relay.url)
-        .unwrap_or_else(|| "(address withheld)".to_string());
-    match (host.ccr_health)(&relay) {
-        Ok(true) => None,
-        Ok(false) => Some(format!(
-            "{CCR_ID} runs only through the model relay, and {origin} serves no CCR route \
-             (ccr_ready false: CCR_ANTHROPIC_URL or the CCR key is not set on it)"
-        )),
-        Err(why) => Some(format!(
-            "{CCR_ID} runs only through the model relay, and {origin} does not answer its \
-             health check: {why}"
-        )),
-    }
-}
-
-/// The longest a relay's `GET /healthz` may take, connect included.
-const HEALTH_LIMIT: Duration = Duration::from_secs(3);
-
-/// Whether the model relay `relay` serves CCR models now: its `GET
-/// /healthz` answered `200` with a JSON body whose `ccr_ready` is `true`
-/// (`Ok(false)` for any other body), or why it did not answer (`Err`,
-/// naming no address or body). Plain `http://` only, as the relay listens
-/// on loopback; the request goes to the URL's host and port, whatever path
-/// or credentials it names.
-pub(crate) fn ccr_health_now(relay: &spawn_core::bridge::ModelRelay) -> Result<bool, String> {
-    use std::io::Write as _;
-    let rest = relay
-        .url
-        .strip_prefix("http://")
-        .ok_or_else(|| "the relay's URL is not http://".to_string())?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let authority = authority.rsplit('@').next().unwrap_or_default();
-    let deadline = Instant::now() + HEALTH_LIMIT;
-    let addresses = std::net::ToSocketAddrs::to_socket_addrs(authority)
-        .map_err(|error| format!("its address does not resolve ({})", error.kind()))?;
-    let mut stream = None;
-    for candidate in addresses {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        if let Ok(connected) = std::net::TcpStream::connect_timeout(&candidate, left) {
-            stream = Some(connected);
-            break;
-        }
-    }
-    let mut stream = stream.ok_or_else(|| "it refuses connections".to_string())?;
-    let left = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(1));
-    let failed = |error: std::io::Error| format!("the request failed ({})", error.kind());
-    stream.set_read_timeout(Some(left)).map_err(failed)?;
-    stream.set_write_timeout(Some(left)).map_err(failed)?;
-    let request =
-        format!("GET /healthz HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).map_err(failed)?;
-    let mut answer = Vec::new();
-    stream
-        .take(OUTPUT_LIMIT)
-        .read_to_end(&mut answer)
-        .map_err(|error| format!("its answer did not arrive ({})", error.kind()))?;
-    let answer = String::from_utf8_lossy(&answer);
-    let (head, body) = answer
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "its answer is not HTTP".to_string())?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or_default();
-    if status != "200" {
-        return Err(format!("it answered HTTP {status}"));
-    }
-    let ready = serde_json::from_str::<Value>(body.trim())
-        .ok()
-        .and_then(|health| health.get("ccr_ready").and_then(Value::as_bool));
-    Ok(ready == Some(true))
+    (host.ccr_health)(&relay).err().map(|why| {
+        format!(
+            "{CCR_ID} runs only through the model relay's CCR route, and the relay at {} is \
+             not ready: {why}",
+            spawn_core::event::LaunchSummary::relay_origin(&relay.url)
+                .unwrap_or_else(|| "(address withheld)".to_string())
+        )
+    })
 }
 
 fn engine_program(
@@ -692,7 +651,7 @@ pub(crate) fn probe_now() -> Probe {
             run: &run_bounded,
             exists: &exists,
             view: &view_now,
-            ccr_health: &ccr_health_now,
+            ccr_health: &spawn_core::bridge::ModelRelay::ccr_ready,
         },
         spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0,
     )
@@ -908,7 +867,7 @@ mod tests {
         view: View,
         viewed: RefCell<Vec<String>>,
         /// What the fake model relay's health check says of CCR.
-        ccr_health: Result<bool, &'static str>,
+        ccr_health: Result<(), &'static str>,
         /// The relay URLs the probe asked about.
         relays: RefCell<Vec<String>>,
     }
@@ -1513,7 +1472,7 @@ mod tests {
     #[test]
     fn an_enabled_ccr_with_its_relay_up_runs_any_model_label() {
         let mut up = fake(ccr_env(), ccr_answers());
-        up.ccr_health = Ok(true);
+        up.ccr_health = Ok(());
         let probe = up.probe();
         assert_eq!(
             *up.runs.borrow(),
@@ -1565,17 +1524,17 @@ mod tests {
         let down = fake(ccr_env(), ccr_answers());
         let probe = down.probe();
         let why = probe.engines[3].unavailable.clone().expect("down");
-        assert!(why.contains("does not answer its health check"), "{why}");
+        assert!(why.contains("is not ready"), "{why}");
         assert!(why.contains("refuses connections"), "{why}");
         assert!(why.contains("127.0.0.1:8791"), "{why}");
         // Up, but its CCR route not set up: down too, saying so.
         let mut unready = fake(ccr_env(), ccr_answers());
-        unready.ccr_health = Ok(false);
+        unready.ccr_health = Err(spawn_core::bridge::CCR_NOT_READY);
         let why = unready.probe().engines[3]
             .unavailable
             .clone()
             .expect("down");
-        assert!(why.contains("ccr_ready false"), "{why}");
+        assert!(why.contains("serves no CCR route"), "{why}");
         assert!(matches!(
             engines(&probe).runs("ccr", Some(SEED)),
             Runs::Unavailable(why) if why.contains("model relay")
@@ -1590,7 +1549,7 @@ mod tests {
                 env.push(("SPAWN_MODEL_RELAY", value));
             }
             let mut absent = fake(env, ccr_answers());
-            absent.ccr_health = Ok(true);
+            absent.ccr_health = Ok(());
             let probe = absent.probe();
             let why = probe.engines[3].unavailable.clone().expect("down");
             assert!(why.contains("SPAWN_MODEL_RELAY"), "{relay:?}: {why}");
@@ -1598,7 +1557,7 @@ mod tests {
         }
 
         let mut missing = fake(ccr_env(), vec![("claude --version", Ok("2.1.0\n"))]);
-        missing.ccr_health = Ok(true);
+        missing.ccr_health = Ok(());
         let probe = missing.probe();
         assert_eq!(probe.engines[3].installed, Some(false));
         assert!(probe.engines[3].unavailable.is_some());
@@ -1611,7 +1570,7 @@ mod tests {
             ],
             ccr_answers(),
         );
-        off.ccr_health = Ok(true);
+        off.ccr_health = Ok(());
         let probe = off.probe();
         assert_eq!(*off.runs.borrow(), ["claude --version"]);
         assert!(off.relays.borrow().is_empty());
@@ -1623,64 +1582,49 @@ mod tests {
         ));
     }
 
-    /// The relay's real `/healthz`, over a socket: `200` with
-    /// `"ccr_ready": true` only is ready; any other answer, or none, is not.
+    /// With `SPAWN_CLAUDE_SANDBOX=1`, `ccr`'s probe runs inside Claude
+    /// Code's view (asked for as Claude Code's, on its directory), as the
+    /// Bridge starts it; with no view it is down and never run.
     #[test]
-    fn ccr_health_now_reads_the_relays_healthz() {
-        use std::io::{Read as _, Write as _};
-        let answering = |answer: String| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            let url = format!(
-                "http://user:pw@{}/api",
-                listener.local_addr().expect("addr")
-            );
-            let server = std::thread::spawn(move || {
-                let (mut client, _) = listener.accept().expect("accept");
-                let mut asked = [0_u8; 1024];
-                let read = client.read(&mut asked).expect("read");
-                client.write_all(answer.as_bytes()).expect("write");
-                String::from_utf8_lossy(&asked[..read]).into_owned()
-            });
-            (url, server)
-        };
-        let relay = |url: String| spawn_core::bridge::ModelRelay {
-            url,
-            ..spawn_core::bridge::ModelRelay::default()
-        };
-        let ok = |body: &str| {
-            format!(
-                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        };
-        for (answer, expected) in [
-            (ok(r#"{"ok":true,"ccr_ready":true}"#), Ok(true)),
-            (ok(r#"{"ok":true,"ccr_ready":false}"#), Ok(false)),
-            (ok(r#"{"ok":true}"#), Ok(false)),
-            (ok(r#"{"ok":true,"ccr_ready":"true"}"#), Ok(false)),
-            (ok("not json"), Ok(false)),
-            (
-                "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
-                Err("it answered HTTP 503".to_string()),
-            ),
-            (
-                "garbage".to_string(),
-                Err("its answer is not HTTP".to_string()),
-            ),
-        ] {
-            let (url, server) = answering(answer.clone());
-            assert_eq!(super::ccr_health_now(&relay(url)), expected, "{answer}");
-            let asked = server.join().expect("served");
-            assert!(asked.starts_with("GET /healthz HTTP/1.1\r\n"), "{asked}");
-            assert!(!asked.contains("user:pw"), "{asked}");
-        }
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let url = format!("http://{}", closed.local_addr().expect("addr"));
-        drop(closed);
+    fn a_sandboxed_ccr_is_probed_inside_claudes_view_or_down() {
+        let mut env = ccr_env();
+        env.push(("SPAWN_CLAUDE_SANDBOX", "1"));
+        let mut answers = ccr_answers();
+        answers.push((
+            "bwrap --die-with-parent --unshare-pid -- /opt/ccr/claude --version",
+            Ok("2.1.0 (Claude Code)\n"),
+        ));
+        let mut viewed = fake_viewed(env.clone(), answers.clone(), View::Wrap);
+        viewed.ccr_health = Ok(());
+        let probe = viewed.probe();
         assert_eq!(
-            super::ccr_health_now(&relay(url)),
-            Err("it refuses connections".to_string())
+            *viewed.runs.borrow(),
+            [
+                "claude --version",
+                "bwrap --die-with-parent --unshare-pid -- /opt/ccr/claude --version",
+            ]
         );
-        assert!(super::ccr_health_now(&relay("https://relay.invalid".to_string())).is_err());
+        assert_eq!(
+            *viewed.viewed.borrow(),
+            ["claude /home/a/.local/state/spawn/claude-config"]
+        );
+        assert_eq!(probe.engines[3].unavailable, None);
+        assert_eq!(probe.engines[3].installed, Some(true));
+
+        let mut refused = fake_viewed(env, answers, View::Refuse("bwrap is not installed"));
+        refused.ccr_health = Ok(());
+        let probe = refused.probe();
+        assert_eq!(*refused.runs.borrow(), ["claude --version"]);
+        let why = probe.engines[3].unavailable.clone().expect("down");
+        assert!(why.contains("bwrap is not installed"), "{why}");
+        assert_eq!(probe.engines[3].installed, None);
+        assert!(refused.relays.borrow().is_empty());
+        assert_eq!(probe.engines[0].unavailable, None, "Claude is never down");
+
+        // Without the sandbox, ccr's probe runs on the host, as Claude's.
+        let mut plain = fake_viewed(ccr_env(), ccr_answers(), View::Refuse("unused"));
+        plain.ccr_health = Ok(());
+        assert_eq!(plain.probe().engines[3].unavailable, None);
+        assert!(plain.viewed.borrow().is_empty());
     }
 }

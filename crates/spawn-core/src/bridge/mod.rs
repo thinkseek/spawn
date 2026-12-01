@@ -148,8 +148,8 @@ pub use claude::{
     claude_settings_in,
 };
 pub use config::{
-    BACKSTOPS_PER_PASS, BridgeConfig, END_ATTEMPTS, END_RETRY_MS, ENGINE_UNAVAILABLE,
-    EngineViewPolicy, LaunchEnvironment, ModelRelay,
+    BACKSTOPS_PER_PASS, BridgeConfig, CCR_HEALTH_LIMIT, CCR_NOT_READY, END_ATTEMPTS, END_RETRY_MS,
+    ENGINE_UNAVAILABLE, EngineViewPolicy, LaunchEnvironment, ModelRelay, ccr_health_answer,
 };
 pub use deny::CREDENTIAL_DENY;
 pub use files::transcript_path;

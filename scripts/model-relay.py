@@ -78,10 +78,16 @@ A redirect is passed back to the client, never followed: following it would
 send the request's credentials to whatever host it names.
 
 No key the relay holds (DeepSeek's, CCR's) reaches a client or the log: a
-key holding a control character is refused at load (no header could carry
+key holding anything but printable ASCII is refused at load (no header could carry
 it, and the error would quote it), and every key is replaced by [REDACTED]
 in the relay's own error answers, in the log, and in an upstream's answer
-that is not a success (read whole first, up to ERROR_BODY_CAP bytes).
+that is not a success (read whole first, up to ERROR_BODY_CAP bytes). Such
+an answer that could hide a key where no replacement finds it (compressed,
+cut at the cap, not UTF-8, or JSON escaping it) is replaced whole by a
+relay error naming only its status.
+
+A request body that is no JSON has no route: it is refused (400) when CCR is
+configured or the body names a CCR prefix, never sent to the gateway.
 
 `GET /healthz` answers `{"ok":true,"ccr_ready":<bool>}`: whether CCR models
 are served (a CCR_ANTHROPIC_URL and a usable CCR key), and nothing else.
@@ -223,9 +229,9 @@ def key_from(environ):
     then; else DEEPSEEK_API_KEY. A why names the credential or the variable,
     never a value. The key is the file's text as Keep writes it (the raw value,
     no newline); one trailing newline, as a file written by hand ends, is taken
-    off, and nothing else. A key holding a control character (a newline, a
-    NUL, DEL) is no key: it would break the header it goes in, and the error
-    would quote it."""
+    off, and nothing else. A key holding anything but printable ASCII
+    (unsendable()) is no key: it would break the header it goes in, and the
+    error would quote it."""
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
     if directory:
         try:
@@ -238,21 +244,28 @@ def key_from(environ):
             return "", f"the credential {CREDENTIAL} is not UTF-8 text"
         if not key:
             return "", f"the credential {CREDENTIAL} is empty"
-        if has_control(key):
-            return "", f"the credential {CREDENTIAL} holds a control character"
+        if unsendable(key):
+            return "", f"the credential {CREDENTIAL} {UNSENDABLE}"
         return key, None
     key = environ.get("DEEPSEEK_API_KEY", "")
     if not key:
         return "", f"DEEPSEEK_API_KEY is not set, and there is no credential {CREDENTIAL}"
-    if has_control(key):
-        return "", "DEEPSEEK_API_KEY holds a control character"
+    if unsendable(key):
+        return "", f"DEEPSEEK_API_KEY {UNSENDABLE}"
     return key, None
 
 
-def has_control(key):
-    """Whether `key` holds an ASCII control character (below 0x20, or DEL):
-    no header value may, and http.client's refusal of one quotes it."""
-    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in key)
+# Why a key that unsendable() refuses is no key.
+UNSENDABLE = "holds a character other than printable ASCII (0x21-0x7E)"
+
+
+def unsendable(key):
+    """Whether `key` holds anything but printable ASCII without spaces
+    (0x21-0x7E): a control character no header value may hold (and
+    http.client's refusal of one quotes it), a space, or a character
+    outside ASCII, which http.client cannot send (Latin-1 only) or would
+    send as other bytes than the provider issued."""
+    return any(not 0x21 <= ord(c) <= 0x7E for c in key)
 
 
 def exit_status(environ):
@@ -272,7 +285,7 @@ def ccr_key_from(environ):
     """(the CCR key, why there is none): the credential CCR_CREDENTIAL when
     $CREDENTIALS_DIRECTORY holds one (its text, surrounding whitespace
     dropped), else CCR_API_KEY. A credential that is there but is no key
-    (unreadable, not UTF-8, empty, or holding a control character inside) is
+    (unreadable, not UTF-8, empty, or holding anything but printable ASCII) is
     no key: the environment is not read then. A why names the credential or
     the variable, never a value."""
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
@@ -287,14 +300,14 @@ def ccr_key_from(environ):
             return "", f"the credential {CCR_CREDENTIAL} is not UTF-8 text"
         if not key:
             return "", f"the credential {CCR_CREDENTIAL} is empty"
-        if has_control(key):
-            return "", f"the credential {CCR_CREDENTIAL} holds a control character"
+        if unsendable(key):
+            return "", f"the credential {CCR_CREDENTIAL} {UNSENDABLE}"
         return key, None
     key = environ.get("CCR_API_KEY", "").strip()
     if not key:
         return "", f"CCR_API_KEY is not set, and there is no credential {CCR_CREDENTIAL}"
-    if has_control(key):
-        return "", "CCR_API_KEY holds a control character"
+    if unsendable(key):
+        return "", f"CCR_API_KEY {UNSENDABLE}"
     return key, None
 
 
@@ -403,12 +416,20 @@ def config(environ):
     }
 
 
+def parse_request(body):
+    """`body` read as JSON with every number kept as its text (so a huge
+    integer never trips Python's int_max_str_digits), or None when it is no
+    JSON."""
+    try:
+        return json.loads(body, parse_int=str, parse_float=str, parse_constant=str)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+
+
 def routed_model(body):
     """The `model` a JSON request body names, or "" for anything else."""
-    try:
-        model = json.loads(body).get("model", "")
-    except (ValueError, AttributeError, UnicodeDecodeError):
-        return ""
+    request = parse_request(body)
+    model = request.get("model", "") if isinstance(request, dict) else ""
     return model if isinstance(model, str) else ""
 
 
@@ -451,7 +472,7 @@ def with_model(body, model):
     no number is read and written again (a float would round, `1e400`
     would become an invalid `Infinity`)."""
     text = body.decode("utf-8")
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_int=str, parse_float=str, parse_constant=str)
     spans = []
     at = JSON_SPACE.match(text, 0).end()
     if text[at : at + 1] != "{":
@@ -480,12 +501,61 @@ def with_model(body, model):
     return text.encode("utf-8")
 
 
+def unroutable(body, settings):
+    """Whether a request `body` that is no JSON must be refused rather than
+    sent to the gateway: when CCR is configured (CCR_ANTHROPIC_URL), or the
+    body names a CCR prefix anywhere."""
+    return bool(settings["ccr"]) or any(
+        prefix.encode() in body for prefix in settings["ccr_prefixes"]
+    )
+
+
+def held_keys(settings):
+    """The keys the relay holds (DeepSeek's, CCR's), those that are set."""
+    return [key for key in (settings.get("key"), settings.get("ccr_key")) if key]
+
+
+def json_strings(value):
+    """Every string in the JSON `value`, its keys included."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield name
+            yield from json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from json_strings(item)
+
+
+def encoded_error(data, headers, settings):
+    """Whether the upstream's answer `data` (read up to ERROR_BODY_CAP + 1
+    bytes), with `headers`, may hold a key the relay holds where redact()
+    cannot find it: compressed (a Content-Encoding other than identity),
+    cut at the cap (a key may straddle it), not UTF-8, or JSON whose
+    decoded strings hold a key (`\\uXXXX` escapes). Without a key held,
+    never."""
+    keys = held_keys(settings)
+    if not keys:
+        return False
+    encoding = (headers.get("Content-Encoding") or "").strip().lower()
+    if encoding not in ("", "identity") or len(data) > ERROR_BODY_CAP:
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    try:
+        decoded = json.loads(text, parse_int=str, parse_float=str, parse_constant=str)
+    except (ValueError, RecursionError):
+        return False
+    return any(key in string for string in json_strings(decoded) for key in keys)
+
+
 def wants_stream(body):
     """Whether the JSON request `body` asks for a stream."""
-    try:
-        return json.loads(body).get("stream") is True
-    except (ValueError, AttributeError, UnicodeDecodeError):
-        return False
+    request = parse_request(body)
+    return isinstance(request, dict) and request.get("stream") is True
 
 
 def error_body(message, kind="api_error"):
@@ -601,15 +671,26 @@ def handler(settings):
             if len(body) != length:
                 self._reply(400, error_body("body is shorter than Content-Length"), close=True)
                 return
+            if body and parse_request(body) is None and unroutable(body, settings):
+                # Its model cannot be read, so its route cannot be known: a
+                # Seed Serving request must never reach the gateway.
+                self._reply(
+                    400, error_body("the request body is no JSON, so its model has no route")
+                )
+                return
             model = routed_model(body) if body else ""
             sent_as = model
             own_route = model.startswith("deepseek-") or is_ccr(model, settings)
             if model and not own_route and settings["every_model_as"]:
                 sent_as = settings["every_model_as"]
-                if is_ccr(sent_as, settings):
-                    body = with_model(body, sent_as)
-                else:
-                    body = as_model(body, sent_as)
+                try:
+                    if is_ccr(sent_as, settings):
+                        body = with_model(body, sent_as)
+                    else:
+                        body = as_model(body, sent_as)
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    self._reply(400, error_body(f"the request cannot be sent as {sent_as}"))
+                    return
             headers = {
                 name: value
                 for name, value in self.headers.items()
@@ -750,22 +831,25 @@ def handler(settings):
                     self.close_connection = True
 
         def _pass_error(self, response, status):
-            """Send the answer `response` that is not a success, whole (up to
-            ERROR_BODY_CAP bytes), every key the relay holds redacted."""
+            """Send the answer `response` that is not a success: read whole
+            (up to ERROR_BODY_CAP bytes), every key the relay holds redacted
+            (redact()), or, when a key could hide in it where redact()
+            cannot see it (encoded_error()), a relay error naming only the
+            status, none of the upstream's bytes or headers."""
             with response:
                 data = response.read(ERROR_BODY_CAP + 1)
-                whole = len(data) <= ERROR_BODY_CAP
-                data = redact(data[:ERROR_BODY_CAP], settings)
                 self._started = True
                 self._status = status
                 self.send_response(status)
-                for name, value in response.headers.items():
-                    if name.lower() not in HOP:
-                        self.send_header(name, redact(value, settings))
+                if encoded_error(data, response.headers, settings):
+                    data = error_body(f"upstream returned HTTP {status}", "upstream_error")
+                    self.send_header("Content-Type", "application/json")
+                else:
+                    data = redact(data, settings)
+                    for name, value in response.headers.items():
+                        if name.lower() not in HOP:
+                            self.send_header(name, redact(value, settings))
                 self.send_header("Content-Length", str(len(data)))
-                if not whole:
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
                 self._send(data, headers=True)
                 self._sent = len(data)
                 self._error_head = data[:300]
