@@ -196,11 +196,8 @@ const NODE_INDEX: &str = r"
 pub(crate) const INDEX_LOCK: i32 = 1_399_957_405;
 
 /// How long [`PostgresStore::concurrent_index`] tries for [`INDEX_LOCK`]
-/// before it gives up, and its pauses between tries (from the first,
-/// doubled up to the last).
+/// ([`crate::try_lock_until`]) before it gives up.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(120);
-const INDEX_LOCK_PAUSES: (Duration, Duration) =
-    (Duration::from_millis(25), Duration::from_millis(200));
 
 /// A remote agent job's own events (AR-5C), found by its execution without
 /// reading the rest: its usage (source `usage`) and its node's
@@ -322,27 +319,20 @@ impl PostgresStore {
             .and_then(|row| row.try_get(0))
             .map_err(|error| backend(&error))?;
         let key = format!("{schema}.{name}");
-        let started = std::time::Instant::now();
-        let mut pause = INDEX_LOCK_PAUSES.0;
-        loop {
-            let held: bool = client
+        let had = crate::try_lock_until(INDEX_LOCK_WAIT, || {
+            client
                 .query_one(
                     "select pg_try_advisory_lock($1, hashtext($2))",
                     &[&INDEX_LOCK, &key],
                 )
-                .map_err(|error| backend(&error))?
-                .get(0);
-            if held {
-                break;
-            }
-            if started.elapsed() >= INDEX_LOCK_WAIT {
-                return Err(StoreError::Backend(format!(
-                    "the build lock of index {key} was not had within {} s",
-                    INDEX_LOCK_WAIT.as_secs()
-                )));
-            }
-            std::thread::sleep(pause);
-            pause = (pause * 2).min(INDEX_LOCK_PAUSES.1);
+                .map(|row| row.get::<_, bool>(0))
+        })
+        .map_err(|error| backend(&error))?;
+        if !had {
+            return Err(StoreError::Backend(format!(
+                "the build lock of index {key} was not had within {} s",
+                INDEX_LOCK_WAIT.as_secs()
+            )));
         }
         let built = build_index(&mut client, &schema, name, spec).map_err(|error| backend(&error));
         let released = client
