@@ -319,10 +319,18 @@ impl Gateway {
         now: u64,
         rid: &Rid,
     ) -> Flow {
+        // The admin bridge's routes live on its own loopback listener
+        // only ([`crate::admin`]): here they do not exist.
+        if crate::admin::is_internal(&request.target) {
+            return Err(Answer::NotFound);
+        }
         // 1. Structure, before any body byte.
         let target = strip_public_prefix(&request.target, &self.public_prefix)
             .ok_or(BAD)?
             .to_string();
+        if crate::admin::is_internal(&target) {
+            return Err(Answer::NotFound);
+        }
         let method = Method::parse(&request.method).map_err(|_| BAD)?;
         let verb = Verb::route(method, &target).map_err(|_| BAD)?;
         if REQUEST_HEADERS

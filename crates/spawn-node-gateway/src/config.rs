@@ -14,6 +14,8 @@
 //! | `SPAWN_NODE_GATEWAY_API_PER_WINDOW` | `20` | API requests per 10 s, per source and per node (SIGHUP reloads it) |
 //! | `SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW` | `200` | artifact and manifest GETs per 10 s (SIGHUP reloads it) |
 //! | `SPAWN_RELOAD_FILE` | unset | the environment file a SIGHUP reads again (the unit's `EnvironmentFile=`) |
+//! | `SPAWN_NODE_GATEWAY_ADMIN_LISTEN` | unset | the loopback admin bridge's address ([`crate::admin`]); loopback only |
+//! | `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE` | unset | its bearer token's file (0400/0600, at least 16 bytes); set with the listen address or not at all |
 //!
 //! A SIGHUP changes the two allowances only: any other setting a reload
 //! finds changed refuses it ([`crate::config::Config::immutable_changes`],
@@ -68,6 +70,11 @@ pub const ENV_ARTIFACT_PER_WINDOW: &str = "SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDO
 pub const ENV_RELOAD_FILE: &str = "SPAWN_RELOAD_FILE";
 /// Environment variable systemd sets to its notification socket (sd_notify(3)).
 pub const ENV_NOTIFY_SOCKET: &str = "NOTIFY_SOCKET";
+/// Environment variable naming the admin bridge's loopback address
+/// ([`crate::admin`]); set together with [`ENV_ADMIN_TOKEN_FILE`] or not at all.
+pub const ENV_ADMIN_LISTEN: &str = "SPAWN_NODE_GATEWAY_ADMIN_LISTEN";
+/// Environment variable naming the admin bridge's bearer token file.
+pub const ENV_ADMIN_TOKEN_FILE: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE";
 /// The largest allowance per window a setting may give.
 pub const MAX_PER_WINDOW: u32 = 100_000;
 
@@ -77,6 +84,17 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:18096";
 pub const DEFAULT_CELL: &str = "c0";
 /// Default worker thread (and per-worker DB connection) count safe for 1C/1G.
 pub const DEFAULT_WORKERS: usize = 6;
+
+/// The loopback admin bridge ([`crate::admin`]): where it listens (a
+/// loopback address, checked) and the file of its bearer token (read at
+/// start, never printed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminConfig {
+    /// A loopback socket address, never a public one.
+    pub listen: SocketAddr,
+    /// An absolute path to the token file.
+    pub token_file: PathBuf,
+}
 
 /// Everything the gateway reads at start.
 #[derive(Clone, PartialEq, Eq)]
@@ -105,6 +123,8 @@ pub struct Config {
     pub reload_file: Option<PathBuf>,
     /// The service manager's notification socket, if systemd set one.
     pub notify_socket: Option<String>,
+    /// The loopback admin bridge, when configured.
+    pub admin: Option<AdminConfig>,
 }
 
 impl std::fmt::Debug for Config {
@@ -122,6 +142,7 @@ impl std::fmt::Debug for Config {
             .field("rates", &self.rates)
             .field("reload_file", &self.reload_file)
             .field("notify_socket", &self.notify_socket)
+            .field("admin", &self.admin)
             .finish()
     }
 }
@@ -237,6 +258,7 @@ impl Config {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             notify_socket: env(ENV_NOTIFY_SOCKET).filter(|value| !value.is_empty()),
+            admin: admin_config(&env)?,
         })
     }
 
@@ -255,10 +277,52 @@ impl Config {
             (ENV_PUBLIC_PREFIX, self.public_prefix != next.public_prefix),
             (ENV_WORKERS, self.workers != next.workers),
             ("PGPASSFILE", self.passfile != next.passfile),
+            (
+                ENV_ADMIN_LISTEN,
+                self.admin.as_ref().map(|admin| admin.listen)
+                    != next.admin.as_ref().map(|admin| admin.listen),
+            ),
+            (
+                ENV_ADMIN_TOKEN_FILE,
+                self.admin.as_ref().map(|admin| &admin.token_file)
+                    != next.admin.as_ref().map(|admin| &admin.token_file),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, changed)| changed.then_some(name))
         .collect()
+    }
+}
+
+/// The admin bridge of `env`: neither variable set (or both empty) is no
+/// bridge; exactly one set is refused; the address must be loopback (the
+/// bridge is never exposed beyond this host) and the token file absolute.
+/// Errors name the variables, never the token.
+fn admin_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Option<AdminConfig>, String> {
+    let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    match (set(ENV_ADMIN_LISTEN), set(ENV_ADMIN_TOKEN_FILE)) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(format!(
+            "{ENV_ADMIN_LISTEN} and {ENV_ADMIN_TOKEN_FILE} go together: set both or neither"
+        )),
+        (Some(listen), Some(token_file)) => {
+            let listen: SocketAddr = listen
+                .trim()
+                .parse()
+                .map_err(|_| format!("{ENV_ADMIN_LISTEN} is not host:port"))?;
+            if !listen.ip().is_loopback() {
+                return Err(format!(
+                    "{ENV_ADMIN_LISTEN} must be a loopback address (127.0.0.0/8 or [::1]), \
+                     not {}: the admin bridge is never exposed",
+                    listen.ip()
+                ));
+            }
+            let token_file = PathBuf::from(token_file.trim());
+            if !token_file.is_absolute() {
+                return Err(format!("{ENV_ADMIN_TOKEN_FILE} must be an absolute path"));
+            }
+            Ok(Some(AdminConfig { listen, token_file }))
+        }
     }
 }
 
@@ -437,6 +501,64 @@ mod tests {
             let err = Config::from_env(env(&pairs), &[]).expect_err("bad workers");
             assert!(err.contains(ENV_WORKERS), "{bad_workers:?}: {err}");
         }
+    }
+
+    #[test]
+    fn the_admin_bridge_is_loopback_only_and_configured_whole() {
+        let config = Config::from_env(env(&BASE), &[]).unwrap();
+        assert_eq!(config.admin, None, "off unless configured");
+
+        let mut pairs = BASE.to_vec();
+        pairs.push((ENV_ADMIN_LISTEN, "127.0.0.1:18097"));
+        pairs.push((ENV_ADMIN_TOKEN_FILE, "/run/credentials/admin.token"));
+        let config = Config::from_env(env(&pairs), &[]).unwrap();
+        assert_eq!(
+            config.admin,
+            Some(AdminConfig {
+                listen: "127.0.0.1:18097".parse().unwrap(),
+                token_file: PathBuf::from("/run/credentials/admin.token"),
+            })
+        );
+        let mut v6 = BASE.to_vec();
+        v6.push((ENV_ADMIN_LISTEN, "[::1]:18097"));
+        v6.push((ENV_ADMIN_TOKEN_FILE, "/t"));
+        assert!(Config::from_env(env(&v6), &[]).unwrap().admin.is_some());
+
+        for public in [
+            "0.0.0.0:18097",
+            "[::]:18097",
+            "10.0.0.5:18097",
+            "35.215.71.93:1",
+        ] {
+            let mut pairs = BASE.to_vec();
+            pairs.push((ENV_ADMIN_LISTEN, public));
+            pairs.push((ENV_ADMIN_TOKEN_FILE, "/t"));
+            let error = Config::from_env(env(&pairs), &[]).expect_err(public);
+            assert!(error.contains("loopback"), "{public}: {error}");
+        }
+        for (name, value) in [
+            (ENV_ADMIN_LISTEN, "127.0.0.1:18097"),
+            (ENV_ADMIN_TOKEN_FILE, "/t"),
+        ] {
+            let mut pairs = BASE.to_vec();
+            pairs.push((name, value));
+            let error = Config::from_env(env(&pairs), &[]).expect_err(name);
+            assert!(error.contains("go together"), "{name}: {error}");
+        }
+        let mut relative = BASE.to_vec();
+        relative.push((ENV_ADMIN_LISTEN, "127.0.0.1:1"));
+        relative.push((ENV_ADMIN_TOKEN_FILE, "token"));
+        assert!(Config::from_env(env(&relative), &[]).is_err());
+        let mut garbage = BASE.to_vec();
+        garbage.push((ENV_ADMIN_LISTEN, "localhost"));
+        garbage.push((ENV_ADMIN_TOKEN_FILE, "/t"));
+        assert!(Config::from_env(env(&garbage), &[]).is_err());
+
+        // Only a restart changes the bridge.
+        let mut moved = pairs.clone();
+        moved[4] = (ENV_ADMIN_LISTEN, "127.0.0.1:18098");
+        let next = Config::from_env(env(&moved), &[]).unwrap();
+        assert_eq!(config.immutable_changes(&next), [ENV_ADMIN_LISTEN]);
     }
 
     #[test]

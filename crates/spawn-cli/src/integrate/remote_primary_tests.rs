@@ -126,12 +126,22 @@ fn settings(dir: &Path, believe_reject: bool, wait: Duration) -> PrimarySettings
     PrimarySettings {
         fallback: remote::Fallback::FallbackLocal,
         believe_reject,
-        artifacts: dir.join("artifacts"),
-        results: dir.join("results"),
+        spool: remote::Spool::Shared {
+            artifacts: dir.join("artifacts"),
+            results: dir.join("results"),
+        },
         cargo_home: cargo_home(dir),
         queue_wait: wait,
         every: Duration::from_millis(20),
         limit: Duration::from_mins(2),
+    }
+}
+
+/// The two directories of a shared [`remote::Spool`]: artifacts, results.
+fn shared(settings: &PrimarySettings) -> (PathBuf, PathBuf) {
+    match &settings.spool {
+        remote::Spool::Shared { artifacts, results } => (artifacts.clone(), results.clone()),
+        remote::Spool::Bridge(bridge) => panic!("not shared: {bridge:?}"),
     }
 }
 
@@ -200,7 +210,7 @@ impl Fixture {
     }
 
     fn results(&self) -> PathBuf {
-        self.primary.settings.results.clone()
+        shared(&self.primary.settings).1
     }
 
     /// A node enrolled holding what the gate requires.
@@ -469,7 +479,7 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
         roles,
         ["delta_bundle", "baseline_bundle", "controller_pack"]
     );
-    let artifacts = remote::Artifacts::new(world.primary.settings.artifacts.clone());
+    let artifacts = remote::Artifacts::new(shared(&world.primary.settings).0);
     for url in grant["spec"]["artifact_urls"].as_array().expect("urls") {
         let digest = spawn_cas::Digest::parse(url["digest"].as_str().unwrap()).expect("a digest");
         let bytes = std::fs::read(artifacts.path_of(&digest)).expect("published");
@@ -1329,7 +1339,7 @@ impl World {
             .map(|path| vec![("PATH".to_string(), path)])
             .unwrap_or_default();
         let settings = settings(&dir.0, false, Duration::from_secs(30));
-        let (cargo, results) = (settings.cargo_home.clone(), settings.results.clone());
+        let (cargo, results) = (settings.cargo_home.clone(), shared(&settings).1);
         let integrator = configure(
             Integrator::new(
                 dir.0.join("host"),
@@ -1750,8 +1760,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
     );
 
     let parsed = spawn_cas::Digest::parse(&second_pack).expect("digest");
-    let pack_path =
-        remote::Artifacts::new(world.primary.settings.artifacts.clone()).path_of(&parsed);
+    let pack_path = remote::Artifacts::new(shared(&world.primary.settings).0).path_of(&parsed);
     let extracted = std::process::Command::new("tar")
         .args(["-xOf"])
         .arg(&pack_path)
@@ -1917,4 +1926,390 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
     assert!(reason.contains("judging the head"), "{reason}");
     assert!(gated[0]["head_base"].is_string(), "{gated:?}");
     assert!(required.ledger.records("task.landed").is_empty());
+}
+
+// ---- The gateway on another host: its loopback admin bridge. ----
+
+/// The bridge token the tests use.
+const ADMIN_TOKEN: &str = "admin-bridge-test-token-0123456789";
+
+/// A token file (0600) holding `token`.
+fn token_file(dir: &Path, token: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(format!("admin-{}.token", token.len()));
+    std::fs::write(&path, format!("{token}\n")).expect("a token file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+    path
+}
+
+/// `SPAWN_GATE_REMOTE=node(-required)` reaches a gateway on another host
+/// through its admin bridge (`SPAWN_NODE_GATEWAY_ADMIN_URL` and its token
+/// file) instead of shared directories: loopback only, both or neither,
+/// never beside the directories, the token never shown.
+#[test]
+fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole() {
+    let dir = Scratch::new("admin-settings");
+    // Paths as the environment holds them (kept for the test's life).
+    let text = |path: PathBuf| -> &'static str {
+        Box::leak(path.to_string_lossy().to_string().into_boxed_str())
+    };
+    let token = text(token_file(&dir.0, ADMIN_TOKEN));
+    let bridge = |url: &'static str| -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("SPAWN_GATE_REMOTE", "node-required"),
+            (remote::ADMIN_URL_ENV, url),
+            (remote::ADMIN_TOKEN_FILE_ENV, token),
+            ("CARGO_HOME", "/c"),
+        ]
+    };
+    for url in [
+        "http://127.0.0.1:18097",
+        "http://127.0.0.1:18097/",
+        " http://127.0.0.2:9 ",
+        "http://[::1]:18097",
+    ] {
+        let on = remote::primary_settings(lookup(&bridge(url)))
+            .unwrap_or_else(|error| panic!("{url}: {error}"))
+            .expect("on");
+        assert!(matches!(on.spool, remote::Spool::Bridge(_)), "{url}");
+        assert_eq!(on.fallback, remote::Fallback::RemoteRequired);
+        assert!(
+            !format!("{on:?}").contains(ADMIN_TOKEN),
+            "the token is never shown"
+        );
+    }
+
+    let short = text(token_file(&dir.0, "short-token"));
+    let open = dir.0.join("open.token");
+    std::fs::write(&open, format!("{ADMIN_TOKEN}\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let open = text(open);
+    let missing = text(dir.0.join("missing.token"));
+    let mut refused: Vec<Vec<(&'static str, &'static str)>> = Vec::new();
+    for url in [
+        "http://0.0.0.0:18097",
+        "http://10.0.0.5:18097",
+        "http://35.215.71.93:18097",
+        "https://127.0.0.1:18097",
+        "http://localhost:18097",
+        "http://127.0.0.1:18097/internal",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "127.0.0.1:18097",
+    ] {
+        refused.push(bridge(url));
+    }
+    let url = "http://127.0.0.1:18097";
+    // Half the bridge.
+    refused.push(vec![
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ADMIN_URL_ENV, url),
+        ("CARGO_HOME", "/c"),
+    ]);
+    refused.push(vec![
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ADMIN_TOKEN_FILE_ENV, token),
+        ("CARGO_HOME", "/c"),
+    ]);
+    // Both ways at once, whole or half.
+    refused.push(
+        [
+            bridge(url),
+            vec![(remote::ARTIFACTS_ENV, "/a"), (remote::RESULTS_ENV, "/r")],
+        ]
+        .concat(),
+    );
+    refused.push([bridge(url), vec![(remote::RESULTS_ENV, "/r")]].concat());
+    // A token file that is not one.
+    for file in ["relative.token", short, open, missing] {
+        refused.push(vec![
+            ("SPAWN_GATE_REMOTE", "node"),
+            (remote::ADMIN_URL_ENV, url),
+            (remote::ADMIN_TOKEN_FILE_ENV, file),
+            ("CARGO_HOME", "/c"),
+        ]);
+    }
+    for pairs in &refused {
+        let error = remote::primary_settings(lookup(pairs))
+            .err()
+            .unwrap_or_else(|| panic!("{pairs:?} is taken"));
+        assert!(error.contains("SPAWN_"), "{pairs:?}: {error}");
+        assert!(
+            !error.contains(ADMIN_TOKEN),
+            "{pairs:?}: the token is never shown"
+        );
+    }
+
+    // The shared directories alone are as before.
+    let shared = remote::primary_settings(lookup(&[
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ARTIFACTS_ENV, "/a"),
+        (remote::RESULTS_ENV, "/r"),
+        ("CARGO_HOME", "/c"),
+    ]))
+    .unwrap()
+    .expect("on");
+    assert_eq!(
+        shared.spool,
+        remote::Spool::Shared {
+            artifacts: PathBuf::from("/a"),
+            results: PathBuf::from("/r"),
+        }
+    );
+}
+
+/// What a fake admin bridge holds and was asked.
+#[derive(Default)]
+struct BridgeState {
+    /// `(method, target, authorized)`, in order.
+    calls: Vec<(String, String, bool)>,
+    artifacts: std::collections::HashMap<String, Vec<u8>>,
+    manifest: Option<Vec<u8>>,
+    /// `<job>.<epoch>/<file>` to its bytes.
+    results: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// A loopback admin bridge answering as the gateway's does (a real HTTP
+/// listener on 127.0.0.1), recording every request.
+struct FakeBridge {
+    url: String,
+    state: Arc<std::sync::Mutex<BridgeState>>,
+    server: Arc<tiny_http::Server>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeBridge {
+    fn start() -> Self {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
+        let addr = server.server_addr().to_ip().expect("an IP address");
+        let state = Arc::new(std::sync::Mutex::new(BridgeState::default()));
+        let (listening, shared) = (Arc::clone(&server), Arc::clone(&state));
+        let serving = std::thread::spawn(move || {
+            for request in listening.incoming_requests() {
+                Self::answer(&shared, request);
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            state,
+            server,
+            serving: Some(serving),
+        }
+    }
+
+    fn answer(state: &std::sync::Mutex<BridgeState>, mut request: tiny_http::Request) {
+        use std::io::Read as _;
+        use tiny_http::{Header, Response};
+        let method = request.method().as_str().to_string();
+        let target = request.url().to_string();
+        let authorized = request
+            .headers()
+            .iter()
+            .filter(|header| header.field.equiv("Authorization"))
+            .map(|header| header.value.as_str().to_string())
+            .collect::<Vec<_>>()
+            == [format!("Bearer {ADMIN_TOKEN}")];
+        let mut body = Vec::new();
+        let _ = request.as_reader().read_to_end(&mut body);
+        let mut state = state.lock().unwrap();
+        state
+            .calls
+            .push((method.clone(), target.clone(), authorized));
+        let status = |code: u16| Response::from_data(Vec::new()).with_status_code(code);
+        let response = if !authorized {
+            status(401)
+        } else if let Some(digest) = target.strip_prefix("/internal/v1/artifacts/") {
+            match method.as_str() {
+                "HEAD" => match state.artifacts.get(digest) {
+                    Some(bytes) => status(200).with_header(
+                        Header::from_bytes("Spawn-Artifact-Size", bytes.len().to_string()).unwrap(),
+                    ),
+                    None => status(404),
+                },
+                "PUT" if format!("sha256:{}", core_sha256(&body)) == digest => {
+                    state.artifacts.insert(digest.to_string(), body);
+                    Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                }
+                _ => status(400),
+            }
+        } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
+            state.manifest = Some(body);
+            status(200)
+        } else if let Some(rest) = target.strip_prefix("/internal/v1/results/") {
+            match (method.as_str(), rest.split_once('/')) {
+                ("GET", Some(_)) => match state.results.get(rest) {
+                    // Content-Length framed, as the gateway answers.
+                    Some(bytes) => Response::from_data(bytes.clone())
+                        .with_status_code(200)
+                        .with_chunked_threshold(usize::MAX),
+                    None => status(404),
+                },
+                ("DELETE", None) => {
+                    let prefix = format!("{rest}/");
+                    let before = state.results.len();
+                    state.results.retain(|key, _| !key.starts_with(&prefix));
+                    status(if state.results.len() < before {
+                        200
+                    } else {
+                        404
+                    })
+                }
+                _ => status(400),
+            }
+        } else {
+            status(404)
+        };
+        drop(state);
+        let _ = request.respond(response);
+    }
+
+    /// The requests since the last look, as `METHOD target`; every one
+    /// carried the token.
+    fn take_calls(&self) -> Vec<String> {
+        let mut state = self.state.lock().unwrap();
+        let calls = std::mem::take(&mut state.calls);
+        calls
+            .into_iter()
+            .map(|(method, target, authorized)| {
+                assert!(authorized, "{method} {target} without the token");
+                format!("{method} {target}")
+            })
+            .collect()
+    }
+}
+
+impl Drop for FakeBridge {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(serving) = self.serving.take() {
+            let _ = serving.join();
+        }
+    }
+}
+
+fn core_sha256(bytes: &[u8]) -> String {
+    spawn_core::node_proto::codec::sha256_hex(bytes)
+}
+
+/// The integrator's side of the bridge against a real loopback listener:
+/// an artifact is uploaded once (a second publication is one `HEAD`, the
+/// cache hit), nothing stays staged here, the registry manifest is put, a
+/// node's result is read back and its spool reclaimed; a wrong token is
+/// refused.
+#[test]
+fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
+    let dir = Scratch::new("admin-bridge");
+    let fake = FakeBridge::start();
+    let bridge =
+        remote::AdminBridge::new(&fake.url, &token_file(&dir.0, ADMIN_TOKEN)).expect("the bridge");
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging.clone(), bridge.clone());
+
+    // An artifact: a miss, so uploaded.
+    let source = dir.0.join("package-lock.json");
+    let content: Vec<u8> = (0..200_000_u32).map(|n| (n % 247) as u8).collect();
+    std::fs::write(&source, &content).unwrap();
+    let first = artifacts.put_copy(&source).expect("published");
+    let target = format!("/internal/v1/artifacts/{}", first.digest);
+    assert_eq!(first.size, content.len() as u64);
+    assert_eq!(
+        fake.take_calls(),
+        [format!("HEAD {target}"), format!("PUT {target}")]
+    );
+    assert_eq!(
+        fake.state
+            .lock()
+            .unwrap()
+            .artifacts
+            .get(&first.digest.to_string()),
+        Some(&content),
+        "the exact bytes"
+    );
+    // Again: the gateway holds it, so a HEAD and no upload.
+    let second = artifacts.put_copy(&source).expect("published again");
+    assert_eq!(first, second);
+    assert_eq!(fake.take_calls(), [format!("HEAD {target}")]);
+    // Nothing kept here but the scratch directory.
+    assert!(!staging.join("sha256").exists());
+    let left: Vec<_> = std::fs::read_dir(staging.join(".tmp")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // The registry: its pack uploaded, the manifest put.
+    let cargo = cargo_home(&dir.0);
+    let manifest = artifacts.registry_manifest(&cargo).expect("the manifest");
+    let pack = format!("/internal/v1/artifacts/{}", manifest.pack.digest);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {pack}"),
+            format!("PUT {pack}"),
+            "PUT /internal/v1/registry-manifest".to_string(),
+        ]
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().manifest.as_deref(),
+        Some(format!("{}\n", manifest.to_json()).as_bytes())
+    );
+    assert!(!staging.join(remote::REGISTRY_MANIFEST).exists());
+    // Again: the cached pack is still on the gateway (a HEAD), the
+    // manifest put again.
+    assert_eq!(artifacts.registry_manifest(&cargo).unwrap(), manifest);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {pack}"),
+            "PUT /internal/v1/registry-manifest".to_string(),
+        ]
+    );
+
+    // A node's result, read back over the bridge and reclaimed.
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let (meta, log) = fixtures::meta(
+        job,
+        3,
+        Some(0),
+        Some(fixtures::verdict_on("accepted", fixtures::BASE, fixtures::CANDIDATE).as_str()),
+        "| out\n",
+        "warn\n",
+        Some(&fixtures::job_inputs()),
+    );
+    let mut line = meta.to_bytes();
+    line.push(b'\n');
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.results.insert(format!("{job}.3/meta.json"), line);
+        state.results.insert(format!("{job}.3/log"), log.clone());
+    }
+    let spool = remote::Spool::Bridge(bridge);
+    let stored = spool.read_stored(job, 3).expect("read back");
+    assert_eq!(stored.meta, meta);
+    assert_eq!(stored.log, log);
+    assert!(spool.read_stored(job, 2).is_err(), "another epoch");
+    spool.reclaim(job, 3);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("GET /internal/v1/results/{job}.3/meta.json"),
+            format!("GET /internal/v1/results/{job}.3/log"),
+            format!("GET /internal/v1/results/{job}.2/meta.json"),
+            format!("DELETE /internal/v1/results/{job}.3"),
+        ]
+    );
+    assert!(fake.state.lock().unwrap().results.is_empty(), "reclaimed");
+    assert!(spool.read_stored(job, 3).is_err(), "gone");
+    spool.reclaim(job, 3);
+    let _ = fake.take_calls();
+
+    // Another token: refused, and said without the token.
+    let other = "another-token-of-enough-length";
+    let wrong = remote::AdminBridge::new(&fake.url, &token_file(&dir.0, other)).unwrap();
+    let refused = wrong.head_artifact(&first.digest).expect_err("401");
+    assert!(refused.contains("401"), "{refused}");
+    assert!(!refused.contains(other) && !refused.contains(ADMIN_TOKEN));
+    let calls = std::mem::take(&mut fake.state.lock().unwrap().calls);
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].2, "sent without the bridge's token");
 }
