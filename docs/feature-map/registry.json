@@ -492,6 +492,10 @@
         {
           "kind": "contains",
           "target": "cap-web-dashboard"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-web-e2e-journeys"
         }
       ],
       "provenance": {
@@ -4629,6 +4633,70 @@
         "tests": [],
         "deploys": [],
         "artifacts": [],
+        "discussions": []
+      }
+    },
+    {
+      "id": "cap-web-e2e-journeys",
+      "title": "Web UI Blueprint & Real-Browser Journey Suite",
+      "kind": "capability",
+      "parent": "domain-dashboard-web",
+      "summary": "The console's information architecture and four-layer audit standard (`docs/ui-blueprint.md`), and the zero-dependency browser journeys J-UI-01 to J-UI-08 (`scripts/web-e2e.sh`, `web/e2e/`): a headless Chrome driven over the DevTools Protocol at desktop 1440x900 and mobile 390x844, against the built UI and a scenario-switchable fixture `spawn serve` (remote operator, read-only viewer, local operator).",
+      "files": [
+        "docs/ui-blueprint.md",
+        "scripts/web-e2e.sh",
+        "web/e2e/cdp.mjs",
+        "web/e2e/fixture-server.mjs",
+        "web/e2e/fixtures.mjs",
+        "web/e2e/geometry.mjs",
+        "web/e2e/journeys.mjs",
+        "web/test/e2eGeometry.test.ts"
+      ],
+      "relations": [
+        {
+          "kind": "verifies",
+          "target": "cap-web-home-core-lines",
+          "label": "J-UI-01 Action Required, J-UI-08 navigation"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-fleet-board",
+          "label": "J-UI-01 reply in place, J-UI-02 agent drawer, J-UI-06 polling"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-web-shell-design-system",
+          "label": "J-UI-02/05/08 drawer header row, routes and retired redirects"
+        },
+        {
+          "kind": "verifies",
+          "target": "t559u-slice-a-mindmap",
+          "label": "J-UI-03 deep child click and progressive links"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-feature-map-status",
+          "label": "J-UI-07 blocker banner, view modes, Coverage tab"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-node-registry",
+          "label": "J-UI-04 hardware telemetry and instant switching"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "web/test/e2eGeometry.test.ts",
+          "web/e2e/journeys.mjs"
+        ],
+        "deploys": [],
+        "artifacts": [
+          "docs/ui-blueprint.md"
+        ],
         "discussions": []
       }
     },

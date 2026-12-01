@@ -300,6 +300,12 @@
       "title_zh": "多机分布式计算与存储架构预研（t567u/t568u）",
       "summary_zh": "分阶段多机协同故障模型、成熟共识方案选型与 PoC 技术论证文档，仅作方案研究（非生产实现）。",
       "source": "seed"
+    },
+    "082b496823ea20de": {
+      "id": "cap-web-e2e-journeys",
+      "title_zh": "Web UI 蓝图与真实浏览器旅程测试",
+      "summary_zh": "控制台信息架构与四层断点审计标准（`docs/ui-blueprint.md`），以及零依赖的浏览器旅程 J-UI-01 至 J-UI-08（`scripts/web-e2e.sh`、`web/e2e/`）：经 DevTools 协议驱动无头 Chrome，在桌面 1440x900 与移动 390x844 下，对已构建的 UI 和可切换场景的模拟 `spawn serve`（远程操作者、只读查看者、本机操作者）逐一验证。",
+      "source": "seed"
     }
   }
 }
