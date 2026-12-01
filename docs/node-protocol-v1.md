@@ -25,7 +25,7 @@ When the proxy keeps a path prefix, the gateway strips it first: `--public-prefi
 | `GET` | `/node/v1/registry-manifest` | empty | 0 |
 
 The gateway logs in to PostgreSQL as the restricted `spawn_node_gateway_<db>` login (`SPAWN_NODE_GATEWAY_DATABASE_URL`).
-That login may call only `spawn_node_gw_enroll`, `spawn_node_gw_beat`, `spawn_node_gw_spec`, `spawn_node_gw_result` and `spawn_node_gw_agent_events`, and it can read no table.
+That login may call only `spawn_node_gw_enroll`, `spawn_node_gw_beat`, `spawn_node_gw_spec`, `spawn_node_gw_result`, `spawn_node_gw_result_acked` (read only) and `spawn_node_gw_agent_events`, and it can read no table.
 Its role defaults are `statement_timeout 5s`, `lock_timeout 2s` and `idle_in_transaction_session_timeout 5s`.
 
 ### 2.2 Request envelope
@@ -207,9 +207,10 @@ The gateway:
 1. reads the metadata line only (at most 256 KiB; `413` past it, `400` without a newline);
 2. requires the node's cached key for this boot (`409 beat_first` on a miss, zero database calls) and verifies the signature (`401`);
 3. checks that `job_id` is the path's, that the log's length (`Content-Length − line − 1`) is `log_bytes`, and that it is at most 32 MiB (`413`);
+3a. asks `spawn_node_gw_result_acked` whether this node already completed the job at that epoch with this very line (its SHA-256), judged since or not. If so it answers `200` as in step 6 at once: no spool room is taken and no file is written, so a retry whose answer was lost is never refused by a full spool and never writes back a result the integrator reclaimed;
 4. streams the log to `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part`, hashing and counting as it goes and reading at most 32 MiB + 1. The log is never held in memory. A mismatch is `400` and removes the partial file;
 5. syncs `log.part` and renames it to `log`, then writes `meta.json` (the line as received; synced, renamed), **before** the ledger call. The same result sent again rewrites nothing. A different result already stored for that epoch is `409 lease_fenced`, and its files are left untouched;
-6. calls `spawn_node_gw_result` with the metadata plus `result_sha256` (SHA-256 of the line). True means this call, or an identical earlier one, completed the job; the answer is `200 {"v":1,"server_time_ms":N,"job_id":"...","lease_epoch":E}`. False means the lease moved: the files this request wrote are removed, and the answer is `409 lease_fenced`.
+6. calls `spawn_node_gw_result` with the metadata plus `result_sha256` (SHA-256 of the line). A `lease_epoch` in the metadata other than the call's is refused; the stored result always carries the call's. True means this call, or an identical earlier one, completed the job; the answer is `200 {"v":1,"server_time_ms":N,"job_id":"...","lease_epoch":E}`. False means the lease moved: the files this request wrote are removed, and the answer is `409 lease_fenced`.
 
 A node never sends a log over 32 MiB. For each stream, stdout and stderr, it keeps its first 4 MiB and its last part (up to ~12 MiB per stream when both are large), so that the whole log fits in 32 MiB. A marker line between the two parts says how much was cut, and the node sets `truncated: true`. `log_bytes`, `log_sha256` and `stdout_bytes` describe the bytes actually sent. A `413 too_large` (section 2.4) means the node did not truncate, and it truncates and resends.
 

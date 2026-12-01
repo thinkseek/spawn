@@ -9996,7 +9996,11 @@ begin
        or coalesce(p_result ->> 'result_sha256', '') !~ '^[0-9a-f]{64}$'
        or coalesce(p_result ->> 'log_sha256', '') !~ '^[0-9a-f]{64}$'
        or coalesce(p_result ->> 'log_bytes', '') !~ '^[0-9]{1,8}$'
-       or coalesce(p_result ->> 'exit_code', '0') !~ '^-?[0-9]{1,9}$' then
+       or coalesce(p_result ->> 'exit_code', '0') !~ '^-?[0-9]{1,9}$'
+       -- The epoch the result names, when it names one, is the call's.
+       or (p_result ? 'lease_epoch'
+           and (jsonb_typeof(p_result -> 'lease_epoch') is distinct from 'number'
+                or (p_result ->> 'lease_epoch') <> p_lease_epoch::text)) then
         return false;
     end if;
     perform spawn_lock_migrate_shared();
@@ -10009,7 +10013,10 @@ begin
     update spawn_remote_jobs
        set state = 'completed', finished_at_ms = v_now,
            exit_code = (p_result ->> 'exit_code')::integer,
-           result = p_result, result_sha256 = p_result ->> 'result_sha256',
+           -- Stamped with its epoch, named or not (an IPC result may omit
+           -- it): collection, GC and a retry read it there.
+           result = p_result || jsonb_build_object('lease_epoch', p_lease_epoch),
+           result_sha256 = p_result ->> 'result_sha256',
            log_sha256 = p_result ->> 'log_sha256', log_bytes = (p_result ->> 'log_bytes')::bigint,
            lease_expires_ms = null, grace_until_ms = null
      where job_id = p_job_id and lease_epoch = p_lease_epoch
@@ -10032,13 +10039,28 @@ begin
     -- A retry of the result stored (its answer lost): acknowledged, also
     -- once judged valid or kept moved the epoch past it (the stored
     -- result names the epoch it was sent at).
-    return exists (select 1 from spawn_remote_jobs j
+    return spawn_node_gw_result_acked(p_node_id, p_job_id, p_lease_epoch,
+                                      p_result ->> 'result_sha256');
+end $$;
+
+-- Whether node `p_node_id` (active) already completed `p_job_id` at
+-- `p_lease_epoch` with the result whose metadata line hashes to
+-- `p_result_sha256`, judged since or not. Read only: the gateway asks it
+-- before it takes spool room for a result, so a retry whose answer was
+-- lost is answered without writing again what the integrator may have
+-- reclaimed. A row completed before results were stamped with their epoch
+-- is found at its own.
+create or replace function spawn_node_gw_result_acked(
+    p_node_id text, p_job_id text, p_lease_epoch bigint, p_result_sha256 text
+) returns boolean language sql stable security definer as $$
+    select exists (select 1 from spawn_node_state n
+                    where n.node_id = p_node_id and n.status = 'active')
+       and exists (select 1 from spawn_remote_jobs j
                     where j.job_id = p_job_id
                       and (j.lease_epoch = p_lease_epoch
                            or j.result ->> 'lease_epoch' = p_lease_epoch::text)
                       and j.node_id = p_node_id and j.state = 'completed'
-                      and j.result_sha256 = p_result ->> 'result_sha256');
-end $$;
+                      and j.result_sha256 = p_result_sha256) $$;
 
 -- 5 of 5. POST /node/v1/agent-events: local-fusion incremental agent.observed
 -- ingest pushed by an active enrolled spawn-node host. Authoritatively binds
@@ -10817,7 +10839,7 @@ end $$;
 -- `spawn_node_gateway_<db>`, made without login like the others
 -- (PostgresStore::migrate gives it one, and its timeouts: statement 5 s,
 -- lock 2 s, idle in a transaction 5 s). It may connect, see the schema and
--- execute the four spawn_node_gw_* functions; it holds no table privilege
+-- execute the spawn_node_gw_* functions; it holds no table privilege
 -- and no row of spawn_grants, and spawn_mission_caller names it nobody.
 -- Every function above is closed to public and pins its search path.
 do $$
@@ -10847,6 +10869,7 @@ begin
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
+        'spawn_node_gw_result_acked(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
@@ -10867,6 +10890,7 @@ begin
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
+        'spawn_node_gw_result_acked(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
@@ -14340,6 +14364,9 @@ begin
               from spawn_remote_jobs j
              where j.state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
                and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
+               -- An agent job completed and not yet judged waits for collection.
+               and not (j.kind = 'agent' and j.state = 'completed'
+                        and j.result ->> 'lease_epoch' = j.lease_epoch::text)
              order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
              limit v_max_row_deletes
                for update skip locked
@@ -14415,6 +14442,8 @@ begin
                 from spawn_remote_jobs j
                where j.state in ('completed', 'fallback_local', 'dead_letter', 'cancelled')
                  and coalesce(j.finished_at_ms, j.enqueued_at_ms) < v_now - v_jobs_retention_ms
+                 and not (j.kind = 'agent' and j.state = 'completed'
+                          and j.result ->> 'lease_epoch' = j.lease_epoch::text)
                order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id
                limit v_max_row_deletes
           ) cand;

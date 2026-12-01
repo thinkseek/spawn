@@ -1283,6 +1283,25 @@ impl PostgresStore {
         )
     }
 
+    /// Whether node `node_id` already completed `job_id` at `lease_epoch`
+    /// with the result whose metadata line hashes to `result_sha256`, judged
+    /// since or not (`spawn_node_gw_result_acked`, read only): the gateway
+    /// answers such a retry before it takes spool room or writes a file.
+    pub fn node_gw_result_acked(
+        &self,
+        node_id: &str,
+        job_id: &str,
+        lease_epoch: i64,
+        result_sha256: &str,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_node_gw_result_acked($1, $2, $3, $4)",
+                &[&node_id, &job_id, &lease_epoch, &result_sha256],
+            )?
+            .get(0))
+    }
+
     /// `POST /node/v1/agent-events` (`spawn_node_gw_agent_events`): idempotent
     /// incremental `agent.observed` ingest for a remote node's local terminal,
     /// authoritatively prefixed with `<node_name>/<terminal>`.

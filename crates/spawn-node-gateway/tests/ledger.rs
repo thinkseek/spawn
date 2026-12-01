@@ -164,6 +164,48 @@ fn enroll_beat_grant_result_and_their_refusals() {
     replay_rollback_and_revoke(&owner, &harness, &digest);
 }
 
+/// A retry of a result the ledger completed and the integrator judged
+/// and reclaimed since (its answer lost) is answered `200` from the
+/// ledger alone: no spool room asked, even with the spool full, and the
+/// reclaimed result never written back. Another result at that epoch is
+/// still refused by the full spool.
+#[test]
+fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
+    let (_schema, owner, harness) = setup("gw_retry_reclaimed");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let (line, body) = result_body(JOB, 1, b"the gate's log");
+    let done = post_result(&harness, 3, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    // Judged, then reclaimed from the gateway's disk.
+    assert!(owner.remote_job_valid(JOB, 1).unwrap());
+    let dir = harness.results.join(format!("{JOB}.1"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    // The spool full: a sparse file the size of its cap.
+    let filler = harness.results.join("filler-0000000000.1");
+    std::fs::create_dir_all(&filler).unwrap();
+    std::fs::File::create(filler.join("log"))
+        .unwrap()
+        .set_len(spawn_node_gateway::results::SPOOL_CAP_BYTES)
+        .unwrap();
+
+    let again = post_result(&harness, 4, JOB, &line, &body);
+    assert_eq!(again.status, 200, "{}", again.json());
+    again.verify(&node_id(), &boot_id(), 4);
+    let answer: ResultAnswer = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!((answer.job_id.as_str(), answer.lease_epoch), (JOB, 1));
+    assert!(!dir.exists(), "the reclaimed result is not written back");
+
+    let (other, other_body) = result_body(JOB, 1, b"another log");
+    post_result(&harness, 5, JOB, &other, &other_body).assert_refused(Refusal::Unavailable, 5);
+    assert!(!dir.exists());
+    std::fs::remove_dir_all(&filler).unwrap();
+}
+
 /// Enroll (proof of possession, the token consumed, the primary pinned),
 /// a first beat, and a cache hit's forged beat.
 fn enroll_and_first_beats(owner: &PostgresStore, harness: &Harness) {
