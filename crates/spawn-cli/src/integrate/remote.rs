@@ -38,6 +38,14 @@
 //!   `no_room` from the primary's own disk (NB9).
 //! - **The sweep** ([`sweep`]): `spawn_node_sweep`, from the integrator's
 //!   pass (never from `spawn loop`).
+//! - **Where the gateway's files are** ([`Spool`]): directories this host
+//!   shares with the gateway (`SPAWN_NODE_ARTIFACTS`, `SPAWN_NODE_RESULTS`),
+//!   or, when the gateway runs on another host, its loopback admin bridge
+//!   (`SPAWN_NODE_GATEWAY_ADMIN_URL`, `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE`;
+//!   [`AdminBridge`]): an artifact is made here, hashed, and uploaded only
+//!   when the gateway does not hold it yet; the registry manifest is put
+//!   there; a node's result is read back over it and its spool reclaimed
+//!   once judged.
 //!
 //! A remote run never records an abort, a `host_fault` or a `no_room` for a
 //! task: those count toward halts and back-offs, and a node's trouble must
@@ -49,6 +57,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -97,6 +106,15 @@ pub(super) const ARTIFACTS_ENV: &str = "SPAWN_NODE_ARTIFACTS";
 
 /// The results directory the gateway writes (shared with it).
 pub(super) const RESULTS_ENV: &str = "SPAWN_NODE_RESULTS";
+
+/// The gateway's loopback admin bridge, `http://<loopback ip>:<port>`
+/// (`spawn_node_gateway::admin`): instead of [`ARTIFACTS_ENV`] and
+/// [`RESULTS_ENV`] when the gateway runs on another host (reached through
+/// a tunnel ending on this host's loopback).
+pub(super) const ADMIN_URL_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_URL";
+
+/// The file of the admin bridge's bearer token (0400 or 0600).
+pub(super) const ADMIN_TOKEN_FILE_ENV: &str = "SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE";
 
 /// A remote gate's wall clock (the daemon enforces it and reports
 /// `timed_out`).
@@ -189,6 +207,349 @@ impl RegistryManifest {
     }
 }
 
+/// Where the gateway's files are reached from this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Spool {
+    /// [`ARTIFACTS_ENV`] and [`RESULTS_ENV`]: directories shared with the
+    /// gateway. A result is left in place once judged (`spawn gc` sweeps
+    /// it, as before).
+    Shared {
+        artifacts: PathBuf,
+        results: PathBuf,
+    },
+    /// [`ADMIN_URL_ENV`]: the gateway's loopback admin bridge.
+    Bridge(AdminBridge),
+}
+
+impl Spool {
+    /// A node's stored result for `job_id` at `lease_epoch` ([`read_stored`]).
+    pub(super) fn read_stored(&self, job_id: &str, lease_epoch: i64) -> Result<Stored, String> {
+        match self {
+            Self::Shared { results, .. } => read_stored(results, job_id, lease_epoch),
+            Self::Bridge(bridge) => bridge.read_stored(job_id, lease_epoch),
+        }
+    }
+
+    /// A result read whole: through the bridge its directory on the
+    /// gateway is removed (nothing else there reclaims it); a shared one is
+    /// left to `spawn gc`. A failure is said, never the judging's.
+    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64) {
+        if let Self::Bridge(bridge) = self
+            && let Err(error) = bridge.delete_result(job_id, lease_epoch)
+        {
+            eprintln!("integrate: {error}");
+        }
+    }
+}
+
+/// How long connecting to the admin bridge may take.
+const ADMIN_CONNECT: Duration = Duration::from_secs(10);
+/// How long one read or write on the admin bridge may wait.
+const ADMIN_IO: Duration = Duration::from_mins(2);
+/// The largest answer body read from the bridge (a result's log is at most
+/// 32 MiB).
+const ADMIN_MAX_ANSWER: u64 = 64 * 1024 * 1024;
+/// The fewest bytes of an admin token, as the gateway requires.
+const ADMIN_MIN_TOKEN: usize = 16;
+/// The response header of an artifact's size on a `HEAD` hit.
+const ADMIN_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
+
+/// The gateway's loopback admin bridge as this host reaches it
+/// (`spawn_node_gateway::admin`): a loopback address (an IP literal: no
+/// name is resolved) and the bearer token, never printed. One plain
+/// HTTP/1.1 request per connection; the token never leaves loopback (a
+/// gateway on another host is reached through a tunnel ending here).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AdminBridge {
+    addr: SocketAddr,
+    token: String,
+}
+
+impl std::fmt::Debug for AdminBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminBridge")
+            .field("addr", &self.addr)
+            .field("token", &"<hidden>")
+            .finish()
+    }
+}
+
+/// A request body for the bridge.
+enum Upload<'a> {
+    Empty,
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+/// The bridge's answer.
+struct AdminAnswer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl AdminAnswer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(field, _)| field.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The status and the start of the body, for an error.
+    fn said(&self) -> String {
+        let body = String::from_utf8_lossy(&self.body[..self.body.len().min(200)]);
+        format!("{} {}", self.status, body.trim())
+    }
+}
+
+impl AdminBridge {
+    /// The bridge of `url` (`http://<loopback ip>:<port>`, a trailing `/`
+    /// allowed, nothing else) with the token of `token_file`.
+    pub(super) fn new(url: &str, token_file: &Path) -> Result<Self, String> {
+        let addr = Self::address(url)?;
+        let token = Self::read_token(token_file)?;
+        Ok(Self { addr, token })
+    }
+
+    fn address(url: &str) -> Result<SocketAddr, String> {
+        let shape = || {
+            format!(
+                "{ADMIN_URL_ENV} must be http://<loopback ip>:<port> (127.0.0.1 or [::1]; \
+                 the bridge is reached on loopback, through a tunnel when the gateway is on \
+                 another host)"
+            )
+        };
+        let rest = url.trim().strip_prefix("http://").ok_or_else(shape)?;
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let addr: SocketAddr = rest.parse().map_err(|_| shape())?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(shape());
+        }
+        Ok(addr)
+    }
+
+    /// The token of `path`: a regular file (not a symlink), nothing for
+    /// group or others, its trimmed content at least [`ADMIN_MIN_TOKEN`]
+    /// visible ASCII bytes. Errors name the file, never its content.
+    fn read_token(path: &Path) -> Result<String, String> {
+        let shown = path.display();
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| format!("{ADMIN_TOKEN_FILE_ENV} {shown}: {error}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "{ADMIN_TOKEN_FILE_ENV} {shown} must be a regular file"
+            ));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{ADMIN_TOKEN_FILE_ENV} {shown} has mode {mode:o}: must be 0400 or 0600"
+            ));
+        }
+        if meta.len() > 4096 {
+            return Err(format!("{ADMIN_TOKEN_FILE_ENV} {shown} is over 4096 bytes"));
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{ADMIN_TOKEN_FILE_ENV} {shown}: {error}"))?;
+        let token = text.trim();
+        if token.len() < ADMIN_MIN_TOKEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(format!(
+                "{ADMIN_TOKEN_FILE_ENV} {shown} must hold one token of at least \
+                 {ADMIN_MIN_TOKEN} visible ASCII bytes"
+            ));
+        }
+        Ok(token.to_string())
+    }
+
+    /// One request, its answer (`Connection: close`). A refusal the bridge
+    /// sends before the whole upload is taken is still read.
+    fn call(&self, method: &str, target: &str, upload: Upload<'_>) -> Result<AdminAnswer, String> {
+        let what = format!("the admin bridge {method} {target}");
+        let fail = |error: std::io::Error| format!("{what}: {error}");
+        let (len, mut body): (Option<u64>, Box<dyn std::io::Read + '_>) = match upload {
+            Upload::Empty => (None, Box::new(std::io::empty())),
+            Upload::Bytes(bytes) => (Some(bytes.len() as u64), Box::new(bytes)),
+            Upload::File(path) => {
+                let file = std::fs::File::open(path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                let len = file
+                    .metadata()
+                    .map_err(|error| format!("{}: {error}", path.display()))?
+                    .len();
+                (Some(len), Box::new(file.take(len)))
+            }
+        };
+        let stream = TcpStream::connect_timeout(&self.addr, ADMIN_CONNECT).map_err(fail)?;
+        stream.set_read_timeout(Some(ADMIN_IO)).map_err(fail)?;
+        stream.set_write_timeout(Some(ADMIN_IO)).map_err(fail)?;
+        let mut head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Connection: close\r\n",
+            self.addr, self.token
+        );
+        if let Some(len) = len {
+            use std::fmt::Write as _;
+            let _ = write!(head, "Content-Length: {len}\r\n");
+        }
+        head.push_str("\r\n");
+        let sent = Self::send(&stream, &head, &mut body, len);
+        match (Self::answer(&stream, method == "HEAD"), sent) {
+            (Ok(answer), _) => Ok(answer),
+            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(fail(error)),
+        }
+    }
+
+    /// The request's head, then its body of `len` bytes.
+    fn send(
+        stream: &TcpStream,
+        head: &str,
+        body: &mut dyn std::io::Read,
+        len: Option<u64>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, stream);
+        out.write_all(head.as_bytes())?;
+        let copied = std::io::copy(body, &mut out)?;
+        if len.is_some_and(|len| copied != len) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the upload changed while it was sent",
+            ));
+        }
+        out.flush()
+    }
+
+    /// The answer on `stream`: its status line, headers and
+    /// `Content-Length` body (none for a `HEAD`).
+    fn answer(stream: &TcpStream, head_only: bool) -> std::io::Result<AdminAnswer> {
+        use std::io::BufRead as _;
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        let mut head = (&mut reader).take(16 * 1024);
+        head.read_line(&mut line)?;
+        let status: u16 = line
+            .strip_prefix("HTTP/1.1 ")
+            .or_else(|| line.strip_prefix("HTTP/1.0 "))
+            .and_then(|rest| rest.get(..3))
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| bad("not an HTTP status line"))?;
+        let mut headers = Vec::new();
+        loop {
+            line.clear();
+            if head.read_line(&mut line)? == 0 {
+                return Err(bad("the answer's head ended early"));
+            }
+            let text = line.trim_end_matches(['\r', '\n']);
+            if text.is_empty() {
+                break;
+            }
+            let (name, value) = text.split_once(':').ok_or_else(|| bad("a header line"))?;
+            headers.push((name.trim().to_string(), value.trim().to_string()));
+        }
+        let mut answer = AdminAnswer {
+            status,
+            headers,
+            body: Vec::new(),
+        };
+        if head_only {
+            return Ok(answer);
+        }
+        let len: u64 = answer
+            .header("Content-Length")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| bad("no Content-Length"))?;
+        if len > ADMIN_MAX_ANSWER {
+            return Err(bad("an answer over 64 MiB"));
+        }
+        let mut body = Vec::new();
+        (&mut reader).take(len).read_to_end(&mut body)?;
+        if body.len() as u64 != len {
+            return Err(bad("the answer's body ended early"));
+        }
+        answer.body = body;
+        Ok(answer)
+    }
+
+    fn artifact_target(digest: &Digest) -> String {
+        format!("/internal/v1/artifacts/{digest}")
+    }
+
+    /// The size of the gateway's artifact `digest` (its mtime refreshed
+    /// there), or None when it holds none.
+    pub(super) fn head_artifact(&self, digest: &Digest) -> Result<Option<u64>, String> {
+        let target = Self::artifact_target(digest);
+        let answer = self.call("HEAD", &target, Upload::Empty)?;
+        match answer.status {
+            200 => answer
+                .header(ADMIN_ARTIFACT_SIZE)
+                .and_then(|size| size.parse().ok())
+                .map(Some)
+                .ok_or_else(|| format!("the admin bridge HEAD {target}: no size")),
+            404 => Ok(None),
+            _ => Err(format!("the admin bridge HEAD {target}: {}", answer.said())),
+        }
+    }
+
+    /// `file` as the artifact `published`: skipped when the gateway holds
+    /// it whole already (a cache hit), uploaded otherwise.
+    pub(super) fn publish(&self, file: &Path, published: &Published) -> Result<(), String> {
+        if self.head_artifact(&published.digest)? == Some(published.size) {
+            return Ok(());
+        }
+        let target = Self::artifact_target(&published.digest);
+        let answer = self.call("PUT", &target, Upload::File(file))?;
+        if answer.status == 200 {
+            Ok(())
+        } else {
+            Err(format!("the admin bridge PUT {target}: {}", answer.said()))
+        }
+    }
+
+    /// The registry manifest's bytes, put where the gateway serves them.
+    pub(super) fn put_manifest(&self, bytes: &[u8]) -> Result<(), String> {
+        let target = "/internal/v1/registry-manifest";
+        let answer = self.call("PUT", target, Upload::Bytes(bytes))?;
+        if answer.status == 200 {
+            Ok(())
+        } else {
+            Err(format!("the admin bridge PUT {target}: {}", answer.said()))
+        }
+    }
+
+    /// One file of a stored result.
+    fn result_file(&self, job_id: &str, lease_epoch: i64, file: &str) -> Result<Vec<u8>, String> {
+        let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/{file}");
+        let answer = self.call("GET", &target, Upload::Empty)?;
+        match answer.status {
+            200 => Ok(answer.body),
+            _ => Err(format!("the admin bridge GET {target}: {}", answer.said())),
+        }
+    }
+
+    /// [`read_stored`] over the bridge.
+    pub(super) fn read_stored(&self, job_id: &str, lease_epoch: i64) -> Result<Stored, String> {
+        let line = self.result_file(job_id, lease_epoch, "meta.json")?;
+        let meta = stored_meta(&line, job_id, lease_epoch)?;
+        let log = self.result_file(job_id, lease_epoch, "log")?;
+        bound_log(meta, log)
+    }
+
+    /// The gateway's directory of a result removed (gone already is fine).
+    pub(super) fn delete_result(&self, job_id: &str, lease_epoch: i64) -> Result<(), String> {
+        let target = format!("/internal/v1/results/{job_id}.{lease_epoch}");
+        let answer = self.call("DELETE", &target, Upload::Empty)?;
+        match answer.status {
+            200 | 404 => Ok(()),
+            _ => Err(format!(
+                "the admin bridge DELETE {target}: {}",
+                answer.said()
+            )),
+        }
+    }
+}
+
 /// A fresh name for a scratch file or directory (this process, a counter
 /// and the time), never reused.
 fn unique(tag: &str) -> String {
@@ -251,15 +612,29 @@ fn touch_mtime(path: &Path) -> std::io::Result<()> {
 }
 
 /// The artifact directory: content-addressed files the gateway serves, and
-/// the integrator's small caches of what it already wrote.
+/// the integrator's small caches of what it already wrote. Through the
+/// admin bridge, `root` is this host's staging directory instead: an
+/// artifact is made and hashed there, uploaded unless the gateway holds it
+/// already, and removed; only the caches stay.
 #[derive(Clone, Debug)]
 pub(super) struct Artifacts {
     root: PathBuf,
+    /// The gateway's admin bridge, when it does not share `root`.
+    bridge: Option<AdminBridge>,
 }
 
 impl Artifacts {
+    /// The directory the gateway serves, shared with it.
     pub(super) fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self { root, bridge: None }
+    }
+
+    /// Artifacts staged in `staging` and published through `bridge`.
+    pub(super) fn bridged(staging: PathBuf, bridge: AdminBridge) -> Self {
+        Self {
+            root: staging,
+            bridge: Some(bridge),
+        }
     }
 
     /// Where the artifact of `digest` lives: `<root>/<algo>/<2 hex>/<hex>`.
@@ -280,12 +655,20 @@ impl Artifacts {
 
     /// Move `file` (a scratch file of this directory) into place by its
     /// digest; an artifact already there is replaced atomically so its mtime
-    /// refreshes to now on reuse.
+    /// refreshes to now on reuse. Through the bridge, `file` is uploaded
+    /// unless the gateway holds it already (its `HEAD` refreshes the mtime
+    /// there) and removed here.
     pub(super) fn put_file(&self, file: &Path) -> Result<Published, String> {
         let (hex, size) =
             hash_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
         let digest = Digest::parse(&format!("sha256:{hex}"))
             .map_err(|error| format!("digest: {error:?}"))?;
+        if let Some(bridge) = &self.bridge {
+            let published = Published { digest, size };
+            let sent = bridge.publish(file, &published);
+            let _ = std::fs::remove_file(file);
+            return sent.map(|()| published);
+        }
         let target = self.path_of(&digest);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -315,12 +698,27 @@ impl Artifacts {
     /// What a cache entry names, when its artifact is still there whole.
     /// Refreshes the mtime of both the blob and cache entry on hit so
     /// concurrent `spawn gc` cannot mistake a reused artifact for an orphan.
+    /// Through the bridge, "still there" is the gateway's `HEAD` (which
+    /// refreshes the mtime there).
     fn cached(&self, kind: &str, key: &str) -> Option<Published> {
         let cache_path = self.cache_path(kind, key);
         let text = std::fs::read_to_string(&cache_path).ok()?;
         let mut words = text.split_whitespace();
         let digest = Digest::parse(words.next()?).ok()?;
         let size: u64 = words.next()?.parse().ok()?;
+        if let Some(bridge) = &self.bridge {
+            return match bridge.head_artifact(&digest) {
+                Ok(Some(present)) if present == size => {
+                    let _ = touch_mtime(&cache_path);
+                    Some(Published { digest, size })
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    eprintln!("integrate: {error}");
+                    None
+                }
+            };
+        }
         let artifact_path = self.path_of(&digest);
         if let Err(err) = touch_mtime(&artifact_path)
             && err.kind() == std::io::ErrorKind::NotFound
@@ -688,8 +1086,13 @@ impl Artifacts {
             pack
         };
         let manifest = RegistryManifest { registry, pack };
+        let text = format!("{}\n", manifest.to_json());
+        if let Some(bridge) = &self.bridge {
+            bridge.put_manifest(text.as_bytes())?;
+            return Ok(manifest);
+        }
         let scratch = self.scratch("manifest")?;
-        std::fs::write(&scratch, format!("{}\n", manifest.to_json()))
+        std::fs::write(&scratch, text)
             .map_err(|error| format!("{}: {error}", scratch.display()))?;
         std::fs::rename(&scratch, self.root.join(REGISTRY_MANIFEST))
             .map_err(|error| format!("{REGISTRY_MANIFEST}: {error}"))?;
@@ -1203,7 +1606,15 @@ pub(super) fn read_stored(
     let dir = results.join(format!("{job_id}.{lease_epoch}"));
     let line = std::fs::read(dir.join("meta.json"))
         .map_err(|error| format!("{}: {error}", dir.join("meta.json").display()))?;
-    let line = line.strip_suffix(b"\n").unwrap_or(&line);
+    let meta = stored_meta(&line, job_id, lease_epoch)?;
+    let log = std::fs::read(dir.join("log"))
+        .map_err(|error| format!("{}: {error}", dir.join("log").display()))?;
+    bound_log(meta, log)
+}
+
+/// A stored `meta.json`: strict, for `job_id` at `lease_epoch`.
+fn stored_meta(line: &[u8], job_id: &str, lease_epoch: i64) -> Result<ResultMeta, String> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
     let meta = ResultMeta::parse(line).map_err(|error| format!("meta.json: {error:?}"))?;
     if meta.job_id != job_id || i64::try_from(meta.lease_epoch).ok() != Some(lease_epoch) {
         return Err(format!(
@@ -1211,8 +1622,11 @@ pub(super) fn read_stored(
             meta.job_id, meta.lease_epoch
         ));
     }
-    let log = std::fs::read(dir.join("log"))
-        .map_err(|error| format!("{}: {error}", dir.join("log").display()))?;
+    Ok(meta)
+}
+
+/// The result of `meta` with `log`, when the log is the one it binds.
+fn bound_log(meta: ResultMeta, log: Vec<u8>) -> Result<Stored, String> {
     meta.check_log(&log)
         .map_err(|error| format!("log: {error:?}"))?;
     Ok(Stored { meta, log })
@@ -1683,16 +2097,15 @@ const PRIMARY_READ_FAILURES: u32 = 5;
 /// hashes the whole cargo registry).
 const PRIMARY_REGISTRY_EVERY: Duration = Duration::from_hours(1);
 
-/// How the primary path runs: what it believes (M3a, or M3b too), the
-/// directories it shares with the gateway, the cargo home whose registry a
-/// node must hold, how long a job waits for a lease, how often it is looked
-/// at, and how long a leased job may take in all.
+/// How the primary path runs: what it believes (M3a, or M3b too), where the
+/// gateway's files are ([`Spool`]), the cargo home whose registry a node
+/// must hold, how long a job waits for a lease, how often it is looked at,
+/// and how long a leased job may take in all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PrimarySettings {
     pub(super) fallback: Fallback,
     pub(super) believe_reject: bool,
-    pub(super) artifacts: PathBuf,
-    pub(super) results: PathBuf,
+    pub(super) spool: Spool,
     pub(super) cargo_home: PathBuf,
     pub(super) queue_wait: Duration,
     pub(super) every: Duration,
@@ -1719,7 +2132,7 @@ pub(super) fn gate_remote(
 /// unless [`GATE_REMOTE_ENV`] is `node` or `node-required` (unset, empty and
 /// `local` are this host's gate, unchanged); an error, and no remote
 /// judging, for another value of it or of [`BELIEVE_REJECT_ENV`], or
-/// without an artifact or results directory.
+/// without a [`Spool`] ([`spool_of`]).
 pub(super) fn primary_settings(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<PrimarySettings>, String> {
@@ -1733,16 +2146,7 @@ pub(super) fn primary_settings(
             return Err(format!("{BELIEVE_REJECT_ENV} is 1 or 0, not {other:?}"));
         }
     };
-    let directory = |name: &str| -> Result<PathBuf, String> {
-        lookup(name)
-            .map(|text| PathBuf::from(text.trim()))
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| {
-                format!("{GATE_REMOTE_ENV}=node(-required) needs {name}, an absolute directory")
-            })
-    };
-    let artifacts = directory(ARTIFACTS_ENV)?;
-    let results = directory(RESULTS_ENV)?;
+    let spool = spool_of(&lookup)?;
     let cargo_home = lookup("CARGO_HOME")
         .filter(|text| !text.trim().is_empty())
         .map(PathBuf::from)
@@ -1751,13 +2155,55 @@ pub(super) fn primary_settings(
     Ok(Some(PrimarySettings {
         fallback,
         believe_reject,
-        artifacts,
-        results,
+        spool,
         cargo_home,
         queue_wait: queue_wait(lookup(QUEUE_WAIT_ENV).as_deref()),
         every: PRIMARY_EVERY,
         limit: Duration::from_secs(GATE_TIMEOUT_S) + PRIMARY_GRACE,
     }))
+}
+
+/// Where the gateway's files are, from the environment (`lookup`): the two
+/// shared directories ([`ARTIFACTS_ENV`], [`RESULTS_ENV`], absolute), or
+/// the admin bridge ([`ADMIN_URL_ENV`] with [`ADMIN_TOKEN_FILE_ENV`]),
+/// never both and never half of the bridge.
+fn spool_of(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
+    let set = |name: &str| lookup(name).filter(|text| !text.trim().is_empty());
+    let shared = set(ARTIFACTS_ENV).is_some() || set(RESULTS_ENV).is_some();
+    match (set(ADMIN_URL_ENV), set(ADMIN_TOKEN_FILE_ENV)) {
+        (None, None) => {
+            let directory = |name: &str| -> Result<PathBuf, String> {
+                lookup(name)
+                    .map(|text| PathBuf::from(text.trim()))
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| {
+                        format!(
+                            "{GATE_REMOTE_ENV}=node(-required) needs {name}, an absolute \
+                             directory (or {ADMIN_URL_ENV} with {ADMIN_TOKEN_FILE_ENV})"
+                        )
+                    })
+            };
+            Ok(Spool::Shared {
+                artifacts: directory(ARTIFACTS_ENV)?,
+                results: directory(RESULTS_ENV)?,
+            })
+        }
+        _ if shared => Err(format!(
+            "{GATE_REMOTE_ENV}=node(-required) reaches the gateway's files through \
+             {ARTIFACTS_ENV} and {RESULTS_ENV} (a directory shared with it) or through \
+             {ADMIN_URL_ENV} and {ADMIN_TOKEN_FILE_ENV} (its loopback admin bridge), not both"
+        )),
+        (Some(url), Some(token_file)) => {
+            let token_file = PathBuf::from(token_file.trim());
+            if !token_file.is_absolute() {
+                return Err(format!("{ADMIN_TOKEN_FILE_ENV} must be an absolute path"));
+            }
+            AdminBridge::new(&url, &token_file).map(Spool::Bridge)
+        }
+        _ => Err(format!(
+            "{ADMIN_URL_ENV} and {ADMIN_TOKEN_FILE_ENV} go together: set both or neither"
+        )),
+    }
 }
 
 /// One candidate's gate to judge on a node: the task, the judging it
@@ -1958,7 +2404,11 @@ pub(super) struct Primary {
 
 impl Primary {
     pub(super) fn new(settings: PrimarySettings, work: PathBuf) -> Self {
-        let artifacts = Artifacts::new(settings.artifacts.clone());
+        let artifacts = match &settings.spool {
+            Spool::Shared { artifacts, .. } => Artifacts::new(artifacts.clone()),
+            // Staged under the work directory, emptied with it at start.
+            Spool::Bridge(bridge) => Artifacts::bridged(work.join(".artifacts"), bridge.clone()),
+        };
         Self {
             settings,
             artifacts,
@@ -2306,8 +2756,13 @@ impl Primary {
         test_database: bool,
     ) -> Settled {
         let job_id = &row.job_id;
-        let stored = match read_stored(&self.settings.results, job_id, row.lease_epoch) {
-            Ok(stored) => stored,
+        let stored = match self.settings.spool.read_stored(job_id, row.lease_epoch) {
+            Ok(stored) => {
+                // Read whole: what the gateway keeps of it is no longer
+                // needed (the bridge's spool is reclaimed now).
+                self.settings.spool.reclaim(job_id, row.lease_epoch);
+                stored
+            }
             Err(error) => {
                 let unread = Judged::unreadable(error.clone());
                 if let Err(error) = settle(store, row, &unread) {
@@ -4315,8 +4770,10 @@ pub(super) mod tests {
                 PrimarySettings {
                     fallback,
                     believe_reject: false,
-                    artifacts: dir.0.join("artifacts"),
-                    results: dir.0.join("results"),
+                    spool: Spool::Shared {
+                        artifacts: dir.0.join("artifacts"),
+                        results: dir.0.join("results"),
+                    },
                     cargo_home: dir.0.join("cargo"),
                     queue_wait: Duration::from_millis(200),
                     every: Duration::from_millis(20),

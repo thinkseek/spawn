@@ -9,6 +9,11 @@
 //! and exits 0; a second one exits at once. SIGHUP reloads the pacing
 //! allowances ([`spawn_node_gateway::reload`]) on a thread of their own, so
 //! a reload that stalls reading its file never holds the drain.
+//!
+//! With `SPAWN_NODE_GATEWAY_ADMIN_LISTEN` (loopback only) and its token file
+//! it also serves the admin bridge ([`spawn_node_gateway::admin`]) on that
+//! second listener, bound here (never socket-activated), and drains it
+//! with the first.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -23,6 +28,8 @@ use std::time::Duration;
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use spawn_host::systemd::{Notice, Notify};
+use spawn_node_gateway::admin::{self, Admin, AdminToken};
+use spawn_node_gateway::config::AdminConfig;
 use spawn_node_gateway::config::{CREDENTIAL_EXIT_CODE, ConfigError, ENV_LISTEN};
 use spawn_node_gateway::http::Server;
 use spawn_node_gateway::{Config, Gateway, Settings, primary, reload, spawn, system_clock};
@@ -71,7 +78,8 @@ fn run() -> Result<(), ConfigError> {
              environment: SPAWN_NODE_GATEWAY_DATABASE_URL (or $CREDENTIALS_DIRECTORY/spawn-node-gateway.database-url), \
              SPAWN_NODE_GATEWAY_KEY_FILE, SPAWN_NODE_ARTIFACTS, SPAWN_NODE_RESULTS (required); \
              SPAWN_NODE_GATEWAY_LISTEN (127.0.0.1:18096), SPAWN_NODE_GATEWAY_CELLS (c0), SPAWN_NODE_GATEWAY_PUBLIC_PREFIX, SPAWN_NODE_GATEWAY_WORKERS (6), \
-             SPAWN_NODE_GATEWAY_API_PER_WINDOW (20), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (200), SPAWN_RELOAD_FILE (read again on SIGHUP)"
+             SPAWN_NODE_GATEWAY_API_PER_WINDOW (20), SPAWN_NODE_GATEWAY_ARTIFACT_PER_WINDOW (200), SPAWN_RELOAD_FILE (read again on SIGHUP); \
+             SPAWN_NODE_GATEWAY_ADMIN_LISTEN (loopback) with SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE (the admin bridge, both or neither)"
         );
         return Ok(());
     }
@@ -80,6 +88,17 @@ fn run() -> Result<(), ConfigError> {
         message,
         exit_code: 1,
     };
+    // The admin token first: a bad token file refuses the start before any
+    // port is taken.
+    let admin_token = config
+        .admin
+        .as_ref()
+        .map(|admin| AdminToken::load(&admin.token_file))
+        .transpose()
+        .map_err(|message| ConfigError {
+            message,
+            exit_code: CREDENTIAL_EXIT_CODE,
+        })?;
     let key = primary::load_or_create(&config.key_file).map_err(fail)?;
     std::fs::create_dir_all(&config.results)
         .map_err(|error| fail(format!("{}: {error}", config.results.display())))?;
@@ -113,6 +132,10 @@ fn run() -> Result<(), ConfigError> {
     let listener = take_or_bind(&mut sockets, config.listen)?;
     let server =
         spawn(listener, &gateway, config.workers).map_err(|error| fail(error.to_string()))?;
+    let admin_server = match (&config.admin, admin_token) {
+        (Some(settings), Some(token)) => Some(start_admin(settings, &config, token)?),
+        _ => None,
+    };
     let addr = server.addr();
     let primary = gateway.primary_key();
     eprintln!(
@@ -122,7 +145,34 @@ fn run() -> Result<(), ConfigError> {
         primary.key_id(),
         primary.to_b64u()
     );
-    serve_until_drained(server, &gateway, config, args)
+    serve_until_drained(server, admin_server, &gateway, config, args)
+}
+
+/// The admin bridge on its own loopback listener, over the gateway's
+/// directories.
+fn start_admin(
+    settings: &AdminConfig,
+    config: &Config,
+    token: AdminToken,
+) -> Result<Server, ConfigError> {
+    let fail = |message: String| ConfigError {
+        message,
+        exit_code: 1,
+    };
+    let listener = TcpListener::bind(settings.listen)
+        .map_err(|error| fail(format!("admin bridge on {}: {error}", settings.listen)))?;
+    let bridge = Arc::new(Admin::new(
+        config.artifacts.clone(),
+        config.results.clone(),
+        token,
+    ));
+    let server =
+        admin::spawn(listener, &bridge).map_err(|error| fail(format!("admin bridge: {error}")))?;
+    eprintln!(
+        "spawn-node-gateway: admin bridge on {} (loopback only, bearer token)",
+        server.addr()
+    );
+    Ok(server)
 }
 
 /// Answer signals until a stop (module doc), then drain `server`. `config`
@@ -130,6 +180,7 @@ fn run() -> Result<(), ConfigError> {
 /// its own thread ([`reload::watch`]), while this one waits for the stop.
 fn serve_until_drained(
     server: Server,
+    admin_server: Option<Server>,
     gateway: &Arc<Gateway>,
     config: Config,
     args: Vec<String>,
@@ -173,7 +224,11 @@ fn serve_until_drained(
     );
     eprintln!("spawn-node-gateway: {words}");
     notify.tell(Notice::Stopping(&words));
-    let words = if server.drain(DRAIN) {
+    // The admin bridge drains alongside, within the same grace.
+    let admin_drain = admin_server.map(|admin| std::thread::spawn(move || admin.drain(DRAIN)));
+    let served = server.drain(DRAIN);
+    let admin_served = admin_drain.is_none_or(|drain| drain.join().unwrap_or(false));
+    let words = if served && admin_served {
         "drained: every connection taken was served"
     } else {
         "drained: the grace passed with connections still open"
