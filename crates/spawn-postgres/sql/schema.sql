@@ -12288,26 +12288,27 @@ begin
 
         select * into v_task from mission_tasks where id = p_task_id;
 
-        -- A task lands only on the project that recorded its snapshots:
-        -- base, candidate and the task's own base are that project's work.
-        -- Without this, mission A's accepted task could advance mission B's
-        -- main when B names A's snapshots (content-addressed rows are
-        -- shared storage). The task's own base is the Git OID the gate
-        -- judged: D6's main may have moved past it (the source moved on and
-        -- was imported first), and that task still lands its own line.
+        -- The candidate is the task's own work in the project it lands on.
+        -- The base is not: it is the source's main, a content-addressed row
+        -- another project may have recorded first when two missions share
+        -- history (a row is storage, not a grant). Binding the base too
+        -- would refuse a mission's own landing whenever its source started
+        -- from a line another mission imported before it. Mission A's
+        -- accepted task still cannot advance mission B's main: its
+        -- candidate is A's row, and the verdict below names A's project.
+        if found and v_new_snap.project <> p_project then
+            raise exception 'task % does not belong to project %: candidate % is %''s',
+                            p_task_id, p_project, p_new_snapshot, v_new_snap.project
+                using errcode = '42501';
+        end if;
+
+        -- The task's own base is the Git OID the gate judged (which D6's
+        -- main may have moved past when the source moved on): its snapshot
+        -- row is what the candidate must descend from below.
         if found and v_task.base is not null then
             select * into v_task_base_snap from spawn_snapshots where git_oid = v_task.base;
             if not found then
                 raise exception 'task % base % has no snapshot row', p_task_id, v_task.base
-                    using errcode = '42501';
-            end if;
-            if v_base_snap.project <> p_project
-               or v_new_snap.project <> p_project
-               or v_task_base_snap.project <> p_project then
-                raise exception 'task % does not belong to project %: base % is %''s, candidate % is %''s, task base % is %''s',
-                                p_task_id, p_project, p_expected_base, v_base_snap.project,
-                                p_new_snapshot, v_new_snap.project,
-                                v_task.base, v_task_base_snap.project
                     using errcode = '42501';
             end if;
         end if;
