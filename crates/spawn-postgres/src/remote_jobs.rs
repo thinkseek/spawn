@@ -1523,11 +1523,59 @@ impl PostgresStore {
         )?)
     }
 
+    /// Every dead-lettered agent job its task still waits on (the task is
+    /// delivered and its latest delivery names the job), as `(job_id,
+    /// task)`: the jobs whose alert the integrator raises (AR-5C).
+    pub fn remote_agent_jobs_dead_waiting(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        Ok(self
+            .query(
+                "select j.job_id, k.id
+                   from spawn_remote_jobs j
+                   join mission_tasks k on k.id = j.task_id
+                  where j.kind = 'agent' and j.state = 'dead_letter'
+                    and k.state = 'delivered'
+                    and spawn_task_remote_job(k.id) = j.job_id
+                  order by j.job_id",
+                &[],
+            )?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
+    /// The agent jobs whose stored result was judged (valid, or a node's
+    /// fault that kept it) and finished at or after `since_ms`, as
+    /// `(job_id, epoch)` of that result: the job has moved past the epoch,
+    /// so nothing collects it again and the gateway's copy may go (AR-5C:
+    /// a collection that stopped after the judgement and before the
+    /// removal).
+    pub fn remote_agent_results_settled(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, i64)>, StoreError> {
+        Ok(self
+            .query(
+                "select j.job_id, (j.result ->> 'lease_epoch')::bigint
+                   from spawn_remote_jobs j
+                  where j.kind = 'agent'
+                    and j.result ->> 'lease_epoch' ~ '^[0-9]{1,18}$'
+                    and (j.result ->> 'lease_epoch')::bigint < j.lease_epoch
+                    and coalesce(j.finished_at_ms, 0) >= $1
+                  order by j.job_id",
+                &[&since_ms],
+            )?
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
     /// What a remote delivery of `task` and the collection of its agent's
     /// return read (owner only, AR-5C): `{id, mission_id, state, brief,
-    /// agent_id, session_id, source, remote_job}` (`source` the mission's
-    /// first, or null; `remote_job` the job its latest `task.delivered`
-    /// names, or null), or `None` when there is no such task.
+    /// agent_id, session_id, source, remote_job, contracted}` (`source` the
+    /// mission's first, or null; `remote_job` the job its latest
+    /// `task.delivered` names, or null; `contracted` whether it has a
+    /// contract, whose handoff a remote agent does not seal), or `None` when
+    /// there is no such task.
     pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
         Ok(self
             .query_one(
@@ -1535,14 +1583,9 @@ impl PostgresStore {
                             'id', k.id, 'mission_id', k.mission_id, 'state', k.state,
                             'brief', k.brief, 'agent_id', k.agent_id,
                             'session_id', k.session_id, 'source', m.sources ->> 0,
-                            'remote_job', (
-                              select e.kind -> 'detail' -> 'record' ->> 'remote_job'
-                                from spawn_events e
-                               where e.session_id = 'session_control'
-                                 and e.event_name = 'control.recorded'
-                                 and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
-                                 and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
-                               order by e.id desc limit 1))
+                            'remote_job', spawn_task_remote_job(k.id),
+                            'contracted', exists (select 1 from coord_contracts c
+                                                   where c.task = k.id))
                            from mission_tasks k
                            join mission_missions m on m.id = k.mission_id
                           where k.id = $1)",
@@ -1554,10 +1597,12 @@ impl PostgresStore {
     /// Record the work a node returned for agent job `job_id` at
     /// `lease_epoch` as the agent's checkpoint (owner only, AR-5C):
     /// `artifact.committed` with reason `node_returned`, under the agent's
-    /// session and the job's execution (the job id, as the node's agent
-    /// events and the cost fold name it), keyed
+    /// session and the job's execution (`exec_<job_id>`, the execution the
+    /// node's agent events and the cost fold name), keyed
     /// `node-return:<job_id>:<lease_epoch>` so a collection that runs again
-    /// records it once. True when it was recorded now.
+    /// records it once. Appended as every event is
+    /// ([`spawn_core::port::EventLog::append`]), so the typed readers read
+    /// it back. True when it was recorded now.
     pub fn node_return_record(
         &self,
         agent: &str,
@@ -1566,28 +1611,22 @@ impl PostgresStore {
         lease_epoch: i64,
         artifact: spawn_core::event::ArtifactRef,
     ) -> Result<bool, StoreError> {
-        let mut kind = spawn_core::event::EventKind::ArtifactCommitted {
-            reason: spawn_core::event::CheckpointReason::NodeReturned,
-            artifact,
-            files: Vec::new(),
+        use spawn_core::id::{AgentId, ExecutionId, SessionId};
+        use spawn_core::port::EventLog as _;
+        let invalid = |error: spawn_core::id::InvalidLabel| StoreError::Backend(error.to_string());
+        let event = spawn_core::event::NewEvent {
+            agent_id: AgentId::new(agent).map_err(invalid)?,
+            session_id: SessionId::new(session).map_err(invalid)?,
+            execution_id: Some(ExecutionId::new(format!("exec_{job_id}")).map_err(invalid)?),
+            source: spawn_core::event::Source::Bridge,
+            source_event_id: Some(format!("node-return:{job_id}:{lease_epoch}")),
+            kind: spawn_core::event::EventKind::ArtifactCommitted {
+                reason: spawn_core::event::CheckpointReason::NodeReturned,
+                artifact,
+                files: Vec::new(),
+            },
         };
-        spawn_core::redact::redact_event(&mut kind);
-        let kind =
-            serde_json::to_value(&kind).map_err(|error| StoreError::Backend(error.to_string()))?;
-        let execution = Some(job_id.to_string());
-        let key = Some(format!("node-return:{job_id}:{lease_epoch}"));
-        let row = self.query_one(
-            crate::event_log::APPEND,
-            &[
-                &agent,
-                &session,
-                &execution,
-                &spawn_core::event::Source::Bridge.as_str(),
-                &key,
-                &kind,
-            ],
-        )?;
-        Ok(row.get("out_inserted"))
+        Ok(self.append(event)?.inserted)
     }
 
     /// One remote job, or `None`.

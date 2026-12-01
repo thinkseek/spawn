@@ -6,19 +6,80 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::error::{ControlRecordError, invariant_err};
 use super::vocab::GateVerdict;
 use super::wire::{GradeWire, deserialize_opt_grade_wire, deserialize_opt_vec_i64};
 
-/// Payload for `task.delivered`.
+/// Payload for `task.delivered`: a task delivered either to its session on
+/// this host (`command_id`, the delivering command) or to an agent on a
+/// node (`remote_job`, AR-5C `spawn task remote`), exactly one of the two
+/// ([`Self::delivery`]); a record naming neither, or both, is refused when
+/// read, in every mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "TaskDeliveredWire")]
 pub struct TaskDeliveredRecord {
-    /// Task ID whose assignment command was delivered.
+    /// Task ID that was delivered.
     pub id: i64,
-    /// Delivered command ID.
-    pub command_id: i64,
+    /// Delivered command ID, for a session on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<i64>,
+    /// The agent job it was delivered as, for an agent on a node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_job: Option<String>,
     /// Forward-compatible extra JSON fields.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Where a task was delivered ([`TaskDeliveredRecord::delivery`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDelivery<'a> {
+    /// To its session on this host, by this command.
+    Command(i64),
+    /// To an agent on a node, as this job.
+    Remote(&'a str),
+}
+
+impl TaskDeliveredRecord {
+    /// Where the task was delivered: a command or a remote job, exactly one.
+    pub fn delivery(&self) -> Result<TaskDelivery<'_>, ControlRecordError> {
+        match (self.command_id, self.remote_job.as_deref()) {
+            (Some(command), None) => Ok(TaskDelivery::Command(command)),
+            (None, Some(job)) if !job.trim().is_empty() => Ok(TaskDelivery::Remote(job)),
+            _ => Err(invariant_err(
+                "task.delivered",
+                "exactly one of `command_id` (a session on this host) and `remote_job` (an \
+                 agent on a node) is required",
+            )),
+        }
+    }
+}
+
+/// [`TaskDeliveredRecord`] as read, before its delivery is checked.
+#[derive(Deserialize)]
+struct TaskDeliveredWire {
+    id: i64,
+    #[serde(default)]
+    command_id: Option<i64>,
+    #[serde(default)]
+    remote_job: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+impl TryFrom<TaskDeliveredWire> for TaskDeliveredRecord {
+    type Error = ControlRecordError;
+
+    fn try_from(wire: TaskDeliveredWire) -> Result<Self, Self::Error> {
+        let record = Self {
+            id: wire.id,
+            command_id: wire.command_id,
+            remote_job: wire.remote_job,
+            extra: wire.extra,
+        };
+        record.delivery()?;
+        Ok(record)
+    }
 }
 
 /// Payload for `task.report_unfinished`.

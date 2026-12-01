@@ -904,7 +904,6 @@ fn a_task_on_a_node_is_no_stall_while_its_job_is_active_and_escalated_once_it_is
     for state in ["queued", "leased", "result_pending", "completed"] {
         let found = stalls(json!({"tasks": [on_a_node(Some(state), 36_000_000)]}));
         assert!(items(&[], &tasks, &found, &bounds()).is_empty(), "{state}");
-        assert!(super::dead_remote_jobs(&found).is_empty(), "{state}");
     }
     // Ended any other way: escalated at once, from its delivery.
     for state in [Some("dead_letter"), Some("cancelled"), None] {
@@ -912,13 +911,12 @@ fn a_task_on_a_node_is_no_stall_while_its_job_is_active_and_escalated_once_it_is
         let item = only(&items(&[], &tasks, &found, &bounds())).clone();
         assert_eq!(item.id, "stall-7-activity-140", "{state:?}");
         assert!(item.line.contains(REMOTE_JOB), "{}", item.line);
-        assert!(item.line.contains("never runs its agent on this host"), "{}", item.line);
+        assert!(
+            item.line.contains("never runs its agent on this host"),
+            "{}",
+            item.line
+        );
     }
-    // Only a dead-lettered job raises its alert.
-    let dead = stalls(json!({"tasks": [on_a_node(Some("dead_letter"), 1_000)]}));
-    assert_eq!(super::dead_remote_jobs(&dead), [(7, REMOTE_JOB.to_string())]);
-    let gone = stalls(json!({"tasks": [on_a_node(None, 1_000)]}));
-    assert!(super::dead_remote_jobs(&gone).is_empty());
 }
 
 #[test]
@@ -929,5 +927,4 @@ fn a_task_delivered_here_is_measured_as_before() {
     task["record"]["remote_job"] = serde_json::Value::Null;
     let found = stalls(json!({"tasks": [task]}));
     assert!(items(&facts, &tasks, &found, &bounds()).is_empty());
-    assert!(super::dead_remote_jobs(&found).is_empty());
 }

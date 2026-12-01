@@ -197,7 +197,7 @@ mod tests;
 
 pub(crate) use attempts::{delivered, delivery_of, delivery_spent, reissues};
 pub(crate) use before_send::{prepare, text_len};
-pub(crate) use binding::under_held_contract;
+pub(crate) use binding::{delivered_task, under_held_contract};
 pub(crate) use cancel::{Cancelled, notice_task};
 pub(crate) use context_files::{context_store, materialize_contexts};
 pub(crate) use engines::{EngineReady, Engines};

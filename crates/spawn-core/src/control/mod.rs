@@ -99,10 +99,10 @@ pub use source_records::{
 pub use task_assigned::{TaskAssignedRecord, TaskOrigin};
 pub use task_gated::{GateOutcome, HostRetry, TaskGatedRecord};
 pub use task_records::{
-    TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskForkFailedRecord,
-    TaskHeldRecord, TaskLandedRecord, TaskOverBudgetRecord, TaskReleasedRecord,
-    TaskReportUnfinishedRecord, TaskReroutedRecord, TaskRestartedRecord, TaskReviewedRecord,
-    TaskShadowGatedRecord, TaskStolenRecord,
+    TaskAbortedRecord, TaskCancelledRecord, TaskDeliveredRecord, TaskDelivery,
+    TaskForkFailedRecord, TaskHeldRecord, TaskLandedRecord, TaskOverBudgetRecord,
+    TaskReleasedRecord, TaskReportUnfinishedRecord, TaskReroutedRecord, TaskRestartedRecord,
+    TaskReviewedRecord, TaskShadowGatedRecord, TaskStolenRecord,
 };
 pub use task_reported::{ReportBody, TaskReportedRecord};
 pub use vocab::{

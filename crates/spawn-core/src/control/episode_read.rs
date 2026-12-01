@@ -223,18 +223,24 @@ impl TaskEpisode {
                 EPISODE_KIND,
                 "`deliveries` without `delivered_at_ms`",
             )),
+            // A delivery to a node names its job instead of a command.
             (count @ 1.., None, Some(_))
-                if count > 1
-                    || self
-                        .stages
-                        .iter()
-                        .any(|s| s.kind == ControlRecordKind::TaskDelivered) =>
+                if self.last_remote_job.is_none()
+                    && (count > 1
+                        || self
+                            .stages
+                            .iter()
+                            .any(|s| s.kind == ControlRecordKind::TaskDelivered)) =>
             {
                 Err(invariant_err(
                     EPISODE_KIND,
-                    "`task.delivered` without `last_command_id`",
+                    "`task.delivered` without `last_command_id` or `last_remote_job`",
                 ))
             }
+            (_, Some(_), _) if self.last_remote_job.is_some() => Err(invariant_err(
+                EPISODE_KIND,
+                "`last_command_id` and `last_remote_job` both set",
+            )),
             (count @ 1.., command_id, Some(at_ms)) => Ok(EpisodeDelivery::Delivered {
                 command_id,
                 at_ms,

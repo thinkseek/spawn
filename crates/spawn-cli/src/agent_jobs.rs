@@ -9,30 +9,38 @@
 //!   prompt, inline only and at most [`MAX_PROMPT_BYTES`] (a grant is capped
 //!   at 8 KiB); it takes an engine slot (`agent_<engine>`) and, unattended,
 //!   [`UNATTENDED_TMPFS_MB`] of the node's L0. It is queued with the task's
-//!   `task.delivered` in one transaction (`spawn_task_delivered_remote`).
-//! - **Collection** ([`collect`], every integrator pass while
-//!   `SPAWN_NODE_RESULTS` is set): each completed agent job whose result is
-//!   in `<results>/<job>.<epoch>/` is read. Its bundle is checked (size and
-//!   SHA-256), fetched into the source's mirror and pushed without force to
+//!   `task.delivered` in one transaction (`spawn_task_delivered_remote`),
+//!   which a delivery to the task's session on this host excludes, either
+//!   way round. A task with a contract is never delivered so: its report is
+//!   a handoff sealed under the contract.
+//! - **Collection** ([`collect`], every integrator pass while a remote
+//!   spool is configured, shared directories or the gateway's admin
+//!   bridge): each completed agent job's stored result is read. Its bundle
+//!   is checked (size and SHA-256), fetched into the source's mirror, its
+//!   head checked (a commit on the job's base), and pushed without force to
 //!   the agent's `spawn/<agent>`; the head is recorded as the agent's
 //!   checkpoint (`artifact.committed`, reason `node_returned`, under the
-//!   job's execution) and the report as the task's (`task.reported` naming
-//!   the head); then the run is judged valid. Anything else is the node's
-//!   fault, judged on the ledger alone ([`Failure`],
+//!   job's execution `exec_<job>`) and the report as the task's
+//!   (`task.reported` naming the head, only while the task is still
+//!   delivered as this job); then the run is judged valid. Anything else is
+//!   the node's fault, judged on the ledger alone ([`Failure`],
 //!   `spawn_remote_job_fault`): never on the task, its halts or its
 //!   back-offs.
 //! - A job that ends dead-lettered raises an alert ([`alert_dead_letter`])
 //!   and waits for a person: this host never starts an agent session for it
 //!   (owner decision 3A).
 //!
-//! A job's results directory is removed only once the ledger has judged its
+//! A job's stored result is removed only once the ledger has judged its
 //! run, so a pass that fails on the way (a source not reached, the ledger
 //! not answering) leaves it for the next pass, which does the same steps
-//! again: the push of the same head, the checkpoint (keyed
-//! `node-return:<job>:<epoch>`) and the report are each done once.
+//! again: the push of the same head (one the branch holds already is
+//! pushed), the checkpoint (keyed `node-return:<job>:<epoch>`) and the
+//! report are each done once. Results whose judgement a pass recorded and
+//! then stopped before removing are swept on later passes ([`sweep`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -51,6 +59,7 @@ use spawn_postgres::{
 };
 
 use crate::Flags;
+use crate::integrate::{AgentResultUnread, AgentResults};
 use crate::push::Pushed;
 
 /// The engine a remote agent runs unless `--engine` names another.
@@ -74,16 +83,24 @@ pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this
      change you want kept, on the current branch) and write your report to `.spawn/report.md`: \
      what you changed, how you checked it, and what is left open.";
 
-/// The results directory the gateway writes (shared with it).
-const RESULTS_ENV: &str = "SPAWN_NODE_RESULTS";
+/// The flags `spawn task remote` takes; any other is refused.
+const FLAGS: [&str; 6] = ["id", "engine", "model", "attended-on", "timeout-s", "root"];
 
 /// The bundle that follows an agent's log in its stored result.
 const BUNDLE: &str = "bundle";
 
-/// The wrapper errors that are no fault of the node's run (AR-5C §3.5): the
-/// job's own L0 footprint (spilled to the same node's L1), the node's disk,
-/// a cooperative drain. Each queues the job again, the node not struck.
-const REQUEUED: [&str; 3] = [TMPFS_BUDGET_EXCEEDED, SCRATCH_BUDGET_EXCEEDED, AGENT_DRAINED];
+/// The wrapper errors that are no fault of the node's run (AR-5C §3.5,
+/// `docs/ar-5b-remote-agent-contract.md`): the job's own L0 footprint
+/// (spilled to the same node's L1) and a cooperative drain. Each queues the
+/// job again, the node not struck. The node's own disk
+/// ([`SCRATCH_BUDGET_EXCEEDED`]) strikes it.
+const REQUEUED: [&str; 2] = [TMPFS_BUDGET_EXCEEDED, AGENT_DRAINED];
+
+/// How far back a pass looks for judged results to sweep ([`sweep`]).
+const SWEEP_WINDOW: Duration = Duration::from_hours(24);
+
+/// The judged results a sweep removed in this process (once each).
+static SWEPT: Mutex<BTreeSet<(String, i64)>> = Mutex::new(BTreeSet::new());
 
 /// The ref a returned head is fetched to in the source's mirror, under the
 /// job's id; kept after a push the source refused, so the work stays
@@ -111,14 +128,21 @@ impl Remote {
         flags: &Flags,
         lookup: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self, String> {
+        if let Some(unknown) = flags.names().find(|name| !FLAGS.contains(name)) {
+            return Err(format!(
+                "spawn task remote takes --{}, not --{unknown}",
+                FLAGS.join(", --")
+            ));
+        }
         let task = flags
             .get("id")
             .and_then(|text| text.trim().parse::<i64>().ok())
             .filter(|id| *id > 0)
             .ok_or("--id N, the task to deliver, is required")?;
-        let engine = flags
-            .get("engine")
-            .map_or_else(|| DEFAULT_ENGINE.to_string(), |text| text.trim().to_string());
+        let engine = flags.get("engine").map_or_else(
+            || DEFAULT_ENGINE.to_string(),
+            |text| text.trim().to_string(),
+        );
         if !is_engine(&engine) {
             return Err(format!("--engine {engine:?} is not an engine's name"));
         }
@@ -223,7 +247,8 @@ pub(crate) struct Job<'a> {
 /// The job as `spawn_task_delivered_remote` queues it: an engine slot, and
 /// unattended the L0 it takes (`oneshot`); attended, the operator's own
 /// disk (`interactive`). Its `env` ties the session to the task, the
-/// mission and the job's execution (the job id).
+/// mission and the job's execution (`exec_<job id>`, the execution its
+/// events and its return are recorded under).
 pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
     let remote = job.remote;
     let mut cost = BTreeMap::from([(format!("agent_{}", remote.engine), 1)]);
@@ -257,7 +282,7 @@ pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
             "env": {
                 "SPAWN_TASK_ID": job.task.to_string(),
                 "SPAWN_MISSION_ID": job.mission.to_string(),
-                "SPAWN_EXECUTION_ID": job.job_id,
+                "SPAWN_EXECUTION_ID": format!("exec_{}", job.job_id),
             },
             "artifact_urls": job.artifacts,
         }),
@@ -295,6 +320,10 @@ struct TaskFacts {
     /// The job its latest delivery names, if it was delivered to a node.
     #[serde(default)]
     remote_job: Option<String>,
+    /// Whether it has a contract: its report is then a handoff sealed
+    /// under it, which a remote agent does not seal.
+    #[serde(default)]
+    contracted: bool,
 }
 
 impl TaskFacts {
@@ -329,6 +358,12 @@ pub(crate) fn dispatch(
             ));
         }
     };
+    if facts.contracted {
+        return Err(format!(
+            "task {task} has a contract: its report is a handoff sealed under it, which a remote \
+             agent does not seal; deliver it to a session on this host"
+        ));
+    }
     let source = facts.source.as_deref().ok_or_else(|| {
         format!("task {task}'s mission has no source: a remote agent works on a repository")
     })?;
@@ -351,7 +386,8 @@ pub(crate) fn dispatch(
         .map_err(|error| format!("task {task}: {error}"))?;
     if !delivered {
         return Err(format!(
-            "task {task} was not delivered: it is no longer assigned or sent back"
+            "task {task} was not delivered: it is no longer assigned or sent back, or a delivery \
+             to its session on this host is under way"
         ));
     }
     Ok(json!({
@@ -416,6 +452,9 @@ pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
         Ok(RunOutcome::SelfFenced) => Failure::requeue("self_fenced", "the node fenced itself"),
         Ok(RunOutcome::WrapperError(wrapper)) if REQUEUED.contains(&wrapper) => {
             Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
+        }
+        Ok(RunOutcome::WrapperError(SCRATCH_BUDGET_EXCEEDED)) => {
+            Failure::node(SCRATCH_BUDGET_EXCEEDED, "the node ran out of its own disk")
         }
         Ok(RunOutcome::WrapperError(wrapper)) => {
             Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}"))
@@ -504,13 +543,13 @@ enum Stop {
     Later(String),
 }
 
-/// Collect every completed agent job whose result the gateway stored under
+/// Collect every completed agent job whose result the gateway stored in
 /// `results`, with the integrator's mirrors under `root`: one line each,
-/// and what each came to.
+/// and what each came to; then the judged results left behind are swept.
 pub(crate) fn collect(
     store: &PostgresStore,
     root: &Path,
-    results: &Path,
+    results: &AgentResults,
 ) -> Vec<(String, Collected)> {
     let jobs = match store.remote_agent_jobs_completed() {
         Ok(jobs) => jobs,
@@ -521,64 +560,91 @@ pub(crate) fn collect(
     };
     let mut collected = Vec::new();
     for job in jobs {
-        let dir = results.join(format!("{}.{}", job.job_id, job.lease_epoch));
-        if !dir.is_dir() {
-            continue;
-        }
-        let outcome = collect_one(store, root, &job, &dir);
-        match &outcome {
-            Collected::Reported { task, head } => println!(
-                "integrate: task {task}: its remote agent {} returned {head}: pushed and reported",
-                job.job_id
+        let outcome = match results.read(&job.job_id, job.lease_epoch) {
+            Ok(Some(dir)) => collect_one(store, root, results, &job, dir.path()),
+            // Not stored yet: the gateway answers for it on a later pass.
+            Ok(None) => continue,
+            Err(AgentResultUnread::Unreached(why)) => Collected::Later(why),
+            Err(AgentResultUnread::Unreadable(why)) => fault(
+                store,
+                results,
+                &job,
+                Failure::node("unreadable_result", why),
             ),
-            Collected::Unclaimed(why) => println!(
-                "integrate: remote agent {} judged valid, nothing reported: {why}",
-                job.job_id
-            ),
-            Collected::Faulted { failure, next } => println!(
-                "integrate: remote agent {} on {}: {} ({}): strike {}, next {next:?}",
-                job.job_id, job.node, failure.evidence, failure.reason, failure.strike
-            ),
-            Collected::Later(why) => eprintln!(
-                "integrate: remote agent {}: collected on a later pass: {why}",
-                job.job_id
-            ),
-        }
+        };
+        say(&job, &outcome);
         collected.push((job.job_id, outcome));
     }
+    sweep(store, results);
+    alert_dead_waiting(store);
     collected
 }
 
-/// [`collect`] on `SPAWN_NODE_RESULTS` (an absolute directory shared with
-/// the gateway), from the integrator's pass; nothing when it is unset.
+/// The alert of every dead-lettered agent job whose task still waits on
+/// it (a node lost it, or it ran out of attempts, with no result to
+/// collect), once per job: a job the collection dead-lettered has its own
+/// alert, raised first, with its reason.
+fn alert_dead_waiting(store: &PostgresStore) {
+    match store.remote_agent_jobs_dead_waiting() {
+        Ok(dead) => {
+            for (job, task) in dead {
+                let why = "its job is dead-lettered: a node lost it, or it ran out of attempts";
+                alert_dead_letter(store, &job, Some(task), why);
+            }
+        }
+        Err(error) => eprintln!("integrate: the remote agents' dead letters: {error}"),
+    }
+}
+
+/// The line of what collecting `job` came to.
+fn say(job: &RemoteAgentCompleted, outcome: &Collected) {
+    let id = &job.job_id;
+    match outcome {
+        Collected::Reported { task, head } => {
+            println!("integrate: task {task}: its remote agent {id} returned {head}: reported");
+        }
+        Collected::Unclaimed(why) => {
+            println!("integrate: remote agent {id} judged valid, nothing reported: {why}");
+        }
+        Collected::Faulted { failure, next } => println!(
+            "integrate: remote agent {id} on {}: {} ({}): strike {}, next {next:?}",
+            job.node, failure.evidence, failure.reason, failure.strike
+        ),
+        Collected::Later(why) => {
+            eprintln!("integrate: remote agent {id}: collected on a later pass: {why}");
+        }
+    }
+}
+
+/// [`collect`] on the remote spool this host's settings configure (a
+/// gate's: `SPAWN_NODE_ARTIFACTS` and `SPAWN_NODE_RESULTS`, or the admin
+/// bridge), from the integrator's pass; nothing when none is.
 pub(crate) fn collect_from_env(store: &PostgresStore, root: &Path) {
-    let Some(results) = crate::config::env_value(RESULTS_ENV)
-        .map(|text| PathBuf::from(text.trim()))
-        .filter(|path| path.is_absolute())
-    else {
-        return;
-    };
-    collect(store, root, &results);
+    match AgentResults::configured(root, &crate::config::env_value) {
+        Ok(Some(results)) => {
+            collect(store, root, &results);
+        }
+        Ok(None) => {}
+        Err(why) => eprintln!("integrate: the remote agents' results: {why}"),
+    }
 }
 
 /// One completed job, its result in `dir`.
 fn collect_one(
     store: &PostgresStore,
     root: &Path,
+    results: &AgentResults,
     job: &RemoteAgentCompleted,
     dir: &Path,
 ) -> Collected {
-    let meta = match read_meta(dir, job) {
-        Ok(meta) => meta,
-        Err(failure) => return fault(store, job, failure, dir),
-    };
-    let returned = match ending(&meta) {
-        Ok(returned) => returned.clone(),
-        Err(failure) => return fault(store, job, failure, dir),
-    };
-    let bundle = match check_bundle(dir, &returned) {
-        Ok(bundle) => bundle,
-        Err(failure) => return fault(store, job, failure, dir),
+    let checked = read_meta(dir, job).and_then(|meta| {
+        let returned = ending(&meta)?.clone();
+        let bundle = check_bundle(dir, &returned)?;
+        Ok((returned, bundle))
+    });
+    let (returned, bundle) = match checked {
+        Ok(checked) => checked,
+        Err(failure) => return fault(store, results, job, failure),
     };
     let base = match store.remote_job(&job.job_id) {
         Ok(Some(row)) => row.base_commit,
@@ -587,10 +653,15 @@ fn collect_one(
     };
     if base.as_deref() != Some(returned.base.as_str()) {
         let reason = format!("it returned work on {}, not on its base", returned.base);
-        return fault(store, job, Failure::node("base_mismatch", reason), dir);
+        return fault(store, results, job, Failure::node("base_mismatch", reason));
     }
     let Some(task) = job.task_id else {
-        return valid(store, job, dir, Collected::Unclaimed("it serves no task".into()));
+        return valid(
+            store,
+            results,
+            job,
+            Collected::Unclaimed("it serves no task".into()),
+        );
     };
     let facts = match TaskFacts::read(store, task) {
         Ok(facts) => facts,
@@ -598,32 +669,63 @@ fn collect_one(
     };
     if facts.state != "delivered" || facts.remote_job.as_deref() != Some(job.job_id.as_str()) {
         let why = format!("task {task} is {} and no longer waits for it", facts.state);
-        return valid(store, job, dir, Collected::Unclaimed(why));
+        return valid(store, results, job, Collected::Unclaimed(why));
     }
     let Some(source) = facts.source.as_deref() else {
         let why = format!("task {task}'s mission has no source");
-        return valid(store, job, dir, Collected::Unclaimed(why));
+        return valid(store, results, job, Collected::Unclaimed(why));
     };
-    match deliver_work(store, root, job, &facts, source, &returned, bundle.as_deref()) {
+    match deliver_work(
+        store,
+        root,
+        job,
+        &facts,
+        source,
+        &returned,
+        bundle.as_deref(),
+    ) {
         Ok(()) => {}
-        Err(Stop::Fault(failure)) => return fault(store, job, failure, dir),
+        Err(Stop::Fault(failure)) => return fault(store, results, job, failure),
         Err(Stop::Later(why)) => return Collected::Later(why),
     }
-    let report = if returned.report.trim().is_empty() {
+    report(store, results, job, task, returned)
+}
+
+/// The task's report of `returned`, only while the task is still delivered
+/// as `job` (`spawn_task_reported_remote`), then the run judged valid.
+fn report(
+    store: &PostgresStore,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    task: i64,
+    returned: AgentReturn,
+) -> Collected {
+    let text = if returned.report.trim().is_empty() {
         "(the remote agent wrote no report)"
     } else {
         returned.report.as_str()
     };
-    if let Err(error) = store.task_reported_with(task, report, Some(&returned.head)) {
-        return Collected::Later(format!("report task {task}: {error}"));
+    match store.task_reported_remote(task, &job.job_id, text, &returned.head) {
+        Ok(true) => {
+            let head = returned.head;
+            valid(store, results, job, Collected::Reported { task, head })
+        }
+        Ok(false) => {
+            let why = format!(
+                "task {task} took no report: it is no longer delivered as {} (its work is on \
+                 the agent's branch at {})",
+                job.job_id, returned.head
+            );
+            valid(store, results, job, Collected::Unclaimed(why))
+        }
+        Err(error) => Collected::Later(format!("report task {task}: {error}")),
     }
-    let head = returned.head;
-    valid(store, job, dir, Collected::Reported { task, head })
 }
 
 /// The returned head on the agent's branch and on its record: fetched from
-/// `bundle` into the source's mirror (when there are commits), pushed
-/// without force to `spawn/<agent>`, and recorded as the agent's checkpoint.
+/// `bundle` into the source's mirror (when there are commits), checked (a
+/// commit, on the job's base), pushed without force to `spawn/<agent>` (or
+/// found there already), and recorded as the agent's checkpoint.
 fn deliver_work(
     store: &PostgresStore,
     root: &Path,
@@ -643,27 +745,22 @@ fn deliver_work(
         )));
     }
     let scratch = match bundle {
-        Some(bundle) => Some(
-            fetch_bundle(&path, bundle, &job.job_id, &returned.head).map_err(Stop::Fault)?,
-        ),
+        Some(bundle) => {
+            Some(fetch_bundle(&path, bundle, &job.job_id, &returned.head).map_err(Stop::Fault)?)
+        }
         None => None,
     };
-    let agent = facts.agent_id.as_str();
-    match crate::push::push_commit(&mirror, source, &returned.head, agent) {
-        Pushed::Done => {}
-        // The work stays in the mirror at its scratch ref for a person.
-        Pushed::Rejected(why) => {
-            let kept = scratch.as_deref().unwrap_or("its base");
-            return Err(Stop::Fault(Failure::dead(
-                "non_fast_forward",
-                format!("spawn/{agent} refused {} ({why}); kept at {kept}", returned.head),
-            )));
+    if let Err(failure) = check_head(&path, &returned.base, &returned.head) {
+        if let Some(scratch) = &scratch {
+            let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
         }
-        Pushed::Failed(why) => return Err(Stop::Later(format!("push to {source}: {why}"))),
+        return Err(Stop::Fault(failure));
     }
+    push_head(&mirror, source, job, facts, returned, scratch.as_deref())?;
     if let Some(scratch) = &scratch {
         let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
     }
+    let agent = facts.agent_id.as_str();
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(&mirror),
         branch: BranchName::new(agent).map_err(|error| Stop::Later(error.to_string()))?,
@@ -671,9 +768,112 @@ fn deliver_work(
             .map_err(|error| Stop::Later(error.to_string()))?,
     };
     store
-        .node_return_record(agent, &facts.session_id, &job.job_id, job.lease_epoch, artifact)
+        .node_return_record(
+            agent,
+            &facts.session_id,
+            &job.job_id,
+            job.lease_epoch,
+            artifact,
+        )
         .map(|_| ())
         .map_err(|error| Stop::Later(format!("record {}'s return: {error}", job.job_id)))
+}
+
+/// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
+/// tree or blob) that `base` is an ancestor of. Anything else is the
+/// node's fault, and nothing is pushed.
+fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Failure> {
+    let kind = git(&["--git-dir", mirror, "cat-file", "-t", head]).unwrap_or_default();
+    if kind.trim() != "commit" {
+        return Err(Failure::node(
+            "not_a_commit",
+            format!(
+                "the returned head {head} is a {}, not a commit",
+                kind.trim()
+            ),
+        ));
+    }
+    let on_base = git(&[
+        "--git-dir",
+        mirror,
+        "merge-base",
+        "--is-ancestor",
+        base,
+        head,
+    ]);
+    if on_base.is_err() {
+        return Err(Failure::node(
+            "unrelated_head",
+            format!("the returned head {head} is not work on its base {base}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `returned.head` pushed without force to the source's `spawn/<agent>`. A
+/// refusal is no refusal when the branch holds the head already (a pass
+/// that pushed it and stopped before its judgement); otherwise the branch
+/// moved on, and the job is dead-lettered with its work kept in the mirror
+/// at `scratch` for a person.
+fn push_head(
+    mirror: &Path,
+    source: &str,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    returned: &AgentReturn,
+    scratch: Option<&str>,
+) -> Result<(), Stop> {
+    let agent = facts.agent_id.as_str();
+    match crate::push::push_commit(mirror, source, &returned.head, agent) {
+        Pushed::Done => Ok(()),
+        Pushed::Rejected(why) => {
+            if branch_holds(mirror, source, agent, &job.job_id, &returned.head) {
+                return Ok(());
+            }
+            let kept = scratch.unwrap_or("its base");
+            Err(Stop::Fault(Failure::dead(
+                "non_fast_forward",
+                format!(
+                    "spawn/{agent} refused {} ({why}); kept at {kept}",
+                    returned.head
+                ),
+            )))
+        }
+        Pushed::Failed(why) => Err(Stop::Later(format!("push to {source}: {why}"))),
+    }
+}
+
+/// Whether the source's `spawn/<agent>` holds `head` (at it, or behind
+/// it), read into the mirror at a scratch ref of `job`'s.
+fn branch_holds(mirror: &Path, source: &str, agent: &str, job: &str, head: &str) -> bool {
+    let path = mirror.to_string_lossy().to_string();
+    let Ok(source) = crate::sources::MissionSource::parse(source) else {
+        return false;
+    };
+    let tip = format!("{RETURNS_REF}/{job}.tip");
+    let wanted = format!("+refs/heads/spawn/{agent}:{tip}");
+    let fetched = git(&[
+        "--git-dir",
+        &path,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        source.as_str(),
+        &wanted,
+    ]);
+    let holds = fetched.is_ok()
+        && git(&[
+            "--git-dir",
+            &path,
+            "merge-base",
+            "--is-ancestor",
+            head,
+            &tip,
+        ])
+        .is_ok();
+    let _ = git(&["--git-dir", &path, "update-ref", "-d", &tip]);
+    holds
 }
 
 /// `git` with `arguments`, its stdout.
@@ -683,7 +883,14 @@ fn git(arguments: &[&str]) -> Result<String, String> {
 
 /// Whether `mirror` holds `commit`.
 fn holds(mirror: &str, commit: &str) -> bool {
-    git(&["--git-dir", mirror, "cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
+    git(&[
+        "--git-dir",
+        mirror,
+        "cat-file",
+        "-e",
+        &format!("{commit}^{{commit}}"),
+    ])
+    .is_ok()
 }
 
 /// Whether `mirror` holds `base`, the bundle's prerequisite, after fetching
@@ -695,7 +902,10 @@ fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
     let Ok(source) = crate::sources::MissionSource::parse(source) else {
         return false;
     };
-    for wanted in ["refs/heads/main".to_string(), format!("refs/heads/spawn/{agent}")] {
+    for wanted in [
+        "refs/heads/main".to_string(),
+        format!("refs/heads/spawn/{agent}"),
+    ] {
         let fetched = git(&[
             "--git-dir",
             mirror,
@@ -755,13 +965,13 @@ fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<St
 }
 
 /// `job`'s run judged the node's fault (`spawn_remote_job_fault`), its
-/// results removed once the ledger answered; a job it dead-lettered raises
-/// an alert. A ledger error leaves both for a later pass.
+/// stored result removed once the ledger answered; a job it dead-lettered
+/// raises an alert. A ledger error leaves both for a later pass.
 fn fault(
     store: &PostgresStore,
+    results: &AgentResults,
     job: &RemoteAgentCompleted,
     failure: Failure,
-    dir: &Path,
 ) -> Collected {
     match store.remote_job_fault(
         &job.job_id,
@@ -771,7 +981,7 @@ fn fault(
         failure.next,
     ) {
         Ok(outcome) => {
-            remove_results(dir);
+            results.remove(&job.job_id, job.lease_epoch);
             let next = outcome.next();
             if next == Some(FaultNext::DeadLetter) {
                 alert_dead_letter(store, &job.job_id, job.task_id, &failure.reason);
@@ -782,29 +992,54 @@ fn fault(
     }
 }
 
-/// `job`'s run judged valid (`spawn_remote_job_valid`), its results removed
-/// once the ledger answered; `collected` is what it came to.
+/// `job`'s run judged valid (`spawn_remote_job_valid`), its stored result
+/// removed once the ledger answered; `collected` is what it came to.
 fn valid(
     store: &PostgresStore,
+    results: &AgentResults,
     job: &RemoteAgentCompleted,
-    dir: &Path,
     collected: Collected,
 ) -> Collected {
     match store.remote_job_valid(&job.job_id, job.lease_epoch) {
         Ok(_) => {
-            remove_results(dir);
+            results.remove(&job.job_id, job.lease_epoch);
             collected
         }
         Err(error) => Collected::Later(format!("judge {} valid: {error}", job.job_id)),
     }
 }
 
-/// A judged job's results directory, removed (said when it cannot be).
-fn remove_results(dir: &Path) {
-    if let Err(error) = std::fs::remove_dir_all(dir)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("integrate: remove {}: {error}", dir.display());
+/// The judged results the gateway's spool still holds, removed: a pass
+/// that recorded a judgement and stopped before the removal leaves one. In
+/// a shared spool, every agent result whose job has moved past its epoch
+/// (nothing collects it again); through either spool, the results judged
+/// in the last [`SWEEP_WINDOW`], each once in this process.
+fn sweep(store: &PostgresStore, results: &AgentResults) {
+    for (job, epoch) in results.left() {
+        if let Ok(Some(row)) = store.remote_job(&job)
+            && row.lease_epoch > epoch
+        {
+            results.remove(&job, epoch);
+        }
+    }
+    let window = i64::try_from(SWEEP_WINDOW.as_millis()).unwrap_or(i64::MAX);
+    let settled = store
+        .now_ms()
+        .and_then(|now| store.remote_agent_results_settled(now.saturating_sub(window)));
+    let settled = match settled {
+        Ok(settled) => settled,
+        Err(error) => {
+            eprintln!("integrate: the remote agents' judged results: {error}");
+            return;
+        }
+    };
+    let mut swept = SWEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (job, epoch) in settled {
+        if swept.insert((job.clone(), epoch)) {
+            results.remove(&job, epoch);
+        }
     }
 }
 

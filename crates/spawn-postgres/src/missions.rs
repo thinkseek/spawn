@@ -2990,6 +2990,35 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Submit a delivery's command for task `task` (`submission`, keyed
+    /// `deliver-<task>-…`), as `principal`, only while the task waits for
+    /// one (`assigned` or `revise`), under the mission's lock every
+    /// delivery takes (`spawn_task_delivery_submit`): a delivery planned
+    /// before the task went to a node is never sent. The command, or `None`
+    /// when nothing was submitted.
+    pub fn task_delivery_submit(
+        &self,
+        task: i64,
+        principal: &spawn_core::id::Principal,
+        submission: &spawn_core::command::Submission,
+    ) -> Result<Option<spawn_core::id::CommandId>, StoreError> {
+        let action = serde_json::to_value(&submission.action)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let row = self.query_one(
+            "select spawn_task_delivery_submit($1, $2, $3, $4, $5, $6)",
+            &[
+                &task,
+                &principal.as_str(),
+                &submission.idempotency_key.as_str(),
+                &submission.agent_id.as_str(),
+                &submission.session_id.as_str(),
+                &action,
+            ],
+        )?;
+        let id: Option<i64> = row.get(0);
+        Ok(id.map(|id| spawn_core::id::CommandId(id.unsigned_abs())))
+    }
+
     /// Store a delivered task's report, naming no checkpoint.
     pub fn task_reported(&self, task: i64, report: &str) -> Result<bool, StoreError> {
         let row = self.query_one(
@@ -3011,6 +3040,24 @@ impl PostgresStore {
         let row = self.query_one(
             "select spawn_task_reported($1, $2, $3)",
             &[&task, &masked(report), &commit],
+        )?;
+        Ok(row.get(0))
+    }
+
+    /// A remote agent's report of `task`, naming its returned `commit`
+    /// (AR-5C collection): recorded only while the task's latest delivery
+    /// is agent job `job` (`spawn_task_reported_remote`, under the
+    /// mission's lock). False, and nothing recorded, otherwise.
+    pub fn task_reported_remote(
+        &self,
+        task: i64,
+        job: &str,
+        report: &str,
+        commit: &str,
+    ) -> Result<bool, StoreError> {
+        let row = self.query_one(
+            "select spawn_task_reported_remote($1, $2, $3, $4)",
+            &[&task, &job, &masked(report), &commit],
         )?;
         Ok(row.get(0))
     }

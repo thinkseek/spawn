@@ -837,19 +837,30 @@ fn now_ms() -> i64 {
     spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
 }
 
-/// Submit one order as the dispatcher. An order that delivers a task does
-/// not move it: the task is marked delivered once the command succeeded.
-fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<(), String> {
+/// Submit one order as the dispatcher: whether it was. An order that
+/// delivers a task does not move it: the task is marked delivered once the
+/// command succeeded. Its command is submitted only while the task still
+/// waits for a delivery, under the lock a delivery to a node takes
+/// (`PostgresStore::task_delivery_submit`, AR-5C): a delivery planned
+/// before the task went to a node is not sent.
+fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<bool, String> {
+    let task = deliver::delivered_task(&order.key);
     let submission = Submission {
         agent_id: AgentId::new(order.agent_id).map_err(|error| error.to_string())?,
         session_id: SessionId::new(order.session_id).map_err(|error| error.to_string())?,
         idempotency_key: IdempotencyKey::new(order.key).map_err(|error| error.to_string())?,
         action: order.action,
     };
-    store
-        .submit(principal, &submission)
+    let Some(task) = task else {
+        store
+            .submit(principal, &submission)
+            .map_err(|error| error.to_string())?;
+        return Ok(true);
+    };
+    let submitted = store
+        .task_delivery_submit(task, principal, &submission)
         .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok(submitted.is_some())
 }
 
 /// One pass's plan, read from the store before anything is submitted.
@@ -1001,12 +1012,6 @@ pub(crate) fn read_plan(
     // deliveries: the next pass measures the same stalls again.
     match load_stalls(store) {
         Ok(stalls) => {
-            // A task's remote agent that will not run again: its alert, once
-            // per job; nothing delivers it again here (AR-5C §3.6).
-            for (task, job) in stall::dead_remote_jobs(&stalls) {
-                let why = "its job is dead-lettered";
-                crate::agent_jobs::alert_dead_letter(store, &job, Some(task), why);
-            }
             host.extend(stall::items(&rows, &work, &stalls, bounds));
             // Stalls and jobs are measured on the database's clock, which
             // `stalls.now_ms` names; the loop waits on its own. Only the
@@ -1340,8 +1345,13 @@ fn run_orders(
         {
             lines.push(format!("deliver: {error}"));
         }
-        submit(store, principal, order)?;
-        lines.push(line);
+        if submit(store, principal, order)? {
+            lines.push(line);
+        } else {
+            lines.push(format!(
+                "{line}: not sent, the task no longer waits for a delivery here"
+            ));
+        }
     }
     Ok(())
 }

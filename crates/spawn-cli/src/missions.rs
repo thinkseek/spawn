@@ -2428,7 +2428,9 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             let root = crate::config::workspace_root(&flags)
                 .map(std::path::PathBuf::from)
                 .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
-            print(&crate::agent_jobs::dispatch(&store, &root, &remote, &lookup)?);
+            print(&crate::agent_jobs::dispatch(
+                &store, &root, &remote, &lookup,
+            )?);
         }
         _ => return Err(USAGE.to_string()),
     }

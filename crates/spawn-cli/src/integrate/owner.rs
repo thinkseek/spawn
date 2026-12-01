@@ -1332,6 +1332,11 @@ fn controller_of(gate: &std::path::Path, inside: &str) -> std::path::PathBuf {
     controller
 }
 
+/// What an owner's judging ends with (`judge_owner_candidate`): a
+/// judgement; an accepted candidate's fields for its `source.moved`
+/// (`Err(Ok)`); or the host's error (`Err(Err)`).
+type OwnerEnd = Result<Judged, Result<serde_json::Value, String>>;
+
 /// What an owner's landing gate judges, wherever it runs: the candidate
 /// on main in the mirror, its scenarios (the candidate's own), the gate's
 /// environment for an owner's push, and whether it runs on a test database.
@@ -1474,7 +1479,7 @@ impl super::Judge {
         main: &str,
         candidate: &str,
         work: &std::path::Path,
-    ) -> Result<Judged, Result<serde_json::Value, String>> {
+    ) -> OwnerEnd {
         let mirror_path = mirror.to_string_lossy().to_string();
         // A candidate without the mission's scenarios directory cannot be
         // judged by it: refused, the owner's to fix. Writing its tree out is
@@ -1599,18 +1604,15 @@ impl super::Judge {
             Route::Nodes(primary) => primary,
         };
         // The candidate's tree is its own controller: a node names the
-        // commit it judged by it.
+        // commit it judged by it, the candidate's id, never what the tree
+        // brought. Unnamed, nothing is queued.
         if let Some(controller) = super::inputs::controller_of(gate.scenarios)
-            && super::inputs::controller_commit(&controller).is_none()
+            && let Err(error) = name_controller(&controller, gate.candidate)
         {
-            let named = controller.join(".controller");
-            if let Err(error) = std::fs::write(&named, format!("{}\n", gate.candidate)) {
-                eprintln!(
-                    "integrate: owner request {}: write {}: {error}",
-                    request.id,
-                    named.display()
-                );
-            }
+            return Some(Err(format!(
+                "{} cannot name the candidate: {error}",
+                controller.join(".controller").display()
+            )));
         }
         let whose = format!("owner request {}", request.id);
         let queued = super::remote::PrimaryRequest {
@@ -1654,6 +1656,8 @@ impl super::Judge {
                 None
             }
             PrimaryOutcome::Refused { why } => Some(Err(why)),
+            // An owner's judging records nothing of the source's main.
+            PrimaryOutcome::Unjudged(unjudged) => Some(Err(unjudged.why)),
             PrimaryOutcome::Stopped => Some(Err(crate::gate::STOPPED.to_string())),
         }
     }
@@ -1661,18 +1665,14 @@ impl super::Judge {
     /// An owner's landing gate run on this host: the candidate's web
     /// dependencies ([`Self::give_modules`]), the host's room, then the
     /// gate. `Err` with what the judging ends with when the gate never ran.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn owner_gate_here(
+    fn owner_gate_here(
         &self,
         store: &PostgresStore,
         request: &Request,
         controller: &std::path::Path,
         work: &std::path::Path,
         gate: &OwnerGate<'_>,
-    ) -> Result<
-        Result<crate::gate::Verdict, crate::gate::GateFailure>,
-        Result<Judged, Result<serde_json::Value, String>>,
-    > {
+    ) -> Result<Result<crate::gate::Verdict, crate::gate::GateFailure>, OwnerEnd> {
         use crate::gate::RoomFailure;
         if let Some(refusal) = self.remote.refusal("an owner's landing gate") {
             return Err(Ok(Judged::NoVerdict(no_verdict(refusal))));
@@ -1693,7 +1693,7 @@ impl super::Judge {
                     short.check()
                 ))));
             }
-            Err(RoomFailure::Bad(reason)) => return Err(Err(reason)),
+            Err(RoomFailure::Bad(reason)) => return Err(Err(Err(reason))),
         }
         Ok(crate::gate::judge(
             &super::pinned(&self.gate),
@@ -2074,9 +2074,31 @@ pub(super) fn judged(
     }
 }
 
+/// `commit` named in `<controller>/.controller` (a staged candidate's
+/// tree), whatever the tree put there: a file or a symbolic link of that
+/// name is unlinked first and a new file created in its place, so a forged
+/// commit is never named and nothing outside the controller is written.
+pub(super) fn name_controller(controller: &std::path::Path, commit: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let named = controller.join(".controller");
+    match std::fs::remove_file(&named) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&named)?
+        .write_all(format!("{commit}\n").as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Modules, controller_modules, lock_refusal, package_refusal, workspace_refusal};
+    use super::{
+        Modules, controller_modules, lock_refusal, name_controller, package_refusal,
+        workspace_refusal,
+    };
 
     /// Main's web/ files, as an owner judging reads them.
     const MAIN_WORKSPACE: &str = include_str!("../../../../web/pnpm-workspace.yaml");
@@ -2325,5 +2347,40 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// A staged candidate's `.controller` names the candidate whatever its
+    /// tree brought: a forged commit is replaced, and a symbolic link is
+    /// unlinked, never written through; a directory of that name fails.
+    #[test]
+    fn the_controller_names_the_candidate_never_what_its_tree_brought() {
+        let dir = std::env::temp_dir().join(format!("owner-controller-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate = "c".repeat(40);
+        let named = dir.join(".controller");
+        let read = || std::fs::read_to_string(&named).unwrap();
+
+        std::fs::write(&named, format!("{}\n", "f".repeat(40))).unwrap();
+        name_controller(&dir, &candidate).expect("named");
+        assert_eq!(read(), format!("{candidate}\n"));
+
+        let outside = dir.join("outside");
+        std::fs::write(&outside, "kept\n").unwrap();
+        std::fs::remove_file(&named).unwrap();
+        std::os::unix::fs::symlink(&outside, &named).unwrap();
+        name_controller(&dir, &candidate).expect("named");
+        assert!(!std::fs::symlink_metadata(&named).unwrap().is_symlink());
+        assert_eq!(read(), format!("{candidate}\n"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept\n");
+
+        std::fs::remove_file(&named).unwrap();
+        name_controller(&dir, &candidate).expect("named");
+        assert_eq!(read(), format!("{candidate}\n"));
+
+        std::fs::remove_file(&named).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        assert!(name_controller(&dir, &candidate).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

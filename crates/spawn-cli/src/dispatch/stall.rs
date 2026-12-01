@@ -22,7 +22,8 @@
 //! host is silent by design. A job that ends otherwise (dead-lettered, or
 //! gone) is escalated at once, and is never delivered again on this host:
 //! that would start the agent's session on the control plane (owner
-//! decision 3A); the dispatcher raises its alert too ([`dead_remote_jobs`]).
+//! decision 3A). A dead-lettered job's alert is the integrator's, which
+//! collects the job (`crate::agent_jobs`): reading the stalls writes nothing.
 //!
 //! A task queued behind another of its session, or behind the task its
 //! mission's gate judges next, is not escalated: the one ahead of it is.
@@ -522,7 +523,10 @@ fn activity(
 /// (bound 0) from its delivery, and never delivered again on this host.
 fn remote(record: &Record, now: i64) -> Option<Measured> {
     let job = record.remote_job.as_deref()?;
-    let state = record.remote_state.as_deref().unwrap_or("gone from the ledger");
+    let state = record
+        .remote_state
+        .as_deref()
+        .unwrap_or("gone from the ledger");
     if REMOTE_ACTIVE.contains(&state) {
         return None;
     }
@@ -537,23 +541,6 @@ fn remote(record: &Record, now: i64) -> Option<Measured> {
             named(record, now)
         ),
     })
-}
-
-/// The delivered tasks whose remote agent job is dead-lettered, with the
-/// job: the dispatcher raises each one's alert
-/// ([`crate::agent_jobs::alert_dead_letter`], once per job).
-pub(crate) fn dead_remote_jobs(stalls: &Stalls) -> Vec<(i64, String)> {
-    stalls
-        .tasks
-        .iter()
-        .filter(|task| task.state == TaskState::Delivered)
-        .filter_map(|task| {
-            let record = task.record.as_ref()?;
-            let job = record.remote_job.as_ref()?;
-            (record.remote_state.as_deref() == Some("dead_letter"))
-                .then(|| (task.id, job.clone()))
-        })
-        .collect()
 }
 
 /// A gated task's `judgement` step, if the gate judges it next: from
