@@ -671,6 +671,29 @@ fn holds_lock(client: &mut postgres::Client, name: &str, key: i64) -> bool {
         .get(0)
 }
 
+/// Whether the sessions named `names` hold no advisory lock (the
+/// migration locks and the index builds' included) within 5 s: a closed
+/// session's go as its backend exits.
+fn no_advisory_locks(client: &mut postgres::Client, names: &[&str]) -> bool {
+    for _ in 0..100 {
+        let held: bool = client
+            .query_one(
+                "select exists (select 1 from pg_locks l
+                                  join pg_stat_activity a on a.pid = l.pid
+                                 where l.locktype = 'advisory'
+                                   and a.application_name = any($1))",
+                &[&names],
+            )
+            .expect("the locks")
+            .get(0);
+        if !held {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
 /// The database `client` is in: a maintenance database the test login
 /// reaches, so a migration naming it holds the server's lock there.
 fn current_database(client: &mut postgres::Client) -> String {
@@ -984,6 +1007,10 @@ fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
         normal_res.expect("the normal migration finished");
         fallback_res.expect("the fallback migration finished");
     });
+    assert!(
+        no_advisory_locks(&mut client, &[normal_name.as_str(), fallback_name.as_str()]),
+        "no lock outlives the migrations"
+    );
     assert!(
         execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
         "valid"

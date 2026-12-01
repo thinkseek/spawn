@@ -807,13 +807,20 @@ impl PostgresStore {
             self.options.passfile.as_deref(),
         )?;
         let mut database = DatabaseMigrationLock::take(self)?;
-        let client: &mut Client = &mut database.client;
-        let migrated = self
-            .migrate_schema(client)
-            .and_then(|()| Self::node_index(client))
-            .and_then(|()| Self::remote_execution_index(client));
+        // The migration's own session enters the store's schema, under both
+        // locks; a store over the default scope keeps its URL's path.
+        let entered = match &self.schema {
+            SchemaScope::Isolated(schema) => enter_schema(database.client_mut(), schema),
+            SchemaScope::Default => Ok(()),
+        };
+        let migrated = entered
+            .and_then(|()| self.migrate_schema(database.client_mut()))
+            .and_then(|()| Self::node_index(database.client_mut()))
+            .and_then(|()| Self::remote_execution_index(database.client_mut()));
         let released = database.release();
-        drop(server);
+        if let ServerMigrationLock::Held(client) = server {
+            let _ = client.close();
+        }
         migrated.and(released)
     }
 
@@ -916,22 +923,25 @@ pub(crate) fn try_lock_until<E>(
 }
 
 /// The target database's own migration lock
-/// ([`DATABASE_MIGRATION_LOCK_KEY`]), on the store's own session, taken by
-/// every migration after the server's (when it had it): migrations of one
-/// database go one at a time, those whose maintenance database was out of
-/// reach included. It pins the session: the store's connection stays
-/// locked (`client`) from the first try to the release, so the migration
-/// runs on it and no reconnect replaces or closes the session that holds
-/// the lock meanwhile. Released when dropped (a panic's unwinding
-/// included); [`Self::release`] answers whether the release worked.
-struct DatabaseMigrationLock<'a> {
-    client: MutexGuard<'a, Client>,
-    held: bool,
+/// ([`DATABASE_MIGRATION_LOCK_KEY`]), taken by every migration after the
+/// server's (when it had it): migrations of one database go one at a time,
+/// those whose maintenance database was out of reach included. Held by a
+/// session of its own, opened from the store's URL and options (its
+/// search path and name kept), on which the migration runs
+/// ([`Self::client_mut`]); never the store's shared session, which a
+/// reconnect may replace. The session is closed however the migration
+/// ends ([`Self::release`], or when dropped: an early error, a panic's
+/// unwinding), and with it go every session lock it held, the index
+/// builds' included, even when the unlock itself failed.
+struct DatabaseMigrationLock {
+    client: Option<Client>,
 }
 
-impl<'a> DatabaseMigrationLock<'a> {
-    fn take(store: &'a PostgresStore) -> Result<Self, StoreError> {
-        let mut client = store.lock();
+impl DatabaseMigrationLock {
+    fn take(store: &PostgresStore) -> Result<Self, StoreError> {
+        let mut client = session_config(store.url.expose_secret(), &store.options)?
+            .connect(NoTls)
+            .map_err(|error| backend(&error))?;
         let had = try_lock_until(MIGRATION_LOCK_WAIT, || {
             client
                 .query_one(
@@ -939,45 +949,61 @@ impl<'a> DatabaseMigrationLock<'a> {
                     &[&DATABASE_MIGRATION_LOCK_KEY],
                 )
                 .map(|row| row.get::<_, bool>(0))
-        })
-        .map_err(|error| backend(&error))?;
-        if had {
-            Ok(Self { client, held: true })
-        } else {
-            Err(StoreError::Backend(
-                "timed out waiting for the database's migration lock".to_string(),
-            ))
+        });
+        match had {
+            Ok(true) => Ok(Self {
+                client: Some(client),
+            }),
+            Ok(false) => {
+                let _ = client.close();
+                Err(StoreError::Backend(
+                    "timed out waiting for the database's migration lock".to_string(),
+                ))
+            }
+            Err(error) => {
+                let _ = client.close();
+                Err(backend(&error))
+            }
         }
     }
 
-    fn release(mut self) -> Result<(), StoreError> {
-        self.unlock()
+    /// The migration's session, live until [`Self::release`].
+    fn client_mut(&mut self) -> &mut Client {
+        self.client
+            .as_mut()
+            .expect("migration client live until release")
     }
 
-    fn unlock(&mut self) -> Result<(), StoreError> {
-        self.held = false;
-        let released: bool = self
-            .client
+    /// Unlock, checked (a lock lost mid-migration is an error), then close
+    /// the session whatever the unlock came to.
+    fn release(mut self) -> Result<(), StoreError> {
+        let Some(mut client) = self.client.take() else {
+            return Ok(());
+        };
+        let released = client
             .query_one(
                 "select pg_advisory_unlock($1)",
                 &[&DATABASE_MIGRATION_LOCK_KEY],
             )
-            .map_err(|error| backend(&error))?
-            .get(0);
-        if released {
-            Ok(())
-        } else {
-            Err(StoreError::Backend(
-                "the database's migration lock was not held at its release".to_string(),
-            ))
-        }
+            .map_err(|error| backend(&error))
+            .and_then(|row| {
+                if row.get::<_, bool>(0) {
+                    Ok(())
+                } else {
+                    Err(StoreError::Backend(
+                        "the database's migration lock was not held at its release".to_string(),
+                    ))
+                }
+            });
+        let _ = client.close();
+        released
     }
 }
 
-impl Drop for DatabaseMigrationLock<'_> {
+impl Drop for DatabaseMigrationLock {
     fn drop(&mut self) {
-        if self.held {
-            let _ = self.unlock();
+        if let Some(client) = self.client.take() {
+            let _ = client.close();
         }
     }
 }
@@ -1138,14 +1164,20 @@ fn server_migration_lock_in(
                 client
                     .query_one("select pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
                     .map(|row| row.get::<_, bool>(0))
-            })
-            .map_err(|error| classify_lock_query_error(&error))?;
-            if had {
-                Ok(client)
-            } else {
-                Err(LockAttemptFailure::Fatal(
-                    "timed out waiting for server migration lock".to_string(),
-                ))
+            });
+            // Not had: the session closed at once, with anything it held.
+            match had {
+                Ok(true) => Ok(client),
+                Ok(false) => {
+                    let _ = client.close();
+                    Err(LockAttemptFailure::Fatal(
+                        "timed out waiting for server migration lock".to_string(),
+                    ))
+                }
+                Err(error) => {
+                    let _ = client.close();
+                    Err(classify_lock_query_error(&error))
+                }
             }
         },
         |attempt| std::thread::sleep(retry_pause(attempt)),
