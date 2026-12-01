@@ -23,6 +23,7 @@ export type SessionFileFormat =
   | "codex_rollout_jsonl"
   | "agy_full_jsonl"
   | "opencode_jsonl"
+  | "gemini_jsonl"
   | "generic_jsonl";
 
 export type SessionDiscoveryMethod =
@@ -968,6 +969,7 @@ function parseSessionFileFormat(value: unknown, label: string): SessionFileForma
     value === "codex_rollout_jsonl" ||
     value === "agy_full_jsonl" ||
     value === "opencode_jsonl" ||
+    value === "gemini_jsonl" ||
     value === "generic_jsonl"
   ) {
     return value;

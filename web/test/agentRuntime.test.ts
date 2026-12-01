@@ -890,6 +890,26 @@ test("parseAgentsListResponse parses optional AR-4A session and telemetry fields
   assert.equal(parsed.agents[0].telemetry?.child_count, 2);
   assert.equal(parsed.agents[0].telemetry?.total_rss_kib, 153600);
   assert.equal(parsed.agents[0].telemetry?.active_command, "cargo test");
+
+  const geminiPayload = {
+    agents: [
+      {
+        ...sampleDiscoveredTerminals()[0],
+        agent: "gemini",
+        session: {
+          path: "/home/tiger/.gemini/tmp/project/chats/session-gem-1.jsonl",
+          format: "gemini_jsonl",
+          method: "process_open_fd",
+          confidence: "exact_fd",
+          native_session_id: "gem-1",
+          cwd: "/repo",
+        },
+      },
+    ],
+    count: 1,
+  };
+  const parsedGemini = parseAgentsListResponse(geminiPayload);
+  assert.equal(parsedGemini.agents[0].session?.format, "gemini_jsonl");
 });
 
 test("agentEventsUrl, validateAfterKey, and fetchAgentEventsWithFetch enforce AR-4A contracts and ETags", async () => {

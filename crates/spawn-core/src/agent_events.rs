@@ -102,6 +102,8 @@ pub enum SessionFileFormat {
     AgyFullJsonl,
     /// OpenCode session JSONL log.
     OpenCodeJsonl,
+    /// Google Gemini CLI stream-json / JSONL transcript.
+    GeminiJsonl,
     /// Generic structured agent JSONL log.
     GenericJsonl,
 }
@@ -734,6 +736,37 @@ fn fnv1a_hex(text: &str) -> String {
     format!("{digest:016x}")
 }
 
+fn classify_gemini_line(obj: &Value, typ: Option<&str>) -> Option<SniffedSessionMeta> {
+    if obj.get("sessionID").is_some() {
+        return None;
+    }
+    let is_init = typ == Some("init")
+        && obj.get("session_id").is_some()
+        && (obj.get("model").is_some()
+            || obj.get("cli_version").is_some()
+            || obj.get("timestamp").is_some());
+    let is_tool = matches!(typ, Some("tool_use" | "tool_result"))
+        && (obj.get("tool_id").is_some() || obj.get("tool_name").is_some());
+    let is_msg = typ == Some("message")
+        && matches!(
+            obj.get("role").and_then(Value::as_str),
+            Some("user" | "assistant")
+        )
+        && obj.get("sessionId").is_none()
+        && (obj.get("delta").is_some() || obj.get("session_id").is_some());
+    let is_result = typ == Some("result") && obj.get("stats").is_some_and(Value::is_object);
+    if is_init || is_tool || is_msg || is_result {
+        Some(SniffedSessionMeta {
+            format: SessionFileFormat::GeminiJsonl,
+            native_session_id: non_empty_str(obj.get("session_id")),
+            cwd: non_empty_str(obj.get("cwd")),
+            timestamp_ms: timestamp_ms_from_value(obj),
+        })
+    } else {
+        None
+    }
+}
+
 fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
     let typ = obj.get("type").and_then(Value::as_str);
     if matches!(
@@ -794,6 +827,9 @@ fn classify_json_line(obj: &Value) -> Option<SniffedSessionMeta> {
             cwd: None,
             timestamp_ms: timestamp_ms_from_value(obj),
         });
+    }
+    if let Some(meta) = classify_gemini_line(obj, typ) {
+        return Some(meta);
     }
     if obj.get("sessionID").is_some()
         || (obj.get("part").is_some_and(Value::is_object) && obj.get("type").is_some())
@@ -1962,6 +1998,245 @@ fn parse_agy_planner_response(obj: &Value, ctx: &LineEventCtx<'_>, out: &mut Vec
     }
 }
 
+fn normalize_gemini_tool(raw: &str) -> &str {
+    match raw {
+        "run_shell_command" | "shell" | "bash" => "Bash",
+        "read_file" | "read_many_files" => "Read",
+        "write_file" => "Write",
+        "replace" | "edit_file" => "Edit",
+        "google_web_search" | "web_search" => "WebSearch",
+        _ => raw,
+    }
+}
+
+fn parse_gemini_tool_use(
+    obj: &Value,
+    ts: Option<i64>,
+    base_key: &str,
+    sid: Option<String>,
+    addr: Option<&str>,
+) -> Vec<FusedAgentEvent> {
+    let raw_name = non_empty_str(obj.get("tool_name").or_else(|| obj.get("name")))
+        .unwrap_or_else(|| "tool".to_string());
+    let tool_name = normalize_gemini_tool(&raw_name).to_string();
+    let call_id = non_empty_str(
+        obj.get("tool_id")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("call_id")),
+    );
+    let key = call_id.as_ref().map_or_else(
+        || CanonicalEventKey::NativeRecord {
+            source_id: format!("{base_key}:tool_use"),
+        },
+        |id| CanonicalEventKey::ToolCall {
+            id: id.clone(),
+            phase: ToolPhase::Started,
+        },
+    );
+    let summary = obj
+        .get("parameters")
+        .or_else(|| obj.get("arguments"))
+        .or_else(|| obj.get("input"))
+        .map(|v| clean_summary(&v.to_string()))
+        .unwrap_or_default();
+    vec![make_session_event(
+        &key,
+        ts,
+        FusedEventKind::ToolStarted {
+            tool_call_id: call_id,
+            tool_name,
+            summary,
+        },
+        sid,
+        addr,
+    )]
+}
+
+fn parse_gemini_tool_result(
+    obj: &Value,
+    ts: Option<i64>,
+    base_key: &str,
+    sid: Option<String>,
+    addr: Option<&str>,
+) -> Vec<FusedAgentEvent> {
+    let call_id = non_empty_str(
+        obj.get("tool_id")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("call_id")),
+    );
+    let key = call_id.as_ref().map_or_else(
+        || CanonicalEventKey::NativeRecord {
+            source_id: format!("{base_key}:tool_result"),
+        },
+        |id| CanonicalEventKey::ToolCall {
+            id: id.clone(),
+            phase: ToolPhase::Completed,
+        },
+    );
+    let status = obj.get("status").and_then(Value::as_str);
+    let err_obj = obj.get("error").filter(|e| !e.is_null());
+    let ok = status != Some("error") && status != Some("failed") && err_obj.is_none();
+    let tool_name = non_empty_str(obj.get("tool_name").or_else(|| obj.get("name")))
+        .map(|raw| normalize_gemini_tool(&raw).to_string())
+        .unwrap_or_default();
+    let summary = err_obj
+        .and_then(|e| non_empty_str(e.get("message").or_else(|| e.get("text")).or(Some(e))))
+        .or_else(|| non_empty_str(obj.get("output")))
+        .map(|s| clean_summary(&s))
+        .unwrap_or_default();
+    let duration_ms = obj.get("duration_ms").and_then(Value::as_u64);
+    vec![make_session_event(
+        &key,
+        ts,
+        FusedEventKind::ToolCompleted {
+            tool_call_id: call_id,
+            tool_name,
+            ok,
+            duration_ms,
+            summary,
+        },
+        sid,
+        addr,
+    )]
+}
+
+fn parse_gemini_result(
+    obj: &Value,
+    ts: Option<i64>,
+    base_key: &str,
+    sid: Option<String>,
+    addr: Option<&str>,
+) -> Vec<FusedAgentEvent> {
+    let mut out = Vec::new();
+    let usage = obj.get("stats").or_else(|| obj.get("usage"));
+    let count = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| usage.and_then(|u| u.get(*k)).and_then(Value::as_u64))
+    };
+    let input_tokens = count(&["input_tokens", "prompt_tokens"]).unwrap_or(0);
+    let output_tokens = count(&["output_tokens", "candidates_tokens"]).unwrap_or(0);
+    let cache_read_tokens = count(&["cached", "cached_tokens"]).unwrap_or(0);
+    if input_tokens > 0 || output_tokens > 0 || cache_read_tokens > 0 {
+        out.push(make_session_event(
+            &CanonicalEventKey::NativeRecord {
+                source_id: format!("{base_key}:usage"),
+            },
+            ts,
+            FusedEventKind::UsageRecorded {
+                model: non_empty_str(obj.get("model")),
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens: 0,
+                cumulative: false,
+            },
+            sid.clone(),
+            addr,
+        ));
+    }
+    let error = obj
+        .pointer("/error/message")
+        .or_else(|| obj.get("error"))
+        .and_then(|e| (!e.is_null()).then(|| extract_text_content(Some(e))))
+        .filter(|s| !s.is_empty());
+    let duration_ms = usage
+        .and_then(|u| u.get("duration_ms"))
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("duration_ms").and_then(Value::as_u64));
+    out.push(make_session_event(
+        &CanonicalEventKey::NativeRecord {
+            source_id: format!("{base_key}:turn"),
+        },
+        ts,
+        FusedEventKind::TurnCompleted {
+            turn_id: non_empty_str(obj.get("turn_id")),
+            duration_ms,
+            error,
+        },
+        sid,
+        addr,
+    ));
+    out
+}
+
+fn parse_gemini_line(
+    obj: &Value,
+    raw_line: &str,
+    addr: Option<&str>,
+    fallback_sid: Option<&str>,
+) -> Vec<FusedAgentEvent> {
+    let ts = timestamp_ms_from_value(obj);
+    let sid = non_empty_str(obj.get("session_id").or_else(|| obj.get("sessionId")))
+        .or_else(|| fallback_sid.map(str::to_string));
+    let base_key = non_empty_str(obj.get("id").or_else(|| obj.get("uuid")))
+        .unwrap_or_else(|| stable_line_fallback("gemini", ts, raw_line));
+
+    match obj.get("type").and_then(Value::as_str) {
+        Some("init") => vec![make_session_event(
+            &CanonicalEventKey::NativeRecord {
+                source_id: format!("{base_key}:init"),
+            },
+            ts,
+            FusedEventKind::SessionMeta {
+                engine: Some("gemini".to_string()),
+                cli_version: non_empty_str(obj.get("cli_version").or_else(|| obj.get("version"))),
+                cwd: non_empty_str(obj.get("cwd")),
+                model: non_empty_str(obj.get("model")),
+            },
+            sid,
+            addr,
+        )],
+        Some("message") => {
+            let role = non_empty_str(obj.get("role")).unwrap_or_default();
+            let summary = extract_text_content(
+                obj.get("content")
+                    .or_else(|| obj.get("text"))
+                    .or_else(|| obj.get("message")),
+            );
+            if summary.is_empty() {
+                return Vec::new();
+            }
+            let kind = if role == "user" {
+                FusedEventKind::UserInput { summary }
+            } else {
+                FusedEventKind::AssistantMessage { summary }
+            };
+            vec![make_session_event(
+                &CanonicalEventKey::NativeRecord {
+                    source_id: base_key,
+                },
+                ts,
+                kind,
+                sid,
+                addr,
+            )]
+        }
+        Some("tool_use") => parse_gemini_tool_use(obj, ts, &base_key, sid, addr),
+        Some("tool_result") => parse_gemini_tool_result(obj, ts, &base_key, sid, addr),
+        Some("result") => parse_gemini_result(obj, ts, &base_key, sid, addr),
+        Some("error") => {
+            let msg = non_empty_str(
+                obj.pointer("/error/message")
+                    .or_else(|| obj.get("message"))
+                    .or_else(|| obj.get("error")),
+            )
+            .map(|s| clean_summary(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "gemini error".to_string());
+            vec![make_session_event(
+                &CanonicalEventKey::NativeRecord {
+                    source_id: format!("{base_key}:err"),
+                },
+                ts,
+                FusedEventKind::ErrorObserved { message: msg },
+                sid,
+                addr,
+            )]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn parse_generic_line(
     obj: &Value,
     raw_line: &str,
@@ -2056,6 +2331,9 @@ pub fn parse_session_lines(
             }
             SessionFileFormat::AgyFullJsonl => {
                 parse_agy_line(&obj, trimmed, terminal_address, fallback_session_id)
+            }
+            SessionFileFormat::GeminiJsonl => {
+                parse_gemini_line(&obj, trimmed, terminal_address, fallback_session_id)
             }
             SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl => {
                 parse_generic_line(&obj, trimmed, terminal_address, fallback_session_id)
@@ -3176,5 +3454,81 @@ mod tests {
         let snapshots_only = sum_totals(&[cost1, cost_hi]);
         assert_eq!(snapshots_only.input_tokens, 220);
         assert_eq!(snapshots_only.output_tokens, 30);
+    }
+
+    #[test]
+    fn gemini_jsonl_sniffs_and_parses_stream_events() {
+        let lines = [
+            r#"{"type":"init","session_id":"gem-s1","model":"gemini-2.5-pro","cli_version":"0.29.0","cwd":"/repo/app","timestamp":"2026-11-28T10:00:00Z"}"#,
+            r#"{"type":"message","role":"user","session_id":"gem-s1","content":"check tests","timestamp":"2026-11-28T10:00:01Z"}"#,
+            r#"{"type":"tool_use","tool_id":"call-1","tool_name":"run_shell_command","parameters":{"command":"cargo test"},"timestamp":"2026-11-28T10:00:02Z"}"#,
+            r#"{"type":"tool_result","tool_id":"call-1","status":"success","duration_ms":42,"output":"ok","timestamp":"2026-11-28T10:00:03Z"}"#,
+            r#"{"type":"message","role":"assistant","content":"All tests pass.","delta":true,"timestamp":"2026-11-28T10:00:04Z"}"#,
+            r#"{"type":"result","model":"gemini-2.5-pro","status":"success","stats":{"input_tokens":120,"output_tokens":35,"cached":15,"duration_ms":900},"timestamp":"2026-11-28T10:00:05Z"}"#,
+            r#"{"type":"error","error":{"message":"transient warning"},"timestamp":"2026-11-28T10:00:06Z"}"#,
+        ];
+
+        let meta = sniff_session_metadata(&lines).expect("must sniff gemini stream-json");
+        assert_eq!(meta.format, SessionFileFormat::GeminiJsonl);
+        assert_eq!(meta.native_session_id.as_deref(), Some("gem-s1"));
+        assert_eq!(meta.cwd.as_deref(), Some("/repo/app"));
+
+        let parsed = parse_session_lines(SessionFileFormat::GeminiJsonl, &lines, Some("t9"), None);
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::SessionMeta {
+                engine: Some(eng),
+                cli_version: Some(ver),
+                model: Some(model),
+                ..
+            } if eng == "gemini" && ver == "0.29.0" && model == "gemini-2.5-pro"
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::UserInput { summary } if summary == "check tests"
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::ToolStarted {
+                tool_call_id: Some(id),
+                tool_name,
+                ..
+            } if id == "call-1" && tool_name == "Bash"
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::ToolCompleted {
+                tool_call_id: Some(id),
+                tool_name,
+                ok: true,
+                duration_ms: Some(42),
+                ..
+            } if id == "call-1" && tool_name == "Bash"
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::AssistantMessage { summary } if summary == "All tests pass."
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::UsageRecorded {
+                input_tokens: 120,
+                output_tokens: 35,
+                cache_read_tokens: 15,
+                ..
+            }
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::TurnCompleted {
+                error: None,
+                duration_ms: Some(900),
+                ..
+            }
+        )));
+        assert!(parsed.iter().any(|ev| matches!(
+            &ev.kind,
+            FusedEventKind::ErrorObserved { message } if message == "transient warning"
+        )));
     }
 }

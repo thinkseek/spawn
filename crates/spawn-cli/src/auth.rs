@@ -3,7 +3,7 @@
 //! Decouples three orthogonal concerns using strict Sum / Product ADTs:
 //!
 //! ```text
-//! Engine (claude | codex | agy | opencode)
+//! Engine (claude | codex | agy | opencode | gemini)
 //!   != AuthProfile (relay | native_login | cloud_iam | local)
 //!   != ModelTier (L1 | L2 | L3)
 //! ```
@@ -36,7 +36,7 @@ use crate::toml_parser;
 pub(crate) const USAGE: &str = "\
 usage: spawn auth list [--config <path>] [--json]
        spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]
-       spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]
+       spawn auth login <agy|claude|codex|gemini> [--profile <name>] [--config <path>]
        spawn auth check [--config <path>] [--json]";
 
 const PLAINTEXT_ERR: &str = "plaintext API keys/tokens are forbidden in auth configuration and CLI flags; \
@@ -115,6 +115,7 @@ pub(crate) enum Engine {
     Codex,
     Agy,
     OpenCode,
+    Gemini,
 }
 
 impl Engine {
@@ -124,6 +125,7 @@ impl Engine {
             Self::Codex => "codex",
             Self::Agy => "agy",
             Self::OpenCode => "opencode",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -273,6 +275,7 @@ pub(crate) enum NativeLoginProvider {
     Agy,
     ClaudeOauth,
     CodexOauth,
+    GeminiOauth,
 }
 
 impl NativeLoginProvider {
@@ -281,6 +284,7 @@ impl NativeLoginProvider {
             Self::Agy => "agy",
             Self::ClaudeOauth => "claude_oauth",
             Self::CodexOauth => "codex_oauth",
+            Self::GeminiOauth => "gemini_oauth",
         }
     }
 
@@ -289,6 +293,7 @@ impl NativeLoginProvider {
             Self::Agy => Engine::Agy,
             Self::ClaudeOauth => Engine::Claude,
             Self::CodexOauth => Engine::Codex,
+            Self::GeminiOauth => Engine::Gemini,
         }
     }
 
@@ -297,6 +302,7 @@ impl NativeLoginProvider {
             Self::Agy => "agy-native",
             Self::ClaudeOauth => "claude-native",
             Self::CodexOauth => "codex-native",
+            Self::GeminiOauth => "gemini-native",
         }
     }
 
@@ -305,8 +311,9 @@ impl NativeLoginProvider {
             "agy" | "antigravity" | "agy_oauth" => Ok(Self::Agy),
             "claude" | "claude_oauth" => Ok(Self::ClaudeOauth),
             "codex" | "codex_oauth" => Ok(Self::CodexOauth),
+            "gemini" | "gemini_oauth" => Ok(Self::GeminiOauth),
             other => Err(format!(
-                "native_login supports `agy`, `claude` (`claude_oauth`), or `codex` (`codex_oauth`), got `{other}`"
+                "native_login supports `agy`, `claude` (`claude_oauth`), `codex` (`codex_oauth`), or `gemini` (`gemini_oauth`), got `{other}`"
             )),
         }
     }
@@ -326,6 +333,11 @@ impl NativeLoginProvider {
                 "session.json",
                 ".gemini/oauth_creds.json",
                 ".agy/session.json",
+            ],
+            Self::GeminiOauth => &[
+                "oauth_creds.json",
+                "credentials.json",
+                ".gemini/oauth_creds.json",
             ],
         }
     }
@@ -543,7 +555,7 @@ impl fmt::Debug for EnvPlan {
     }
 }
 
-/// Subprocess invocation plan for `spawn auth login <agy|claude|codex>`.
+/// Subprocess invocation plan for `spawn auth login <agy|claude|codex|gemini>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoginCommandPlan {
     pub(crate) profile: String,
@@ -630,6 +642,11 @@ impl NativeLoginProfile {
             }
             NativeLoginProvider::Agy => {
                 env.set_public("AGY_HOME", self.profile_dir.display().to_string());
+                env.set_public("GEMINI_CLI_HOME", self.profile_dir.display().to_string());
+                env.push_unset("GEMINI_API_KEY");
+                env.push_unset("GOOGLE_API_KEY");
+            }
+            NativeLoginProvider::GeminiOauth => {
                 env.set_public("GEMINI_CLI_HOME", self.profile_dir.display().to_string());
                 env.push_unset("GEMINI_API_KEY");
                 env.push_unset("GOOGLE_API_KEY");
@@ -1492,7 +1509,7 @@ fn probe_profile_with(
     }
 }
 
-/// Build an isolated command/environment plan to run `spawn auth login <agy|claude|codex>`.
+/// Build an isolated command/environment plan to run `spawn auth login <agy|claude|codex|gemini>`.
 pub(crate) fn plan_login_command(
     provider: NativeLoginProvider,
     profile_name: &str,
@@ -1520,6 +1537,11 @@ pub(crate) fn plan_login_command(
         NativeLoginProvider::Agy => (
             "SPAWN_AUTH_AGY_BIN",
             "agy",
+            vec!["auth".to_string(), "login".to_string()],
+        ),
+        NativeLoginProvider::GeminiOauth => (
+            "SPAWN_AUTH_GEMINI_BIN",
+            "gemini",
             vec!["auth".to_string(), "login".to_string()],
         ),
     };
@@ -1981,6 +2003,7 @@ pub(crate) fn merge_with_default_profiles(
         NativeLoginProvider::Agy,
         NativeLoginProvider::ClaudeOauth,
         NativeLoginProvider::CodexOauth,
+        NativeLoginProvider::GeminiOauth,
     ] {
         let name = provider.default_profile_name().to_string();
         merged
@@ -3711,6 +3734,20 @@ auth = "none"
         .expect("plan agy login");
         assert_eq!(plan.engine, Engine::Agy);
         assert!(plan.env.set.contains_key("AGY_HOME"));
+
+        let gem_plan = plan_login_command(
+            NativeLoginProvider::GeminiOauth,
+            "gemini-work",
+            &profiles_root.join("gemini-work"),
+            &profiles_root,
+            Some(&fake_home),
+            &|_| None,
+        )
+        .expect("plan gemini login");
+        assert_eq!(gem_plan.engine, Engine::Gemini);
+        assert!(gem_plan.env.set.contains_key("GEMINI_CLI_HOME"));
+        assert!(gem_plan.env.unset.iter().any(|k| k == "GEMINI_API_KEY"));
+        assert!(gem_plan.env.unset.iter().any(|k| k == "GOOGLE_API_KEY"));
 
         let relay = RelayProfile {
             base_url: "https://gw.example/v1".to_string(),

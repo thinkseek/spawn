@@ -176,7 +176,7 @@ const MORE_USAGE: &str = concat!(
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
      spawn auth list [--config <path>] [--json]\n       \
      spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
-     spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]\n       \
+     spawn auth login <agy|claude|codex|gemini> [--profile <name>] [--config <path>]\n       \
      spawn auth check [--config <path>] [--json]\n       \
      spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n       \
      spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n",
@@ -1079,7 +1079,7 @@ mod tests {
         for line in [
             "spawn auth list [--config <path>] [--json]",
             "spawn auth add-relay <name> --url <url>",
-            "spawn auth login <agy|claude|codex>",
+            "spawn auth login <agy|claude|codex|gemini>",
             "spawn auth check [--config <path>] [--json]",
         ] {
             assert!(MORE_USAGE.contains(line), "{line}: {MORE_USAGE}");

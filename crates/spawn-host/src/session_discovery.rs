@@ -802,6 +802,11 @@ fn extract_session_id_from_path(path: &Path, format: SessionFileFormat) -> Optio
                 && spawn_core::driver_codex::is_codex_rollout_filename(file_name, stem))
             .then(|| stem.to_string())
         }
+        SessionFileFormat::GeminiJsonl => {
+            let stem = path.file_stem()?.to_str()?;
+            let cand = stem.strip_prefix("session-").unwrap_or(stem);
+            is_safe_session_token(cand).then(|| cand.to_string())
+        }
         SessionFileFormat::OpenCodeJsonl | SessionFileFormat::GenericJsonl => None,
     }
 }
@@ -868,7 +873,9 @@ fn format_matches_engine(format: SessionFileFormat, engine: Option<&AgentEngine>
         Some(AgentEngine::Gemini) => {
             matches!(
                 format,
-                SessionFileFormat::AgyFullJsonl | SessionFileFormat::GenericJsonl
+                SessionFileFormat::GeminiJsonl
+                    | SessionFileFormat::AgyFullJsonl
+                    | SessionFileFormat::GenericJsonl
             )
         }
     }
@@ -1179,6 +1186,25 @@ mod tests {
         let meta = sniff_regular_file(&large_file).expect("50KiB first line must sniff");
         assert_eq!(meta.format, SessionFileFormat::ClaudeJsonl);
         assert_eq!(meta.native_session_id.as_deref(), Some("cl-large"));
+
+        let gem_dir = dir.0.join("providers/gemini");
+        let gem_log = gem_dir.join("chats/session-gem-42.jsonl");
+        fs::create_dir_all(gem_log.parent().unwrap()).unwrap();
+        fs::write(
+            &gem_log,
+            "{\"type\":\"init\",\"session_id\":\"gem-42\",\"model\":\"gemini-2.5-pro\",\"cwd\":\"/tmp/ws\",\"timestamp\":\"2026-11-28T10:00:00Z\"}\n",
+        )
+        .unwrap();
+        let found_gem = discover_session_in_roots(
+            &[gem_dir],
+            Some(Path::new("/tmp/ws")),
+            None,
+            Some(&AgentEngine::Gemini),
+            SessionDiscoveryMethod::ProcessEnvAndCwd,
+        )
+        .expect("gemini stream-json log must be found");
+        assert_eq!(found_gem.format, SessionFileFormat::GeminiJsonl);
+        assert_eq!(found_gem.native_session_id.as_deref(), Some("gem-42"));
 
         let empty_root = dir.0.join("empty-root");
         fs::create_dir_all(&empty_root).unwrap();
