@@ -40,7 +40,7 @@ const MAX_SAMPLES_PER_NODE: usize = 10_080;
 const DISK_FLUSH_INTERVAL_MS: i64 = 5 * 60_000;
 const HEARTBEAT_HISTORY_LIMIT: i64 = 5_000;
 const SAMPLER_TICK: Duration = Duration::from_mins(1);
-const LOCAL_CONTROL_PLANE_NAME: &str = "control-plane";
+pub(super) const LOCAL_CONTROL_PLANE_NAME: &str = "control-plane";
 /// How long a computed `/api/hardware` answer is reused for the same `(window, node)`.
 const PAYLOAD_TTL: Duration = Duration::from_secs(5);
 /// At most this many `(window, node)` answers are kept.

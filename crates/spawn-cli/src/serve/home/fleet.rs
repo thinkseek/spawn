@@ -1,0 +1,971 @@
+//! Home's fleet parts: the cluster's nodes, the supervisor, the always-on
+//! agents and every agent by its status ([`super`]'s module docs).
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::missions::{Task, mission_name};
+use super::{CONTROL_PLANE, HealthReason, SupervisorDownCause, int, items, text};
+use crate::supervise::SUPERVISOR_SESSION;
+
+// ---------------------------------------------------------------------------
+// The missions' view of the fleet
+
+/// A resident of the mission board that is not retired.
+struct Resident {
+    name: String,
+    agent_id: Option<String>,
+    session_id: Option<String>,
+    /// Approved: expected to run.
+    approved: bool,
+}
+
+/// A task an agent holds, as a row names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct HomeTaskRef {
+    pub(in crate::serve) mission_id: Option<i64>,
+    pub(in crate::serve) mission_name: String,
+    pub(in crate::serve) task_id: Option<i64>,
+    pub(in crate::serve) title: Option<String>,
+    /// The task's state in an observer's words (`in work`, `gating`, ...).
+    pub(in crate::serve) state_label: String,
+    /// The store's state.
+    #[serde(skip)]
+    state: String,
+    #[serde(skip)]
+    at_ms: i64,
+}
+
+/// What the mission board says of the fleet: the residents and the open
+/// task each session (and agent) holds.
+pub(in crate::serve) struct Context {
+    residents: Vec<Resident>,
+    open_tasks: BTreeMap<String, HomeTaskRef>,
+}
+
+impl Context {
+    /// From `/api/missions?summary=1`, or nothing known without it.
+    pub(in crate::serve) fn new(board: Option<&Value>) -> Self {
+        let mut residents = Vec::new();
+        let mut open_tasks: BTreeMap<String, HomeTaskRef> = BTreeMap::new();
+        let Some(board) = board else {
+            return Self {
+                residents,
+                open_tasks,
+            };
+        };
+        for resident in items(board, "residents") {
+            let state = text(resident, "state").unwrap_or_default();
+            if state == "retired" {
+                continue;
+            }
+            let agent_id = text(resident, "agent_id").map(str::to_string);
+            let session_id = text(resident, "session_id").map(str::to_string);
+            let name = text(resident, "name")
+                .map(str::to_string)
+                .or_else(|| agent_id.clone())
+                .or_else(|| session_id.clone())
+                .unwrap_or_else(|| "resident".to_string());
+            residents.push(Resident {
+                name,
+                agent_id,
+                session_id,
+                approved: state == "approved",
+            });
+        }
+        for mission in items(board, "missions") {
+            let name = mission_name(mission);
+            for raw in items(mission, "tasks") {
+                let task = Task::new(raw, mission);
+                if !task.is_open() {
+                    continue;
+                }
+                let held = HomeTaskRef {
+                    mission_id: int(mission, "id"),
+                    mission_name: name.clone(),
+                    task_id: int(raw, "id"),
+                    title: text(raw, "task_title").map(str::to_string),
+                    state_label: task.state_label(),
+                    state: task.state().to_string(),
+                    at_ms: task.latest_record().unwrap_or(0),
+                };
+                for key in [text(raw, "session_id"), text(raw, "agent_id")]
+                    .into_iter()
+                    .flatten()
+                {
+                    let better = open_tasks
+                        .get(key)
+                        .is_none_or(|kept| holds_before(&held, kept));
+                    if better {
+                        open_tasks.insert(key.to_string(), held.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            residents,
+            open_tasks,
+        }
+    }
+
+    fn resident_of(&self, row: &Value) -> Option<&Resident> {
+        let session = text(row, "session_id");
+        let agent = text(row, "agent_id");
+        self.residents.iter().find(|resident| {
+            (session.is_some() && resident.session_id.as_deref() == session)
+                || (agent.is_some() && resident.agent_id.as_deref() == agent)
+        })
+    }
+
+    fn held_task(&self, row: &Value) -> Option<&HomeTaskRef> {
+        text(row, "session_id")
+            .and_then(|session| self.open_tasks.get(session))
+            .or_else(|| text(row, "agent_id").and_then(|agent| self.open_tasks.get(agent)))
+    }
+}
+
+/// Delivered work outranks a task still queued for delivery; then the
+/// latest.
+fn holds_before(task: &HomeTaskRef, kept: &HomeTaskRef) -> bool {
+    let rank = |task: &HomeTaskRef| u8::from(task.state == "assigned");
+    (rank(task), std::cmp::Reverse(task.at_ms)) < (rank(kept), std::cmp::Reverse(kept.at_ms))
+}
+
+// ---------------------------------------------------------------------------
+// Statuses
+
+/// Which of the four live buckets an agent's status puts it in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum AgentLiveBucket {
+    /// A turn runs, a tool call is open or a job of its own runs.
+    Running,
+    /// It waits on its owner (a permission, a question, a stalled end).
+    WaitingHuman,
+    /// Its turn ended and nothing is pending.
+    Idle,
+    /// Recorded running, but no Bridge vouches for its engine.
+    Unreachable,
+}
+
+/// The agent's bucket by its `status`, or none for an ended agent (or a
+/// row with no status).
+fn bucket(row: &Value) -> Option<AgentLiveBucket> {
+    match text(&row["status"], "kind")? {
+        "working" => Some(AgentLiveBucket::Running),
+        "needs_owner" => Some(AgentLiveBucket::WaitingHuman),
+        "idle" => Some(AgentLiveBucket::Idle),
+        "unreachable" => Some(AgentLiveBucket::Unreachable),
+        _ => None,
+    }
+}
+
+/// How well a row says an agent runs: the best row of several stands for it.
+fn liveness_rank(row: &Value) -> u8 {
+    match bucket(row) {
+        Some(AgentLiveBucket::Running) => 0,
+        Some(AgentLiveBucket::WaitingHuman) => 1,
+        Some(AgentLiveBucket::Idle) => 2,
+        Some(AgentLiveBucket::Unreachable) => 3,
+        None => 4,
+    }
+}
+
+fn is_supervisor(row: &Value) -> bool {
+    text(row, "role") == Some("supervisor") || text(row, "session_id") == Some(SUPERVISOR_SESSION)
+}
+
+/// What an agent is doing, beyond its bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum Doing {
+    /// It runs a tool call (`Bash`, with what it runs).
+    Tool {
+        tool: String,
+        summary: Option<String>,
+    },
+    /// It waits on a background job of its own.
+    Job { job_kind: String },
+    /// Its task moved past its hands (gating, in review, ...).
+    TaskStep { state_label: String },
+    /// Its bucket says it.
+    Status,
+}
+
+fn doing(row: &Value, task: Option<&HomeTaskRef>) -> Doing {
+    let working = bucket(row) == Some(AgentLiveBucket::Running);
+    let activity = &row["activity"];
+    if working {
+        if let Some(tool) = text(activity, "current_tool") {
+            return Doing::Tool {
+                tool: tool.to_string(),
+                summary: text(activity, "current_tool_summary").map(str::to_string),
+            };
+        }
+        if let Some(job) = items(activity, "jobs").next() {
+            return Doing::Job {
+                job_kind: text(job, "kind").unwrap_or("background").to_string(),
+            };
+        }
+    }
+    match task {
+        Some(task) if !working && task.state != "assigned" && task.state != "delivered" => {
+            Doing::TaskStep {
+                state_label: task.state_label.clone(),
+            }
+        }
+        _ => Doing::Status,
+    }
+}
+
+/// `Bash · cargo test`, or the job it waits on, in a line.
+fn doing_line(doing: &Doing) -> Option<String> {
+    match doing {
+        Doing::Tool {
+            tool,
+            summary: Some(summary),
+        } => Some(format!("{tool} · {summary}")),
+        Doing::Tool {
+            tool,
+            summary: None,
+        } => Some(tool.clone()),
+        Doing::Job { job_kind } => Some(format!("waiting on its background {job_kind} job")),
+        Doing::TaskStep { state_label } => Some(state_label.clone()),
+        Doing::Status => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cluster
+
+/// What a node is to the cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum NodeKind {
+    /// This host: the ledger, the gateway and the UI.
+    ControlPlane,
+    /// An enrolled node that runs work.
+    Worker,
+}
+
+/// How a node is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum NodeState {
+    /// It beats and takes work.
+    Live,
+    /// It beats but takes no work now (drained, degraded, or not keyed yet).
+    Degraded,
+    /// It missed its heartbeats.
+    Lost,
+}
+
+/// One node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct HomeNodeSummary {
+    pub(in crate::serve) name: String,
+    pub(in crate::serve) kind: NodeKind,
+    pub(in crate::serve) state: NodeState,
+    pub(in crate::serve) last_seen_ms: Option<i64>,
+}
+
+/// How the control plane and its workers are laid out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum ClusterTopology {
+    /// No worker node is enrolled: the control plane runs everything.
+    SingleHost,
+    /// Worker nodes are enrolled.
+    Cluster {
+        control_plane_online: bool,
+        workers_online: usize,
+        workers_degraded: usize,
+        workers_offline: usize,
+        /// The control plane and every worker.
+        total_nodes: usize,
+    },
+    /// The node list could not be read.
+    Unknown,
+}
+
+/// `cluster`.
+#[derive(Debug, Serialize)]
+pub(in crate::serve) struct ClusterNodesSummary {
+    pub(in crate::serve) topology: ClusterTopology,
+    /// The control plane first, then the workers by name.
+    pub(in crate::serve) nodes: Vec<HomeNodeSummary>,
+}
+
+/// One enrolled node of `/api/nodes`, or none for a revoked one. A node
+/// that beats but takes no work (drained by its owner or by its low
+/// battery, degraded, or a v1 node not keyed yet) is degraded.
+fn worker(node: &Value) -> Option<HomeNodeSummary> {
+    let name = text(node, "name").unwrap_or_default().to_string();
+    let soft_drained = node["effective_drained"] == true;
+    let (state, last_seen_ms) = if text(node, "proto") == Some("node-v1") {
+        let state = match text(node, "status") {
+            Some("revoked") => return None,
+            _ if node["lost"] == true => NodeState::Lost,
+            Some("active")
+                if node["drained"] != true && node["degraded"] != true && !soft_drained =>
+            {
+                NodeState::Live
+            }
+            _ => NodeState::Degraded,
+        };
+        (state, int(node, "last_beat_ms"))
+    } else {
+        let state = match text(node, "state") {
+            Some("live") if !soft_drained => NodeState::Live,
+            Some("lost") => NodeState::Lost,
+            _ => NodeState::Degraded,
+        };
+        (state, int(&node["heartbeat"], "at_ms"))
+    };
+    Some(HomeNodeSummary {
+        name,
+        kind: NodeKind::Worker,
+        state,
+        last_seen_ms,
+    })
+}
+
+/// The cluster from `/api/nodes`' `nodes` (none when it could not be read).
+pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodesSummary {
+    let control = HomeNodeSummary {
+        name: CONTROL_PLANE.to_string(),
+        kind: NodeKind::ControlPlane,
+        // It answers this read.
+        state: NodeState::Live,
+        last_seen_ms: Some(now),
+    };
+    let Some(nodes) = nodes else {
+        return ClusterNodesSummary {
+            topology: ClusterTopology::Unknown,
+            nodes: vec![control],
+        };
+    };
+    let mut workers: Vec<HomeNodeSummary> = nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(worker)
+        .collect();
+    workers.sort_by(|left, right| left.name.cmp(&right.name));
+    let count = |state: NodeState| workers.iter().filter(|node| node.state == state).count();
+    let topology = if workers.is_empty() {
+        ClusterTopology::SingleHost
+    } else {
+        ClusterTopology::Cluster {
+            control_plane_online: control.state == NodeState::Live,
+            workers_online: count(NodeState::Live),
+            workers_degraded: count(NodeState::Degraded),
+            workers_offline: count(NodeState::Lost),
+            total_nodes: workers.len() + 1,
+        }
+    };
+    let mut all = vec![control];
+    all.extend(workers);
+    ClusterNodesSummary {
+        topology,
+        nodes: all,
+    }
+}
+
+/// The nodes' reasons: the lost workers, then the degraded ones.
+pub(in crate::serve) fn node_reasons(cluster: &ClusterNodesSummary) -> Vec<HealthReason> {
+    let named = |state: NodeState| -> Vec<String> {
+        cluster
+            .nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Worker && node.state == state)
+            .map(|node| node.name.clone())
+            .collect()
+    };
+    let mut reasons = Vec::new();
+    let lost = named(NodeState::Lost);
+    if !lost.is_empty() {
+        reasons.push(HealthReason::NodeOffline { nodes: lost });
+    }
+    let degraded = named(NodeState::Degraded);
+    if !degraded.is_empty() {
+        reasons.push(HealthReason::NodeDegraded { nodes: degraded });
+    }
+    reasons
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor
+
+/// What the supervisor waits on its owner for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum AskCode {
+    Permission,
+    Question,
+    EndStalled,
+}
+
+/// Why the supervisor is unreachable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum UnreachableReason {
+    /// No Bridge vouches for its engine now (agent_status.rs).
+    NotWatched,
+}
+
+/// Why the supervisor does not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum NotStartedReason {
+    /// This host runs no supervisor (`SPAWN_SUPERVISOR` unset).
+    NotConfigured,
+    /// It is expected and has never had a session.
+    NoSession,
+    /// Its session ended: how (`exited`, `killed`, `stopped`, `lost`,
+    /// `never_started`) and when.
+    Ended { how: String, at_ms: Option<i64> },
+}
+
+/// The supervisor's one state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum SupervisorState {
+    Active {
+        session_id: String,
+        agent_id: String,
+        host: String,
+        last_seen_ms: Option<i64>,
+        since_ms: Option<i64>,
+        /// What its latest input asks of it (serve/labels.rs).
+        task_label: Option<String>,
+        /// What it runs now.
+        summary: Option<String>,
+    },
+    Idle {
+        session_id: String,
+        agent_id: String,
+        host: String,
+        last_seen_ms: Option<i64>,
+        since_ms: Option<i64>,
+        summary: Option<String>,
+    },
+    NeedsHuman {
+        session_id: String,
+        agent_id: String,
+        host: String,
+        last_seen_ms: Option<i64>,
+        since_ms: Option<i64>,
+        reason_code: AskCode,
+        /// The question it asked, in its own words, when they were kept
+        /// (a question only); the page words `reason_code` otherwise.
+        question: Option<String>,
+        summary: Option<String>,
+    },
+    Unreachable {
+        session_id: String,
+        agent_id: String,
+        host: String,
+        last_seen_ms: Option<i64>,
+        reason: UnreachableReason,
+    },
+    NotStarted {
+        reason: NotStartedReason,
+    },
+}
+
+/// Where a supervisor's note stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum NoteStanding {
+    /// Of its newest `For the owner:` block.
+    Current,
+    /// Of an earlier turn: it restates what it still asks in its newest.
+    Earlier,
+    /// A review ask whose tasks have all ended.
+    Settled,
+}
+
+/// A task a note names, with its state now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct NoteTask {
+    pub(in crate::serve) id: i64,
+    pub(in crate::serve) state: String,
+}
+
+/// One `For the owner:` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct SupervisorNote {
+    pub(in crate::serve) text: String,
+    pub(in crate::serve) at_ms: Option<i64>,
+    pub(in crate::serve) standing: NoteStanding,
+    pub(in crate::serve) tasks: Vec<NoteTask>,
+}
+
+/// `supervisor`.
+#[derive(Debug, Serialize)]
+pub(in crate::serve) struct SupervisorSummary {
+    pub(in crate::serve) state: SupervisorState,
+    /// The newest current notes written in the last [`NOTE_FRESH_MS`], at
+    /// most [`NOTES_SHOWN`].
+    pub(in crate::serve) latest_notes: Vec<SupervisorNote>,
+    /// Every note, newest first.
+    pub(in crate::serve) all_notes: Vec<SupervisorNote>,
+    pub(in crate::serve) all_notes_count: usize,
+}
+
+/// A note is shown on Home while younger than this.
+pub(in crate::serve) const NOTE_FRESH_MS: i64 = 6 * 3_600_000;
+
+/// Most notes shown on Home.
+pub(in crate::serve) const NOTES_SHOWN: usize = 2;
+
+/// The supervisor's row: the live one when there are several.
+fn supervisor_row(rows: &[Value]) -> Option<&Value> {
+    rows.iter()
+        .filter(|row| is_supervisor(row))
+        .min_by_key(|row| liveness_rank(row))
+}
+
+/// The supervisor's question, in words: its `HUMAN:` line, else its reply's
+/// last paragraph.
+fn question_words(question: &Value) -> Option<String> {
+    let human = question["human"]["text"].as_str().map(str::trim);
+    if let Some(human) = human.filter(|line| !line.is_empty()) {
+        return Some(human.to_string());
+    }
+    let reply = text(question, "text")?;
+    reply
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .last()
+        .map(str::to_string)
+}
+
+fn ask_of(status: &Value, attention: Option<&Value>) -> (AskCode, Option<String>) {
+    let ask = &status["ask"];
+    match text(ask, "what") {
+        Some("permission") => (AskCode::Permission, None),
+        Some("end_stalled") => (AskCode::EndStalled, None),
+        _ => {
+            let asked = text(ask, "text")
+                .map(str::trim)
+                .filter(|words| !words.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    attention
+                        .map(|view| &view["supervisor"]["question"])
+                        .and_then(question_words)
+                });
+            (AskCode::Question, asked)
+        }
+    }
+}
+
+fn supervisor_state(
+    row: Option<&Value>,
+    attention: Option<&Value>,
+    supervised: bool,
+) -> SupervisorState {
+    let Some(row) = row else {
+        return SupervisorState::NotStarted {
+            reason: if supervised {
+                NotStartedReason::NoSession
+            } else {
+                NotStartedReason::NotConfigured
+            },
+        };
+    };
+    let session_id = text(row, "session_id")
+        .unwrap_or(SUPERVISOR_SESSION)
+        .to_string();
+    let agent_id = text(row, "agent_id").unwrap_or_default().to_string();
+    let host = CONTROL_PLANE.to_string();
+    let last_seen_ms = int(&row["activity"], "last_event_at_ms");
+    let status = &row["status"];
+    let since_ms = int(status, "since_ms");
+    let label = text(row, "label").map(str::to_string);
+    let summary = doing_line(&doing(row, None));
+    match bucket(row) {
+        Some(AgentLiveBucket::Running) => SupervisorState::Active {
+            session_id,
+            agent_id,
+            host,
+            last_seen_ms,
+            since_ms,
+            task_label: label,
+            summary,
+        },
+        Some(AgentLiveBucket::Idle) => SupervisorState::Idle {
+            session_id,
+            agent_id,
+            host,
+            last_seen_ms,
+            since_ms,
+            summary: label,
+        },
+        Some(AgentLiveBucket::WaitingHuman) => {
+            let (reason_code, question) = ask_of(status, attention);
+            SupervisorState::NeedsHuman {
+                session_id,
+                agent_id,
+                host,
+                last_seen_ms,
+                since_ms,
+                reason_code,
+                question,
+                summary: label,
+            }
+        }
+        Some(AgentLiveBucket::Unreachable) => SupervisorState::Unreachable {
+            session_id,
+            agent_id,
+            host,
+            last_seen_ms,
+            reason: UnreachableReason::NotWatched,
+        },
+        None => SupervisorState::NotStarted {
+            reason: NotStartedReason::Ended {
+                how: text(&status["end"], "how")
+                    .unwrap_or("never_started")
+                    .to_string(),
+                at_ms: int(status, "at_ms").or_else(|| int(row, "ended_at_ms")),
+            },
+        },
+    }
+}
+
+fn notes(attention: Option<&Value>) -> Vec<SupervisorNote> {
+    let mut notes: Vec<SupervisorNote> = attention
+        .map(|view| items(&view["supervisor"], "for_owner").collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|note| {
+            let standing = if note["settled"] == true {
+                NoteStanding::Settled
+            } else if note["current"] == false {
+                NoteStanding::Earlier
+            } else {
+                NoteStanding::Current
+            };
+            Some(SupervisorNote {
+                text: text(note, "text")?.to_string(),
+                at_ms: int(note, "at_ms"),
+                standing,
+                tasks: items(note, "tasks")
+                    .filter_map(|task| {
+                        Some(NoteTask {
+                            id: int(task, "id")?,
+                            state: text(task, "state").unwrap_or("unknown").to_string(),
+                        })
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    notes.sort_by_key(|note| std::cmp::Reverse(note.at_ms.unwrap_or(0)));
+    notes
+}
+
+/// `supervisor`: its state from its fleet row (and the attention view's
+/// question), and its notes.
+pub(in crate::serve) fn supervisor(
+    rows: &[Value],
+    attention: Option<&Value>,
+    supervised: bool,
+    now: i64,
+) -> SupervisorSummary {
+    let state = supervisor_state(supervisor_row(rows), attention, supervised);
+    let all_notes = notes(attention);
+    let latest_notes = all_notes
+        .iter()
+        .filter(|note| note.standing == NoteStanding::Current)
+        .filter(|note| note.at_ms.is_some_and(|at| now - at < NOTE_FRESH_MS))
+        .take(NOTES_SHOWN)
+        .cloned()
+        .collect();
+    SupervisorSummary {
+        state,
+        latest_notes,
+        all_notes_count: all_notes.len(),
+        all_notes,
+    }
+}
+
+/// The supervisor's reason, when it is expected and does not run.
+pub(in crate::serve) fn supervisor_reason(
+    state: &SupervisorState,
+    supervised: bool,
+) -> Option<HealthReason> {
+    let cause = match state {
+        SupervisorState::Unreachable { .. } => SupervisorDownCause::Unreachable,
+        SupervisorState::NotStarted {
+            reason: NotStartedReason::NoSession,
+        } => SupervisorDownCause::NoSession,
+        SupervisorState::NotStarted {
+            reason: NotStartedReason::Ended { .. },
+        } if supervised => SupervisorDownCause::Ended,
+        _ => return None,
+    };
+    Some(HealthReason::SupervisorDown { cause })
+}
+
+// ---------------------------------------------------------------------------
+// Always on
+
+/// Which always-on agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum AlwaysOnRole {
+    Supervisor,
+    Resident,
+}
+
+/// Why an always-on agent does not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::serve) enum MissingReason {
+    /// It has no session.
+    NoSession,
+    /// Its session ended.
+    Ended,
+    /// Recorded running, but no Bridge vouches for its engine.
+    Unreachable,
+}
+
+/// An always-on agent expected to run that does not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct MissingAlwaysOn {
+    /// Its session id, else its agent id.
+    pub(in crate::serve) id: String,
+    pub(in crate::serve) role: AlwaysOnRole,
+    pub(in crate::serve) name: String,
+    pub(in crate::serve) reason: MissingReason,
+}
+
+/// `always_on`: `running + missing.len() == expected`.
+#[derive(Debug, Serialize)]
+pub(in crate::serve) struct AlwaysOnSummary {
+    pub(in crate::serve) running: usize,
+    pub(in crate::serve) expected: usize,
+    /// Automatic restarts of always-on agents in the last 24 h.
+    pub(in crate::serve) restarts_24h: i64,
+    pub(in crate::serve) missing: Vec<MissingAlwaysOn>,
+}
+
+impl AlwaysOnSummary {
+    /// The residents' reason, when some do not run (the supervisor's is
+    /// its own, [`supervisor_reason`]).
+    pub(in crate::serve) fn resident_reason(&self) -> Option<HealthReason> {
+        let residents: Vec<String> = self
+            .missing
+            .iter()
+            .filter(|missing| missing.role == AlwaysOnRole::Resident)
+            .map(|missing| missing.name.clone())
+            .collect();
+        (!residents.is_empty()).then_some(HealthReason::ResidentMissing { residents })
+    }
+}
+
+/// One always-on agent expected, and its best row.
+struct Expected<'a> {
+    id: String,
+    role: AlwaysOnRole,
+    name: String,
+    row: Option<&'a Value>,
+}
+
+/// `always_on`: the supervisor (when this host runs one, or a supervisor
+/// session is on the board) and every approved resident, or one not retired
+/// that has a session; each runs when its best row is live and watched.
+pub(in crate::serve) fn always_on(
+    rows: &[Value],
+    context: &Context,
+    supervised: bool,
+    restarts_24h: i64,
+) -> AlwaysOnSummary {
+    let mut expected = Vec::new();
+    let supervisor = supervisor_row(rows);
+    if supervised || supervisor.is_some() {
+        expected.push(Expected {
+            id: supervisor
+                .and_then(|row| text(row, "session_id"))
+                .unwrap_or(SUPERVISOR_SESSION)
+                .to_string(),
+            role: AlwaysOnRole::Supervisor,
+            name: "supervisor".to_string(),
+            row: supervisor,
+        });
+    }
+    for resident in &context.residents {
+        let row = rows
+            .iter()
+            .filter(|row| {
+                context
+                    .resident_of(row)
+                    .is_some_and(|found| std::ptr::eq(found, resident))
+            })
+            .min_by_key(|row| liveness_rank(row));
+        if !resident.approved && row.is_none() {
+            continue;
+        }
+        expected.push(Expected {
+            id: resident
+                .session_id
+                .clone()
+                .or_else(|| resident.agent_id.clone())
+                .unwrap_or_else(|| resident.name.clone()),
+            role: AlwaysOnRole::Resident,
+            name: resident.name.clone(),
+            row,
+        });
+    }
+    let mut running = 0;
+    let mut missing = Vec::new();
+    for agent in &expected {
+        let reason = match agent.row.map(bucket) {
+            None => MissingReason::NoSession,
+            Some(None) => MissingReason::Ended,
+            Some(Some(AgentLiveBucket::Unreachable)) => MissingReason::Unreachable,
+            Some(Some(_)) => {
+                running += 1;
+                continue;
+            }
+        };
+        missing.push(MissingAlwaysOn {
+            id: agent.id.clone(),
+            role: agent.role,
+            name: agent.name.clone(),
+            reason,
+        });
+    }
+    AlwaysOnSummary {
+        running,
+        expected: expected.len(),
+        restarts_24h,
+        missing,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agents
+
+/// Who an agent is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::serve) enum AgentRole {
+    Supervisor,
+    Resident { name: String },
+    Worker,
+}
+
+impl AgentRole {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Supervisor => 0,
+            Self::Resident { .. } => 1,
+            Self::Worker => 2,
+        }
+    }
+}
+
+/// One agent that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct HomeAgentSummary {
+    pub(in crate::serve) session_id: String,
+    pub(in crate::serve) agent_id: String,
+    pub(in crate::serve) role: AgentRole,
+    pub(in crate::serve) bucket: AgentLiveBucket,
+    /// Since when it is in its bucket.
+    pub(in crate::serve) since_ms: Option<i64>,
+    /// The open task it holds.
+    pub(in crate::serve) task: Option<HomeTaskRef>,
+    pub(in crate::serve) doing: Doing,
+    /// What it is doing in a phrase (serve/labels.rs).
+    pub(in crate::serve) label: Option<String>,
+}
+
+/// `agents`: `running + idle + waiting_human + unreachable == total`.
+#[derive(Debug, Serialize)]
+pub(in crate::serve) struct AgentsSummary {
+    pub(in crate::serve) running: usize,
+    pub(in crate::serve) idle: usize,
+    pub(in crate::serve) waiting_human: usize,
+    pub(in crate::serve) unreachable: usize,
+    pub(in crate::serve) total: usize,
+    /// By bucket (running, waiting, idle, unreachable), then the supervisor,
+    /// the residents and the workers, then by task.
+    pub(in crate::serve) items: Vec<HomeAgentSummary>,
+}
+
+impl AgentsSummary {
+    /// The workers' reason, when some are unreachable (an always-on agent's
+    /// is its own).
+    pub(in crate::serve) fn unreachable_reason(&self) -> Option<HealthReason> {
+        let count = self
+            .items
+            .iter()
+            .filter(|agent| {
+                agent.bucket == AgentLiveBucket::Unreachable && agent.role == AgentRole::Worker
+            })
+            .count();
+        (count > 0).then_some(HealthReason::AgentsUnreachable { count })
+    }
+}
+
+/// `agents`: every row with a live bucket, each in exactly one.
+pub(in crate::serve) fn agents(rows: &[Value], context: &Context) -> AgentsSummary {
+    let mut items: Vec<HomeAgentSummary> = rows
+        .iter()
+        .filter_map(|row| {
+            let bucket = bucket(row)?;
+            let role = if is_supervisor(row) {
+                AgentRole::Supervisor
+            } else if let Some(resident) = context.resident_of(row) {
+                AgentRole::Resident {
+                    name: resident.name.clone(),
+                }
+            } else {
+                AgentRole::Worker
+            };
+            let task = context.held_task(row).cloned();
+            Some(HomeAgentSummary {
+                session_id: text(row, "session_id").unwrap_or_default().to_string(),
+                agent_id: text(row, "agent_id").unwrap_or_default().to_string(),
+                doing: doing(row, task.as_ref()),
+                role,
+                bucket,
+                since_ms: int(&row["status"], "since_ms"),
+                task,
+                label: text(row, "label").map(str::to_string),
+            })
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        let key = |agent: &HomeAgentSummary| {
+            (
+                agent.bucket,
+                agent.role.rank(),
+                agent
+                    .task
+                    .as_ref()
+                    .map(|task| (task.mission_name.clone(), task.task_id)),
+                agent.session_id.clone(),
+            )
+        };
+        key(left).cmp(&key(right))
+    });
+    let count =
+        |bucket: AgentLiveBucket| items.iter().filter(|agent| agent.bucket == bucket).count();
+    AgentsSummary {
+        running: count(AgentLiveBucket::Running),
+        idle: count(AgentLiveBucket::Idle),
+        waiting_human: count(AgentLiveBucket::WaitingHuman),
+        unreachable: count(AgentLiveBucket::Unreachable),
+        total: items.len(),
+        items,
+    }
+}
