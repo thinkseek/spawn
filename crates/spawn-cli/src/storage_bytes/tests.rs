@@ -1,7 +1,7 @@
 use super::{
-    BOUND_SECS, DAY_MS, Flight, RETRY_MS, Sampler, Source, WHY_MAX_CHARS, World, build_cache_roots,
-    live_database, quiet_hold, run_script, script_input, script_sources, session_backups,
-    source_hold, sources, test_databases,
+    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, RETRY_MS, Sampler, Source, WHY_MAX_CHARS, World,
+    build_cache_roots, live_database, quiet_hold, run_script, script_input, script_sources,
+    session_backups, source_hold, sources, test_databases,
 };
 use crate::core_lines_sample::Reading;
 use crate::serve::core_lines::StorageBytesSettings;
@@ -69,6 +69,8 @@ struct Fake {
     holds_read: usize,
     stops: Vec<Arc<AtomicBool>>,
     written: Vec<Value>,
+    /// Cancelled as the holds are read (the loop stops during the gate).
+    cancel_on_holds: Option<Cancel>,
 }
 
 impl Fake {
@@ -85,6 +87,7 @@ impl Fake {
             holds_read: 0,
             stops: Vec::new(),
             written: Vec::new(),
+            cancel_on_holds: None,
         }
     }
 }
@@ -101,6 +104,9 @@ impl World for Fake {
 
     fn holds(&mut self) -> Result<Value, String> {
         self.holds_read += 1;
+        if let Some(cancel) = &self.cancel_on_holds {
+            cancel.cancel();
+        }
         self.holds.clone()
     }
 
@@ -638,24 +644,16 @@ fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
         begun.elapsed()
     );
     end_leftover();
-    // A stop: answered at once.
+    // A stop, set the moment the wait for its output begins (the script
+    // has ended and is reaped): what it cuts is that wait.
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
-    std::fs::remove_file(&pid_file).expect("the last run's id");
-    let written = pid_file.clone();
-    let setter = std::thread::spawn(move || {
-        // Once the script has written its child's id, printed its answer
-        // and ended (it ends right after), and been reaped.
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while !written.exists() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(500));
-        flag.store(true, Ordering::SeqCst);
+    GATHERING.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
     });
     let begun = std::time::Instant::now();
     let stopped = run_script(&leaves, &input, Duration::from_mins(1), &stop);
-    let _ = setter.join();
+    GATHERING.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(
         stopped,
         Err("output stayed open after stop".to_string()),
@@ -667,6 +665,20 @@ fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
         begun.elapsed()
     );
     end_leftover();
+}
+
+/// Review round 7 of #391: a loop stopped while the gate is read starts no
+/// reading.
+#[test]
+fn a_stop_during_the_gate_starts_no_reading() {
+    let mut world = Fake::new(None, 10 * DAY_MS);
+    let mut sampler = Sampler::default();
+    world.cancel_on_holds = Some(sampler.canceller());
+    assert_eq!(sampler.check_with(0, &mut world), Ok(None));
+    assert_eq!(world.holds_read, 1, "the gate was read");
+    assert_eq!(world.started, 0, "no reading started after the stop");
+    assert_eq!(sampler.check_with(RETRY_MS, &mut world), Ok(None));
+    assert_eq!(world.started, 0, "nor later");
 }
 
 /// Review M4 of PR #391: a script that never reads its input, given more

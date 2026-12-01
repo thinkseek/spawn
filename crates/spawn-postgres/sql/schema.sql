@@ -3396,8 +3396,9 @@ begin
         select x.project, x.session_id, x.message_id, x.model, x.at_ms,
                coalesce(x.input, 0) as input, coalesce(x.output, 0) as output,
                coalesce(x.cache_write, 0) as cache_write, coalesce(x.cache_read, 0) as cache_read,
-               coalesce(x.input, 0) + coalesce(x.output, 0) + coalesce(x.cache_write, 0)
-                 + coalesce(x.cache_read, 0) as total
+               coalesce(x.input, 0)::numeric + coalesce(x.output, 0)::numeric
+                 + coalesce(x.cache_write, 0)::numeric + coalesce(x.cache_read, 0)::numeric
+                 as total
           from jsonb_to_recordset(p_messages)
                as x(project text, session_id text, message_id text, model text, at_ms bigint,
                     input bigint, output bigint, cache_write bigint, cache_read bigint)
@@ -3425,8 +3426,8 @@ begin
         returning 1
     ), held as (
         select h.message_id, h.at_ms,
-               h.input_tokens + h.output_tokens + h.cache_write_tokens + h.cache_read_tokens
-                 as total
+               h.input_tokens::numeric + h.output_tokens::numeric
+                 + h.cache_write_tokens::numeric + h.cache_read_tokens::numeric as total
           from spawn_cost_session_messages h
          where h.message_id in (select message_id from given)
            and h.message_id not in (select message_id from engine)
