@@ -4,7 +4,10 @@ import { test } from "node:test";
 
 import { normalizeFeatureMap } from "../src/features.ts";
 import type { Feature, FeatureMission, RelationKind } from "../src/features.ts";
+import type { CanvasPoint, CanvasPointers, MindMapViewport } from "../src/featuresGraph.ts";
 import {
+  MIND_MAP_MAX_ZOOM,
+  MIND_MAP_MIN_ZOOM,
   allBranchIds,
   ancestorsOf,
   buildActiveSpineModel,
@@ -12,11 +15,13 @@ import {
   buildFileIndex,
   buildRelationIndex,
   defaultExpandedIds,
+  gestureViewport,
   getSharedCoOwners,
   layoutMindMap,
   mindMapEscapeAction,
   mindMapGraphIdentity,
   mindMapNodeTitle,
+  moveViewport,
   reconcileExpandedIds,
   searchMindMap,
   shouldAutoFitOnInspectorToggle,
@@ -24,7 +29,9 @@ import {
   spineEdgeLabel,
   spineLinkText,
   spineWorkSignalText,
+  startGesture,
   validateFeatureGraph,
+  wheelZoomFactor,
 } from "../src/featuresGraph.ts";
 
 function makeMission(features: Array<Record<string, unknown>>, id = 4): FeatureMission {
@@ -1114,6 +1121,93 @@ test("Esc on the fullscreen mind map closes the inspector first, then leaves ful
   );
 });
 
+// Where the content point under canvas point `at` sits in content pixels.
+const contentAt = (view: MindMapViewport, at: CanvasPoint) => ({
+  x: (at.x - view.x) / view.scale,
+  y: (at.y - view.y) / view.scale,
+});
+const near = (actual: number, expected: number, what: string) =>
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${what}: ${actual} is not ${expected}`);
+
+test("mind map drag: the map moves exactly as far as the pointer, from wherever it went down", () => {
+  const origin = { x: 24, y: 24, scale: 0.5 };
+  const drag = startGesture(origin, [{ x: 100, y: 100 }]);
+  assert.deepEqual(gestureViewport(drag, [{ x: 100, y: 100 }]), origin);
+  assert.deepEqual(gestureViewport(drag, [{ x: 220, y: 160 }]), { x: 144, y: 84, scale: 0.5 });
+  assert.deepEqual(gestureViewport(drag, [{ x: 40, y: 10 }]), { x: -36, y: -66, scale: 0.5 });
+});
+
+test("mind map pinch: two fingers zoom by how far they spread, and the content between them stays between them", () => {
+  const origin = { x: 24, y: 24, scale: 0.5 };
+  const start: CanvasPointers = [{ x: 250, y: 200 }, { x: 350, y: 200 }];
+  const pinch = startGesture(origin, start);
+  const under = contentAt(origin, { x: 300, y: 200 });
+
+  // Spread from 100 px to 200 px apart while the midpoint drifts to (320, 210).
+  const spread: CanvasPointers = [{ x: 220, y: 210 }, { x: 420, y: 210 }];
+  const zoomed = gestureViewport(pinch, spread);
+  near(zoomed.scale, 1, "twice the zoom");
+  near(contentAt(zoomed, { x: 320, y: 210 }).x, under.x, "content x under the midpoint");
+  near(contentAt(zoomed, { x: 320, y: 210 }).y, under.y, "content y under the midpoint");
+
+  // Pinched in, to 60 px apart.
+  near(gestureViewport(pinch, [{ x: 270, y: 200 }, { x: 330, y: 200 }]).scale, 0.3, "pinch in");
+
+  // Past the limits the zoom stops, and the content under the fingers still
+  // follows them.
+  const huge = gestureViewport(pinch, [{ x: 0, y: 200 }, { x: 600, y: 200 }]);
+  assert.equal(huge.scale, MIND_MAP_MAX_ZOOM);
+  near(contentAt(huge, { x: 300, y: 200 }).x, under.x, "held at the max zoom");
+  const tiny = gestureViewport(pinch, [{ x: 299, y: 200 }, { x: 301, y: 200 }]);
+  assert.equal(tiny.scale, MIND_MAP_MIN_ZOOM);
+  near(contentAt(tiny, { x: 300, y: 200 }).y, under.y, "held at the min zoom");
+});
+
+test("mind map gestures carry on without a jump when a finger lands or lifts", () => {
+  const origin = { x: 24, y: 24, scale: 0.5 };
+  // One finger drags, then a second lands: the pinch starts where the drag is.
+  const drag = startGesture(origin, [{ x: 100, y: 100 }]);
+  const dragged = gestureViewport(drag, [{ x: 130, y: 120 }]);
+  const pinch = startGesture(dragged, [{ x: 130, y: 120 }, { x: 230, y: 120 }]);
+  assert.deepEqual(gestureViewport(pinch, [{ x: 130, y: 120 }, { x: 230, y: 120 }]), dragged);
+
+  // The fingers spread; then the first lifts and the other carries on alone.
+  const pinched = gestureViewport(pinch, [{ x: 80, y: 120 }, { x: 280, y: 120 }]);
+  const rest = startGesture(pinched, [{ x: 280, y: 120 }]);
+  assert.deepEqual(gestureViewport(rest, [{ x: 280, y: 120 }]), pinched);
+  assert.deepEqual(gestureViewport(rest, [{ x: 290, y: 125 }]), {
+    x: pinched.x + 10,
+    y: pinched.y + 5,
+    scale: pinched.scale,
+  });
+});
+
+test("mind map zoom keeps the point it zooms about still, within the limits", () => {
+  const origin = { x: -40, y: 12, scale: 0.8 };
+  const at = { x: 310, y: 205 };
+  for (const scale of [0.5, 1, 1.6, 5, 0.01]) {
+    const next = moveViewport(origin, at, at, scale);
+    assert.equal(next.scale, Math.min(MIND_MAP_MAX_ZOOM, Math.max(MIND_MAP_MIN_ZOOM, scale)));
+    near(contentAt(next, at).x, contentAt(origin, at).x, `x at scale ${scale}`);
+    near(contentAt(next, at).y, contentAt(origin, at).y, `y at scale ${scale}`);
+  }
+});
+
+test("mind map wheel zooms in proportion to the wheel's delta: smooth on a trackpad, a step per mouse notch", () => {
+  // A mouse notch (100 px): about 15% in, 13% out.
+  near(wheelZoomFactor(-100, 0, false), 2 ** 0.2, "notch in");
+  near(wheelZoomFactor(100, 0, false), 2 ** -0.2, "notch out");
+  near(wheelZoomFactor(-100, 0, false) * wheelZoomFactor(100, 0, false), 1, "in then out");
+  // A trackpad's stream of small deltas adds up to the same zoom as one notch
+  // of the same total (a fixed 10% per event made these 25 events 10.8x).
+  near(wheelZoomFactor(-4, 0, false) ** 25, wheelZoomFactor(-100, 0, false), "25 small deltas");
+  // A trackpad pinch (ctrlKey) is ten times as sensitive; line deltas
+  // (Firefox, deltaMode 1) count 25 px a line.
+  near(wheelZoomFactor(-10, 0, true), wheelZoomFactor(-100, 0, false), "trackpad pinch");
+  near(wheelZoomFactor(-3, 1, false), wheelZoomFactor(-75, 0, false), "three lines");
+  assert.equal(wheelZoomFactor(0, 0, false), 1);
+});
+
 test("feature map: fullscreen shell, one-line mission head, decluttered spine, mind map toolbar and inspector are wired in source", () => {
   const read = (name: string) =>
     readFileSync(new URL(`../src/components/features/${name}`, import.meta.url), "utf8");
@@ -1156,6 +1250,13 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
 
   // The canvas keeps a real height outside fullscreen and refits on resize.
   assert.match(mindMap, /min-h-\[max\(520px,62dvh\)\]/);
+  // Touch reaches the canvas instead of scrolling the page (without
+  // `touch-action: none` the browser cancels a finger's pointer after a few
+  // moves), a drag may begin on a card, and a pan or zoom leaves the
+  // memoized scene alone.
+  assert.match(mindMap, /"relative min-w-0 flex-1 touch-none overflow-hidden select-none bg-page-canvas"/);
+  assert.doesNotMatch(mindMap, /closest\("button, input, a, \[data-mindmap-node='true'\]"\)/);
+  assert.match(mindMap, /const MindMapScene = memo\(function MindMapScene/);
   assert.match(mindMap, /new ResizeObserver\(/);
   assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
   assert.match(mindMap, /Minimize2/);

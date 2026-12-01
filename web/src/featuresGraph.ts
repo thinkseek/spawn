@@ -1216,6 +1216,86 @@ export function shouldAutoFitOnInspectorToggle(userTransformed: boolean): boolea
   return !userTransformed;
 }
 
+/** The mind map canvas's pan and zoom: the content's top-left corner sits at
+ * `(x, y)` canvas pixels and is drawn at `scale`. */
+export interface MindMapViewport {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+/** A point in canvas pixels, from the canvas's top-left corner. */
+export interface CanvasPoint {
+  x: number;
+  y: number;
+}
+
+export const MIND_MAP_MIN_ZOOM = 0.28;
+export const MIND_MAP_MAX_ZOOM = 1.9;
+
+/** Every pan and zoom is this one move: the content point under `from` ends
+ * up under `to`, drawn at `scale` (kept within the zoom limits). A drag keeps
+ * the scale, a wheel or button zoom has `from` equal to `to`, and a pinch
+ * does both at once. */
+export function moveViewport(
+  origin: MindMapViewport,
+  from: CanvasPoint,
+  to: CanvasPoint,
+  scale: number,
+): MindMapViewport {
+  const next = Math.min(MIND_MAP_MAX_ZOOM, Math.max(MIND_MAP_MIN_ZOOM, scale));
+  const ratio = next / origin.scale;
+  return {
+    x: to.x - (from.x - origin.x) * ratio,
+    y: to.y - (from.y - origin.y) * ratio,
+    scale: next,
+  };
+}
+
+/** How much one wheel event zooms: in proportion to its delta, so a
+ * trackpad's stream of small deltas zooms smoothly where a fixed step per
+ * event would leap, and a mouse notch (100 px) zooms about 15% in or 13% out.
+ * A trackpad pinch arrives as small wheel deltas with `ctrlKey`: ten times as
+ * sensitive. (d3-zoom's constants.) */
+export function wheelZoomFactor(deltaY: number, deltaMode: number, ctrlKey: boolean): number {
+  const perUnit = deltaMode === 1 ? 0.05 : deltaMode === 2 ? 1 : 0.002;
+  return 2 ** (-deltaY * perUnit * (ctrlKey ? 10 : 1));
+}
+
+/** The pointers down on the canvas, in the order they went down. */
+export type CanvasPointers = readonly [CanvasPoint, ...CanvasPoint[]];
+
+/** A drag or pinch in progress: the viewport when it began, the centre of
+ * its pointers then, and how far apart the first two were (0 for one). */
+export interface MindMapGesture {
+  origin: MindMapViewport;
+  center: CanvasPoint;
+  spread: number;
+}
+
+function pointerSpan([a, b]: CanvasPointers): { center: CanvasPoint; spread: number } {
+  if (!b) return { center: a, spread: 0 };
+  return {
+    center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+    spread: Math.hypot(b.x - a.x, b.y - a.y),
+  };
+}
+
+/** A gesture from the pointers down now. Started again whenever a finger
+ * lands or lifts, or something else moves the map, so nothing jumps. */
+export function startGesture(origin: MindMapViewport, pointers: CanvasPointers): MindMapGesture {
+  return { origin, ...pointerSpan(pointers) };
+}
+
+/** The viewport for where the gesture's pointers are now: the content under
+ * their starting centre follows their centre, and two pointers zoom by how
+ * much farther apart they are than when they began. */
+export function gestureViewport(gesture: MindMapGesture, pointers: CanvasPointers): MindMapViewport {
+  const now = pointerSpan(pointers);
+  const zoom = gesture.spread > 0 && now.spread > 0 ? now.spread / gesture.spread : 1;
+  return moveViewport(gesture.origin, gesture.center, now.center, gesture.origin.scale * zoom);
+}
+
 /** What `Esc` does on the mind map: close the floating inspector first, then
  * leave fullscreen. Another layer that already handled the key (a modal, a
  * cleared search) wins, so the map never steals its `Esc`. */
