@@ -1448,6 +1448,12 @@ mod tests {
             tmpfs_free_mb: Some(250_000),
             tmpfs_total_mb: Some(262_144),
             capacities: Some(json!({"gate_sandbox": {"free": 3, "total": 4}})),
+            spec_matched: true,
+            beat_state: Some("idle".to_string()),
+            unready_reasons: Vec::new(),
+            root_disk_misuse: false,
+            scratch_free_mb: None,
+            scratch_total_mb: None,
         }
     }
 
