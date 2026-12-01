@@ -203,6 +203,24 @@ fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
     let (other, other_body) = result_body(JOB, 1, b"another log");
     post_result(&harness, 5, JOB, &other, &other_body).assert_refused(Refusal::Unavailable, 5);
     assert!(!dir.exists());
+
+    // The result's claim comes before the ledger lookup: while another
+    // request (an upload, the admin bridge's reclaim) holds it, a retry is
+    // refused with no database call, never answered from a stale lookup.
+    let in_flight = harness.gateway.in_flight();
+    let held = in_flight
+        .claim(&format!("{JOB}.1"))
+        .expect("the claim is free");
+    let calls = harness.gateway.db_calls();
+    post_result(&harness, 6, JOB, &line, &body).assert_refused(Refusal::RateLimited, 6);
+    assert_eq!(
+        harness.gateway.db_calls(),
+        calls,
+        "no lookup without the claim"
+    );
+    drop(held);
+    assert_eq!(post_result(&harness, 7, JOB, &line, &body).status, 200);
+    assert!(!dir.exists());
     std::fs::remove_dir_all(&filler).unwrap();
 }
 
