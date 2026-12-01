@@ -12333,6 +12333,8 @@ mod tests {
             node_version: None,
             load1_milli: None,
             mem_available_mb: None,
+            mem_total_bytes: None,
+            mem_avail_bytes: None,
             tmpfs_free_mb: None,
             tmpfs_total_mb: None,
             capacities: None,

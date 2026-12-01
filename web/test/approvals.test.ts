@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -11,7 +12,10 @@ import {
   normalizeApprovals,
   probeWritable,
   resumeVerdict,
+  attentionText,
+  textActBody,
 } from "../src/approvals.ts";
+import { REPLY_FOCUS_MS, requestReplyFocus, takeReplyFocus } from "../src/replyFocus.ts";
 
 /** `/api/approvals` as the server answers it (serve/approvals.rs `items`). */
 const ANSWER = {
@@ -267,4 +271,61 @@ test("Action Required says each thing once: a halted mission and a waiting sessi
   assert.equal(actionCount(mergeActions(toned, read.items)), 1 + 2);
   // With no needs, the queue is shown whole.
   assert.equal(mergeActions([], read.items).approvals.length, read.items.length);
+});
+
+test("an attention item carries what its agent waits on and reads in words, never as a reason code", () => {
+  const raw = (extra: Record<string, unknown>) => ({
+    items: [{ id: "session_supervisor:1", kind: "attention", session_id: "session_supervisor", agent_id: "agent_supervisor",
+      backend: "herdr", label: "WAITING_FOR_USER_INPUT", summary: "WAITING_FOR_USER_INPUT", excerpt: "", options: [],
+      judgement: { state: "WAITING", needs_human: 0.74, reason: "WAITING_FOR_USER_INPUT" }, detected_at_ms: 1, ...extra }],
+  });
+  const old = normalizeApprovals(raw({})).items[0];
+  assert.equal(old.ask, null);
+  assert.equal(attentionText(old, "zh"), "等待你回复");
+  assert.equal(attentionText(old, "en"), "Waiting for your reply");
+  assert.equal(attentionText({ ...old, label: "SOME_NEW_CODE" }, "en"), "It waits for you");
+  assert.equal(attentionText({ ...old, label: "asks which branch to use" }, "en"), "asks which branch to use");
+
+  const asked = normalizeApprovals(raw({ label: "Which branch?", ask: { what: "question", text: "Which branch?" } })).items[0];
+  assert.deepEqual(asked.ask, { what: "question", text: "Which branch?" });
+  assert.equal(attentionText(asked, "en"), "Which branch?");
+  const permission = normalizeApprovals(raw({ ask: { what: "permission" } })).items[0];
+  assert.equal(attentionText(permission, "zh"), "它的屏幕上开着一个权限确认");
+  // Only an attention item has an ask.
+  assert.equal(normalizeApprovals(raw({ kind: "choice", ask: { what: "permission" } })).items[0].ask, null);
+});
+
+test("textActBody types a reply to a session under one key, and nothing empty", () => {
+  assert.deepEqual(textActBody("session_supervisor", "use main", "k1"), { action: "text", text: "use main", key: "k1" });
+  assert.equal(textActBody("session_supervisor", "   ", "k1"), null);
+  assert.equal(textActBody(null, "hi", "k1"), null);
+});
+
+test("Home replies to an attention item in place, and its Open agent puts the reply box in focus", () => {
+  const card = readFileSync(new URL("../src/components/home/ActionRequired.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(card, /请打开 Agent 回复|open the agent to reply/, "no dead end");
+  assert.match(card, /<QuickReply\s+to=\{item\.agent_id \?\? item\.session_id\}/);
+  assert.match(card, /<QuickReply\s+to=\{item\.title\}/, "a need that asks the owner to act on a session is answered in place too");
+  assert.match(card, /textActBody\(session, text, key\)/);
+  assert.match(card, /reply=\{item\.kind === "attention"\}/);
+  assert.match(card, /if \(reply\) requestReplyFocus\(session\);/);
+  assert.match(card, /attentionText\(item, locale\)/);
+
+  const detail = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
+  const reply = detail.indexOf('data-agent-reply="true"');
+  assert.ok(reply > detail.indexOf("<AgentSummary"), "the reply bar follows the summary");
+  assert.ok(reply < detail.indexOf("<RecentTools"), "and comes before the tools and the screen");
+  assert.ok(reply < detail.indexOf("<AgentScreen"));
+  assert.equal((detail.match(/<InputBox/g) ?? []).length, 1, "one input box");
+  assert.match(detail, /useState\(\(\) => takeReplyFocus\(sessionId\)\)/);
+  assert.match(detail, /autoFocus=\{focusReply\}/);
+});
+
+test("replyFocus: a request is taken once, by its own session, within its time", () => {
+  requestReplyFocus("session_a", 1_000);
+  assert.equal(takeReplyFocus("session_b", 1_001), false, "another session's drawer does not take it");
+  assert.equal(takeReplyFocus("session_a", 1_002), true);
+  assert.equal(takeReplyFocus("session_a", 1_003), false, "taken once");
+  requestReplyFocus("session_a", 0);
+  assert.equal(takeReplyFocus("session_a", REPLY_FOCUS_MS + 1), false, "a stale request is dropped");
 });

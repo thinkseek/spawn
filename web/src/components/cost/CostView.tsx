@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { CircleDollarSign, TriangleAlert } from "lucide-react";
 
-import { readApi, usePoll } from "../../api";
+import { peekApi, readApi, usePoll } from "../../api";
 import type { CostAnswer, CostView as Figures, Fold, Row } from "../../cost.ts";
 import { costView, dashboard, rowLines, unpricedNoteTitle, unpricedWord } from "../../cost.ts";
 import { Card, CardHeader, EmptyState, LiveStatus, PageHeader, cx, tr, useLocale } from "../ui";
@@ -15,8 +15,15 @@ const WINDOWS = ["24h", "7d"] as const;
 
 type WindowId = (typeof WINDOWS)[number];
 
+const costAnswer = (raw: unknown) => raw as CostAnswer;
+
 function fetchCost(window: string, signal: AbortSignal): Promise<CostAnswer> {
-  return readApi(`/api/cost?window=${window}`, signal, (raw) => raw as CostAnswer);
+  return readApi(`/api/cost?window=${window}`, signal, costAnswer);
+}
+
+/** Read the view's first answer ahead of a click (routePrefetch.ts). */
+export async function warmCost(): Promise<void> {
+  await fetchCost("24h", new AbortController().signal);
 }
 
 /** The mark of a row whose figure leaves out use on a model with no
@@ -211,7 +218,9 @@ function Breakdown({ label, figures }: { label: string; figures: Figures }) {
 export function CostView() {
   const { locale } = useLocale();
   const [picked, setPicked] = useState<WindowId>("24h");
-  const poll = usePoll(`cost-${picked}`, (signal) => fetchCost(picked, signal), POLL_MS);
+  const poll = usePoll(`cost-${picked}`, (signal) => fetchCost(picked, signal), POLL_MS, {
+    initial: () => peekApi(`/api/cost?window=${picked}`, costAnswer),
+  });
   const windowOptions = WINDOWS.map((id) => ({
     value: id,
     label: id === "24h" ? tr(locale, "近 24 小时", "Last 24 h") : tr(locale, "近 7 天", "Last 7 days"),

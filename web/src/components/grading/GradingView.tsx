@@ -15,7 +15,7 @@ import {
   type PresetEpisodeStats,
   type TaskEpisode,
 } from "../../episodes.ts";
-import { fetchGrading } from "../../gradingApi";
+import { fetchGrading, peekGrading } from "../../gradingApi";
 import type { GradingCatalog, GradingPreset, TopDownTierGroup, TopDownTierId } from "../../grading.ts";
 import { gradeTone, groupByTopDownTier, presetStateTone } from "../../grading.ts";
 import type { Locale } from "../../i18n.ts";
@@ -73,6 +73,11 @@ function outcomeLabel(locale: Locale, outcome: EpisodeOutcome): string {
   }
 }
 
+/** Read the catalog ahead of a click (routePrefetch.ts). */
+export async function warmGrading(): Promise<void> {
+  await fetchGrading(new AbortController().signal);
+}
+
 /**
  * Read-only grading page backed by `GET /api/grading` and `GET /api/episodes`:
  * one hierarchical view of the top-down tiers and the presets in each (with
@@ -80,7 +85,7 @@ function outcomeLabel(locale: Locale, outcome: EpisodeOutcome): string {
  */
 export function GradingView() {
   const { locale } = useLocale();
-  const grading = usePoll<GradingCatalog>("grading", fetchGrading, POLL_MS);
+  const grading = usePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, { initial: peekGrading });
   const episodes = useOptionalEpisodesState();
   const data = grading.data;
   const routableCount = data?.presets.filter((preset) => preset.routing_grade !== null).length ?? 0;

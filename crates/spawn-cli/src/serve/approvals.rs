@@ -28,6 +28,8 @@
 //!     "options": [{"id", "label", "keys": ["digit1"], "text": null, "danger": false,
 //!                  "action": "allow" | "allow_always" | "deny" | "keys" | "resume"}],
 //!     "judgement": {state, needs_human, attention, reason} | null,
+//!     "ask": {"what": "question", "text": "..." | null} | {"what": "permission"}
+//!          | {"what": "end_stalled"} | null,  // attention only: what it waits on
 //!     "resume": {"endpoint": "/api/missions/<id>/resume", "halt": <event>},  // mission_halted only
 //!     "detected_at_ms": ...
 //! }], "warnings": [...] }
@@ -60,9 +62,13 @@
 //! yes/no question (`(y/N)`, `[Y/n]`, `(yes/no)`; `y` or `n`, then Enter);
 //! a confirm (`Enter to confirm`, `Press Enter`, `Esc to cancel`). An
 //! answer's action is read from its label by whole words. A live session
-//! whose judgement asks for a person (BLOCKED or WAITING with `needs_human`
-//! at least [`ATTENTION_NEEDS_HUMAN`]) with no prompt found is an
-//! `attention` item without options (a person types). A halted mission is a
+//! whose status waits on its owner (`needs_owner`, agent_status.rs: an open
+//! question, a permission dialog, an end that keeps failing) with no prompt
+//! found is an `attention` item without options (a person types); its `ask`
+//! says what it waits on and its label the question, when one was read. The
+//! judge's opinion alone (`needs_human`, `attention`) makes no item: an
+//! agent idle at its prompt after naming things for its owner waits on
+//! nobody, and the status never says it does. A halted mission is a
 //! `mission_halted` item whose one option, `resume`, is done through its
 //! `resume.endpoint` with its `resume.halt`.
 //!
@@ -113,9 +119,6 @@ const EXCERPT_LINES: usize = 12;
 const EXCERPT_BYTES: usize = 1500;
 /// The most keys one act presses.
 pub(super) const MAX_KEYS: usize = 8;
-/// The judgement's `needs_human` from which a live session with no prompt
-/// found is an `attention` item.
-pub(super) const ATTENTION_NEEDS_HUMAN: f64 = 0.7;
 
 /// Closed action kind of a detected prompt [`Choice`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -727,8 +730,10 @@ pub(crate) struct Pane {
     pub(crate) agent_id: String,
     pub(crate) backend: Option<&'static str>,
     pub(crate) text: String,
-    /// `{state, needs_human, attention}` of its judgement, or null.
+    /// `{state, needs_human, attention, reason}` of its judgement, or null.
     pub(crate) judgement: Value,
+    /// Its status on the fleet board (agent_status.rs), or null.
+    pub(crate) status: Value,
 }
 
 /// An attention item's id: the session and a hash of the judge's reason.
@@ -739,12 +744,28 @@ fn attention_id(session: &str, reason: &str) -> String {
     )
 }
 
-/// Whether a judgement asks for a person (module doc).
-fn asks_a_person(judgement: &Value) -> bool {
-    matches!(judgement["state"].as_str(), Some("BLOCKED" | "WAITING"))
-        && judgement["needs_human"]
-            .as_f64()
-            .is_some_and(|needs| needs >= ATTENTION_NEEDS_HUMAN)
+/// What a session's status says it waits on its owner for (its `ask`,
+/// agent_status.rs `needs_owner`), or none: only a fact of its records makes
+/// an `attention` item, never the judge's opinion (module doc).
+fn owner_ask(status: &Value) -> Option<&Value> {
+    (status["kind"] == "needs_owner")
+        .then(|| &status["ask"])
+        .filter(|ask| ask["what"].is_string())
+}
+
+/// An `attention` item's label: the question it asked when one was read,
+/// else what it waits on, in a few words.
+fn ask_label(ask: &Value) -> String {
+    match ask["what"].as_str() {
+        Some("question") => ask["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map_or_else(|| "it asked a question".to_string(), |text| clip(text, 200)),
+        Some("permission") => "a permission dialog is open".to_string(),
+        Some("end_stalled") => "its end keeps failing: settle it".to_string(),
+        _ => "it waits on its owner".to_string(),
+    }
 }
 
 /// The items of the live `panes` and the `board`'s halted missions (the
@@ -774,19 +795,17 @@ pub(super) fn items(panes: &[Pane], board: &Value, now: i64) -> Vec<Value> {
                 prompt.summary,
                 prompt.choices.iter().map(Choice::json).collect(),
             ));
-        } else if asks_a_person(&pane.judgement) {
-            let reason = pane.judgement["reason"]
-                .as_str()
-                .map(|reason| clip(reason, 200));
-            out.push(item(
-                attention_id(&pane.session_id, reason.as_deref().unwrap_or("")),
+        } else if let Some(ask) = owner_ask(&pane.status) {
+            let label = ask_label(ask);
+            let mut attention = item(
+                attention_id(&pane.session_id, &label),
                 "attention",
-                reason
-                    .clone()
-                    .unwrap_or_else(|| "the judge says it waits for a person".to_string()),
-                reason,
+                label,
+                None,
                 Vec::new(),
-            ));
+            );
+            attention["ask"] = ask.clone();
+            out.push(attention);
         }
     }
     for mission in board["missions"].as_array().into_iter().flatten() {
@@ -871,7 +890,8 @@ pub(crate) fn panes(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Pane>, String> {
     let host = crate::config::terminal_host()?;
-    let board = store.fleet_board().map_err(|error| error.to_string())?;
+    let mut board = store.fleet_board().map_err(|error| error.to_string())?;
+    super::agent_status::with_status(&mut board);
     let mut out = Vec::new();
     for row in board.as_array().into_iter().flatten() {
         let (Some(session), Some(agent), Some(execution)) = (
@@ -912,6 +932,7 @@ pub(crate) fn panes(
             } else {
                 Value::Null
             },
+            status: row["status"].clone(),
         });
     }
     Ok(out)
