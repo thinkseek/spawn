@@ -1098,15 +1098,6 @@ function MindMapNodeCard({
         dimmed && "opacity-45",
       )}
     >
-      {feature && (
-        <span
-          aria-hidden="true"
-          className={cx(
-            "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full",
-            STATE_INFO[feature.state].dot,
-          )}
-        />
-      )}
       {/* Clickable node body */}
       <button
         type="button"
@@ -1259,6 +1250,16 @@ function MindMapNodeCard({
             </span>
           )}
         </button>
+      )}
+      {/* After the buttons, so each card keeps its body button first. */}
+      {feature && (
+        <span
+          aria-hidden="true"
+          className={cx(
+            "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full",
+            STATE_INFO[feature.state].dot,
+          )}
+        />
       )}
     </div>
   );
