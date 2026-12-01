@@ -1,7 +1,7 @@
 // The Feature map's reads (`/api/features`, `/api/features/truth`). Its own
 // module, so the read model in features.ts stays pure for node's test runner.
 
-import { readApi } from "./api.ts";
+import { peekApi, readApi } from "./api.ts";
 import {
   parseFeatureTruthResponse,
   truthUrl,
@@ -12,6 +12,16 @@ import { normalizeFeatureMap, type FeatureMap } from "./features.ts";
 /** GET /api/features: every open objective mission's capability map. */
 export async function fetchFeatureMap(signal: AbortSignal): Promise<FeatureMap> {
   return readApi("/api/features", signal, normalizeFeatureMap);
+}
+
+/** The map this page read last, at once (null before the first read). */
+export function peekFeatureMap(): FeatureMap | null {
+  return peekApi("/api/features", normalizeFeatureMap);
+}
+
+/** The truth enrichment this page read last for `mission`, at once. */
+export function peekFeatureTruth(mission: number | null): FeatureTruthResponse | null {
+  return peekApi(truthUrl({ mission }), parseFeatureTruthResponse);
 }
 
 /** GET /api/features/truth (optional read-only enrichment for `#/features`):

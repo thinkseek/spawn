@@ -21,7 +21,7 @@ import {
   stateLabel,
 } from "../../features";
 import type { FeatureTruthResponse } from "../../featureCoverage";
-import { fetchFeatureMap, fetchOptionalFeatureTruth } from "../../featuresApi";
+import { fetchFeatureMap, fetchOptionalFeatureTruth, peekFeatureMap, peekFeatureTruth } from "../../featuresApi";
 import type {
   FeatureMindMapTree,
   FileIndex,
@@ -50,6 +50,12 @@ const CoveragePage = retryableLazy(() =>
 
 export type ViewMode = "spine" | "mindmap" | "columns";
 
+/** Read the map ahead of a click (routePrefetch.ts); the truth enrichment
+ * waits for the view, which knows its mission. */
+export async function warmFeatureMap(): Promise<void> {
+  await fetchFeatureMap(new AbortController().signal);
+}
+
 interface FeatureMapViewProps {
   /** Open a task's session timeline: the evidence behind a capability. */
   onOpenSession: (sessionId: string) => void;
@@ -65,7 +71,13 @@ interface FeatureMapViewProps {
  * event log. */
 export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: FeatureMapViewProps) {
   const { locale } = useLocale();
-  const poll = usePoll("features", fetchFeatureMap, 4_000, { checked: true });
+  // The map paints at once from the page's last read, then reads again; a
+  // landing or task change (the stream's "missions") reads it sooner.
+  const poll = usePoll("features", fetchFeatureMap, 15_000, {
+    checked: true,
+    live: ["missions"],
+    initial: peekFeatureMap,
+  });
   const [chosen, setChosen] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("spine");
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
@@ -90,6 +102,9 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const missionId = mission?.id ?? null;
   useEffect(() => {
     const controller = new AbortController();
+    // The last read for this mission shows while it is read again.
+    const kept = peekFeatureTruth(missionId);
+    if (kept !== null) setTruthData(kept);
     // An abort (mission changed, view left) is no failure: swallow it so it
     // never surfaces as an unhandled rejection.
     fetchOptionalFeatureTruth(controller.signal, missionId).then(

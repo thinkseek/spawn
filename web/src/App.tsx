@@ -41,8 +41,8 @@ import {
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
-import { tr, useLocale, useNow } from "./components/ui";
-import { getLocale } from "./i18n";
+import { DrawerFrame, PageFrame, tr, useLocale, useNow } from "./components/ui";
+import { getLocale, navLabel } from "./i18n";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
@@ -50,7 +50,7 @@ import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missio
 import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
 import { fleetContext, missingAlwaysOn } from "./ordering";
 import { actionableHomeNeeds, agentNames, needsYou } from "./home";
-import { registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
+import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
 // diagnostic, trace, and chart view splits into its own on-demand chunk.
@@ -63,17 +63,29 @@ const loadMissionsView = () => import("./components/missions/MissionsView");
 const loadScorecardView = () => import("./components/scorecard/ScorecardView");
 const loadSessionsView = () => import("./components/SessionsView");
 const loadShowView = () => import("./components/show/ShowView");
+const loadDeviceAuthModal = () => import("./components/DeviceAuthModal");
+const loadMasterDrawer = () => import("./components/MasterDrawer");
 
 // Show is an unlisted wall-screen route: it loads when opened, never warmed.
 registerRouteLoaders({
   agents: loadAgentsConsoleView,
   cost: loadCostView,
+  devices: loadDeviceAuthModal,
   features: loadFeatureMapView,
   grading: loadGradingView,
   hardware: loadHardwareView,
+  master: loadMasterDrawer,
   missions: loadMissionsView,
   scorecard: loadScorecardView,
   sessions: loadSessionsView,
+});
+// A pointer over a view's link also reads its first answer, so the view
+// opens on it (the devices list is warmed per session, below).
+registerDataWarmers({
+  cost: () => loadCostView().then((module) => module.warmCost()),
+  features: () => loadFeatureMapView().then((module) => module.warmFeatureMap()),
+  grading: () => loadGradingView().then((module) => module.warmGrading()),
+  hardware: () => loadHardwareView().then((module) => module.warmHardware()),
 });
 
 const AgentsConsoleView = retryableLazy(() =>
@@ -104,12 +116,12 @@ const ShowView = retryableLazy(() =>
   loadShowView().then((module) => ({ default: module.ShowView })),
 );
 const DeviceAuthModal = retryableLazy(() =>
-  import("./components/DeviceAuthModal").then((module) => ({
+  loadDeviceAuthModal().then((module) => ({
     default: module.DeviceAuthModal,
   })),
 );
 const MasterDrawer = retryableLazy(() =>
-  import("./components/MasterDrawer").then((module) => ({
+  loadMasterDrawer().then((module) => ({
     default: module.MasterDrawer,
   })),
 );
@@ -401,18 +413,22 @@ function DashboardShell({
     },
   );
   // Both polled in every view: the sidebar shows what is escalated, which is
-  // the dispatcher's view (/api/attention), never a judge's flag.
-  const fleetPoll = usePoll("fleet", fetchFleet, 3_000, {
+  // the dispatcher's view (/api/attention), never a judge's flag. Views that
+  // show the board read every few seconds; the others only keep the badge
+  // true, so they read 5x slower, and the live stream's events still read
+  // at once.
+  const boardShown = view === "fleet" || view === "agents" || view === "show";
+  const fleetPoll = usePoll("fleet", fetchFleet, boardShown ? 3_000 : 15_000, {
     live: ["fleet"],
     checked: true,
     initial: peekFleet,
   });
-  const attention = usePoll("attention", fetchAttention, 3_000, {
+  const attention = usePoll("attention", fetchAttention, boardShown ? 3_000 : 15_000, {
     live: ["attention"],
     initial: peekAttention,
   });
   // The open alerts: Home's "Needs you" (and so the badge) folds them in.
-  const alerts = usePoll("alerts:active", fetchActiveAlerts, 5_000, {
+  const alerts = usePoll("alerts:active", fetchActiveAlerts, boardShown ? 5_000 : 25_000, {
     live: ["alerts"],
     initial: peekActiveAlerts,
   });
@@ -500,6 +516,15 @@ function DashboardShell({
     [authSession, hasStoredToken, sessionRefreshSeq],
   );
   const canSignOut = hasStoredToken || Boolean(authSession?.cookie_bound);
+  // Only a session that may list devices reads the list ahead of a click.
+  const canListDevices = Boolean(authSession?.can_mutate);
+  useEffect(() => {
+    registerDataWarmers({
+      devices: canListDevices
+        ? () => loadDeviceAuthModal().then((module) => module.warmDevices())
+        : undefined,
+    });
+  }, [canListDevices]);
   const selectAgentAddress = useCallback(
     (agent: string | null) =>
       setRoute((curr) =>
@@ -554,7 +579,7 @@ function DashboardShell({
   const homeNeeds = useMemo(() => actionableHomeNeeds(needItems), [needItems]);
   // The approvals queue, read once here: Home's Action Required card shows it
   // folded with the needs, and the badge counts the same folded list.
-  const approvals = usePoll("approvals", fetchApprovals, 10_000, { live: ["approvals"] });
+  const approvals = usePoll("approvals", fetchApprovals, boardShown ? 10_000 : 30_000, { live: ["approvals"] });
   const humanCount = useMemo(
     () => ({
       count: actionCount(mergeActions(homeNeeds, approvals.data?.items ?? [])),
@@ -673,7 +698,7 @@ function DashboardShell({
         />
       ) : (
         <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
-          <Suspense fallback={<ViewLoadingFallback label={tr(locale, "正在加载视图…", "Loading view…")} />}>
+          <Suspense fallback={<PageFrame title={navLabel(view, locale)} />}>
           {view === "agents" ? (
             <AgentsConsoleView
               role={tokenRole}
@@ -726,14 +751,30 @@ function DashboardShell({
 
       {masterOpen && (
         <RouteErrorBoundary resetKey="master-drawer">
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <DrawerFrame
+                width="max-w-xl"
+                title={tr(locale, "向主控发消息", "Message Master")}
+                onClose={() => setMasterOpen(false)}
+              />
+            }
+          >
             <MasterDrawer onClose={() => setMasterOpen(false)} />
           </Suspense>
         </RouteErrorBoundary>
       )}
       {devicesOpen && (
         <RouteErrorBoundary resetKey="device-auth-modal">
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <DrawerFrame
+                width="max-w-2xl"
+                title={tr(locale, "设备与访问", "Devices & access")}
+                onClose={() => setDevicesOpen(false)}
+              />
+            }
+          >
             <DeviceAuthModal
               session={authSession}
               hasStoredToken={hasStoredToken}
@@ -748,13 +789,3 @@ function DashboardShell({
   );
 }
 
-function ViewLoadingFallback({ label }: { label: string }) {
-  return (
-    <div className="grid min-h-0 flex-1 place-items-center bg-page-canvas px-6">
-      <div className="flex items-center gap-2 text-caption text-faint-foreground">
-        <Orbit size={15} className="animate-spin text-muted-foreground" />
-        <span>{label}</span>
-      </div>
-    </div>
-  );
-}

@@ -46,6 +46,18 @@ export interface DeviceAuthModalProps {
  * and renaming or revoking each remembered device.
  */
 
+/** The device list read last, by whether it includes revoked devices:
+ * opening the drawer again shows it at once while it is read again. */
+const DEVICE_LISTS = new Map<boolean, DeviceTokenRecord[]>();
+
+/** Read the device list ahead of the drawer opening (a pointer over its
+ * button): the drawer then opens on it. Only for a session that may list
+ * devices. */
+export async function warmDevices(): Promise<void> {
+  const res = await fetchBoundDevices(false);
+  if (res.ok) DEVICE_LISTS.set(false, res.data);
+}
+
 function roleWord(role: DeviceRole, locale: "zh" | "en"): string {
   return role === "operator" ? tr(locale, "可操控", "Can operate") : tr(locale, "仅查看", "View only");
 }
@@ -59,7 +71,7 @@ export function DeviceAuthModal({
   const { locale } = useLocale();
   const canMutate = Boolean(session?.can_mutate);
 
-  const [devices, setDevices] = useState<DeviceTokenRecord[]>([]);
+  const [devices, setDevices] = useState<DeviceTokenRecord[]>(() => DEVICE_LISTS.get(false) ?? []);
   const [includeRevoked, setIncludeRevoked] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -106,6 +118,7 @@ export function DeviceAuthModal({
       );
       return;
     }
+    DEVICE_LISTS.set(includeRevoked, res.data);
     setDevices(res.data);
   }, [canMutate, includeRevoked, locale]);
 

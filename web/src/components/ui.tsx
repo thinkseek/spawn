@@ -3,6 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 
 import { absoluteTitle, relativeTime, sinceText } from "../format";
+import { Skeleton } from "./ui/skeleton";
 import {
   getLocale,
   setLocale,
@@ -241,18 +242,32 @@ export function EmptyState({
   );
 }
 
-/** Right-hand slide-over with a backdrop; Escape closes it. */
+/** The height of a drawer's control row (actions, `esc`, Close). A header
+ * with more than one row puts its first row in this class, so the title
+ * row and the controls share one line. */
+export const DRAWER_ROW = "flex min-h-8 items-center pointer-coarse:min-h-11";
+
+/** How many drawer frames stand in for a drawer whose chunk is loading:
+ * the drawer that replaces one does not slide in a second time. */
+let drawerFramesShowing = 0;
+
+/** Right-hand slide-over with a backdrop; Escape closes it. `actions` sit
+ * in the control row, on the title row's line, before `esc` and Close. */
 export function Drawer({
   onClose,
   header,
+  actions,
   children,
   width = "max-w-4xl",
 }: {
   onClose: () => void;
   header: ReactNode;
+  actions?: ReactNode;
   children: ReactNode;
   width?: string;
 }) {
+  // Rendered while its loading frame still shows: the frame already slid in.
+  const [slideIn] = useState(() => drawerFramesShowing === 0);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
@@ -272,33 +287,85 @@ export function Drawer({
         role="dialog"
         aria-modal="true"
         className={cx(
-          "animate-drawer-in relative flex h-full w-full flex-col border-l border-border-strong bg-page-canvas shadow-[var(--floating-shadow)]",
+          slideIn && "animate-drawer-in",
+          "relative flex h-full w-full flex-col border-l border-border-strong bg-page-canvas shadow-[var(--floating-shadow)]",
           width,
         )}
       >
         {/* Only the title wrapper clips. The header bar itself must not, or it
             would cut off the Close button's focus ring. */}
-        <header className="flex min-h-14 shrink-0 items-center gap-2.5 border-b border-surface-border px-4 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2 sm:gap-3 sm:px-5">
-          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden sm:gap-2.5">
+        <header className="flex min-h-14 shrink-0 items-start gap-2.5 border-b border-surface-border px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-3 sm:gap-3 sm:px-5">
+          <div className={cx(DRAWER_ROW, "min-w-0 flex-1 gap-2 overflow-hidden sm:gap-2.5")}>
             {header}
           </div>
-          <kbd className="hidden shrink-0 rounded border border-surface-border px-1.5 py-0.5 font-mono text-micro text-faint-foreground lg:inline pointer-coarse:hidden">
-            esc
-          </kbd>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className={cx(
-              "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
-              FOCUS_RING,
-            )}
-          >
-            <X size={16} />
-          </button>
+          <div className={cx(DRAWER_ROW, "shrink-0 gap-2")}>
+            {actions}
+            <kbd className="hidden shrink-0 rounded border border-surface-border px-1.5 py-0.5 font-mono text-micro text-faint-foreground lg:inline pointer-coarse:hidden">
+              esc
+            </kbd>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className={cx(
+                "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+                FOCUS_RING,
+              )}
+            >
+              <X size={16} />
+            </button>
+          </div>
         </header>
         {children}
       </aside>
+    </div>
+  );
+}
+
+/** A drawer's frame while its chunk loads: the backdrop, the panel, its
+ * title and Close show on the click's frame, the body as placeholders. */
+export function DrawerFrame({
+  title,
+  width,
+  onClose,
+}: {
+  title: ReactNode;
+  width?: string;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    drawerFramesShowing += 1;
+    return () => {
+      drawerFramesShowing -= 1;
+    };
+  }, []);
+  return (
+    <Drawer
+      onClose={onClose}
+      width={width}
+      header={<h2 className="truncate text-body font-semibold text-foreground">{title}</h2>}
+    >
+      <div aria-busy="true" className="min-h-0 flex-1 space-y-4 overflow-hidden p-4 sm:p-5">
+        <Skeleton height={88} radius={12} />
+        <Skeleton height={140} radius={12} />
+        <Skeleton height={64} radius={12} />
+      </div>
+    </Drawer>
+  );
+}
+
+/** A view's page while its chunk loads: a header bar and card-shaped
+ * placeholders where the view will be, so a click changes the page at once. */
+export function PageFrame({ title }: { title: ReactNode }) {
+  return (
+    <div aria-busy="true" className="flex min-h-0 flex-1 flex-col bg-page-canvas">
+      <PageHeader title={<h1 className="text-title-sm font-semibold text-foreground">{title}</h1>} repeatsNav />
+      <div className="grid min-h-0 flex-1 content-start gap-3 overflow-hidden p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-3">
+        <Skeleton height={112} radius={12} />
+        <Skeleton height={112} radius={12} />
+        <Skeleton height={112} radius={12} className="hidden xl:block" />
+        <Skeleton height={260} radius={12} className="sm:col-span-2 xl:col-span-3" />
+      </div>
     </div>
   );
 }

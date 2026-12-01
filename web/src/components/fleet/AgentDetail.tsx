@@ -39,13 +39,13 @@ import { clockTime, formatDuration, relativeTime } from "../../format";
 import { commandSummary, foldCommands, inputAt, inputLeads, principalWords } from "../../commands";
 import { messageLine } from "../../messages.ts";
 import { doingWords } from "../../home";
-import { cardMoves, closedReason, moveRefusalWords, statusSince, statusWords, type AgentStatus } from "../../agentStatus";
+import { cardMoves, closedReason, liveScreen, moveRefusalWords, paneIntervalMs, statusSince, statusWords, type AgentStatus } from "../../agentStatus";
 import { forHowLong, historyClock, judgementLine, judgementRuns, judgementSpeaks, runLabel, summaryTask } from "../../agentPage";
 import type { HeldTask, JudgementRun } from "../../agentPage";
 import { recentToolRows, rowText, runEnd } from "../../trace";
 import { freshAt } from "../../validated";
 import { LiveBadge, TerminalPanel } from "../Terminal";
-import { Ago, Button, Card, CardHeader, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
+import { Ago, Button, Card, CardHeader, DRAWER_ROW, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
 import {
   StatusPill,
   DoingIcon,
@@ -133,24 +133,28 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
     <Drawer
       width="max-w-6xl"
       onClose={onClose}
+      actions={
+        <Button
+          onClick={() => onOpenTimeline(sessionId)}
+          title={tr(locale, "打开事件时间线", "Open the event timeline")}
+          className="shrink-0"
+        >
+          <span className="hidden sm:inline">{tr(locale, "会话时间线", "Session timeline")}</span>
+          <span className="sm:hidden">{tr(locale, "时间线", "Timeline")}</span>
+          <ArrowRight size={12} />
+        </Button>
+      }
       header={
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5 py-0.5">
-          <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+          {/* The title row is the control row's height, so the title, the
+              timeline button, esc and Close share one line. */}
+          <div className={cx(DRAWER_ROW, "min-w-0 gap-2")}>
             <h2
               className="min-w-0 flex-1 truncate text-title-sm font-semibold text-foreground"
               title={[shownName, agent.label].filter(Boolean).join("\n")}
             >
               {name ?? agent.label ?? (agent.agent_id || sessionId)}
             </h2>
-            <Button
-              onClick={() => onOpenTimeline(sessionId)}
-              title={tr(locale, "打开事件时间线", "Open the event timeline")}
-              className="shrink-0"
-            >
-              <span className="hidden sm:inline">{tr(locale, "会话时间线", "Session timeline")}</span>
-              <span className="sm:hidden">{tr(locale, "时间线", "Timeline")}</span>
-              <ArrowRight size={12} />
-            </Button>
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             {name && agent.label && (
@@ -872,10 +876,11 @@ function formatFactMs(value: string): string {
 type ScreenView = "live" | "judged";
 
 /**
- * The agent's terminal pane, once: "Live" is its screen now (read every 3 s
- * from Herdr, the `herdr ${terminal}` tooltip names it), and "As judged" is
- * the screen kept with the judgement shown beside it (the latest, or the one
- * pinned from the history).
+ * The agent's terminal pane, once: "Current screen" is its screen now (read
+ * every 3 s from Herdr, the `herdr ${terminal}` tooltip names it) or, when
+ * this host cannot read the pane, the screen the latest judgement kept,
+ * marked as such (`liveScreen`); "As judged" is the screen kept with the
+ * judgement shown beside it (the latest, or the one pinned from the history).
  */
 function AgentScreen({
   sessionId,
@@ -892,15 +897,21 @@ function AgentScreen({
   judged: { text: string | null; judged: boolean; seq: number | null; at: number | null };
 }) {
   const { locale } = useLocale();
+  // A pane this host answered it cannot read (the agent runs on another
+  // host), or a stopped agent's, is read every 30 s, not every 3 s.
+  const [intervalMs, setIntervalMs] = useState(3_000);
   const pane = usePoll(
     `pane:${sessionId}`,
     (signal) => fetchAgentPane(sessionId, signal),
-    3_000,
+    intervalMs,
     { checked: true },
   );
   const data = pane.data;
+  const nextInterval = paneIntervalMs(data, keysTo !== null);
+  if (nextInterval !== intervalMs) setIntervalMs(nextInterval);
   const live = view === "live";
-  const keys = useAgentKeys(sessionId, live ? keysTo : null);
+  const screen = liveScreen(data, judged);
+  const keys = useAgentKeys(sessionId, live && screen.kind === "live" ? keysTo : null);
   const ids = useId();
   const tabId = (target: ScreenView) => `${ids}-tab-${target}`;
   const panelId = `${ids}-panel`;
@@ -945,9 +956,12 @@ function AgentScreen({
       {label}
     </button>
   );
+  // The screen is on another host and no judgement kept one: a short note,
+  // not a tall empty terminal.
+  const compact = live && screen.kind === "elsewhere";
   return (
     <TerminalPanel
-      className="h-[26rem]"
+      className={compact ? "h-32" : "h-[26rem]"}
       title={<span className="sr-only">{tr(locale, "屏幕", "Screen")}</span>}
       tabs={
         <div
@@ -956,7 +970,7 @@ function AgentScreen({
           onKeyDown={onTabKey}
           className="flex shrink-0 items-center gap-1"
         >
-          {tab("live", tr(locale, "实时屏幕", "Live screen"), data?.terminal ? `herdr ${data.terminal}` : undefined)}
+          {tab("live", tr(locale, "当前屏幕", "Current screen"), data?.terminal ? `herdr ${data.terminal}` : undefined)}
           {tab(
             "judged",
             <span className="tnum whitespace-nowrap">
@@ -969,38 +983,63 @@ function AgentScreen({
       }
       panel={{ id: panelId, labelledBy: tabId(view) }}
       keys={keys ?? undefined}
-      text={live ? (data?.text ?? "") : (judged.text ?? "")}
+      text={
+        live
+          ? screen.kind === "live" || screen.kind === "snapshot"
+            ? screen.text
+            : ""
+          : (judged.text ?? "")
+      }
       placeholder={
         live
-          ? pane.error
-            ? tr(locale, "这次没能读到它的屏幕，3 秒后重试", "Its screen could not be read this time; retrying in 3 s")
-            : data
-              ? data.live
-                ? tr(locale, "屏幕为空", "The screen is empty")
-                : tr(locale, "在这台主机上读不到它的屏幕", "Its screen is not readable on this host")
-              : tr(locale, "连接中…", "Connecting…")
+          ? pane.error && screen.kind !== "elsewhere"
+            ? tr(locale, "这次没能读到它的屏幕，稍后重试", "Its screen could not be read this time; retrying soon")
+            : screen.kind === "live"
+              ? tr(locale, "屏幕为空", "The screen is empty")
+              : screen.kind === "elsewhere"
+                ? tr(locale, "它在另一台主机上运行，这里读不到它的屏幕", "Its screen is not readable on this host")
+                : tr(locale, "连接中…", "Connecting…")
           : judged.judged
             ? tr(locale, "这次判断没有保存屏幕", "No screen was kept with this judgement")
             : tr(locale, "尚无判断", "Not judged yet")
       }
       status={
         live ? (
-          <>
-            {data?.captured_at_ms ? (
-              <span className="tnum text-caption text-faint-foreground">
-                {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt), locale)}
+          screen.kind === "snapshot" ? (
+            // Not an error: this host cannot read the pane, so the card
+            // shows the screen the latest judgement kept, and says so.
+            <span
+              className="inline-flex h-5 items-center gap-1.5 rounded-md bg-white/[0.04] px-1.5 text-caption text-muted-foreground ring-1 ring-inset ring-white/10"
+              title={tr(
+                locale,
+                "这台主机读不到它的实时屏幕；这是最近一次判断保存的屏幕",
+                "This host cannot read its live screen; this is the screen the latest judgement kept",
+              )}
+            >
+              <span aria-hidden="true" className="inline-block size-1.5 rounded-full bg-info" />
+              <span className="tnum whitespace-nowrap">
+                {tr(locale, "判断时截取", "Kept when judged")}
+                {screen.at ? <> · {relativeTime(screen.at, locale)}</> : null}
               </span>
-            ) : null}
-            <LiveBadge
-              live={data?.live === true}
-              known={data !== null}
-              label={
-                data?.live === true
-                  ? tr(locale, "屏幕实时", "Screen live")
-                  : tr(locale, "此主机读不到屏幕", "Screen unavailable on this host")
-              }
-            />
-          </>
+            </span>
+          ) : (
+            <>
+              {screen.kind === "live" && data?.captured_at_ms ? (
+                <span className="tnum text-caption text-faint-foreground">
+                  {relativeTime(freshAt(data.captured_at_ms, pane.checkedAt), locale)}
+                </span>
+              ) : null}
+              <LiveBadge
+                live={screen.kind === "live"}
+                known={screen.kind !== "connecting"}
+                label={
+                  screen.kind === "live"
+                    ? tr(locale, "屏幕实时", "Screen live")
+                    : tr(locale, "屏幕在其他主机", "Screen unavailable on this host")
+                }
+              />
+            </>
+          )
         ) : null
       }
     />

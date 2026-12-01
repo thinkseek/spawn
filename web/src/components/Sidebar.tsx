@@ -34,7 +34,7 @@ import {
   shouldExpandDiagnostics,
   type NavView,
 } from "../navigation";
-import { prefetchView } from "../routePrefetch";
+import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { ThemeChoice } from "../theme";
 import { THEME_CHOICES, THEME_KEY, useTheme } from "../theme";
 import { useStoredChoice } from "./ViewToggle";
@@ -149,7 +149,7 @@ function SideTabList({
       key={id}
       active={view === id}
       onClick={() => onNavigate(id)}
-      onPrefetch={() => void prefetchView(id)}
+      onPrefetch={() => prefetchIntent(id)}
       icon={navIcon(id)}
       label={compact && id === "fleet" ? compactHomeLabel(attention, locale) : navLabel(id, locale)}
       compact={compact}
@@ -222,6 +222,14 @@ function useDiagnosticsToggle(view: NavView) {
   return { diagnosticsOpen, toggleDiagnostics };
 }
 
+/** A pointer over, a press on, or focus on what opens `target` warms it:
+ * its chunk and its first read (routePrefetch.ts), so the click paints at
+ * once. */
+function intentProps(target: PrefetchTarget) {
+  const warm = () => prefetchIntent(target);
+  return { onPointerEnter: warm, onPointerDown: warm, onFocus: warm };
+}
+
 function DevicesButton({
   onOpenDevices,
   deviceLabel,
@@ -239,7 +247,7 @@ function DevicesButton({
     <button
       type="button"
       onClick={onOpenDevices}
-      onMouseEnter={() => void import("./DeviceAuthModal")}
+      {...intentProps("devices")}
       title={label}
       aria-label={compact ? label : undefined}
       className={cx(
@@ -313,8 +321,7 @@ export const Sidebar = memo(function Sidebar({
             <button
               type="button"
               onClick={onOpenMaster}
-              onMouseEnter={() => void import("./MasterDrawer")}
-              onFocus={() => void import("./MasterDrawer")}
+              {...intentProps("master")}
               title={tr(locale, "发消息给主控", "Message Master")}
               aria-label={tr(locale, "发消息给主控", "Message Master")}
               className={cx(
@@ -394,7 +401,8 @@ function NavItem({
     <button
       type="button"
       onClick={onClick}
-      onMouseEnter={onPrefetch}
+      onPointerEnter={onPrefetch}
+      onPointerDown={onPrefetch}
       onFocus={onPrefetch}
       aria-current={active ? "page" : undefined}
       title={compact ? label : undefined}
@@ -562,7 +570,7 @@ export const MobileNav = memo(function MobileNav({
           <button
             type="button"
             onClick={onOpenMaster}
-            onMouseEnter={() => void import("./MasterDrawer")}
+            {...intentProps("master")}
             title={tr(locale, "发消息给主控", "Message Master")}
             aria-label={tr(locale, "发消息给主控", "Message Master")}
             className={cx(

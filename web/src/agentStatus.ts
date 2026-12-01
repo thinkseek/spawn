@@ -15,6 +15,7 @@
 // (test/agentStatus.test.ts).
 
 import { tr, type Locale } from "./i18n.ts";
+import type { RsiPane } from "./rsi.ts";
 
 /** What an agent that needs its owner waits on. */
 export type Ask =
@@ -313,4 +314,32 @@ export function moveRefusalWords(httpStatus: number | null, body: unknown, local
     return tr(locale, "服务器暂时处理不了，请稍后再试", "The server cannot do it right now; try again shortly");
   }
   return tr(locale, "服务器没有接受这个请求，请刷新后再试", "The server did not take this request; refresh and try again");
+}
+
+/** What an agent's screen card shows in its "live" view: the pane now, or,
+ * when this host cannot read the pane (the agent runs on another host),
+ * the screen its latest judgement kept, or a short note that the screen is
+ * elsewhere. `connecting` until the first answer. */
+export type LiveScreen =
+  | { kind: "connecting" }
+  | { kind: "live"; text: string }
+  | { kind: "snapshot"; text: string; at: number | null }
+  | { kind: "elsewhere" };
+
+export function liveScreen(
+  pane: RsiPane | null,
+  judged: { text: string | null; at: number | null },
+): LiveScreen {
+  if (pane?.live === true) return { kind: "live", text: pane.text };
+  const kept = judged.text !== null && judged.text.trim() !== "" ? judged.text : null;
+  if (kept !== null && pane !== null) return { kind: "snapshot", text: kept, at: judged.at };
+  if (pane === null) return { kind: "connecting" };
+  return { kind: "elsewhere" };
+}
+
+/** How often to read an agent's pane: every 3 s while it is readable here
+ * and the agent runs; every 30 s once this host answered that it cannot
+ * read it, or the agent has stopped (either may change, rarely). */
+export function paneIntervalMs(pane: RsiPane | null, running: boolean): number {
+  return running && pane?.live !== false ? 3_000 : 30_000;
 }
