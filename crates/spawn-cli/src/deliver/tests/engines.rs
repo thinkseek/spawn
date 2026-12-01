@@ -378,6 +378,16 @@ fn a_ccr_preset_starts_ccr_on_any_seed_serving_label() {
         engines.runs("ccr", Some("-x")),
         Runs::Unavailable(_)
     ));
+    // Only Seed Serving labels: another provider's never runs on ccr.
+    for label in ["claude-opus-5-5", "deepseek-flash", "model_api/"] {
+        assert!(
+            matches!(
+                engines.runs("ccr", Some(label)),
+                Runs::Unavailable(why) if why.contains("not a Seed Serving label")
+            ),
+            "{label}"
+        );
+    }
 
     let seed_task = TaskRow {
         preset_id: Some("seed-serving".to_string()),

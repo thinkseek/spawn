@@ -97,6 +97,14 @@ impl Engines {
             }
             _ => {}
         }
+        // Seed Serving's engine runs Seed Serving's labels only: any other
+        // would reach another provider through the model relay.
+        if engine == spawn_core::driver::CCR_ID && !spawn_core::driver::is_ccr_model_label(label) {
+            return Runs::Unavailable(format!(
+                "{engine} model label {label:?} is not a Seed Serving label ({}…)",
+                spawn_core::driver::CCR_MODEL_PREFIXES.join("…, ")
+            ));
+        }
         Runs::On(engine.to_string(), Some(label.to_string()))
     }
 }

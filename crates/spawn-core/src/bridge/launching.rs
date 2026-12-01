@@ -33,9 +33,16 @@ impl Bridge {
                 active.driver.id()
             )),
             EngineViewPolicy::Required(Ok(view)) => {
+                // Claude Code on Seed Serving (`ccr`) is Claude Code's
+                // program in Claude Code's home: its view is Claude Code's.
+                let engine = if crate::driver::runs_claude_code(active.driver.id()) {
+                    crate::driver::DEFAULT
+                } else {
+                    active.driver.id()
+                };
                 let words = view
                     .wrap(&ViewedLaunch {
-                        engine: active.driver.id(),
+                        engine,
                         workspace: active.workspace.path(),
                         engine_home,
                         worker_id: Some(claimed.agent_id.as_str()),
@@ -139,7 +146,7 @@ impl Bridge {
             active.workspace.path().to_string(),
         ));
         let view_engine_home =
-            if active.driver.id() == crate::driver::DEFAULT && self.config.claude_sandbox {
+            if crate::driver::runs_claude_code(active.driver.id()) && self.config.claude_sandbox {
                 self.claude_config_dir(&claimed.session_id)
                     .unwrap_or_else(|| {
                         let sessions = std::path::Path::new(&home.sessions);

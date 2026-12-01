@@ -888,6 +888,25 @@ pub const CLAUDE_DIALOG_RULES: &[DialogRule] = &[
     },
 ];
 
+/// `row` for the engine `engine`: one engine's row of the table, the same
+/// for another that shows the same dialogs.
+const fn row_for(row: DialogRule, engine: &'static str) -> DialogRule {
+    DialogRule { engine, ..row }
+}
+
+/// Declarative dialog rules for Claude Code on Seed Serving (`ccr`):
+/// Claude Code's rows ([`CLAUDE_DIALOG_RULES`]), keyed by its own id, so
+/// its dialogs escalate with Claude Code's reasons.
+pub const CCR_DIALOG_RULES: &[DialogRule] = &[
+    row_for(CLAUDE_DIALOG_RULES[0], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[1], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[2], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[3], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[4], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[5], CCR_ID),
+    row_for(CLAUDE_DIALOG_RULES[6], CCR_ID),
+];
+
 /// Declarative dialog rules for Antigravity CLI (`#113` D1).
 pub const AGY_DIALOG_RULES: &[DialogRule] = &[
     DialogRule {
@@ -1218,8 +1237,29 @@ pub const CCR_ID: &str = "ccr";
 pub const CCR_SPEC: DriverSpec = DriverSpec {
     id: CCR_ID,
     title: "Seed Serving (CCR)",
+    screen: ScreenSpec {
+        dialog_rules: CCR_DIALOG_RULES,
+        ..CLAUDE_SPEC.screen
+    },
     ..CLAUDE_SPEC
 };
+
+/// The model label prefixes of Seed Serving, which only CCR serves: the
+/// model relay sends a model so named to CCR and never to the gateway
+/// (`CCR_DEFAULT_PREFIXES` in `scripts/model-relay.py`).
+pub const CCR_MODEL_PREFIXES: [&str; 2] = ["model_api/", "ark/"];
+
+/// Whether `label` may name the model a `ccr` engine runs: a model label
+/// ([`crate::command::is_model_label`]) with a Seed Serving prefix
+/// ([`CCR_MODEL_PREFIXES`]) and a name after it. Any other (`claude-…`,
+/// `deepseek-…`) would go through the relay to another provider.
+#[must_use]
+pub fn is_ccr_model_label(label: &str) -> bool {
+    crate::command::is_model_label(label)
+        && CCR_MODEL_PREFIXES
+            .iter()
+            .any(|prefix| label.len() > prefix.len() && label.starts_with(prefix))
+}
 
 /// Claude Code on Seed Serving (CCR): Claude Code itself, every model slot
 /// pinned to the start's model label (a `model_api/…` or `ark/…` label),
@@ -2655,8 +2695,75 @@ mod tests {
         ));
         assert_eq!(dir["permissions"], claude_dir["permissions"]);
         // Without a relay the base URL is the user's settings' own.
-        let bare = parsed(&claude_settings_for_model(None, None, SEED, None));
-        assert!(bare["env"].get("ANTHROPIC_BASE_URL").is_none());
-        assert_eq!(bare["env"]["ANTHROPIC_MODEL"], SEED);
+        let without_relay = parsed(&claude_settings_for_model(None, None, SEED, None));
+        assert!(without_relay["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(without_relay["env"]["ANTHROPIC_MODEL"], SEED);
+    }
+
+    /// Only Seed Serving labels run on `ccr`: anything else would reach
+    /// another provider through the relay.
+    #[test]
+    fn only_seed_serving_labels_are_ccr_model_labels() {
+        for good in [SEED, "ark/doubao-seed-2", "model_api/x:1.2"] {
+            assert!(super::is_ccr_model_label(good), "{good}");
+        }
+        for bad in [
+            "claude-opus-5-5",
+            "deepseek-flash",
+            "model_api/",
+            "ark/",
+            "Model_api/x",
+            "xmodel_api/x",
+            "model_api/a b",
+            "-ark/x",
+            "",
+        ] {
+            assert!(!super::is_ccr_model_label(bad), "{bad}");
+        }
+        assert_eq!(super::CCR_MODEL_PREFIXES, ["model_api/", "ark/"]);
+    }
+
+    /// `ccr`'s dialogs are answered by its own rows, Claude Code's keyed by
+    /// its id, with Claude Code's reasons.
+    #[test]
+    fn ccr_dialog_rules_are_claude_codes_under_its_id() {
+        use super::{Answer, CCR_DIALOG_RULES, CLAUDE_DIALOG_RULES, table_answer};
+        assert_eq!(ccr().dialog_rules(), CCR_DIALOG_RULES);
+        assert_eq!(CCR_DIALOG_RULES.len(), CLAUDE_DIALOG_RULES.len());
+        for (ours, theirs) in CCR_DIALOG_RULES.iter().zip(CLAUDE_DIALOG_RULES) {
+            assert_eq!(ours.engine, "ccr");
+            assert_eq!(
+                super::DialogRule {
+                    engine: "claude",
+                    ..*ours
+                },
+                *theirs
+            );
+        }
+        let yes = strings(&["Yes", "Yes, and don't ask again", "No"]);
+        let cases = [
+            dialog(None, "trust", None, &[], &[]),
+            dialog(None, "permission", Some("Yes"), &yes, &[]),
+            dialog(
+                Some("bash_permission_prompt"),
+                "permission",
+                Some("Yes"),
+                &yes,
+                &[],
+            ),
+            dialog(Some("mcp_elicitation_prompt"), "choice", None, &[], &[]),
+        ];
+        for shown in &cases {
+            let answer = ccr().dialog_answer(shown, &ws());
+            assert_eq!(answer, claude().dialog_answer(shown, &ws()));
+            assert_eq!(answer, table_answer("ccr", shown, &ws()));
+            assert!(
+                matches!(answer, Answer::Escalate(why) if why != "no row of the resolver's table covers this dialog")
+            );
+        }
+        let Answer::Escalate(why) = ccr().dialog_answer(&cases[0], &ws()) else {
+            panic!("escalates");
+        };
+        assert!(why.contains("trust dialog"), "{why}");
     }
 }

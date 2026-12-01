@@ -77,6 +77,15 @@ falls back to such a request when a stream fails.
 A redirect is passed back to the client, never followed: following it would
 send the request's credentials to whatever host it names.
 
+No key the relay holds (DeepSeek's, CCR's) reaches a client or the log: a
+key holding a control character is refused at load (no header could carry
+it, and the error would quote it), and every key is replaced by [REDACTED]
+in the relay's own error answers, in the log, and in an upstream's answer
+that is not a success (read whole first, up to ERROR_BODY_CAP bytes).
+
+`GET /healthz` answers `{"ok":true,"ccr_ready":<bool>}`: whether CCR models
+are served (a CCR_ANTHROPIC_URL and a usable CCR key), and nothing else.
+
 The DeepSeek key stays in this process. It never enters Spawn's environment,
 the engine's environment, the event log, or an agent's terminal.
 
@@ -89,7 +98,8 @@ refuses to start (exit 78) and says which. Without a credentials directory
 
 The CCR key, like it: the credential `ccr.api-key` when the credentials
 directory holds one (read, its surrounding whitespace dropped; unreadable,
-not UTF-8 or empty, CCR requests get a 503 that says which), else
+not UTF-8, empty or holding a control character, CCR requests get a 503
+that says which), else
 CCR_API_KEY. A missing CCR key never stops the relay: only CCR requests
 are refused, and DeepSeek and the gateway serve on.
 
@@ -99,8 +109,8 @@ Environment:
   DEEPSEEK_ANTHROPIC_URL  default https://api.deepseek.com/anthropic
   CCR_ANTHROPIC_URL       the CCR (Seed Serving) Anthropic-compatible
                           endpoint; unset, CCR models are refused (503)
-  CCR_MODEL_PREFIXES      comma-separated model name prefixes sent to CCR,
-                          default "model_api/,ark/" (also when empty)
+  CCR_MODEL_PREFIXES      comma-separated model name prefixes sent to CCR
+                          besides "model_api/" and "ark/", which always are
   CCR_API_KEY             the CCR key when there is no ccr.api-key credential
   CCR_AUTH_HEADER         the header the CCR key goes in, default
                           authorization
@@ -108,7 +118,7 @@ Environment:
                           ("Bearer <key>") in authorization, none in any
                           other header; none, raw or empty for the bare key
   MODEL_RELAY_EVERY_MODEL_AS  a deepseek-* model (or, with
-                          CCR_ANTHROPIC_URL set, a CCR model) every model
+                          CCR_ANTHROPIC_URL and a CCR key, a CCR model) every model
                           the gateway would get is sent as; unset (the
                           default) for none; any other value is cleared and
                           ignored, with a warning at start
@@ -128,6 +138,7 @@ Environment:
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -160,6 +171,9 @@ DEEPSEEK_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-be
 # A model's first token can take minutes behind a long prompt, and a stream
 # may pause as long between events.
 TIMEOUT = 600
+# The most of an upstream's answer that is not a success the relay reads
+# and passes on (it is read whole, to redact any key it quotes).
+ERROR_BODY_CAP = 1024 * 1024
 CHUNK = 64 * 1024
 # A DeepSeek stream is asked for this many times in all before the client is
 # told the upstream is overloaded; the waits between attempts, in seconds.
@@ -209,7 +223,9 @@ def key_from(environ):
     then; else DEEPSEEK_API_KEY. A why names the credential or the variable,
     never a value. The key is the file's text as Keep writes it (the raw value,
     no newline); one trailing newline, as a file written by hand ends, is taken
-    off, and nothing else."""
+    off, and nothing else. A key holding a control character (a newline, a
+    NUL, DEL) is no key: it would break the header it goes in, and the error
+    would quote it."""
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
     if directory:
         try:
@@ -222,11 +238,21 @@ def key_from(environ):
             return "", f"the credential {CREDENTIAL} is not UTF-8 text"
         if not key:
             return "", f"the credential {CREDENTIAL} is empty"
+        if has_control(key):
+            return "", f"the credential {CREDENTIAL} holds a control character"
         return key, None
     key = environ.get("DEEPSEEK_API_KEY", "")
     if not key:
         return "", f"DEEPSEEK_API_KEY is not set, and there is no credential {CREDENTIAL}"
+    if has_control(key):
+        return "", "DEEPSEEK_API_KEY holds a control character"
     return key, None
+
+
+def has_control(key):
+    """Whether `key` holds an ASCII control character (below 0x20, or DEL):
+    no header value may, and http.client's refusal of one quotes it."""
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in key)
 
 
 def exit_status(environ):
@@ -237,7 +263,8 @@ def exit_status(environ):
 
 # The CCR key's name as a credential (LoadCredential's name).
 CCR_CREDENTIAL = "ccr.api-key"
-# The model name prefixes sent to CCR when CCR_MODEL_PREFIXES names none.
+# The model name prefixes always sent to CCR (Seed Serving's labels), never
+# to the gateway; CCR_MODEL_PREFIXES adds to them.
 CCR_DEFAULT_PREFIXES = "model_api/,ark/"
 
 
@@ -245,8 +272,9 @@ def ccr_key_from(environ):
     """(the CCR key, why there is none): the credential CCR_CREDENTIAL when
     $CREDENTIALS_DIRECTORY holds one (its text, surrounding whitespace
     dropped), else CCR_API_KEY. A credential that is there but is no key
-    (unreadable, not UTF-8, empty) is no key: the environment is not read
-    then. A why names the credential or the variable, never a value."""
+    (unreadable, not UTF-8, empty, or holding a control character inside) is
+    no key: the environment is not read then. A why names the credential or
+    the variable, never a value."""
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
     path = os.path.join(directory, CCR_CREDENTIAL) if directory else ""
     if path and os.path.lexists(path):
@@ -259,22 +287,50 @@ def ccr_key_from(environ):
             return "", f"the credential {CCR_CREDENTIAL} is not UTF-8 text"
         if not key:
             return "", f"the credential {CCR_CREDENTIAL} is empty"
+        if has_control(key):
+            return "", f"the credential {CCR_CREDENTIAL} holds a control character"
         return key, None
     key = environ.get("CCR_API_KEY", "").strip()
     if not key:
         return "", f"CCR_API_KEY is not set, and there is no credential {CCR_CREDENTIAL}"
+    if has_control(key):
+        return "", "CCR_API_KEY holds a control character"
     return key, None
 
 
 def ccr_prefixes(environ):
-    """The model name prefixes CCR serves: CCR_MODEL_PREFIXES, comma
-    separated, else (unset or naming none) CCR_DEFAULT_PREFIXES."""
+    """The model name prefixes CCR serves: CCR_DEFAULT_PREFIXES always (a
+    `model_api/` or `ark/` label never reaches the gateway, whatever is
+    set), then those CCR_MODEL_PREFIXES adds, comma separated, once each."""
     named = [
         prefix.strip()
-        for prefix in (environ.get("CCR_MODEL_PREFIXES") or "").split(",")
+        for prefix in (CCR_DEFAULT_PREFIXES + "," + (environ.get("CCR_MODEL_PREFIXES") or ""))
+        .split(",")
         if prefix.strip()
     ]
-    return tuple(named or CCR_DEFAULT_PREFIXES.split(","))
+    return tuple(dict.fromkeys(named))
+
+
+def ccr_ready(settings):
+    """Whether CCR models are served: a CCR_ANTHROPIC_URL and a usable key."""
+    return bool(settings["ccr"] and settings["ccr_key"])
+
+
+REDACTED = "[REDACTED]"
+
+
+def redact(text, settings):
+    """`text` (str or bytes) with every key the relay holds (DeepSeek's,
+    CCR's) replaced by REDACTED: what goes to a client or the log never
+    carries one, whatever an exception or an upstream's error quotes."""
+    for key in (settings.get("key"), settings.get("ccr_key")):
+        if not key:
+            continue
+        if isinstance(text, bytes):
+            text = text.replace(key.encode("utf-8"), REDACTED.encode())
+        else:
+            text = text.replace(key, REDACTED)
+    return text
 
 
 def is_ccr(model, settings):
@@ -385,12 +441,43 @@ def as_model(body, model):
     return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+JSON_SPACE = re.compile(r"[ \t\n\r]*")
+
+
 def with_model(body, model):
     """`body` (a JSON object naming a model) naming `model` instead, and
-    nothing else changed: CCR takes the history as Claude Code sends it."""
-    request = json.loads(body)
-    request["model"] = model
-    return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+    nothing else changed, byte for byte: CCR takes the history as Claude
+    Code sends it. Only the top-level `model` values' text is replaced, so
+    no number is read and written again (a float would round, `1e400`
+    would become an invalid `Infinity`)."""
+    text = body.decode("utf-8")
+    decoder = json.JSONDecoder()
+    spans = []
+    at = JSON_SPACE.match(text, 0).end()
+    if text[at : at + 1] != "{":
+        raise ValueError("not a JSON object")
+    at = JSON_SPACE.match(text, at + 1).end()
+    while text[at : at + 1] != "}":
+        if text[at : at + 1] != '"':
+            raise ValueError("a JSON object key expected")
+        name, at = json.decoder.scanstring(text, at + 1)
+        at = JSON_SPACE.match(text, at).end()
+        if text[at : at + 1] != ":":
+            raise ValueError("':' expected")
+        start = JSON_SPACE.match(text, at + 1).end()
+        _, at = decoder.raw_decode(text, start)
+        if name == "model":
+            spans.append((start, at))
+        at = JSON_SPACE.match(text, at).end()
+        if text[at : at + 1] == ",":
+            at = JSON_SPACE.match(text, at + 1).end()
+            if text[at : at + 1] != '"':
+                raise ValueError("a JSON object key expected after ','")
+        elif text[at : at + 1] != "}":
+            raise ValueError("',' or '}' expected")
+    for start, end in reversed(spans):
+        text = text[:start] + json.dumps(model) + text[end:]
+    return text.encode("utf-8")
 
 
 def wants_stream(body):
@@ -487,7 +574,10 @@ def handler(settings):
             # upstream failed before any) and the body bytes it was sent.
             self._status, self._sent = 502, 0
             if self.path == "/healthz" and self.command == "GET":
-                self._reply(200, b'{"ok":true}')
+                # Whether CCR models are served too: a boolean, never the
+                # URL or anything of the key.
+                ready = json.dumps({"ok": True, "ccr_ready": ccr_ready(settings)})
+                self._reply(200, ready.replace(" ", "").encode())
                 return
             if not self.path.startswith("/v1/"):
                 # Any body stays unread, so the connection cannot be reused.
@@ -589,14 +679,15 @@ def handler(settings):
             except Exception as error:  # the upstream: network, TLS, a timeout, a reset
                 if not self._started:
                     try:
-                        self._reply(502, error_body(f"{route}: {error}"), close=True)
+                        reason = redact(f"{route}: {error}", settings)
+                        self._reply(502, error_body(reason), close=True)
                     except ClientGone as gone:
                         cut = f"client gone: {gone}"
                 else:
                     self.close_connection = True
                     cut = f"{route} cut: {error!r}"
             elapsed = (time.monotonic() - started) * 1000
-            sys.stderr.write(
+            self._log(
                 f"model-relay: {self.command} {self.path.split('?')[0]} "
                 f"{model or '-'}{'' if sent_as == model else ' as ' + sent_as} "
                 f"-> {route} {self._status} {elapsed:.0f}ms "
@@ -616,9 +707,19 @@ def handler(settings):
                 + "\n"
             )
 
+        def _log(self, line):
+            """Write `line` to the log, every key the relay holds redacted."""
+            sys.stderr.write(redact(line, settings))
+
         def _pass(self, response, status):
-            """Send `response` to the client as it arrives. An upstream error
-            while reading it propagates; a failed write is ClientGone."""
+            """Send `response` to the client as it arrives; one that is not a
+            success is read whole first and sent with every key the relay
+            holds redacted (an upstream may quote the key it was sent). An
+            upstream error while reading it propagates; a failed write is
+            ClientGone."""
+            if not 200 <= status < 300:
+                self._pass_error(response, status)
+                return
             with response:
                 self._started = True
                 self._status = status
@@ -638,8 +739,6 @@ def handler(settings):
                     chunk = response.read1(CHUNK)
                     if not chunk:
                         break
-                    if status >= 400 and len(self._error_head) < 300:
-                        self._error_head += chunk[: 300 - len(self._error_head)]
                     self._sent += len(chunk)
                     if length is None:
                         self._chunk(chunk)
@@ -649,6 +748,27 @@ def handler(settings):
                     self._send(b"0\r\n\r\n")
                 elif self._sent != int(length):
                     self.close_connection = True
+
+        def _pass_error(self, response, status):
+            """Send the answer `response` that is not a success, whole (up to
+            ERROR_BODY_CAP bytes), every key the relay holds redacted."""
+            with response:
+                data = response.read(ERROR_BODY_CAP + 1)
+                whole = len(data) <= ERROR_BODY_CAP
+                data = redact(data[:ERROR_BODY_CAP], settings)
+                self._started = True
+                self._status = status
+                self.send_response(status)
+                for name, value in response.headers.items():
+                    if name.lower() not in HOP:
+                        self.send_header(name, redact(value, settings))
+                self.send_header("Content-Length", str(len(data)))
+                if not whole:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self._send(data, headers=True)
+                self._sent = len(data)
+                self._error_head = data[:300]
 
         def _chunk(self, data):
             self._send(f"{len(data):x}\r\n".encode() + data + b"\r\n")
@@ -827,7 +947,8 @@ EVERY_MODEL_AS_SHOWN = 80
 
 def normalize_every_model_override(settings):
     """Clears a MODEL_RELAY_EVERY_MODEL_AS that names neither a deepseek-*
-    model nor, with CCR_ANTHROPIC_URL set, a CCR model, so the relay serves
+    model nor, with CCR_ANTHROPIC_URL set and a usable CCR key, a CCR model
+    (else every gateway request would be refused 503), so the relay serves
     the normal route instead of exiting (and crash-looping under
     Restart=always). Returns the one-line warning to write, or None when
     the setting is empty or valid. The value shown is flattened to one line
@@ -835,7 +956,7 @@ def normalize_every_model_override(settings):
     value = settings["every_model_as"]
     if not value or value.startswith("deepseek-"):
         return None
-    if settings.get("ccr") and is_ccr(value, settings):
+    if is_ccr(value, settings) and ccr_ready(settings):
         return None
     settings["every_model_as"] = ""
     shown = "".join(c if c.isprintable() else "?" for c in value)
@@ -843,7 +964,7 @@ def normalize_every_model_override(settings):
         shown = shown[: EVERY_MODEL_AS_SHOWN - 3] + "..."
     return (
         f"model-relay: MODEL_RELAY_EVERY_MODEL_AS names {shown!r}, not a "
-        "deepseek-* model (nor a CCR model with CCR_ANTHROPIC_URL set); "
+        "deepseek-* model (nor a CCR model with CCR_ANTHROPIC_URL and a CCR key set); "
         "ignored, every model keeps its normal route"
     )
 

@@ -27,10 +27,11 @@
 //!
 //! An enabled `ccr` (Claude Code on Seed Serving) is Claude Code's program,
 //! asked for its version as Claude Code is, and is up only while the model
-//! relay it goes through (`SPAWN_MODEL_RELAY`) is configured and accepts
-//! connections: its labels reach Seed Serving through the relay alone. It
-//! lists no models, so delivery takes any model label for it
-//! ([`spawn_core::command::is_model_label`]: `model_api/…`, `ark/…`).
+//! relay it goes through (`SPAWN_MODEL_RELAY`) answers `GET /healthz` with
+//! `200` and `"ccr_ready": true` (its CCR route has a URL and a key): its
+//! labels reach Seed Serving through the relay alone ([`ccr_health_now`]).
+//! It lists no models, so delivery takes any Seed Serving label for it
+//! ([`spawn_core::driver::is_ccr_model_label`]: `model_api/…`, `ark/…`).
 //!
 //! What delivery reads ([`engines`]): Claude Code always runs; an enabled
 //! engine whose program does not answer, or whose model listing fails, is
@@ -204,13 +205,14 @@ impl Drop for Scratch {
 /// program (its standard output, or why not), whether a path exists
 /// (`stat`, never `open`), how a [`Guard::Sandbox`] engine's program
 /// runs (`view`, given the engine's id and home: [`view_with`]), and
-/// whether the model relay at a URL accepts connections (`relay_up`).
+/// whether the model relay serves CCR (`ccr_health`: its `/healthz`
+/// `ccr_ready`, or why it did not answer: [`ccr_health_now`]).
 pub(crate) struct Host<'a> {
     pub(crate) lookup: &'a dyn Fn(&str) -> Option<String>,
     pub(crate) run: Run<'a>,
     pub(crate) exists: &'a dyn Fn(&Path) -> bool,
     pub(crate) view: &'a dyn Fn(&str, &EngineHome) -> Boxed,
-    pub(crate) relay_up: &'a dyn Fn(&spawn_core::bridge::ModelRelay) -> bool,
+    pub(crate) ccr_health: &'a dyn Fn(&spawn_core::bridge::ModelRelay) -> Result<bool, String>,
 }
 
 /// What builds the host's filesystem view ([`spawn_core::port::EngineView`])
@@ -460,8 +462,9 @@ fn probe_engine(
 }
 
 /// Why `ccr` cannot start for want of its relay: none configured
-/// (`SPAWN_MODEL_RELAY`), or the configured one refuses connections. Its
-/// address is named only as an origin, never with a path or credentials.
+/// (`SPAWN_MODEL_RELAY`), one that does not answer its health check, or one
+/// whose CCR route is not set up (`"ccr_ready": false`). Its address is
+/// named only as an origin, never with a path or credentials.
 fn ccr_relay_down(host: &Host<'_>) -> Option<String> {
     let Some(relay) = crate::runtime::resolve_model_relay(host.lookup) else {
         return Some(format!(
@@ -469,13 +472,83 @@ fn ccr_relay_down(host: &Host<'_>) -> Option<String> {
              (SPAWN_MODEL_RELAY)"
         ));
     };
-    (!(host.relay_up)(&relay)).then(|| {
-        format!(
-            "{CCR_ID} runs only through the model relay, and {} does not accept connections",
-            spawn_core::event::LaunchSummary::relay_origin(&relay.url)
-                .unwrap_or_else(|| "(address withheld)".to_string())
-        )
-    })
+    let origin = spawn_core::event::LaunchSummary::relay_origin(&relay.url)
+        .unwrap_or_else(|| "(address withheld)".to_string());
+    match (host.ccr_health)(&relay) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "{CCR_ID} runs only through the model relay, and {origin} serves no CCR route \
+             (ccr_ready false: CCR_ANTHROPIC_URL or the CCR key is not set on it)"
+        )),
+        Err(why) => Some(format!(
+            "{CCR_ID} runs only through the model relay, and {origin} does not answer its \
+             health check: {why}"
+        )),
+    }
+}
+
+/// The longest a relay's `GET /healthz` may take, connect included.
+const HEALTH_LIMIT: Duration = Duration::from_secs(3);
+
+/// Whether the model relay `relay` serves CCR models now: its `GET
+/// /healthz` answered `200` with a JSON body whose `ccr_ready` is `true`
+/// (`Ok(false)` for any other body), or why it did not answer (`Err`,
+/// naming no address or body). Plain `http://` only, as the relay listens
+/// on loopback; the request goes to the URL's host and port, whatever path
+/// or credentials it names.
+pub(crate) fn ccr_health_now(relay: &spawn_core::bridge::ModelRelay) -> Result<bool, String> {
+    use std::io::Write as _;
+    let rest = relay
+        .url
+        .strip_prefix("http://")
+        .ok_or_else(|| "the relay's URL is not http://".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let deadline = Instant::now() + HEALTH_LIMIT;
+    let addresses = std::net::ToSocketAddrs::to_socket_addrs(authority)
+        .map_err(|error| format!("its address does not resolve ({})", error.kind()))?;
+    let mut stream = None;
+    for candidate in addresses {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Ok(connected) = std::net::TcpStream::connect_timeout(&candidate, left) {
+            stream = Some(connected);
+            break;
+        }
+    }
+    let mut stream = stream.ok_or_else(|| "it refuses connections".to_string())?;
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let failed = |error: std::io::Error| format!("the request failed ({})", error.kind());
+    stream.set_read_timeout(Some(left)).map_err(failed)?;
+    stream.set_write_timeout(Some(left)).map_err(failed)?;
+    let request =
+        format!("GET /healthz HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).map_err(failed)?;
+    let mut answer = Vec::new();
+    stream
+        .take(OUTPUT_LIMIT)
+        .read_to_end(&mut answer)
+        .map_err(|error| format!("its answer did not arrive ({})", error.kind()))?;
+    let answer = String::from_utf8_lossy(&answer);
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "its answer is not HTTP".to_string())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default();
+    if status != "200" {
+        return Err(format!("it answered HTTP {status}"));
+    }
+    let ready = serde_json::from_str::<Value>(body.trim())
+        .ok()
+        .and_then(|health| health.get("ccr_ready").and_then(Value::as_bool));
+    Ok(ready == Some(true))
 }
 
 fn engine_program(
@@ -613,14 +686,13 @@ fn run_bounded(program: &str, arguments: &[&str], limit: Duration) -> Result<Str
 pub(crate) fn probe_now() -> Probe {
     let lookup = |name: &str| crate::env_value(name);
     let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    let relay_up = spawn_core::bridge::ModelRelay::reachable;
     probe_with(
         &Host {
             lookup: &lookup,
             run: &run_bounded,
             exists: &exists,
             view: &view_now,
-            relay_up: &relay_up,
+            ccr_health: &ccr_health_now,
         },
         spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0,
     )
@@ -835,8 +907,8 @@ mod tests {
         stat: RefCell<Vec<String>>,
         view: View,
         viewed: RefCell<Vec<String>>,
-        /// Whether the fake model relay accepts connections.
-        relay_up: bool,
+        /// What the fake model relay's health check says of CCR.
+        ccr_health: Result<bool, &'static str>,
         /// The relay URLs the probe asked about.
         relays: RefCell<Vec<String>>,
     }
@@ -878,9 +950,9 @@ mod tests {
                     View::Refuse(why) => Boxed::Unavailable(why.to_string()),
                 }
             };
-            let relay_up = |relay: &spawn_core::bridge::ModelRelay| {
+            let ccr_health = |relay: &spawn_core::bridge::ModelRelay| {
                 self.relays.borrow_mut().push(relay.url.clone());
-                self.relay_up
+                self.ccr_health.map_err(str::to_string)
             };
             probe_with(
                 &Host {
@@ -888,7 +960,7 @@ mod tests {
                     run: &run,
                     exists: &exists,
                     view: &view,
-                    relay_up: &relay_up,
+                    ccr_health: &ccr_health,
                 },
                 7,
             )
@@ -916,7 +988,7 @@ mod tests {
             stat: RefCell::new(Vec::new()),
             view,
             viewed: RefCell::new(Vec::new()),
-            relay_up: false,
+            ccr_health: Err("it refuses connections"),
             relays: RefCell::new(Vec::new()),
         }
     }
@@ -1441,7 +1513,7 @@ mod tests {
     #[test]
     fn an_enabled_ccr_with_its_relay_up_runs_any_model_label() {
         let mut up = fake(ccr_env(), ccr_answers());
-        up.relay_up = true;
+        up.ccr_health = Ok(true);
         let probe = up.probe();
         assert_eq!(
             *up.runs.borrow(),
@@ -1479,6 +1551,10 @@ mod tests {
             ready.runs("ccr", Some("--model")),
             Runs::Unavailable(_)
         ));
+        assert!(matches!(
+            ready.runs("ccr", Some("claude-opus-5-5")),
+            Runs::Unavailable(_)
+        ));
     }
 
     /// `ccr` is down, alone, when its relay refuses connections or none is
@@ -1489,8 +1565,17 @@ mod tests {
         let down = fake(ccr_env(), ccr_answers());
         let probe = down.probe();
         let why = probe.engines[3].unavailable.clone().expect("down");
-        assert!(why.contains("does not accept connections"), "{why}");
+        assert!(why.contains("does not answer its health check"), "{why}");
+        assert!(why.contains("refuses connections"), "{why}");
         assert!(why.contains("127.0.0.1:8791"), "{why}");
+        // Up, but its CCR route not set up: down too, saying so.
+        let mut unready = fake(ccr_env(), ccr_answers());
+        unready.ccr_health = Ok(false);
+        let why = unready.probe().engines[3]
+            .unavailable
+            .clone()
+            .expect("down");
+        assert!(why.contains("ccr_ready false"), "{why}");
         assert!(matches!(
             engines(&probe).runs("ccr", Some(SEED)),
             Runs::Unavailable(why) if why.contains("model relay")
@@ -1505,7 +1590,7 @@ mod tests {
                 env.push(("SPAWN_MODEL_RELAY", value));
             }
             let mut absent = fake(env, ccr_answers());
-            absent.relay_up = true;
+            absent.ccr_health = Ok(true);
             let probe = absent.probe();
             let why = probe.engines[3].unavailable.clone().expect("down");
             assert!(why.contains("SPAWN_MODEL_RELAY"), "{relay:?}: {why}");
@@ -1513,7 +1598,7 @@ mod tests {
         }
 
         let mut missing = fake(ccr_env(), vec![("claude --version", Ok("2.1.0\n"))]);
-        missing.relay_up = true;
+        missing.ccr_health = Ok(true);
         let probe = missing.probe();
         assert_eq!(probe.engines[3].installed, Some(false));
         assert!(probe.engines[3].unavailable.is_some());
@@ -1526,7 +1611,7 @@ mod tests {
             ],
             ccr_answers(),
         );
-        off.relay_up = true;
+        off.ccr_health = Ok(true);
         let probe = off.probe();
         assert_eq!(*off.runs.borrow(), ["claude --version"]);
         assert!(off.relays.borrow().is_empty());
@@ -1536,5 +1621,66 @@ mod tests {
             engines(&probe).runs("ccr", Some(SEED)),
             Runs::Unavailable(why) if why.contains("not enabled")
         ));
+    }
+
+    /// The relay's real `/healthz`, over a socket: `200` with
+    /// `"ccr_ready": true` only is ready; any other answer, or none, is not.
+    #[test]
+    fn ccr_health_now_reads_the_relays_healthz() {
+        use std::io::{Read as _, Write as _};
+        let answering = |answer: String| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!(
+                "http://user:pw@{}/api",
+                listener.local_addr().expect("addr")
+            );
+            let server = std::thread::spawn(move || {
+                let (mut client, _) = listener.accept().expect("accept");
+                let mut asked = [0_u8; 1024];
+                let read = client.read(&mut asked).expect("read");
+                client.write_all(answer.as_bytes()).expect("write");
+                String::from_utf8_lossy(&asked[..read]).into_owned()
+            });
+            (url, server)
+        };
+        let relay = |url: String| spawn_core::bridge::ModelRelay {
+            url,
+            ..spawn_core::bridge::ModelRelay::default()
+        };
+        let ok = |body: &str| {
+            format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        for (answer, expected) in [
+            (ok(r#"{"ok":true,"ccr_ready":true}"#), Ok(true)),
+            (ok(r#"{"ok":true,"ccr_ready":false}"#), Ok(false)),
+            (ok(r#"{"ok":true}"#), Ok(false)),
+            (ok(r#"{"ok":true,"ccr_ready":"true"}"#), Ok(false)),
+            (ok("not json"), Ok(false)),
+            (
+                "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_string(),
+                Err("it answered HTTP 503".to_string()),
+            ),
+            (
+                "garbage".to_string(),
+                Err("its answer is not HTTP".to_string()),
+            ),
+        ] {
+            let (url, server) = answering(answer.clone());
+            assert_eq!(super::ccr_health_now(&relay(url)), expected, "{answer}");
+            let asked = server.join().expect("served");
+            assert!(asked.starts_with("GET /healthz HTTP/1.1\r\n"), "{asked}");
+            assert!(!asked.contains("user:pw"), "{asked}");
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", closed.local_addr().expect("addr"));
+        drop(closed);
+        assert_eq!(
+            super::ccr_health_now(&relay(url)),
+            Err("it refuses connections".to_string())
+        );
+        assert!(super::ccr_health_now(&relay("https://relay.invalid".to_string())).is_err());
     }
 }
