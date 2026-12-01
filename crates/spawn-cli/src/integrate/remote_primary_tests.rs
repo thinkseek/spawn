@@ -2327,7 +2327,7 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
         ),
         "another epoch: missing, the node's"
     );
-    spool.reclaim(job, 3);
+    spool.reclaim(job, 3, &|| false);
     assert_eq!(
         fake.take_calls(),
         [
@@ -2342,7 +2342,7 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
         spool.read_stored(job, 3, soon(), &|| false).is_err(),
         "gone"
     );
-    spool.reclaim(job, 3);
+    spool.reclaim(job, 3, &|| false);
     let _ = fake.take_calls();
 
     // Another token: refused, and said without the token.
@@ -2574,6 +2574,41 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
             true,
             Some("404"),
         ),
+        // A status of four digits, or one run into its reason: no status.
+        (
+            "HTTP/1.1 4040 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404x Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // Not the protocol spoken.
+        (
+            "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // A status line cut off at a lone CR, then the end of the stream;
+        // a head that never ends in a blank line; a bare LF.
+        ("HTTP/1.1 404 Not Found\r".to_string(), false, None),
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n".to_string(),
+            false,
+            None,
+        ),
     ] {
         let script = Scripted::start(vec![answer.clone()]);
         let bridge =
@@ -2722,6 +2757,10 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
         "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        // Cut off at a lone CR, then the end of the stream: no Continue.
+        "HTTP/1.1 100 Continue\r",
+        "HTTP/1.1 100 Continue\r\n",
+        "HTTP/1.1 1000 Continue\r\n\r\n",
     ] {
         let script = Scripted::start(vec![miss.to_string(), interim.to_string()]);
         let bridge =
@@ -2859,16 +2898,108 @@ fn a_result_is_kept_on_the_gateway_unless_its_settlement_closed_the_epoch() {
         Ok(Settlement::Nothing),
         Err("the ledger is down".to_string()),
     ] {
-        world.primary.reclaim_if_settled(&old, &kept);
+        world.primary.reclaim_if_settled(&old, &kept, &|| false);
         assert!(fake.take_calls().is_empty(), "{kept:?}");
         assert!(fake.results.join(&name).exists(), "{kept:?}");
     }
     world
         .primary
-        .reclaim_if_settled(&old, &applied(FaultNext::Queued));
+        .reclaim_if_settled(&old, &applied(FaultNext::Queued), &|| false);
     assert_eq!(
         fake.take_calls(),
         [format!("DELETE /internal/v1/results/{name}")]
     );
     assert!(!fake.results.join(&name).exists(), "reclaimed");
+}
+
+/// A stop that comes as a result's read through the bridge ends returns
+/// [`remote::Unread::Stopped`], never the result.
+#[test]
+fn a_stop_as_the_read_ends_returns_no_result() {
+    let dir = Scratch::new("admin-stop-late");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    store_one(&fake.results, job, 1);
+    let state = Arc::clone(&fake.state);
+    // Stopped once the log (the last file read) was asked for.
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(_, target, _)| target.ends_with("/log"))
+    };
+    let unread = spool.read_stored(job, 1, soon(), &stop);
+    assert!(matches!(unread, Err(remote::Unread::Stopped)), "{unread:?}");
+    assert!(fake.results.join(format!("{job}.1")).exists(), "kept");
+}
+
+/// A stop that comes once a node's result is read (here, a shared spool
+/// read whole) settles nothing on the ledger and returns no verdict: the
+/// job stays completed at its epoch, the node's strikes as they were.
+#[test]
+fn a_stop_after_the_read_settles_nothing() {
+    let world = Fixture::new("stopped_late", false, Duration::from_secs(30));
+    let job = world.primary.publish(&world.request()).expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    node.finish(
+        &world.results(),
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    let strikes = world.ledger.strikes("n1");
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &|| true,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    let after = world.job();
+    assert_eq!(after.state(), RemoteJobState::Completed);
+    assert_eq!(after.lease_epoch, row.lease_epoch, "nothing settled");
+    assert_eq!(world.ledger.strikes("n1"), strikes);
+    world.no_task_record();
+}
+
+/// Removing a settled result is bounded: a stop ends it before a request
+/// is sent, or between tries of a gateway that refuses it.
+#[test]
+fn a_stop_ends_a_results_reclaim_at_once() {
+    let dir = Scratch::new("admin-reclaim-stop");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    store_one(&fake.results, job, 1);
+    spool.reclaim(job, 1, &|| true);
+    assert!(fake.take_calls().is_empty(), "nothing sent once stopped");
+
+    fake.state.lock().unwrap().refuse_deletes = true;
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(300);
+    spool.reclaim(job, 1, &stop);
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "within a slice of the stop: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        fake.take_calls(),
+        [format!("DELETE /internal/v1/results/{job}.1")],
+        "one try, then stopped in its pause"
+    );
+    assert!(fake.results.join(format!("{job}.1")).exists());
 }

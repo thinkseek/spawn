@@ -173,7 +173,7 @@ fn start_admin(
         .map_err(|error| fail(format!("admin bridge on {}: {error}", settings.listen)))?;
     let (lock, swept) = admin::claim_scratch(&config.artifacts).map_err(|error| {
         fail(format!(
-            "admin bridge: {}/.tmp not claimed: {error}",
+            "admin bridge: {} not claimed: {error}",
             config.artifacts.display()
         ))
     })?;

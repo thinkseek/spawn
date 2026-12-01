@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use rustix::fs::{CWD, Mode, OFlags};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 use spawn_cas::Digest;
@@ -68,7 +68,8 @@ pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", "bu
 /// Worker threads of the admin listener: one integrator, a few requests.
 pub const WORKERS: usize = 2;
 /// The name every scratch file of the bridge starts with (under
-/// `<artifacts>/.tmp/`), so a start sweeps only its own.
+/// `<artifacts>/.tmp/`), so a start sweeps only its own (the lock,
+/// `<artifacts>/.admin.lock`, is never in `.tmp`).
 const SCRATCH_PREFIX: &str = ".admin-";
 
 /// `O_NOFOLLOW` (and `O_NONBLOCK`: a FIFO planted in place never blocks an
@@ -185,8 +186,15 @@ fn scratch_name(tag: &str) -> String {
     )
 }
 
-/// A scratch file, removed when dropped unless [`Scratch::persist`]ed.
+/// A scratch file in `<artifacts>/.tmp` (reached by `openat` from the
+/// root, never through a symlink), removed when dropped unless
+/// [`Scratch::persist`]ed.
 struct Scratch {
+    /// The scratch directory, opened.
+    dir: OwnedFd,
+    /// Its name there.
+    name: String,
+    /// Its path (only to read it back: [`artifacts::manifest_body`]).
     path: PathBuf,
     kept: bool,
 }
@@ -195,10 +203,18 @@ impl Scratch {
     /// Renamed to `name` in the directory `dir` (atomically, same
     /// filesystem), then `dir` synced so the rename survives a crash.
     fn persist(mut self, dir: &OwnedFd, name: &str) -> io::Result<()> {
-        rustix::fs::renameat(CWD, self.path.as_path(), dir, name)?;
+        rustix::fs::renameat(&self.dir, self.name.as_str(), dir, name)?;
         self.kept = true;
         rustix::fs::fsync(dir)?;
         Ok(())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = rustix::fs::unlinkat(&self.dir, self.name.as_str(), AtFlags::empty());
+        }
     }
 }
 
@@ -213,89 +229,97 @@ fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> 
     )?)
 }
 
-/// The directory `name` under `at`, made when missing (and `at` synced, so
-/// the new entry survives a crash), then opened without following a
-/// symlink.
+/// The directory `name` under `at`, made when missing, then `at` synced
+/// whether this call made it or found it (a concurrent maker's entry, or
+/// one an interrupted sync left, is durable before anything is placed in
+/// it), then opened without following a symlink.
 fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
     match rustix::fs::mkdirat(at, name, mode) {
-        Ok(()) => rustix::fs::fsync(at)?,
+        Ok(()) => {}
         Err(errno) if errno == Errno::EXIST => {}
         Err(errno) => return Err(errno.into()),
     }
+    rustix::fs::fsync(at)?;
     open_dir(at, name)
 }
 
-/// Holds `<artifacts>/.tmp/.admin.lock` (an exclusive `flock`) while it
-/// lives: one gateway's bridge owns the scratch directory, and only it
-/// sweeps it.
+/// The artifacts' root `artifacts`, opened as a directory that is not
+/// itself a symlink (its parents are the configuration's, followed).
+fn open_root(artifacts: &Path) -> io::Result<OwnedFd> {
+    open_dir(CWD, artifacts)
+}
+
+/// The scratch directory's name under the artifacts' root.
+const SCRATCH_DIR: &str = ".tmp";
+
+/// Holds `<artifacts>/.admin.lock` (an exclusive `flock`) while it lives:
+/// one gateway's bridge owns the scratch directory, and only it sweeps it.
+/// The lock lives beside `.tmp`, never in it, so nothing that cleans the
+/// scratch directory (`spawn gc`) can remove it.
 #[derive(Debug)]
 pub struct ScratchLock {
     _held: File,
 }
 
-/// The lock file's name under `<artifacts>/.tmp/` (never swept: it does not
-/// start with the scratch prefix).
+/// The lock file's name under `<artifacts>`.
 const LOCK_NAME: &str = ".admin.lock";
 
-/// The scratch directory claimed: its lock taken (refused at once, nothing
-/// touched, while another gateway's bridge holds it), then what a crash
-/// left of the bridge's scratch files swept. The lock, held for the
-/// bridge's life, and how many files went.
+/// The scratch directory claimed: the artifacts' root and `.tmp` opened
+/// without following a symlink (either one a symlink is refused), the
+/// lock taken (refused at once, nothing touched, while another gateway's
+/// bridge holds it), then what a crash left of the bridge's scratch files
+/// swept. The lock, held for the bridge's life, and how many files went.
 pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
-    let dir = artifacts.join(".tmp");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(LOCK_NAME);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(no_follow())
-        .open(&path)?;
+    std::fs::create_dir_all(artifacts)?;
+    let root = open_root(artifacts)?;
+    let tmp = make_dir(&root, SCRATCH_DIR)?;
+    let file = File::from(rustix::fs::openat(
+        &root,
+        LOCK_NAME,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}/{LOCK_NAME} is not a regular file", artifacts.display()),
+        ));
+    }
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
-                    "{} is held by another gateway's admin bridge",
-                    path.display()
+                    "{}/{LOCK_NAME} is held by another gateway's admin bridge",
+                    artifacts.display()
                 ),
             ));
         }
         Err(std::fs::TryLockError::Error(error)) => return Err(error),
     }
-    let swept = sweep_scratch(&dir)?;
+    let swept = sweep_scratch(&tmp)?;
     Ok((ScratchLock { _held: file }, swept))
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Remove what a crash left of the bridge's scratch files (its own regular
-/// files, by name; never the lock) in `dir`: how many went. Only under
-/// the lock ([`claim_scratch`]).
-fn sweep_scratch(dir: &Path) -> io::Result<usize> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
+/// files, by name) in the scratch directory `tmp`: how many went. Only
+/// under the lock ([`claim_scratch`]).
+fn sweep_scratch(tmp: &OwnedFd) -> io::Result<usize> {
     let mut removed = 0;
-    for entry in entries {
+    for entry in rustix::fs::Dir::read_from(tmp)? {
         let entry = entry?;
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(SCRATCH_PREFIX) && name != LOCK_NAME);
-        if ours && entry.file_type()?.is_file() {
-            std::fs::remove_file(entry.path())?;
+            .is_ok_and(|name| name.starts_with(SCRATCH_PREFIX));
+        if !ours {
+            continue;
+        }
+        let stat = rustix::fs::statat(tmp, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+            rustix::fs::unlinkat(tmp, entry.file_name(), AtFlags::empty())?;
             removed += 1;
         }
     }
@@ -405,14 +429,9 @@ impl Admin {
         error(404, "not_found")
     }
 
-    /// The artifacts' root (a configured path: followed), opened.
+    /// The artifacts' root, opened: not itself a symlink ([`open_root`]).
     fn root(&self) -> io::Result<OwnedFd> {
-        Ok(rustix::fs::openat(
-            CWD,
-            self.artifacts.as_path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
+        open_root(&self.artifacts)
     }
 
     /// `HEAD`: the artifact reached by `openat` from the root, through its
@@ -450,26 +469,37 @@ impl Admin {
     }
 
     /// The shard directory an artifact goes in: the algorithm and shard
-    /// directories made when missing (each new entry synced into its
-    /// parent), none of them a symlink.
+    /// directories made when missing, none of them a symlink, and each
+    /// parent synced (the root, the algorithm's) whether its entry is new
+    /// or not ([`make_dir`]).
     fn shard_dir(&self, digest: &Digest) -> io::Result<OwnedFd> {
         let root = self.root()?;
         let algo = make_dir(&root, digest.algo().name())?;
         make_dir(&algo, digest.shard())
     }
 
-    /// A new scratch file on the artifacts' filesystem (created here, so a
-    /// refusal comes before any `100 Continue`).
+    /// A new scratch file in `<artifacts>/.tmp`, the root and `.tmp` each
+    /// reached without following a symlink (created here, so a refusal
+    /// comes before any `100 Continue`).
     fn scratch(&self, tag: &str) -> io::Result<(Scratch, File)> {
-        let dir = self.artifacts.join(".tmp");
-        std::fs::create_dir_all(&dir)?;
-        let path = dir.join(scratch_name(tag));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(no_follow())
-            .open(&path)?;
-        Ok((Scratch { path, kept: false }, file))
+        let dir = make_dir(&self.root()?, SCRATCH_DIR)?;
+        let name = scratch_name(tag);
+        let file = File::from(rustix::fs::openat(
+            &dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )?);
+        let path = self.artifacts.join(SCRATCH_DIR).join(&name);
+        Ok((
+            Scratch {
+                dir,
+                name,
+                path,
+                kept: false,
+            },
+            file,
+        ))
     }
 
     /// `PUT` of an artifact: `len` bytes streamed to a scratch file, hashed
@@ -824,23 +854,39 @@ mod tests {
             "nothing removed"
         );
 
+        // The lock lives beside the scratch directory, never in it: what
+        // cleans `.tmp` (`spawn gc`) cannot remove it.
+        assert!(dir.join(LOCK_NAME).is_file());
+        assert!(!tmp.join(LOCK_NAME).exists());
+
         // Once it is gone, the next start sweeps the bridge's own files,
-        // never the lock or anyone else's.
+        // never anyone else's.
         drop(held);
-        let (_held, swept) = claim_scratch(&dir).unwrap();
+        let (held, swept) = claim_scratch(&dir).unwrap();
         assert_eq!(swept, 2);
-        let mut left: Vec<_> = std::fs::read_dir(&tmp)
+        let left: Vec<_> = std::fs::read_dir(&tmp)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            [
-                std::ffi::OsString::from(".admin.lock"),
-                std::ffi::OsString::from(".copy-1-2-3"),
-            ]
-        );
+        assert_eq!(left, [std::ffi::OsString::from(".copy-1-2-3")]);
+        assert!(dir.join(LOCK_NAME).is_file(), "never swept");
+        drop(held);
+
+        // A symlinked `.tmp`, or a symlinked root: refused, and nothing
+        // where they point is touched.
+        let elsewhere = scratch_dir("sweep-elsewhere");
+        std::fs::write(elsewhere.join(scratch_name("artifact")), b"theirs").unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        assert!(claim_scratch(&dir).is_err(), "a symlinked .tmp");
+        let linked = dir.with_extension("link");
+        let _ = std::fs::remove_file(&linked);
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(claim_scratch(&linked).is_err(), "a symlinked root");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert!(!elsewhere.join(LOCK_NAME).exists());
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::remove_dir_all(&elsewhere).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

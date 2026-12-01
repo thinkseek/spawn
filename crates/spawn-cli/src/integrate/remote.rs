@@ -259,19 +259,33 @@ impl Spool {
 
     /// A result whose judging the ledger has settled: through the bridge
     /// its directory on the gateway is removed (nothing else there reclaims
-    /// it; a transient failure is tried again a few times); a shared one is
-    /// left to `spawn gc`. A failure is said, never the judging's.
-    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64) {
+    /// it); a shared one is left to `spawn gc`. Best effort and bounded:
+    /// each try has [`ADMIN_RECLAIM_IO`], a transient failure is tried
+    /// again a few times after a short pause, and a stop ends it at once.
+    /// A failure is said, never the judging's.
+    pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64, stopped: Stopped<'_>) {
         let Self::Bridge(bridge) = self else {
             return;
         };
         let mut pause = ADMIN_RETRY_FIRST;
         for attempt in 1..=ADMIN_RECLAIM_TRIES {
-            match bridge.delete_result(job_id, lease_epoch, Instant::now() + ADMIN_IO) {
+            if stopped() {
+                eprintln!(
+                    "integrate: stopped; {job_id}.{lease_epoch}'s result is left on the gateway"
+                );
+                return;
+            }
+            let deadline = Instant::now() + ADMIN_RECLAIM_IO;
+            match bridge.delete_result(job_id, lease_epoch, deadline, stopped) {
                 Ok(()) => return,
                 Err(BridgeFault::Transient(why)) if attempt < ADMIN_RECLAIM_TRIES => {
                     eprintln!("integrate: {why}; tried again");
-                    std::thread::sleep(pause);
+                    let until = Instant::now() + pause;
+                    while Instant::now() < until && !stopped() {
+                        std::thread::sleep(
+                            ADMIN_SLICE.min(until.saturating_duration_since(Instant::now())),
+                        );
+                    }
                     pause *= 2;
                 }
                 Err(fault) => {
@@ -289,6 +303,12 @@ const ADMIN_CONNECT: Duration = Duration::from_secs(10);
 const ADMIN_IO: Duration = Duration::from_mins(2);
 /// How long one look of a wait lasts: a stop is seen within it.
 const ADMIN_SLICE: Duration = Duration::from_millis(150);
+/// How long one try to connect lasts: a stop is seen between tries (the
+/// bridge's end of a tunnel is on loopback, so a connection takes far
+/// less).
+const ADMIN_CONNECT_SLICE: Duration = Duration::from_millis(500);
+/// How long one try to remove a settled result may take.
+const ADMIN_RECLAIM_IO: Duration = Duration::from_secs(5);
 /// How long a `PUT` waits for `100 Continue` (or an early refusal) before
 /// its body is sent anyway.
 const ADMIN_CONTINUE: Duration = Duration::from_secs(3);
@@ -665,7 +685,8 @@ impl AdminBridge {
                 "{what}: its deadline passed"
             )));
         }
-        let stream = TcpStream::connect_timeout(&self.addr, ADMIN_CONNECT.min(left))
+        let stream = self
+            .connect(deadline, stopped)
             .map_err(|error| io_fault(&what, &error))?;
         let mut writer = Deadlined::new(&stream, deadline, stopped);
         let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline, stopped));
@@ -701,6 +722,33 @@ impl AdminBridge {
         match (Self::answer(&mut reader, false), sent) {
             (Ok(answer), _) => Ok(answer),
             (Err(_), Err(error)) | (Err(error), Ok(())) => Err(io_fault(&what, &error)),
+        }
+    }
+
+    /// A connection to the bridge within [`ADMIN_CONNECT`] (and `deadline`),
+    /// tried in short slices ([`ADMIN_CONNECT_SLICE`]) so a stop is seen
+    /// between them ([`stopped_error`]).
+    fn connect(&self, deadline: Instant, stopped: Stopped<'_>) -> std::io::Result<TcpStream> {
+        let until = deadline.min(Instant::now() + ADMIN_CONNECT);
+        loop {
+            if stopped() {
+                return Err(stopped_error());
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connecting took too long",
+                ));
+            }
+            match TcpStream::connect_timeout(&self.addr, left.min(ADMIN_CONNECT_SLICE)) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                other => return other,
+            }
         }
     }
 
@@ -787,25 +835,41 @@ impl AdminBridge {
                 "the bridge closed before answering",
             ));
         }
-        let status: u16 = line
-            .strip_prefix("HTTP/1.1 ")
-            .or_else(|| line.strip_prefix("HTTP/1.0 "))
-            .and_then(|rest| rest.get(..3))
-            .and_then(|code| code.parse().ok())
-            .ok_or_else(|| bad("not an HTTP status line"))?;
+        let status = Self::status_line(&line).ok_or_else(|| bad("not an HTTP status line"))?;
         let mut headers = Vec::new();
         loop {
             line.clear();
-            if limited.read_line(&mut line)? == 0 {
-                return Err(bad("the answer's head ended early"));
-            }
-            let text = line.trim_end_matches(['\r', '\n']);
+            limited.read_line(&mut line)?;
+            // Every line ends in CRLF; a lone CR, a bare LF or a line cut
+            // off (the end of the stream, the head's bound) is malformed.
+            let text = line
+                .strip_suffix("\r\n")
+                .ok_or_else(|| bad("the answer's head ended early"))?;
             if text.is_empty() {
                 return Ok((status, headers));
+            }
+            if text.contains('\r') {
+                return Err(bad("a header line"));
             }
             let (name, value) = text.split_once(':').ok_or_else(|| bad("a header line"))?;
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
+    }
+
+    /// The status of a status line, strictly: `HTTP/1.1`, a space, exactly
+    /// three digits, then a space (and a reason) or the line's CRLF.
+    fn status_line(line: &str) -> Option<u16> {
+        let line = line.strip_suffix("\r\n")?;
+        let rest = line.strip_prefix("HTTP/1.1 ")?;
+        let code = rest.get(..3)?;
+        let after = rest.get(3..)?;
+        if !code.bytes().all(|b| b.is_ascii_digit())
+            || !(after.is_empty() || after.starts_with(' '))
+            || after.contains('\r')
+        {
+            return None;
+        }
+        code.parse().ok()
     }
 
     /// The final answer on `reader` (a stray `100 Continue` skipped).
@@ -994,8 +1058,9 @@ impl AdminBridge {
                 return Err(Unread::Stopped);
             }
             let why = match self.try_read_stored(job_id, lease_epoch, deadline, stopped) {
+                // A stop as the read ends: the result is never judged.
+                _ if stopped() => return Err(Unread::Stopped),
                 Ok(stored) => return Ok(stored),
-                Err(_) if stopped() => return Err(Unread::Stopped),
                 Err(ReadFault::Corrupt(why) | ReadFault::Bridge(BridgeFault::Absent(why))) => {
                     return Err(Unread::Unreadable(why));
                 }
@@ -1027,9 +1092,10 @@ impl AdminBridge {
         job_id: &str,
         lease_epoch: i64,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<(), BridgeFault> {
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}");
-        let answer = self.call("DELETE", &target, Upload::Empty, deadline, &never_stopped)?;
+        let answer = self.call("DELETE", &target, Upload::Empty, deadline, stopped)?;
         match answer.status {
             200 | 404 => Ok(()),
             _ => Err(answer.fault(&format!("the admin bridge DELETE {target}"))),
@@ -3309,6 +3375,11 @@ impl Primary {
         };
         let judged = judge_stored(&stored, given);
         let node = node_name_of(store, row, &stored);
+        // A stop that came as the result was read: nothing settled, no
+        // verdict returned.
+        if stopped() {
+            return Settled::Stopped;
+        }
         if let Some(verdict) = judged.verdict.clone() {
             // A valid run: the node's strikes go back to 0. A ledger error
             // is logged, never a reason to drop the verdict. A rejection
@@ -3327,11 +3398,14 @@ impl Primary {
                     ));
                 }
             } else {
+                if stopped() {
+                    return Settled::Stopped;
+                }
                 let settled = settle(store, row, &judged);
                 if let Err(error) = &settled {
                     eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
                 }
-                self.reclaim_if_settled(row, &settled);
+                self.reclaim_if_settled(row, &settled, stopped);
             }
             let word = if verdict.accepted {
                 "accepted"
@@ -3358,8 +3432,11 @@ impl Primary {
                 )),
             };
         }
+        if stopped() {
+            return Settled::Stopped;
+        }
         let settled = settle(store, row, &judged);
-        self.reclaim_if_settled(row, &settled);
+        self.reclaim_if_settled(row, &settled, stopped);
         match &settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \
@@ -3412,13 +3489,14 @@ impl Primary {
             .spool
             .read_stored(job_id, row.lease_epoch, deadline, stopped)
         {
+            Ok(_) | Err(Unread::Unreadable(_)) if stopped() => Err(Settled::Stopped),
             Ok(stored) => Ok(stored),
             Err(Unread::Unreadable(error)) => {
                 let settled = settle(store, row, &Judged::unreadable(error.clone()));
                 if let Err(error) = &settled {
                     eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
                 }
-                self.reclaim_if_settled(row, &settled);
+                self.reclaim_if_settled(row, &settled, stopped);
                 Err(Settled::Local(format!(
                     "{job_id}'s result cannot be read: {error}"
                 )))
@@ -3435,13 +3513,21 @@ impl Primary {
     /// confirmed this settlement closed the run's epoch
     /// ([`Settlement::closes_epoch`]): never before, so a crash, a ledger
     /// error, a kept job or a settlement the ledger did not apply loses no
-    /// result the epoch still needs.
-    pub(super) fn reclaim_if_settled(&self, row: &RemoteJob, settled: &Result<Settlement, String>) {
+    /// result the epoch still needs. A stop ends the removal at once
+    /// ([`Spool::reclaim`]).
+    pub(super) fn reclaim_if_settled(
+        &self,
+        row: &RemoteJob,
+        settled: &Result<Settlement, String>,
+        stopped: Stopped<'_>,
+    ) {
         if settled
             .as_ref()
             .is_ok_and(|settlement| settlement.closes_epoch())
         {
-            self.settings.spool.reclaim(&row.job_id, row.lease_epoch);
+            self.settings
+                .spool
+                .reclaim(&row.job_id, row.lease_epoch, stopped);
         }
     }
 

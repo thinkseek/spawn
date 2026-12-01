@@ -907,3 +907,72 @@ fn a_symlinked_shard_directory_is_never_walked() {
         404
     );
 }
+
+/// The artifacts' root or its `.tmp` that is a symlink is never walked
+/// either: `HEAD` through a linked root is `404` and leaves the linked
+/// file's mtime as it was; a `PUT` through a linked root or a linked
+/// `.tmp` is refused and writes nothing where the link points.
+#[test]
+fn a_symlinked_artifacts_root_or_scratch_directory_is_never_walked() {
+    let harness = Harness::start("admin_root_link", no_database());
+    let addr = harness.admin(TOKEN);
+    let content = b"behind a linked root".to_vec();
+    let digest = spawn_cas::sha256_of(&content);
+    let outside = harness.results.join("elsewhere-root");
+    let shard = outside.join("sha256").join(digest.shard());
+    std::fs::create_dir_all(&shard).unwrap();
+    let target = shard.join(digest.hex());
+    std::fs::write(&target, &content).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&harness.artifacts);
+    std::os::unix::fs::symlink(&outside, &harness.artifacts).unwrap();
+
+    assert_eq!(
+        admin(addr, "HEAD", &artifact_target(&digest), None).status,
+        404
+    );
+    assert!(
+        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_secs(60),
+        "the linked file's mtime is untouched"
+    );
+    let other = b"another artifact".to_vec();
+    let put = admin(
+        addr,
+        "PUT",
+        &artifact_target(&spawn_cas::sha256_of(&other)),
+        Some(other.as_slice()),
+    );
+    assert_eq!(put.status, 503, "{:?}", String::from_utf8_lossy(&put.body));
+    assert!(
+        !outside.join(".tmp").exists(),
+        "no scratch through the link"
+    );
+
+    // A linked `.tmp` under a real root.
+    let linked = Harness::start("admin_tmp_link", no_database());
+    let linked_addr = linked.admin(TOKEN);
+    let away = linked.results.join("elsewhere-tmp");
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::create_dir_all(&linked.artifacts).unwrap();
+    std::os::unix::fs::symlink(&away, linked.artifacts.join(".tmp")).unwrap();
+    let put = admin(
+        linked_addr,
+        "PUT",
+        &artifact_target(&spawn_cas::sha256_of(&other)),
+        Some(other.as_slice()),
+    );
+    assert_eq!(put.status, 503, "{:?}", String::from_utf8_lossy(&put.body));
+    assert_eq!(
+        std::fs::read_dir(&away).unwrap().count(),
+        0,
+        "nothing written through the link"
+    );
+    assert!(spawn_node_gateway::admin::claim_scratch(&linked.artifacts).is_err());
+    assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+}
