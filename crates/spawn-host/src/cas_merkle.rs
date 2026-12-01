@@ -326,11 +326,9 @@ pub trait RefLedger {
         let in_batch: HashSet<&Digest> = rows.iter().map(|row| &row.id).collect();
         let mut seen: HashSet<&Digest> = HashSet::with_capacity(rows.len());
         for row in rows {
-            if let Some(parent) = row
-                .parents
-                .iter()
-                .find(|parent| in_batch.contains(parent) && !seen.contains(parent))
-            {
+            if let Some(parent) = row.parents.iter().find(|&parent| {
+                *parent == row.id || (in_batch.contains(parent) && !seen.contains(parent))
+            }) {
                 return Err(D6StoreError::InvalidInput(format!(
                     "snapshot {} (git_oid {}) names parent {parent}, which is itself or a later \
                      row of the batch: record parents before their children",
@@ -2965,26 +2963,43 @@ mod tests {
 
     /// The default batch records one row at a time, so it can see a
     /// parent's canonical id only once that parent is recorded: a child
-    /// listed before its parent is refused before anything is recorded.
+    /// listed before its parent, and a row naming itself (even under the id
+    /// of a valid row before it), are refused before any row is recorded,
+    /// the valid row leading the batch included.
     #[test]
     fn default_record_snapshots_refuses_a_child_before_its_parent_and_records_nothing() {
         let ledger = DefaultBatchLedger(InMemoryRefLedger::new());
+        let lead = batch_row("default-batch-lead", Vec::new());
         let parent = batch_row("default-batch-parent", Vec::new());
         let child = batch_row("default-batch-child", vec![parent.id.clone()]);
-
-        let error = ledger
-            .record_snapshots(&[child.clone(), parent.clone()])
-            .expect_err("a child before its parent is refused");
-        assert!(matches!(error, D6StoreError::InvalidInput(_)), "{error:?}");
-        assert_eq!(ledger.get_snapshot(&child.id).expect("ledger"), None);
-        assert_eq!(ledger.get_snapshot(&parent.id).expect("ledger"), None);
-
         let looped = batch_row("default-batch-self", vec![sha256_of(b"default-batch-self")]);
-        let error = ledger
-            .record_snapshots(std::slice::from_ref(&looped))
-            .expect_err("a row naming itself is refused");
-        assert!(matches!(error, D6StoreError::InvalidInput(_)), "{error:?}");
-        assert_eq!(ledger.get_snapshot(&looped.id).expect("ledger"), None);
+        let lead_looped = batch_row("default-batch-lead", vec![lead.id.clone()]);
+        assert_eq!(lead_looped.id, lead.id, "the same id as the leading row");
+
+        for (what, batch) in [
+            (
+                "a child before its parent",
+                vec![lead.clone(), child.clone(), parent.clone()],
+            ),
+            ("a row naming itself", vec![lead.clone(), looped.clone()]),
+            (
+                "a repeated id naming itself",
+                vec![lead.clone(), lead_looped],
+            ),
+        ] {
+            let error = ledger.record_snapshots(&batch).expect_err(what);
+            assert!(
+                matches!(error, D6StoreError::InvalidInput(_)),
+                "{what}: {error:?}"
+            );
+            for row in [&lead, &parent, &child, &looped] {
+                assert_eq!(
+                    ledger.get_snapshot(&row.id).expect("ledger"),
+                    None,
+                    "{what}: nothing is recorded"
+                );
+            }
+        }
     }
 
     /// Parent first, the default batch learns that the parent's Git commit
