@@ -193,37 +193,37 @@
       "summary_zh": "只读观测接口、弱 ETag/304 协商缓存、面板共享缓存、宿主机内存磁盘指标、令牌与 CIDR 守卫及 spawn-ipc-v1 服务。",
       "source": "seed"
     },
-    "1178dc7264845773": {
+    "41b39d2aa1e3bf09": {
       "id": "cap-web-dashboard",
       "title_zh": "实时控制台、主控交互、审批流与 PWA 外壳",
       "summary_zh": "基于 SSE 事件流的实时看板、Master 对话下发、离线发件箱、无 ACP 一键审批队列、上下文摘要与无缓存 PWA 外壳。",
       "source": "seed"
     },
-    "2dae42c82f75aa96": {
+    "c65b6dbd8e387bde": {
       "id": "cap-feature-map-status",
       "title_zh": "能力地图后端状态推导与展示接口（#/features）",
       "summary_zh": "依据真实事件记录推导每项能力的规划、已实现、已验证与已上线四态，并附带证据链、缺口、阻塞与发布锚点。",
       "source": "seed"
     },
-    "5e76436f3ce1a6c0": {
+    "39ed6a98c63a218e": {
       "id": "cap-web-shell-design-system",
       "title_zh": "Web 外壳框架、路由、设计系统与对比度校验",
       "summary_zh": "React/Vite/Tailwind 应用外壳、侧边栏与移动端导航、设计 Token、公共 UI 组件、ETag 客户端与视觉对比度校验。",
       "source": "seed"
     },
-    "e6a657f0610f1823": {
+    "db12e510a4695dd0": {
       "id": "cap-web-home-core-lines",
       "title_zh": "首页待处理分流与核心健康水位卡片",
       "summary_zh": "以人机协同为核心的首页「需要你」分流视图、核心水位与护栏卡片及收口模型前端测试。",
       "source": "seed"
     },
-    "0dfb95f955f55143": {
+    "e9ef6360a6c5b6fe": {
       "id": "cap-web-fleet-board",
       "title_zh": "实时机群看板、Agent 详情与人工控制台",
       "summary_zh": "实时机群总览、单 Agent 详情页、常驻节点、关注队列、健康条带、快捷键与人工干预历史。",
       "source": "seed"
     },
-    "6be4de3bbd1237ab": {
+    "732920869929fe90": {
       "id": "cap-web-alerts-view",
       "title_zh": "告警中心视图与通知折叠界面",
       "summary_zh": "告警看板页面、未关闭告警横幅组件及通知智能折叠前端逻辑。",
@@ -241,19 +241,19 @@
       "summary_zh": "适合全天候大屏展示的氛围监控画布、自动布局引擎与实时数据流钩子。",
       "source": "seed"
     },
-    "eab8fed5fe7cfd0e": {
+    "064e0e738984caec": {
       "id": "cap-web-missions-view",
       "title_zh": "任务总览看板、时间线与任务抽屉",
       "summary_zh": "任务列表与推进看板、任务时间线、Markdown 任务详情面板、挂起提示与 Worker 活动追踪。",
       "source": "seed"
     },
-    "134947f71bab9853": {
+    "2235283a8e432f21": {
       "id": "cap-web-rsi-view",
       "title_zh": "RSI 自主演进进度、指标曲线与门禁裁决",
       "summary_zh": "RSI 任务看板、目标指标趋势图、门禁日志、裁决徽章、阶段横幅与实时终端画面。",
       "source": "seed"
     },
-    "49c80e4537a6b7a2": {
+    "0b9878ca0c6421fa": {
       "id": "cap-web-session-trace-views",
       "title_zh": "会话事件时间线、终端窗格与执行链路分析",
       "summary_zh": "会话全量事件流、终端尾屏展示、执行事实面板、时间轴缩放筛选与 Trace Span 调用详情检查器。",
@@ -271,7 +271,7 @@
       "summary_zh": "基于能力注册表拓扑与实时状态推导的交互式思维导图、关系边高亮与主心骨依赖视图。",
       "source": "seed"
     },
-    "7412a9bbc17a96a2": {
+    "4706af74ad6c9afe": {
       "id": "t559u-slice-b-coverage",
       "title_zh": "Slice B：纯 Rust 文件覆盖核心与治理界面",
       "summary_zh": "可复用纯 Rust 文件覆盖率与一致性核心（spawn-core）、CLI/HTTP 适配器、完整仓库审计及 #/coverage 界面。",

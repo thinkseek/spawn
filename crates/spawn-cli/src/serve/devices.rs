@@ -214,6 +214,9 @@ const REDACTED: &str = "[REDACTED]";
 /// One android_gui v1 action, as the phone's codec takes it: a flat JSON
 /// object, `action` and exactly the keys that action has.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// `GlobalAction` is the android_gui v1 action kind (`global_action`); the
+// name mirrors the wire vocabulary and [`ActionKind::GlobalAction`].
+#[allow(clippy::enum_variant_names)]
 pub(super) enum Action {
     ScreenObserve,
     ClickNode {
@@ -1278,7 +1281,7 @@ impl Relay {
                 ),
             })
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        rows.sort_by_key(|row| std::cmp::Reverse(row.0));
         let rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
         json!({ "devices": rows })
     }

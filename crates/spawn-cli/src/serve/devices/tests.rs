@@ -447,7 +447,7 @@ fn polls_are_bounded_in_wait_batch_and_number_waiting() {
     // The wait is clamped to the relay's longest.
     let began = Instant::now();
     let empty = relay
-        .poll(DEV, PROFILE, 1, Duration::from_secs(60), NOW)
+        .poll(DEV, PROFILE, 1, Duration::from_mins(1), NOW)
         .expect("polled");
     assert_eq!(empty, json!({ "commands": [] }));
     assert!(
@@ -812,7 +812,7 @@ fn bodies_are_parsed_strictly() {
     assert_eq!(parse_poll(&Map::new()), Ok((1, Duration::ZERO)));
     assert_eq!(
         parse_poll(&object(&json!({ "max": 3, "wait_ms": 15_000 }))),
-        Ok((3, Duration::from_millis(15_000)))
+        Ok((3, Duration::from_secs(15)))
     );
     assert!(parse_poll(&object(&json!({ "max": 0 }))).is_err());
     assert!(parse_poll(&object(&json!({ "wait_ms": -1 }))).is_err());
@@ -910,6 +910,9 @@ mod http {
     const ADMIN: &str = "Bearer relay-admin-secret";
 
     /// A server with an admin token, over an in-memory device store.
+    // The `serving` field is the thread running this `Serving` harness; the
+    // name says what the handle is for.
+    #[allow(clippy::struct_field_names)]
     struct Serving {
         server: Arc<BoundServer>,
         port: u16,
