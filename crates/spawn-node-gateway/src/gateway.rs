@@ -717,6 +717,7 @@ impl Gateway {
         if !self.serves(&push.cell_id) {
             return Err(BAD);
         }
+        spawn_node_proto::agent::usage_of(&push).map_err(|_| BAD)?;
         self.verify_cached(checked)?;
         let payload = push.sanitized_ledger_payload();
         let envelope = &checked.envelope;
@@ -874,6 +875,7 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         "gate" | "gate_shadow" => JobKind::Gate,
         "build" => JobKind::Build,
         "de_batch" => JobKind::DeBatch,
+        "agent" => JobKind::Agent,
         other => return Err(format!("{}: kind {other}", ledger.job_id)),
     };
     let mut artifact_urls = job.artifact_urls;
@@ -903,6 +905,13 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
     let bytes = grant.to_bytes();
     if bytes.len() > Limit::Grant.bytes() {
         return Err(format!("{}: {} bytes", grant.job_id, bytes.len()));
+    }
+    if kind == JobKind::Agent {
+        let round_trip = spawn_node_proto::agent::read_grant(&bytes)
+            .map_err(|error| format!("{}: {error}", grant.job_id))?;
+        if round_trip != grant {
+            return Err(format!("{}: agent grant read back mismatch", grant.job_id));
+        }
     }
     Ok(bytes)
 }
@@ -1096,5 +1105,38 @@ mod tests {
         let mut odd = lease(None);
         odd["kind"] = "mystery".into();
         assert!(build_grant(&odd, &node, 9).is_err());
+    }
+
+    #[test]
+    fn agent_lease_builds_valid_wire_grant_and_refuses_bad_env() {
+        let node = "0".repeat(64);
+        let lease = json!({
+            "job_id": "agent-0123456789ab-k3x9q2ma",
+            "lease_epoch": 1,
+            "kind": "agent",
+            "cost": {"agent_claude": 1},
+            "attempt": 1,
+            "spec": {
+                "timeout_s": 3600,
+                "inputs": {
+                    "engine": "claude",
+                    "terminal": "t7",
+                    "working_dir": "spawn",
+                    "prompt_mode": "oneshot",
+                    "initial_prompt": "Fix the failing test",
+                    "model": "claude-opus-5-5",
+                    "turn_timeout_s": 900
+                },
+                "env": {"LANG": "C.UTF-8", "SPAWN_TASK_ID": "42"}
+            }
+        });
+        let bytes = build_grant(&lease, &node, 9).expect("valid agent grant");
+        let parsed = spawn_node_proto::agent::read_grant(&bytes).expect("read_grant");
+        assert_eq!(parsed.kind, JobKind::Agent);
+        assert_eq!(parsed.job_id, "agent-0123456789ab-k3x9q2ma");
+
+        let mut bad_env = lease;
+        bad_env["spec"]["env"] = json!({"ANTHROPIC_API_KEY": "sk-ant-secret"});
+        assert!(build_grant(&bad_env, &node, 9).is_err());
     }
 }

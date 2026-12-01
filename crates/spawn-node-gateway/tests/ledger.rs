@@ -447,6 +447,206 @@ fn agent_events_ingest_over_gateway_isolates_prefix_redacts_and_deduplicates() {
     }
 }
 
+fn agent_node_spec(name: &str) -> serde_json::Value {
+    use spawn_node_proto::agent::{HERDR_VERSION, SANDBOX_LABEL, SANDBOX_POOL};
+    json!({
+        "v": 1,
+        "name": name,
+        "cell_id": "c0",
+        "labels": ["linux", "x86_64", SANDBOX_LABEL],
+        "resources_total": {"cores": 192, "mem_mb": 2_063_000, "disk_mb": 3_460_000},
+        "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2},
+        "tmpfs_budget_mb": 262_144,
+        "holds": {},
+        "versions": {HERDR_VERSION: "0.4.1"}
+    })
+}
+
+fn enroll_agent_node(
+    owner: &PostgresStore,
+    harness: &Harness,
+    name: &str,
+    spec: &serde_json::Value,
+) -> String {
+    let token_sha: [u8; 32] = spawn_node_proto::codec::sha256(token().as_str().as_bytes());
+    owner
+        .node_enroll_token(name, None, &token_sha, 600_000)
+        .expect("token");
+    let spec_bytes = serde_json::to_vec(spec).unwrap();
+    let spec_sha = spawn_node_proto::codec::sha256_hex(&spec_bytes);
+    let mut enroll_bytes = format!(
+        "{{\"v\":1,\"token\":\"{}\",\"pubkey\":\"{}\",\"spec\":",
+        token().as_str(),
+        v("node_pubkey_b64u")
+    )
+    .into_bytes();
+    enroll_bytes.extend_from_slice(&spec_bytes);
+    enroll_bytes.push(b'}');
+    let enr = harness.post(&signer(), "/node/v1/enroll", 0, &enroll_bytes);
+    assert_eq!(enr.status, 200, "{}", enr.json());
+    spec_sha
+}
+
+fn assert_agent_usage_and_cost(
+    schema: &TestSchema,
+    owner: &PostgresStore,
+    harness: &Harness,
+    node: &NodeSigner,
+    job_id: &str,
+) {
+    use spawn_core::event::{EventKind, GlobalPosition};
+    use spawn_core::port::EventLog;
+
+    let now = now_ms();
+    let push_payload = serde_json::to_vec(&json!({
+        "v": 1, "cell_id": "c0", "terminal": "t7", "fidelity": "session_enriched", "latest_key": "k-usage-1",
+        "events": [{
+            "source_event_id": "n252:t7:k-usage-1",
+            "kind": {"name": "agent.observed", "detail": {
+                "terminal_address": "t7", "engine": "claude", "native_session_id": "nat-demo",
+                "fidelity": "session_enriched", "origins": ["native_session"],
+                "event_kind": "model_usage", "observed_at_ms": now,
+                "metadata": {"message_id": "msg_gw_demo_01", "model": "claude-opus-5-5",
+                             "input_tokens": 2000, "output_tokens": 500,
+                             "cache_write_tokens": 1000, "cache_read_tokens": 40000}
+            }}
+        }]
+    }))
+    .unwrap();
+    let push_reply = harness.post(node, "/node/v1/agent-events", 2, &push_payload);
+    assert_eq!(push_reply.status, 200, "{}", push_reply.json());
+    let ans: NodeAgentEventsAnswer = serde_json::from_slice(&push_reply.body).unwrap();
+    assert_eq!((ans.inserted, ans.deduplicated), (1, 0));
+
+    let bad_push = serde_json::to_vec(&json!({
+        "v": 1, "cell_id": "c0", "terminal": "t7",
+        "events": [{
+            "source_event_id": "n252:t7:bad-usage",
+            "kind": {"name": "agent.observed", "detail": {
+                "terminal_address": "t7", "fidelity": "session_enriched",
+                "origins": ["native_session"], "event_kind": "model_usage", "observed_at_ms": now,
+                "metadata": {"message_id": "", "model": "claude-opus-5-5",
+                             "input_tokens": 10, "output_tokens": 10,
+                             "cache_write_tokens": 0, "cache_read_tokens": 0}
+            }}
+        }]
+    }))
+    .unwrap();
+    harness
+        .post(node, "/node/v1/agent-events", 3, &bad_push)
+        .assert_refused(Refusal::BadRequest, 3);
+
+    let events = owner.read_global(GlobalPosition::default(), 50).unwrap();
+    let expected_exec = format!("exec_{}_e1", job_id.replace('.', "_"));
+    let usage = events
+        .iter()
+        .find(|e| matches!(e.event.kind, EventKind::ModelUsage { .. }))
+        .expect("derived model.usage event");
+    assert_eq!(
+        usage
+            .event
+            .execution_id
+            .as_ref()
+            .map(spawn_core::id::ExecutionId::as_str),
+        Some(expected_exec.as_str())
+    );
+    let obs = events
+        .iter()
+        .find(|e| matches!(e.event.kind, EventKind::AgentObserved { .. }))
+        .expect("agent.observed event");
+    assert_eq!(
+        obs.event
+            .execution_id
+            .as_ref()
+            .map(spawn_core::id::ExecutionId::as_str),
+        Some(expected_exec.as_str())
+    );
+
+    let mut admin = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .unwrap();
+    let folded: i32 = admin
+        .query_one(
+            "select spawn_cost_record($1)",
+            &[&json!({"claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_write": 5.0, "cache_read": 0.2}})],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(folded, 1);
+    let usd: f64 = admin
+        .query_one(
+            "select coalesce(sum(usd)::float8, 0.0) from spawn_cost_messages where execution_id = $1",
+            &[&expected_exec],
+        )
+        .unwrap()
+        .get(0);
+    assert!(usd > 0.0, "expected positive cost, got {usd}");
+}
+
+#[test]
+fn gateway_dispatches_agent_grant_and_attaches_execution_id_and_model_usage() {
+    use spawn_node_proto::agent::read_grant;
+
+    let (schema, owner, harness) = setup("gw_agent_usage");
+    let spec_sha = enroll_agent_node(&owner, &harness, "n252", &agent_node_spec("n252"));
+
+    let job_id = "agent-0123456789ab-demo0001";
+    let mut spec = RemoteJobSpec {
+        job_id: job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: None,
+        spec: json!({
+            "timeout_s": 3600,
+            "attendance": "unattended",
+            "inputs": {
+                "engine": "claude",
+                "terminal": "t7",
+                "working_dir": "spawn",
+                "prompt_mode": "oneshot",
+                "initial_prompt": "Fix the bug",
+                "model": "claude-opus-5-5",
+                "turn_timeout_s": 900
+            },
+            "env": {"LANG": "C.UTF-8"}
+        }),
+        requires: BTreeMap::new(),
+        cost: BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: None,
+        max_attempts: None,
+        queue_wait_ms: None,
+    };
+    spec.spec["inputs"]["terminal"] = json!("t7");
+    owner.remote_job_enqueue(&spec).expect("enqueue agent job");
+
+    let node = signer();
+    let beat_payload = serde_json::to_vec(&json!({
+        "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": spec_sha,
+        "capacities": {"gate_sandbox": {"free": 4, "total": 4}, "agent_claude": {"free": 2, "total": 2}},
+        "tmpfs_budget_mb": {"free": 65536, "total": 262_144},
+        "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+    }))
+    .unwrap();
+    let beaten = harness.post(&node, "/node/v1/heartbeat", 1, &beat_payload);
+    assert_eq!(beaten.status, 200, "{}", beaten.json());
+    let ack = Ack::parse(&beaten.body).unwrap();
+    assert_eq!(ack.grants.len(), 1);
+    let (raw, grant) = ack.grants[0]
+        .open(&primary_key().public_key(), &node_id(), now_ms())
+        .expect("a grant signed by the primary, for this node, not expired");
+    assert_eq!(
+        (grant.kind, grant.job_id.as_str()),
+        (JobKind::Agent, job_id)
+    );
+    assert_eq!(read_grant(&raw).expect("read_grant"), grant);
+
+    assert_agent_usage_and_cost(&schema, &owner, &harness, &node, job_id);
+}
+
 /// A beat under the node's id signed by another key.
 fn forged_beat(harness: &Harness, seq: u64) -> Reply {
     let beat = v("beat_body");

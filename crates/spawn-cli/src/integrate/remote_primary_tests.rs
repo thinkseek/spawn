@@ -1925,7 +1925,25 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
     assert_eq!(gated.len(), 1, "{gated:?}");
     assert_eq!(gated[0]["verdict"], "incompatible", "{gated:?}");
 
-    let required = world("m3b_head_required", remote::Fallback::RemoteRequired);
+    let required = {
+        let world = World::build(
+            "m3b_head_required",
+            &noting_gate("accepted"),
+            |i, settings, work| {
+                i.with_remote_primary(
+                    PrimarySettings {
+                        fallback: remote::Fallback::RemoteRequired,
+                        believe_reject: true,
+                        queue_wait: Duration::from_millis(250),
+                        ..settings
+                    },
+                    work,
+                )
+            },
+        );
+        world.advance_main();
+        world
+    };
     let node = accepting(required.node("n1"), required.results.clone(), "rejected");
     required.pass();
     node.join().expect("the node");
@@ -3424,4 +3442,213 @@ fn a_stop_during_a_cache_head_rebuilds_nothing() {
     assert_eq!(script.finish().len(), 1, "the HEAD alone");
     let staged = staged_files(&staging.join(".tmp"));
     assert!(staged.is_empty(), "nothing built: {staged:?}");
+}
+
+#[test]
+fn node_required_queues_head_rejudging_for_a_remote_node_when_one_beats() {
+    let world = {
+        let world = World::build(
+            "m3b_head_remote_ok",
+            &noting_gate("accepted"),
+            |i, settings, work| {
+                i.with_remote_primary(
+                    PrimarySettings {
+                        fallback: remote::Fallback::RemoteRequired,
+                        believe_reject: true,
+                        queue_wait: Duration::from_secs(10),
+                        ..settings
+                    },
+                    work,
+                )
+            },
+        );
+        world.advance_main();
+        world
+    };
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let handle = std::thread::spawn(move || {
+        // First job: merged candidate rejected remotely -> triggers head re-judging.
+        let merge_grant = node.lease(Duration::from_mins(1)).expect("merge grant");
+        let reject = verdict_for("rejected", &merge_grant);
+        node.finish(
+            &results,
+            &merge_grant,
+            Some(0),
+            Some(&reject),
+            "| merge\n",
+            |_| {},
+        );
+        // Second job: head alone accepted remotely -> incompatible, zero local runs.
+        let head_grant = node.lease(Duration::from_mins(1)).expect("head grant");
+        let accept = verdict_for("accepted", &head_grant);
+        node.finish(
+            &results,
+            &head_grant,
+            Some(0),
+            Some(&accept),
+            "| head\n",
+            |_| {},
+        );
+    });
+    world.pass();
+    handle.join().expect("node handles both");
+    assert_eq!(
+        world.local_runs(),
+        0,
+        "neither merge nor head ran on control plane"
+    );
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "incompatible", "{gated:?}");
+}
+
+#[test]
+fn node_required_closes_local_warm_unknown_mode_and_base_check() {
+    let scratch = Scratch::new("required-closures");
+    // Unknown SPAWN_GATE_REMOTE refuses locally instead of falling back to Here.
+    let unknown = Integrator::new(
+        scratch.0.join("host-unk"),
+        scratch.0.join("gate.sh"),
+        Vec::new(),
+        room_to_spare(),
+        super::DEFAULT_GATES,
+    )
+    .with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "bogus-mode")]));
+    assert!(matches!(unknown.judge.remote, remote::Route::Refused(_)));
+
+    // Warm base check is suppressed when node-required is active, regardless of call order.
+    let warm_dir = scratch.0.join("warm");
+    let settings = settings(&scratch.0, false, Duration::from_secs(1));
+    let req_then_warm = Integrator::new(
+        scratch.0.join("host-rw"),
+        scratch.0.join("gate.sh"),
+        Vec::new(),
+        room_to_spare(),
+        super::DEFAULT_GATES,
+    )
+    .with_remote_primary(
+        PrimarySettings {
+            fallback: remote::Fallback::RemoteRequired,
+            ..settings.clone()
+        },
+        scratch.0.join("host-rw/.remote-node"),
+    )
+    .with_warm(warm_dir.clone());
+    assert!(req_then_warm.warms.borrow().is_none());
+
+    let warm_then_req = Integrator::new(
+        scratch.0.join("host-wr"),
+        scratch.0.join("gate.sh"),
+        Vec::new(),
+        room_to_spare(),
+        super::DEFAULT_GATES,
+    )
+    .with_warm(warm_dir)
+    .with_remote_primary(
+        PrimarySettings {
+            fallback: remote::Fallback::RemoteRequired,
+            ..settings
+        },
+        scratch.0.join("host-wr/.remote-node"),
+    );
+    assert!(warm_then_req.warms.borrow().is_none());
+}
+
+#[test]
+fn node_required_refuses_red_main_and_owner_landing() {
+    // Red-main SPAWN_GATE_BASE_CHECK refuses locally under node-required instead of running local gate.
+    let mut red_world = World::build(
+        "required_red_main",
+        &noting_gate("accepted"),
+        |i, settings, work| {
+            i.with_remote_primary(
+                PrimarySettings {
+                    fallback: remote::Fallback::RemoteRequired,
+                    ..settings
+                },
+                work,
+            )
+        },
+    );
+    let main = crate::sources::test_git(&[
+        "--git-dir",
+        &red_world.source,
+        "rev-parse",
+        "refs/heads/main",
+    ])
+    .expect("main")
+    .trim()
+    .to_string();
+    red_world
+        .ledger
+        .store
+        .integrator_record(&json!({
+            "type": "source.main_red",
+            "source": red_world.source,
+            "main": main,
+            "scenario": "check-tests.sh",
+            "runs": "1, 1",
+            "failures": [{"test": "api::tests::adds", "message": "m", "class": "work"}],
+            "task": red_world.task,
+            "mission": red_world.mission,
+        }))
+        .expect("record main red");
+    red_world.integrator.red_probe_ms = 1;
+    std::thread::sleep(Duration::from_millis(5));
+    red_world.pass();
+    assert_eq!(
+        red_world.local_runs(),
+        0,
+        "red-main base check must not run locally"
+    );
+    let gated = red_world.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "aborted", "{gated:?}");
+    assert!(
+        gated[0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("remote_required"),
+        "{gated:?}"
+    );
+
+    // Owner landing gate refuses locally under node-required instead of running local crate::gate::judge.
+    let missions = super::parse_gated_missions(
+        red_world
+            .ledger
+            .store
+            .gated_missions()
+            .expect("gated missions"),
+    )
+    .expect("parse missions");
+    let owner_mission = missions
+        .into_iter()
+        .find(|m| m.id == red_world.mission)
+        .expect("owner mission");
+    let owner_req = super::owner::Request {
+        id: 99,
+        source: red_world.source.clone(),
+        commit: main.clone(),
+        gated: true,
+        urgent: false,
+        reason: Some("owner fix".into()),
+    };
+    let owner_outcome = red_world.integrator.judge.judge_owner_candidate(
+        &red_world.ledger.store,
+        Path::new(&red_world.source),
+        &owner_mission,
+        &owner_req,
+        None,
+        &main,
+        &main,
+        &red_world.dir.0.join("owner-work"),
+    );
+    assert_eq!(red_world.local_runs(), 0, "owner gate must not run locally");
+    match owner_outcome {
+        Ok(super::owner::Judged::NoVerdict(why)) => {
+            assert!(why.contains("remote_required"), "{why}");
+        }
+        other => panic!("expected remote_required NoVerdict, got {other:?}"),
+    }
 }

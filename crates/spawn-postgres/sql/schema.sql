@@ -9146,7 +9146,7 @@ create table if not exists spawn_node_state (
 create table if not exists spawn_remote_jobs (
     job_id            text primary key check (job_id ~ '^[a-z0-9][a-z0-9._-]{7,63}$'),
     cell_id           text not null default 'c0' check (cell_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'),
-    kind              text not null check (kind in ('gate', 'gate_shadow', 'build', 'de_batch')),
+    kind              text not null check (kind in ('gate', 'gate_shadow', 'build', 'de_batch', 'agent')),
     state             text not null default 'queued'
                       check (state in ('queued', 'leased', 'result_pending', 'completed',
                                        'fallback_local', 'dead_letter', 'cancelled')),
@@ -9188,6 +9188,20 @@ create index if not exists spawn_remote_jobs_held
     on spawn_remote_jobs (node_id) where state in ('leased', 'result_pending');
 create index if not exists spawn_remote_jobs_judging
     on spawn_remote_jobs (judging_id) where judging_id is not null;
+
+-- AR-5C: upgrade older 4-kind spawn_remote_jobs constraints to admit 'agent', idempotently.
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conrelid = 'spawn_remote_jobs'::regclass
+                      and conname = 'spawn_remote_jobs_kind_check'
+                      and pg_get_constraintdef(oid) like '%''agent''%') then
+        alter table spawn_remote_jobs drop constraint if exists spawn_remote_jobs_kind_check;
+        alter table spawn_remote_jobs add constraint spawn_remote_jobs_kind_check
+            check (kind in ('gate', 'gate_shadow', 'build', 'de_batch', 'agent'));
+    end if;
+end
+$$;
 
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
@@ -9381,6 +9395,7 @@ declare
     v_need_spec boolean;
     v_avail jsonb;
     v_job spawn_remote_jobs;
+    v_engine text;
     v_fits boolean;
     v_grants jsonb := '[]'::jsonb;
     v_granted integer := 0;
@@ -9521,6 +9536,19 @@ begin
              limit 16
         loop
             exit when v_granted >= c_max_grants;
+            if v_job.kind = 'agent' then
+                -- AR-5B section 1: agent capability & sandbox isolation gate.
+                v_engine := coalesce(v_job.spec -> 'inputs' ->> 'engine', '');
+                continue when coalesce(nullif(v_n.spec -> 'versions' ->> 'spawn-hc', ''), '') = '';
+                continue when v_engine not in ('claude', 'codex', 'agy', 'opencode');
+                continue when coalesce(v_n.spec -> 'capacities_total' ->> ('agent_' || v_engine), '') !~ '^[0-9]+$';
+                continue when (v_n.spec -> 'capacities_total' ->> ('agent_' || v_engine))::bigint <= 0;
+                if coalesce(nullif(v_job.spec ->> 'attendance', ''), 'unattended') <> 'attended' then
+                    continue when coalesce(v_n.spec -> 'capacities_total' ->> 'gate_sandbox', '') !~ '^[0-9]+$';
+                    continue when (v_n.spec -> 'capacities_total' ->> 'gate_sandbox')::bigint <= 0;
+                    continue when not (coalesce(v_n.spec -> 'labels', '[]'::jsonb) @> '["sandbox:namespace"]'::jsonb);
+                end if;
+            end if;
             if not (v_job.requires <@ coalesce(v_n.spec -> 'holds', '{}'::jsonb)) then
                 -- need_registry_sync and its kin: never leased until held.
                 if v_need_sync = '{}'::jsonb then v_need_sync := v_job.requires; end if;
@@ -9706,12 +9734,18 @@ declare
     v_hash16 text;
     v_agent text;
     v_session text;
+    v_execution text := null;
+    v_job record;
     v_events jsonb;
     v_ev jsonb;
     v_key text;
     v_kind jsonb;
     v_detail jsonb;
+    v_meta jsonb;
+    v_at_ms_raw jsonb;
     v_ev_kind jsonb;
+    v_usage_kind jsonb;
+    v_usage_ev_id bigint;
     v_received integer;
     v_inserted_count integer := 0;
     v_dedup_count integer := 0;
@@ -9786,6 +9820,34 @@ begin
             return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                       'server_time_ms', v_now);
         end if;
+        v_detail := v_kind -> 'detail';
+        if coalesce(v_detail ->> 'event_kind', '') = 'model_usage' then
+            v_meta := v_detail -> 'metadata';
+            v_at_ms_raw := v_detail -> 'observed_at_ms';
+            if v_meta is null or jsonb_typeof(v_meta) is distinct from 'object'
+               or v_at_ms_raw is null or jsonb_typeof(v_at_ms_raw) is distinct from 'number'
+               or v_at_ms_raw::text !~ '^-?[0-9]+$'
+               or not (v_meta ?& array['message_id', 'model', 'input_tokens', 'output_tokens',
+                                        'cache_write_tokens', 'cache_read_tokens'])
+               or exists (select 1 from jsonb_object_keys(v_meta) k
+                           where k not in ('message_id', 'model', 'input_tokens', 'output_tokens',
+                                           'cache_write_tokens', 'cache_read_tokens'))
+               or jsonb_typeof(v_meta -> 'message_id') is distinct from 'string'
+               or coalesce(v_meta ->> 'message_id', '') = ''
+               or jsonb_typeof(v_meta -> 'model') is distinct from 'string'
+               or coalesce(v_meta ->> 'model', '') = ''
+               or jsonb_typeof(v_meta -> 'input_tokens') is distinct from 'number'
+               or (v_meta -> 'input_tokens')::text !~ '^[0-9]+$'
+               or jsonb_typeof(v_meta -> 'output_tokens') is distinct from 'number'
+               or (v_meta -> 'output_tokens')::text !~ '^[0-9]+$'
+               or jsonb_typeof(v_meta -> 'cache_write_tokens') is distinct from 'number'
+               or (v_meta -> 'cache_write_tokens')::text !~ '^[0-9]+$'
+               or jsonb_typeof(v_meta -> 'cache_read_tokens') is distinct from 'number'
+               or (v_meta -> 'cache_read_tokens')::text !~ '^[0-9]+$' then
+                return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                          'server_time_ms', v_now);
+            end if;
+        end if;
     end loop;
 
     v_slug := coalesce(
@@ -9795,6 +9857,26 @@ begin
     v_hash16 := left(encode(sha256(convert_to(v_address, 'UTF8')), 'hex'), 16);
     v_agent := 'agent_term_' || v_slug || '_' || v_hash16;
     v_session := 'session_term_' || v_slug || '_' || v_hash16;
+
+    -- Attach remote agent runs' events to the active leased job's execution id
+    -- so `model.usage` events fold cleanly through `spawn_cost_record`.
+    select j.job_id, j.lease_epoch, j.spec
+      into v_job
+      from spawn_remote_jobs j
+     where j.node_id = p_node_id
+       and j.kind = 'agent'
+       and j.state in ('leased', 'result_pending')
+       and coalesce(nullif(j.spec -> 'inputs' ->> 'terminal', ''), j.job_id) = p_terminal
+     order by j.leased_at_ms desc nulls last, j.lease_epoch desc
+     limit 1;
+    if found then
+        v_execution := 'exec_' || replace(v_job.job_id, '.', '_') || '_e' || v_job.lease_epoch::text;
+        if coalesce(nullif(v_job.spec ->> 'agent_id', ''), '') <> ''
+           and coalesce(nullif(v_job.spec ->> 'session_id', ''), '') <> '' then
+            v_agent := v_job.spec ->> 'agent_id';
+            v_session := v_job.spec ->> 'session_id';
+        end if;
+    end if;
 
     perform pg_advisory_xact_lock(1399957401, hashtext(v_session));
 
@@ -9808,7 +9890,7 @@ begin
           from spawn_append_trusted(
               v_agent,
               v_session,
-              null,
+              v_execution,
               'observer',
               v_ev ->> 'source_event_id',
               v_ev_kind
@@ -9821,6 +9903,36 @@ begin
         if v_latest_id is null or v_ev_id > v_latest_id then
             v_latest_id := v_ev_id;
         end if;
+
+        if v_execution is not null
+           and coalesce(v_ev -> 'kind' -> 'detail' ->> 'event_kind', '') = 'model_usage' then
+            v_meta := v_ev -> 'kind' -> 'detail' -> 'metadata';
+            v_usage_kind := jsonb_build_object(
+                'name', 'model.usage',
+                'detail', jsonb_build_object(
+                    'message_id', v_meta ->> 'message_id',
+                    'model', v_meta ->> 'model',
+                    'at_ms', (v_ev -> 'kind' -> 'detail' ->> 'observed_at_ms')::bigint,
+                    'input_tokens', (v_meta ->> 'input_tokens')::bigint,
+                    'output_tokens', (v_meta ->> 'output_tokens')::bigint,
+                    'cache_write_tokens', (v_meta ->> 'cache_write_tokens')::bigint,
+                    'cache_read_tokens', (v_meta ->> 'cache_read_tokens')::bigint
+                )
+            );
+            select a.out_id
+              into v_usage_ev_id
+              from spawn_append_trusted(
+                  v_agent,
+                  v_session,
+                  v_execution,
+                  'observer',
+                  (v_ev ->> 'source_event_id') || ':model.usage',
+                  v_usage_kind
+              ) a;
+            if v_latest_id is null or v_usage_ev_id > v_latest_id then
+                v_latest_id := v_usage_ev_id;
+            end if;
+        end if;
     end loop;
 
     return jsonb_build_object(
@@ -9830,6 +9942,7 @@ begin
         'terminal_address', v_address,
         'agent_id', v_agent,
         'session_id', v_session,
+        'execution_id', v_execution,
         'received', v_received,
         'inserted', v_inserted_count,
         'deduplicated', v_dedup_count,

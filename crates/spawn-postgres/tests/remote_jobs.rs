@@ -1148,6 +1148,35 @@ fn a_second_migration_changes_nothing() {
     );
 }
 
+#[test]
+fn migration_upgrades_legacy_four_kind_constraint_to_admit_agent() {
+    let (store, schema) = store("rj_upgrade_agent_kind");
+    let mut client = admin(&schema);
+    client
+        .batch_execute(
+            "alter table spawn_remote_jobs drop constraint spawn_remote_jobs_kind_check;
+             alter table spawn_remote_jobs add constraint spawn_remote_jobs_kind_check
+                 check (kind in ('gate', 'gate_shadow', 'build', 'de_batch'));",
+        )
+        .expect("downgrade constraint");
+    let mut agent_job = job("agent-0123456789ab-upgr0001", &[], &[("agent_claude", 1)]);
+    agent_job.kind = spawn_postgres::RemoteJobKind::Agent;
+    assert!(
+        store.remote_job_enqueue(&agent_job).is_err(),
+        "legacy 4-kind constraint must reject agent jobs before migration"
+    );
+    store
+        .migrate()
+        .expect("idempotent re-migrate upgrades constraint");
+    store
+        .remote_job_enqueue(&agent_job)
+        .expect("migrated 5-kind constraint admits agent jobs");
+    let before = catalog(&mut client);
+    store.migrate().expect("second migrate after upgrade");
+    let after = catalog(&mut client);
+    assert_eq!(before, after, "second migration must be a no-op");
+}
+
 /// The schema as it was before PR S1: this file without its S1 block. (The
 /// `spawn_node_record` name check stays: plpgsql reads the table only when
 /// a join runs, and this test records none.)
