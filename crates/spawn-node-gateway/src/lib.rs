@@ -12,6 +12,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+/// The loopback admin bridge: artifacts written and results read back by
+/// an integrator on another host.
+pub mod admin;
 /// Content-addressed artifact verification and disk streaming.
 pub mod artifacts;
 /// In-memory node public-key cache with TTL and capacity eviction.

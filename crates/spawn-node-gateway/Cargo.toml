@@ -35,6 +35,9 @@ spawn-host.workspace = true
 signal-hook.workspace = true
 # The port from `spawn-node-gateway.socket`, so a restart refuses no node.
 listenfd.workspace = true
+# The admin bridge opens its token, artifacts and results without following
+# a symlink (`O_NOFOLLOW`, `openat`), with no unsafe code.
+rustix.workspace = true
 
 [dev-dependencies]
 postgres.workspace = true

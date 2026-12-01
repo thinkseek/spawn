@@ -57,6 +57,15 @@ const MIN_BACKLOG: usize = 1024;
 /// How long the accept loop waits for a connection before it looks at its
 /// stop flag again: a drain is seen within this.
 const ACCEPT_LOOK: Duration = Duration::from_millis(250);
+/// How long one wait of a read lasts before its deadlines (and a drain's
+/// cut-off) are looked at again.
+const READ_LOOK: Duration = Duration::from_millis(250);
+/// At most this much of a drain's grace an admin listener keeps back from
+/// reading ([`spawn_cutting_early`]): a body still streaming is cut off
+/// this long before the deadline, so its handler cleans up (a scratch file
+/// removed) and answers before the process exits. A server from [`spawn`]
+/// keeps none: it reads for the whole grace.
+pub const DRAIN_HEADROOM: Duration = Duration::from_secs(1);
 /// How long one wait for a kept-alive connection's next request lasts
 /// before the stop flag is looked at again: a drain closes an idle
 /// connection within this.
@@ -104,11 +113,13 @@ impl Timeouts {
 }
 
 /// The socket's read side under a deadline: each read waits at most until
-/// the deadline (and at most [`READ_TIMEOUT`]); past it, reads fail with
+/// the deadline, at most [`READ_TIMEOUT`] without a byte, and never past a
+/// drain's cut-off ([`Stop::cut`]); past any of them, reads fail with
 /// `TimedOut`.
 pub struct TimedStream {
     stream: TcpStream,
     deadline: Cell<Option<Instant>>,
+    stop: Arc<Stop>,
 }
 
 impl TimedStream {
@@ -119,18 +130,30 @@ impl TimedStream {
 
 impl Read for TimedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let wait = match self.deadline.get() {
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
-                }
-                left.min(READ_TIMEOUT)
+        let stalled = Instant::now() + READ_TIMEOUT;
+        loop {
+            let mut until = stalled;
+            if let Some(deadline) = self.deadline.get() {
+                until = until.min(deadline);
             }
-            None => READ_TIMEOUT,
-        };
-        self.stream.set_read_timeout(Some(wait))?;
-        self.stream.read(buf)
+            if let Some(cut) = self.stop.cut() {
+                until = until.min(cut);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+            }
+            // Short looks, so a drain asked meanwhile is seen.
+            self.stream.set_read_timeout(Some(left.min(READ_LOOK)))?;
+            match self.stream.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                other => return other,
+            }
+        }
     }
 }
 
@@ -261,6 +284,7 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Content Too Large",
         416 => "Range Not Satisfiable",
@@ -286,13 +310,40 @@ pub trait Handler: Send {
 struct Stop {
     asked: AtomicBool,
     until: OnceLock<Instant>,
+    cut: OnceLock<Instant>,
+    /// How much of a drain's grace is kept back from reading (zero: reads
+    /// go on until its deadline).
+    headroom: Duration,
 }
 
 impl Stop {
-    /// Ask the drain, the connections taken served until `until`.
+    /// A stop whose drains keep `headroom` back from reading.
+    fn cutting_early(headroom: Duration) -> Self {
+        Self {
+            headroom,
+            ..Self::default()
+        }
+    }
+
+    /// Ask the drain, the connections taken served until `until`; reads
+    /// stop a little before it (the stop's headroom, at most a quarter of
+    /// the grace), or at it when the headroom is zero.
     fn ask(&self, until: Instant) {
+        let headroom = self
+            .headroom
+            .min(until.saturating_duration_since(Instant::now()) / 4);
         let _ = self.until.set(until);
+        let _ = self.cut.set(until.checked_sub(headroom).unwrap_or(until));
         self.asked.store(true, Ordering::Release);
+    }
+
+    /// When reads stop during a drain (none before one).
+    fn cut(&self) -> Option<Instant> {
+        if self.asked() {
+            self.cut.get().copied()
+        } else {
+            None
+        }
     }
 
     fn asked(&self) -> bool {
@@ -364,9 +415,27 @@ where
     H: Handler + 'static,
     F: Fn() -> H,
 {
+    spawn_cutting_early(listener, workers, timeouts, Duration::ZERO, make)
+}
+
+/// [`spawn`], its drains keeping `headroom` (at most a quarter of the
+/// grace) back from reading: a body still streaming then is cut off, so
+/// its handler answers before the grace ends. Only the admin bridge's
+/// listener does ([`DRAIN_HEADROOM`]); the nodes' reads for the whole grace.
+pub fn spawn_cutting_early<H, F>(
+    listener: TcpListener,
+    workers: usize,
+    timeouts: Timeouts,
+    headroom: Duration,
+    make: F,
+) -> io::Result<Server>
+where
+    H: Handler + 'static,
+    F: Fn() -> H,
+{
     let workers = workers.max(1);
     let capacity = workers.saturating_mul(BACKLOG_PER_WORKER).max(MIN_BACKLOG);
-    spawn_with_backlog(listener, workers, capacity, timeouts, make)
+    spawn_with_backlog(listener, workers, capacity, timeouts, headroom, make)
 }
 
 fn spawn_with_backlog<H, F>(
@@ -374,6 +443,7 @@ fn spawn_with_backlog<H, F>(
     workers: usize,
     capacity: usize,
     timeouts: Timeouts,
+    headroom: Duration,
     make: F,
 ) -> io::Result<Server>
 where
@@ -384,7 +454,7 @@ where
     // The accept loop waits at most ACCEPT_LOOK at a time, then looks at
     // its stop flag; an accept never blocks it.
     listener.set_nonblocking(true)?;
-    let stop = Arc::new(Stop::default());
+    let stop = Arc::new(Stop::cutting_early(headroom));
     let (sender, receiver) = sync_channel::<TcpStream>(capacity);
     let receiver = Arc::new(Mutex::new(receiver));
     let mut threads = Vec::with_capacity(workers);
@@ -472,7 +542,7 @@ fn worker<H: Handler>(
     receiver: &Mutex<Receiver<TcpStream>>,
     mut handler: H,
     timeouts: Timeouts,
-    stop: &Stop,
+    stop: &Arc<Stop>,
 ) {
     loop {
         let stream = {
@@ -515,7 +585,7 @@ fn connection<H: Handler>(
     stream: TcpStream,
     handler: &mut H,
     timeouts: Timeouts,
-    stop: &Stop,
+    stop: &Arc<Stop>,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
@@ -524,6 +594,7 @@ fn connection<H: Handler>(
     let mut reader = BufReader::new(TimedStream {
         stream,
         deadline: Cell::new(None),
+        stop: Arc::clone(stop),
     });
     for served in 0..MAX_REQUESTS_PER_CONNECTION {
         // Idle until a request's first byte (a drain ends the wait, but
@@ -550,7 +621,7 @@ fn connection<H: Handler>(
             Head::Closed => return Ok(()),
             Head::Malformed => {
                 let response = handler.malformed(peer);
-                return write_response(&mut writer, response, true);
+                return write_response(&mut writer, response, true, false);
             }
         };
         let framed = framed_length(&headers);
@@ -567,6 +638,8 @@ fn connection<H: Handler>(
         reader
             .get_ref()
             .set_deadline(timeouts.body(framed.unwrap_or(0)));
+        // A `HEAD` answer says its length but carries no body.
+        let head_only = method == "HEAD";
         let mut request = Request {
             method,
             target,
@@ -587,7 +660,7 @@ fn connection<H: Handler>(
         // Draining: this answer is the connection's last.
         let close = wants_close || unread || stop.asked();
         drop(request);
-        write_response(&mut writer, response, close)?;
+        write_response(&mut writer, response, close, head_only)?;
         if close {
             if body_coming {
                 drain(&mut reader, timeouts);
@@ -613,7 +686,9 @@ fn next_request(
 ) -> io::Result<bool> {
     let until = Instant::now() + idle;
     loop {
-        if !stop.waits(first) {
+        // Past a drain's cut-off nothing more is read: an idle connection
+        // closes now, not when the grace ends.
+        if !stop.waits(first) || stop.cut().is_some_and(|cut| Instant::now() >= cut) {
             return Ok(false);
         }
         let left = until.saturating_duration_since(Instant::now());
@@ -785,7 +860,12 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn write_response(stream: &mut TcpStream, response: Response, close: bool) -> io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    response: Response,
+    close: bool,
+    head_only: bool,
+) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
         response.status,
@@ -810,6 +890,7 @@ fn write_response(stream: &mut TcpStream, response: Response, close: bool) -> io
     let mut out = io::BufWriter::with_capacity(64 * 1024, &mut *stream);
     out.write_all(head.as_bytes())?;
     match response.body {
+        _ if head_only => {}
         Body::Bytes(bytes) => out.write_all(&bytes)?,
         Body::File {
             mut file,
@@ -923,18 +1004,25 @@ mod tests {
         let (entered_tx, entered_rx) = sync_channel::<()>(4);
         let (release_tx, release_rx) = sync_channel::<()>(4);
         let release_rx = Arc::new(Mutex::new(release_rx));
-        let server = spawn_with_backlog(listener, 1, 1, Timeouts::default(), move || GateHandler {
-            entered: entered_tx.clone(),
-            release: {
-                let (tx, rx) = sync_channel::<()>(1);
-                let shared = Arc::clone(&release_rx);
-                std::thread::spawn(move || {
-                    let _ = shared.lock().unwrap().recv();
-                    let _ = tx.send(());
-                });
-                rx
+        let server = spawn_with_backlog(
+            listener,
+            1,
+            1,
+            Timeouts::default(),
+            Duration::ZERO,
+            move || GateHandler {
+                entered: entered_tx.clone(),
+                release: {
+                    let (tx, rx) = sync_channel::<()>(1);
+                    let shared = Arc::clone(&release_rx);
+                    std::thread::spawn(move || {
+                        let _ = shared.lock().unwrap().recv();
+                        let _ = tx.send(());
+                    });
+                    rx
+                },
             },
-        })
+        )
         .expect("spawn server");
         let addr = server.addr();
 
@@ -1015,10 +1103,17 @@ mod tests {
         let (entered_tx, entered_rx) = sync_channel::<()>(4);
         let (release_tx, release_rx) = sync_channel::<()>(4);
         let release = Arc::new(Mutex::new(release_rx));
-        let server = spawn_with_backlog(listener, 2, 16, Timeouts::default(), move || Held {
-            entered: entered_tx.clone(),
-            release: Arc::clone(&release),
-        })
+        let server = spawn_with_backlog(
+            listener,
+            2,
+            16,
+            Timeouts::default(),
+            Duration::ZERO,
+            move || Held {
+                entered: entered_tx.clone(),
+                release: Arc::clone(&release),
+            },
+        )
         .expect("spawn server");
         let addr = server.addr();
 
@@ -1099,10 +1194,17 @@ mod tests {
         let (release_tx, release_rx) = sync_channel::<()>(4);
         let release = Arc::new(Mutex::new(release_rx));
         // One worker: the queued client waits for it in the channel.
-        let server = spawn_with_backlog(listener, 1, 16, Timeouts::default(), move || Held {
-            entered: entered_tx.clone(),
-            release: Arc::clone(&release),
-        })
+        let server = spawn_with_backlog(
+            listener,
+            1,
+            16,
+            Timeouts::default(),
+            Duration::ZERO,
+            move || Held {
+                entered: entered_tx.clone(),
+                release: Arc::clone(&release),
+            },
+        )
         .expect("spawn server");
         let addr = server.addr();
 
@@ -1244,6 +1346,51 @@ mod tests {
             "{answer:?}"
         );
         assert_eq!(handled.load(Ordering::Acquire), 1, "the first, in time");
+    }
+
+    /// A connection that sent nothing is closed at the drain's cut-off, not
+    /// left looping until the grace ends (an admin listener's headroom).
+    #[test]
+    fn an_idle_connection_closes_at_the_drain_cut_off() {
+        let stop = Arc::new(Stop::cutting_early(DRAIN_HEADROOM));
+        let (mut idle, handled, serving) = served_against(&stop);
+        let asked = Instant::now();
+        // A 4 s grace: reads stop 1 s before it ends.
+        stop.ask(asked + Duration::from_secs(4));
+        let rest = answered(&mut idle);
+        let closed = asked.elapsed();
+        serving.join().expect("no panic");
+        assert!(rest.is_empty(), "{rest:?}");
+        assert_eq!(handled.load(Ordering::Acquire), 0);
+        assert!(
+            closed < Duration::from_millis(3600),
+            "closed at the cut-off (3 s), not the grace's end: {closed:?}"
+        );
+    }
+
+    /// Without a headroom (the nodes' listener) reads go on for the whole
+    /// grace; with one, they stop that much (at most a quarter of the
+    /// grace) before it.
+    #[test]
+    fn only_a_listener_with_a_headroom_stops_reading_before_the_grace_ends() {
+        let until = Instant::now() + Duration::from_secs(8);
+        let nodes = Stop::default();
+        nodes.ask(until);
+        assert_eq!(nodes.cut(), Some(until), "the whole grace");
+        let admin = Stop::cutting_early(DRAIN_HEADROOM);
+        admin.ask(until);
+        assert_eq!(
+            admin.cut(),
+            Some(until.checked_sub(DRAIN_HEADROOM).unwrap())
+        );
+        let short = Stop::cutting_early(DRAIN_HEADROOM);
+        let soon = Instant::now() + Duration::from_secs(2);
+        short.ask(soon);
+        let cut = short.cut().unwrap();
+        assert!(
+            cut < soon && cut >= soon.checked_sub(Duration::from_millis(500)).unwrap(),
+            "a quarter at most"
+        );
     }
 
     #[test]

@@ -1,0 +1,1038 @@
+//! The loopback admin bridge: how the integrator on another host (the
+//! control plane) writes the artifacts this gateway serves and reads back
+//! the results it stores, without sharing a filesystem with it.
+//!
+//! Served on its own listener (`SPAWN_NODE_GATEWAY_ADMIN_LISTEN`, loopback
+//! only: [`crate::config`] refuses any other address and [`spawn`] checks
+//! the bound one again), never on the nodes' listener, which answers every
+//! `/internal/` target `404`. Every request carries `Authorization: Bearer
+//! <token>`, the token of `SPAWN_NODE_GATEWAY_ADMIN_TOKEN_FILE`, compared in
+//! constant time; anything else is `401` before the target is even read.
+//!
+//! | route | answer |
+//! | --- | --- |
+//! | `HEAD /internal/v1/artifacts/<algo:hex>` | `200` (mtime refreshed, `Spawn-Artifact-Size`) or `404` |
+//! | `PUT /internal/v1/artifacts/<algo:hex>` | streamed to `<artifacts>/.tmp/`, hashed, renamed into place: `200`; `400` on a digest mismatch |
+//! | `PUT /internal/v1/registry-manifest` | checked as `GET /node/v1/registry-manifest` checks it, written atomically: `200` |
+//! | `GET /internal/v1/results/<job>.<epoch>/<file>` | `meta.json`, `log`, `verdict` or `bundle`: the bytes, or `404` |
+//! | `DELETE /internal/v1/results/<job>.<epoch>` | the result's directory removed: `200`; `404` when absent; `409` while a node uploads it |
+//!
+//! Framing is checked on every route before anything else is done: no
+//! `Transfer-Encoding`, at most one canonical `Content-Length`, a body only
+//! on a `PUT` (which must have one). A `PUT` with `Expect: 100-continue` is
+//! told `100 Continue` only once every check its head allows has passed
+//! (the token, the framing, the size, the route, a scratch file); a refusal
+//! comes instead, at once, and no body is waited for. A body still
+//! streaming when a drain's cut-off comes is abandoned and its scratch file
+//! removed ([`crate::http`]); one a crash left behind is swept at the next
+//! start ([`sweep_scratch`]). Files are opened without following a symlink.
+//! Answers are small JSON objects (`{"ok":true,…}` or `{"error":"…"}`), or a
+//! result file's bytes; a `HEAD` answer carries no body.
+
+use std::ffi::{CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::net::{IpAddr, TcpListener};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
+use rustix::io::Errno;
+use sha2::{Digest as _, Sha256};
+use spawn_cas::Digest;
+use spawn_node_proto::codec::{hex, parse_decimal};
+use spawn_node_proto::is_job_id;
+
+use crate::artifacts::{self, MAX_MANIFEST, REGISTRY_MANIFEST};
+use crate::http::{self, Body, Request, Response};
+use crate::results::{self, InFlight};
+
+/// Every admin route starts with this.
+pub const PREFIX: &str = "/internal/";
+const ARTIFACTS: &str = "/internal/v1/artifacts/";
+const MANIFEST: &str = "/internal/v1/registry-manifest";
+const RESULTS: &str = "/internal/v1/results/";
+/// The response header carrying an artifact's size on a `HEAD` hit.
+pub const HEADER_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
+/// The largest artifact taken: a baseline bundle or a cargo registry pack.
+pub const MAX_ARTIFACT: u64 = 16 * 1024 * 1024 * 1024;
+/// The fewest bytes a token may have.
+pub const MIN_TOKEN: usize = 16;
+/// The most bytes a token file may hold.
+pub const MAX_TOKEN_FILE: u64 = 4096;
+/// The result files the bridge reads back.
+pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", "bundle"];
+/// Worker threads of the admin listener: one integrator, a few requests.
+pub const WORKERS: usize = 2;
+/// The name every scratch file of the bridge starts with (under
+/// `<artifacts>/.tmp/`), so a start sweeps only its own (the lock,
+/// `<artifacts>/.admin.lock`, is never in `.tmp`).
+const SCRATCH_PREFIX: &str = ".admin-";
+
+/// `O_NOFOLLOW` (and `O_NONBLOCK`: a FIFO planted in place never blocks an
+/// open) as `OpenOptionsExt::custom_flags` takes them.
+fn no_follow() -> i32 {
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed()
+}
+
+/// Whether an open failed because nothing usable is at the path: missing,
+/// a symlink (`O_NOFOLLOW`), a directory, or a parent that is not one.
+fn absent(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || Errno::from_io_error(error).is_some_and(|errno| {
+            [Errno::NOENT, Errno::LOOP, Errno::ISDIR, Errno::NOTDIR].contains(&errno)
+        })
+}
+
+/// The bridge's bearer token, kept only as its SHA-256 (never printed).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdminToken([u8; 32]);
+
+impl std::fmt::Debug for AdminToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdminToken(<hidden>)")
+    }
+}
+
+impl AdminToken {
+    /// A token of at least [`MIN_TOKEN`] visible ASCII bytes. Errors never
+    /// hold the token.
+    pub fn new(secret: &str) -> Result<Self, String> {
+        if secret.len() < MIN_TOKEN {
+            return Err(format!("the admin token is shorter than {MIN_TOKEN} bytes"));
+        }
+        if !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("the admin token holds a byte that is not visible ASCII".to_string());
+        }
+        Ok(Self(Sha256::digest(secret.as_bytes()).into()))
+    }
+
+    /// The token of `path`, read from one descriptor: opened without
+    /// following a symlink, a regular file of mode exactly 0400 or 0600 (no
+    /// setuid, setgid or sticky bit), at
+    /// most [`MAX_TOKEN_FILE`] bytes, its trimmed content at least
+    /// [`MIN_TOKEN`] visible ASCII bytes.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let shown = path.display();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(no_follow())
+            .open(path)
+            .map_err(|error| format!("admin token file {shown}: {error}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("admin token file {shown}: {error}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("admin token file {shown} must be a regular file"));
+        }
+        // Setuid, setgid and sticky bits count too: exactly 0400 or 0600.
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode != 0o400 && mode != 0o600 {
+            return Err(format!(
+                "admin token file {shown} has mode {mode:o}: must be 0400 or 0600"
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_TOKEN_FILE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("admin token file {shown}: {error}"))?;
+        if bytes.len() as u64 > MAX_TOKEN_FILE {
+            return Err(format!(
+                "admin token file {shown} is over {MAX_TOKEN_FILE} bytes"
+            ));
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("admin token file {shown} is not UTF-8"))?;
+        Self::new(text.trim()).map_err(|why| format!("admin token file {shown}: {why}"))
+    }
+
+    /// Whether `presented` is the token: both hashed, the digests compared
+    /// without an early exit (no timing tells how much of a guess matched,
+    /// nor its length).
+    pub fn matches(&self, presented: &[u8]) -> bool {
+        let presented: [u8; 32] = Sha256::digest(presented).into();
+        let differ = self
+            .0
+            .iter()
+            .zip(presented.iter())
+            .fold(0_u8, |acc, (a, b)| acc | (a ^ b));
+        std::hint::black_box(differ) == 0
+    }
+}
+
+/// The bridge over the gateway's two directories.
+#[derive(Debug)]
+pub struct Admin {
+    artifacts: PathBuf,
+    results: PathBuf,
+    token: AdminToken,
+    /// The gateway's own: the results nodes are uploading right now.
+    in_flight: Arc<InFlight>,
+}
+
+/// A scratch name, never reused by this process.
+fn scratch_name(tag: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{SCRATCH_PREFIX}{tag}-{}-{}-{nanos}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A scratch file in `<artifacts>/.tmp` (reached by `openat` from the
+/// root, never through a symlink), removed when dropped unless
+/// [`Scratch::persist`]ed.
+struct Scratch {
+    /// The scratch directory, opened.
+    dir: OwnedFd,
+    /// Its name there.
+    name: String,
+    kept: bool,
+}
+
+impl Scratch {
+    /// Renamed to `name` in the directory `dir` (atomically, same
+    /// filesystem), then `dir` synced so the rename survives a crash.
+    /// The file read back whole (at most `most` bytes, and one more to
+    /// tell it was over), opened by `openat` on the scratch directory's
+    /// descriptor (never by its path), not following a symlink and a
+    /// regular file.
+    fn read_back(&self, most: u64) -> io::Result<Vec<u8>> {
+        let file = File::from(rustix::fs::openat(
+            &self.dir,
+            self.name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the scratch file is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(most + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn persist(mut self, dir: &OwnedFd, name: &str) -> io::Result<()> {
+        rustix::fs::renameat(&self.dir, self.name.as_str(), dir, name)?;
+        self.kept = true;
+        rustix::fs::fsync(dir)?;
+        Ok(())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = rustix::fs::unlinkat(&self.dir, self.name.as_str(), AtFlags::empty());
+        }
+    }
+}
+
+/// The directory `name` under `at`, opened without following a symlink
+/// (`ELOOP`/`ENOTDIR` when it is one).
+fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        at,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// The directory `name` under `at`, made when missing, then `at` synced
+/// whether this call made it or found it (a concurrent maker's entry, or
+/// one an interrupted sync left, is durable before anything is placed in
+/// it), then opened without following a symlink.
+fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    match rustix::fs::mkdirat(at, name, mode) {
+        Ok(()) => {}
+        Err(errno) if errno == Errno::EXIST => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    rustix::fs::fsync(at)?;
+    open_dir(at, name)
+}
+
+/// Whether `path` names its directory itself: not empty, no `.` or `..`
+/// component and no trailing `/` (each of which would make the last
+/// component opened something other than the directory named, and walk a
+/// symlink `O_NOFOLLOW` is meant to refuse: `artifacts-link/.`).
+pub fn plain_dir(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    !bytes.is_empty()
+        && !bytes.ends_with(b"/")
+        && bytes
+            .split(|&b| b == b'/')
+            .all(|segment| segment != b"." && segment != b"..")
+}
+
+/// The artifacts' root `artifacts`, opened as a directory that is not
+/// itself a symlink (its parents are the configuration's, followed); a
+/// path that does not name it itself ([`plain_dir`]) is refused.
+fn open_root(artifacts: &Path) -> io::Result<OwnedFd> {
+    plain_root(artifacts)?;
+    open_dir(CWD, artifacts)
+}
+
+/// [`plain_dir`] of the artifacts' root, as an error.
+fn plain_root(artifacts: &Path) -> io::Result<()> {
+    if plain_dir(artifacts) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the artifacts' directory has a `.` or `..` component or a trailing /",
+        ))
+    }
+}
+
+/// The scratch directory's name under the artifacts' root.
+const SCRATCH_DIR: &str = ".tmp";
+
+/// Holds `<artifacts>/.admin.lock` (an exclusive `flock`) while it lives:
+/// one gateway's bridge owns the scratch directory, and only it sweeps it.
+/// The lock lives beside `.tmp`, never in it, so nothing that cleans the
+/// scratch directory (`spawn gc`) can remove it.
+#[derive(Debug)]
+pub struct ScratchLock {
+    _held: File,
+}
+
+/// The lock file's name under `<artifacts>`.
+const LOCK_NAME: &str = ".admin.lock";
+
+/// The scratch directory claimed: the artifacts' root and `.tmp` opened
+/// without following a symlink (either one a symlink is refused), the
+/// lock taken (refused at once, nothing touched, while another gateway's
+/// bridge holds it), then what a crash left of the bridge's scratch files
+/// swept. The lock, held for the bridge's life, and how many files went.
+pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
+    // Before anything is made: a path through `.` or `..` makes nothing.
+    plain_root(artifacts)?;
+    std::fs::create_dir_all(artifacts)?;
+    let root = open_root(artifacts)?;
+    let tmp = make_dir(&root, SCRATCH_DIR)?;
+    let file = File::from(rustix::fs::openat(
+        &root,
+        LOCK_NAME,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}/{LOCK_NAME} is not a regular file", artifacts.display()),
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{}/{LOCK_NAME} is held by another gateway's admin bridge",
+                    artifacts.display()
+                ),
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let swept = sweep_scratch(&tmp)?;
+    Ok((ScratchLock { _held: file }, swept))
+}
+
+/// Remove what a crash left of the bridge's scratch files (its own regular
+/// files, by name) in the scratch directory `tmp`: how many went. Only
+/// under the lock ([`claim_scratch`]).
+fn sweep_scratch(tmp: &OwnedFd) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in rustix::fs::Dir::read_from(tmp)? {
+        let entry = entry?;
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_ok_and(|name| name.starts_with(SCRATCH_PREFIX));
+        if !ours {
+            continue;
+        }
+        let stat = rustix::fs::statat(tmp, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+            rustix::fs::unlinkat(tmp, entry.file_name(), AtFlags::empty())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn json(status: u16, value: &serde_json::Value) -> Response {
+    Response::bytes(status, value.to_string().into_bytes())
+        .header("Content-Type", "application/json")
+}
+
+fn error(status: u16, word: &str) -> Response {
+    json(status, &serde_json::json!({ "error": word }))
+}
+
+/// A request's framing: its one canonical `Content-Length` (None without
+/// one), or the `400` of an ambiguous one (`Transfer-Encoding`, repeats).
+fn framing(request: &Request<'_>) -> Result<Option<u64>, Response> {
+    if request.header_count("Transfer-Encoding") > 0 {
+        return Err(error(400, "transfer_encoding"));
+    }
+    match request.header_count("Content-Length") {
+        0 => Ok(None),
+        1 => request
+            .header("Content-Length")
+            .and_then(|value| parse_decimal(value).ok())
+            .map(Some)
+            .ok_or_else(|| error(400, "content_length")),
+        _ => Err(error(400, "content_length")),
+    }
+}
+
+/// `<job>.<epoch>` checked part by part: a job id as the nodes' routes take
+/// it (up to 128 bytes), a canonical decimal epoch.
+fn result_name(name: &str) -> Option<(&str, u64)> {
+    let (job, epoch) = name.rsplit_once('.')?;
+    let epoch = parse_decimal(epoch).ok()?;
+    is_job_id(job).then_some((job, epoch))
+}
+
+impl Admin {
+    /// The bridge over `artifacts` and `results`, answering `token`; a
+    /// result `in_flight` (the gateway's) is never removed.
+    pub fn new(
+        artifacts: PathBuf,
+        results: PathBuf,
+        token: AdminToken,
+        in_flight: Arc<InFlight>,
+    ) -> Self {
+        Self {
+            artifacts,
+            results,
+            token,
+            in_flight,
+        }
+    }
+
+    /// Whether the request carries the token, once.
+    fn authorized(&self, request: &Request<'_>) -> bool {
+        request
+            .header("Authorization")
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|presented| self.token.matches(presented.trim().as_bytes()))
+    }
+
+    /// The answer to one request (module doc).
+    pub fn handle(&self, request: &mut Request<'_>) -> Response {
+        if !self.authorized(request) {
+            return error(401, "unauthorized").header("WWW-Authenticate", "Bearer");
+        }
+        let len = match framing(request) {
+            Ok(len) => len,
+            Err(refused) => return refused,
+        };
+        let target = request.target.clone();
+        let method = request.method.clone();
+        let bodiless = |answer: &dyn Fn() -> Response| match len {
+            None | Some(0) => answer(),
+            Some(_) => error(400, "unexpected_body"),
+        };
+        if let Some(address) = target.strip_prefix(ARTIFACTS) {
+            let Ok(digest) = Digest::parse(address) else {
+                return error(400, "bad_digest");
+            };
+            return match (method.as_str(), len) {
+                ("HEAD", _) => bodiless(&|| self.head_artifact(&digest)),
+                ("PUT", Some(len)) => self.put_artifact(request, &digest, len),
+                ("PUT", None) => error(400, "content_length"),
+                _ => error(405, "method_not_allowed"),
+            };
+        }
+        if target == MANIFEST {
+            return match (method.as_str(), len) {
+                ("PUT", Some(len)) => self.put_manifest(request, len),
+                ("PUT", None) => error(400, "content_length"),
+                _ => error(405, "method_not_allowed"),
+            };
+        }
+        if let Some(rest) = target.strip_prefix(RESULTS) {
+            return match (method.as_str(), rest.split_once('/')) {
+                ("GET", Some((name, file))) => bodiless(&|| self.get_result(name, file)),
+                ("DELETE", None) => bodiless(&|| self.delete_result(rest)),
+                ("GET" | "DELETE", _) => error(400, "bad_result"),
+                _ => error(405, "method_not_allowed"),
+            };
+        }
+        error(404, "not_found")
+    }
+
+    /// The artifacts' root, opened: not itself a symlink ([`open_root`]).
+    fn root(&self) -> io::Result<OwnedFd> {
+        open_root(&self.artifacts)
+    }
+
+    /// `HEAD`: the artifact reached by `openat` from the root, through its
+    /// algorithm and shard directories and to the file, none of them a
+    /// symlink (a symlink anywhere is `404`, and nothing it names is
+    /// touched); its mtime set to now on that descriptor (as a reused
+    /// artifact's is on the integrator's side, so a sweep of old artifacts
+    /// never takes one a job is about to name) and its size read from it.
+    /// `200` only when the mtime was set.
+    fn head_artifact(&self, digest: &Digest) -> Response {
+        let opened = self.root().and_then(|root| {
+            let algo = open_dir(&root, digest.algo().name())?;
+            let shard = open_dir(&algo, digest.shard())?;
+            Ok(File::from(rustix::fs::openat(
+                &shard,
+                digest.hex(),
+                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        });
+        let file = match opened {
+            Ok(file) => file,
+            Err(why) if absent(&why) => return error(404, "not_found"),
+            Err(why) => return self.fault("open", &why),
+        };
+        let meta = match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            Ok(_) => return error(404, "not_found"),
+            Err(why) => return self.fault("stat", &why),
+        };
+        if let Err(why) = file.set_modified(SystemTime::now()) {
+            return self.fault("mtime", &why);
+        }
+        Response::bytes(200, Vec::new()).header(HEADER_ARTIFACT_SIZE, meta.len().to_string())
+    }
+
+    /// The shard directory an artifact goes in: the algorithm and shard
+    /// directories made when missing, none of them a symlink, and each
+    /// parent synced (the root, the algorithm's) whether its entry is new
+    /// or not ([`make_dir`]).
+    fn shard_dir(&self, digest: &Digest) -> io::Result<OwnedFd> {
+        let root = self.root()?;
+        let algo = make_dir(&root, digest.algo().name())?;
+        make_dir(&algo, digest.shard())
+    }
+
+    /// A new scratch file in `<artifacts>/.tmp`, the root and `.tmp` each
+    /// reached without following a symlink (created here, so a refusal
+    /// comes before any `100 Continue`).
+    fn scratch(&self, tag: &str) -> io::Result<(Scratch, File)> {
+        let dir = make_dir(&self.root()?, SCRATCH_DIR)?;
+        let name = scratch_name(tag);
+        let file = File::from(rustix::fs::openat(
+            &dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )?);
+        Ok((
+            Scratch {
+                dir,
+                name,
+                kept: false,
+            },
+            file,
+        ))
+    }
+
+    /// `PUT` of an artifact: `len` bytes streamed to a scratch file, hashed
+    /// as they come, then renamed to its address only when they hash to it.
+    fn put_artifact(&self, request: &mut Request<'_>, digest: &Digest, len: u64) -> Response {
+        if len > MAX_ARTIFACT {
+            return error(413, "too_large");
+        }
+        // Where it goes, made and checked (no symlink on the way) before
+        // any body is taken: a refusal comes before `100 Continue`.
+        let shard = match self.shard_dir(digest) {
+            Ok(shard) => shard,
+            Err(why) => return self.fault("shard", &why),
+        };
+        let (scratch, file) = match self.scratch("artifact") {
+            Ok(scratch) => scratch,
+            Err(why) => return self.fault("scratch", &why),
+        };
+        // The first body read says `100 Continue`.
+        let got = match stream(file, request.body(), len) {
+            Ok(Some(got)) => got,
+            Ok(None) => return error(400, "short_body"),
+            Err(why) => return self.fault("upload", &why),
+        };
+        if got != digest.hex() {
+            return error(400, "digest_mismatch");
+        }
+        if let Err(why) = scratch.persist(&shard, digest.hex()) {
+            return self.fault("rename", &why);
+        }
+        json(
+            200,
+            &serde_json::json!({"ok": true, "digest": digest.to_string(), "size": len}),
+        )
+    }
+
+    /// `PUT` of the registry manifest: checked by the very
+    /// [`artifacts::manifest_body`] that serves it (read back through the
+    /// scratch directory's descriptor, never its path), then renamed into
+    /// place.
+    fn put_manifest(&self, request: &mut Request<'_>, len: u64) -> Response {
+        if len > MAX_MANIFEST {
+            return error(413, "too_large");
+        }
+        let (scratch, file) = match self.scratch("manifest") {
+            Ok(scratch) => scratch,
+            Err(why) => return self.fault("scratch", &why),
+        };
+        match stream(file, request.body(), len) {
+            Ok(Some(_)) => {}
+            Ok(None) => return error(400, "short_body"),
+            Err(why) => return self.fault("manifest", &why),
+        }
+        let bytes = match scratch.read_back(MAX_MANIFEST) {
+            Ok(bytes) => bytes,
+            Err(why) => return self.fault("manifest", &why),
+        };
+        if let Err(refused) = artifacts::manifest_of(&bytes, 0) {
+            let why = match refused {
+                artifacts::ManifestError::Invalid(why) => why,
+                artifacts::ManifestError::Missing => "not a regular file".to_string(),
+            };
+            return json(
+                400,
+                &serde_json::json!({"error": "bad_manifest", "why": why}),
+            );
+        }
+        let placed = self
+            .root()
+            .and_then(|root| scratch.persist(&root, REGISTRY_MANIFEST));
+        if let Err(why) = placed {
+            return self.fault("manifest", &why);
+        }
+        json(200, &serde_json::json!({"ok": true, "size": len}))
+    }
+
+    /// `GET` of one file of a stored result: the result's directory and the
+    /// file each opened without following a symlink (`openat`), the file a
+    /// regular one.
+    fn get_result(&self, name: &str, file: &str) -> Response {
+        if result_name(name).is_none() {
+            return error(400, "bad_result");
+        }
+        if !RESULT_FILES.contains(&file) {
+            return error(400, "bad_result_file");
+        }
+        // The spool itself missing or unusable is the gateway's trouble
+        // (503), never a missing result (404).
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
+        let opened = rustix::fs::openat(
+            &root,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .and_then(|dir| {
+            rustix::fs::openat(
+                &dir,
+                file,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .map(File::from)
+        .map_err(io::Error::from);
+        let file = match opened {
+            Ok(file) => file,
+            Err(why) if absent(&why) => return error(404, "not_found"),
+            Err(why) => return self.fault("result", &why),
+        };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => Response {
+                status: 200,
+                headers: Vec::new(),
+                body: Body::File {
+                    file,
+                    offset: 0,
+                    len: meta.len(),
+                },
+            }
+            .header("Content-Type", "application/octet-stream"),
+            Ok(_) => error(404, "not_found"),
+            Err(why) => self.fault("result", &why),
+        }
+    }
+
+    /// `DELETE` of a stored result's directory (the integrator judged it
+    /// and settled it), never while a node uploads it: the result's upload
+    /// claim is held while it goes, so none starts meanwhile.
+    fn delete_result(&self, name: &str) -> Response {
+        if result_name(name).is_none() {
+            return error(400, "bad_result");
+        }
+        let Some(_claim) = self.in_flight.claim(name) else {
+            return error(409, "upload_in_flight");
+        };
+        // Everything below is reached from the spool's descriptor, never
+        // by path: a spool replaced meanwhile is never touched.
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
+        let stat = match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            // Only a result missing under the open spool is `404`.
+            Err(errno) if errno == Errno::NOENT => return error(404, "not_found"),
+            Err(errno) => return self.fault("delete", &errno.into()),
+        };
+        // Never followed: a link in the spool goes, not what it names.
+        let removed = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            CString::new(name)
+                .map_err(io::Error::other)
+                .and_then(|name| remove_tree_at(&root, &name))
+        } else {
+            gone_ok(rustix::fs::unlinkat(&root, name, AtFlags::empty()))
+        };
+        match removed {
+            Ok(()) => json(200, &serde_json::json!({"ok": true})),
+            Err(why) => self.fault("delete", &why),
+        }
+    }
+
+    /// The results' spool (a configured path: followed), opened as a
+    /// directory; missing or not one is an error, which the handlers answer
+    /// `503`: only a result missing under a live spool is `404`.
+    fn results_root(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::fs::openat(
+            CWD,
+            self.results.as_path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    }
+
+    fn fault(&self, what: &str, why: &io::Error) -> Response {
+        eprintln!(
+            "spawn-node-gateway: admin: {what} under {}: {why}",
+            self.artifacts.display()
+        );
+        error(503, "io")
+    }
+}
+
+/// An unlink's outcome, an entry already gone counted as removed (a race
+/// with another remover).
+fn gone_ok(unlinked: rustix::io::Result<()>) -> io::Result<()> {
+    match unlinked {
+        Err(errno) if errno == Errno::NOENT => Ok(()),
+        other => other.map_err(io::Error::from),
+    }
+}
+
+/// The directory `name` under `at` and everything in it removed, every
+/// entry reached by `openat`/`unlinkat` from its parent's descriptor and
+/// none followed (a symlink inside is removed, not what it names).
+fn remove_tree_at(at: &OwnedFd, name: &CStr) -> io::Result<()> {
+    let dir = match open_dir(at, name) {
+        Ok(dir) => dir,
+        Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(why) => return Err(why),
+    };
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&dir)? {
+        let entry = entry?;
+        let child = entry.file_name();
+        if child.to_bytes() != b"." && child.to_bytes() != b".." {
+            names.push(child.to_owned());
+        }
+    }
+    for child in &names {
+        let stat = match rustix::fs::statat(&dir, child.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(errno) if errno == Errno::NOENT => continue,
+            Err(errno) => return Err(errno.into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            remove_tree_at(&dir, child)?;
+        } else {
+            gone_ok(rustix::fs::unlinkat(
+                &dir,
+                child.as_c_str(),
+                AtFlags::empty(),
+            ))?;
+        }
+    }
+    gone_ok(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR))
+}
+
+/// `len` bytes of `body` into `file`, hashed as written and synced: their
+/// hex SHA-256, or `None` when the body ended short (or stalled past its
+/// deadline, or a drain cut it off).
+fn stream(mut file: File, body: &mut impl io::Read, len: u64) -> io::Result<Option<String>> {
+    let mut hasher = Sha256::new();
+    let mut limited = body.take(len);
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let read = match limited.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(why) if why.kind() == io::ErrorKind::Interrupted => continue,
+            Err(why)
+                if matches!(
+                    why.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(why) => return Err(why),
+        };
+        total += read as u64;
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read])?;
+    }
+    if total != len {
+        return Ok(None);
+    }
+    file.sync_all()?;
+    Ok(Some(hex(&hasher.finalize())))
+}
+
+/// A worker of the admin listener (no database).
+struct Worker(Arc<Admin>);
+
+impl http::Handler for Worker {
+    fn handle(&mut self, request: &mut Request<'_>) -> Response {
+        self.0.handle(request)
+    }
+
+    fn malformed(&mut self, _peer: IpAddr) -> Response {
+        error(400, "bad_request")
+    }
+}
+
+/// Serve the bridge on `listener`, which must be bound to a loopback
+/// address (refused otherwise, whatever the configuration said).
+pub fn spawn(listener: TcpListener, admin: &Arc<Admin>) -> io::Result<http::Server> {
+    spawn_with(listener, admin, http::Timeouts::default())
+}
+
+/// [`spawn`] with other connection deadlines.
+pub fn spawn_with(
+    listener: TcpListener,
+    admin: &Arc<Admin>,
+    timeouts: http::Timeouts,
+) -> io::Result<http::Server> {
+    let local = listener.local_addr()?;
+    if !local.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("the admin bridge listens on loopback only, not {local}"),
+        ));
+    }
+    // Only the bridge's drains stop reading early: an upload still
+    // streaming is cut off in time for its scratch file to be removed.
+    http::spawn_cutting_early(listener, WORKERS, timeouts, http::DRAIN_HEADROOM, || {
+        Worker(Arc::clone(admin))
+    })
+}
+
+/// Whether a request target of the nodes' listener names an admin route:
+/// those are never served there.
+pub fn is_internal(target: &str) -> bool {
+    target.starts_with(PREFIX) || target == PREFIX.trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-node-gateway-admin-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_token_is_long_visible_and_compared_whole() {
+        assert!(AdminToken::new("short").is_err());
+        assert!(AdminToken::new("sixteen bytes!!!").is_err(), "a space");
+        let token = AdminToken::new("0123456789abcdef").unwrap();
+        assert!(token.matches(b"0123456789abcdef"));
+        assert!(!token.matches(b"0123456789abcdeF"));
+        assert!(!token.matches(b"0123456789abcdef0"));
+        assert!(!token.matches(b""));
+        assert_eq!(format!("{token:?}"), "AdminToken(<hidden>)");
+    }
+
+    #[test]
+    fn a_token_file_is_private_regular_bounded_and_trimmed() {
+        let dir = scratch_dir("token");
+        let path = dir.join("token");
+        let secret = "tok-0123456789abcdef-secret";
+        std::fs::write(&path, format!("{secret}\n")).unwrap();
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o600);
+        assert!(AdminToken::load(&path).unwrap().matches(secret.as_bytes()));
+        mode(0o400);
+        assert!(AdminToken::load(&path).is_ok());
+        for loose in [0o644, 0o640, 0o700, 0o604, 0o1600, 0o2600, 0o4600] {
+            mode(loose);
+            let set = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            if set != loose {
+                // This system would not set that bit: nothing to refuse.
+                continue;
+            }
+            let refused = AdminToken::load(&path).unwrap_err();
+            assert!(refused.contains("mode"), "{loose:o}: {refused}");
+            assert!(!refused.contains(secret), "never the token");
+        }
+        mode(0o600);
+        std::fs::write(&path, "\n").unwrap();
+        assert!(AdminToken::load(&path).is_err(), "empty");
+        std::fs::write(&path, "too-short\n").unwrap();
+        assert!(AdminToken::load(&path).is_err(), "under 16 bytes");
+        std::fs::write(&path, "x".repeat(4096)).unwrap();
+        assert!(AdminToken::load(&path).is_ok(), "4096 bytes is the most");
+        std::fs::write(&path, "x".repeat(4097)).unwrap();
+        let over = AdminToken::load(&path).unwrap_err();
+        assert!(over.contains("over"), "{over}");
+
+        let link = dir.join("link");
+        std::fs::write(&path, format!("{secret}\n")).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(
+            AdminToken::load(&link).is_err(),
+            "a symlink is not followed"
+        );
+        assert!(AdminToken::load(&dir).is_err(), "a directory");
+        assert!(AdminToken::load(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn result_names_are_a_job_and_a_canonical_epoch_each_checked() {
+        assert_eq!(result_name("gate-1.3"), Some(("gate-1", 3)));
+        assert_eq!(result_name("gate.v2-x.12"), Some(("gate.v2-x", 12)));
+        let longest = "j".repeat(128);
+        assert_eq!(
+            result_name(&format!("{longest}.7")),
+            Some((longest.as_str(), 7)),
+            "a 128-byte job id with its epoch"
+        );
+        let too_long = "j".repeat(129);
+        assert_eq!(result_name(&format!("{too_long}.7")), None);
+        for bad in [
+            "gate-1",
+            "gate-1.",
+            ".3",
+            "...3",
+            "gate-1.03",
+            "a/b.1",
+            "..",
+            "gate-1.-1",
+            "x.1e3",
+        ] {
+            assert_eq!(result_name(bad), None, "{bad}");
+        }
+        assert!(is_internal("/internal/v1/results/x.1/log"));
+        assert!(is_internal("/internal"));
+        assert!(!is_internal("/internalx"));
+        assert!(!is_internal("/node/v1/heartbeat"));
+    }
+
+    #[test]
+    fn one_bridge_owns_the_scratch_directory_and_sweeps_only_its_own_files() {
+        let dir = scratch_dir("sweep");
+        let (held, swept) = claim_scratch(&dir).unwrap();
+        assert_eq!(swept, 0, "nothing to sweep yet");
+        let tmp = dir.join(".tmp");
+        let abandoned = [
+            tmp.join(scratch_name("artifact")),
+            tmp.join(scratch_name("manifest")),
+        ];
+        for file in &abandoned {
+            std::fs::write(file, b"half").unwrap();
+        }
+        std::fs::write(tmp.join(".copy-1-2-3"), b"the integrator's").unwrap();
+
+        // A second bridge while the first holds the lock: refused, nothing
+        // swept.
+        let refused = claim_scratch(&dir).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+        assert!(
+            abandoned.iter().all(|file| file.exists()),
+            "nothing removed"
+        );
+
+        // The lock lives beside the scratch directory, never in it: what
+        // cleans `.tmp` (`spawn gc`) cannot remove it.
+        assert!(dir.join(LOCK_NAME).is_file());
+        assert!(!tmp.join(LOCK_NAME).exists());
+
+        // Once it is gone, the next start sweeps the bridge's own files,
+        // never anyone else's.
+        drop(held);
+        let (held, swept) = claim_scratch(&dir).unwrap();
+        assert_eq!(swept, 2);
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(".copy-1-2-3")]);
+        assert!(dir.join(LOCK_NAME).is_file(), "never swept");
+        drop(held);
+
+        // A symlinked `.tmp`, or a symlinked root: refused, and nothing
+        // where they point is touched.
+        let elsewhere = scratch_dir("sweep-elsewhere");
+        std::fs::write(elsewhere.join(scratch_name("artifact")), b"theirs").unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        assert!(claim_scratch(&dir).is_err(), "a symlinked .tmp");
+        let linked = dir.with_extension("link");
+        let _ = std::fs::remove_file(&linked);
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(claim_scratch(&linked).is_err(), "a symlinked root");
+        // Nor through it by a `.`, a `..` or a trailing slash.
+        for through in [
+            linked.join("."),
+            linked.join("sub").join(".."),
+            PathBuf::from(format!("{}/", linked.display())),
+        ] {
+            assert!(!plain_dir(&through), "{}", through.display());
+            assert!(claim_scratch(&through).is_err(), "{}", through.display());
+        }
+        assert!(plain_dir(&dir) && plain_dir(Path::new("/srv/a")));
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+        assert!(!elsewhere.join(LOCK_NAME).exists());
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
