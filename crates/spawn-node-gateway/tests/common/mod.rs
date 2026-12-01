@@ -135,18 +135,21 @@ impl Harness {
         std::fs::create_dir_all(&results).unwrap();
         let clock = Arc::new(AtomicU64::new(0));
         let ticking = Arc::clone(&clock);
-        let gateway = Arc::new(Gateway::new(Settings {
-            primary: primary_key(),
-            cells: vec!["c0".to_string()],
-            public_prefix: prefix.to_string(),
-            artifacts: artifacts.clone(),
-            results: results.clone(),
-            clock: Arc::new(move || match ticking.load(Ordering::SeqCst) {
-                0 => now_ms(),
-                fixed => fixed,
-            }),
-            connector,
-        }));
+        let gateway = Arc::new(
+            Gateway::new(Settings {
+                primary: primary_key(),
+                cells: vec!["c0".to_string()],
+                public_prefix: prefix.to_string(),
+                artifacts: artifacts.clone(),
+                results: results.clone(),
+                clock: Arc::new(move || match ticking.load(Ordering::SeqCst) {
+                    0 => now_ms(),
+                    fixed => fixed,
+                }),
+                connector,
+            })
+            .expect("the results spool is this gateway's"),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = spawn_with(listener, &gateway, workers, timeouts)
             .unwrap()

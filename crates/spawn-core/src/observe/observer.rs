@@ -68,6 +68,19 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Whether `record` is a fact of its session the Observer judges: never
+/// the control stream, the agent ledger's telemetry (`agent.queue_updated`,
+/// `agent.observed`) or a remote agent's usage (source `usage`, AR-5C),
+/// which live in sessions of their own and judge nothing.
+fn is_session_fact(record: &EventRecord) -> bool {
+    !record.event.kind.is_control()
+        && record.event.source != Source::Usage
+        && !matches!(
+            record.event.kind,
+            EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
+        )
+}
+
 /// Per-session observation state.
 #[derive(Debug)]
 struct Tracked {
@@ -199,14 +212,9 @@ impl Tracked {
         }
     }
 
-    /// Fold one log record, read at `seen`, into the session.
+    /// Fold one log record, read at `seen`, into the session: a session
+    /// fact ([`is_session_fact`]; `Observer::fold_batch` passes no other).
     fn apply(&mut self, record: &EventRecord, seen: Timestamp) {
-        if matches!(
-            record.event.kind,
-            EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
-        ) {
-            return;
-        }
         // Only the Observer's rows count as observations; anything else
         // claiming to be one is ignored as a judgement, but is still a fact
         // of the session that the next judgement covers.
@@ -376,15 +384,7 @@ impl Observer {
     /// Fold one batch of the log, read now, and move the cursor past it.
     fn fold_batch(&mut self, batch: &[EventRecord]) {
         let seen = self.clock.now();
-        // The control stream and isolated agent ledger telemetry are not
-        // session facts for Observer classification.
-        for record in batch.iter().filter(|record| {
-            !record.event.kind.is_control()
-                && !matches!(
-                    record.event.kind,
-                    EventKind::AgentQueueUpdated { .. } | EventKind::AgentObserved { .. }
-                )
-        }) {
+        for record in batch.iter().filter(|record| is_session_fact(record)) {
             self.sessions
                 .entry(record.event.session_id.clone())
                 .or_insert_with(|| Tracked::new(record.event.agent_id.clone()))
@@ -944,5 +944,51 @@ mod tests {
             1,
             "fallback ledger session must not pollute Observer.sessions"
         );
+    }
+
+    /// A remote agent's usage (source `usage`, AR-5C) in its terminal's
+    /// session is no session fact: the Observer neither tracks that session
+    /// nor judges anything for it.
+    #[test]
+    fn remote_usage_never_triggers_or_adds_sessions() {
+        use std::sync::Arc;
+
+        use super::Observer;
+        use crate::event::{EventKind, NewEvent, Source};
+        use crate::id::{AgentId, ExecutionId, SessionId};
+        use crate::memory::MemoryStore;
+        use crate::port::EventLog as _;
+        use crate::time::{ManualClock, Timestamp};
+
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new(
+            "test",
+            Arc::clone(&clock) as Arc<dyn crate::time::Clock>,
+        ));
+        let mut observer = Observer::new(Arc::clone(&store) as Arc<dyn crate::port::EventLog>)
+            .with_clock(Arc::clone(&clock) as Arc<dyn crate::time::Clock>);
+        assert_eq!(observer.tick().expect("an empty tick"), 0);
+        store
+            .append(NewEvent {
+                agent_id: AgentId::new("agent_term_n252_agent_0123456789abcdef")
+                    .expect("term agent"),
+                session_id: SessionId::new("session_term_n252_agent_0123456789abcdef")
+                    .expect("term session"),
+                execution_id: Some(ExecutionId::new("exec_agent-0123456789abcdef").expect("job")),
+                source: Source::Usage,
+                source_event_id: Some("n:t7:k-2".to_string()),
+                kind: EventKind::ModelUsage {
+                    message_id: "remote:agent-0123456789abcdef:msg_01".to_string(),
+                    model: "claude-opus-5-5".to_string(),
+                    at_ms: 1_000,
+                    input_tokens: 1200,
+                    output_tokens: 340,
+                    cache_write_tokens: 5000,
+                    cache_read_tokens: 80000,
+                },
+            })
+            .expect("append remote usage");
+        assert_eq!(observer.tick().expect("a tick"), 0, "nothing judged");
+        assert_eq!(observer.session_count(), 0, "no session tracked");
     }
 }

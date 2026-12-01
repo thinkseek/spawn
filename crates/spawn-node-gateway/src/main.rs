@@ -110,24 +110,35 @@ fn run() -> Result<(), ConfigError> {
     }
     let url = config.database_url.clone();
     let passfile = config.passfile.clone();
-    let gateway = Arc::new(Gateway::new(Settings {
-        primary: key,
-        cells: config.cells.clone(),
-        public_prefix: config.public_prefix.clone(),
-        artifacts: config.artifacts.clone(),
-        results: config.results.clone(),
-        clock: system_clock(),
-        connector: Arc::new(move || {
-            PostgresStore::connect_with_options(
-                &url,
-                &ConnectOptions {
-                    passfile: passfile.clone(),
-                    statement_timeout: Some(STATEMENT_TIMEOUT),
-                },
-            )
-            .map_err(|error| error.to_string())
-        }),
-    }));
+    // The results spool's lock before anything of it is touched: a second
+    // gateway over the same directory (another port, with or without the
+    // admin bridge) stops here, before it sweeps a live upload's parts.
+    let gateway = Arc::new(
+        Gateway::new(Settings {
+            primary: key,
+            cells: config.cells.clone(),
+            public_prefix: config.public_prefix.clone(),
+            artifacts: config.artifacts.clone(),
+            results: config.results.clone(),
+            clock: system_clock(),
+            connector: Arc::new(move || {
+                PostgresStore::connect_with_options(
+                    &url,
+                    &ConnectOptions {
+                        passfile: passfile.clone(),
+                        statement_timeout: Some(STATEMENT_TIMEOUT),
+                    },
+                )
+                .map_err(|error| error.to_string())
+            }),
+        })
+        .map_err(|error| {
+            fail(format!(
+                "results spool {}: {error}",
+                config.results.display()
+            ))
+        })?,
+    );
     gateway.set_rates(config.rates);
     let listener = take_or_bind(&mut sockets, config.listen)?;
     let server =

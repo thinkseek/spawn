@@ -11,7 +11,7 @@ use postgres::error::SqlState;
 use serde_json::{Value, json};
 
 mod common;
-use common::{admin, as_login, store};
+use common::{Schema, admin, as_login, schema_url, store};
 
 fn joined(name: &str, ssh: &str) -> Value {
     json!({
@@ -516,6 +516,542 @@ fn the_node_index_is_built_after_the_schema_and_again_when_invalid() {
         .expect("dropped");
     store.migrate().expect("migrated again");
     assert_eq!(valid(&mut client), Some(true));
+}
+
+/// The build lock of the indexes the store builds concurrently
+/// (`spawn_postgres::nodes::INDEX_LOCK`): its first key.
+const INDEX_LOCK: i32 = 1_399_957_405;
+
+/// The migration lock (`spawn_postgres`'s `MIGRATION_LOCK_KEY`), taken in
+/// the maintenance database (a one-key lock).
+const MIGRATION_LOCK: i64 = 1_399_957_400;
+
+/// The target database's own migration lock (`spawn_postgres`'s
+/// `DATABASE_MIGRATION_LOCK_KEY`), taken by every migration.
+const DATABASE_MIGRATION_LOCK: i64 = 1_399_957_406;
+
+/// A maintenance database no server has: a migration naming it goes on
+/// without the server's lock.
+const NO_MAINTENANCE_DB: &str = "spawn_no_such_maintenance_db";
+
+/// The remote execution index as the store builds it.
+const REMOTE_EXECUTION_DDL: &str = "create index concurrently spawn_events_remote_execution
+     on spawn_events (execution_id, id)
+  where execution_id is not null
+    and (source = 'usage' or event_name = 'agent.observed')";
+
+/// The remote execution index of `schema`, found in that schema alone:
+/// its oid and whether it is valid.
+fn execution_index(client: &mut postgres::Client, schema: &str) -> Option<(u32, bool)> {
+    client
+        .query_opt(
+            "select i.indexrelid::oid, i.indisvalid from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+               join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = $1 and c.relname = 'spawn_events_remote_execution'",
+            &[&schema],
+        )
+        .expect("the catalog")
+        .map(|row| (row.get(0), row.get(1)))
+}
+
+/// An advisory lock, `pg_advisory_lock(<args>)`, held by an owner
+/// connection of its own in `schema` and released when dropped: a failed
+/// assertion's unwinding included, so a migration waiting on it never
+/// hangs the test.
+struct HeldLock {
+    client: postgres::Client,
+    args: String,
+}
+
+impl HeldLock {
+    fn take(schema: &str, args: String) -> Self {
+        let mut client = admin(schema);
+        client
+            .batch_execute(&format!("select pg_advisory_lock({args})"))
+            .expect("the lock");
+        Self { client, args }
+    }
+
+    /// The remote execution index's build lock in `schema`.
+    fn build(schema: &str) -> Self {
+        let args = format!("{INDEX_LOCK}, hashtext('{schema}.spawn_events_remote_execution')");
+        Self::take(schema, args)
+    }
+
+    /// The migration lock, in the database of `schema`.
+    fn migration(schema: &str) -> Self {
+        Self::take(schema, format!("{MIGRATION_LOCK}::bigint"))
+    }
+
+    /// The target database's own migration lock, in the database of
+    /// `schema`.
+    fn database_migration(schema: &str) -> Self {
+        Self::take(schema, format!("{DATABASE_MIGRATION_LOCK}::bigint"))
+    }
+
+    /// Drop the remote execution index and build it again concurrently,
+    /// as the lock's holder, a statement each: answers the build.
+    fn rebuild(&mut self) -> Result<(), postgres::Error> {
+        self.client
+            .batch_execute("drop index spawn_events_remote_execution")
+            .expect("dropped by the lock's holder");
+        self.client
+            .batch_execute("set statement_timeout = '60s'")
+            .expect("statement timeout");
+        self.client.batch_execute(REMOTE_EXECUTION_DDL)
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = self
+            .client
+            .batch_execute(&format!("select pg_advisory_unlock({})", self.args));
+    }
+}
+
+/// A name of its own for a store's sessions: a schema's is longer than a
+/// session name keeps.
+fn session_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    format!("ixmig_{}_{nanos:x}", std::process::id())
+}
+
+/// A store in `schema` whose sessions, its migration lock's included (the
+/// maintenance connection keeps the URL's parameters), are named `name`.
+fn named_store(schema: &str, name: &str) -> spawn_postgres::PostgresStore {
+    spawn_postgres::PostgresStore::connect_with_options(
+        &format!("{}&application_name={name}", schema_url(schema)),
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("the named store")
+}
+
+/// Whether a session named `name` is trying for a lock between
+/// statements, its last statement `try_sql`: seen on three polls running
+/// (past any lock it had at once), within 30 s.
+fn seen_trying(client: &mut postgres::Client, name: &str, try_sql: &str) -> bool {
+    let mut seen = 0;
+    for _ in 0..600 {
+        let trying: bool = client
+            .query_one(
+                "select exists (select 1 from pg_stat_activity
+                                 where application_name = $1
+                                   and pid <> pg_backend_pid()
+                                   and query = $2)",
+                &[&name, &try_sql],
+            )
+            .expect("the activity")
+            .get(0);
+        seen = if trying { seen + 1 } else { 0 };
+        if seen >= 3 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+/// Whether a session named `name` holds the one-key advisory lock `key`
+/// (its key in `objid`), on any database of the server.
+fn holds_lock(client: &mut postgres::Client, name: &str, key: i64) -> bool {
+    client
+        .query_one(
+            "select exists (select 1 from pg_locks l
+                              join pg_stat_activity a on a.pid = l.pid
+                             where l.locktype = 'advisory' and l.objsubid = 1
+                               and l.classid = 0 and l.objid = $1::bigint::oid
+                               and l.granted and a.application_name = $2)",
+            &[&key, &name],
+        )
+        .expect("the locks")
+        .get(0)
+}
+
+/// Whether the sessions named `names` hold no advisory lock (the
+/// migration locks and the index builds' included) within 5 s: a closed
+/// session's go as its backend exits.
+fn no_advisory_locks(client: &mut postgres::Client, names: &[&str]) -> bool {
+    for _ in 0..100 {
+        let held: bool = client
+            .query_one(
+                "select exists (select 1 from pg_locks l
+                                  join pg_stat_activity a on a.pid = l.pid
+                                 where l.locktype = 'advisory'
+                                   and a.application_name = any($1))",
+                &[&names],
+            )
+            .expect("the locks")
+            .get(0);
+        if !held {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+/// The database `client` is in: a maintenance database the test login
+/// reaches, so a migration naming it holds the server's lock there.
+fn current_database(client: &mut postgres::Client) -> String {
+    client
+        .query_one("select current_database()::text", &[])
+        .expect("the database")
+        .get(0)
+}
+
+/// Whether a session named `name` holds or waits for a lock on
+/// `<schema>.spawn_events`.
+fn locks_events(client: &mut postgres::Client, schema: &str, name: &str) -> bool {
+    client
+        .query_one(
+            "select exists (select 1 from pg_locks l
+                              join pg_stat_activity a on a.pid = l.pid
+                             where a.application_name = $1
+                               and l.relation = to_regclass($2)::oid)",
+            &[&name, &format!("{schema}.spawn_events")],
+        )
+        .expect("the locks")
+        .get(0)
+}
+
+/// The remote execution index (AR-5C: a remotely delivered task's
+/// activity) is built as the node index is: after the schema's
+/// transaction, concurrently, valid; a second migration leaves the very
+/// index there; an invalid one is built again.
+#[test]
+fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
+    let (store, schema) = store("nodes_remote_execution_index");
+    let mut client = admin(&schema);
+    let built = execution_index(&mut client, &schema).expect("built by the migration");
+    assert!(built.1, "valid");
+    let sql = include_str!("../sql/schema.sql");
+    assert!(!sql.contains("create index if not exists spawn_events_remote_execution"));
+    store.migrate().expect("migrated again");
+    assert_eq!(
+        execution_index(&mut client, &schema),
+        Some(built),
+        "a second migration: the same index"
+    );
+
+    // A build cut short leaves an invalid index; here a unique one over two
+    // rows of one key, as the schema's owner (no superuser) can cut one
+    // short. The next migration drops it and builds the index anew.
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    for (name, ssh) in [("runner", "spawn-runner"), ("builder", "spawn-builder")] {
+        store.node_record(&joined(name, ssh)).expect("joined");
+    }
+    assert!(
+        counts(&mut client).0 >= 2,
+        "two rows of the control session"
+    );
+    let error = client
+        .batch_execute(
+            "create unique index concurrently spawn_events_remote_execution
+                 on spawn_events (session_id) where session_id = 'session_control'",
+        )
+        .expect_err("two rows of one key");
+    assert_eq!(error.code(), Some(&SqlState::UNIQUE_VIOLATION), "{error}");
+    let invalid = execution_index(&mut client, &schema).expect("left behind");
+    assert!(!invalid.1, "the cut-short build: invalid");
+    store.migrate().expect("migrated again");
+    let rebuilt = execution_index(&mut client, &schema).expect("built again");
+    assert!(
+        rebuilt.1 && rebuilt.0 != invalid.0,
+        "{rebuilt:?} after {invalid:?}"
+    );
+}
+
+/// The remote execution index's build is serialized across connections by
+/// its own advisory lock, tried between statements: a migration waiting on
+/// it holds no snapshot, so the lock's holder builds the index
+/// concurrently meanwhile, and the migration, let through, finds it valid
+/// and keeps it.
+#[test]
+fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild() {
+    let (made, schema) = store("nodes_remote_execution_lock");
+    let mut client = admin(&schema);
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "built by the migration"
+    );
+    let name = session_name();
+    let store = named_store(&schema, &name);
+
+    // Another connection holds the build lock, and with it drops the index
+    // and builds it concurrently while a migration tries for the lock. A
+    // migration waiting in a statement would hold a snapshot the build
+    // waits for: the two would wait on each other.
+    let holders = std::thread::scope(|scope| {
+        let mut lock = HeldLock::build(&schema);
+        let migration = scope.spawn(|| store.migrate());
+        let seen = seen_trying(
+            &mut client,
+            &name,
+            "select pg_try_advisory_lock($1, hashtext($2))",
+        );
+        let built = lock.rebuild();
+        let holders = execution_index(&mut client, &schema);
+        let waited = !migration.is_finished();
+        drop(lock);
+        let migrated = migration.join().expect("no panic");
+        assert!(seen, "the migration tries for the build lock");
+        built.expect("built by the lock's holder while the migration waits");
+        assert!(waited, "the migration waits while the lock is held");
+        migrated.expect("migrated once let through");
+        holders
+    });
+    let holders = holders.expect("the holder's index");
+    assert!(holders.1, "valid");
+    assert_eq!(
+        execution_index(&mut client, &schema),
+        Some(holders),
+        "the holder's index kept"
+    );
+    drop(store);
+    drop(made);
+}
+
+/// Migrations whose maintenance database is their target database (an
+/// install's database `postgres`): two at once both finish, one building
+/// the index; and one waiting for the migration lock tries for it between
+/// statements, so it holds no snapshot and takes no lock on the events
+/// (the schema's `alter table` is not reached): the lock's holder builds
+/// the index concurrently meanwhile, and the migration keeps it.
+#[test]
+fn concurrent_migrations_targeting_the_maintenance_db_do_not_deadlock() {
+    use spawn_postgres::testing::migrate_with_maintenance_db;
+    let (first, schema) = store("nodes_migrate_in_target_db");
+    let mut client = admin(&schema);
+    let database: String = client
+        .query_one("select current_database()::text", &[])
+        .expect("the database")
+        .get(0);
+    let name = session_name();
+    let second = named_store(&schema, &name);
+
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    std::thread::scope(|scope| {
+        let one = scope.spawn(|| migrate_with_maintenance_db(&first, &database));
+        let two = scope.spawn(|| migrate_with_maintenance_db(&second, &database));
+        one.join().expect("no panic").expect("the first migrated");
+        two.join().expect("no panic").expect("the second migrated");
+    });
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "built by one of them"
+    );
+
+    let holders = std::thread::scope(|scope| {
+        let mut lock = HeldLock::migration(&schema);
+        let migration = scope.spawn(|| migrate_with_maintenance_db(&second, &database));
+        let seen = seen_trying(&mut client, &name, "select pg_try_advisory_lock($1)");
+        let built = lock.rebuild();
+        let holders = execution_index(&mut client, &schema);
+        let touching = locks_events(&mut client, &schema, &name);
+        let waited = !migration.is_finished();
+        drop(lock);
+        let migrated = migration.join().expect("no panic");
+        assert!(seen, "the migration tries for the migration lock");
+        built.expect("built by the lock's holder while the migration waits");
+        assert!(
+            !touching,
+            "the waiting migration takes no lock on the events"
+        );
+        assert!(waited, "the migration waits while the lock is held");
+        migrated.expect("migrated once let through");
+        holders
+    });
+    let holders = holders.expect("the holder's index");
+    assert!(holders.1, "valid");
+    assert_eq!(
+        execution_index(&mut client, &schema),
+        Some(holders),
+        "the holder's index kept"
+    );
+    drop(second);
+    drop(first);
+}
+
+/// A migration without the server's lock (its maintenance database out of
+/// reach) and one with it still go one at a time in their database: two at
+/// once both finish, one building the index; and the one without it waits
+/// for the database's own migration lock between statements, holding no
+/// snapshot and taking no lock on the events (the schema's `alter table`
+/// is not reached), while the lock's holder builds the index concurrently;
+/// let through, it keeps the holder's index.
+#[test]
+fn a_fallback_migration_waits_for_a_normal_migrations_index_build() {
+    use spawn_postgres::testing::migrate_with_maintenance_db;
+    let (first, schema) = store("nodes_migrate_fallback");
+    let mut client = admin(&schema);
+    let database = current_database(&mut client);
+    let name = session_name();
+    let second = named_store(&schema, &name);
+
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    std::thread::scope(|scope| {
+        let normal = scope.spawn(|| migrate_with_maintenance_db(&first, &database));
+        let fallback = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        normal
+            .join()
+            .expect("no panic")
+            .expect("the normal one migrated");
+        fallback
+            .join()
+            .expect("no panic")
+            .expect("the fallback one migrated");
+    });
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "built by one of them"
+    );
+
+    let holders = std::thread::scope(|scope| {
+        let mut lock = HeldLock::database_migration(&schema);
+        let migration = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        let seen = seen_trying(&mut client, &name, "select pg_try_advisory_lock($1)");
+        let built = lock.rebuild();
+        let holders = execution_index(&mut client, &schema);
+        let touching = locks_events(&mut client, &schema, &name);
+        let waited = !migration.is_finished();
+        drop(lock);
+        let migrated = migration.join().expect("no panic");
+        assert!(seen, "the fallback migration tries for the database's lock");
+        built.expect("built by the lock's holder while the migration waits");
+        assert!(
+            !touching,
+            "the waiting migration takes no lock on the events"
+        );
+        assert!(waited, "the migration waits while the lock is held");
+        migrated.expect("migrated once let through");
+        holders
+    });
+    let holders = holders.expect("the holder's index");
+    assert!(holders.1, "valid");
+    assert_eq!(
+        execution_index(&mut client, &schema),
+        Some(holders),
+        "the holder's index kept"
+    );
+    drop(second);
+    drop(first);
+}
+
+/// A normal migration (holding the server's lock) also holds the target
+/// database's lock across its index builds: while it is paused at the
+/// remote execution index's build lock, a fallback migration waits on
+/// `pg_try_advisory_lock($1)` without touching `spawn_events`, and both
+/// finish once the build lock is released.
+#[test]
+fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
+    use spawn_postgres::testing::migrate_with_maintenance_db;
+    let (made, schema) = store("nodes_normal_blocks_fallback");
+    let mut client = admin(&schema);
+    let database = current_database(&mut client);
+    let normal_name = session_name();
+    let fallback_name = format!("{normal_name}_fb");
+    let first = named_store(&schema, &normal_name);
+    let second = named_store(&schema, &fallback_name);
+
+    std::thread::scope(|scope| {
+        let build_lock = HeldLock::build(&schema);
+        let normal = scope.spawn(|| migrate_with_maintenance_db(&first, &database));
+        let at_index = seen_trying(
+            &mut client,
+            &normal_name,
+            "select pg_try_advisory_lock($1, hashtext($2))",
+        );
+        let fallback = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        let waiting = seen_trying(
+            &mut client,
+            &fallback_name,
+            "select pg_try_advisory_lock($1)",
+        );
+        let touching = locks_events(&mut client, &schema, &fallback_name);
+        let held_back = !fallback.is_finished();
+        // Paused at its index build, the normal migration holds both the
+        // server's lock and the database's.
+        let has_server_lock = holds_lock(&mut client, &normal_name, MIGRATION_LOCK);
+        let has_db_lock = holds_lock(&mut client, &normal_name, DATABASE_MIGRATION_LOCK);
+        drop(build_lock);
+        let normal_res = normal.join().expect("no panic");
+        let fallback_res = fallback.join().expect("no panic");
+        assert!(at_index, "the normal migration reached its index build");
+        assert!(
+            has_server_lock,
+            "the normal migration holds the server's lock"
+        );
+        assert!(
+            has_db_lock,
+            "the normal migration holds the database's lock"
+        );
+        assert!(waiting, "the fallback migration waits on the database lock");
+        assert!(
+            !touching,
+            "the fallback migration takes no lock on the events"
+        );
+        assert!(
+            held_back,
+            "the fallback migration waits until normal finishes"
+        );
+        normal_res.expect("the normal migration finished");
+        fallback_res.expect("the fallback migration finished");
+    });
+    assert!(
+        no_advisory_locks(&mut client, &[normal_name.as_str(), fallback_name.as_str()]),
+        "no lock outlives the migrations"
+    );
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "valid"
+    );
+    drop(second);
+    drop(first);
+    drop(made);
+}
+
+/// A store whose search path goes on past its schema to another that has
+/// the remote execution index builds its own in its schema: the other's
+/// is neither taken for it nor touched.
+#[test]
+fn the_remote_execution_index_is_built_in_the_stores_own_schema() {
+    let fallback = Schema::new("nodes_index_fallback");
+    let (store, schema) = store("nodes_index_own_schema");
+    let fallback_store = fallback.store();
+    let mut client = admin(&schema);
+    let theirs = execution_index(&mut client, &fallback).expect("the fallback's index");
+    assert!(theirs.1, "valid");
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    assert_eq!(execution_index(&mut client, &schema), None);
+
+    let both = spawn_postgres::PostgresStore::connect_with_options(
+        &schema_url(&format!("{schema}%2C{fallback}")),
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("a store with both schemas on its path");
+    both.migrate().expect("migrated");
+    drop(both);
+    let ours = execution_index(&mut client, &schema).expect("built in the store's schema");
+    assert!(ours.1 && ours.0 != theirs.0, "{ours:?} beside {theirs:?}");
+    assert_eq!(
+        execution_index(&mut client, &fallback),
+        Some(theirs),
+        "the fallback's index untouched"
+    );
+    drop(fallback_store);
+    drop(store);
 }
 
 /// A join reached over tcp or udp: `endpoint` instead of `ssh`.

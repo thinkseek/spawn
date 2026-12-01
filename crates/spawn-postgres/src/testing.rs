@@ -142,6 +142,20 @@ impl TestSchema {
     }
 }
 
+/// Migrate `store` with `maintenance_db` as the server's maintenance
+/// database, where the migration lock is taken: a test names the target
+/// database itself, as an install whose database is `postgres` migrates.
+///
+/// # Errors
+///
+/// As [`PostgresStore::migrate`].
+pub fn migrate_with_maintenance_db(
+    store: &PostgresStore,
+    maintenance_db: &str,
+) -> Result<(), spawn_core::port::StoreError> {
+    store.migrate_in(maintenance_db)
+}
+
 /// Default connection options for tests, resolving libpq passfiles from the test boundary.
 #[must_use]
 pub fn test_connect_options() -> ConnectOptions {
