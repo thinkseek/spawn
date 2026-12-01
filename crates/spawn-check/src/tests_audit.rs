@@ -151,6 +151,11 @@ impl TestFileVisitor<'_> {
         let span_start = func.sig.ident.span().start();
         let line = span_start.line;
         let col = span_start.column + 1;
+        let test_attr_pos = func
+            .attrs
+            .iter()
+            .find(|attr| is_test_attr(attr))
+            .map_or(span_start, |attr| attr.span().start());
 
         let non_empty_stmts: Vec<&Stmt> = func
             .block
@@ -162,8 +167,8 @@ impl TestFileVisitor<'_> {
         if non_empty_stmts.is_empty() {
             self.diagnostics.push(Diagnostic::new(
                 self.path,
-                line,
-                col,
+                test_attr_pos.line,
+                test_attr_pos.column + 1,
                 Severity::Error,
                 CheckKind::EmptyTestBody,
                 format!("test `{name}` has an empty body"),
@@ -211,15 +216,17 @@ impl TestFileVisitor<'_> {
     }
 }
 
+fn is_test_attr(attr: &Attribute) -> bool {
+    let path = attr.path();
+    path.is_ident("test")
+        || path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "test" && path.segments.len() > 1)
+}
+
 fn has_test_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let path = attr.path();
-        path.is_ident("test")
-            || path
-                .segments
-                .last()
-                .is_some_and(|seg| seg.ident == "test" && path.segments.len() > 1)
-    })
+    attrs.iter().any(is_test_attr)
 }
 
 fn has_should_panic_attr(attrs: &[Attribute]) -> bool {

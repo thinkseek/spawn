@@ -12,6 +12,7 @@
 pub mod cache;
 pub mod protected;
 pub mod runner;
+pub mod static_checks;
 pub mod verdict;
 
 pub use cache::BaseCacheKey;
@@ -22,6 +23,7 @@ pub use runner::{
     BaseCacheResult, GateOutcome, GateRequest, ProcessExecutor, RunOutcome, RunTree,
     ScenarioExecutor, ScenarioHeader, ScenarioKind, ScenarioSpec, run_gate,
 };
+pub use static_checks::{StaticCheckInput, StaticCheckStage, StaticRejection, run_static_checks};
 pub use verdict::{
     CannotJudgeFact, EXIT_BASE_DISAGREES, EXIT_HOST_FAULT, EXIT_NO_ROOM, EXIT_OK, GateFact,
     GateVerdict, HostFaultFact, LoadSensitiveEntry, NoRoomFact, RedFailure, VerdictKind,

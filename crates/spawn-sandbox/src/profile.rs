@@ -39,11 +39,28 @@ pub enum MountSpec {
         /// Container path.
         dst: PathBuf,
     },
+    /// Best-effort read-only bind mount (`--ro-bind-try src dst`).
+    RoBindTry {
+        /// Host path.
+        src: PathBuf,
+        /// Container path.
+        dst: PathBuf,
+    },
     /// Read-write bind mount (`--bind src dst`).
     RwBind {
         /// Host path.
         src: PathBuf,
         /// Container path.
+        dst: PathBuf,
+    },
+    /// Ensure a directory exists inside the sandbox (`--dir dst`).
+    Dir {
+        /// Container directory path.
+        dst: PathBuf,
+    },
+    /// Remount an existing sandbox mount read-only (`--remount-ro dst`).
+    RemountRo {
+        /// Container mount path to remount read-only.
         dst: PathBuf,
     },
     /// Empty private tmpfs (`--tmpfs dst`).

@@ -168,3 +168,46 @@ fn probe_profile_and_unset_vars_compile_clean_bwrap_args() {
     );
     assert_eq!(plan.argv.last().map(String::as_str), Some("/bin/true"));
 }
+
+#[test]
+fn emit_mount_args_serializes_mirror_mount_variants() {
+    let mounts = vec![
+        MountSpec::Dir {
+            dst: PathBuf::from("/data"),
+        },
+        MountSpec::Tmpfs {
+            dst: PathBuf::from("/"),
+            size_bytes: None,
+        },
+        MountSpec::RoBindTry {
+            src: PathBuf::from("/usr"),
+            dst: PathBuf::from("/usr"),
+        },
+        MountSpec::Symlink {
+            target: "usr/bin".to_string(),
+            link: PathBuf::from("/bin"),
+        },
+        MountSpec::RemountRo {
+            dst: PathBuf::from("/"),
+        },
+    ];
+    let mut args = Vec::new();
+    spawn_sandbox::emit_mount_args(&mounts, &mut args).expect("emit mirror mounts");
+    assert_eq!(
+        args,
+        vec![
+            "--dir",
+            "/data",
+            "--tmpfs",
+            "/",
+            "--ro-bind-try",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--remount-ro",
+            "/",
+        ]
+    );
+}

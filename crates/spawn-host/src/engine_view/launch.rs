@@ -146,7 +146,7 @@ impl BwrapView {
                 engine_ro_binaries: &engine_ro_binaries,
                 host_inherit_binds: &host_inherit_binds,
             },
-        );
+        )?;
         Ok(Plan {
             words,
             masks,

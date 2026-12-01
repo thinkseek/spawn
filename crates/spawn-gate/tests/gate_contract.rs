@@ -1,0 +1,450 @@
+#![allow(missing_docs)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use spawn_gate::{StaticCheckInput, StaticCheckStage, run_static_checks};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "spawn-gate-contract-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_file(root: &Path, rel: &str, content: &[u8]) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&full, content).expect("write file");
+}
+
+fn setup_base_pair(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let changed_nul = tmp.join("changed.nul");
+    let protected = tmp.join("protected");
+    let base_dir = tmp.join("base");
+    let cand_dir = tmp.join("candidate");
+    fs::create_dir_all(&base_dir).expect("create base");
+    fs::create_dir_all(&cand_dir).expect("create cand");
+
+    fs::write(&changed_nul, b"src/lib.rs\0").expect("write changed.nul");
+    fs::write(
+        &protected,
+        b"# comment\nrsi/\nweb/\n!web/src/\n!web/index.html\n",
+    )
+    .expect("write protected");
+
+    let base_cargo =
+        b"[workspace]\nmembers = [\"crates/lib\"]\n\n[workspace.lints.clippy]\nall = \"deny\"\n";
+    let lib_cargo =
+        b"[package]\nname = \"lib\"\nversion = \"0.1.0\"\n\n[lints]\nworkspace = true\n";
+    let lib_rs = b"#![deny(missing_docs)]\n//! A library.\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() {\n        assert_eq!(1, 1);\n    }\n}\n";
+
+    write_file(&base_dir, "Cargo.toml", base_cargo);
+    write_file(&base_dir, "crates/lib/Cargo.toml", lib_cargo);
+    write_file(&base_dir, "crates/lib/src/lib.rs", lib_rs);
+
+    write_file(&cand_dir, "Cargo.toml", base_cargo);
+    write_file(&cand_dir, "crates/lib/Cargo.toml", lib_cargo);
+    write_file(&cand_dir, "crates/lib/src/lib.rs", lib_rs);
+
+    (changed_nul, protected, base_dir, cand_dir)
+}
+
+#[test]
+fn paths_stage_enforces_newline_missing_protected_and_exceptions() {
+    let tmp = TempDir::new("paths-a");
+    let (changed_nul, protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+
+    let ok = run_static_checks(
+        StaticCheckStage::All,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            touched_rust_path: None,
+        },
+    )
+    .expect("run ok");
+    assert_eq!(ok, None);
+
+    fs::write(&changed_nul, b"new\nline\0value\0").expect("write newline path");
+    let rej = run_static_checks(
+        StaticCheckStage::Paths,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            ..Default::default()
+        },
+    )
+    .expect("newline check")
+    .expect("must reject");
+    assert_eq!(rej.reason, "a changed path holds a newline");
+    assert!(rej.stdout_lines[0].starts_with("| a changed path holds a newline: "));
+
+    fs::write(&changed_nul, b"value\0").expect("write clean changed");
+    let missing_protected = tmp.path().join("no-such-protected");
+    let rej = run_static_checks(
+        StaticCheckStage::Paths,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&missing_protected),
+            ..Default::default()
+        },
+    )
+    .expect("missing protected")
+    .expect("must reject");
+    assert_eq!(rej.reason, "the scenarios directory has no protected list");
+    assert!(rej.stdout_lines.is_empty());
+
+    fs::write(&changed_nul, b"web/src/app.ts\0web/index.html\0").expect("allowed web paths");
+    assert_eq!(
+        run_static_checks(
+            StaticCheckStage::Paths,
+            &StaticCheckInput {
+                changed_nul_path: Some(&changed_nul),
+                protected_path: Some(&protected),
+                ..Default::default()
+            },
+        )
+        .expect("allowed web check"),
+        None
+    );
+
+    fs::write(&changed_nul, b"web/vite.config.js\0").expect("blocked web path");
+    let rej = run_static_checks(
+        StaticCheckStage::Paths,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            ..Default::default()
+        },
+    )
+    .expect("blocked web check")
+    .expect("must reject");
+    assert_eq!(rej.reason, "candidate touches protected paths");
+    assert!(rej.stdout_lines[0].contains("| candidate touches protected paths:"));
+}
+
+#[test]
+fn paths_stage_enforces_build_scripts_and_planted_dirs() {
+    let tmp = TempDir::new("paths-b");
+    let (changed_nul, protected, _base_dir, _cand_dir) = setup_base_pair(tmp.path());
+
+    fs::write(&changed_nul, b"crates/x/build.rs\0.cargo/config.toml\0").expect("build-time paths");
+    let rej = run_static_checks(
+        StaticCheckStage::Paths,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            ..Default::default()
+        },
+    )
+    .expect("build-time path check")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "candidate adds build-time code (build.rs or .cargo/)"
+    );
+
+    fs::write(
+        &changed_nul,
+        b"crates/lib/node_modules/.bin/tsc\0target/debug/spawn\0",
+    )
+    .expect("planted paths");
+    let rej = run_static_checks(
+        StaticCheckStage::Paths,
+        &StaticCheckInput {
+            changed_nul_path: Some(&changed_nul),
+            protected_path: Some(&protected),
+            ..Default::default()
+        },
+    )
+    .expect("planted dir check")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "candidate changes a path under node_modules/ or target/"
+    );
+}
+
+#[test]
+fn build_keys_and_workspace_lint_inheritance_contracts() {
+    let tmp = TempDir::new("lints-a");
+    let (changed_nul, protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"[package]\nname = \"x\"\n[build-dependencies]\ncc = \"1\"\n[profile.dev.build-override]\nopt-level = 1\n[lints]\nworkspace = true\n",
+    );
+    assert_eq!(
+        run_static_checks(
+            StaticCheckStage::BuildKeys,
+            &StaticCheckInput {
+                candidate_dir: Some(&cand_dir),
+                ..Default::default()
+            },
+        )
+        .expect("build-deps allowed"),
+        None
+    );
+
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"package = { name = \"x\", \"build\" = \"gen.rs\" }\n[lints]\nworkspace = true\n",
+    );
+    let rej = run_static_checks(
+        StaticCheckStage::BuildKeys,
+        &StaticCheckInput {
+            candidate_dir: Some(&cand_dir),
+            ..Default::default()
+        },
+    )
+    .expect("quoted build key")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "candidate adds build-time code (a build key in Cargo.toml)"
+    );
+    assert!(rej.stdout_lines[0].contains("crates/x/Cargo.toml"));
+
+    for valid in [
+        b"[package]\nname = \"kdf\"\n\n[lints]\nworkspace = true # strict\n".as_slice(),
+        b"[package]\nname = \"kdf\"\n\nlints.workspace=true\n".as_slice(),
+        b"[package]\nname = \"kdf\"\n\nlints = {  workspace =true }\n".as_slice(),
+    ] {
+        write_file(&cand_dir, "crates/x/Cargo.toml", valid);
+        assert_eq!(
+            run_static_checks(
+                StaticCheckStage::All,
+                &StaticCheckInput {
+                    changed_nul_path: Some(&changed_nul),
+                    protected_path: Some(&protected),
+                    base_dir: Some(&base_dir),
+                    candidate_dir: Some(&cand_dir),
+                    touched_rust_path: None,
+                },
+            )
+            .expect("valid inheritance"),
+            None
+        );
+    }
+}
+
+#[test]
+fn lint_overrides_missing_inheritance_and_crate_attrs() {
+    let tmp = TempDir::new("lints-b");
+    let (_changed_nul, _protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"[package]\nname = \"x\"\n\n[lints]\nworkspace = true\n\n[lints.clippy]\nall = \"allow\"\n",
+    );
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            ..Default::default()
+        },
+    )
+    .expect("extra lint table")
+    .expect("must reject");
+    assert_eq!(rej.reason, "candidate changes lint configuration");
+
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"[package]\nname = \"x\"\n",
+    );
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            ..Default::default()
+        },
+    )
+    .expect("lint-free new crate")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "crate crates/x is new and lacks `[lints] workspace = true` in its Cargo.toml; add it (a crate new in the candidate must inherit the workspace's lints)"
+    );
+    assert!(rej.stdout_lines[0].contains("./crates/x/Cargo.toml"));
+
+    write_file(
+        &cand_dir,
+        "crates/x/Cargo.toml",
+        b"[package]\nname = \"x\"\nlints.workspace = true\n",
+    );
+    write_file(
+        &cand_dir,
+        "crates/lib/src/lib.rs",
+        b"#![forbid(unsafe_code)]\n#![deny(missing_docs)]\n//! A library.\n",
+    );
+    assert_eq!(
+        run_static_checks(
+            StaticCheckStage::LintsAndTests,
+            &StaticCheckInput {
+                base_dir: Some(&base_dir),
+                candidate_dir: Some(&cand_dir),
+                ..Default::default()
+            },
+        )
+        .expect("forbid unsafe allowed"),
+        None
+    );
+
+    write_file(
+        &cand_dir,
+        "crates/lib/src/lib.rs",
+        b"#![allow(\n    clippy::all,\n)]\n//! A library.\n",
+    );
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            ..Default::default()
+        },
+    )
+    .expect("relaxed crate lint")
+    .expect("must reject");
+    assert_eq!(rej.reason, "candidate relaxes crate-level lints");
+}
+
+#[test]
+fn touched_rust_tests_enforce_empty_body_and_ast_tautologies_and_cli_reason_file() {
+    let tmp = TempDir::new("tests");
+    let (changed_nul, protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+    let touched = tmp.path().join("touched-rust");
+
+    // 1. Empty test body reports the #[test] attribute line for test-gate.sh parity.
+    let rs_empty = "\
+pub fn one() -> u32 { 1 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test(flavor = \"current_thread\")]
+    async fn d() {}
+}
+";
+    write_file(&cand_dir, "tests/extra.rs", rs_empty.as_bytes());
+    fs::write(&touched, "tests/extra.rs\t5-6\n").expect("write touched");
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            touched_rust_path: Some(&touched),
+            ..Default::default()
+        },
+    )
+    .expect("empty test check")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "candidate adds or edits a test with an empty body (tests/extra.rs:5 d)"
+    );
+
+    // 2. Tautological assertion (`assert!(true)`) and swallowed result rejected by AST audit.
+    let rs_assert_true = "\
+#[test]
+fn b() {
+    assert!(true);
+}
+";
+    write_file(&cand_dir, "tests/extra.rs", rs_assert_true.as_bytes());
+    fs::write(&touched, "tests/extra.rs\t1-4\n").expect("write touched");
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            touched_rust_path: Some(&touched),
+            ..Default::default()
+        },
+    )
+    .expect("assert!(true) check")
+    .expect("must reject");
+    assert!(rej.reason.contains("assert!(true)"), "{}", rej.reason);
+
+    // 3. Uncompilable body without assertions passes pre-build static check so cargo reports build failure.
+    let rs_broken_type = "\
+#[test]
+fn broken() {
+    let x: u32 = \"no\";
+}
+";
+    write_file(&cand_dir, "tests/extra.rs", rs_broken_type.as_bytes());
+    assert_eq!(
+        run_static_checks(
+            StaticCheckStage::All,
+            &StaticCheckInput {
+                changed_nul_path: Some(&changed_nul),
+                protected_path: Some(&protected),
+                base_dir: Some(&base_dir),
+                candidate_dir: Some(&cand_dir),
+                touched_rust_path: Some(&touched),
+            },
+        )
+        .expect("broken type test passes pre-build static check"),
+        None
+    );
+
+    // 4. End-to-end CLI invocation writes --reason-file and exits 1 on violation.
+    write_file(&cand_dir, "tests/extra.rs", rs_assert_true.as_bytes());
+    let reason_file = tmp.path().join("static.reason");
+    let bin = env!("CARGO_BIN_EXE_spawn-gate");
+    let output = Command::new(bin)
+        .args([
+            "static-check",
+            "--stage",
+            "lints-and-tests",
+            "--base-dir",
+            base_dir.to_str().expect("utf8"),
+            "--candidate-dir",
+            cand_dir.to_str().expect("utf8"),
+            "--touched-rust",
+            touched.to_str().expect("utf8"),
+            "--reason-file",
+            reason_file.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run spawn-gate binary");
+    assert_eq!(output.status.code(), Some(1));
+    let reason = fs::read_to_string(&reason_file).expect("read reason file");
+    assert!(reason.contains("assert!(true)"), "{reason}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("spawn-check AST audit"), "{stdout}");
+}

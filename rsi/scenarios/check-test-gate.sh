@@ -27,7 +27,8 @@ base=${SPAWN_BASELINE_TREE-}
 if [ -n "$base" ] && [ -d "$base" ]; then
     same=1
     for path in scripts/rsi scripts/disk.sh scripts/stage.sh scripts/pg-url.sh rsi/scenarios/protected \
-        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh; do
+        rsi/scenarios/check-schema-upgrade.sh scripts/blackbox/scenario-db.sh \
+        crates/spawn-gate crates/spawn-check; do
         if [ -e "$path" ] || [ -e "$base/$path" ]; then
             diff -rq -- "$base/$path" "$path" >/dev/null 2>&1 || {
                 same=""
@@ -47,12 +48,16 @@ fi
 # beside it. That path is the sandbox's own /tmp/test-gate (on disk, in the
 # gate's scratch) mounted there by a bwrap of its own: the sandbox's $HOME
 # is a tmpfs, and the suite's trees and builds are not to be held in memory.
+cargo test --offline -p spawn-gate --test gate_contract
+cargo build --offline --quiet -p spawn-gate
 mkdir -p /tmp/test-gate "$HOME/test-gate"
 exec bwrap --dev-bind / / --bind /tmp/test-gate "$HOME/test-gate" --chdir "$PWD" sh -c '
     set -eu
     root=$HOME/test-gate
-    mkdir -p "$root/tree/rsi" "$root/tmp"
+    mkdir -p "$root/tree/rsi" "$root/tmp" "$root/bin"
     cp -a scripts "$root/tree/"
     cp -a rsi/scenarios "$root/tree/rsi/"
-    TMPDIR=$root/tmp exec sh "$root/tree/scripts/rsi/test-gate.sh"
+    cp target/debug/spawn-gate "$root/bin/spawn-gate"
+    chmod 0755 "$root/bin/spawn-gate"
+    SPAWN_GATE_BIN="$root/bin/spawn-gate" TMPDIR="$root/tmp" exec sh "$root/tree/scripts/rsi/test-gate.sh"
 '

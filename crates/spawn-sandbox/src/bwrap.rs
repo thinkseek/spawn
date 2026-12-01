@@ -90,6 +90,11 @@ pub fn emit_mount_args(
                 let d = validate_abs_path(dst)?;
                 bwrap_args.extend(["--ro-bind".to_string(), s, d]);
             }
+            MountSpec::RoBindTry { src, dst } => {
+                let s = validate_abs_path(src)?;
+                let d = validate_abs_path(dst)?;
+                bwrap_args.extend(["--ro-bind-try".to_string(), s, d]);
+            }
             MountSpec::RwBind { src, dst } => {
                 let s = validate_abs_path(src)?;
                 let d = validate_abs_path(dst)?;
@@ -100,6 +105,14 @@ pub fn emit_mount_args(
                     });
                 }
                 bwrap_args.extend(["--bind".to_string(), s, d]);
+            }
+            MountSpec::Dir { dst } => {
+                let d = validate_abs_path(dst)?;
+                bwrap_args.extend(["--dir".to_string(), d]);
+            }
+            MountSpec::RemountRo { dst } => {
+                let d = validate_abs_path(dst)?;
+                bwrap_args.extend(["--remount-ro".to_string(), d]);
             }
             MountSpec::Tmpfs { dst, size_bytes } => {
                 let d = validate_abs_path(dst)?;

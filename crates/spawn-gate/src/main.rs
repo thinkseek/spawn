@@ -5,16 +5,20 @@
 
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests, audit_rust_tests_in_ranges};
-use spawn_gate::{BaseCacheKey, ProtectedRules, check_protected_and_build};
+use spawn_gate::{
+    BaseCacheKey, ProtectedRules, StaticCheckInput, StaticCheckStage, check_protected_and_build,
+    run_static_checks,
+};
 use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxProfile};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("static-check") => cmd_static_check(&args[1..]),
         Some("check-protected") => cmd_check_protected(&args[1..]),
         Some("check-protected-stdin") => cmd_check_protected_stdin(&args[1..]),
         Some("audit-rust") => cmd_audit_rust(&args[1..]),
@@ -27,9 +31,94 @@ fn main() -> ExitCode {
         }
         _ => {
             println!(
-                "Usage:\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust <file.rs>...\n  spawn-gate audit-touched <touched-tsv-file> <candidate-dir>\n  spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir>"
+                "Usage:\n  spawn-gate static-check [--stage all|paths|build-keys|lints-and-tests] [--changed-nul <file>] [--protected <file>] [--base-dir <dir>] [--candidate-dir <dir>] [--touched-rust <tsv>] [--reason-file <path>]\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust <file.rs>...\n  spawn-gate audit-touched <touched-tsv-file> <candidate-dir>\n  spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir>"
             );
             ExitCode::SUCCESS
+        }
+    }
+}
+
+struct StaticCheckCliOpts {
+    stage: StaticCheckStage,
+    changed_nul: Option<PathBuf>,
+    protected: Option<PathBuf>,
+    base_dir: Option<PathBuf>,
+    candidate_dir: Option<PathBuf>,
+    touched_rust: Option<PathBuf>,
+    reason_file: Option<PathBuf>,
+}
+
+fn parse_static_check_args(args: &[String]) -> Result<StaticCheckCliOpts, String> {
+    let mut stage = StaticCheckStage::All;
+    let mut changed_nul = None;
+    let mut protected = None;
+    let mut base_dir = None;
+    let mut candidate_dir = None;
+    let mut touched_rust = None;
+    let mut reason_file = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let val = args
+            .get(idx + 1)
+            .ok_or_else(|| format!("{flag} requires a value"))?;
+        match flag {
+            "--stage" => stage = StaticCheckStage::parse(val)?,
+            "--changed-nul" => changed_nul = Some(PathBuf::from(val)),
+            "--protected" => protected = Some(PathBuf::from(val)),
+            "--base-dir" => base_dir = Some(PathBuf::from(val)),
+            "--candidate-dir" => candidate_dir = Some(PathBuf::from(val)),
+            "--touched-rust" => touched_rust = Some(PathBuf::from(val)),
+            "--reason-file" => reason_file = Some(PathBuf::from(val)),
+            other => return Err(format!("unknown static-check flag `{other}`")),
+        }
+        idx += 2;
+    }
+    Ok(StaticCheckCliOpts {
+        stage,
+        changed_nul,
+        protected,
+        base_dir,
+        candidate_dir,
+        touched_rust,
+        reason_file,
+    })
+}
+
+fn cmd_static_check(args: &[String]) -> ExitCode {
+    let opts = match parse_static_check_args(args) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("static-check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let input = StaticCheckInput {
+        changed_nul_path: opts.changed_nul.as_deref(),
+        protected_path: opts.protected.as_deref(),
+        base_dir: opts.base_dir.as_deref(),
+        candidate_dir: opts.candidate_dir.as_deref(),
+        touched_rust_path: opts.touched_rust.as_deref(),
+    };
+    match run_static_checks(opts.stage, &input) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(rej)) => {
+            for line in &rej.stdout_lines {
+                println!("{line}");
+            }
+            if let Some(rf) = &opts.reason_file {
+                if let Err(err) = fs::write(rf, &rej.reason) {
+                    eprintln!("static-check: cannot write reason file: {err}");
+                    return ExitCode::from(2);
+                }
+            } else {
+                eprintln!("{}", rej.reason);
+            }
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("static-check: {err}");
+            ExitCode::from(2)
         }
     }
 }
