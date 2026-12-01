@@ -12,7 +12,8 @@ use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, Sou
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
-    ArchiveCounted, ArchiveFile, ArchivedMessage, PostgresStore, SessionFile, SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, PostgresStore, SessionFile,
+    SessionMessage,
 };
 
 mod common;
@@ -1350,4 +1351,163 @@ fn the_sessions_record_waits_for_an_open_engine_fold_and_then_yields() {
         "{done}"
     );
     assert_eq!(held(&mut watch), 0, "no sessions' copy");
+}
+
+/// The archive's count reads what the store knows of all its agents in one
+/// call: their marks, and which have an execution.
+#[test]
+fn the_archives_agents_marks_and_executions_are_read_at_once() {
+    let (store, _schema) = store("cost_archive_state");
+    let (_mission, _task, worker) = one_task(&store);
+    started(&store, &worker, 1);
+    let file = |name: &str, length: i64| ArchiveFile {
+        file: name.to_string(),
+        length,
+        modified_ms: 7,
+    };
+    store
+        .cost_archive_mark(&worker.agent, &[file("b.jsonl", 2), file("a.jsonl", 1)])
+        .expect("mark");
+    store
+        .cost_archive_mark("agent_nobody_9", &[file("n.jsonl", 3)])
+        .expect("mark");
+    store
+        .cost_archive_mark("agent_not_asked_7", &[file("x.jsonl", 4)])
+        .expect("mark");
+    assert_eq!(
+        store.cost_archive_state(&[]).expect("state"),
+        ArchiveState::default()
+    );
+    let asked = [
+        worker.agent.clone(),
+        "agent_nobody_9".to_string(),
+        "agent_none_8".to_string(),
+    ];
+    let state = store.cost_archive_state(&asked).expect("state");
+    assert_eq!(
+        state.marks,
+        [
+            (
+                worker.agent.clone(),
+                vec![file("a.jsonl", 1), file("b.jsonl", 2)]
+            ),
+            ("agent_nobody_9".to_string(), vec![file("n.jsonl", 3)]),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>(),
+        "the asked agents' marks alone, each by file"
+    );
+    assert_eq!(
+        state.executed,
+        std::iter::once(worker.agent.clone()).collect::<std::collections::BTreeSet<_>>(),
+        "only an agent with an execution.started record"
+    );
+}
+
+/// `sql` with its JSON `params` on a connection of its own, on a thread:
+/// its answer, or none while it waits.
+fn called_aside(
+    schema: &str,
+    sql: &'static str,
+    params: (Value, Value),
+) -> (
+    std::sync::mpsc::Receiver<Result<Value, String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut client = admin(schema);
+    let (sent, answer) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let done = client
+            .query_one(sql, &[&params.0, &params.1])
+            .map(|row| row.get::<_, Value>(0))
+            .map_err(|error| error.to_string());
+        let _ = sent.send(done);
+    });
+    (answer, thread)
+}
+
+/// A call that has nothing to write to the cost record takes no lock: the
+/// archive's messages of an agent with no execution, and a sessions' file
+/// mark with no message, answer while another connection holds the lock.
+/// One with a message to place still waits for it.
+#[test]
+fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
+    let (store, schema) = store("cost_lock_free");
+    let (_mission, _task, worker) = one_task(&store);
+    started(&store, &worker, 1);
+    let now = store.database_now_ms().expect("now");
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let wait = std::time::Duration::from_secs(5);
+
+    let nobody = serde_json::to_value([
+        archived("agent_nobody_9", "msg_a", "model-x", now, 5),
+        archived("agent_nobody_9", "msg_b", "model-x", now, 6),
+    ])
+    .expect("messages");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_archive_record($1, $2)",
+        (prices(3.0), nobody),
+    );
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered while the lock is held")
+        .expect("archive");
+    thread.join().expect("thread");
+    assert_eq!(done, json!({"counted": 0, "unplaced": 2}));
+
+    let mark = serde_json::to_value([SessionFile {
+        file: "p/s.jsonl".to_string(),
+        inode: 1,
+        offset_bytes: 10,
+        length: 10,
+        modified_ms: 1,
+    }])
+    .expect("files");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_session_record($1, '[]'::jsonb, $2)",
+        (json!({}), mark),
+    );
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered while the lock is held")
+        .expect("mark");
+    thread.join().expect("thread");
+    assert_eq!(done["counted"], json!(0), "{done}");
+
+    // A message to place: it waits for the lock, then counts.
+    let placed = serde_json::to_value([archived(&worker.agent, "msg_c", "model-x", now, 7)])
+        .expect("messages");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_archive_record($1, $2)",
+        (prices(3.0), placed),
+    );
+    assert!(
+        answer
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err(),
+        "no answer while the lock is held"
+    );
+    held.commit().expect("release");
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered")
+        .expect("archive");
+    thread.join().expect("thread");
+    assert_eq!(done, json!({"counted": 1, "unplaced": 0}));
+    assert_eq!(
+        store
+            .cost_session_files()
+            .expect("marks")
+            .into_iter()
+            .map(|mark| mark.file)
+            .collect::<Vec<_>>(),
+        vec!["p/s.jsonl".to_string()],
+        "the mark alone was written"
+    );
 }

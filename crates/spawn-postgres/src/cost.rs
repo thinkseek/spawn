@@ -5,6 +5,8 @@
 //! of the UTC day. Every sum is the database's (`numeric`): exact, never
 //! rounded to cents.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::Value;
 use spawn_core::port::StoreError;
 
@@ -419,6 +421,46 @@ impl PostgresStore {
             .collect())
     }
 
+    /// What the archive's count must know of `agents` before it reads a
+    /// file, in two statements whatever their number: each one's marks (as
+    /// [`Self::cost_archive_files`] gives them), and which of them have an
+    /// `execution.started` record (an agent with none can have no message
+    /// counted: `spawn_cost_archive_record` places none of its messages).
+    pub fn cost_archive_state(&self, agents: &[String]) -> Result<ArchiveState, StoreError> {
+        let mut state = ArchiveState::default();
+        if agents.is_empty() {
+            return Ok(state);
+        }
+        for row in self.query(
+            "select agent_id, file, length, modified_ms from spawn_cost_archive_files
+              where agent_id = any($1) order by agent_id, file",
+            &[&agents],
+        )? {
+            state
+                .marks
+                .entry(row.get(0))
+                .or_default()
+                .push(ArchiveFile {
+                    file: row.get(1),
+                    length: row.get(2),
+                    modified_ms: row.get(3),
+                });
+        }
+        // One index probe per agent (`spawn_events (agent_id, event_name,
+        // id)`), never a scan of the log.
+        for row in self.query(
+            "select a.agent_id from unnest($1::text[]) as a(agent_id)
+              where exists (select 1 from spawn_events s
+                             where s.agent_id = a.agent_id
+                               and s.event_name = 'execution.started'
+                               and s.execution_id is not null)",
+            &[&agents],
+        )? {
+            state.executed.insert(row.get(0));
+        }
+        Ok(state)
+    }
+
     /// Mark `files` of `agent` counted as they are now; the agent's other
     /// marks (files gone from its directory) are dropped.
     pub fn cost_archive_mark(&self, agent: &str, files: &[ArchiveFile]) -> Result<(), StoreError> {
@@ -474,6 +516,16 @@ pub struct ArchiveCounted {
     pub counted: i64,
     /// Number of archived messages skipped because no execution matched the agent/time.
     pub unplaced: i64,
+}
+
+/// What [`PostgresStore::cost_archive_state`] read of the archive's agents.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArchiveState {
+    /// Each agent's marked files, by agent, each list by file (an agent
+    /// with no mark is absent).
+    pub marks: BTreeMap<String, Vec<ArchiveFile>>,
+    /// The agents with at least one `execution.started` record.
+    pub executed: BTreeSet<String>,
 }
 
 /// An archive file as the loop counted it.

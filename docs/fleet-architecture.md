@@ -1980,10 +1980,13 @@ it per execution and prices it (objective 041;
   execution running at the message's time (the latest started at or before
   it; one timed before all of them, the agent's first), the task the agent
   held then by the rule above, and that task's mission, priced when
-  recorded (`spawn_cost_archive_record`, owner only, in batches of 500). A
+  recorded (`spawn_cost_archive_record`, owner only, in batches of 200). A
   message the record holds keeps what it holds; a message of an agent with
   no recorded execution is not counted, and the loop's log says how many it
-  skipped. `spawn_cost_archive_files` marks each file counted with its
+  skipped. The marks of every agent and which agents have an execution are
+  read first, in one call for all of them; an agent with no execution is
+  counted as skipped without a call to the store, and a call with no
+  message to place takes no cost-record lock. `spawn_cost_archive_files` marks each file counted with its
   length and modification time: an agent whose files are all as marked is
   not read again, one with any file changed is read whole. A file that
   cannot be read, or a line that is not JSON, is skipped; an agent whose

@@ -17,17 +17,21 @@
 //! message's time) and keeps any message it already holds as it is, so
 //! counting again adds nothing.
 //!
-//! The work is bounded by what the archive holds, one agent at a time: an
-//! agent whose files are all as the store marked them when they were last
-//! counted (their length and modification time) is not read again; the
-//! others are read whole (a message's lines may sit in any copy) and sent
-//! in batches of [`BATCH`]. A file that cannot be read, or a line that is
-//! not JSON, is skipped; an agent whose count fails is logged and left
-//! unmarked, so the next start counts it again.
+//! The work is bounded by what the archive holds, one agent at a time,
+//! after one read of what the store knows of them all (their marks, and
+//! which have an execution): an agent whose files are all as the store
+//! marked them when they were last counted (their length and modification
+//! time) is not read again; an agent with no execution is read here and its
+//! messages said skipped, with no call to the store (it would place none of
+//! them); the others are read whole (a message's lines may sit in any copy)
+//! and sent in batches of [`BATCH`]. A file that cannot be read, or a line
+//! that is not JSON, is skipped; an agent whose count fails is logged and
+//! left unmarked, so the next start counts it again.
 //!
 //! Each batch is one call to the store, one transaction, under the cost
-//! record's lock (cost coverage 1b): while it runs the loop's cost step
-//! waits for it, one batch at most. The log says the longest call.
+//! record's lock (cost coverage 1b) when it has a message to count: while
+//! it runs the loop's cost step waits for it, one batch at most. The log
+//! says the longest call.
 
 use std::collections::BTreeMap;
 use std::io::BufRead;
@@ -35,12 +39,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use spawn_core::event::EventKind;
-use spawn_postgres::{ArchiveCounted, ArchiveFile, ArchivedMessage, PostgresStore};
+use spawn_postgres::{ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, PostgresStore};
 
 use super::{Prices, plural};
 
-/// The most messages one call to the store carries.
-pub(crate) const BATCH: usize = 500;
+/// The most messages one call to the store carries (each call holds the
+/// cost record's lock while it runs: kept short over a remote database).
+pub(crate) const BATCH: usize = 200;
 
 /// The longest the counter waits between tries to reach the database.
 const MOST_WAIT: Duration = Duration::from_mins(5);
@@ -85,13 +90,38 @@ pub(crate) fn start(root: Option<&Path>, prices: &Prices) {
 /// Count every agent of `archive` the store lacks messages of: the lines
 /// for the loop's log (what it counted, the messages of agents with no
 /// execution it skipped, and each agent it could not count).
+///
+/// What the store knows of the agents (their marks, and which have an
+/// execution) is read first, in one call for them all
+/// ([`PostgresStore::cost_archive_state`]); an agent with no execution is
+/// counted here, without a call: the store would place none of its
+/// messages, so they are skipped as it would skip them (and, as then, its
+/// files stay unmarked, so a later start counts it again once it has one).
 pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> Vec<String> {
     let mut lines = Vec::new();
+    let agents = agents(archive);
+    let names: Vec<String> = agents.iter().map(|(agent, _)| agent.clone()).collect();
+    let state = match store.cost_archive_state(&names) {
+        Ok(state) => state,
+        Err(error) => {
+            lines.push(format!("cost: archive: reading its marks: {error}"));
+            return lines;
+        }
+    };
     let mut total = ArchiveCounted::default();
     let mut unplaced_agents = 0_usize;
     let mut longest = None;
-    for (agent, directory) in agents(archive) {
-        match count_agent(store, &agent, &directory, prices, &mut longest) {
+    for (agent, directory) in agents {
+        let marked = state.marks.get(&agent).map_or(&[][..], Vec::as_slice);
+        let counted = files(&directory).and_then(|now| match plan(&now, marked, &state, &agent) {
+            Plan::Unchanged => Ok(ArchiveCounted::default()),
+            Plan::NoExecution => Ok(ArchiveCounted {
+                counted: 0,
+                unplaced: unplaced(&directory, &now),
+            }),
+            Plan::Record => record_agent(store, &agent, &directory, now, prices, &mut longest),
+        });
+        match counted {
             Ok(counted) => {
                 total.counted += counted.counted;
                 total.unplaced += counted.unplaced;
@@ -124,6 +154,86 @@ pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> V
         ));
     }
     lines
+}
+
+/// What the count does with one agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// Its files are as they were marked: nothing.
+    Unchanged,
+    /// It has no execution: its messages are counted as skipped, here.
+    NoExecution,
+    /// Read its files and send their messages to the store.
+    Record,
+}
+
+/// The plan for `agent`, whose files are `now` and were `marked`.
+fn plan(now: &[ArchiveFile], marked: &[ArchiveFile], state: &ArchiveState, agent: &str) -> Plan {
+    if now == marked {
+        Plan::Unchanged
+    } else if state.executed.contains(agent) {
+        Plan::Record
+    } else {
+        Plan::NoExecution
+    }
+}
+
+/// The messages of an agent's `files` the store would count (an id and a
+/// model; a line gives a time), for an agent with no execution: what it
+/// would answer as `unplaced`. A file that cannot be read is skipped.
+fn unplaced(directory: &Path, files: &[ArchiveFile]) -> i64 {
+    let mut messages = BTreeMap::new();
+    for file in files {
+        let _ = fold_file(&directory.join(&file.file), &mut messages);
+    }
+    let valid = messages
+        .iter()
+        .filter(|(id, folded)| !id.is_empty() && !folded.model.is_empty())
+        .count();
+    i64::try_from(valid).unwrap_or(i64::MAX)
+}
+
+/// Count one agent with an execution whose files are not as last marked:
+/// read them all (`now`), send what they hold in batches, and mark the
+/// files read once every message found its execution. `longest` keeps the
+/// longest call.
+fn record_agent(
+    store: &PostgresStore,
+    agent: &str,
+    directory: &Path,
+    now: Vec<ArchiveFile>,
+    prices: &Prices,
+    longest: &mut Option<Duration>,
+) -> Result<ArchiveCounted, String> {
+    let mut messages = BTreeMap::new();
+    let mut read = Vec::with_capacity(now.len());
+    for file in now {
+        // A file that cannot be read is skipped, and not marked.
+        if fold_file(&directory.join(&file.file), &mut messages).is_ok() {
+            read.push(file);
+        }
+    }
+    let messages: Vec<ArchivedMessage> = messages
+        .into_iter()
+        .map(|(id, folded)| folded.message(agent, id))
+        .collect();
+    let mut counted = ArchiveCounted::default();
+    for batch in messages.chunks(BATCH) {
+        let started = Instant::now();
+        let done = store
+            .cost_archive_record(prices.as_value(), batch)
+            .map_err(|error| format!("recording its messages: {error}"))?;
+        let took = started.elapsed();
+        *longest = Some(longest.map_or(took, |was| was.max(took)));
+        counted.counted += done.counted;
+        counted.unplaced += done.unplaced;
+    }
+    if counted.unplaced == 0 {
+        store
+            .cost_archive_mark(agent, &read)
+            .map_err(|error| format!("marking its files: {error}"))?;
+    }
+    Ok(counted)
 }
 
 /// Whether `name` is plain (letters, digits, `-`, `_`), as the archive
@@ -197,54 +307,6 @@ fn files(directory: &Path) -> Result<Vec<ArchiveFile>, String> {
         .collect();
     found.sort_by(|left, right| left.file.cmp(&right.file));
     Ok(found)
-}
-
-/// Count one agent: nothing when its files are as last marked; else read
-/// them all, send what they hold in batches, and mark the files read once
-/// every message found its execution. `longest` keeps the longest call.
-fn count_agent(
-    store: &PostgresStore,
-    agent: &str,
-    directory: &Path,
-    prices: &Prices,
-    longest: &mut Option<Duration>,
-) -> Result<ArchiveCounted, String> {
-    let now = files(directory)?;
-    let marked = store
-        .cost_archive_files(agent)
-        .map_err(|error| format!("its marks: {error}"))?;
-    if now == marked {
-        return Ok(ArchiveCounted::default());
-    }
-    let mut messages = BTreeMap::new();
-    let mut read = Vec::with_capacity(now.len());
-    for file in now {
-        // A file that cannot be read is skipped, and not marked.
-        if fold_file(&directory.join(&file.file), &mut messages).is_ok() {
-            read.push(file);
-        }
-    }
-    let messages: Vec<ArchivedMessage> = messages
-        .into_iter()
-        .map(|(id, folded)| folded.message(agent, id))
-        .collect();
-    let mut counted = ArchiveCounted::default();
-    for batch in messages.chunks(BATCH) {
-        let started = Instant::now();
-        let done = store
-            .cost_archive_record(prices.as_value(), batch)
-            .map_err(|error| format!("recording its messages: {error}"))?;
-        let took = started.elapsed();
-        *longest = Some(longest.map_or(took, |was| was.max(took)));
-        counted.counted += done.counted;
-        counted.unplaced += done.unplaced;
-    }
-    if counted.unplaced == 0 {
-        store
-            .cost_archive_mark(agent, &read)
-            .map_err(|error| format!("marking its files: {error}"))?;
-    }
-    Ok(counted)
 }
 
 /// One message as its lines so far say it: its earliest line's time and
@@ -354,7 +416,9 @@ mod tests {
     use serde_json::json;
     use spawn_postgres::PostgresStore;
 
-    use super::{Folded, copy_file, count, fold_file};
+    use spawn_postgres::{ArchiveFile, ArchiveState};
+
+    use super::{Folded, Plan, copy_file, count, fold_file, plan, unplaced};
     use crate::cost::Prices;
 
     fn line(id: &str, model: &str, at: &str, usage: [u64; 4]) -> String {
@@ -440,6 +504,71 @@ mod tests {
             )],
             "zero usage, other lines and a line that is not JSON count nothing"
         );
+    }
+
+    fn marked(name: &str, length: i64) -> ArchiveFile {
+        ArchiveFile {
+            file: name.to_string(),
+            length,
+            modified_ms: 7,
+        }
+    }
+
+    /// An agent's files as marked cost nothing; changed, they are sent to
+    /// the store only when the agent has an execution to count them for.
+    #[test]
+    fn only_an_agent_with_an_execution_and_changed_files_calls_the_store() {
+        let mut state = ArchiveState::default();
+        state.executed.insert("agent_w_1".to_string());
+        let now = [marked("n.jsonl", 10)];
+        assert_eq!(plan(&now, &now, &state, "agent_w_1"), Plan::Unchanged);
+        assert_eq!(plan(&now, &now, &state, "agent_none_2"), Plan::Unchanged);
+        let before = [marked("n.jsonl", 5)];
+        assert_eq!(plan(&now, &before, &state, "agent_w_1"), Plan::Record);
+        assert_eq!(plan(&now, &[], &state, "agent_w_1"), Plan::Record);
+        assert_eq!(
+            plan(&now, &before, &state, "agent_none_2"),
+            Plan::NoExecution
+        );
+        assert_eq!(plan(&now, &[], &state, "agent_none_2"), Plan::NoExecution);
+    }
+
+    /// An agent with no execution: its messages are counted here as the
+    /// store would answer `unplaced`, once per message across its copies,
+    /// and a file that cannot be read is skipped.
+    #[test]
+    fn an_agent_with_no_execution_is_counted_without_the_store() {
+        let root = scratch("unplaced");
+        std::fs::write(
+            root.join("n.jsonl"),
+            [
+                line("m1", "x", "2026-11-10T10:00:05.000Z", [10, 1, 0, 0]),
+                "not json\n".to_string(),
+                line("m2", "x", "2026-11-10T10:01:00.000Z", [3, 0, 0, 0]),
+                line("m0", "x", "2026-11-10T10:01:00.000Z", [0, 0, 0, 0]),
+            ]
+            .concat(),
+        )
+        .expect("write");
+        std::fs::write(
+            root.join("n.1.jsonl"),
+            [
+                line("m1", "x", "2026-11-10T10:00:01.000Z", [12, 1, 0, 0]),
+                line("m3", "y", "2026-11-10T10:02:00.000Z", [1, 0, 0, 0]),
+            ]
+            .concat(),
+        )
+        .expect("write");
+        let files = [
+            marked("gone.jsonl", 1),
+            marked("n.1.jsonl", 1),
+            marked("n.jsonl", 1),
+        ];
+        let said = unplaced(&root, &files);
+        let none = unplaced(&root, &[]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(said, 3, "m1 once, m2, m3; zero usage counts nothing");
+        assert_eq!(none, 0);
     }
 
     /// Owner SQL in the case's schema.
