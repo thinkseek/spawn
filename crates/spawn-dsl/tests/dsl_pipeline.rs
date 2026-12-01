@@ -126,3 +126,58 @@ scenario "empty-asserts" {
     let err = compile_gate_spec(no_assert).expect_err("must require assertion");
     assert!(err.to_string().contains("assert_*"), "{err}");
 }
+
+#[test]
+fn repo_specs_match_generated_artifacts_with_zero_drift() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let specs_dir = repo_root.join("specs");
+    let fold_dir = specs_dir.join("folds");
+    let gen_fold_dir = specs_dir.join("generated/folds");
+    let gate_dir = specs_dir.join("gates");
+    let gen_gate_dir = specs_dir.join("generated/gates");
+
+    let mut fold_count = 0usize;
+    for entry in fs::read_dir(&fold_dir).expect("read specs/folds") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("fold") {
+            continue;
+        }
+        fold_count += 1;
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
+        let src = fs::read_to_string(&path).expect("read .fold");
+        let compiled = compile_fold_spec(&src).expect("compile .fold");
+
+        let sql = fs::read_to_string(gen_fold_dir.join(format!("{stem}.sql"))).expect("read .sql");
+        assert_eq!(sql, compiled.sql, "SQL drift for {stem}.fold");
+        let rust = fs::read_to_string(gen_fold_dir.join(format!("{stem}.rs"))).expect("read .rs");
+        assert_eq!(rust, compiled.rust, "Rust drift for {stem}.fold");
+        let ts = fs::read_to_string(gen_fold_dir.join(format!("{stem}.ts"))).expect("read .ts");
+        assert_eq!(ts, compiled.typescript, "TS drift for {stem}.fold");
+    }
+    assert!(fold_count >= 2, "expected at least 2 .fold specs");
+
+    let mut gate_count = 0usize;
+    for entry in fs::read_dir(&gate_dir).expect("read specs/gates") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("gate") {
+            continue;
+        }
+        gate_count += 1;
+        let stem = path.file_stem().and_then(|s| s.to_str()).expect("stem");
+        let src = fs::read_to_string(&path).expect("read .gate");
+        let bundle = compile_gate_spec(&src).expect("compile .gate");
+
+        let mut expected_ir = serde_json::to_string_pretty(&bundle.ir).expect("serialize ir");
+        expected_ir.push('\n');
+        let ir = fs::read_to_string(gen_gate_dir.join(format!("{stem}.ir.json")))
+            .expect("read .ir.json");
+        assert_eq!(ir, expected_ir, "IR JSON drift for {stem}.gate");
+
+        let sh = fs::read_to_string(gen_gate_dir.join(format!("{stem}.sh"))).expect("read .sh");
+        assert_eq!(sh, bundle.posix_sh, "POSIX sh drift for {stem}.gate");
+    }
+    assert!(gate_count >= 2, "expected at least 2 .gate specs");
+}
