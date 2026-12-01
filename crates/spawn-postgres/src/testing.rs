@@ -513,9 +513,10 @@ fn database_urls(
     })
 }
 
-/// Rewrite a `scheme://...` URL's database path to `db` (`None` keeps the
-/// existing path) and normalize its userinfo to the resolved config's user
-/// and password (percent-encoded). The raw authority's host:port part is
+/// Rewrite a `scheme://...` URL's database path to `db` (`None` materializes
+/// the resolved control database into the path) and normalize its userinfo to
+/// the resolved config's user and password (percent-encoded). The raw
+/// authority's host:port part is
 /// preserved verbatim, so a percent-encoded socket directory such as
 /// `%2Ftmp%2Fsodsock` stays in the host. Query pairs for `dbname`, `user`
 /// and `password` are dropped because those parts are normalized into the
@@ -551,7 +552,16 @@ fn rewrite_url(raw: &str, db: Option<&str>, resolved: &postgres::Config) -> Resu
 
     let path = match db {
         Some(db) => format!("/{db}"),
-        None => tail.split('?').next().unwrap_or("").to_string(),
+        // The control rewrite must name the resolved control database in the
+        // path: the driver gives a `?dbname=` query pair precedence over the
+        // path, and that pair is stripped from the rebuilt query below.
+        // Keeping the raw path would therefore lose the control database for
+        // URLs whose database comes only from `?dbname=` (no path) or whose
+        // path is overridden by the query.
+        None => match resolved.get_dbname().filter(|name| !name.is_empty()) {
+            Some(name) => format!("/{name}"),
+            None => tail.split('?').next().unwrap_or("").to_string(),
+        },
     };
     let mut rebuilt = format!("{scheme}://{authority_out}{path}");
     if let Some(query) = tail.find('?').map(|index| &tail[index + 1..]) {
@@ -970,10 +980,40 @@ mod tests {
         ))
     }
 
-    /// Remove the userinfo password from a `scheme://user:password@host/...`
-    /// URL, yielding `scheme://user@host/...` (a passfile-only setup). A
+    /// RAII owner of a test's private passfile directory: the directory and
+    /// its 0600 passfile are removed when the guard leaves scope, including
+    /// when an assertion panics and the test unwinds. Construct it (which
+    /// creates the directory) BEFORE writing the password file.
+    #[must_use = "bind the guard to a variable; the directory is removed on drop"]
+    struct TempPassDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempPassDir {
+        fn new(label: &str) -> Self {
+            let path = unique_temp_path(label, ".d");
+            std::fs::create_dir_all(&path).expect("create the passfile directory");
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempPassDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Remove every password from a test control URL so the passfile is the
+    /// sole credential source: the userinfo password
+    /// (`scheme://user:password@host/...`) and a query `password=...` pair,
+    /// matching the normalization the production `rewrite_url` performs. A
     /// literal `:` separating user from password is the first unescaped colon
-    /// in the userinfo; encoded colons are `%3A` and stay untouched.
+    /// in the userinfo; encoded colons are `%3A` and stay untouched. All
+    /// other query pairs are preserved.
     fn strip_userinfo_password(url: &str) -> String {
         let (scheme, rest) = url.split_once("://").expect("a scheme:// URL");
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -986,7 +1026,68 @@ mod tests {
             },
             None => authority.to_string(),
         };
-        format!("{scheme}://{authority_out}{tail}")
+        // Keep the path part (everything before the first '?') and drop
+        // `password=` query pairs, exactly as rewrite_url filters its query.
+        let (path_part, query) = match tail.find('?') {
+            Some(index) => (&tail[..index], Some(&tail[index + 1..])),
+            None => (tail, None),
+        };
+        let mut stripped = format!("{scheme}://{authority_out}{path_part}");
+        if let Some(query) = query {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with("password="))
+                .collect();
+            if !kept.is_empty() {
+                stripped.push('?');
+                stripped.push_str(&kept.join("&"));
+            }
+        }
+        stripped
+    }
+
+    /// Round-3 finding 3: the passfile-only control URL must strip BOTH the
+    /// userinfo password and a query `password=` pair, while keeping the user,
+    /// database and unrelated query parameters; each stripped form reads back
+    /// through `postgres::Config` with no password.
+    #[test]
+    fn strip_userinfo_password_removes_userinfo_and_query_passwords() {
+        let via_userinfo =
+            strip_userinfo_password("postgres://u:secret@host:5432/spawn_test?sslmode=disable");
+        assert_eq!(
+            via_userinfo,
+            "postgres://u@host:5432/spawn_test?sslmode=disable"
+        );
+        let cfg: postgres::Config = via_userinfo
+            .parse()
+            .expect("the userinfo-stripped URL parses");
+        assert!(cfg.get_password().is_none());
+        assert_eq!(cfg.get_user(), Some("u"));
+        assert_eq!(cfg.get_dbname(), Some("spawn_test"));
+        assert_eq!(cfg.get_ports(), &[5432]);
+
+        let via_query = strip_userinfo_password(
+            "postgres://u@host/spawn_test?password=qsecret&sslmode=disable",
+        );
+        assert_eq!(via_query, "postgres://u@host/spawn_test?sslmode=disable");
+        let cfg: postgres::Config = via_query.parse().expect("the query-stripped URL parses");
+        assert!(cfg.get_password().is_none());
+        assert_eq!(cfg.get_user(), Some("u"));
+        assert_eq!(cfg.get_dbname(), Some("spawn_test"));
+
+        let query_only = strip_userinfo_password("postgres://u@host/spawn_test?password=qsecret");
+        assert_eq!(query_only, "postgres://u@host/spawn_test");
+        let cfg: postgres::Config = query_only
+            .parse()
+            .expect("the query-only-stripped URL parses");
+        assert!(cfg.get_password().is_none());
+
+        let both = strip_userinfo_password("postgres://u:p@host/db?password=pw&sslmode=disable");
+        assert_eq!(both, "postgres://u@host/db?sslmode=disable");
+        let cfg: postgres::Config = both.parse().expect("the both-stripped URL parses");
+        assert!(cfg.get_password().is_none());
+        assert_eq!(cfg.get_user(), Some("u"));
+        assert_eq!(cfg.get_dbname(), Some("db"));
     }
 
     /// Review item 1: a `DROP DATABASE ... WITH (FORCE)` blocked on a held
@@ -1136,9 +1237,8 @@ mod tests {
     fn database_urls_carry_the_resolved_passfile_credentials() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = unique_temp_path("db-url-pf", ".d");
-        std::fs::create_dir_all(&dir).expect("create the passfile directory");
-        let pf = dir.join("pgpass");
+        let dir_guard = TempPassDir::new("db-url-pf");
+        let pf = dir_guard.join("pgpass");
         // The password contains '@', ':' and '/': the ':' is passfile-escaped
         // (`\:` decodes to ':'), and userinfo encoding must percent-encode all
         // three special bytes.
@@ -1183,7 +1283,66 @@ mod tests {
             Some(b"p@ss:word/1".as_slice()),
             "the inline password must survive passfile re-resolution"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-3 finding 1: a control URL whose database is named by a
+    /// `?dbname=` query pair — with no path at all, or with a path the query
+    /// overrides — must rewrite to a control URL that materializes the
+    /// resolved control database in its path and passes the read-back
+    /// validation on dbname, user, host, port and password. The per-database
+    /// URL still names the fresh `spawn_db_*` database.
+    #[test]
+    fn control_url_dbname_query_is_materialized_into_the_control_path() {
+        for raw in [
+            "postgres://u:p@host?dbname=spawn_test",
+            "postgres://u:p@host/other?dbname=spawn_test",
+        ] {
+            let urls = super::database_urls(raw, "spawn_db_qdb_case", None)
+                .expect("the URLs build from the ?dbname= control URL");
+            let control: postgres::Config = urls
+                .control
+                .parse()
+                .expect("the rewritten control URL parses");
+            assert_eq!(
+                control.get_dbname(),
+                Some("spawn_test"),
+                "control read-back dbname for raw URL {raw} (rewritten {})",
+                urls.control
+            );
+            assert_eq!(
+                control.get_user(),
+                Some("u"),
+                "control user for raw URL {raw}"
+            );
+            assert_eq!(
+                control.get_hosts(),
+                &[postgres::config::Host::Tcp(String::from("host"))],
+                "control host for raw URL {raw}"
+            );
+            assert_eq!(
+                control.get_ports(),
+                &[5432],
+                "control port for raw URL {raw}"
+            );
+            assert_eq!(
+                control.get_password(),
+                Some(b"p".as_slice()),
+                "control password for raw URL {raw}"
+            );
+
+            let database: postgres::Config = urls
+                .database
+                .parse()
+                .expect("the rewritten database URL parses");
+            assert_eq!(database.get_dbname(), Some("spawn_db_qdb_case"));
+            assert_eq!(database.get_user(), Some("u"));
+            assert_eq!(
+                database.get_hosts(),
+                &[postgres::config::Host::Tcp(String::from("host"))]
+            );
+            assert_eq!(database.get_ports(), &[5432]);
+            assert_eq!(database.get_password(), Some(b"p".as_slice()));
+        }
     }
 
     /// Review item 3 end to end against the live test cluster: take the
@@ -1228,9 +1387,10 @@ mod tests {
             None => "localhost".to_string(),
         };
 
-        let dir = unique_temp_path("db-pf-e2e", ".d");
-        std::fs::create_dir_all(&dir).expect("create the passfile directory");
-        let pf = dir.join("pgpass");
+        // The RAII guard exists before the password file is written and removes
+        // the directory (passfile included) on scope exit or panic unwind.
+        let dir_guard = TempPassDir::new("db-pf-e2e");
+        let pf = dir_guard.join("pgpass");
         let escape = |value: &str| value.replace('\\', "\\\\").replace(':', "\\:");
         let password_text = String::from_utf8_lossy(password).into_owned();
         let line = format!(
@@ -1257,7 +1417,12 @@ mod tests {
         let own_config: postgres::Config = database.url().parse().expect("the guard URL parses");
         assert_eq!(own_config.get_user(), Some(user.as_str()));
         assert_eq!(own_config.get_dbname(), Some(name.as_str()));
-        assert_eq!(own_config.get_password(), Some(password));
+        // Compare without `assert_eq!`: its failure output would print the
+        // resolved ambient password bytes into captured test logs.
+        assert!(
+            own_config.get_password() == Some(password),
+            "resolved password mismatch (redacted)"
+        );
 
         let store = database.store();
         drop(store);
@@ -1289,7 +1454,8 @@ mod tests {
                 "the guard dropped the passfile-made role {role}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        // `dir_guard` removes the private passfile directory here (and on
+        // panic unwind) via its Drop impl.
     }
 
     /// Review item 6: a `DROP ROLE` failure is collected by
