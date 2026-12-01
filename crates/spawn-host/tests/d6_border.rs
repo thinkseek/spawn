@@ -1489,6 +1489,52 @@ fn an_import_through_an_arc_ledger_records_its_commits_in_one_batch() {
     );
 }
 
+/// A fresh root sharing the ledger rebuilds every recorded commit whose
+/// envelope it lacks (`reuse_recorded` declines them) and records the
+/// rebuilt rows in one batched call, as a first import does: the rows are
+/// the ledger's own (v1 snapshots of the same commits), so each id the
+/// batch answers is the one built, and every ref names the same snapshot
+/// as on the first root.
+#[test]
+fn a_fresh_root_reimport_records_its_rebuilt_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record_fresh");
+    let bare = chain_repo(&scratch, 4);
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+
+    let first_cas = CasMerkleStore::open(scratch.join("cas-1")).expect("open first cas");
+    let first = adapter
+        .import_bare_repo(&first_cas, &ledger, "batched-fresh", &bare, "first root")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(ledger.batched_records.load(Ordering::Relaxed), 1);
+
+    let fresh = CasMerkleStore::open(scratch.join("cas-2")).expect("open fresh cas");
+    let second = adapter
+        .import_bare_repo(&fresh, &ledger, "batched-fresh", &bare, "fresh root")
+        .expect("the fresh root rebuilds and records the ledger's rows");
+    assert_eq!(
+        second.snapshots_imported, 4,
+        "every row lacks its envelope on the fresh root"
+    );
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        2,
+        "the rebuilt commits are recorded in one batched call"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+    for (a, b) in first.refs.iter().zip(&second.refs) {
+        assert_eq!(a.git_ref, b.git_ref);
+        assert_eq!(a.snapshot, b.snapshot, "{}", a.git_ref);
+        assert!(fresh.cas().has(&b.snapshot), "{}", b.git_ref);
+    }
+    assert_eq!(first.refs.len(), second.refs.len());
+}
+
 /// Two D6 projects that import the same history share its rows, because a
 /// row is content-addressed storage; `project` says which project recorded
 /// it. Sharing the row is not cross-project access: each project may name
@@ -1965,13 +2011,19 @@ fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
 /// root lacks has a later checkpoint on top, no ref has it as its tip. The
 /// refusal names a ref that reaches it (`refs/heads/spawn/w1`), never the
 /// first ref listed (`refs/heads/main`, which does not reach it).
+///
+/// The fresh root rebuilds every commit (`reuse_recorded` declines rows
+/// whose envelope it lacks), and the import records in one batch: the
+/// refusal comes before that batch, so the tip, whose parent is the
+/// ancestor's missing row, never reaches the ledger as a Git OID mapped
+/// elsewhere, and nothing of the refused import is recorded.
 #[test]
 #[allow(clippy::too_many_lines)] // the v1 import, two native checkpoints, a fresh root
 fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
     let scratch = Scratch::new("v2_missing_ancestor");
     let source_repo = chain_repo(&scratch, 1);
     let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
-    let ledger = InMemoryRefLedger::new();
+    let ledger = CountingLedger::default();
     let adapter = GitBorderAdapter::new();
     let imported = adapter
         .import_bare_repo(&cas, &ledger, "v2-ancestor", &source_repo, "import v1")
@@ -2053,11 +2105,16 @@ fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
         .expect("export");
 
     let fresh = CasMerkleStore::open(scratch.join("cas-fresh")).expect("fresh cas");
+    let batched_before = ledger.batched_records.load(Ordering::Relaxed);
+    let single_before = ledger.single_records.load(Ordering::Relaxed);
     let error = adapter
         .import_bare_repo(&fresh, &ledger, "v2-ancestor", &mirror, "fresh root")
         .expect_err("the missing envelope is refused");
     let D6StoreError::MissingSnapshotObject {
-        reference, git_oid, ..
+        reference,
+        git_oid,
+        snapshot,
+        ..
     } = &error
     else {
         panic!("{error:?}");
@@ -2067,7 +2124,18 @@ fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
         &ancestor.git_oid.to_hex(),
         "the first checkpoint missing is the ancestor: {error}"
     );
+    assert_eq!(snapshot, &ancestor.snapshot.to_string(), "{error}");
     assert_eq!(reference, "refs/heads/spawn/w1", "{error}");
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        batched_before,
+        "the refused import records no batch"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        single_before,
+        "nor any single row"
+    );
 }
 
 /// Review probe (P2-5): materializing a D6-only landing candidate writes

@@ -977,6 +977,26 @@ impl GitBorderAdapter {
                     actual: projected_oid.to_hex(),
                 });
             }
+            // A row the ledger already holds under another id (a native
+            // `spawn-commit-v2` whose envelope [`Self::reuse_recorded`]
+            // found missing here) is the id the ledger will answer. Refuse
+            // it now, in history order: the batch below would otherwise
+            // carry this commit's children with parents naming the digest
+            // built here, which the ledger never records, and fail on them
+            // as a Git OID mapped elsewhere before naming the missing
+            // envelope.
+            if let Some(row) = recorded.get(commit_oid)
+                && row.id != snap_id
+                && !store.cas().has(&row.id)
+            {
+                return Err(self.missing_canonical_snapshot(
+                    project,
+                    source_repo,
+                    &raw_refs,
+                    commit_oid,
+                    &row.id,
+                ));
+            }
 
             commit_map.insert(
                 *commit_oid,
@@ -1073,18 +1093,38 @@ impl GitBorderAdapter {
             };
             if entry.0 != canonical_id {
                 if !store.cas().has(&canonical_id) {
-                    return Err(D6StoreError::MissingSnapshotObject {
-                        project: project.to_string(),
-                        reference: self.reaching_ref(source_repo, raw_refs, commit_oid),
-                        git_oid: commit_oid.to_hex(),
-                        snapshot: canonical_id.to_string(),
-                        missing: canonical_id.to_string(),
-                    });
+                    return Err(self.missing_canonical_snapshot(
+                        project,
+                        source_repo,
+                        raw_refs,
+                        commit_oid,
+                        &canonical_id,
+                    ));
                 }
                 entry.0 = canonical_id;
             }
         }
         Ok(())
+    }
+
+    /// The refusal for a commit the ledger records as `canonical`, a
+    /// snapshot whose envelope this root's CAS lacks: names the project, a
+    /// ref that reaches the commit, its Git OID and the missing digest.
+    fn missing_canonical_snapshot(
+        &self,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        commit_oid: &GitOid,
+        canonical: &Digest,
+    ) -> D6StoreError {
+        D6StoreError::MissingSnapshotObject {
+            project: project.to_string(),
+            reference: self.reaching_ref(source_repo, raw_refs, commit_oid),
+            git_oid: commit_oid.to_hex(),
+            snapshot: canonical.to_string(),
+            missing: canonical.to_string(),
+        }
     }
 
     /// Whether `recorded`, the ledger's row of one of this import's commits,
