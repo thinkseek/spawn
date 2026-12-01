@@ -17,6 +17,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rustix::fs::{Mode, OFlags};
+
 use sha2::{Digest as _, Sha256};
 use spawn_node_proto::Limit;
 use spawn_node_proto::codec::hex;
@@ -41,6 +43,11 @@ const RESULT_FILES: [&str; 6] = [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART, 
 /// What an upload writing anew removes first: a result an earlier upload
 /// left without its `meta.json` (the commit point) is no result.
 const UNCOMMITTED: [&str; 5] = [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART];
+
+/// The spool's lock in its root: held by the one gateway serving it, for
+/// its whole life ([`Spool::open`]). Not a `<job>.<epoch>` directory: no
+/// scan counts it, and no result is ever named so.
+pub const SPOOL_LOCK: &str = ".spool.lock";
 
 /// The most the results spool holds (§1.5): past it a result is answered
 /// `503 busy` and the node sends it again later.
@@ -102,11 +109,7 @@ pub fn store(
     match std::fs::read(dir.join(META)) {
         Ok(stored) if stored == meta_line => return Ok(Stored::Same),
         Ok(_) => {
-            let sink = &mut io::sink();
-            copy_checked(Limit::ResultLog, log_bytes, log_sha256, body, sink)?;
-            if let Some((bytes, sha256)) = bundle {
-                copy_checked(Limit::ResultBundle, bytes, sha256, body, sink)?;
-            }
+            check(log_bytes, log_sha256, bundle, body)?;
             return Err(Refused::Conflict);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -137,6 +140,24 @@ pub fn store(
     std::fs::rename(&meta_part, dir.join(META))?;
     File::open(dir)?.sync_all()?;
     Ok(Stored::Written)
+}
+
+/// `body` read whole and checked against its line (`log_bytes` and
+/// `log_sha256`, then `bundle`'s length and SHA-256), never written: a
+/// result refused whatever it holds is still the sender's error first when
+/// it does not match its own line ([`Refused::Mismatch`]).
+pub fn check(
+    log_bytes: u64,
+    log_sha256: &str,
+    bundle: Option<(u64, &str)>,
+    body: &mut impl Read,
+) -> Result<(), Refused> {
+    let sink = &mut io::sink();
+    copy_checked(Limit::ResultLog, log_bytes, log_sha256, body, sink)?;
+    if let Some((bytes, sha256)) = bundle {
+        copy_checked(Limit::ResultBundle, bytes, sha256, body, sink)?;
+    }
+    Ok(())
 }
 
 /// `bytes` bytes of `body` into `part` ([`copy_checked`]), synced.
@@ -301,6 +322,8 @@ pub struct Spool {
     root: PathBuf,
     cap: u64,
     held: Mutex<Held>,
+    /// [`SPOOL_LOCK`], locked: no other gateway sweeps or writes here.
+    _lock: File,
 }
 
 /// What the running uploads hold: their bytes, and each one's directory,
@@ -323,12 +346,39 @@ pub struct Reservation<'a> {
 }
 
 impl Spool {
-    /// The spool of the results under `root`, at most `cap` bytes. No
-    /// upload runs yet, so every [`UPLOAD_PARTS`] file under `root` is a
-    /// leftover of an earlier process (a crash, a failed rename): removed.
-    /// One that cannot be is logged and stays counted as disk, as does any
-    /// other file.
-    pub fn open(root: &Path, cap: u64) -> Self {
+    /// The spool of the results under `root` (made when absent), at most
+    /// `cap` bytes, once this process holds `root`'s [`SPOOL_LOCK`]: an
+    /// error, nothing touched, while another gateway (or spool) holds it.
+    /// Then no upload runs, so every [`UPLOAD_PARTS`] file under `root` is
+    /// a leftover of an earlier process (a crash, a failed rename):
+    /// removed. One that cannot be is logged and stays counted as disk, as
+    /// does any other file.
+    pub fn open(root: &Path, cap: u64) -> io::Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let lock = File::from(rustix::fs::open(
+            root.join(SPOOL_LOCK),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        if !lock.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}/{SPOOL_LOCK} is not a regular file", root.display()),
+            ));
+        }
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{}/{SPOOL_LOCK} is held by another gateway: its uploads are live",
+                        root.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
         match result_dirs(root) {
             Ok(dirs) => {
                 for dir in &dirs {
@@ -342,11 +392,12 @@ impl Spool {
             }
             Err(error) => eprintln!("spawn-node-gateway: results spool sweep: {error}"),
         }
-        Self {
+        Ok(Self {
             root: root.to_path_buf(),
             cap,
             held: Mutex::new(Held::default()),
-        }
+            _lock: lock,
+        })
     }
 
     /// The bytes the spool counts against its cap now: the disk under its
@@ -580,7 +631,7 @@ mod tests {
     #[test]
     fn concurrent_uploads_share_the_spool_cap() {
         let root = scratch("spool");
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         let (a, b) = (
             result_dir(&root, "agent-a", 1),
             result_dir(&root, "agent-b", 1),
@@ -629,7 +680,7 @@ mod tests {
     #[test]
     fn a_retry_at_the_cap_writes_nothing_and_a_conflict_checks_its_body() {
         let root = scratch("spool-retry");
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         let a = result_dir(&root, "agent-a", 1);
         let log = b"hello log";
         let meta = b"{\"m\":1}";
@@ -686,7 +737,7 @@ mod tests {
             std::fs::write(old.join(name), [0_u8; 30]).unwrap();
         }
         std::fs::write(old.join(LOG), b"stale").unwrap();
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         for name in [LOG_PART, BUNDLE_PART, META_PART] {
             assert!(!old.join(name).exists(), "{name} swept");
         }
@@ -729,7 +780,7 @@ mod tests {
         let (log, bundle) = (b"agent log".as_slice(), b"PACK bundle bytes".as_slice());
         let meta = b"{\"m\":1}";
         let whole = (log.len() + bundle.len() + meta.len()) as u64;
-        let spool = Spool::open(&root, 2 * whole);
+        let spool = Spool::open(&root, 2 * whole).unwrap();
         let upload = spool.reserve(&a, whole).unwrap().expect("room");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("orphan.part"), [0_u8; 3]).unwrap();
@@ -773,7 +824,7 @@ mod tests {
     #[test]
     fn a_stray_part_counts_while_its_directory_is_reserved() {
         let root = scratch("spool-stray");
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         let a = result_dir(&root, "agent-a", 1);
         std::fs::create_dir_all(&a).unwrap();
         std::fs::write(a.join("orphan.part"), [0_u8; 30]).unwrap();
@@ -803,7 +854,7 @@ mod tests {
     #[test]
     fn a_reservation_removes_stale_parts_or_fails_closed() {
         let root = scratch("spool-stale");
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         let a = result_dir(&root, "agent-a", 1);
         std::fs::create_dir_all(&a).unwrap();
         for name in UPLOAD_PARTS {
@@ -863,7 +914,7 @@ mod tests {
 
         // A result reclaimed between scans: the spool reads on.
         let root = scratch("spool-vanish");
-        let spool = Spool::open(&root, 100);
+        let spool = Spool::open(&root, 100).unwrap();
         let gone_dir = result_dir(&root, "agent-gone", 1);
         std::fs::create_dir_all(&gone_dir).unwrap();
         std::fs::write(gone_dir.join(LOG), [0_u8; 10]).unwrap();
@@ -873,6 +924,36 @@ mod tests {
         let upload = spool.reserve(&a, 40).unwrap().expect("room");
         assert_eq!(spool.used().unwrap(), 40);
         drop(upload);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The spool's root is one gateway's: while a first spool holds it
+    /// with an upload's part live, a second open (another gateway over the
+    /// same directory) fails and unlinks nothing; once the first is gone,
+    /// the second takes it and sweeps what was left.
+    #[test]
+    fn a_second_spool_over_a_held_root_fails_and_sweeps_nothing() {
+        let root = scratch("spool-lock");
+        let first = Spool::open(&root, 100).unwrap();
+        let a = result_dir(&root, "agent-a", 1);
+        let upload = first.reserve(&a, 40).unwrap().expect("room");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join(LOG_PART), [0_u8; 20]).unwrap();
+        let second = Spool::open(&root, 100);
+        assert_eq!(
+            second.as_ref().map(|_| ()).map_err(io::Error::kind),
+            Err(io::ErrorKind::WouldBlock)
+        );
+        assert!(a.join(LOG_PART).exists(), "the live part is untouched");
+        assert_eq!(first.used().unwrap(), 40, "the lock file counts nothing");
+        drop(second);
+        // The first gateway gone with its part left (a crash): the next
+        // one's sweep removes it.
+        std::mem::forget(upload);
+        drop(first);
+        let next = Spool::open(&root, 100).unwrap();
+        assert!(!a.join(LOG_PART).exists(), "swept once the root is free");
+        assert_eq!(next.used().unwrap(), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

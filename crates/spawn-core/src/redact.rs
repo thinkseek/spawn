@@ -108,6 +108,13 @@ pub fn redact_event(kind: &mut EventKind) {
             }
             redact_strings(metadata);
         }
+        // A remote node's model call (AR-5C): its ids are the node's text.
+        EventKind::ModelUsage {
+            message_id, model, ..
+        } => {
+            clean(message_id);
+            clean(model);
+        }
         EventKind::AgentQueueUpdated { summary, error, .. } => {
             if let Some(text) = summary.as_mut() {
                 clean(text);
@@ -1818,5 +1825,32 @@ mod tests {
             let expected = format!("Deployment\nOK\n{value}\nA PGP key ends with [redacted] here.");
             assert_eq!(crate::redact::redact(&text), expected);
         }
+    }
+
+    /// A remote node's model call carries the node's text in its message
+    /// id and model: both are redacted.
+    #[test]
+    fn a_model_calls_message_id_and_model_are_redacted() {
+        let mut usage = EventKind::ModelUsage {
+            message_id: "msg ghp_0123456789abcdefghij012345".to_string(),
+            model: "opus sk-ant-secret1234567890abcdef".to_string(),
+            at_ms: 1,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+        };
+        redact_event(&mut usage);
+        let EventKind::ModelUsage {
+            message_id, model, ..
+        } = &usage
+        else {
+            panic!("still a model call");
+        };
+        assert_eq!(message_id, &format!("msg {REDACTED}"));
+        assert!(
+            !model.contains("sk-ant-secret") && model.contains(REDACTED),
+            "{model}"
+        );
     }
 }

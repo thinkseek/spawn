@@ -30,8 +30,8 @@ use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey};
 use spawn_postgres::testing::{TestDatabase, TestSchema};
 use spawn_postgres::{
-    ConnectOptions, NodeAction, PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec,
-    RemoteJobState,
+    ConnectOptions, FaultNext, FaultOutcome, NodeAction, PostgresStore, RemoteJobKind,
+    RemoteJobProgress, RemoteJobSpec, RemoteJobState,
 };
 
 const JOB: &str = "gate-0123456789ab-k3x9q2ma";
@@ -221,6 +221,55 @@ fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
     drop(held);
     assert_eq!(post_result(&harness, 7, JOB, &line, &body).status, 200);
     assert!(!dir.exists());
+    std::fs::remove_dir_all(&filler).unwrap();
+}
+
+/// A retry for an epoch the ledger moved past (a W3 spill requeued the
+/// job on L1 at the next epoch; the integrator reclaimed the old result)
+/// is `409 lease_fenced` from the ledger alone: no spool room asked, even
+/// with the spool full, and nothing written back.
+#[test]
+fn a_retry_for_a_spilled_epoch_is_fenced_without_the_spool() {
+    let (_schema, owner, harness) = setup("gw_retry_spilled");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    let id = "gate-0123456789ab-w3spill1";
+    let mut spec = job(id);
+    spec.cost.insert("tmpfs_mb".to_string(), 1024);
+    owner.remote_job_enqueue(&spec).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let (line, body) = result_body(id, 1, b"killed for its RAM tier");
+    let done = post_result(&harness, 3, id, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    // W3: the watchdog's kill judged, the job queued again spilled.
+    let spill = owner
+        .remote_job_fault(id, 1, "tmpfs_budget_exceeded", false, FaultNext::Queued)
+        .unwrap();
+    assert!(
+        matches!(
+            spill,
+            FaultOutcome::Applied {
+                next: FaultNext::Queued,
+                ..
+            }
+        ),
+        "{spill:?}"
+    );
+    let row = owner.remote_job(id).unwrap().unwrap();
+    assert_eq!((row.state(), row.lease_epoch), (RemoteJobState::Queued, 2));
+    let dir = harness.results.join(format!("{id}.1"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let filler = harness.results.join("filler-0000000000.1");
+    std::fs::create_dir_all(&filler).unwrap();
+    std::fs::File::create(filler.join("log"))
+        .unwrap()
+        .set_len(spawn_node_gateway::results::SPOOL_CAP_BYTES)
+        .unwrap();
+
+    post_result(&harness, 4, id, &line, &body).assert_refused(Refusal::LeaseFenced, 4);
+    assert!(!dir.exists(), "nothing written back");
     std::fs::remove_dir_all(&filler).unwrap();
 }
 

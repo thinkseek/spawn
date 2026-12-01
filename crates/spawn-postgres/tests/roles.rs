@@ -743,7 +743,7 @@ const GATEWAY_FUNCTIONS: [&str; 6] = [
     "spawn_node_gw_beat(text,text,bigint,jsonb) EXECUTE",
     "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb) EXECUTE",
     "spawn_node_gw_result(text,text,bigint,jsonb) EXECUTE",
-    "spawn_node_gw_result_acked(text,text,bigint,text) EXECUTE",
+    "spawn_node_gw_result_preflight(text,text,bigint,text) EXECUTE",
     "spawn_node_gw_spec(text,text,text,jsonb) EXECUTE",
 ];
 

@@ -79,15 +79,30 @@ pub enum JobKind {
 }
 
 /// A grant's `inputs`: a gate's commits, or an agent's session. Which one a
-/// grant carries is fixed by its [`JobKind`] ([`Grant::validate`]). The two
-/// shapes share no required field, so the wire needs no tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// grant carries is fixed by its [`JobKind`]: written untagged, and read by
+/// the kind beside it ([`GrantInputs::of_kind`]), never by trying one
+/// shape and then the other (an agent's inputs that also name a gate's
+/// members are still an agent's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum GrantInputs {
     /// The inputs of a `gate` job.
     Gate(GateInputs),
     /// The inputs of an `agent` job.
     Agent(AgentInputs),
+}
+
+impl GrantInputs {
+    /// `value` read as the inputs of a job of `kind`: an agent's for
+    /// [`JobKind::Agent`], a gate's for any other kind.
+    pub fn of_kind(kind: JobKind, value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        Ok(match kind {
+            JobKind::Agent => Self::Agent(serde_json::from_value(value)?),
+            JobKind::Gate | JobKind::Build | JobKind::DeBatch => {
+                Self::Gate(serde_json::from_value(value)?)
+            }
+        })
+    }
 }
 
 /// How an agent session starts (Go `AgentGrantInputs.PromptMode`).
@@ -286,8 +301,10 @@ impl ArtifactUrl {
 }
 
 /// A grant's JSON. Fields after `expires_ms` are absent from a minimal
-/// grant and are not written when `None`.
+/// grant and are not written when `None`. Read through [`GrantWire`], so
+/// its `inputs` are read by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "GrantWire")]
 pub struct Grant {
     /// Protocol version.
     pub v: u64,
@@ -322,6 +339,61 @@ pub struct Grant {
     /// Artifacts to fetch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_urls: Option<Vec<ArtifactUrl>>,
+}
+
+/// A [`Grant`] as read, its `inputs` still JSON: [`Grant`]'s fields, with
+/// the same defaults.
+#[derive(Deserialize)]
+struct GrantWire {
+    v: u64,
+    job_id: String,
+    lease_epoch: u64,
+    node_id: String,
+    kind: JobKind,
+    expires_ms: u64,
+    #[serde(default)]
+    attempt: Option<u64>,
+    #[serde(default)]
+    cost: Option<OrderedMap<u64>>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    inputs: Option<serde_json::Value>,
+    #[serde(default)]
+    env: Option<OrderedMap<String>>,
+    #[serde(default)]
+    requires: Option<Holds>,
+    #[serde(default)]
+    artifact_urls: Option<Vec<ArtifactUrl>>,
+}
+
+impl TryFrom<GrantWire> for Grant {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: GrantWire) -> Result<Self, Self::Error> {
+        let inputs = match (wire.kind, wire.inputs) {
+            (_, None) => None,
+            // An agent's inputs it cannot read (a gate's, say) are none:
+            // [`Grant::validate`] refuses that grant (`agent inputs`).
+            (JobKind::Agent, Some(value)) => GrantInputs::of_kind(JobKind::Agent, value).ok(),
+            (kind, Some(value)) => Some(GrantInputs::of_kind(kind, value)?),
+        };
+        Ok(Self {
+            v: wire.v,
+            job_id: wire.job_id,
+            lease_epoch: wire.lease_epoch,
+            node_id: wire.node_id,
+            kind: wire.kind,
+            expires_ms: wire.expires_ms,
+            attempt: wire.attempt,
+            cost: wire.cost,
+            timeout_s: wire.timeout_s,
+            inputs,
+            env: wire.env,
+            requires: wire.requires,
+            artifact_urls: wire.artifact_urls,
+        })
+    }
 }
 
 impl Grant {

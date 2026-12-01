@@ -988,7 +988,7 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "spawn_node_gw_beat(text,text,bigint,jsonb)",
             "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb)",
             "spawn_node_gw_result(text,text,bigint,jsonb)",
-            "spawn_node_gw_result_acked(text,text,bigint,text)",
+            "spawn_node_gw_result_preflight(text,text,bigint,text)",
             "spawn_node_gw_spec(text,text,text,jsonb)",
             "spawn_now_ms()",
             "spawn_principal()",
@@ -3758,4 +3758,194 @@ fn a_result_names_its_calls_epoch_or_is_stamped_with_it() {
             .expect("a retry")
             .answer
     );
+}
+
+/// `len` hex bytes of a xorshift stream: text no compressor shrinks much
+/// (an incompressible key is what passes PostgreSQL's B-tree limit).
+fn noise(len: usize) -> String {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut text = String::with_capacity(len);
+    while text.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        text.push_str(&format!("{state:016x}"));
+    }
+    text.truncate(len);
+    text
+}
+
+/// A usage entry's message id and model are bounded as a key is (1 to 256
+/// bytes, no control character): an oversized one is refused at ingest, so
+/// the cost fold, which keys `remote:<job>:<message id>` in a B-tree, never
+/// meets one and folds the rest.
+#[test]
+fn an_oversized_usage_id_or_model_is_refused_and_never_wedges_the_cost_fold() {
+    let (store, schema) = store("rj_usage_key_bounds");
+    let n252 = enroll_with(&store, "n252", 48, &agent_spec("n252"));
+    let id = "agent-usage-bound-01";
+    store
+        .remote_job_enqueue(&agent_job(id, None))
+        .expect("enqueue");
+    let granted = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&granted), [(id.to_string(), 1)]);
+    let push = |entry: Value| {
+        let payload = json!({"events": [], "usage": [entry]});
+        store
+            .node_gw_agent_events(&n252, &boot(1), id, &payload, |a| a["ok"] == true)
+            .expect("an answer")
+            .answer
+    };
+    for (field, bad) in [
+        ("message_id", noise(3000)),
+        ("model", noise(3000)),
+        ("message_id", "m".repeat(257)),
+        ("model", "opus\u{85}".to_string()),
+    ] {
+        let mut entry = usage_entry("use-bound-bad");
+        entry["kind"]["detail"][field] = json!(bad);
+        let answer = push(entry);
+        assert_eq!(
+            answer["error"],
+            "bad_request",
+            "{field}: {} bytes",
+            bad.len()
+        );
+    }
+    let mut widest = usage_entry("use-bound-ok");
+    widest["kind"]["detail"]["message_id"] = json!("m".repeat(256));
+    widest["kind"]["detail"]["model"] = json!("o".repeat(256));
+    assert_eq!(push(widest)["usage_inserted"], 1);
+    store.cost_record(&json!({})).expect("the cost fold runs");
+    let (rows, widest_key): (i64, Option<i32>) = {
+        let row = admin(&schema)
+            .query_one(
+                "select count(*), max(octet_length(message_id)) from spawn_cost_messages
+                  where message_id like 'remote:%'",
+                &[],
+            )
+            .expect("the folded calls");
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(rows, 1);
+    assert_eq!(widest_key, Some(i32::try_from(8 + id.len() + 256).unwrap()));
+}
+
+/// What a node's result comes to before the gateway stores a byte of it
+/// (`spawn_node_gw_result_preflight`): `accept` while the node holds that
+/// epoch's lease; `acked` for the very result it completed with, judged
+/// since or not; `conflict` for another result at that epoch; `fenced` for
+/// anything else, a W3 spill's requeue included, or another node, another
+/// epoch, no such job.
+#[test]
+fn a_results_preflight_tells_accept_acked_conflict_and_fenced_apart() {
+    use spawn_postgres::ResultPreflight::{Accept, Acked, Conflict, Fenced};
+    let (store, _schema) = store("rj_result_preflight");
+    let n252 = enroll_with(&store, "n252", 49, &agent_spec("n252"));
+    let n199 = enroll_with(&store, "n199", 50, &agent_spec("n199"));
+    let (spilled, judged) = ("agent-preflight-01", "agent-preflight-02");
+    for id in [spilled, judged] {
+        store
+            .remote_job_enqueue(&agent_job(id, None))
+            .expect("enqueue");
+    }
+    let answer = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&answer).len(), 2, "{answer}");
+    let (same, other) = ("a".repeat(64), "f".repeat(64));
+    let preflight = |node: &str, id: &str, epoch: i64, sha: &str| {
+        store
+            .node_gw_result_preflight(node, id, epoch, sha)
+            .expect("a preflight")
+    };
+    assert_eq!(preflight(&n252, spilled, 1, &same), Accept);
+    assert_eq!(preflight(&n252, spilled, 2, &same), Fenced, "another epoch");
+    assert_eq!(preflight(&n199, spilled, 1, &same), Fenced, "another node");
+    assert_eq!(preflight(&n252, "agent-preflight-99", 1, &same), Fenced);
+    for id in [spilled, judged] {
+        let done = store
+            .node_gw_result(&n252, id, 1, &result_at_1('a', true), |done| *done)
+            .expect("a result");
+        assert!(done.answer);
+    }
+    assert_eq!(preflight(&n252, spilled, 1, &same), Acked);
+    assert_eq!(preflight(&n252, spilled, 1, &other), Conflict);
+    assert_eq!(preflight(&n199, spilled, 1, &same), Fenced);
+
+    // Judged valid: the same result still acked, at the epoch it was sent at.
+    assert!(store.remote_job_valid(judged, 1).expect("valid"));
+    assert_eq!(preflight(&n252, judged, 1, &same), Acked);
+    assert_eq!(preflight(&n252, judged, 1, &other), Conflict);
+
+    // A W3 spill requeues the job at the next epoch: the old one is fenced.
+    let spill = store
+        .remote_job_fault(
+            spilled,
+            1,
+            "tmpfs_budget_exceeded",
+            false,
+            FaultNext::Queued,
+        )
+        .expect("a spill");
+    assert!(
+        matches!(
+            spill,
+            FaultOutcome::Applied {
+                next: FaultNext::Queued,
+                ..
+            }
+        ),
+        "{spill:?}"
+    );
+    let row = state(&store, spilled);
+    assert_eq!((row.state(), row.lease_epoch), (RemoteJobState::Queued, 2));
+    assert_eq!(preflight(&n252, spilled, 1, &same), Fenced, "requeued");
+    assert_eq!(preflight(&n252, spilled, 2, &same), Fenced, "not leased");
+}
+
+/// An agent job's inputs name an agent's members only: a gate's (`repo`,
+/// `candidate`, ...) beside them, or any other, is refused at admission,
+/// as a grant's inputs are read by its kind and such members are no
+/// agent's.
+#[test]
+fn an_agent_job_naming_a_gates_inputs_is_never_queued() {
+    let (store, _schema) = store("rj_agent_input_keys");
+    for (n, key) in [
+        "repo",
+        "base",
+        "candidate",
+        "controller",
+        "scenarios_sha256",
+        "scenario",
+        "script",
+        "anything",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut mixed = agent_job(&format!("agent-mixed-{n:04}"), None);
+        mixed.spec["inputs"][*key] = json!("x");
+        assert!(store.remote_job_enqueue(&mixed).is_err(), "{key}");
+    }
+    // Not vacuous: every member an agent's inputs may name, set.
+    let mut full = agent_job("agent-mixed-ok01", None);
+    full.spec["inputs"]["initial_prompt"] = json!("go");
+    full.spec["inputs"]["model"] = json!("claude-opus-5-5");
+    full.spec["inputs"]["herdr_session"] = json!("h1");
+    full.spec["inputs"]["turn_timeout_s"] = json!(900);
+    full.spec["inputs"]["working_dir"] = json!("");
+    store
+        .remote_job_enqueue(&full)
+        .expect("an agent's members only");
 }
