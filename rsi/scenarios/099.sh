@@ -71,9 +71,10 @@
 #       active. A second pause of mission 1, and a pause of the closed
 #       mission 4, exit non-zero and record nothing.
 #   (2) the resident: bbone's execution ends within 20 s of the pause (its
-#       engine gone). Its work.txt is on its branch (the Stop's final
-#       checkpoint; the workspace is made again from the branch when it is
-#       resumed, (5)), and its transcript is still there. For 8 s more (over 20 loop
+#       engine gone). Its work.txt is in its D6 ref's checkpoint (the
+#       Stop's final checkpoint; the workspace is made again from the
+#       checkpoint when it is resumed, (5)), and its transcript is still
+#       there. For 8 s more (over 20 loop
 #       passes), no execution of bbone starts and its task stays delivered.
 #   (3) no assignment: spawn_objective_assign on paused mission 3 refuses,
 #       naming the pause, and makes no task.
@@ -391,6 +392,30 @@ done
 now() { date +%s; }
 q() { scalar "$1"; }
 note() { echo "099: $*" >&2; }
+# A sourceless mission's resident branch is a D6 ledger ref, not a git
+# branch: the D6 backend keys `spawn_refs` by the workspace root's
+# scratch-repository path (the name the git era used for the bare repo under
+# `.sources`) and the agent id `agent_resident_<resident>`, and appends every
+# move to `spawn_ref_log`. Measured on main 1018aa46 for this scenario:
+# seq 1 `main` gets `d6:seed_base` at the seeded base snapshot; seq 2
+# `agent_resident_bbone` is forked with `d6:ensure_branch` at that same base
+# (old_snapshot NULL); bbone's first turn (the turn that writes work.txt)
+# moves it with reason `d6:checkpoint` to a snapshot whose layer holds
+# work.txt. D6 stores checkpoints as content-addressed snapshots and never
+# writes `refs/heads/agent_resident_*` into `<root>/.sources/scratch.git`
+# (a fresh root has no such git repository at all), so the old
+# `git --git-dir=.../scratch.git show refs/heads/agent_resident_bbone:work.txt`
+# read could only fail with a harness error.
+d6_project=$SPAWN_WORKSPACE_ROOT/.sources/scratch.git
+d6_ref_snapshot() { # <resident>: the ref's current snapshot id, or empty
+    q "select snapshot from spawn_refs where project = '$d6_project' and name = 'agent_resident_$1'"
+}
+d6_first_checkpoint_done() { # <resident>: its first d6:checkpoint move is logged
+    [ "$(q "select count(*) from spawn_ref_log where project = '$d6_project' and name = 'agent_resident_$1' and reason = 'd6:checkpoint'")" -ge 1 ]
+}
+d6_checkpoint_rows() { # <resident> <snapshot>: logged checkpoint moves at that snapshot
+    q "select count(*) from spawn_ref_log where project = '$d6_project' and name = 'agent_resident_$1' and reason = 'd6:checkpoint' and new_snapshot = '$2'"
+}
 wait_until() { # <seconds> <command...>
     limit=$1
     shift
@@ -496,12 +521,19 @@ t3=$(objective_assign 3 1)
 for task in "$t1" "$t2" "$t3"; do
     wait_until 60 delivered "$task" || harness "task #$task was not delivered within 60 s (it is $(task_state "$task"))"
 done
-# bbone's work is checkpointed on its branch before the pause. A mission
-# with no source keeps its agents' branches in the workspace root's scratch
-# repository.
-branches=$SPAWN_WORKSPACE_ROOT/.sources/scratch.git
-wait_until 60 eval '[ -n "$(git --git-dir="$branches" show refs/heads/agent_resident_bbone:work.txt 2>/dev/null)" ]' ||
-    harness "bbone's work.txt did not reach its branch agent_resident_bbone within 60 s"
+# bbone's first turn writes work.txt; that turn's checkpoint moves its D6
+# ref off the fork (`d6:ensure_branch` at the seeded base) to a
+# `d6:checkpoint` snapshot. Wait on the scenario's own database ledger, not
+# on git: a sourceless mission has no `agent_resident_bbone` branch in
+# scratch.git under the D6 backend (see d6_project above). A checkpoint that
+# never appears is a failed check (exit 1); check_failed turns a dead
+# database into the harness exit 2 itself.
+bbone_cp_snapshot=""
+if wait_until 60 d6_first_checkpoint_done bbone; then
+    bbone_cp_snapshot=$(d6_ref_snapshot bbone)
+else
+    check_failed "bbone's first-turn checkpoint (the turn that wrote work.txt) did not move its D6 ref agent_resident_bbone within 60 s (spawn_ref_log rows for it: $(q "select count(*) from spawn_ref_log where project = '$d6_project' and name = 'agent_resident_bbone'"))"
+fi
 first=$(engine_lines bbone | head -n 1)
 [ -n "$first" ] || harness "bbone's engine logged no start"
 native=$(printf '%s' "$first" | cut -d'|' -f6)
@@ -542,8 +574,22 @@ note "(1) checked: the pause"
 # --- (2) the resident is stopped, branch and transcript kept--------------------------
 
 if wait_until 20 eval '[ -z "$(live_execution bbone)" ] && ! alive "$engine_pid"'; then
-    branch_work=$(git --git-dir="$branches" show refs/heads/agent_resident_bbone:work.txt 2>/dev/null || true)
-    [ -n "$branch_work" ] || check_failed "(2) work.txt is no longer on bbone's branch agent_resident_bbone after the pause"
+    # The Stop keeps the resident's branch with its final checkpoint. On
+    # main 1018aa46 a debug run measured that the Stop adds no ref move:
+    # the workspace is unchanged after bbone's first turn, so the live D6
+    # ref still holds the first-turn `d6:checkpoint` snapshot captured in
+    # bbone_cp_snapshot (the layer that contains work.txt). If the Stop's
+    # final checkpoint does move the ref on another run, the live snapshot
+    # is a later `d6:checkpoint` of the same execution; the check accepts
+    # either as long as the live ref points at a logged checkpoint. The
+    # work.txt content itself is proved end to end by (5), when the resumed
+    # engine rebuilds the workspace from the checkpoint and logs `found`.
+    bbone_ref_now=$(d6_ref_snapshot bbone)
+    if [ -z "$bbone_ref_now" ]; then
+        check_failed "(2) bbone's D6 ref agent_resident_bbone is missing after the pause"
+    elif [ "$(d6_checkpoint_rows bbone "$bbone_ref_now")" -lt 1 ]; then
+        check_failed "(2) bbone's D6 ref agent_resident_bbone no longer holds a checkpoint after the pause (first-turn snapshot ${bbone_cp_snapshot:-unknown}, now ${bbone_ref_now})"
+    fi
     transcript=$(find "$BB_PROJECTS" -name "$native.jsonl" 2>/dev/null | head -n 1)
     [ -n "$transcript" ] && [ -s "$transcript" ] ||
         check_failed "(2) bbone's native transcript $native.jsonl is gone or empty after the pause"
