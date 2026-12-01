@@ -374,7 +374,11 @@ impl std::fmt::Display for BridgeFault {
 /// on the bridge looks at it often and ends at once when it says so.
 pub(super) type Stopped<'a> = &'a dyn Fn() -> bool;
 
-/// A judging that is never stopped (publishing, reclaiming).
+/// What a step a stop ended says.
+const STOPPED: &str = "the judging was stopped";
+
+/// A judging that is never stopped.
+#[cfg(test)]
 fn never_stopped() -> bool {
     false
 }
@@ -391,7 +395,7 @@ struct Deadlined<'a> {
 
 /// The error of a wait the judging's stop ended.
 fn stopped_error() -> std::io::Error {
-    std::io::Error::other("the judging was stopped")
+    std::io::Error::other(STOPPED)
 }
 
 impl<'a> Deadlined<'a> {
@@ -981,6 +985,7 @@ impl AdminBridge {
 
     /// The size of the gateway's artifact `digest` (its mtime refreshed
     /// there), or None when it holds none.
+    #[cfg(test)]
     pub(super) fn head_artifact(
         &self,
         digest: &Digest,
@@ -989,7 +994,8 @@ impl AdminBridge {
         self.head_artifact_while(digest, deadline, &never_stopped)
     }
 
-    /// [`Self::head_artifact`], ended at once by a stop.
+    /// The size of the gateway's artifact `digest` (its mtime refreshed
+    /// there), or None when it holds none; a stop ends the `HEAD` at once.
     fn head_artifact_while(
         &self,
         digest: &Digest,
@@ -1312,15 +1318,33 @@ impl Artifacts {
     /// Refreshes the mtime of both the blob and cache entry on hit so
     /// concurrent `spawn gc` cannot mistake a reused artifact for an orphan.
     /// Through the bridge, "still there" is the gateway's `HEAD` (which
-    /// refreshes the mtime there).
-    fn cached(&self, kind: &str, key: &str) -> Option<Published> {
+    /// refreshes the mtime there), which a stop ends at once: then an
+    /// error, never a miss (nothing is rebuilt or uploaded for a judging
+    /// that was stopped).
+    fn cached(
+        &self,
+        kind: &str,
+        key: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<Published>, String> {
+        if stopped() {
+            return Err(STOPPED.to_string());
+        }
         let cache_path = self.cache_path(kind, key);
-        let text = std::fs::read_to_string(&cache_path).ok()?;
-        let mut words = text.split_whitespace();
-        let digest = Digest::parse(words.next()?).ok()?;
-        let size: u64 = words.next()?.parse().ok()?;
+        let Some((digest, size)) = std::fs::read_to_string(&cache_path).ok().and_then(|text| {
+            let mut words = text.split_whitespace();
+            let digest = Digest::parse(words.next()?).ok()?;
+            let size: u64 = words.next()?.parse().ok()?;
+            Some((digest, size))
+        }) else {
+            return Ok(None);
+        };
         if let Some(bridge) = &self.bridge {
-            return match bridge.head_artifact(&digest, Instant::now() + ADMIN_IO) {
+            let headed = bridge.head_artifact_while(&digest, Instant::now() + ADMIN_IO, stopped);
+            if stopped() {
+                return Err(STOPPED.to_string());
+            }
+            return Ok(match headed {
                 Ok(Some(present)) if present == size => {
                     let _ = touch_mtime(&cache_path);
                     Some(Published { digest, size })
@@ -1330,20 +1354,22 @@ impl Artifacts {
                     eprintln!("integrate: {error}");
                     None
                 }
-            };
+            });
         }
         let artifact_path = self.path_of(&digest);
         if let Err(err) = touch_mtime(&artifact_path)
             && err.kind() == std::io::ErrorKind::NotFound
         {
-            return None;
+            return Ok(None);
         }
-        let present = std::fs::metadata(&artifact_path).ok()?.len();
-        if present != size {
-            return None;
+        let Ok(meta) = std::fs::metadata(&artifact_path) else {
+            return Ok(None);
+        };
+        if meta.len() != size {
+            return Ok(None);
         }
         let _ = touch_mtime(&cache_path);
-        Some(Published { digest, size })
+        Ok(Some(Published { digest, size }))
     }
 
     fn remember(&self, kind: &str, key: &str, published: &Published) {
@@ -1465,7 +1491,7 @@ impl Artifacts {
         base: &str,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
-        if let Some(published) = self.cached("baseline", base) {
+        if let Some(published) = self.cached("baseline", base, stopped)? {
             return Ok(published);
         }
         let published = self.bundle(
@@ -1563,7 +1589,7 @@ impl Artifacts {
         base: &str,
         stopped: Stopped<'_>,
     ) -> Result<Published, String> {
-        if let Some(published) = self.cached("baseline", base) {
+        if let Some(published) = self.cached("baseline", base, stopped)? {
             return Ok(published);
         }
         let published = self.bundle_from_d6(
@@ -1602,7 +1628,9 @@ impl Artifacts {
                 scenarios_at.display()
             ));
         }
-        if let Some(published) = key.and_then(|key| self.cached("controller", key)) {
+        if let Some(key) = key
+            && let Some(published) = self.cached("controller", key, stopped)?
+        {
             return Ok(published);
         }
         let stage = self.scratch("pack")?;
@@ -1709,7 +1737,7 @@ impl Artifacts {
     ) -> Result<RegistryManifest, String> {
         let registry = registry_sha256(cargo_home)
             .map_err(|error| format!("{}: {error}", cargo_home.display()))?;
-        let pack = if let Some(pack) = self.cached("registry", &registry) {
+        let pack = if let Some(pack) = self.cached("registry", &registry, stopped)? {
             pack
         } else {
             let members: Vec<PathBuf> = ["git", "registry"]
@@ -5500,7 +5528,10 @@ pub(super) mod tests {
                 .set_modified(stale)
                 .expect("backdate");
         }
-        assert_eq!(artifacts.cached("baseline", "b-reuse"), Some(pub_1));
+        assert_eq!(
+            artifacts.cached("baseline", "b-reuse", &|| false).unwrap(),
+            Some(pub_1)
+        );
         for path in [&blob_path, &cache_entry] {
             let mtime = std::fs::metadata(path)
                 .expect("meta after cached")

@@ -29,6 +29,7 @@
 //! Answers are small JSON objects (`{"ok":true,…}` or `{"error":"…"}`), or a
 //! result file's bytes; a `HEAD` answer carries no body.
 
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, TcpListener};
@@ -687,20 +688,28 @@ impl Admin {
         let Some(_claim) = self.in_flight.claim(name) else {
             return error(409, "upload_in_flight");
         };
-        if let Err(why) = self.results_root() {
-            return self.fault("results", &why);
-        }
-        let dir = self.results.join(name);
-        let removed = match std::fs::symlink_metadata(&dir) {
-            Err(why) if why.kind() == io::ErrorKind::NotFound => return error(404, "not_found"),
-            Err(why) => Err(why),
-            // Never followed: a link in the spool goes, not what it names.
-            Ok(meta) if !meta.file_type().is_dir() => std::fs::remove_file(&dir),
-            Ok(_) => std::fs::remove_dir_all(&dir),
+        // Everything below is reached from the spool's descriptor, never
+        // by path: a spool replaced meanwhile is never touched.
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
+        let stat = match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            // Only a result missing under the open spool is `404`.
+            Err(errno) if errno == Errno::NOENT => return error(404, "not_found"),
+            Err(errno) => return self.fault("delete", &errno.into()),
+        };
+        // Never followed: a link in the spool goes, not what it names.
+        let removed = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            CString::new(name)
+                .map_err(io::Error::other)
+                .and_then(|name| remove_tree_at(&root, &name))
+        } else {
+            gone_ok(rustix::fs::unlinkat(&root, name, AtFlags::empty()))
         };
         match removed {
             Ok(()) => json(200, &serde_json::json!({"ok": true})),
-            Err(why) if why.kind() == io::ErrorKind::NotFound => error(404, "not_found"),
             Err(why) => self.fault("delete", &why),
         }
     }
@@ -724,6 +733,51 @@ impl Admin {
         );
         error(503, "io")
     }
+}
+
+/// An unlink's outcome, an entry already gone counted as removed (a race
+/// with another remover).
+fn gone_ok(unlinked: rustix::io::Result<()>) -> io::Result<()> {
+    match unlinked {
+        Err(errno) if errno == Errno::NOENT => Ok(()),
+        other => other.map_err(io::Error::from),
+    }
+}
+
+/// The directory `name` under `at` and everything in it removed, every
+/// entry reached by `openat`/`unlinkat` from its parent's descriptor and
+/// none followed (a symlink inside is removed, not what it names).
+fn remove_tree_at(at: &OwnedFd, name: &CStr) -> io::Result<()> {
+    let dir = match open_dir(at, name) {
+        Ok(dir) => dir,
+        Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(why) => return Err(why),
+    };
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&dir)? {
+        let entry = entry?;
+        let child = entry.file_name();
+        if child.to_bytes() != b"." && child.to_bytes() != b".." {
+            names.push(child.to_owned());
+        }
+    }
+    for child in &names {
+        let stat = match rustix::fs::statat(&dir, child.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(errno) if errno == Errno::NOENT => continue,
+            Err(errno) => return Err(errno.into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            remove_tree_at(&dir, child)?;
+        } else {
+            gone_ok(rustix::fs::unlinkat(
+                &dir,
+                child.as_c_str(),
+                AtFlags::empty(),
+            ))?;
+        }
+    }
+    gone_ok(rustix::fs::unlinkat(at, name, AtFlags::REMOVEDIR))
 }
 
 /// `len` bytes of `body` into `file`, hashed as written and synced: their
