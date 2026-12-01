@@ -31,6 +31,22 @@ const KEEP_FAILED: &str = "SPAWN_TEST_KEEP_FAILED";
 /// otherwise hold it for the OS's TCP timeout (about 2 min).
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The cleanup drop's lock wait, as for [`TestSchema`].
+const DROP_LOCK_TIMEOUT: &str = "5s";
+
+/// The cleanup drop's whole-statement bound. `lock_timeout` bounds lock waits
+/// only; `DROP DATABASE ... WITH (FORCE)` also waits on PostgreSQL's
+/// ProcSignalBarrier, which a backend blocked sending to a client that reads
+/// nothing (a LISTEN left undrained, a result whose client stopped reading)
+/// never absorbs. Unbounded, that wait ran 19 minutes on the shared test
+/// server on 2026-11-19 and held every gate. `scripts/blackbox/scenario-db.sh`
+/// bounds the same statement with `statement_timeout` (default 60 s); the
+/// guard does the same on its cleanup connection. Past the bound the drop
+/// fails, the database is named on stderr and left for the `spawn_db_` sweep
+/// (`rsi/scenarios/check-tests.sh`), so cleanup never hangs a test binary or
+/// a gate.
+const DROP_STATEMENT_TIMEOUT: &str = "60s";
+
 /// A schema of the test's own, by name (it derefs to `str`), dropped on drop,
 /// a failing test's too unless `KEEP_FAILED` is `1` (then it is kept, and
 /// its name said).
@@ -235,16 +251,22 @@ impl Drop for TestSchema {
 /// removes precisely the roles the migration made.
 ///
 /// Hold the guard before the connections that use the database, so those
-/// are dropped first (a guard declared first is dropped last). The drop
-/// runs `DROP DATABASE ... WITH (FORCE)` to terminate connections a
-/// detached worker still holds, then drops the four roles; a cleanup
-/// failure is reported, never panicked on (a panic while a failing test
-/// unwinds would abort the test binary).
+/// are dropped first (a guard declared first is dropped last). The per-database
+/// URL is built and validated before the database is created, and carries the
+/// control login's resolved credentials explicitly (a passfile line is keyed
+/// by the control database name, so it would not match the fresh `spawn_db_*`
+/// name). The drop runs `SET lock_timeout` and `SET statement_timeout` (the
+/// latter bounds the ProcSignalBarrier wait `lock_timeout` does not), then
+/// `DROP DATABASE ... WITH (FORCE)` to terminate connections a detached
+/// worker still holds, then drops the four roles; every cleanup failure is
+/// reported on stderr, never panicked on (a panic while a failing test
+/// unwinds would abort the test binary). A database the bounded drop could
+/// not remove is named and left for the `spawn_db_` sweep.
 #[derive(Debug)]
 pub struct TestDatabase {
     name: String,
-    /// The URL the guard was made from (the shared test database, or the
-    /// gate's per-run database): used to create and to drop. Never printed.
+    /// The control URL the guard was made from, with the resolved credentials
+    /// embedded: used to create and to drop. Never printed.
     control_url: crate::SecretString,
     /// The same server and credentials, naming this guard's database.
     url: crate::SecretString,
@@ -263,11 +285,34 @@ impl TestDatabase {
     ///
     /// When `SPAWN_TEST_DATABASE_URL` is unset, `case` is not bare
     /// `[a-z0-9_]+`, the generated name is too long for the per-database
-    /// role names, or the database cannot be created (the test login needs
-    /// `CREATEDB`, as the per-test databases in `tests/roles.rs` already
-    /// require).
+    /// role names, the per-database URL cannot be built/validated, or the
+    /// database cannot be created (the test login needs `CREATEDB`, as the
+    /// per-test databases in `tests/roles.rs` already require).
     #[allow(clippy::disallowed_methods)]
     pub fn new(case: &str) -> Self {
+        let keep_failed = std::env::var(KEEP_FAILED).is_ok_and(|value| value == "1");
+        let control = std::env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
+            panic!("{TEST_DATABASE_URL} must point at a disposable database; tests do not skip")
+        });
+        Self::create(case, keep_failed, &control, test_passfile().as_deref())
+    }
+
+    /// Build the guard with an explicit `keep_failed`, control URL and
+    /// passfile. The tests use this to pin the keep flag (the ambient
+    /// `SPAWN_TEST_KEEP_FAILED` is shared by parallel tests) and to exercise
+    /// passfile credential carry-forward with a private passfile.
+    ///
+    /// Order is deliberate: the per-database URL is computed and validated
+    /// first, so a URL or credential failure panics before `CREATE DATABASE`
+    /// and leaks nothing; the database is created next; the guard value is
+    /// constructed immediately after, so its [`Drop`] owns the new database
+    /// even if a later statement failed.
+    fn create(
+        case: &str,
+        keep_failed: bool,
+        control: &str,
+        passfile: Option<&std::path::Path>,
+    ) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         assert!(
             !case.is_empty()
@@ -277,9 +322,6 @@ impl TestDatabase {
             "a test database's case is lowercase letters, digits and _: {case:?}"
         );
         let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let control = std::env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
-            panic!("{TEST_DATABASE_URL} must point at a disposable database; tests do not skip")
-        });
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.subsec_nanos());
@@ -295,17 +337,20 @@ impl TestDatabase {
             name.len() + 1 + "spawn_node_gateway".len() <= 63,
             "test database name too long for the per-database role names: {name}"
         );
-        let keep_failed = std::env::var(KEEP_FAILED).is_ok_and(|value| value == "1");
-        let mut admin = client(&control).expect("connect to the test server to create a database");
+        // Validate the rewritten URL (and resolve the credentials) BEFORE the
+        // database exists: a failure here must not leave a `spawn_db_*`
+        // database with no guard to drop it.
+        let urls = database_urls(control, &name, passfile)
+            .expect("the new database's URL keeps the server and carries the credentials");
+        let mut admin =
+            client(&urls.control).expect("connect to the test server to create a database");
         admin
             .batch_execute(&format!("create database {name}"))
             .expect("create the test database");
-        let url = url_with_database(&control, &name)
-            .expect("the new database's URL keeps the server and credentials");
         Self {
             name,
-            control_url: crate::SecretString::new(control),
-            url: crate::SecretString::new(url),
+            control_url: crate::SecretString::new(urls.control),
+            url: crate::SecretString::new(urls.database),
             keep_failed,
         }
     }
@@ -315,9 +360,9 @@ impl TestDatabase {
         &self.name
     }
 
-    /// A URL to this database: the control URL's scheme, credentials, host,
-    /// port and parameters, with the database replaced (never printed: it
-    /// may hold a password).
+    /// A URL to this database: the control URL's scheme, resolved credentials,
+    /// host, port and parameters, with the database replaced and the password
+    /// carried inline (never printed: it may hold a password).
     pub fn url(&self) -> &str {
         self.url.expose_secret()
     }
@@ -352,45 +397,131 @@ impl Drop for TestDatabase {
             return;
         }
         let cleaned = client(self.control_url.expose_secret()).and_then(|mut admin| {
-            // Separate simple-query calls: DROP DATABASE cannot run inside a
-            // multi-statement implicit transaction. The SET is session-local
-            // to this cleanup connection and bounds the drop's lock wait.
-            let _ = admin.batch_execute("set lock_timeout = '5s'");
-            admin
-                .batch_execute(&format!(
-                    "drop database if exists {} with (force)",
-                    self.name
-                ))
-                .map_err(|error| error.to_string())?;
-            // The migration made one cluster-wide login per base name, named
-            // after this database by `spawn_login_role`; drop them so repeated
-            // runs do not accumulate roles on the shared test server. The
-            // force drop above terminated any backend still using them and
-            // removed the privileges recorded inside this database.
-            for base in crate::LOGINS {
-                let role = format!("{base}_{}", self.name);
-                let _ = admin.batch_execute(&format!("drop role if exists {role}"));
-            }
-            Ok(())
+            teardown_database(&mut admin, &self.name, DROP_STATEMENT_TIMEOUT)
         });
         match cleaned {
-            Err(error) => eprintln!("cannot drop the test database {}: {error}", self.name),
-            Ok(()) if failed => eprintln!(
-                "the failed test's database is dropped: {} ({KEEP_FAILED}=1 keeps it)",
+            // The database drop failed (a statement timeout included): name it
+            // and leave it to the automatic `spawn_db_` sweep. Never panic.
+            Err(error) => eprintln!(
+                "cannot drop the test database {} (bounded by {DROP_STATEMENT_TIMEOUT} \
+                 statement_timeout; it is left for the `spawn_db_` sweep): {error}",
                 self.name
             ),
-            Ok(()) => {}
+            Ok(role_errors) => {
+                // The database is gone; a role drop can still fail (the admin
+                // connection died, or the role holds a cluster-wide grant).
+                // Report every one instead of discarding it: the four logins
+                // are cluster-wide and must not leak silently.
+                for error in role_errors {
+                    eprintln!(
+                        "cannot drop a login of the test database {}: {error}",
+                        self.name
+                    );
+                }
+                if failed {
+                    eprintln!(
+                        "the failed test's database is dropped: {} ({KEEP_FAILED}=1 keeps it)",
+                        self.name
+                    );
+                }
+            }
         }
     }
 }
 
-/// Replace the database path of a postgres URL with `db`, keeping scheme,
-/// user info, host, port and query parameters. `db` is a bare
-/// `[a-z0-9_]+` identifier (the generated names are), so it needs no
-/// percent-encoding. The rebuilt URL is parsed back with the driver and
-/// checked to name `db` and the same server and credentials as the input.
-fn url_with_database(url: &str, db: &str) -> Result<String, String> {
-    let (scheme, rest) = url
+/// Render a `postgres::Error` with the server's own message and SQLSTATE:
+/// the sync crate's `Display` is only `"db error"`, which would hide the
+/// `canceling statement due to statement timeout` reason the review asks to
+/// report on stderr and would make the timeout test unable to see the path.
+fn error_text(error: &postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db_error) => format!(
+            "{} (SQLSTATE {})",
+            db_error.message(),
+            db_error.code().code()
+        ),
+        None => error.to_string(),
+    }
+}
+
+/// Drop a guard's database and its four per-database logins on `admin`.
+///
+/// The cleanup connection runs under both [`DROP_LOCK_TIMEOUT`] (bounds lock
+/// waits) and `statement_timeout` given by `statement_timeout` (the guard
+/// passes [`DROP_STATEMENT_TIMEOUT`]; tests pass a short value to exercise
+/// the bound). `DROP DATABASE ... WITH (FORCE)` terminates backends still
+/// using the database and then waits on the ProcSignalBarrier; the statement
+/// timeout is what bounds that wait. A database-drop error is returned early
+/// (the database and roles are left for the sweep); role-drop errors are
+/// collected and returned so the caller can report them.
+fn teardown_database(
+    admin: &mut postgres::Client,
+    name: &str,
+    statement_timeout: &str,
+) -> Result<Vec<String>, String> {
+    // Separate simple-query calls: DROP DATABASE cannot run inside a
+    // multi-statement implicit transaction. The SETs are session-local to
+    // this cleanup connection.
+    admin
+        .batch_execute(&format!("set lock_timeout = '{DROP_LOCK_TIMEOUT}'"))
+        .map_err(|error| error_text(&error))?;
+    admin
+        .batch_execute(&format!("set statement_timeout = '{statement_timeout}'"))
+        .map_err(|error| error_text(&error))?;
+    admin
+        .batch_execute(&format!("drop database if exists {name} with (force)"))
+        .map_err(|error| format!("drop database {name}: {}", error_text(&error)))?;
+    // The migration made one cluster-wide login per base name, named after
+    // this database by `spawn_login_role`; drop them so repeated runs do not
+    // accumulate roles on the shared test server. The force drop above
+    // terminated any backend still using them and removed the privileges
+    // recorded inside this database.
+    let mut role_errors = Vec::new();
+    for base in crate::LOGINS {
+        let role = format!("{base}_{name}");
+        if let Err(error) = admin.batch_execute(&format!("drop role if exists {role}")) {
+            role_errors.push(format!("{role}: {}", error_text(&error)));
+        }
+    }
+    Ok(role_errors)
+}
+
+/// The control and guard-database URLs for a [`TestDatabase`], both carrying
+/// the resolved login credentials explicitly.
+struct DatabaseUrls {
+    control: String,
+    database: String,
+}
+
+/// Resolve the control URL's effective credentials (URL userinfo, or the
+/// passfile's password matched against the control database) and rewrite the
+/// URL to name `db`, preserving scheme, the raw host:port authority (percent-
+/// encoded Unix-socket directories and IPv6 brackets included) and the other
+/// query parameters. The new URL is read back with the driver and checked
+/// against the resolved config.
+fn database_urls(
+    control: &str,
+    db: &str,
+    passfile: Option<&std::path::Path>,
+) -> Result<DatabaseUrls, String> {
+    let resolved = crate::passfile::config(control, passfile).map_err(|error| error.to_string())?;
+    let control_url = rewrite_url(control, None, &resolved)?;
+    let database_url = rewrite_url(control, Some(db), &resolved)?;
+    Ok(DatabaseUrls {
+        control: control_url,
+        database: database_url,
+    })
+}
+
+/// Rewrite a `scheme://...` URL's database path to `db` (`None` keeps the
+/// existing path) and normalize its userinfo to the resolved config's user
+/// and password (percent-encoded). The raw authority's host:port part is
+/// preserved verbatim, so a percent-encoded socket directory such as
+/// `%2Ftmp%2Fsodsock` stays in the host. Query pairs for `dbname`, `user`
+/// and `password` are dropped because those parts are normalized into the
+/// path and userinfo; every other parameter is kept.
+fn rewrite_url(raw: &str, db: Option<&str>, resolved: &postgres::Config) -> Result<String, String> {
+    let (scheme, rest) = raw
         .split_once("://")
         .ok_or_else(|| "the test URL must be scheme://...".to_string())?;
     // The authority ends at the first literal '/', '?' or '#'. Percent-encoded
@@ -398,36 +529,86 @@ fn url_with_database(url: &str, db: &str) -> Result<String, String> {
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let tail = &rest[authority_end..];
-    let query = tail.find('?').map(|index| &tail[index..]);
-    let mut rebuilt = format!("{scheme}://{authority}/{db}");
-    if let Some(query) = query {
-        // A `dbname=` query parameter overrides the path in libpq; drop any
-        // such pair so the path replacement is authoritative.
-        let kept: Vec<&str> = query[1..]
+    // Userinfo ends at the last literal '@'; a literal '@' in userinfo is
+    // percent-encoded (%40), so the last '@' is the separator.
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+
+    let mut authority_out = String::new();
+    if let Some(user) = resolved.get_user().filter(|user| !user.is_empty()) {
+        authority_out.push_str(&percent_encode_userinfo(user));
+        if let Some(password) = resolved.get_password() {
+            let password = String::from_utf8_lossy(password);
+            if !password.is_empty() {
+                authority_out.push(':');
+                authority_out.push_str(&percent_encode_userinfo(&password));
+            }
+        }
+        authority_out.push('@');
+    }
+    authority_out.push_str(hostport);
+
+    let path = match db {
+        Some(db) => format!("/{db}"),
+        None => tail.split('?').next().unwrap_or("").to_string(),
+    };
+    let mut rebuilt = format!("{scheme}://{authority_out}{path}");
+    if let Some(query) = tail.find('?').map(|index| &tail[index + 1..]) {
+        let kept: Vec<&str> = query
             .split('&')
-            .filter(|pair| !pair.starts_with("dbname=") && !pair.is_empty())
+            .filter(|pair| {
+                !pair.is_empty()
+                    && !pair.starts_with("dbname=")
+                    && !pair.starts_with("user=")
+                    && !pair.starts_with("password=")
+            })
             .collect();
         if !kept.is_empty() {
             rebuilt.push('?');
             rebuilt.push_str(&kept.join("&"));
         }
     }
-    let original: postgres::Config = url
-        .parse()
-        .map_err(|error: postgres::Error| error.to_string())?;
+
     let parsed: postgres::Config = rebuilt
         .parse()
         .map_err(|error: postgres::Error| error.to_string())?;
-    if parsed.get_dbname() != Some(db) {
-        return Err("the rebuilt URL does not name the new database".to_string());
+    // Owned so the `db` argument's lifetime and the resolved config's
+    // borrow never have to unify.
+    let expected_db = db
+        .map(str::to_owned)
+        .or_else(|| resolved.get_dbname().map(str::to_owned));
+    if parsed.get_dbname() != expected_db.as_deref() {
+        return Err("the rewritten URL does not name the expected database".to_string());
     }
-    if parsed.get_user() != original.get_user()
-        || parsed.get_hosts() != original.get_hosts()
-        || parsed.get_ports() != original.get_ports()
+    if parsed.get_user() != resolved.get_user()
+        || parsed.get_hosts() != resolved.get_hosts()
+        || parsed.get_ports() != resolved.get_ports()
     {
-        return Err("the rebuilt URL changed the server or credentials".to_string());
+        return Err("the rewritten URL changed the server or user".to_string());
+    }
+    if parsed.get_password() != resolved.get_password() {
+        return Err("the rewritten URL did not carry the resolved password".to_string());
     }
     Ok(rebuilt)
+}
+
+/// Percent-encode a userinfo component per RFC 3986: unreserved bytes
+/// (`A-Za-z0-9-._~`) stay literal; every other byte becomes `%XX` uppercase.
+fn percent_encode_userinfo(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
 }
 
 /// `fleet_health`'s statement, for a test to read its plan (its
@@ -449,6 +630,35 @@ pub const NODE_MEMBERS: &str = crate::nodes::MEMBERS;
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{TestDatabase, TestSchema};
+
+    /// Panic-safe release for the item-1 test's row-lock holder thread:
+    /// setting the stop flag and joining closes the holder's transaction. A
+    /// leaked `idle in transaction` holder holds a snapshot that blocks
+    /// parallel tests' `CREATE INDEX CONCURRENTLY`; that migration holds the
+    /// cluster-wide migration advisory lock, convoying every other database
+    /// test in the parallel binary (observed as a ten-minute hang).
+    struct HolderGuard {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        holder: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HolderGuard {
+        fn release(mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(holder) = self.holder.take() {
+                let _ = holder.join();
+            }
+        }
+    }
+
+    impl Drop for HolderGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(holder) = self.holder.take() {
+                let _ = holder.join();
+            }
+        }
+    }
 
     fn exists(name: &str) -> bool {
         let url = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
@@ -666,11 +876,18 @@ mod tests {
     }
 
     /// A failed test's own database goes with its guard as the test unwinds,
-    /// exactly as [`TestSchema`]'s does.
+    /// exactly as [`TestSchema`]'s does. The keep flag is pinned to `false`
+    /// via [`TestDatabase::create`] rather than read from the ambient
+    /// `SPAWN_TEST_KEEP_FAILED`, which parallel tests and a proof run may set
+    /// to `1` (review item 5).
     #[test]
     fn a_failed_tests_database_is_dropped_as_it_unwinds() {
-        let name = std::thread::spawn(|| {
-            let database = TestDatabase::new("guard_db_fail");
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let passfile = super::test_passfile();
+        let thread_control = control.clone();
+        let name = std::thread::spawn(move || {
+            let database =
+                TestDatabase::create("guard_db_fail", false, &thread_control, passfile.as_deref());
             let name = database.name().to_string();
             drop(database.store());
             std::panic::panic_any(name);
@@ -679,13 +896,54 @@ mod tests {
         .expect_err("the case fails")
         .downcast::<String>()
         .expect("its database's name");
-        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
         let mut admin = super::client(&control).expect("connect to the control server");
         assert_eq!(
             database_exists(&mut admin, &name),
             0,
-            "a failed test's database is dropped"
+            "a failed test's database is dropped even with the ambient keep flag"
         );
+        for base in crate::LOGINS {
+            let role = format!("{base}_{name}");
+            assert_eq!(
+                role_exists(&mut admin, &role),
+                0,
+                "the failed test's roles are dropped: {role}"
+            );
+        }
+    }
+
+    /// The explicit keep flag passed to [`TestDatabase::create`] is honored:
+    /// a panicking case with `keep_failed = true` leaves the database and
+    /// roles for inspection; the test then runs the bounded teardown itself.
+    #[test]
+    fn an_explicit_keep_failed_true_keeps_a_failed_database() {
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let passfile = super::test_passfile();
+        let thread_control = control.clone();
+        let name = std::thread::spawn(move || {
+            let database =
+                TestDatabase::create("guard_db_keep", true, &thread_control, passfile.as_deref());
+            let name = database.name().to_string();
+            drop(database.store());
+            std::panic::panic_any(name);
+        })
+        .join()
+        .expect_err("the case fails")
+        .downcast::<String>()
+        .expect("its database's name");
+        let mut admin = super::client(&control).expect("connect to the control server");
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            1,
+            "keep_failed=true leaves the failed test's database"
+        );
+        let role_errors =
+            super::teardown_database(&mut admin, &name, "30s").expect("the kept db is removable");
+        assert!(
+            role_errors.is_empty(),
+            "the kept database's roles drop cleanly: {role_errors:?}"
+        );
+        assert_eq!(database_exists(&mut admin, &name), 0);
     }
 
     #[test]
@@ -699,5 +957,421 @@ mod tests {
         let first = TestDatabase::new("same");
         let second = TestDatabase::new("same");
         assert_ne!(first.name(), second.name());
+    }
+
+    /// A unique path under the system temp dir for a test's private file.
+    fn unique_temp_path(label: &str, suffix: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        std::env::temp_dir().join(format!(
+            "spawn-{label}-{}-{nanos:x}{suffix}",
+            std::process::id()
+        ))
+    }
+
+    /// Remove the userinfo password from a `scheme://user:password@host/...`
+    /// URL, yielding `scheme://user@host/...` (a passfile-only setup). A
+    /// literal `:` separating user from password is the first unescaped colon
+    /// in the userinfo; encoded colons are `%3A` and stay untouched.
+    fn strip_userinfo_password(url: &str) -> String {
+        let (scheme, rest) = url.split_once("://").expect("a scheme:// URL");
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let tail = &rest[end..];
+        let authority_out = match authority.rsplit_once('@') {
+            Some((userinfo, hostport)) => match userinfo.find(':') {
+                Some(colon) => format!("{}@{hostport}", &userinfo[..colon]),
+                None => authority.to_string(),
+            },
+            None => authority.to_string(),
+        };
+        format!("{scheme}://{authority_out}{tail}")
+    }
+
+    /// Review item 1: a `DROP DATABASE ... WITH (FORCE)` blocked on a held
+    /// `pg_database` row lock is cancelled by the cleanup connection's
+    /// `statement_timeout` (the test passes `1s`, ahead of the helper's 5s
+    /// `lock_timeout`). `teardown_database` returns the error promptly, the
+    /// error names the statement-timeout path and the database, and the
+    /// database is left in place for the `spawn_db_` sweep instead of hanging
+    /// the test binary. Once the holder releases the lock, the same bounded
+    /// teardown removes the database.
+    ///
+    /// The rarer real-world blocker — a backend stuck sending a huge result
+    /// to a client that stopped reading (`ClientWrite`, never absorbing the
+    /// ProcSignalBarrier) — was also reproduced against the scratch cluster
+    /// with a raw wire client; in this environment `FORCE` killed that
+    /// backend in ~0.14s, so the statement bound is the safety net for the
+    /// recorded 19-minute barrier wait. The row-lock case deterministically
+    /// exercises the same `statement_timeout` cancellation path.
+    #[test]
+    fn a_timed_out_database_drop_is_bounded_and_leaves_it_for_the_sweep() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let name = format!("spawn_db_t1_{}_{nanos:x}", std::process::id());
+        let mut admin = super::client(&control).expect("admin connect");
+        admin
+            .batch_execute(&format!("create database {name}"))
+            .expect("create the probe database");
+
+        // A holder keeps an open transaction with `SELECT ... FOR UPDATE` on
+        // the database's pg_database row: DROP DATABASE deletes that row and
+        // must wait for the row lock (the probe showed the cancellation
+        // CONTEXT is `while updating tuple ... in relation "pg_database"`).
+        let (locked_tx, locked_rx) = mpsc::channel::<Result<(), String>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let holder_stop = Arc::clone(&stop);
+        let holder_control = control.clone();
+        let holder_name = name.clone();
+        let holder = std::thread::spawn(move || {
+            let mut holder = match super::client(&holder_control) {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = locked_tx.send(Err(error));
+                    return;
+                }
+            };
+            if let Err(error) = holder.batch_execute("begin") {
+                let _ = locked_tx.send(Err(error.to_string()));
+                return;
+            }
+            if let Err(error) = holder.query_one(
+                "select oid from pg_database where datname = $1 for update",
+                &[&holder_name],
+            ) {
+                let _ = locked_tx.send(Err(error.to_string()));
+                return;
+            }
+            let _ = locked_tx.send(Ok(()));
+            while !holder_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The client drops here, closing the connection and releasing
+            // the row lock.
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the holder reported its lock state")
+            .expect("the holder locked the pg_database row");
+
+        // The module-level `HolderGuard` releases the holder (stop flag plus
+        // join, closing its transaction) on the explicit `release()` before
+        // the retry drop and during unwinding if an assertion fails first.
+        let holder_guard = HolderGuard {
+            stop: Arc::clone(&stop),
+            holder: Some(holder),
+        };
+
+        let started = Instant::now();
+        let timed = super::teardown_database(&mut admin, &name, "1s");
+        let elapsed = started.elapsed();
+        let error = timed.expect_err("the 1s statement bound cancels the blocked drop");
+        eprintln!("item1 evidence: blocked DROP DATABASE returned after {elapsed:?} with: {error}");
+        assert!(
+            error.contains("statement timeout"),
+            "the statement_timeout path must be reached before the 5s lock_timeout: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "the bounded drop returned after {elapsed:?}, not at the 1s bound"
+        );
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            1,
+            "a timed-out drop leaves the database for the sweep"
+        );
+
+        // Release the row lock (and close the holder transaction) before the
+        // retry drop. On a panic above, the guard's Drop performs the same
+        // release during unwinding.
+        holder_guard.release();
+        let role_errors = super::teardown_database(&mut admin, &name, "30s")
+            .expect("the drop succeeds once the blocker releases the lock");
+        assert!(
+            role_errors.is_empty(),
+            "the raw probe database has no per-database roles: {role_errors:?}"
+        );
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            0,
+            "the retry with the blocker gone drops the database"
+        );
+    }
+
+    /// Review item 2: an unparseable control URL makes `create` fail while
+    /// building the per-database URL, before `CREATE DATABASE` runs; the
+    /// panic names the URL step and no guard (hence no orphan database) is
+    /// produced.
+    #[test]
+    fn an_invalid_control_url_fails_before_the_database_is_created() {
+        let panic = std::panic::catch_unwind(|| {
+            let _ = TestDatabase::create("guard_bad_url", false, "", None);
+        });
+        let message = panic
+            .expect_err("URL validation failure panics")
+            .downcast::<String>()
+            .map_or_else(|_| "a non-string panic payload".to_string(), |value| *value);
+        assert!(
+            message.contains("the new database's URL keeps the server and carries the credentials"),
+            "the panic must come from the pre-create URL validation: {message}"
+        );
+    }
+
+    /// Review items 2 and 3 (mechanism, no live cluster needed): a password
+    /// the control URL lacks is resolved from a mode-0600 passfile line keyed
+    /// to the CONTROL database (`spawn_sod_test`); the rewritten
+    /// per-database URL carries that password inline, percent-encoded, names
+    /// the new `spawn_db_*` database and preserves the percent-encoded Unix
+    /// socket host and port. Re-resolving passfile credentials through the new
+    /// URL keeps the inline password (an exact-control-db pgpass line would
+    /// not match the new database name).
+    #[test]
+    fn database_urls_carry_the_resolved_passfile_credentials() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = unique_temp_path("db-url-pf", ".d");
+        std::fs::create_dir_all(&dir).expect("create the passfile directory");
+        let pf = dir.join("pgpass");
+        // The password contains '@', ':' and '/': the ':' is passfile-escaped
+        // (`\:` decodes to ':'), and userinfo encoding must percent-encode all
+        // three special bytes.
+        std::fs::write(
+            &pf,
+            "/tmp/sodsock:55471:spawn_sod_test:tiger:p@ss\\:word/1\n",
+        )
+        .expect("write the private passfile");
+        std::fs::set_permissions(&pf, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        let control = "postgres://tiger@%2Ftmp%2Fsodsock:55471/spawn_sod_test?sslmode=disable";
+        let urls = super::database_urls(control, "spawn_db_pf_pure_case", Some(&pf))
+            .expect("the URLs build from the passfile-resolved credentials");
+        assert!(
+            urls.database.contains(
+                "tiger:p%40ss%3Aword%2F1@%2Ftmp%2Fsodsock:55471/spawn_db_pf_pure_case?sslmode=disable"
+            ),
+            "the password must be carried inline and percent-encoded: {}",
+            urls.database
+        );
+
+        let cfg: postgres::Config = urls.database.parse().expect("the new URL parses");
+        assert_eq!(cfg.get_user(), Some("tiger"));
+        assert_eq!(cfg.get_dbname(), Some("spawn_db_pf_pure_case"));
+        assert_eq!(
+            cfg.get_hosts(),
+            &[postgres::config::Host::Unix(std::path::PathBuf::from(
+                "/tmp/sodsock"
+            ))]
+        );
+        assert_eq!(cfg.get_ports(), &[55471]);
+        assert_eq!(cfg.get_password(), Some(b"p@ss:word/1".as_slice()));
+
+        let control_cfg: postgres::Config = urls.control.parse().expect("the control URL parses");
+        assert_eq!(control_cfg.get_dbname(), Some("spawn_sod_test"));
+        assert_eq!(control_cfg.get_password(), Some(b"p@ss:word/1".as_slice()));
+
+        let again = crate::passfile::config(&urls.database, Some(&pf))
+            .expect("passfile resolution through the new URL");
+        assert_eq!(
+            again.get_password(),
+            Some(b"p@ss:word/1".as_slice()),
+            "the inline password must survive passfile re-resolution"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review item 3 end to end against the live test cluster: take the
+    /// ambient control credentials, write them into a private 0600 passfile
+    /// keyed to the control target, strip the password from the control URL
+    /// (the documented pgpass-only setup), and make the guard through that
+    /// passfile. The guard's URL must carry the credentials inline;
+    /// `store()` migrates; the derived `spawn_node_gateway_<db>` role URL
+    /// (whose password derives from the carried owner password) connects as
+    /// exactly that role; and the guard drops the database and all four
+    /// cluster-wide roles. When the ambient URL already has no password and
+    /// no passfile supplies one, the pure mechanism test above covers the
+    /// code path and this test returns without asserting.
+    #[test]
+    fn a_passfile_only_control_url_carries_credentials_into_the_own_database() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let ambient = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let ambient_passfile = super::test_passfile();
+        let resolved = crate::passfile::config(&ambient, ambient_passfile.as_deref())
+            .expect("resolve the ambient control URL");
+        let Some(password) = resolved.get_password().filter(|bytes| !bytes.is_empty()) else {
+            eprintln!(
+                "{} has no password even via its passfile; the pure passfile-carry test covers \
+                 the credential carry-forward",
+                super::TEST_DATABASE_URL
+            );
+            return;
+        };
+        let user = resolved
+            .get_user()
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| whoami::username().expect("the OS user"), str::to_string);
+        let port = resolved.get_ports().first().copied().unwrap_or(5432);
+        let database_name = resolved
+            .get_dbname()
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| user.clone(), str::to_string);
+        let host_field = match resolved.get_hosts().first() {
+            Some(postgres::config::Host::Tcp(host)) => host.clone(),
+            Some(postgres::config::Host::Unix(path)) => path.display().to_string(),
+            None => "localhost".to_string(),
+        };
+
+        let dir = unique_temp_path("db-pf-e2e", ".d");
+        std::fs::create_dir_all(&dir).expect("create the passfile directory");
+        let pf = dir.join("pgpass");
+        let escape = |value: &str| value.replace('\\', "\\\\").replace(':', "\\:");
+        let password_text = String::from_utf8_lossy(password).into_owned();
+        let line = format!(
+            "{}:{port}:{}:{}:{}\n",
+            escape(&host_field),
+            escape(&database_name),
+            escape(&user),
+            escape(&password_text)
+        );
+        std::fs::write(&pf, line).expect("write the private passfile");
+        std::fs::set_permissions(&pf, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        let control_no_password = strip_userinfo_password(&ambient);
+        let stripped: postgres::Config = control_no_password
+            .parse()
+            .expect("the stripped control URL parses");
+        assert!(
+            stripped.get_password().is_none(),
+            "the simulated passfile-only control URL starts without a password"
+        );
+
+        let database = TestDatabase::create("guard_pf", false, &control_no_password, Some(&pf));
+        let name = database.name().to_string();
+        let own_config: postgres::Config = database.url().parse().expect("the guard URL parses");
+        assert_eq!(own_config.get_user(), Some(user.as_str()));
+        assert_eq!(own_config.get_dbname(), Some(name.as_str()));
+        assert_eq!(own_config.get_password(), Some(password));
+
+        let store = database.store();
+        drop(store);
+
+        let gateway_base = crate::remote_jobs::GATEWAY_LOGIN;
+        let role_url = crate::role_url_with_passfile(database.url(), gateway_base, None)
+            .expect("the derived gateway login URL is built from the carried owner password");
+        let mut role_client = postgres::Client::connect(&role_url, postgres::NoTls)
+            .expect("the per-database gateway role connects with its derived password");
+        let current_user: String = role_client
+            .query_one("select current_user", &[])
+            .expect("read current_user")
+            .get(0);
+        assert_eq!(current_user, format!("{gateway_base}_{name}"));
+        drop(role_client);
+
+        drop(database);
+        let mut admin = super::client(&ambient).expect("the ambient admin connects");
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            0,
+            "the guard dropped the passfile-made database"
+        );
+        for base in crate::LOGINS {
+            let role = format!("{base}_{name}");
+            assert_eq!(
+                role_exists(&mut admin, &role),
+                0,
+                "the guard dropped the passfile-made role {role}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review item 6: a `DROP ROLE` failure is collected by
+    /// [`super::teardown_database`] and returned for the guard's `Drop` to
+    /// report on stderr, never discarded. The induced failure is a
+    /// cluster-wide dependency that survives the guard database's drop: the
+    /// `spawn_node_gateway_<db>` login owns a separate database. Exactly that
+    /// one role error is returned and the role remains; after the test
+    /// removes the dependency and the leftover role, the guard's own
+    /// idempotent Drop cleans up with no errors.
+    #[test]
+    fn role_drop_errors_are_collected_for_reporting() {
+        let database = TestDatabase::new("role_err");
+        let name = database.name().to_string();
+        let store = database.store();
+        drop(store);
+
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let gateway_base = crate::remote_jobs::GATEWAY_LOGIN;
+        let ng_role = format!("{gateway_base}_{name}");
+        let dep_db = format!(
+            "sod_roledep_{}_{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_nanos())
+        );
+        let mut admin = super::client(&control).expect("admin connect");
+        admin
+            .batch_execute(&format!("create database {dep_db} owner {ng_role}"))
+            .expect("create the cluster-wide dependency database owned by the gateway role");
+
+        let mut teardown_admin = super::client(&control).expect("teardown admin connect");
+        let role_errors = super::teardown_database(&mut teardown_admin, &name, "60s")
+            .expect("the guard database drop itself succeeds");
+        assert_eq!(
+            role_errors.len(),
+            1,
+            "exactly the owning gateway role fails to drop: {role_errors:?}"
+        );
+        assert!(
+            role_errors[0].contains(&ng_role) && role_errors[0].contains("cannot be dropped"),
+            "the collected error names the role and the dependency: {}",
+            role_errors[0]
+        );
+        assert_eq!(
+            role_exists(&mut teardown_admin, &ng_role),
+            1,
+            "the role whose drop failed is left in place"
+        );
+        for base in crate::LOGINS {
+            if base == gateway_base {
+                continue;
+            }
+            let role = format!("{base}_{name}");
+            assert_eq!(
+                role_exists(&mut teardown_admin, &role),
+                0,
+                "the other three per-database logins are dropped: {role}"
+            );
+        }
+
+        // Remove the induced dependency and the leftover role.
+        teardown_admin
+            .batch_execute(&format!("drop database if exists {dep_db} with (force)"))
+            .expect("drop the dependency database");
+        teardown_admin
+            .batch_execute(&format!("drop role if exists {ng_role}"))
+            .expect("drop the leftover gateway role");
+        assert_eq!(role_exists(&mut teardown_admin, &ng_role), 0);
+
+        // The guard's Drop runs the idempotent teardown again; everything is
+        // already gone, so it reports no role errors and removes nothing new.
+        drop(database);
+        let mut verify = super::client(&control).expect("verify admin connect");
+        assert_eq!(database_exists(&mut verify, &name), 0);
+        for base in crate::LOGINS {
+            assert_eq!(
+                role_exists(&mut verify, &format!("{base}_{name}")),
+                0,
+                "no per-database role survives: {base}_{name}"
+            );
+        }
     }
 }
