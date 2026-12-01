@@ -4220,9 +4220,7 @@
         "rsi/backlog/103.json",
         "rsi/backlog/158.json",
         "rsi/backlog/225.json",
-        "rsi/backlog/227.json",
         "rsi/scenarios/040.sh",
-        "rsi/scenarios/227.sh",
         "rsi/scenarios/nightly/042.sh",
         "rsi/scenarios/nightly/103.sh",
         "rsi/scenarios/nightly/158.sh",
@@ -4277,8 +4275,7 @@
           "4/042",
           "4/103",
           "4/158",
-          "4/225",
-          "4/227"
+          "4/225"
         ],
         "tasks": [],
         "agents": [],
