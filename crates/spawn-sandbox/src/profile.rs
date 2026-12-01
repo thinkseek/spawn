@@ -80,6 +80,9 @@ pub struct EnvPolicy {
     pub clear_env: bool,
     /// Explicit key-value variables set inside the sandbox (`--setenv`).
     pub vars: BTreeMap<String, String>,
+    /// Variables explicitly removed from the sandbox (`--unsetenv`).
+    #[serde(default)]
+    pub unset_vars: Vec<String>,
     /// Keys explicitly permitted even if they match generic `*TOKEN*` patterns
     /// (never applies to database URLs or provider API keys).
     pub explicit_safe_keys: BTreeSet<String>,
@@ -88,6 +91,11 @@ pub struct EnvPolicy {
 impl EnvPolicy {
     /// Validate that no secret or control-character-injected environment variable passes.
     pub fn validate(&self) -> Result<(), SandboxError> {
+        for key in &self.unset_vars {
+            if key.is_empty() || key.contains('\0') || key.contains('=') {
+                return Err(SandboxError::SecretEnvLeak { key: key.clone() });
+            }
+        }
         for (key, value) in &self.vars {
             if key.is_empty() || key.contains('\0') || key.contains('=') || value.contains('\0') {
                 return Err(SandboxError::SecretEnvLeak { key: key.clone() });
@@ -189,6 +197,7 @@ impl SandboxProfile {
             env: EnvPolicy {
                 clear_env: true,
                 vars,
+                unset_vars: Vec::new(),
                 explicit_safe_keys: BTreeSet::new(),
             },
             isolation: IsolationPolicy {
@@ -261,6 +270,7 @@ impl SandboxProfile {
             env: EnvPolicy {
                 clear_env: true,
                 vars,
+                unset_vars: Vec::new(),
                 explicit_safe_keys: BTreeSet::new(),
             },
             isolation: IsolationPolicy {
@@ -333,6 +343,7 @@ impl SandboxProfile {
             env: EnvPolicy {
                 clear_env: true,
                 vars,
+                unset_vars: Vec::new(),
                 explicit_safe_keys: BTreeSet::new(),
             },
             isolation: IsolationPolicy {
@@ -349,6 +360,44 @@ impl SandboxProfile {
             },
             limits: ResourceLimits::default(),
             command,
+        }
+    }
+
+    /// Build the minimal `/bin/true` probe profile used by `BwrapView::new` to
+    /// verify namespace, `/tmp` tmpfs, and writable bind health on the host.
+    pub fn probe_profile(probe_dir_rw: &Path) -> Self {
+        Self {
+            kind: SandboxKind::DeployBuild,
+            name: "spawn-bwrap-probe".to_string(),
+            workdir: PathBuf::from("/"),
+            mounts: vec![
+                MountSpec::RoBind {
+                    src: PathBuf::from("/"),
+                    dst: PathBuf::from("/"),
+                },
+                MountSpec::Dev,
+                MountSpec::Proc,
+                MountSpec::Tmpfs {
+                    dst: PathBuf::from("/tmp"),
+                    size_bytes: None,
+                },
+                MountSpec::RwBind {
+                    src: probe_dir_rw.to_path_buf(),
+                    dst: probe_dir_rw.to_path_buf(),
+                },
+            ],
+            env: EnvPolicy::default(),
+            isolation: IsolationPolicy {
+                unshare_pid: true,
+                die_with_parent: true,
+                userns: UserNamespacePolicy::Disabled,
+                network: NetworkPolicy::Inherited,
+                seccomp: SeccompProfile::Disabled,
+                socket_mask: SocketMaskPolicy::default(),
+                ..IsolationPolicy::default()
+            },
+            limits: ResourceLimits::default(),
+            command: vec!["/bin/true".to_string()],
         }
     }
 }

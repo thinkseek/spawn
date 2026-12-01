@@ -154,6 +154,103 @@ impl BwrapView {
             skipped,
         })
     }
+
+    /// Convert a planned [`BwrapView`] launch into a unified [`spawn_sandbox::SandboxProfile`]
+    /// so cgroups v2 limits, Landlock policies, seccomp profiles, and alternative backends
+    /// (such as [`spawn_sandbox::MicroVmBackend`]) operate over the exact engine view.
+    pub fn to_sandbox_profile(
+        &self,
+        launch: &ViewedLaunch<'_>,
+        command: Vec<String>,
+        isolation: spawn_sandbox::IsolationPolicy,
+        limits: spawn_sandbox::ResourceLimits,
+    ) -> Result<spawn_sandbox::SandboxProfile, String> {
+        let plan = self.plan(launch)?;
+        let mut mounts = Vec::new();
+        let mut vars = std::collections::BTreeMap::new();
+        let mut unset_vars = Vec::new();
+        let mut workdir = PathBuf::from(launch.workspace);
+        let words = &plan.words;
+        let mut idx = 1usize; // skip program binary
+        while idx < words.len() {
+            match words[idx].as_str() {
+                "--" => break,
+                "--ro-bind" | "--ro-bind-try" if idx + 2 < words.len() => {
+                    let src = PathBuf::from(&words[idx + 1]);
+                    let dst = PathBuf::from(&words[idx + 2]);
+                    if plan.masks.contains(&super::bwrap::Mask::File(dst.clone())) {
+                        mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                            empty_file: src,
+                            dst,
+                        });
+                    } else {
+                        mounts.push(spawn_sandbox::MountSpec::RoBind { src, dst });
+                    }
+                    idx += 3;
+                }
+                "--bind" if idx + 2 < words.len() => {
+                    mounts.push(spawn_sandbox::MountSpec::RwBind {
+                        src: PathBuf::from(&words[idx + 1]),
+                        dst: PathBuf::from(&words[idx + 2]),
+                    });
+                    idx += 3;
+                }
+                "--tmpfs" if idx + 1 < words.len() => {
+                    mounts.push(spawn_sandbox::MountSpec::Tmpfs {
+                        dst: PathBuf::from(&words[idx + 1]),
+                        size_bytes: None,
+                    });
+                    idx += 2;
+                }
+                "--dev" if idx + 1 < words.len() => {
+                    mounts.push(spawn_sandbox::MountSpec::Dev);
+                    idx += 2;
+                }
+                "--proc" if idx + 1 < words.len() => {
+                    mounts.push(spawn_sandbox::MountSpec::Proc);
+                    idx += 2;
+                }
+                "--symlink" if idx + 2 < words.len() => {
+                    mounts.push(spawn_sandbox::MountSpec::Symlink {
+                        target: words[idx + 1].clone(),
+                        link: PathBuf::from(&words[idx + 2]),
+                    });
+                    idx += 3;
+                }
+                "--setenv" if idx + 2 < words.len() => {
+                    vars.insert(words[idx + 1].clone(), words[idx + 2].clone());
+                    idx += 3;
+                }
+                "--unsetenv" if idx + 1 < words.len() => {
+                    unset_vars.push(words[idx + 1].clone());
+                    idx += 2;
+                }
+                "--chdir" if idx + 1 < words.len() => {
+                    workdir = PathBuf::from(&words[idx + 1]);
+                    idx += 2;
+                }
+                "--dir" | "--remount-ro" if idx + 1 < words.len() => idx += 2,
+                _ => idx += 1,
+            }
+        }
+        Ok(spawn_sandbox::SandboxProfile {
+            kind: spawn_sandbox::SandboxKind::Engine {
+                engine_id: launch.engine.to_string(),
+            },
+            name: format!("spawn-engine-{}", launch.engine),
+            workdir,
+            mounts,
+            env: spawn_sandbox::EnvPolicy {
+                clear_env: false,
+                vars,
+                unset_vars,
+                explicit_safe_keys: std::collections::BTreeSet::new(),
+            },
+            isolation,
+            limits,
+            command,
+        })
+    }
 }
 
 impl EngineView for BwrapView {

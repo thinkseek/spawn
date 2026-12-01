@@ -123,3 +123,74 @@ fn agy_data_dir_env_parses_all_four_home_and_brain_layouts() {
         );
     }
 }
+
+#[test]
+fn bwrap_view_converts_into_unified_sandbox_profile_for_bwrap_and_microvm() {
+    use spawn_core::port::ViewedLaunch;
+    use spawn_sandbox::{
+        BwrapBackend, IsolationPolicy, LandlockPolicy, LandlockRule, MicroVmBackend, MicroVmConfig,
+        NetworkPolicy, ResourceLimits, RootfsMode, SandboxBackend, SeccompProfile,
+        UserNamespacePolicy, VmHypervisor,
+    };
+
+    let scratch = crate::Scratch::new("spawn-view-to-sandbox-profile");
+    let (view, workspace, agy_home) = super::view_in(&scratch);
+    let profile = view
+        .to_sandbox_profile(
+            &ViewedLaunch {
+                engine: "agy",
+                workspace: &workspace.display().to_string(),
+                engine_home: &agy_home.display().to_string(),
+                worker_id: Some("w-sandbox"),
+                exit_file: None,
+            },
+            vec!["agy".to_string(), "--version".to_string()],
+            IsolationPolicy {
+                unshare_pid: true,
+                die_with_parent: true,
+                userns: UserNamespacePolicy::Disabled,
+                network: NetworkPolicy::HostLoopbackRelayOnly,
+                landlock: LandlockPolicy {
+                    enabled: true,
+                    rules: vec![LandlockRule::PathReadWrite(workspace.clone())],
+                },
+                seccomp: SeccompProfile::StrictScenario,
+                ..IsolationPolicy::default()
+            },
+            ResourceLimits {
+                memory_max_bytes: Some(2 * 1024 * 1024 * 1024),
+                pids_max: Some(128),
+                ..ResourceLimits::default()
+            },
+        )
+        .expect("profile conversion");
+
+    let bwrap_plan = BwrapBackend::default()
+        .plan(&profile)
+        .expect("bwrap plan from engine_view profile");
+    assert_eq!(bwrap_plan.program, Path::new("systemd-run"));
+    assert!(
+        bwrap_plan
+            .notes
+            .iter()
+            .any(|n| n.contains("landlock: 1 rule(s) configured"))
+    );
+    assert!(bwrap_plan.notes.iter().any(|n| n.contains("seccomp:")));
+
+    let vm_plan = MicroVmBackend {
+        config: MicroVmConfig {
+            hypervisor: VmHypervisor::Firecracker,
+            launcher: PathBuf::from("/usr/local/bin/firecracker"),
+            kernel_image: PathBuf::from("/var/lib/spawn/vmlinux"),
+            rootfs_image: PathBuf::from("/var/lib/spawn/rootfs.ext4"),
+            snapshot_dir: None,
+            rootfs_mode: RootfsMode::ReadOnlyWithCowOverlay,
+            vcpus: 2,
+            mem_mib: 2048,
+            vsock_cid: 22,
+        },
+    }
+    .plan(&profile)
+    .expect("microvm plan from engine_view profile");
+    assert!(vm_plan.argv.contains(&"--no-api".to_string()));
+}

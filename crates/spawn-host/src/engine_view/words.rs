@@ -215,18 +215,26 @@ impl BwrapView {
         files: &[PathBuf],
         words: &mut Vec<String>,
     ) -> Result<Vec<Mask>, String> {
-        let mut masks = Vec::new();
+        let mut masks = Vec::with_capacity(directories.len() + files.len());
+        let mut mounts = Vec::with_capacity(directories.len() + files.len());
         for dir in directories {
-            words.extend(["--tmpfs".to_string(), path_word(dir)]);
+            mounts.push(spawn_sandbox::MountSpec::Tmpfs {
+                dst: dir.clone(),
+                size_bytes: None,
+            });
             masks.push(Mask::Directory(dir.clone()));
         }
         if !files.is_empty() {
             let empty = self.empty_file()?;
             for file in files {
-                words.extend(["--ro-bind".to_string(), path_word(&empty), path_word(file)]);
+                mounts.push(spawn_sandbox::MountSpec::MaskFile {
+                    empty_file: empty.clone(),
+                    dst: file.clone(),
+                });
                 masks.push(Mask::File(file.clone()));
             }
         }
+        spawn_sandbox::emit_mount_args(&mounts, words).map_err(|err| err.to_string())?;
         Ok(masks)
     }
 }

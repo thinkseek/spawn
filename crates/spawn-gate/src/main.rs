@@ -4,10 +4,11 @@
 #![warn(missing_docs)]
 
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests};
+use spawn_check::{Severity, audit_crate_lint_attrs, audit_rust_tests, audit_rust_tests_in_ranges};
 use spawn_gate::{BaseCacheKey, ProtectedRules, check_protected_and_build};
 use spawn_sandbox::{BwrapBackend, SandboxBackend, SandboxProfile};
 
@@ -15,7 +16,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("check-protected") => cmd_check_protected(&args[1..]),
+        Some("check-protected-stdin") => cmd_check_protected_stdin(&args[1..]),
         Some("audit-rust") => cmd_audit_rust(&args[1..]),
+        Some("audit-touched") => cmd_audit_touched(&args[1..]),
         Some("cache-key") => cmd_cache_key(&args[1..]),
         Some("plan-sandbox") => cmd_plan_sandbox(&args[1..]),
         Some("--version") => {
@@ -24,7 +27,7 @@ fn main() -> ExitCode {
         }
         _ => {
             println!(
-                "Usage:\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate audit-rust <file.rs>...\n  spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir>"
+                "Usage:\n  spawn-gate check-protected <protected-file> <changed-path>...\n  spawn-gate check-protected-stdin <protected-file>\n  spawn-gate audit-rust <file.rs>...\n  spawn-gate audit-touched <touched-tsv-file> <candidate-dir>\n  spawn-gate cache-key <base> <scenario-name> <scenario-file> [build-hook]\n  spawn-gate plan-sandbox <gate-build|gate-scenario> <workdir>"
             );
             ExitCode::SUCCESS
         }
@@ -152,5 +155,75 @@ fn cmd_plan_sandbox(args: &[String]) -> ExitCode {
             eprintln!("sandbox plan error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+fn cmd_check_protected_stdin(args: &[String]) -> ExitCode {
+    let Some(rules_path) = args.first() else {
+        eprintln!("missing <protected-file>");
+        return ExitCode::from(2);
+    };
+    let Ok(rules_text) = fs::read_to_string(rules_path) else {
+        eprintln!("cannot read protected rules: {rules_path}");
+        return ExitCode::from(1);
+    };
+    let mut stdin_buf = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut stdin_buf) {
+        eprintln!("stdin read failed: {err}");
+        return ExitCode::from(2);
+    }
+    let rules = ProtectedRules::parse(&rules_text);
+    let paths: Vec<&str> = stdin_buf.lines().filter(|l| !l.is_empty()).collect();
+    match check_protected_and_build(&rules, &paths) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(violation)) => {
+            eprintln!("{}: {}", violation.reason, violation.paths.join(" "));
+            ExitCode::from(1)
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cmd_audit_touched(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!("usage: spawn-gate audit-touched <touched-tsv-file> <candidate-dir>");
+        return ExitCode::from(2);
+    }
+    let Ok(tsv) = fs::read_to_string(&args[0]) else {
+        eprintln!("cannot read touched-rust TSV: {}", args[0]);
+        return ExitCode::from(2);
+    };
+    let candidate_root = Path::new(&args[1]);
+    let mut any_error = false;
+    for raw_line in tsv.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((rel_path, ranges_str)) = raw_line.split_once('\t') else {
+            continue;
+        };
+        let full_path = candidate_root.join(rel_path);
+        let Ok(source) = fs::read_to_string(&full_path) else {
+            continue;
+        };
+        let mut ranges = Vec::new();
+        for tok in ranges_str.split_whitespace() {
+            if let Some((s, e)) = tok.split_once('-')
+                && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+            {
+                ranges.push((start, end));
+            }
+        }
+        for diag in audit_rust_tests_in_ranges(rel_path, &source, &ranges) {
+            eprintln!("{}:{}: {}", diag.path, diag.line, diag.message);
+            if diag.severity == Severity::Error {
+                any_error = true;
+            }
+        }
+    }
+    if any_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }

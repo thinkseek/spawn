@@ -698,7 +698,7 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 17] = [
     },
     SafeCratePolicy {
         name: "spawn-check",
-        entry_files: &["lib.rs"],
+        entry_files: &["lib.rs", "main.rs"],
         require_missing_docs: true,
     },
     SafeCratePolicy {

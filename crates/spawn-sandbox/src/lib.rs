@@ -15,7 +15,7 @@ pub mod microvm;
 pub mod profile;
 
 pub use backend::{ExecutionPlan, SandboxBackend, SandboxError};
-pub use bwrap::BwrapBackend;
+pub use bwrap::{BwrapBackend, emit_mount_args};
 pub use isolation::{
     IsolationPolicy, LandlockPolicy, LandlockRule, NetworkPolicy, SeccompProfile, SocketMaskPolicy,
     UserNamespacePolicy,

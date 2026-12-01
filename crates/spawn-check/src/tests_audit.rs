@@ -68,6 +68,26 @@ mod quote_free {
 
 /// Audit every `#[test]` (and `#[*::test]`) function in `source`.
 pub fn audit_rust_tests(path: &str, source: &str) -> Vec<Diagnostic> {
+    audit_rust_tests_filtered(path, source, None)
+}
+
+/// Audit only `#[test]` functions whose line spans intersect any `(start, end)` range.
+pub fn audit_rust_tests_in_ranges(
+    path: &str,
+    source: &str,
+    ranges: &[(usize, usize)],
+) -> Vec<Diagnostic> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    audit_rust_tests_filtered(path, source, Some(ranges))
+}
+
+fn audit_rust_tests_filtered(
+    path: &str,
+    source: &str,
+    touched_ranges: Option<&[(usize, usize)]>,
+) -> Vec<Diagnostic> {
     let parsed = match syn::parse_file(source) {
         Ok(file) => file,
         Err(err) => {
@@ -86,6 +106,7 @@ pub fn audit_rust_tests(path: &str, source: &str) -> Vec<Diagnostic> {
     let mut visitor = TestFileVisitor {
         path,
         source,
+        touched_ranges,
         diagnostics: Vec::new(),
     };
     visitor.visit_file(&parsed);
@@ -95,6 +116,7 @@ pub fn audit_rust_tests(path: &str, source: &str) -> Vec<Diagnostic> {
 struct TestFileVisitor<'a> {
     path: &'a str,
     source: &'a str,
+    touched_ranges: Option<&'a [(usize, usize)]>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -109,6 +131,22 @@ impl<'ast> Visit<'ast> for TestFileVisitor<'_> {
 
 impl TestFileVisitor<'_> {
     fn check_test_fn(&mut self, func: &ItemFn) {
+        if let Some(ranges) = self.touched_ranges {
+            let first_attr_line = func
+                .attrs
+                .iter()
+                .map(|attr| attr.span().start().line)
+                .min()
+                .unwrap_or_else(|| func.sig.fn_token.span().start().line);
+            let first_line = first_attr_line.min(func.sig.fn_token.span().start().line);
+            let last_line = func.block.brace_token.span.close().end().line;
+            if !ranges
+                .iter()
+                .any(|&(start, end)| start <= last_line && end >= first_line)
+            {
+                return;
+            }
+        }
         let name = func.sig.ident.to_string();
         let span_start = func.sig.ident.span().start();
         let line = span_start.line;

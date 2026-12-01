@@ -149,3 +149,22 @@ fn microvm_backend_plans_firecracker_and_apple_vz() {
     assert_eq!(vz.name(), "apple-vz");
     assert!(vz_plan.argv.contains(&"/bin/sh".to_string()));
 }
+
+#[test]
+fn probe_profile_and_unset_vars_compile_clean_bwrap_args() {
+    let mut probe = SandboxProfile::probe_profile(Path::new("/tmp/view-priv"));
+    probe.env.unset_vars.push("CODEX_HOME".to_string());
+    let plan = BwrapBackend::default().plan(&probe).expect("probe plan");
+    assert_eq!(plan.program, Path::new("bwrap"));
+    assert!(
+        plan.argv
+            .windows(2)
+            .any(|w| w == ["--unsetenv", "CODEX_HOME"])
+    );
+    assert!(
+        plan.argv
+            .windows(3)
+            .any(|w| w == ["--bind", "/tmp/view-priv", "/tmp/view-priv"])
+    );
+    assert_eq!(plan.argv.last().map(String::as_str), Some("/bin/true"));
+}

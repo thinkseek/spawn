@@ -566,6 +566,20 @@ gate_root=$(cd "$(dirname "$0")/../.." && pwd) || {
     echo "gate: cannot resolve the directory of $0" >&2
     exit 3
 }
+gate_rust_bin() {
+    [ "${SPAWN_GATE_USE_SHELL:-0}" != "1" ] || return 1
+    if [ -n "${SPAWN_GATE_BIN:-}" ] && [ -x "${SPAWN_GATE_BIN}" ]; then
+        printf '%s\n' "${SPAWN_GATE_BIN}"
+        return 0
+    fi
+    for candidate_bin in "$gate_root/target/release/spawn-gate" "$gate_root/target/debug/spawn-gate"; do
+        if [ -x "$candidate_bin" ]; then
+            printf '%s\n' "$candidate_bin"
+            return 0
+        fi
+    done
+    return 1
+}
 masked_root() {
     printf 'gate: refusing to run from %s: %s; the gate could not read its own scripts there (scripts/pg-url.sh) inside the sandbox, so its toolchain block would say "server: unreadable" and every base key it computed would be one no other host matches\n' "$gate_root" "$1" >&2
     exit 3
@@ -3164,17 +3178,27 @@ git -c core.quotePath=false --git-dir="$repo" diff -U0 --no-renames --no-color -
         touched[file] = touched[file] " " first "-" last
     }
     END { for (file in touched) print file "\t" substr(touched[file], 2) }' >"$work/touched-rust"
-empty=""
-while IFS='	' read -r file ranges; do
-    [ -f "$work/candidate/$file" ] || continue
-    found=$(empty_tests "$work/candidate/$file" "$ranges" | sed "s|^|$file:|")
-    [ -n "$found" ] && empty="$empty$found
+if rust_gate=$(gate_rust_bin); then
+    if ! ast_diags=$("$rust_gate" audit-touched "$work/touched-rust" "$work/candidate" 2>&1); then
+        echo "| tests flagged by spawn-check AST audit in touched lines:"
+        printf '%s\n' "$ast_diags" | sed 's/^/| /'
+        first_diag=$(printf '%s\n' "$ast_diags" | head -n 1)
+        verdict rejected "candidate test failed spawn-check AST audit ($first_diag)"
+        exit 0
+    fi
+else
+    empty=""
+    while IFS='	' read -r file ranges; do
+        [ -f "$work/candidate/$file" ] || continue
+        found=$(empty_tests "$work/candidate/$file" "$ranges" | sed "s|^|$file:|")
+        [ -n "$found" ] && empty="$empty$found
 "
-done <"$work/touched-rust"
-if [ -n "$empty" ]; then
-    echo "| tests with an empty body the candidate adds or edits: $(printf '%s' "$empty" | tr '\n' ' ')"
-    verdict rejected "candidate adds or edits a test with an empty body ($(printf '%s' "$empty" | head -n 1))"
-    exit 0
+    done <"$work/touched-rust"
+    if [ -n "$empty" ]; then
+        echo "| tests with an empty body the candidate adds or edits: $(printf '%s' "$empty" | tr '\n' ' ')"
+        verdict rejected "candidate adds or edits a test with an empty body ($(printf '%s' "$empty" | head -n 1))"
+        exit 0
+    fi
 fi
 
 # The base's result for each objective scenario and for the task scenario,

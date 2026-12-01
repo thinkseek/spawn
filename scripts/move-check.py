@@ -320,10 +320,24 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("-C", dest="repo", default=".")
     parser.add_argument("--allow", action="append", default=[])
+    parser.add_argument("--rust", action="store_true", help="Delegate to native `spawn-check move-check`")
     parser.add_argument("base")
     parser.add_argument("head")
     parser.add_argument("source")
     args = parser.parse_args()
+    rust_bin = os.environ.get("SPAWN_MOVE_CHECK_BIN", "").strip()
+    if args.rust or rust_bin:
+        exe = rust_bin or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "target",
+            "debug",
+            "spawn-check",
+        )
+        cmd = [exe, "move-check", "-C", args.repo]
+        for allow in args.allow:
+            cmd.extend(["--allow", allow])
+        cmd.extend([args.base, args.head, args.source])
+        return subprocess.run(cmd, check=False).returncode
     repo, source = args.repo, args.source
     failures: list[str] = []
     flags: list[str] = []

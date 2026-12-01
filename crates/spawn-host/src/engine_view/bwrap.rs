@@ -71,14 +71,16 @@ impl BwrapView {
     /// Run `/bin/true` in a view of the same kind, binding `probe` (the
     /// view's private directory, which exists by now) writable.
     fn check(&self, probe: &Path) -> Result<(), String> {
-        let mut command = Command::new(&self.program);
+        let profile = spawn_sandbox::SandboxProfile::probe_profile(probe);
+        let backend = spawn_sandbox::BwrapBackend {
+            bwrap_program: self.program.clone(),
+            ..spawn_sandbox::BwrapBackend::default()
+        };
+        let plan = spawn_sandbox::SandboxBackend::plan(&backend, &profile)
+            .map_err(|error| format!("{}: {error}", self.program.display()))?;
+        let mut command = Command::new(&plan.program);
         command
-            .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
-            .args(["--die-with-parent", "--unshare-pid", "--tmpfs", "/tmp"])
-            .arg("--bind")
-            .arg(probe)
-            .arg(probe)
-            .args(["--", "/bin/true"])
+            .args(&plan.argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

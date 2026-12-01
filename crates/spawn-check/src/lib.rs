@@ -21,7 +21,7 @@ use thiserror::Error;
 pub use invariants::{audit_commit_map_usage, audit_core_purity};
 pub use lints::{audit_cargo_manifest, audit_crate_lint_attrs, audit_crate_lint_attrs_allowing};
 pub use move_check::{MoveCheckReport, MoveFlag, MoveViolation, verify_pure_move};
-pub use tests_audit::audit_rust_tests;
+pub use tests_audit::{audit_rust_tests, audit_rust_tests_in_ranges};
 
 /// Extract the exact source slice covered by a `proc_macro2::Span` (`span-locations`).
 pub(crate) fn slice_span(source: &str, span: Span) -> Option<&str> {

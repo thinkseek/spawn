@@ -48,10 +48,13 @@ impl SandboxBackend for BwrapBackend {
         }
 
         let mut bwrap_args = Vec::new();
-        append_mount_args(&profile.mounts, &mut bwrap_args)?;
+        emit_mount_args(&profile.mounts, &mut bwrap_args)?;
         append_isolation_args(profile, &mut bwrap_args);
         if profile.env.clear_env {
             bwrap_args.push("--clearenv".to_string());
+        }
+        for key in &profile.env.unset_vars {
+            bwrap_args.extend(["--unsetenv".to_string(), key.clone()]);
         }
         for (key, val) in &profile.env.vars {
             bwrap_args.extend(["--setenv".to_string(), key.clone(), val.clone()]);
@@ -75,7 +78,8 @@ impl SandboxBackend for BwrapBackend {
     }
 }
 
-fn append_mount_args(
+/// Validate and serialize `mounts` into bubblewrap CLI flag pairs.
+pub fn emit_mount_args(
     mounts: &[MountSpec],
     bwrap_args: &mut Vec<String>,
 ) -> Result<(), SandboxError> {
