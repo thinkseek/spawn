@@ -308,6 +308,13 @@ pub(crate) fn merge_main_with_settings(
     if let Err(error) = record(store, &project, agent, session, &head, &merge) {
         eprintln!("merge main into {agent}: record (retried at its next merge): {error}");
     }
+    // A one-shot store queues no push of its own: the merge reaches the
+    // source's `spawn/<agent>` here, now that its record is in the log.
+    if matches!(merge, Merge::Merged { .. } | Merge::Marked { .. })
+        && let Err(error) = workspaces.publish_agent(agent)
+    {
+        eprintln!("merge main into {agent}: publish: {error}");
+    }
     merge
 }
 
@@ -415,6 +422,16 @@ pub(crate) fn fork_from_prior_with_settings(
         .map_or_else(|| "-".to_string(), |commit| commit.as_str().to_string());
     record(store, &project, agent, session, &head, &merge)
         .map_err(|e| error("record the merge", &e))?;
+    // The fork point (and its merge of main) reaches the source's
+    // `spawn/<agent>` after its record, through this one-shot store. The
+    // fork is durable in D6: a missing or unreachable source is said and
+    // retried from the D6 head, never returned as the fork's error.
+    if let Err(failure) = workspaces.publish_agent(agent) {
+        eprintln!(
+            "{}",
+            error("publish the branch (retried from its D6 head)", &failure)
+        );
+    }
     Ok(Fork::Forked(merge))
 }
 
@@ -1963,6 +1980,90 @@ mod tests {
         ];
         want.sort();
         assert_eq!(keys, want);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// D5: a set-aside is published after it is recorded, and again on the
+    /// recovery path (the record already exists): the source's
+    /// `spawn/<agent>` names the set-aside commit both times.
+    #[test]
+    fn a_set_aside_is_published_to_the_sources_worker_branch() {
+        use crate::set_aside::{Done, set_aside};
+        let db = Db::new("set_aside_publish");
+        let (base, source, root, _mirror, store) = world(Some(&db), "set-aside-publish");
+        let seed = base.join("seed-publish");
+        std::fs::create_dir_all(&seed).expect("seed");
+        git(&[
+            "init",
+            "-q",
+            "--initial-branch=main",
+            &seed.to_string_lossy(),
+        ])
+        .expect("init");
+        std::fs::write(seed.join("README.md"), "source\n").expect("write");
+        commit_in(&seed, "source base");
+        git(&["clone", "-q", "--bare", &seed.to_string_lossy(), &source]).expect("source");
+
+        let (agent, session) = db.task_on(&source, "set-aside-publish");
+        let workspace = agent_with_work(&store, &agent, |directory| {
+            std::fs::write(directory.join("work.txt"), "cancelled\n").expect("write");
+        });
+        store.unmount(&workspace).expect("its execution ended");
+        let cancelled = |set_aside: Option<String>| crate::deliver::Cancelled {
+            id: 7,
+            mission_id: 1,
+            agent_id: agent.clone(),
+            session_id: session.clone(),
+            start: None,
+            set_aside,
+            told: false,
+            closed_by: Some("task.cancelled".to_string()),
+            reason: None,
+            yielded: false,
+            yield_reason: None,
+            reassigned_as: None,
+            reassigned_to_session: None,
+        };
+        let done = set_aside(&db.store, &root, &cancelled(None)).expect("set aside");
+        let Done::SetAside { commit, .. } = &done else {
+            panic!("{done:?}");
+        };
+        let published = |source: &str, agent: &str| {
+            git(&[
+                "--git-dir",
+                source,
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/spawn/{agent}"),
+            ])
+            .ok()
+        };
+        assert_eq!(
+            published(&source, &agent).as_deref(),
+            Some(commit.as_str()),
+            "the source holds the set-aside after its record"
+        );
+
+        // The recovery path (the record already there) publishes too: the
+        // source ref deleted meanwhile is restored.
+        git(&[
+            "--git-dir",
+            &source,
+            "update-ref",
+            "-d",
+            &format!("refs/heads/spawn/{agent}"),
+        ])
+        .expect("drop the published branch");
+        assert_eq!(published(&source, &agent), None);
+        let again = set_aside(&db.store, &root, &cancelled(Some(commit.clone())))
+            .expect("the recovery path");
+        assert_eq!(again, done, "the recorded set-aside is read back");
+        assert_eq!(
+            published(&source, &agent).as_deref(),
+            Some(commit.as_str()),
+            "the recovery path publishes the set-aside too"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

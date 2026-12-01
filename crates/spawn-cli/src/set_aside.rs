@@ -160,6 +160,9 @@ pub(crate) fn set_aside_when(
                 "the work under set-aside {commit}: parent snapshot missing"
             ));
         };
+        // A pass whose record failed (or stopped before its push) left the
+        // set-aside recorded in D6; publish it now that the record exists.
+        publish_set_aside(&workspaces, agent);
         return Ok(Done::SetAside {
             commit: commit.clone(),
             kept,
@@ -196,6 +199,11 @@ pub(crate) fn set_aside_when(
                 &commit,
                 files,
             )?;
+            // Recorded before the push: the published head has its record.
+            // The store is one-shot, so this is the only push the set-aside
+            // gets: not publishing here left `spawn/<agent>` at its old
+            // commit while the mirror and the record had moved.
+            publish_set_aside(&workspaces, agent);
             Done::SetAside {
                 commit: commit.as_str().to_string(),
                 kept: kept.as_str().to_string(),
@@ -203,6 +211,18 @@ pub(crate) fn set_aside_when(
         }
     };
     Ok(done)
+}
+
+/// Publish a recorded set-aside to the mission's source now. The record is
+/// durable; the export and push are retried from the D6 head when they
+/// cannot be made (a mirror not cloned yet, an absent or unreachable
+/// source: the pusher is told through `host_directory`, never a silent
+/// `None`), so a failed publication is said here, never failing the pass
+/// that made the record.
+fn publish_set_aside(workspaces: &crate::sources::MissionWorkspaces, agent: &str) {
+    if let Err(error) = workspaces.publish_agent(agent) {
+        eprintln!("sources: publish the set-aside of {agent}: {error}");
+    }
 }
 
 /// The start `cancelled`'s work is set aside to: its recorded start, unless

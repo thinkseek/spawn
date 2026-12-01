@@ -12308,6 +12308,17 @@ begin
                 using errcode = '42501';
         end if;
 
+        -- A task lands only on the project that recorded its snapshots:
+        -- base and candidate are that project's work. Without this,
+        -- mission A's accepted task could advance mission B's main when B
+        -- names A's snapshots (content-addressed rows are shared storage).
+        if v_base_snap.project <> p_project or v_new_snap.project <> p_project then
+            raise exception 'task % does not belong to project %: base % is %''s, candidate % is %''s',
+                            p_task_id, p_project, p_expected_base, v_base_snap.project,
+                            p_new_snapshot, v_new_snap.project
+                using errcode = '42501';
+        end if;
+
         update spawn_refs
            set snapshot = p_new_snapshot, updated_at_ms = v_now
          where project = p_project

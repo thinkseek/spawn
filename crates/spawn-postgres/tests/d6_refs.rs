@@ -229,7 +229,7 @@ fn snapshot_record_returns_canonical_id_for_concurrent_same_git_oid() {
             .expect("late replay"),
         ids[0]
     );
-    // Same id, other timestamp: first writer's created_at_ms wins.
+    // Same id, other timestamp: the recorded row's created_at_ms is kept.
     assert_eq!(
         first
             .record_snapshot(
@@ -407,6 +407,7 @@ fn cas_ref_blocks_main_and_enforces_cas_and_append_only_log() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // every gate refusal, then the accepted land
 fn land_main_ref_requires_exact_accepted_gate_verdict_and_blocks_cas_ref() {
     let (store, _schema) = store("d6_land_main");
     let tree = sha256_of_hex("bb");
@@ -503,6 +504,59 @@ fn land_main_ref_requires_exact_accepted_gate_verdict_and_blocks_cas_ref() {
         (refs[0].kind, &refs[0].snapshot),
         (RefKind::Main, &cand_snap)
     );
+}
+
+/// Review probe (D1): a landed task belongs to the project whose rows its
+/// base and candidate are. B may name A's content-addressed snapshots (a row
+/// is storage, not a grant), but mission A's accepted task must not advance
+/// B's main even when every OID matches.
+#[test]
+fn land_main_ref_refuses_a_task_from_another_project() {
+    let (store, _schema) = store("d6_land_cross_project");
+    let tree = sha256_of_hex("bb");
+    let (base, base_oid) = (sha256_of_hex("10"), oid_of_hex("1a"));
+    let (cand, cand_oid) = (sha256_of_hex("20"), oid_of_hex("2b"));
+    store
+        .record_snapshot(&base, &base_oid, &tree, &[], "a-bound", 100)
+        .expect("A's base");
+    store
+        .record_snapshot(
+            &cand,
+            &cand_oid,
+            &tree,
+            std::slice::from_ref(&base),
+            "a-bound",
+            200,
+        )
+        .expect("A's candidate");
+    store
+        .land_main_ref("a-bound", "main", None, &base, None, "bootstrap")
+        .expect("bootstrap A main");
+    // B's main names A's row: shared storage, which grants B nothing.
+    store
+        .land_main_ref("b-bound", "main", None, &base, None, "bootstrap")
+        .expect("bootstrap B main at the shared row");
+
+    let task = setup_accepted_task(&store, "/tmp/a-bound.git", &base_oid, &cand_oid);
+    let refused = store
+        .land_main_ref("b-bound", "main", Some(&base), &cand, Some(task), "cross")
+        .expect_err("mission A's task must not advance b-bound's main");
+    assert!(
+        matches!(&refused, StoreError::Rejected(msg)
+            if msg.contains("does not belong to project b-bound")),
+        "{refused:?}"
+    );
+    let b_main = store
+        .list_refs(Some("b-bound"))
+        .expect("b refs")
+        .into_iter()
+        .find(|row| row.kind == RefKind::Main)
+        .expect("b main");
+    assert_eq!(b_main.snapshot, base, "B's main stayed where it was");
+
+    store
+        .land_main_ref("a-bound", "main", Some(&base), &cand, Some(task), "own")
+        .expect("the task lands on its own project");
 }
 
 #[test]

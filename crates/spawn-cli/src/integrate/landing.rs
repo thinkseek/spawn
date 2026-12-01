@@ -353,6 +353,226 @@ pub(super) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<St
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// What [`place_candidate`] found.
+enum CandidatePlace {
+    /// The mirror holds the commit (or D6 did, and the border put it there).
+    Present,
+    /// Neither the mirror nor D6 knows the commit; the mission that looked.
+    Absent { project: String },
+}
+
+/// Put the landing candidate's objects into the mirror, saying whether it
+/// is there at all. A candidate the git side made ([`landing_candidate`])
+/// is there already; a D6-native one (`Judge::d6_landing_candidate`) is
+/// recorded in the ledger and CAS only, and is materialized by the border.
+/// A row D6 recorded whose `spawn-commit-v2` object is gone fails here,
+/// naming the project, the mission's reference, the Git OID and the
+/// missing digest (`D6Workspace::try_resolve_snapshot`): it is never
+/// substituted by a canonical id it does not have.
+fn place_candidate(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    candidate: &str,
+) -> Result<CandidatePlace, String> {
+    let mirror_path = mirror.to_string_lossy().to_string();
+    if git(&[
+        "--git-dir",
+        &mirror_path,
+        "cat-file",
+        "-e",
+        &format!("{candidate}^{{commit}}"),
+    ])
+    .is_ok()
+    {
+        return Ok(CandidatePlace::Present);
+    }
+    let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
+    let d6 = workspace.d6_workspace();
+    let Some(snap) = d6.try_resolve_snapshot(candidate).map_err(|error| {
+        format!(
+            "landing candidate {candidate} of mission {}: {error}",
+            d6.project_name()
+        )
+    })?
+    else {
+        return Ok(CandidatePlace::Absent {
+            project: d6.project_name().to_string(),
+        });
+    };
+    spawn_host::GitBorderAdapter::new()
+        .materialize_snapshot(d6.store(), Some(d6.ledger().as_ref()), mirror, &snap.id)
+        .map_err(|error| {
+            format!(
+                "materialize landing candidate {candidate} of mission {} in {}: {error}",
+                d6.project_name(),
+                mirror.display()
+            )
+        })?;
+    Ok(CandidatePlace::Present)
+}
+
+/// Put the landing candidate's objects into the mirror before the push
+/// reads it, where the candidate must exist on one side or the other.
+pub(super) fn materialize_candidate(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    candidate: &str,
+) -> Result<(), String> {
+    match place_candidate(store, root, mirror, candidate)? {
+        CandidatePlace::Present => Ok(()),
+        CandidatePlace::Absent { project } => Err(format!(
+            "landing candidate {candidate} of mission {project} is in neither the source nor D6"
+        )),
+    }
+}
+
+/// Put the landing candidate into the mirror for the ancestry check: a
+/// D6-native candidate is materialized from CAS; a candidate only the
+/// source has is fetched once and then materialized. Failing loudly when
+/// neither can, instead of treating the missing commit as "unknown" and
+/// skipping the check.
+fn materialize_before_ancestry(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    source: &str,
+    candidate: &str,
+) -> Result<(), String> {
+    match materialize_candidate(store, root, mirror, candidate) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            sources::refresh(mirror, source).map_err(|error| format!("{first}; {error}"))?;
+            materialize_candidate(store, root, mirror, candidate)
+                .map_err(|error| format!("{first}; after refresh: {error}"))
+        }
+    }
+}
+
+/// Advance the mission's D6 `main` to a landed candidate (the gate's ref,
+/// moved through the accepted landing path). Idempotent: a main already at
+/// the candidate, or already containing it, is left alone; a task id on a
+/// mission whose candidate is not the project's fails the SQL authorization.
+/// A landing whose source push already happened is not failed by this: what
+/// went wrong is said, and the next pass (the task is still `landing` until
+/// its record) can retry.
+fn advance_d6_main(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    task: &Task,
+    candidate: &str,
+) {
+    if let Err(error) = land_d6_main(store, root, mirror, task, candidate) {
+        eprintln!(
+            "integrate: task {}: D6 main was not advanced to {candidate}: {error}",
+            task.id
+        );
+    }
+}
+
+fn land_d6_main(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    task: &Task,
+    candidate: &str,
+) -> Result<(), String> {
+    let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
+    let d6 = workspace.d6_workspace();
+    let oid = spawn_cas::GitOid::parse_hex(candidate)
+        .map_err(|error| format!("landing candidate {candidate}: {error}"))?;
+    let Some(candidate_snap) = d6
+        .ledger()
+        .get_snapshot_by_oid(&oid)
+        .map_err(|error| error.to_string())?
+    else {
+        // A git-only project: the candidate is not a D6 snapshot, and the
+        // project owns no D6 main to advance.
+        return Ok(());
+    };
+    let refs = d6
+        .ledger()
+        .list_refs(Some(d6.project_name()))
+        .map_err(|error| error.to_string())?;
+    let Some(main) = refs
+        .iter()
+        .find(|row| row.name == "main" && row.kind == spawn_host::D6RefKind::Main)
+    else {
+        return Ok(());
+    };
+    if main.snapshot == candidate_snap.id {
+        return Ok(());
+    }
+    if d6_reaches(d6.ledger().as_ref(), &candidate_snap.id, &main.snapshot)? {
+        return Ok(());
+    }
+    let expected = main.snapshot.clone();
+    let _journal_lock = d6
+        .store()
+        .lock_refs_journal()
+        .map_err(|error| error.to_string())?;
+    let seq = d6
+        .ledger()
+        .land_main_ref(
+            d6.project_name(),
+            "main",
+            Some(&expected),
+            &candidate_snap.id,
+            Some(task.id),
+            "d6:land",
+        )
+        .map_err(|error| error.to_string())?;
+    d6.store()
+        .cas()
+        .append_ref_journal(&spawn_cas::JournalEntry {
+            seq,
+            project: d6.project_name().to_string(),
+            name: "main".to_string(),
+            kind: "main".to_string(),
+            old_snapshot: Some(expected),
+            new_snapshot: candidate_snap.id,
+            git_oid: oid,
+            at_ms: super::now_ms(),
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Whether `target` is `tip` or one of its recorded ancestors (ledger rows
+/// only: a missing row is not a path).
+fn d6_reaches(
+    ledger: &dyn spawn_host::RefLedger,
+    target: &spawn_cas::Digest,
+    tip: &spawn_cas::Digest,
+) -> Result<bool, String> {
+    use std::collections::{HashSet, VecDeque};
+    if target == tip {
+        return Ok(true);
+    }
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(tip.clone());
+    queue.push_back(tip.clone());
+    while let Some(id) = queue.pop_front() {
+        if &id == target {
+            return Ok(true);
+        }
+        if let Some(row) = ledger
+            .get_snapshot(&id)
+            .map_err(|error| error.to_string())?
+        {
+            for parent in row.parents {
+                if seen.insert(parent.clone()) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// What [`land`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Landing {
@@ -382,7 +602,8 @@ pub(super) enum Landing {
 /// recorded `task.landed`; any other records `task.held` (once per task and
 /// hold) and stays `landing`. So a hold never splits a push from its record.
 pub(super) fn land(
-    store: &PostgresStore,
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
     mirror: &Path,
     source: &str,
     task: &Task,
@@ -416,8 +637,12 @@ pub(super) fn land(
         .active_hold(source)
         .map_err(|error| error.to_string())?
     {
-        return land_held(store, mirror, source, task, (base, candidate), hold);
+        return land_held(store, root, mirror, source, task, (base, candidate), hold);
     }
+    // The ancestry check reads both commits: put a candidate that only D6
+    // has into the mirror first (a cache miss must not read as "unknown"
+    // and skip the check), fetching a candidate only the source has.
+    materialize_before_ancestry(store, root, mirror, source, candidate)?;
     // A candidate off its base's line is never pushed (objective 173): after
     // a history rewrite the base reads as its new commit, and a candidate
     // merged on the old history would bring it back onto main.
@@ -485,6 +710,7 @@ pub(super) fn land(
             candidate,
         ]);
     }
+    advance_d6_main(store, root, mirror, task, candidate);
     let event = record_id(
         store,
         &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
@@ -569,7 +795,8 @@ pub(super) fn foreign(
 /// other waits behind the hold, `task.held` recorded once per task and hold.
 /// A fetch that fails shows nothing under main: the task waits.
 fn land_held(
-    store: &PostgresStore,
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
     mirror: &Path,
     source: &str,
     task: &Task,
@@ -577,23 +804,34 @@ fn land_held(
     hold: i64,
 ) -> Result<Landing, String> {
     let (branch, now) = source_head(source)?;
+    // A recovery pass may find the candidate only in D6 (its mirror refs
+    // gone, the source not moved): put it in the mirror before the
+    // ancestry check, or the check reads a cache miss as "not under main".
+    // A candidate only the source's worker branch has (a push the mirror
+    // has not fetched) is not a failure here: it is not under main, and
+    // waits behind the hold like any other. A row D6 recorded whose object
+    // is gone still fails, naming it.
+    if now != candidate {
+        let _ = sources::refresh(mirror, source);
+        let _ = place_candidate(store, root, mirror, candidate)?;
+    }
     let under_main = now == candidate
-        || (sources::refresh(mirror, source).is_ok()
-            && git(&[
-                "--git-dir",
-                &mirror.to_string_lossy(),
-                "merge-base",
-                "--is-ancestor",
-                candidate,
-                &now,
-            ])
-            .is_ok());
+        || git(&[
+            "--git-dir",
+            &mirror.to_string_lossy(),
+            "merge-base",
+            "--is-ancestor",
+            candidate,
+            &now,
+        ])
+        .is_ok();
     if under_main {
         println!(
             "integrate: task {}: {candidate} is already under {branch} ({now}), from before \
              hold {hold}",
             task.id
         );
+        advance_d6_main(store, root, mirror, task, candidate);
         let event = record_id(
             store,
             &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),

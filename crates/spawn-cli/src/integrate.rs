@@ -509,8 +509,8 @@ mod warm;
 use landing::SUMMARY_CHARS;
 use landing::{
     LANDING_IDENTITY, Landing, Reading, TITLE_CHARS, commit_landing, cut, land, landing_candidate,
-    landing_elsewhere, main_moved, merged_tree, read_main, short_commit, solved_on_base,
-    stale_on_main_move, unlandable,
+    landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
+    solved_on_base, stale_on_main_move, unlandable,
 };
 pub(crate) use landing::{SOLVED_ON_BASE, landing_message};
 
@@ -1870,25 +1870,21 @@ fn git(arguments: &[&str]) -> Result<String, String> {
     sources::git(arguments).map_err(|error| error.to_string())
 }
 
-/// The source's default branch and its commit, as `git ls-remote` sees it.
+/// The source's branch (`refs/heads/main`, the one rule every path uses)
+/// and its commit, as `git ls-remote` sees it. Never remote `HEAD`: its
+/// default may name another branch.
 pub(crate) fn source_head(source: &str) -> Result<(String, String), String> {
     let source = sources::MissionSource::parse(source)?;
-    let listing = git(&["ls-remote", "--symref", "--", source.as_str(), "HEAD"])?;
-    let mut branch = "refs/heads/main".to_string();
-    let mut commit = String::new();
-    for line in listing.lines() {
-        if let Some(rest) = line.strip_prefix("ref: ") {
-            if let Some(name) = rest.split_whitespace().next() {
-                branch = name.to_string();
-            }
-        } else if let Some(id) = line.split_whitespace().next() {
-            commit = id.to_string();
-        }
-    }
+    let listing = git(&["ls-remote", "--", source.as_str(), "refs/heads/main"])?;
+    let commit = listing
+        .lines()
+        .find_map(|line| line.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string();
     if commit.is_empty() {
-        return Err(format!("{} has no HEAD", source.as_str()));
+        return Err(format!("{} has no refs/heads/main", source.as_str()));
     }
-    Ok((branch, commit))
+    Ok(("refs/heads/main".to_string(), commit))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4191,7 +4187,7 @@ impl Integrator {
             let mirror = sources::ensure_mirror(&self.judge.root, Some(source))
                 .map_err(|error| error.to_string())?;
             if let Some(task) = mission.landing() {
-                match land(store, &mirror, source, task)? {
+                match land(store, &self.judge.root, &mirror, source, task)? {
                     Landing::Held(_) => held = true,
                     Landing::Landed => {
                         // The next gates on this source judge against the
@@ -5461,6 +5457,11 @@ impl Judge {
             judging::describe(&json!({"candidate": candidate, "branch": branch}))?;
             candidate
         };
+        // The gate reads the mirror. A D6-native candidate is in the ledger
+        // and CAS only ([`Self::d6_landing_candidate`]), so the border puts
+        // it there first; a git-side one ([`landing_candidate`]) is there
+        // already and the probe is one `cat-file`.
+        materialize_candidate(store, &self.root, mirror, &candidate)?;
         let mut gate_env = self.judging_env(scenarios, jobs);
         // Main of the source is red on a check: the gate runs it on the base
         // before the candidate, so a main that is green on it again says so
@@ -5615,7 +5616,7 @@ impl Judge {
                     ..task.clone()
                 };
                 // On a held source this records its `task.held`: it waits.
-                if let Landing::Landed = land(store, mirror, source, &landing)? {
+                if let Landing::Landed = land(store, &self.root, mirror, source, &landing)? {
                     // The next gates on this source judge against the new
                     // main: the main thread warms its base ([`warm`]).
                     if let Ok(mut landed) = self.landed.lock() {
