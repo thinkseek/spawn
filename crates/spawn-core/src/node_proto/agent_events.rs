@@ -309,12 +309,9 @@ mod tests {
         assert!(NodeAgentEventsPush::parse(&proto_json::to_vec(&too_many)).is_err());
     }
 
-    /// A `model_usage` entry becomes one `model.usage` usage entry keyed
-    /// `<key>:usage`, beside the entry itself; a malformed one, or one whose
-    /// usage key would pass 256 bytes, refuses the whole payload.
-    #[test]
-    fn the_ledger_payload_carries_each_model_calls_usage_once() {
-        let usage_entry = |key: &str, metadata: Value| NodeAgentEventEntry {
+    /// A node's `model_usage` entry keyed `key`, carrying `metadata`.
+    fn usage_entry(key: &str, metadata: Value) -> NodeAgentEventEntry {
+        NodeAgentEventEntry {
             source_event_id: key.to_string(),
             kind: EventKind::AgentObserved {
                 terminal_address: "t7".to_string(),
@@ -328,10 +325,22 @@ mod tests {
                 observed_at_ms: Some(1_764_400_000_000),
                 metadata,
             },
-        };
-        let usage = json!({"message_id": "msg_01", "model": "claude-opus-5-5",
-                           "input_tokens": 1200, "output_tokens": 340,
-                           "cache_write_tokens": 5000, "cache_read_tokens": 80000});
+        }
+    }
+
+    /// A model call's usage, as a node's entry carries it.
+    fn sample_usage() -> Value {
+        json!({"message_id": "msg_01", "model": "claude-opus-5-5",
+               "input_tokens": 1200, "output_tokens": 340,
+               "cache_write_tokens": 5000, "cache_read_tokens": 80000})
+    }
+
+    /// A `model_usage` entry becomes one `model.usage` usage entry keyed
+    /// `<key>:usage`, beside the entry itself; a malformed one, or one whose
+    /// usage key would pass 256 bytes, refuses the whole payload.
+    #[test]
+    fn the_ledger_payload_carries_each_model_calls_usage_once() {
+        let usage = sample_usage();
         let events = [
             NodeAgentEventEntry {
                 source_event_id: "n:t7:k-1".to_string(),
@@ -392,6 +401,15 @@ mod tests {
         widest["message_id"] = json!("m".repeat(MAX_EVENT_KEY_BYTES));
         widest["model"] = json!("o".repeat(MAX_EVENT_KEY_BYTES));
         assert!(ledger_payload(&[usage_entry("n:t7:k-6", widest)]).is_ok());
+    }
+
+    /// A usage entry's message id and model are checked as sent, then
+    /// redacted: a credential redaction would shrink into bounds is
+    /// refused; two calls with different secrets keep two keys, each the
+    /// same on a retry; a secret is redacted in the entry and its usage.
+    #[test]
+    fn a_usage_entry_is_checked_as_sent_then_redacted() {
+        let usage = sample_usage();
 
         // Checked as sent: a credential that redaction would shrink into
         // bounds, or a control character it would remove, is refused.

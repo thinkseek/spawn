@@ -571,11 +571,7 @@ impl Drop for BuildLock {
 /// The remote execution index (AR-5C: a remotely delivered task's
 /// activity) is built as the node index is: after the schema's
 /// transaction, concurrently, valid; a second migration leaves the very
-/// index there; an invalid one is built again. Its build is serialized
-/// across connections by its own advisory lock, tried between statements:
-/// a migration waiting on it holds no snapshot, so the lock's holder
-/// builds the index concurrently meanwhile, and the migration, let
-/// through, finds it valid and keeps it.
+/// index there; an invalid one is built again.
 #[test]
 fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
     let (store, schema) = store("nodes_remote_execution_index");
@@ -618,6 +614,21 @@ fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
     assert!(
         rebuilt.1 && rebuilt.0 != invalid.0,
         "{rebuilt:?} after {invalid:?}"
+    );
+}
+
+/// The remote execution index's build is serialized across connections by
+/// its own advisory lock, tried between statements: a migration waiting on
+/// it holds no snapshot, so the lock's holder builds the index
+/// concurrently meanwhile, and the migration, let through, finds it valid
+/// and keeps it.
+#[test]
+fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild() {
+    let (store, schema) = store("nodes_remote_execution_lock");
+    let mut client = admin(&schema);
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "built by the migration"
     );
 
     // Another connection holds the build lock, and with it drops the index
