@@ -587,6 +587,9 @@ impl TryFrom<RawRemoteJob> for RemoteJob {
 /// A v1 node as the ledger holds it (its key and token digest left out).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "RawNodeV1")]
+// Each flag is its own ledger column or beat fact, set and read apart
+// (no two of them make one state), so they stay plain booleans.
+#[allow(clippy::struct_excessive_bools)]
 pub struct NodeV1 {
     /// Human-readable unique node name.
     pub name: String,
@@ -651,6 +654,10 @@ pub struct NodeV1 {
     /// Available capacity pools map (`beat.capacities`), if reported.
     #[serde(default)]
     pub capacities: Option<Value>,
+    /// Whether the last beat's `spec_sha256` is the ledger's: false while
+    /// the node owes a new spec, when it is granted nothing.
+    #[serde(default)]
+    pub spec_matched: bool,
     /// The last beat's `state` (`idle`, `draining`, ...; `unknown` when the
     /// beat names none); `None` when the node has no beat object at all.
     #[serde(default)]
@@ -673,6 +680,8 @@ pub struct NodeV1 {
 }
 
 #[derive(Deserialize)]
+// The row as stored: the same independent flags as `NodeV1`.
+#[allow(clippy::struct_excessive_bools)]
 struct RawNodeV1 {
     name: String,
     node_id: Option<String>,
@@ -708,6 +717,8 @@ struct RawNodeV1 {
     tmpfs_total_mb: Option<u64>,
     #[serde(default)]
     capacities: Option<Value>,
+    #[serde(default)]
+    spec_matched: bool,
     #[serde(default)]
     beat_state: Option<String>,
     #[serde(default)]
@@ -761,6 +772,7 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             tmpfs_free_mb: raw.tmpfs_free_mb,
             tmpfs_total_mb: raw.tmpfs_total_mb,
             capacities: raw.capacities,
+            spec_matched: raw.spec_matched,
             beat_state: raw.beat_state,
             unready_reasons: raw.unready_reasons,
             root_disk_misuse: raw.root_disk_misuse,
@@ -776,7 +788,9 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// printable ASCII characters, non-negative integer telemetry fields
 /// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
 /// `tmpfs_free_mb`, `tmpfs_total_mb`, `scratch_free_mb`, `scratch_total_mb`),
-/// and `capacities` object; `beat_state` the beat's `state` (a snake-case
+/// and `capacities` object; `spec_matched` whether the beat names the spec
+/// the ledger holds (the grant's own `v_need_spec` test, negated);
+/// `beat_state` the beat's `state` (a snake-case
 /// word, `unknown` when the beat holds none) and null only when there is
 /// no beat object at all; `unready_reasons` always an array (its JSON
 /// string elements that are snake-case words, sorted and distinct; empty
@@ -831,6 +845,9 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         case when jsonb_typeof(n.beat #> '{scratch_budget_mb,total}') = 'number'
                   and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
              then n.beat #> '{scratch_budget_mb,total}' end,
+        'spec_matched',
+        n.spec_sha256 is not distinct from
+            (case when jsonb_typeof(n.beat) = 'object' then n.beat ->> 'spec_sha256' end),
         'beat_state',
         case when jsonb_typeof(n.beat) = 'object'
              then case when jsonb_typeof(n.beat -> 'state') = 'string'
@@ -1568,6 +1585,7 @@ mod tests {
         // Readiness fields default when a row predates them.
         assert!(parsed.unready_reasons.is_empty());
         assert_eq!(parsed.beat_state, None);
+        assert!(!parsed.spec_matched);
         assert!(!parsed.root_disk_misuse);
         assert_eq!(
             (parsed.scratch_free_mb, parsed.scratch_total_mb),
@@ -1575,6 +1593,7 @@ mod tests {
         );
         let mut with_readiness = base_node_json();
         with_readiness["beat_state"] = json!("draining");
+        with_readiness["spec_matched"] = json!(true);
         with_readiness["unready_reasons"] = json!(["disk_low_root", "mem_low"]);
         with_readiness["root_disk_misuse"] = json!(true);
         with_readiness["scratch_free_mb"] = json!(7);
@@ -1582,6 +1601,7 @@ mod tests {
         let parsed: NodeV1 = serde_json::from_value(with_readiness).unwrap();
         assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
         assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
+        assert!(parsed.spec_matched);
         assert!(parsed.root_disk_misuse);
         assert_eq!(
             (parsed.scratch_free_mb, parsed.scratch_total_mb),

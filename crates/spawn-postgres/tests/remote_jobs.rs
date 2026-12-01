@@ -1593,11 +1593,23 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
     // The beat's state, as the node said it; `unknown` when it said none.
     let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
     assert_eq!(row.beat_state.as_deref(), Some("idle"));
+    assert!(row.spec_matched, "the beat names the ledger's spec");
+    // A beat naming another spec (the grant's `v_need_spec`): not matched,
+    // in node_v1 and nodes_v1 alike.
+    let mut other_spec = beat(&[], &[], 2, 1024);
+    other_spec["spec_sha256"] = json!("c".repeat(64));
+    beat_once(&store, &n1, &b1, 2, &other_spec);
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert!(!row.spec_matched);
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+    assert!(!one.spec_matched);
     let mut draining = beat(&[], &[], 2, 1024);
     draining["state"] = json!("draining");
-    assert_eq!(beat_once(&store, &n1, &b1, 2, &draining)["ok"], true);
+    assert_eq!(beat_once(&store, &n1, &b1, 3, &draining)["ok"], true);
     let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
     assert_eq!(row.beat_state.as_deref(), Some("draining"));
+    assert!(row.spec_matched, "the spec is the ledger's again");
     assert!(row.unready_reasons.is_empty(), "self-draining, no reason");
     for bad in [json!(7), json!("Draining Now"), Value::Null] {
         client
@@ -1626,6 +1638,7 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
         client.execute(sql, &[]).expect("clear the beat");
         let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
         assert_eq!(row.beat_state, None, "{what}");
+        assert!(!row.spec_matched, "no beat names no spec: {what}");
         assert_eq!(readiness(&row), (Vec::new(), false, None, None), "{what}");
         let listed = store.nodes_v1().expect("nodes_v1");
         let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");

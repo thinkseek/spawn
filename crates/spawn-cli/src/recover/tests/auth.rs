@@ -5,7 +5,9 @@ use super::super::credentials::Credentials;
 use super::super::plan::{
     AuthRetry, PlannedCommand, RevivalEnv, RevivalPlan, auth_retry_action, plan_auth_retry,
 };
+use super::super::prompts::resume_text_for;
 use super::super::records::{Interrupted, RecordedSchedule, RecoverySchedule, Sent, SentOutcome};
+use super::super::revive::resume_prompt;
 use super::super::schedule::{auth_retry_due, resume_due};
 use super::super::{Cause, RESUME_ATTEMPTS};
 use serde_json::Value;
@@ -96,6 +98,50 @@ fn auth_wait_interrupted() -> Interrupted {
     }
 }
 
+/// An expired login's resume of the supervisor ends with the cluster's
+/// capacity, as its other resumes do; a worker's reads no ledger.
+#[test]
+fn an_expired_logins_resume_of_the_supervisor_carries_the_cluster_capacity() {
+    let config = Config::default();
+    let last = auth_wait_interrupted();
+    let env = RevivalEnv {
+        execution_id: "exec_7",
+        commands: &[],
+        config: &config,
+        now_ms: auth_retry_due(&config, last.at_ms, None),
+        live: false,
+    };
+    let section = "\n\nCLUSTER CAPACITY (from the nodes' last beats):\nnodes 1: active 1, \
+draining 0, stale 0, offline 0\n";
+    let resume = |session: &str| {
+        let plan = plan_auth_retry(
+            &env,
+            &last,
+            true,
+            0,
+            || resume_prompt(session, "exec_7", &last, || section.to_string()),
+            || panic!("a resumable login retry never hands off"),
+        );
+        match plan {
+            RevivalPlan::Submit(planned) => match planned.action {
+                CommandAction::Resume {
+                    prompt: Some(prompt),
+                    model: None,
+                } => prompt,
+                other => panic!("expected a resume, got {other:?}"),
+            },
+            other => panic!("the retry is due, got {other:?}"),
+        }
+    };
+    let supervisor = resume(crate::supervise::SUPERVISOR_SESSION);
+    assert_eq!(
+        supervisor,
+        format!("{}{section}", resume_text_for("exec_7", &last))
+    );
+    let worker = resume("session_worker_a_7");
+    assert_eq!(worker, resume_text_for("exec_7", &last));
+}
+
 /// A failed `Start` from `AuthRetry::Handoff` with no native session must
 /// wait its resume backoff and then retry under `-r1` as `CommandAction::Start`
 /// (preserving the handoff prompt and charter), never `CommandAction::Resume`.
@@ -120,7 +166,7 @@ fn a_failed_model_auth_handoff_without_native_session_retries_as_start() {
         live: false,
     };
     assert!(matches!(
-        plan_auth_retry(&early_env, &last, false, 0, || {
+        plan_auth_retry(&early_env, &last, false, 0, || "unused resume".to_string(), || {
             ("handoff prompt".to_string(), Some("charter-1".to_string()))
         }),
         RevivalPlan::HoldUntil(due) if due == expected_due
@@ -133,9 +179,14 @@ fn a_failed_model_auth_handoff_without_native_session_retries_as_start() {
         now_ms: expected_due,
         live: false,
     };
-    match plan_auth_retry(&due_env, &last, false, 0, || {
-        ("handoff prompt".to_string(), Some("charter-1".to_string()))
-    }) {
+    match plan_auth_retry(
+        &due_env,
+        &last,
+        false,
+        0,
+        || "unused resume".to_string(),
+        || ("handoff prompt".to_string(), Some("charter-1".to_string())),
+    ) {
         RevivalPlan::Submit(planned) => assert_start_action(
             *planned,
             "recover-exec_7-1-r1",
@@ -168,12 +219,19 @@ fn a_failed_model_auth_handoff_after_spent_resumes_retries_as_start() {
         now_ms: expected_due,
         live: false,
     };
-    match plan_auth_retry(&env, &last, true, RESUME_ATTEMPTS, || {
-        (
-            "spent-resumes handoff".to_string(),
-            Some("charter-2".to_string()),
-        )
-    }) {
+    match plan_auth_retry(
+        &env,
+        &last,
+        true,
+        RESUME_ATTEMPTS,
+        || "unused resume".to_string(),
+        || {
+            (
+                "spent-resumes handoff".to_string(),
+                Some("charter-2".to_string()),
+            )
+        },
+    ) {
         RevivalPlan::Submit(planned) => assert_start_action(
             *planned,
             "recover-exec_7-1-r1",
@@ -223,7 +281,14 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
         };
         assert!(
             matches!(
-                plan_auth_retry(&env, &last, false, 0, || { ("unused".to_string(), None) }),
+                plan_auth_retry(
+                    &env,
+                    &last,
+                    false,
+                    0,
+                    || "unused resume".to_string(),
+                    || { ("unused".to_string(), None) }
+                ),
                 RevivalPlan::Idle
             ),
             "retry outcome {outcome:?} must not emit -r2"
@@ -249,7 +314,7 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
         live: false,
     };
     assert!(matches!(
-        plan_auth_retry(&early_env, &last, false, 0, || {
+        plan_auth_retry(&early_env, &last, false, 0, || "unused resume".to_string(), || {
             ("second retry".to_string(), Some("charter-3".to_string()))
         }),
         RevivalPlan::HoldUntil(due) if due == due_r2
@@ -262,9 +327,14 @@ fn a_pending_or_succeeded_handoff_retry_emits_nothing_and_a_failed_r1_schedules_
         now_ms: due_r2,
         live: false,
     };
-    match plan_auth_retry(&due_env, &last, false, 0, || {
-        ("second retry".to_string(), Some("charter-3".to_string()))
-    }) {
+    match plan_auth_retry(
+        &due_env,
+        &last,
+        false,
+        0,
+        || "unused resume".to_string(),
+        || ("second retry".to_string(), Some("charter-3".to_string())),
+    ) {
         RevivalPlan::Submit(planned) => assert_start_action(
             *planned,
             "recover-exec_7-1-r2",

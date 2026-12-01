@@ -223,6 +223,11 @@ impl One<'_> {
             last,
             self.row.native_session_id.is_some(),
             self.failures_in_a_row(),
+            || {
+                resume_prompt(&self.row.session_id, &self.execution.id, last, || {
+                    supervise::cluster_capacity(self.store)
+                })
+            },
             || self.handoff_prompt(last),
         );
         self.apply_plan(plan)

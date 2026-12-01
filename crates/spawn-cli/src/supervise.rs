@@ -314,8 +314,8 @@ pub(crate) const CAPACITY_MAX_BYTES: usize = 1024;
 /// the rest are counted.
 const CAPACITY_MAX_ITEMS: usize = 6;
 
-/// Hex digits a build sha is shown with.
-const SHORT_SHA: usize = 7;
+/// Fewest hex digits a build sha the section counts has.
+const MIN_SHA: usize = 7;
 
 /// The cluster's compute capacity for a supervisor prompt, from the v1
 /// nodes' ledger: read only (two `select`s, no change to any node), the
@@ -335,8 +335,8 @@ pub(crate) fn cluster_capacity(store: &PostgresStore) -> String {
 enum NodeHealth {
     /// Enrolled, beating within the lost threshold, taking grants.
     Active,
-    /// Beating, but taking no grant: drained, degraded, unready, or the
-    /// node's own beat says `draining`.
+    /// Beating, but taking no grant: drained, degraded, unready, owing a
+    /// new spec, or the node's own beat says `draining`.
     Draining,
     /// Enrolled, but its last beat is older than the lost threshold, or
     /// there is no beat to read (never beat, or no beat object).
@@ -355,7 +355,11 @@ impl NodeHealth {
                 .is_none_or(|beat| now_ms.saturating_sub(beat) > lost_after_ms)
         {
             Self::Stale
-        } else if node.drained || node.degraded || !unready(node).is_empty() || self_draining(node)
+        } else if node.drained
+            || node.degraded
+            || !unready(node).is_empty()
+            || self_draining(node)
+            || !node.spec_matched
         {
             Self::Draining
         } else {
@@ -577,44 +581,27 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     if misuse > 0 {
         alerts.push(format!("root_disk_misuse {misuse}"));
     }
-    // Builds are told apart by their full sha; only the display is short.
+    // Builds are told apart by their full sha, and only counted: no
+    // node's sha text reaches the prompt.
     let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
     for node in beating {
         if let Some(sha) = node.build_sha.as_deref().filter(|sha| {
-            (SHORT_SHA..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            (MIN_SHA..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
         }) {
             *builds.entry(sha).or_default() += 1;
         }
     }
     if builds.len() > 1 {
-        let shown = short_shas(builds.keys().copied());
-        let mut ranked: Vec<(&str, usize)> = builds
-            .iter()
-            .map(|(sha, n)| (shown.get(sha).copied().unwrap_or(*sha), *n))
-            .collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let mut counts: Vec<usize> = builds.into_values().collect();
+        counts.sort_unstable();
+        counts.reverse();
         alerts.push(format!(
-            "build_sha skew {} ({})",
-            ranked.len(),
-            bounded_list(ranked.iter().map(|(sha, n)| format!("{sha} x{n}")))
+            "build_skew {} distinct builds (counts: {})",
+            counts.len(),
+            bounded_list(counts.iter().map(ToString::to_string))
         ));
     }
     (!alerts.is_empty()).then(|| format!("alerts: {}", alerts.join("; ")))
-}
-
-/// Each of `shas` (distinct, full) shortened to the fewest hex digits,
-/// at least [`SHORT_SHA`], that keep every one of them apart.
-fn short_shas<'a>(shas: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
-    let shas: Vec<&str> = shas.into_iter().collect();
-    let longest = shas.iter().map(|sha| sha.len()).max().unwrap_or(SHORT_SHA);
-    let cut = |sha: &'a str, len: usize| -> &'a str { &sha[..len.min(sha.len())] };
-    let len = (SHORT_SHA..=longest)
-        .find(|len| {
-            let shown: BTreeSet<&str> = shas.iter().map(|sha| cut(*sha, *len)).collect();
-            shown.len() == shas.len()
-        })
-        .unwrap_or(longest);
-    shas.iter().map(|sha| (*sha, cut(*sha, len))).collect()
 }
 
 /// How many nodes take no grant, and why, as counts only (never a node's
@@ -638,6 +625,10 @@ fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
         (
             "self_draining",
             draining.iter().filter(|n| self_draining(n)).count(),
+        ),
+        (
+            "spec_pending",
+            draining.iter().filter(|n| !n.spec_matched).count(),
         ),
     ];
     let named: Vec<String> = causes
@@ -867,7 +858,7 @@ task; when it is finished, {finish}.",
 mod tests {
     use super::{
         CAPACITY_MAX_BYTES, Charter, Revive, SUPERVISOR_SESSION, capacity_text, charter,
-        cluster_capacity, decide, next_due, resume_with_capacity, short_shas,
+        cluster_capacity, decide, next_due, resume_with_capacity,
     };
     use serde_json::json;
     use spawn_postgres::{LivenessFacts, NodeStatus, NodeV1};
@@ -1234,6 +1225,7 @@ work.",
                 "gate_sandbox": {"free": free, "total": 4},
                 "agent_claude": {"free": 1, "total": 2}
             })),
+            spec_matched: true,
             beat_state: Some("idle".to_string()),
             unready_reasons: Vec::new(),
             root_disk_misuse: false,
@@ -1379,7 +1371,7 @@ scratch_mb 10/40\n\
         assert_eq!(
             lines[3],
             "alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 2; \
-build_sha skew 2 (0123456 x3, fedcba9 x1)",
+build_skew 2 distinct builds (counts: 3, 1)",
             "{shown}"
         );
         assert_eq!(
@@ -1399,34 +1391,74 @@ build_sha skew 2 (0123456 x3, fedcba9 x1)",
     }
 
     /// Two builds whose shas share their first 7 digits are still two
-    /// builds, shown with as many digits as tell them apart.
+    /// builds; the section counts them and never repeats a sha's text.
     #[test]
-    fn a_build_skew_is_found_on_full_shas() {
-        let mut one = node("n1", 4);
-        one.build_sha = Some(format!("0123456a{}", "0".repeat(32)));
-        let mut two = node("n2", 4);
-        two.build_sha = Some(format!("0123456b{}", "0".repeat(32)));
-        let shown = text(&[one, two, node("n3", 4)]);
+    fn a_build_skew_is_found_on_full_shas_and_shown_as_counts() {
+        let build = |name: &str, sha: String| {
+            let mut one = node(name, 4);
+            one.build_sha = Some(sha);
+            one
+        };
+        let a = format!("0123456a{}", "0".repeat(32));
+        let b = format!("0123456b{}", "0".repeat(32));
+        let shown = text(&[
+            build("n1", a.clone()),
+            build("n2", b.clone()),
+            build("n3", b.clone()),
+            node("n4", 4),
+        ]);
         assert!(
-            shown.contains("build_sha skew 3 (01234567 x1, 0123456a x1, 0123456b x1)"),
+            shown.contains("alerts: build_skew 3 distinct builds (counts: 2, 1, 1)"),
             "{shown}"
         );
-        let mut one = node("n1", 4);
-        one.build_sha = Some(format!("0123456a{}", "0".repeat(32)));
-        let mut two = node("n2", 4);
-        two.build_sha = Some(format!("0123456b{}", "0".repeat(32)));
-        let shown = text(&[one, two]);
+        let shown = text(&[build("n1", a.clone()), build("n2", b.clone())]);
         assert!(
-            shown.contains("build_sha skew 2 (0123456a x1, 0123456b x1)"),
+            shown.contains("alerts: build_skew 2 distinct builds (counts: 1, 1)"),
             "{shown}"
         );
-        // One build reported at two lengths is the same text only when the
-        // full shas are equal.
-        let shas = short_shas(["abcdef0", "abcdef0123"]);
-        assert_eq!(shas["abcdef0"], "abcdef0");
-        assert_eq!(shas["abcdef0123"], "abcdef01");
-        let shas = short_shas(["0123456789", "fedcba9876"]);
-        assert_eq!(shas["0123456789"], "0123456");
+        for sha in [a.as_str(), b.as_str(), "0123456789abcdef"] {
+            for len in [7, 8, 12] {
+                assert!(
+                    !shown.contains(&sha[..len]),
+                    "{} leaked: {shown}",
+                    &sha[..len]
+                );
+            }
+        }
+        // A section's only digits are counts: no run of 7 hex digits at all.
+        let longest_hex_run = shown
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        assert!(longest_hex_run < 7, "{shown}");
+        // One build on every node is no skew.
+        let shown = text(&[build("n1", a.clone()), build("n2", a)]);
+        assert!(!shown.contains("build_skew"), "{shown}");
+    }
+
+    /// A node that beats a spec other than the ledger's is granted
+    /// nothing until it sends the new one: no capacity, counted apart.
+    #[test]
+    fn a_node_owing_a_new_spec_adds_no_capacity() {
+        let mut owing = node("n-spec", 4);
+        owing.spec_matched = false;
+        let shown = text(&[node("n252", 1), owing]);
+        let lines: Vec<&str> = shown.trim().lines().collect();
+        assert_eq!(
+            lines[1], "nodes 2: active 1, draining 1, stale 0, offline 0",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[2],
+            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[3], "not_taking_grants=1 (draining: spec_pending 1)",
+            "{shown}"
+        );
+        assert!(!shown.contains("n-spec"), "{shown}");
     }
 
     /// Many nodes, many pools, long reasons: the section stays within its
@@ -1595,14 +1627,15 @@ build_sha skew 2 (0123456 x3, fedcba9 x1)",
                 "capacities": {"gate_sandbox": {"free": free, "total": 4},
                                "agent_claude": {"free": 1, "total": 2}},
                 "tmpfs_budget_mb": {"free": 512, "total": 1024},
-                "build_sha": "abcdef0123456789"
+                "build_sha": "abcdef0123456789",
+                "spec_sha256": "b".repeat(64)
             });
             for (key, value) in extra.as_object().expect("an object") {
                 beat[key] = value.clone();
             }
             Some(beat)
         };
-        let rows: [(&str, u8, i64, bool, bool, Option<serde_json::Value>); 6] = [
+        let rows: [(&str, u8, i64, bool, bool, Option<serde_json::Value>); 7] = [
             ("n252", 1, 1_000, false, false, beat(3, json!({}))),
             (
                 "n199",
@@ -1639,6 +1672,14 @@ build_sha skew 2 (0123456 x3, fedcba9 x1)",
                 beat(4, json!({"state": "draining"})),
             ),
             ("n-null", 6, 1_000, false, false, None),
+            (
+                "n-spec",
+                7,
+                1_000,
+                false,
+                false,
+                beat(4, json!({"spec_sha256": "c".repeat(64)})),
+            ),
             ("n-stale", 4, 600_000, false, true, beat(4, json!({}))),
         ];
         for (name, seed, ago, drained, degraded, beat) in &rows {
@@ -1683,15 +1724,25 @@ build_sha skew 2 (0123456 x3, fedcba9 x1)",
         let null = nodes.iter().find(|n| n.name == "n-null").expect("row");
         assert_eq!(null.beat_state, None);
         assert!(null.last_beat_ms.is_some(), "a recent timestamp");
+        let spec = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n.name == name)
+                .expect("row")
+                .spec_matched
+        };
+        assert!(spec("n252"), "the beat names the ledger's spec");
+        assert!(!spec("n-spec"), "the beat names another spec");
+        assert!(!spec("n-null"), "no beat names no spec");
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
-nodes 6: active 2, draining 2, stale 2, offline 0\n\
+nodes 7: active 2, draining 3, stale 2, offline 0\n\
 free/total on active nodes: gate_sandbox 4/8, agent_claude 2/4, tmpfs_mb 1024/2048, \
 scratch_mb 7/9\n\
 alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 1; \
-build_sha skew 2 (abcdef0 x3, 1234567 x1)\n\
-not_taking_grants=4 (draining: unready 1, self_draining 2)\n\
+build_skew 2 distinct builds (counts: 4, 1)\n\
+not_taking_grants=5 (draining: unready 1, self_draining 2, spec_pending 1)\n\
 (read only; `spawn node list` for detail)\n"
         );
         assert!(shown.len() <= CAPACITY_MAX_BYTES);
@@ -1701,8 +1752,13 @@ not_taking_grants=4 (draining: unready 1, self_draining 2)\n\
             "n-unready",
             "n-self",
             "n-null",
+            "n-spec",
             "n-stale",
             "edge_10",
+            "abcdef0",
+            "1234567",
+            "bbbbbbb",
+            "ccccccc",
         ] {
             assert!(!shown.contains(name), "{name}: {shown}");
         }
