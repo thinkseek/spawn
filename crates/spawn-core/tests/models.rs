@@ -1061,3 +1061,137 @@ fn an_execution_start_without_a_launch_summary_reads_as_before() {
     assert!(LaunchSummary::default().is_empty());
     assert!(!summary.is_empty());
 }
+
+/// Seed Serving's model label, as a task's preset names it.
+const SEED: &str = "model_api/seed-serving-dev-test-20261128";
+
+/// A fleet that enables `ccr` (Claude Code on Seed Serving), its host
+/// label `host_model`, through `model_relay`.
+fn ccr_fleet(model_relay: Option<ModelRelay>, host_model: Option<&str>) -> Fleet {
+    let host_model = host_model.map(str::to_string);
+    Fleet::configured(move |config| {
+        config.model_relay = model_relay;
+        config.engines = vec![(
+            spawn_core::driver::CCR_ID.to_string(),
+            spawn_core::driver::EngineHome {
+                program: "/opt/claude/bin/claude".to_string(),
+                sessions: "/root/.claude/projects".to_string(),
+                model: host_model,
+                data_dir: None,
+                isolate_brain: false,
+            },
+        )];
+    })
+}
+
+fn start_ccr(fleet: &mut Fleet, model_label: Option<&str>) -> TickReport {
+    fleet.send(CommandAction::Start {
+        engine: spawn_core::driver::CCR_ID.to_string(),
+        prompt: "write the docs".to_string(),
+        parent_session_id: None,
+        from: None,
+        model: None,
+        charter: None,
+        model_label: model_label.map(str::to_string),
+    })
+}
+
+/// `ccr` runs Claude Code with its start's label in every slot, through
+/// the relay, reading only the user's settings files; its start records
+/// the relay and the label, which a resume runs again.
+#[test]
+fn a_ccr_worker_runs_claude_code_on_its_seed_label_through_the_relay() {
+    let (_listener, up) = listening();
+    let mut fleet = ccr_fleet(Some(configured_relay(&up)), None);
+    start_ccr(&mut fleet, Some(SEED));
+    assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
+    fleet.send(CommandAction::Stop);
+    fleet.resume(None);
+    assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
+    let launches = fleet.store.launches();
+    assert_eq!(launches.len(), 2);
+    for launch in &launches {
+        assert_eq!(
+            launch.arguments[..3],
+            ["run", "--", "/opt/claude/bin/claude"]
+        );
+        let sources = launch
+            .arguments
+            .iter()
+            .position(|argument| argument == "--setting-sources")
+            .expect("ccr reads the user's settings only");
+        assert_eq!(launch.arguments[sources + 1], "user");
+        let settings = Fleet::settings(launch);
+        let env = env(&settings).expect("an env");
+        assert_eq!(env["ANTHROPIC_BASE_URL"], up.as_str());
+        for slot in MODEL_SLOTS {
+            assert_eq!(env[slot], SEED, "{slot}");
+        }
+        assert_eq!(top_level_model(&settings).as_deref(), Some(SEED));
+        assert!(
+            env.keys()
+                .all(|name| !name.contains("TOKEN") && !name.contains("KEY"))
+        );
+        for other in ["deepseek-v4-pro", "deepseek-flash", "claude-opus-5-5"] {
+            assert!(!settings.contains(other), "{other}: {settings}");
+        }
+    }
+    let summary = Some(LaunchSummary {
+        relay_url: Some(up.clone()),
+        model: Some(SEED.to_string()),
+        small_model: Some(SEED.to_string()),
+        config_dir: None,
+    });
+    assert_eq!(recorded_launches(&fleet), [summary.clone(), summary]);
+    // Claude Code's own engine is unchanged beside it.
+    let mut claude = Fleet::new(Some(configured_relay(&up)));
+    claude.start(None);
+    let launch = &claude.store.launches()[0];
+    assert!(!launch.arguments.iter().any(|a| a == "--setting-sources"));
+    assert!(!Fleet::settings(launch).contains(SEED));
+}
+
+/// The host's label (`SPAWN_CCR_MODEL`) runs a start that names none.
+#[test]
+fn a_ccr_start_without_a_label_runs_the_hosts() {
+    let (_listener, up) = listening();
+    let mut fleet = ccr_fleet(Some(relay(&up)), Some("ark/doubao-seed-host"));
+    start_ccr(&mut fleet, None);
+    assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
+    assert_eq!(
+        fleet.main_models(),
+        [Some("ark/doubao-seed-host".to_string())]
+    );
+}
+
+/// No start is made without a label, without the engine enabled, or
+/// without a relay that accepts connections: the label would otherwise
+/// reach Claude Code's own gateway.
+#[test]
+fn a_ccr_start_without_its_label_engine_or_relay_fails_and_starts_nothing() {
+    let (_listener, up) = listening();
+    let mut fleet = ccr_fleet(Some(relay(&up)), None);
+    start_ccr(&mut fleet, None);
+    let failure = fleet.failure().expect("refused");
+    assert!(failure.contains("SPAWN_CCR_MODEL"), "{failure}");
+    assert!(fleet.store.launches().is_empty());
+
+    let mut fleet = Fleet::new(Some(relay(&up)));
+    start_ccr(&mut fleet, Some(SEED));
+    let failure = fleet.failure().expect("refused");
+    assert!(failure.contains("engine ccr is not enabled"), "{failure}");
+    assert!(fleet.store.launches().is_empty());
+
+    for (relay, said) in [
+        (None, "not configured"),
+        (Some(relay(&closed())), "unreachable"),
+    ] {
+        let mut fleet = ccr_fleet(relay, Some(SEED));
+        start_ccr(&mut fleet, Some(SEED));
+        let failure = fleet.failure().expect("refused");
+        assert!(failure.contains("model relay"), "{failure}");
+        assert!(failure.contains(said), "{failure}");
+        assert!(fleet.started().is_empty());
+        assert!(fleet.store.launches().is_empty());
+    }
+}

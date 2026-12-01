@@ -36,7 +36,9 @@ pub(crate) struct Engines {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EngineReady {
     /// The model labels its listing names (`agy models`), or `None` when the
-    /// engine provides no model-listing subcommand (e.g. `codex`).
+    /// engine provides no model-listing subcommand (`codex`, and `ccr`,
+    /// whose Seed Serving labels the relay routes): then any valid model
+    /// label ([`spawn_core::command::is_model_label`]) runs on it.
     pub(crate) known: Option<BTreeSet<String>>,
     /// The host's own label for it (`SPAWN_AGY_MODEL`): what a resume and
     /// a start that names none runs.

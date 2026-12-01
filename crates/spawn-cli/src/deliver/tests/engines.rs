@@ -344,3 +344,85 @@ fn a_model_switch_stops_the_worker_then_resumes_it_with_the_task() {
     work.tasks[0].state = TaskState::Delivered;
     assert!(orders(&work, &[worker(false, false)]).is_empty());
 }
+
+/// Claude Code on Seed Serving (`ccr`): it lists no models, so any model
+/// label runs on it (a `model_api/…` or `ark/…` one), and a task on a ccr
+/// preset starts ccr told its label.
+#[test]
+fn a_ccr_preset_starts_ccr_on_any_seed_serving_label() {
+    const SEED: &str = "model_api/seed-serving-dev-test-20261128";
+    let mut engines = Engines {
+        probed: true,
+        ..Engines::default()
+    };
+    engines.ready.insert(
+        "ccr".to_string(),
+        EngineReady {
+            known: None,
+            default_label: None,
+        },
+    );
+    assert_eq!(
+        engines.runs("ccr", Some(SEED)),
+        Runs::On("ccr".to_string(), Some(SEED.to_string()))
+    );
+    assert_eq!(
+        engines.runs("ccr", Some("ark/doubao-seed-2")),
+        Runs::On("ccr".to_string(), Some("ark/doubao-seed-2".to_string()))
+    );
+    assert!(matches!(
+        engines.runs("ccr", None),
+        Runs::Unavailable(why) if why.contains("SPAWN_CCR_MODEL")
+    ));
+    assert!(matches!(
+        engines.runs("ccr", Some("-x")),
+        Runs::Unavailable(_)
+    ));
+
+    let seed_task = TaskRow {
+        preset_id: Some("seed-serving".to_string()),
+        preset_engine: Some("ccr".to_string()),
+        preset_model_label: Some(SEED.to_string()),
+        ..task(4, TaskState::Assigned, "ephemeral")
+    };
+    let planned = Work {
+        engines,
+        ..work(vec![seed_task.clone()])
+    };
+    assert_eq!(
+        delivery_runs(&seed_task, None, &planned.engines),
+        Runs::On("ccr".to_string(), Some(SEED.to_string()))
+    );
+    let plan = orders(&planned, &[]);
+    assert_eq!(plan.len(), 1);
+    let CommandAction::Start {
+        engine,
+        model_label,
+        ..
+    } = &plan[0].action
+    else {
+        panic!("a start: {:?}", plan[0].action);
+    };
+    assert_eq!(engine, "ccr");
+    assert_eq!(model_label.as_deref(), Some(SEED));
+    assert!(unavailable(&planned, &[]).is_empty());
+
+    // A host whose probe found ccr down makes no start and says why.
+    let mut down = Engines {
+        probed: true,
+        ..Engines::default()
+    };
+    down.down.insert(
+        "ccr".to_string(),
+        "ccr runs only through the model relay, and none is configured (SPAWN_MODEL_RELAY)"
+            .to_string(),
+    );
+    let waiting = Work {
+        engines: down,
+        ..work(vec![seed_task])
+    };
+    assert!(orders(&waiting, &[]).is_empty());
+    let said = unavailable(&waiting, &[]);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("SPAWN_MODEL_RELAY"), "{}", said[0]);
+}

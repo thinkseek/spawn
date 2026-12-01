@@ -239,9 +239,10 @@ impl Bridge {
         // second witness. Without one (tmux, in memory) nothing below
         // changes. Claude Code's screens under Herdr (its screen-reader
         // layout) are not captured yet against Herdr's claude manifest
-        // (design §9.2): until they are, Claude Code goes by its own
-        // readings alone, on any host, and the host is not even asked.
-        let (witness, from_stream) = if active.driver.id() == crate::driver::DEFAULT {
+        // (design §9.2): until they are, Claude Code (on its own models or
+        // Seed Serving's, `ccr`) goes by its own readings alone, on any
+        // host, and the host is not even asked.
+        let (witness, from_stream) = if crate::driver::runs_claude_code(active.driver.id()) {
             (None, false)
         } else if let Some(stream) = self
             .terminals

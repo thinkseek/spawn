@@ -162,21 +162,7 @@ pub fn claude_settings_in(
     profile: ModelProfile,
     config_dir: Option<&str>,
 ) -> String {
-    let mut deny: Vec<String> = CREDENTIAL_DENY
-        .iter()
-        .map(|rule| (*rule).to_string())
-        .collect();
-    if let Some(dir) = config_dir {
-        deny.extend(claude_dir_deny(dir));
-    }
-    let mut settings = json!({
-        "permissions": {
-            "defaultMode": "bypassPermissions",
-            "deny": deny,
-        },
-        "skipDangerousModePermissionPrompt": true,
-        "crossSessionInbound": CROSS_SESSION_INBOUND,
-    });
+    let mut settings = base_settings(config_dir);
     if let Some(relay) = relay {
         let mut env = serde_json::Map::new();
         // Every slot is named (issue #79): one the relay does not name is
@@ -204,6 +190,66 @@ pub fn claude_settings_in(
         settings["env"] = serde_json::Value::Object(env);
         settings["model"] = json!(main.unwrap_or_default());
     }
+    settings.to_string()
+}
+
+/// What every engine running Claude Code is handed whatever its models:
+/// permissions bypassed with the host's credentials denied
+/// ([`CREDENTIAL_DENY`], and `config_dir`'s secrets by
+/// [`claude_dir_deny`]), no startup permission prompt, and cross-session
+/// peer messages refused ([`CROSS_SESSION_INBOUND`]).
+fn base_settings(config_dir: Option<&str>) -> serde_json::Value {
+    let mut deny: Vec<String> = CREDENTIAL_DENY
+        .iter()
+        .map(|rule| (*rule).to_string())
+        .collect();
+    if let Some(dir) = config_dir {
+        deny.extend(claude_dir_deny(dir));
+    }
+    json!({
+        "permissions": {
+            "defaultMode": "bypassPermissions",
+            "deny": deny,
+        },
+        "skipDangerousModePermissionPrompt": true,
+        "crossSessionInbound": CROSS_SESSION_INBOUND,
+    })
+}
+
+/// Settings for Claude Code running one named `model` in every slot (the
+/// `ccr` engine, [`crate::driver::CcrDriver`]): the base every engine gets
+/// ([`claude_settings_in`]'s permissions, deny rules and peer refusal),
+/// the top-level `model` and the main, opus, sonnet and subagent slots
+/// pinned to `model`, and the haiku slot (`ANTHROPIC_DEFAULT_HAIKU_MODEL`,
+/// `ANTHROPIC_SMALL_FAST_MODEL`) to `small_model`, else `model`. Every
+/// slot of [`MODEL_SLOTS`] is named, so neither the user's settings nor a
+/// subagent picks another model.
+///
+/// Through `relay`, `ANTHROPIC_BASE_URL` is the relay's URL, which sends
+/// the model's requests to its provider with the provider's key: no key
+/// or token is ever written here. Without a relay the base URL is left to
+/// the user's settings (the Bridge starts no `ccr` engine without one).
+pub fn claude_settings_for_model(
+    relay: Option<&ModelRelay>,
+    config_dir: Option<&str>,
+    model: &str,
+    small_model: Option<&str>,
+) -> String {
+    let mut settings = base_settings(config_dir);
+    let small = small_model.unwrap_or(model);
+    let mut env = serde_json::Map::new();
+    if let Some(relay) = relay {
+        env.insert("ANTHROPIC_BASE_URL".to_string(), json!(relay.url));
+    }
+    for slot in MODEL_SLOTS {
+        let pinned = match slot {
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL" | "ANTHROPIC_SMALL_FAST_MODEL" => small,
+            _ => model,
+        };
+        env.insert(slot.to_string(), json!(pinned));
+    }
+    settings["env"] = serde_json::Value::Object(env);
+    settings["model"] = json!(model);
     settings.to_string()
 }
 

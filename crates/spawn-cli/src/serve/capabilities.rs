@@ -25,6 +25,13 @@
 //! of its own ([`start`]), so no pass waits on an engine's program;
 //! `spawn serve` probes when the cache is empty or an hour old.
 //!
+//! An enabled `ccr` (Claude Code on Seed Serving) is Claude Code's program,
+//! asked for its version as Claude Code is, and is up only while the model
+//! relay it goes through (`SPAWN_MODEL_RELAY`) is configured and accepts
+//! connections: its labels reach Seed Serving through the relay alone. It
+//! lists no models, so delivery takes any model label for it
+//! ([`spawn_core::command::is_model_label`]: `model_api/…`, `ark/…`).
+//!
 //! What delivery reads ([`engines`]): Claude Code always runs; an enabled
 //! engine whose program does not answer, or whose model listing fails, is
 //! down, alone (a probe failure never takes Claude Code down). A preset's or
@@ -49,7 +56,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spawn_core::driver::{
-    AgyDriver, CODEX_HOME, CODEX_ID, CodexDriver, DEFAULT, EngineHome, Guard,
+    AgyDriver, CCR_ID, CODEX_HOME, CODEX_ID, CodexDriver, DEFAULT, EngineHome, Guard,
 };
 
 use crate::deliver::{EngineReady, Engines};
@@ -195,13 +202,15 @@ impl Drop for Scratch {
 
 /// What a probe reads from its host: the environment, a bounded run of a
 /// program (its standard output, or why not), whether a path exists
-/// (`stat`, never `open`), and how a [`Guard::Sandbox`] engine's program
-/// runs (`view`, given the engine's id and home: [`view_with`]).
+/// (`stat`, never `open`), how a [`Guard::Sandbox`] engine's program
+/// runs (`view`, given the engine's id and home: [`view_with`]), and
+/// whether the model relay at a URL accepts connections (`relay_up`).
 pub(crate) struct Host<'a> {
     pub(crate) lookup: &'a dyn Fn(&str) -> Option<String>,
     pub(crate) run: Run<'a>,
     pub(crate) exists: &'a dyn Fn(&Path) -> bool,
     pub(crate) view: &'a dyn Fn(&str, &EngineHome) -> Boxed,
+    pub(crate) relay_up: &'a dyn Fn(&spawn_core::bridge::ModelRelay) -> bool,
 }
 
 /// What builds the host's filesystem view ([`spawn_core::port::EngineView`])
@@ -415,6 +424,9 @@ fn probe_engine(
         CODEX_ID => version.as_deref().map(CodexDriver::version_tested),
         _ => None,
     };
+    if id == CCR_ID && unavailable.is_none() {
+        unavailable = ccr_relay_down(host);
+    }
     let mut known_models = None;
     if id == "agy" && unavailable.is_none() {
         match run(&["models"], MODELS_LIMIT) {
@@ -447,6 +459,25 @@ fn probe_engine(
     }
 }
 
+/// Why `ccr` cannot start for want of its relay: none configured
+/// (`SPAWN_MODEL_RELAY`), or the configured one refuses connections. Its
+/// address is named only as an origin, never with a path or credentials.
+fn ccr_relay_down(host: &Host<'_>) -> Option<String> {
+    let Some(relay) = crate::runtime::resolve_model_relay(host.lookup) else {
+        return Some(format!(
+            "{CCR_ID} runs only through the model relay, and none is configured \
+             (SPAWN_MODEL_RELAY)"
+        ));
+    };
+    (!(host.relay_up)(&relay)).then(|| {
+        format!(
+            "{CCR_ID} runs only through the model relay, and {} does not accept connections",
+            spawn_core::event::LaunchSummary::relay_origin(&relay.url)
+                .unwrap_or_else(|| "(address withheld)".to_string())
+        )
+    })
+}
+
 fn engine_program(
     id: &str,
     configured: Option<&(String, EngineHome)>,
@@ -455,6 +486,9 @@ fn engine_program(
     match (id, configured) {
         (DEFAULT, _) => lookup("SPAWN_CLAUDE_PROGRAM").unwrap_or_else(|| "claude".into()),
         (_, Some((_, home))) => home.program.clone(),
+        (CCR_ID, None) => lookup("SPAWN_CCR_PROGRAM")
+            .or_else(|| lookup("SPAWN_CLAUDE_PROGRAM"))
+            .unwrap_or_else(|| "claude".into()),
         _ => lookup(&format!("SPAWN_{}_PROGRAM", id.to_ascii_uppercase()))
             .unwrap_or_else(|| id.to_string()),
     }
@@ -579,12 +613,14 @@ fn run_bounded(program: &str, arguments: &[&str], limit: Duration) -> Result<Str
 pub(crate) fn probe_now() -> Probe {
     let lookup = |name: &str| crate::env_value(name);
     let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let relay_up = spawn_core::bridge::ModelRelay::reachable;
     probe_with(
         &Host {
             lookup: &lookup,
             run: &run_bounded,
             exists: &exists,
             view: &view_now,
+            relay_up: &relay_up,
         },
         spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0,
     )
@@ -799,6 +835,10 @@ mod tests {
         stat: RefCell<Vec<String>>,
         view: View,
         viewed: RefCell<Vec<String>>,
+        /// Whether the fake model relay accepts connections.
+        relay_up: bool,
+        /// The relay URLs the probe asked about.
+        relays: RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -838,12 +878,17 @@ mod tests {
                     View::Refuse(why) => Boxed::Unavailable(why.to_string()),
                 }
             };
+            let relay_up = |relay: &spawn_core::bridge::ModelRelay| {
+                self.relays.borrow_mut().push(relay.url.clone());
+                self.relay_up
+            };
             probe_with(
                 &Host {
                     lookup: &lookup,
                     run: &run,
                     exists: &exists,
                     view: &view,
+                    relay_up: &relay_up,
                 },
                 7,
             )
@@ -871,6 +916,8 @@ mod tests {
             stat: RefCell::new(Vec::new()),
             view,
             viewed: RefCell::new(Vec::new()),
+            relay_up: false,
+            relays: RefCell::new(Vec::new()),
         }
     }
 
@@ -1366,6 +1413,128 @@ mod tests {
         assert!(matches!(
             ready.runs("codex", Some("--bad")),
             Runs::Unavailable(_)
+        ));
+    }
+
+    const SEED: &str = "model_api/seed-serving-dev-test-20261128";
+
+    fn ccr_answers() -> Vec<(&'static str, Result<&'static str, &'static str>)> {
+        vec![
+            ("claude --version", Ok("2.1.0 (Claude Code)\n")),
+            ("/opt/ccr/claude --version", Ok("2.1.0 (Claude Code)\n")),
+        ]
+    }
+
+    fn ccr_env() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("HOME", "/home/a"),
+            ("SPAWN_ENGINES", "claude,ccr"),
+            ("SPAWN_CCR_PROGRAM", "/opt/ccr/claude"),
+            ("SPAWN_CCR_MODEL", SEED),
+            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791/"),
+        ]
+    }
+
+    /// `ccr` is Claude Code's program, asked for its version as Claude
+    /// Code is, and up with a relay that accepts connections; it lists no
+    /// models, so any model label runs on it.
+    #[test]
+    fn an_enabled_ccr_with_its_relay_up_runs_any_model_label() {
+        let mut up = fake(ccr_env(), ccr_answers());
+        up.relay_up = true;
+        let probe = up.probe();
+        assert_eq!(
+            *up.runs.borrow(),
+            ["claude --version", "/opt/ccr/claude --version"]
+        );
+        assert_eq!(*up.relays.borrow(), ["http://127.0.0.1:8791"]);
+        assert!(up.viewed.borrow().is_empty(), "ccr runs in no view");
+        let ccr = &probe.engines[3];
+        assert_eq!(ccr.engine, "ccr");
+        assert_eq!(ccr.title, "Seed Serving (CCR)");
+        assert!(ccr.enabled);
+        assert_eq!(ccr.program, "/opt/ccr/claude");
+        assert_eq!(ccr.installed, Some(true));
+        assert_eq!(ccr.version.as_deref(), Some("2.1.0"));
+        assert_eq!(ccr.version_tested, None);
+        assert_eq!(ccr.known_models, None);
+        assert_eq!(ccr.model.as_deref(), Some(SEED));
+        assert_eq!(ccr.unavailable, None);
+        assert!(ccr.login.is_empty(), "the relay holds CCR's key");
+        let ready = engines(&probe);
+        assert_eq!(ready.ready["ccr"].known, None);
+        assert_eq!(
+            ready.runs("ccr", Some(SEED)),
+            Runs::On("ccr".to_string(), Some(SEED.to_string()))
+        );
+        assert_eq!(
+            ready.runs("ccr", Some("ark/doubao-seed-2")),
+            Runs::On("ccr".to_string(), Some("ark/doubao-seed-2".to_string()))
+        );
+        assert_eq!(
+            ready.runs("ccr", None),
+            Runs::On("ccr".to_string(), Some(SEED.to_string()))
+        );
+        assert!(matches!(
+            ready.runs("ccr", Some("--model")),
+            Runs::Unavailable(_)
+        ));
+    }
+
+    /// `ccr` is down, alone, when its relay refuses connections or none is
+    /// configured (its address named as an origin only), or its program
+    /// does not answer; not enabled, it is never run nor its relay asked.
+    #[test]
+    fn a_ccr_without_its_relay_or_program_is_down_alone() {
+        let down = fake(ccr_env(), ccr_answers());
+        let probe = down.probe();
+        let why = probe.engines[3].unavailable.clone().expect("down");
+        assert!(why.contains("does not accept connections"), "{why}");
+        assert!(why.contains("127.0.0.1:8791"), "{why}");
+        assert!(matches!(
+            engines(&probe).runs("ccr", Some(SEED)),
+            Runs::Unavailable(why) if why.contains("model relay")
+        ));
+        assert_eq!(probe.engines[0].unavailable, None, "Claude is never down");
+        for relay in [None, Some("off"), Some("  ")] {
+            let mut env: Vec<(&'static str, &'static str)> = ccr_env()
+                .into_iter()
+                .filter(|(key, _)| *key != "SPAWN_MODEL_RELAY")
+                .collect();
+            if let Some(value) = relay {
+                env.push(("SPAWN_MODEL_RELAY", value));
+            }
+            let mut absent = fake(env, ccr_answers());
+            absent.relay_up = true;
+            let probe = absent.probe();
+            let why = probe.engines[3].unavailable.clone().expect("down");
+            assert!(why.contains("SPAWN_MODEL_RELAY"), "{relay:?}: {why}");
+            assert!(absent.relays.borrow().is_empty(), "{relay:?}");
+        }
+
+        let mut missing = fake(ccr_env(), vec![("claude --version", Ok("2.1.0\n"))]);
+        missing.relay_up = true;
+        let probe = missing.probe();
+        assert_eq!(probe.engines[3].installed, Some(false));
+        assert!(probe.engines[3].unavailable.is_some());
+        assert!(missing.relays.borrow().is_empty());
+
+        let mut off = fake(
+            vec![
+                ("HOME", "/home/a"),
+                ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
+            ],
+            ccr_answers(),
+        );
+        off.relay_up = true;
+        let probe = off.probe();
+        assert_eq!(*off.runs.borrow(), ["claude --version"]);
+        assert!(off.relays.borrow().is_empty());
+        assert!(!probe.engines[3].enabled);
+        assert_eq!(probe.engines[3].program, "claude");
+        assert!(matches!(
+            engines(&probe).runs("ccr", Some(SEED)),
+            Runs::Unavailable(why) if why.contains("not enabled")
         ));
     }
 }

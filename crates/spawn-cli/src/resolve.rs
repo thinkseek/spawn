@@ -424,7 +424,9 @@ pub(crate) fn extract_dialog_identity(
 ) -> Option<DialogIdentity> {
     let text = snapshot_text(engine, snapshot);
     let driver = driver_or_default(engine);
-    let herdr_rule = (driver.id() != "claude").then(|| snapshot.rule()).flatten();
+    let herdr_rule = (!spawn_core::driver::runs_claude_code(driver.id()))
+        .then(|| snapshot.rule())
+        .flatten();
     let trust_rule = herdr_rule == Some("trust_prompt");
     let prompt = detect(&text);
     let dialog_id = match prompt.as_ref() {
@@ -472,7 +474,9 @@ pub(crate) fn decide_snapshots(
     }
     let driver = driver_or_default(engine);
     let screen = driver.read_screen(&second_text);
-    let herdr_rule = (driver.id() != "claude").then(|| second.rule()).flatten();
+    let herdr_rule = (!spawn_core::driver::runs_claude_code(driver.id()))
+        .then(|| second.rule())
+        .flatten();
     let trust_rule = herdr_rule == Some("trust_prompt");
     if trust_rule {
         // An independent reading of the trust dialog, on both reads: the
@@ -511,7 +515,7 @@ pub(crate) fn decide_snapshots(
         }
         _ => return Decision::Nothing("two reads in a row show two dialogs"),
     };
-    if driver.id() != "claude" {
+    if !spawn_core::driver::runs_claude_code(driver.id()) {
         let blocked = second.agent_status() == AgentStatus::Blocked
             && second.rule().is_some()
             && second.blocker_visible();
