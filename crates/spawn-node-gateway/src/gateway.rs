@@ -816,6 +816,23 @@ impl Gateway {
             });
         let epoch = i64::try_from(meta.lease_epoch).map_err(|_| BAD)?;
         let dir = results::result_dir(&self.results, job_id, meta.lease_epoch);
+        let node_id = &checked.envelope.node_id;
+        let result_sha256 = sha256_hex(meta_line);
+        let answered = ResultAnswer {
+            v: VERSION,
+            server_time_ms: now,
+            job_id: job_id.to_string(),
+            lease_epoch: meta.lease_epoch,
+        };
+        // A retry of a result the ledger holds (its answer lost): answered
+        // as it was, before any spool room is taken or a file written, so
+        // a result judged and reclaimed since is never written back, and a
+        // full spool never refuses it.
+        if self.ledger(store, |ledger| {
+            ledger.node_gw_result_acked(node_id, job_id, epoch, &result_sha256)
+        })? {
+            return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
+        }
         let _claim = self
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
@@ -853,8 +870,7 @@ impl Gateway {
             }
         })?;
         let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
-        value["result_sha256"] = Value::String(sha256_hex(meta_line));
-        let node_id = &checked.envelope.node_id;
+        value["result_sha256"] = Value::String(result_sha256);
         let done = self.ledger(store, |ledger| {
             ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
         })?;
@@ -864,13 +880,7 @@ impl Gateway {
             }
             return Err(Refusal::LeaseFenced.into());
         }
-        let answer = ResultAnswer {
-            v: VERSION,
-            server_time_ms: now,
-            job_id: job_id.to_string(),
-            lease_epoch: meta.lease_epoch,
-        };
-        Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+        Ok(self.signed(200, rid, now, json::to_vec(&answered)))
     }
 
     /// `GET /node/v1/artifacts/<algo:hex>`: no ledger call; the cached key

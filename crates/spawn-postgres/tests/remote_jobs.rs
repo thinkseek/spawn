@@ -968,7 +968,7 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "select p.oid::regprocedure::text from pg_proc p
               where p.pronamespace = current_schema()::regnamespace
                 and has_function_privilege($1, p.oid, 'execute')
-              order by 1",
+              order by 1 collate \"C\"",
             &[&role],
         )
         .expect("the reachable functions")
@@ -988,6 +988,7 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "spawn_node_gw_beat(text,text,bigint,jsonb)",
             "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb)",
             "spawn_node_gw_result(text,text,bigint,jsonb)",
+            "spawn_node_gw_result_acked(text,text,bigint,text)",
             "spawn_node_gw_spec(text,text,text,jsonb)",
             "spawn_now_ms()",
             "spawn_principal()",
@@ -3635,4 +3636,126 @@ fn a_result_retry_after_its_judging_is_acknowledged() {
         assert!(!retry('f'), "{id}: another result");
         assert_eq!(state(&store, id).lease_epoch, 2, "{id}: nothing written");
     }
+}
+
+/// The row sweep (`spawn_gc_sweep`, dry run and applied alike) never counts
+/// or deletes an agent job completed and not yet judged, however old: the
+/// integrator has its bundle still to collect. Judged, valid or kept, it
+/// is counted and pruned as any terminal row.
+#[test]
+fn the_row_sweep_spares_an_unjudged_agent_result() {
+    let (store, schema) = store("rj_agent_gc_rows");
+    let node = enroll_with(&store, "n252", 46, &agent_spec("n252"));
+    let (valid, kept) = ("agent-gcrow-000001", "agent-gcrow-000002");
+    for id in [valid, kept] {
+        store
+            .remote_job_enqueue(&agent_job(id, None))
+            .expect("enqueue");
+    }
+    let answer = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&answer).len(), 2, "{answer}");
+    for id in [valid, kept] {
+        let done = store
+            .node_gw_result(&node, id, 1, &result_at_1('a', true), |done| *done)
+            .expect("a result");
+        assert!(done.answer);
+    }
+    admin(&schema)
+        .batch_execute("update spawn_remote_jobs set finished_at_ms = 1")
+        .expect("age the results past retention");
+    let sweep = |apply: bool| {
+        store
+            .gc_sweep(&spawn_postgres::GcPolicy {
+                apply,
+                ..spawn_postgres::GcPolicy::default()
+            })
+            .expect("a sweep")
+            .deleted_remote_jobs
+    };
+    assert_eq!(sweep(false), 0, "dry run: nothing to prune");
+    assert_eq!(sweep(true), 0, "applied: nothing pruned");
+    assert!(store.remote_job(valid).unwrap().is_some());
+    assert!(store.remote_job(kept).unwrap().is_some());
+
+    assert!(store.remote_job_valid(valid, 1).expect("valid"));
+    store
+        .remote_job_fault(kept, 1, "unreadable_result", false, FaultNext::Keep)
+        .expect("kept");
+    assert_eq!(sweep(false), 2, "dry run: both judged");
+    assert_eq!(sweep(true), 2, "applied: both pruned");
+    assert!(store.remote_job(valid).unwrap().is_none());
+    assert!(store.remote_job(kept).unwrap().is_none());
+}
+
+/// The epoch a result names is the call's, or the result is refused (the
+/// job stays leased); a result that names none (the IPC path may omit it)
+/// is stored with the call's, so collection and GC find it.
+#[test]
+fn a_result_names_its_calls_epoch_or_is_stamped_with_it() {
+    let (store, schema) = store("rj_result_epoch_stamp");
+    let node = enroll_with(&store, "n252", 47, &agent_spec("n252"));
+    let id = "agent-stamp-000001";
+    store
+        .remote_job_enqueue(&agent_job(id, None))
+        .expect("enqueue");
+    let answer = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&answer), [(id.to_string(), 1)]);
+    for named in [json!(2), json!("1"), json!(1.0), Value::Null] {
+        let mut body = result_at_1('a', true);
+        body["lease_epoch"] = named.clone();
+        let done = store
+            .node_gw_result(&node, id, 1, &body, |done| *done)
+            .expect("an answer");
+        assert!(!done.answer, "lease_epoch {named}");
+        assert_eq!(state(&store, id).state(), RemoteJobState::Leased, "{named}");
+    }
+    let mut unnamed = result_at_1('a', true);
+    unnamed.as_object_mut().unwrap().remove("lease_epoch");
+    let done = store
+        .node_gw_result(&node, id, 1, &unnamed, |done| *done)
+        .expect("a result");
+    assert!(done.answer);
+    let stamped: Option<String> = admin(&schema)
+        .query_one(
+            "select result ->> 'lease_epoch' from spawn_remote_jobs where job_id = $1",
+            &[&id],
+        )
+        .expect("the row")
+        .get(0);
+    assert_eq!(stamped.as_deref(), Some("1"));
+    assert_eq!(
+        store
+            .remote_agent_jobs_completed()
+            .expect("list")
+            .iter()
+            .map(|job| (job.job_id.as_str(), job.lease_epoch))
+            .collect::<Vec<_>>(),
+        [(id, 1)]
+    );
+    assert!(
+        store
+            .active_remote_job_refs()
+            .expect("refs")
+            .job_ids
+            .contains(id)
+    );
+    // Its retry, unnamed as it was: acknowledged.
+    assert!(
+        store
+            .node_gw_result(&node, id, 1, &unnamed, |done| *done)
+            .expect("a retry")
+            .answer
+    );
 }

@@ -140,7 +140,10 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   `PostgresStore::remote_agent_jobs_completed` (still at the epoch their
   result was stored at; any judging, a valid run or a fault, kept or not,
   moves the epoch, so a judged job is never listed again; until then host
-  disk GC counts it in use, `active_remote_job_refs`), fetches the bundle into the task's branch and
+  disk GC counts it in use, `active_remote_job_refs`, and the row sweep
+  `spawn_gc_sweep` neither counts nor deletes its row; the stored result
+  always names the epoch it completed at, stamped by
+  `spawn_node_gw_result` when the result omits it), fetches the bundle into the task's branch and
   lands it through the ordinary node gate. No ref is ever pushed from a
   node.
 - **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
@@ -188,17 +191,23 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   each upload reserves its whole result (metadata line, log, bundle) under
   the cap until it ends (`results::Spool`), so uploads at once never pass
   it together, and a retry of a stored result is credited what it holds.
-  One upload per result directory at a time. A reservation first removes
-  the `log.part`, `bundle.part` and `meta.json.part` an earlier upload left
-  there (an unlink that fails fails the reservation), counts those three
-  as its own while it runs and removes them when it ends however it ends
-  (the reservation's drop); every other file, any other `.part` included,
-  counts toward the cap as disk. The gateway sweeps the three when it
+  One upload per result directory at a time. An upload that writes a
+  result first removes what an earlier upload left there without its
+  `meta.json` (parts, `log`, `bundle`; an unlink that fails fails the
+  reservation) and counts every file of the result, parts and renamed
+  files alike, as its reservation until it ends, so a rename or the ledger
+  call never counts a byte twice; a retry of a stored result removes and
+  counts only the three parts. The parts are removed when the upload ends
+  however it ends (the reservation's drop); every other file, any other
+  `.part` included, counts toward the cap as disk. The gateway sweeps the three when it
   opens the spool. A retry whose metadata differs from
   the stored result is still checked in full (a corrupt body is
   `bad_request`) before it is answered as a conflict. A retry of the very
   result stored (its answer lost) is acknowledged by the ledger even after
-  the result was judged valid or kept, which moves the epoch. An entry that
+  the result was judged valid or kept, which moves the epoch; the gateway
+  asks first (`spawn_node_gw_result_acked`) and answers it without spool
+  room or a write, so a full spool never refuses it and a reclaimed result
+  is never written back. An entry that
   vanishes while the spool is scanned (a rename, a reclaim) counts as
   nothing rather than failing the upload.
   Past it a result is answered `503 busy` and the node sends it again.
