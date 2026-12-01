@@ -877,7 +877,7 @@ const MIGRATION_LOCK_KEY: i64 = 1_399_957_400;
 
 /// How long a migration tries for the migration lock before it gives up:
 /// every migration of the server queues on it (a test suite's hundreds).
-const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
 
 /// The pauses between tries of a session lock ([`try_lock_until`]): from
 /// the first, doubled up to the last.

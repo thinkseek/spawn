@@ -197,7 +197,7 @@ pub(crate) const INDEX_LOCK: i32 = 1_399_957_405;
 
 /// How long [`PostgresStore::concurrent_index`] tries for [`INDEX_LOCK`]
 /// ([`crate::try_lock_until`]) before it gives up.
-const INDEX_LOCK_WAIT: Duration = Duration::from_secs(120);
+const INDEX_LOCK_WAIT: Duration = Duration::from_mins(2);
 
 /// A remote agent job's own events (AR-5C), found by its execution without
 /// reading the rest: its usage (source `usage`) and its node's
