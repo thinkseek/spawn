@@ -1525,22 +1525,20 @@ fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
     );
 }
 
-/// `kind` appended as an event of `session` on `client`: its id.
-fn appended(client: &mut impl postgres::GenericClient, session: &str, text: &str) -> i64 {
+/// A `message.received` event (one the log decodes) appended to `session`
+/// on `client`: its id.
+fn appended(client: &mut impl postgres::GenericClient, session: &str) -> i64 {
     client
         .query_one(
             "select out_id from spawn_append_trusted(replace($1, 'session_', 'agent_'), $1,
                                                      null, 'bridge', null, $2)",
-            &[
-                &session,
-                &json!({"name": "session.noted", "detail": {"text": text}}),
-            ],
+            &[&session, &json!({"name": "message.received", "detail": {}})],
         )
         .expect("append")
         .get(0)
 }
 
-/// Whether the global read after `after` returns event `id`.
+/// Whether the global read after `after` returns event `id`, decoded.
 fn read_has(store: &PostgresStore, after: i64, id: i64) -> bool {
     use spawn_core::event::GlobalPosition;
     store
@@ -1550,14 +1548,28 @@ fn read_has(store: &PostgresStore, after: i64, id: i64) -> bool {
         )
         .expect("read")
         .iter()
-        .any(|record| record.position.0 == u64::try_from(id).expect("id"))
+        .any(|record| {
+            record.position.0 == u64::try_from(id).expect("id")
+                && record.event.kind == EventKind::MessageReceived
+        })
+}
+
+/// Whether the watermark reaches `id` within about 2 s: other schemas'
+/// transactions (tests beside this one) may hold it a moment.
+fn reaches(store: &PostgresStore, id: i64) -> bool {
+    for _ in 0..100 {
+        if store.watermark().expect("watermark") >= id {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
 }
 
 /// Review round 3 of #391: an open cost fold that wrote holds the commit
 /// watermark back, fail-closed (an event committed after it began is not
 /// read), and `watermark_status` says it is held; once it commits, the
-/// watermark is past that event, nothing holds it, and the global read
-/// returns it.
+/// watermark reaches that event and the global read decodes it.
 #[test]
 fn an_open_cost_fold_holds_the_watermark_until_it_commits() {
     let (store, schema) = store("cost_fold_watermark");
@@ -1582,9 +1594,9 @@ fn an_open_cost_fold_holds_the_watermark_until_it_commits() {
     assert_eq!(folded, 1, "the fold wrote, and holds its transaction open");
 
     let mut other = admin(&schema);
-    let event = appended(&mut other, "session_after_fold", "after the fold");
+    let event = appended(&mut other, "session_after_fold");
     let status = store.watermark_status().expect("status");
-    assert!(status.held, "{status:?}");
+    assert!(status.held, "our open fold holds it: {status:?}");
     assert_eq!(
         status.watermark, before,
         "fail-closed: nothing past the fold"
@@ -1592,15 +1604,13 @@ fn an_open_cost_fold_holds_the_watermark_until_it_commits() {
     assert!(!read_has(&store, before, event), "not read while held");
 
     open.commit().expect("commit");
-    let status = store.watermark_status().expect("status");
-    assert!(!status.held, "{status:?}");
-    assert!(status.watermark >= event, "{status:?} {event}");
+    assert!(reaches(&store, event), "the watermark reaches it");
     assert!(read_has(&store, before, event), "read once it committed");
 }
 
-/// An idle cost pass (no usage event in its window) and an archive call
-/// of agents with no execution write nothing: they take no transaction id,
-/// so they hold the watermark back for no one.
+/// An idle cost pass (no usage event in its window), an archive call of
+/// agents with no execution and an empty sessions call write nothing: this
+/// transaction takes no id.
 #[test]
 fn an_idle_cost_pass_takes_no_transaction_id() {
     let (store, schema) = store("cost_idle_pass");
@@ -1635,9 +1645,68 @@ fn an_idle_cost_pass_takes_no_transaction_id() {
         .expect("xid")
         .get(0);
     assert_eq!(xid, None, "no transaction id was taken");
-    assert!(
-        !store.watermark_status().expect("status").held,
-        "an idle pass holds nothing back"
-    );
     open.commit().expect("commit");
+}
+
+/// Review round 4 of #391: a fold whose window holds only messages it has
+/// folded as they are (none new, none larger, none earlier) writes nothing:
+/// it takes no transaction id and does not wait for the cost record's lock.
+#[test]
+fn a_fold_with_nothing_changed_takes_no_lock_and_no_id() {
+    let (store, schema) = store("cost_fold_unchanged");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_once", "model-x", now),
+        [100, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let mut client = admin(&schema);
+    let mut open = client.transaction().expect("begin");
+    // A wait for the lock would fail here, not hang.
+    open.batch_execute("set local lock_timeout = '2s'")
+        .expect("lock timeout");
+    let again: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("answered without the lock")
+        .get(0);
+    assert_eq!(again, 0, "nothing changed");
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    assert_eq!(xid, None, "no transaction id was taken");
+    open.commit().expect("commit");
+
+    // A larger usage of the same message is a change: it waits, then folds.
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_once", "model-x", now),
+        [200, 0, 0, 0],
+    );
+    let mut open = client.transaction().expect("begin");
+    open.batch_execute("set local lock_timeout = '500ms'")
+        .expect("lock timeout");
+    let waited = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect_err("a change waits for the lock");
+    assert_eq!(
+        waited.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{waited}"
+    );
+    open.rollback().expect("rollback");
+    held.commit().expect("release");
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
 }

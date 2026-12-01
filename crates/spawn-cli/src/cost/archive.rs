@@ -934,20 +934,22 @@ mod tests {
                 match reads {
                     1 => {
                         // After the first read: agent_none_2's first
-                        // execution, and a file the first scan never saw.
+                        // execution.
                         started(&mut client, "agent_none_2", "exec_x", ten);
-                        write(
-                            &stranger.join("n2.1.jsonl"),
-                            &line("m-y", "x", "2026-11-10T10:35:00.000Z", [3, 0, 0, 0]),
-                        );
                     }
                     2 => {
-                        // Round 1 asks about both, finds agent_none_2;
-                        // agent_late_4's execution starts after it read.
+                        // Round 1 asks about both, finds agent_none_2. A
+                        // file the first scan (before this round) never
+                        // saw: only a scan made now counts it.
                         assert_eq!(
                             names,
                             ["agent_late_4".to_string(), "agent_none_2".to_string()]
                         );
+                        write(
+                            &stranger.join("n2.1.jsonl"),
+                            &line("m-y", "x", "2026-11-10T10:35:00.000Z", [3, 0, 0, 0]),
+                        );
+                        // agent_late_4's execution starts after it read.
                         started(&mut client, "agent_late_4", "exec_z", ten);
                     }
                     3 => {

@@ -522,16 +522,29 @@ fn the_script_is_run_bounded_and_stoppable() {
 #[test]
 fn a_script_with_a_child_holding_its_input_is_still_stopped_at_once() {
     let dir = Scratch(scratch("fake-extents-forks"));
+    let pid_file = dir.join("child.pid");
     let forks = fake(
         &dir,
         "forks.py",
-        "import os, subprocess\nsubprocess.Popen(['sleep', '30'])\nos.wait()\n",
+        &format!(
+            "import os, subprocess\n\
+             child = subprocess.Popen(['sleep', '30'])\n\
+             open({:?}, 'w').write(str(child.pid))\n\
+             os.wait()\n",
+            pid_file.display().to_string()
+        ),
     );
     let input = json!({"bound_secs": 5, "padding": "x".repeat(8 * 1024 * 1024), "sources": []});
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    let written = pid_file.clone();
     let setter = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        // Stopped once its child runs (it says its id), or after 10 s.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !written.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(100));
         flag.store(true, Ordering::SeqCst);
     });
     let begun = std::time::Instant::now();
@@ -539,10 +552,32 @@ fn a_script_with_a_child_holding_its_input_is_still_stopped_at_once() {
     let _ = setter.join();
     assert_eq!(stopped, Err("stopped by a hold".to_string()));
     assert!(
-        begun.elapsed() < Duration::from_secs(10),
+        begun.elapsed() < Duration::from_secs(15),
         "stopped well under its limit: {:?}",
         begun.elapsed()
     );
+    let child: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the child's id")
+        .trim()
+        .parse()
+        .expect("an id");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(child) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !alive(child),
+        "the script's child {child} was killed with it"
+    );
+}
+
+/// Whether process `pid` runs (Linux `/proc`; a zombie waiting to be
+/// reaped has ended).
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
 }
 
 /// Review M4 of PR #391: a script that never reads its input, given more

@@ -2951,13 +2951,25 @@ begin
         raise exception 'the prices are a JSON object, not %', p_prices;
     end if;
     perform spawn_lock_migrate_shared();
-    -- No usage event in the window the fold reads: nothing to write, no
-    -- lock, no transaction id (an idle pass holds the commit watermark back
-    -- for no one).
+    -- Nothing in the window the fold reads that it would change (a message
+    -- it does not hold, a larger usage, an earlier time: `changed` below,
+    -- line by line): nothing to write, no lock, no transaction id (an idle
+    -- pass holds the commit watermark back for no one).
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
-    if not exists (select 1 from spawn_events e
-                    where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
-                      and e.execution_id is not null) then
+    if not exists (
+        select 1
+          from spawn_events e
+         cross join lateral (select e.kind -> 'detail' as d offset 0) x
+          left join spawn_cost_messages c on c.message_id = x.d ->> 'message_id'
+         where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
+           and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
+           and (c.message_id is null
+                or (x.d ->> 'input_tokens')::bigint + (x.d ->> 'output_tokens')::bigint
+                   + (x.d ->> 'cache_write_tokens')::bigint
+                   + (x.d ->> 'cache_read_tokens')::bigint
+                   > c.input_tokens + c.output_tokens + c.cache_write_tokens
+                     + c.cache_read_tokens
+                or (x.d ->> 'at_ms')::bigint < c.at_ms)) then
         return 0;
     end if;
     -- The cost record's lock (cost coverage 1b): the engine folds and the
