@@ -7984,6 +7984,47 @@ mod tests {
         }
     }
 
+    /// Run `case` against a database of the test's own on the test server
+    /// (`SPAWN_TEST_DATABASE_URL`): a [`spawn_postgres::testing::TestDatabase`]
+    /// guard creates a fresh database, migrates it (provisioning the four
+    /// per-database restricted logins) and drops it with those logins when
+    /// the test ends, including after a panic. The seeded
+    /// `MessageReceived` for `agent_supervisor`/`session_supervisor` is the
+    /// same one [`in_test_schema`] plants.
+    ///
+    /// The 1c1g stress sampler counts
+    /// `pg_stat_activity where datname = current_database()`; on the shared
+    /// test database that count includes every other parallel test's
+    /// connections (a full package run read 83 against the 22 bound), while
+    /// in this exclusive database it counts only the system under test's
+    /// whole footprint — all of its pools connect here — so the bound's
+    /// meaning is unchanged and it stays `<= 22`.
+    fn in_own_database(case: impl FnOnce(&str, &spawn_postgres::PostgresStore)) {
+        use spawn_core::event::{EventKind, NewEvent, Source};
+        use spawn_core::id::AgentId;
+        use spawn_core::port::EventLog;
+        let database = spawn_postgres::testing::TestDatabase::new("serve1k");
+        let owner = database.url().to_string();
+        let store = database.store();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store
+                .append(NewEvent {
+                    agent_id: AgentId::new("agent_supervisor").expect("valid agent"),
+                    session_id: spawn_core::id::SessionId::new("session_supervisor")
+                        .expect("valid session"),
+                    execution_id: None,
+                    source: Source::Claude,
+                    source_event_id: Some("message-1".to_string()),
+                    kind: EventKind::MessageReceived,
+                })
+                .expect("the session's first event");
+            case(&owner, &store);
+        }));
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
     /// Objective 82, through the real store: the health's `backups` is
     /// null for each kind before any upload, then the newest record of each
     /// kind as `{at_ms, key, bytes}`, whatever other records lie between.
@@ -13104,12 +13145,13 @@ mod tests {
 
         const CONCURRENCY: usize = 1000;
 
-        in_test_schema(|owner, store| {
+        in_own_database(|owner, store| {
             execution_starts(store);
-            let observer_url =
-                std::env::var("SPAWN_TEST_DATABASE_URL").expect("SPAWN_TEST_DATABASE_URL");
-            let observer =
-                postgres::Client::connect(&observer_url, postgres::NoTls).expect("observer pg");
+            // The observer samples this test's own database: the total count
+            // is then the system under test's whole footprint (every pool
+            // connects here), never the shared test database's other
+            // parallel suites.
+            let observer = postgres::Client::connect(owner, postgres::NoTls).expect("observer pg");
 
             let config = super::ipc::PoolConfig::default();
             assert_eq!(
