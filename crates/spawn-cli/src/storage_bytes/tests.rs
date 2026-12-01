@@ -1,7 +1,7 @@
 use super::{
-    BOUND_SECS, DAY_MS, Flight, RETRY_MS, Sampler, Source, WHY_MAX_CHARS, World, build_cache_roots,
-    live_database, quiet_hold, run_script, script_input, script_sources, session_backups,
-    source_hold, sources, test_databases,
+    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, Plan, RETRY_MS, Sampler, Source, WHY_MAX_CHARS,
+    World, build_cache_roots, live_database, quiet_hold, run_script, script_input, script_sources,
+    session_backups, source_hold, sources, test_databases,
 };
 use crate::core_lines_sample::Reading;
 use crate::serve::core_lines::StorageBytesSettings;
@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 const MIB: u64 = 1_048_576;
@@ -69,6 +69,12 @@ struct Fake {
     holds_read: usize,
     stops: Vec<Arc<AtomicBool>>,
     written: Vec<Value>,
+    /// Cancelled as the holds are read (the loop stops during the gate).
+    cancel_on_holds: Option<Cancel>,
+    /// Cancelled from another thread while the plan is made (the loop stops
+    /// while the disk is read).
+    cancel_on_prepare: Option<Cancel>,
+    prepared: usize,
 }
 
 impl Fake {
@@ -85,6 +91,9 @@ impl Fake {
             holds_read: 0,
             stops: Vec::new(),
             written: Vec::new(),
+            cancel_on_holds: None,
+            cancel_on_prepare: None,
+            prepared: 0,
         }
     }
 }
@@ -101,6 +110,9 @@ impl World for Fake {
 
     fn holds(&mut self) -> Result<Value, String> {
         self.holds_read += 1;
+        if let Some(cancel) = &self.cancel_on_holds {
+            cancel.cancel();
+        }
         self.holds.clone()
     }
 
@@ -108,7 +120,30 @@ impl World for Fake {
         Ok(self.settings.clone())
     }
 
-    fn start(&mut self, _settings: &StorageBytesSettings) -> Flight {
+    fn prepare(&mut self, _settings: &StorageBytesSettings) -> Plan {
+        self.prepared += 1;
+        if let Some(cancel) = self.cancel_on_prepare.take() {
+            // The cancel must not wait on the plan: it comes from another
+            // thread and is answered while the plan is still being made.
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                cancel.cancel();
+                let _ = done.send(());
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "a cancel waited on a plan being made"
+            );
+        }
+        Plan {
+            sources: Vec::new(),
+            session_status: None,
+            test_databases: Vec::new(),
+            script: PathBuf::new(),
+        }
+    }
+
+    fn start(&mut self, _plan: Plan) -> Flight {
         self.started += 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stops.push(Arc::clone(&stop));
@@ -514,6 +549,206 @@ fn the_script_is_run_bounded_and_stoppable() {
     let _ = setter.join();
     assert_eq!(stopped, Err("stopped by a hold".to_string()));
     assert!(begun.elapsed() < Duration::from_secs(20));
+}
+
+/// Review round 3 of #391: a script that starts a process of its own (which
+/// inherits its input pipe) and waits for it, given more than a pipe holds,
+/// is stopped at once with everything it started.
+#[test]
+fn a_script_with_a_child_holding_its_input_is_still_stopped_at_once() {
+    let dir = Scratch(scratch("fake-extents-forks"));
+    let pid_file = dir.join("child.pid");
+    let forks = fake(
+        &dir,
+        "forks.py",
+        &format!(
+            "import os, subprocess\n\
+             child = subprocess.Popen(['sleep', '30'])\n\
+             open({:?}, 'w').write(str(child.pid))\n\
+             os.wait()\n",
+            pid_file.display().to_string()
+        ),
+    );
+    let input = json!({"bound_secs": 5, "padding": "x".repeat(8 * 1024 * 1024), "sources": []});
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let written = pid_file.clone();
+    let setter = std::thread::spawn(move || {
+        // Stopped once its child runs (it says its id), or after 10 s.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !written.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&forks, &input, Duration::from_mins(1), &stop);
+    let _ = setter.join();
+    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert!(
+        begun.elapsed() < Duration::from_secs(15),
+        "stopped well under its limit: {:?}",
+        begun.elapsed()
+    );
+    let child: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the child's id")
+        .trim()
+        .parse()
+        .expect("an id");
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(child) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !alive(child),
+        "the script's child {child} was killed with it"
+    );
+}
+
+/// Whether process `pid` runs, by `/proc` (a zombie waiting to be reaped
+/// has ended).
+#[cfg(target_os = "linux")]
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// Whether process `pid` exists, by signal 0 (no such process: ended).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn alive(pid: i32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// Review rounds 5 and 6 of #391: a script that ends at once but leaves a
+/// process holding its output open is answered within its stop and its
+/// limit, not when that process lets the pipe go; the answer says it was
+/// the output, after the script ended, that the stop or the limit cut.
+#[test]
+fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
+    let dir = Scratch(scratch("fake-extents-leftover"));
+    let pid_file = dir.join("leftover.pid");
+    let leaves = fake(
+        &dir,
+        "leaves.py",
+        &format!(
+            "import subprocess\n\
+             child = subprocess.Popen(['sleep', '30'])\n\
+             open({:?}, 'w').write(str(child.pid))\n\
+             print('{{}}')\n",
+            pid_file.display().to_string()
+        ),
+    );
+    let input = json!({"bound_secs": 5, "sources": []});
+    // Each run's leftover is the test's to end.
+    let end_leftover = || {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    };
+    // Its limit: the script ends well before it, its output does not; the
+    // wait for that output ends at the limit.
+    let go = AtomicBool::new(false);
+    let begun = std::time::Instant::now();
+    let over = run_script(&leaves, &input, Duration::from_secs(5), &go);
+    assert_eq!(
+        over,
+        Err("output stayed open past its limit of 5 s".to_string())
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    end_leftover();
+    // A stop, set the moment the wait for its output begins (the script
+    // has ended and is reaped): what it cuts is that wait.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    GATHERING.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || flag.store(true, Ordering::SeqCst)));
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&leaves, &input, Duration::from_mins(1), &stop);
+    GATHERING.with(|hook| *hook.borrow_mut() = None);
+    assert_eq!(
+        stopped,
+        Err("output stayed open after stop".to_string()),
+        "the wait for its output was what the stop ended"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    end_leftover();
+}
+
+/// Review round 7 of #391: a loop stopped while the gate is read starts no
+/// reading.
+#[test]
+fn a_stop_during_the_gate_starts_no_reading() {
+    let mut world = Fake::new(None, 10 * DAY_MS);
+    let mut sampler = Sampler::default();
+    world.cancel_on_holds = Some(sampler.canceller());
+    assert_eq!(sampler.check_with(0, &mut world), Ok(None));
+    assert_eq!(world.holds_read, 1, "the gate was read");
+    assert_eq!(world.started, 0, "no reading started after the stop");
+    assert_eq!(sampler.check_with(RETRY_MS, &mut world), Ok(None));
+    assert_eq!(world.started, 0, "nor later");
+}
+
+/// Review round 8 of PR #391: the plan reads the disk outside the cancel's
+/// lock, so a stop while it is made is answered at once (not after the
+/// disk), and the reading it was made for never starts.
+#[test]
+fn a_stop_while_the_plan_is_made_waits_on_no_disk_and_starts_no_reading() {
+    let mut world = Fake::new(None, 10 * DAY_MS);
+    let mut sampler = Sampler::default();
+    world.cancel_on_prepare = Some(sampler.canceller());
+    assert_eq!(sampler.check_with(0, &mut world), Ok(None));
+    assert_eq!(world.prepared, 1, "the plan was made");
+    assert_eq!(world.started, 0, "no reading started after the stop");
+    assert_eq!(sampler.check_with(RETRY_MS, &mut world), Ok(None));
+    assert_eq!(world.started, 0, "nor later");
+}
+
+/// Review M4 of PR #391: a script that never reads its input, given more
+/// than a pipe holds, is still stopped at once: its input is written beside
+/// the watch of its stop, never before it.
+#[test]
+fn a_script_that_reads_no_input_is_still_stopped_at_once() {
+    let dir = Scratch(scratch("fake-extents-deaf"));
+    let deaf = fake(&dir, "deaf.py", "import time\ntime.sleep(60)\n");
+    // Far more than a pipe's buffer (64 KiB on Linux).
+    let input = json!({"bound_secs": 5, "padding": "x".repeat(8 * 1024 * 1024), "sources": []});
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&deaf, &input, Duration::from_mins(1), &stop);
+    let _ = setter.join();
+    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "stopped well under its limit: {:?}",
+        begun.elapsed()
+    );
 }
 
 /// The real script, as the loop runs it: the tree's

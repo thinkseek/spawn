@@ -12,7 +12,8 @@ use spawn_core::event::{ENGINE, EndCause, EventKind, ModelProfile, NewEvent, Sou
 use spawn_core::id::{AgentId, CommandId, ExecutionId, SessionId, WorkspaceId};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
-    ArchiveCounted, ArchiveFile, ArchivedMessage, PostgresStore, SessionFile, SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, PostgresStore, SessionFile,
+    SessionMessage,
 };
 
 mod common;
@@ -1350,4 +1351,649 @@ fn the_sessions_record_waits_for_an_open_engine_fold_and_then_yields() {
         "{done}"
     );
     assert_eq!(held(&mut watch), 0, "no sessions' copy");
+}
+
+/// The archive's count reads what the store knows of all its agents in one
+/// call: their marks, and which have an execution.
+#[test]
+fn the_archives_agents_marks_and_executions_are_read_at_once() {
+    let (store, _schema) = store("cost_archive_state");
+    let (_mission, _task, worker) = one_task(&store);
+    started(&store, &worker, 1);
+    let file = |name: &str, length: i64| ArchiveFile {
+        file: name.to_string(),
+        length,
+        modified_ms: 7,
+    };
+    store
+        .cost_archive_mark(&worker.agent, &[file("b.jsonl", 2), file("a.jsonl", 1)])
+        .expect("mark");
+    store
+        .cost_archive_mark("agent_nobody_9", &[file("n.jsonl", 3)])
+        .expect("mark");
+    store
+        .cost_archive_mark("agent_not_asked_7", &[file("x.jsonl", 4)])
+        .expect("mark");
+    assert_eq!(
+        store.cost_archive_state(&[]).expect("state"),
+        ArchiveState::default()
+    );
+    let asked = [
+        worker.agent.clone(),
+        "agent_nobody_9".to_string(),
+        "agent_none_8".to_string(),
+    ];
+    let state = store.cost_archive_state(&asked).expect("state");
+    assert_eq!(
+        state.marks,
+        [
+            (
+                worker.agent.clone(),
+                vec![file("a.jsonl", 1), file("b.jsonl", 2)]
+            ),
+            ("agent_nobody_9".to_string(), vec![file("n.jsonl", 3)]),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>(),
+        "the asked agents' marks alone, each by file"
+    );
+    assert_eq!(
+        state.executed,
+        std::iter::once(worker.agent.clone()).collect::<std::collections::BTreeSet<_>>(),
+        "only an agent with an execution.started record"
+    );
+}
+
+/// `sql` with its JSON `params` on a connection of its own, on a thread:
+/// its answer, or none while it waits.
+fn called_aside(
+    schema: &str,
+    sql: &'static str,
+    params: (Value, Value),
+) -> (
+    std::sync::mpsc::Receiver<Result<Value, String>>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut client = admin(schema);
+    let (sent, answer) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let done = client
+            .query_one(sql, &[&params.0, &params.1])
+            .map(|row| row.get::<_, Value>(0))
+            .map_err(|error| error.to_string());
+        let _ = sent.send(done);
+    });
+    (answer, thread)
+}
+
+/// A call that has nothing to write to the cost record takes no lock: the
+/// archive's messages of an agent with no execution, and a sessions' call
+/// with nothing in it, answer while another connection holds the lock. One
+/// with a message to place, and a sessions' file mark alone (it takes the
+/// lock before a file's row, as every sessions' call does), wait for it.
+#[test]
+fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
+    let (store, schema) = store("cost_lock_free");
+    let (_mission, _task, worker) = one_task(&store);
+    started(&store, &worker, 1);
+    let now = store.database_now_ms().expect("now");
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let wait = std::time::Duration::from_secs(5);
+
+    let nobody = serde_json::to_value([
+        archived("agent_nobody_9", "msg_a", "model-x", now, 5),
+        archived("agent_nobody_9", "msg_b", "model-x", now, 6),
+    ])
+    .expect("messages");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_archive_record($1, $2)",
+        (prices(3.0), nobody),
+    );
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered while the lock is held")
+        .expect("archive");
+    thread.join().expect("thread");
+    assert_eq!(done, json!({"counted": 0, "unplaced": 2}));
+
+    let mark = serde_json::to_value([SessionFile {
+        file: "p/s.jsonl".to_string(),
+        inode: 1,
+        offset_bytes: 10,
+        length: 10,
+        modified_ms: 1,
+    }])
+    .expect("files");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_session_record($1, '[]'::jsonb, $2)",
+        (json!({}), json!([])),
+    );
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered while the lock is held")
+        .expect("nothing");
+    thread.join().expect("thread");
+    assert_eq!(done["counted"], json!(0), "{done}");
+    let (marked, marking) = called_aside(
+        &schema,
+        "select spawn_cost_session_record($1, '[]'::jsonb, $2)",
+        (json!({}), mark),
+    );
+
+    // A message to place: it waits for the lock, then counts.
+    let placed = serde_json::to_value([archived(&worker.agent, "msg_c", "model-x", now, 7)])
+        .expect("messages");
+    let (answer, thread) = called_aside(
+        &schema,
+        "select spawn_cost_archive_record($1, $2)",
+        (prices(3.0), placed),
+    );
+    assert!(
+        answer
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err(),
+        "no answer while the lock is held"
+    );
+    assert!(
+        marked.try_recv().is_err(),
+        "the mark alone waits for the lock too"
+    );
+    held.commit().expect("release");
+    let done = answer
+        .recv_timeout(wait)
+        .expect("answered")
+        .expect("archive");
+    thread.join().expect("thread");
+    assert_eq!(done, json!({"counted": 1, "unplaced": 0}));
+    let done = marked.recv_timeout(wait).expect("answered").expect("mark");
+    marking.join().expect("thread");
+    assert_eq!(done["counted"], json!(0), "{done}");
+    assert_eq!(
+        store
+            .cost_session_files()
+            .expect("marks")
+            .into_iter()
+            .map(|mark| mark.file)
+            .collect::<Vec<_>>(),
+        vec!["p/s.jsonl".to_string()],
+        "the mark alone was written"
+    );
+}
+
+/// A `message.received` event (one the log decodes) appended to `session`
+/// on `client`: its id.
+fn appended(client: &mut impl postgres::GenericClient, session: &str) -> i64 {
+    client
+        .query_one(
+            "select out_id from spawn_append_trusted(replace($1, 'session_', 'agent_'), $1,
+                                                     null, 'bridge', null, $2)",
+            &[
+                &session,
+                // A unit variant, as the store writes it: no `detail`.
+                &serde_json::to_value(EventKind::MessageReceived).expect("the kind"),
+            ],
+        )
+        .expect("append")
+        .get(0)
+}
+
+/// Whether the global read after `after` returns event `id`, decoded.
+fn read_has(store: &PostgresStore, after: i64, id: i64) -> bool {
+    use spawn_core::event::GlobalPosition;
+    store
+        .read_global(
+            GlobalPosition(u64::try_from(after).expect("position")),
+            1_000,
+        )
+        .expect("read")
+        .iter()
+        .any(|record| {
+            record.position.0 == u64::try_from(id).expect("id")
+                && record.event.kind == EventKind::MessageReceived
+        })
+}
+
+/// Whether the watermark reaches `id` within about 2 s: other schemas'
+/// transactions (tests beside this one) may hold it a moment.
+fn reaches(store: &PostgresStore, id: i64) -> bool {
+    for _ in 0..100 {
+        if store.watermark().expect("watermark") >= id {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Review round 3 of #391: an open cost fold that wrote holds the commit
+/// watermark back, fail-closed (an event committed after it began is not
+/// read), and `watermark_status` says it is held; once it commits, the
+/// watermark reaches that event and the global read decodes it.
+#[test]
+fn an_open_cost_fold_holds_the_watermark_until_it_commits() {
+    let (store, schema) = store("cost_fold_watermark");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_held", "model-x", now),
+        [100, 0, 0, 0],
+    );
+    let before = store.watermark().expect("watermark");
+
+    let mut fold = admin(&schema);
+    let mut open = fold.transaction().expect("begin");
+    let folded: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("fold")
+        .get(0);
+    assert_eq!(folded, 1, "the fold wrote, and holds its transaction open");
+
+    let mut other = admin(&schema);
+    let event = appended(&mut other, "session_after_fold");
+    let status = store.watermark_status().expect("status");
+    assert!(status.held, "our open fold holds it: {status:?}");
+    assert_eq!(
+        status.watermark, before,
+        "fail-closed: nothing past the fold"
+    );
+    assert!(!read_has(&store, before, event), "not read while held");
+
+    open.commit().expect("commit");
+    assert!(reaches(&store, event), "the watermark reaches it");
+    assert!(read_has(&store, before, event), "read once it committed");
+}
+
+/// An idle cost pass (no usage event in its window), an archive call of
+/// agents with no execution and an empty sessions call write nothing: this
+/// transaction takes no id.
+#[test]
+fn an_idle_cost_pass_takes_no_transaction_id() {
+    let (store, schema) = store("cost_idle_pass");
+    let now = store.database_now_ms().expect("now");
+    let mut client = admin(&schema);
+    let mut open = client.transaction().expect("begin");
+    let folded: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("fold")
+        .get(0);
+    assert_eq!(folded, 0);
+    let nobody = serde_json::to_value([archived("agent_nobody_9", "msg_a", "model-x", now, 5)])
+        .expect("messages");
+    let archived_now: Value = open
+        .query_one(
+            "select spawn_cost_archive_record($1, $2)",
+            &[&prices(3.0), &nobody],
+        )
+        .expect("archive")
+        .get(0);
+    assert_eq!(archived_now, json!({"counted": 0, "unplaced": 1}));
+    let idle: Value = open
+        .query_one(
+            "select spawn_cost_session_record($1, '[]'::jsonb, '[]'::jsonb)",
+            &[&prices(3.0)],
+        )
+        .expect("sessions")
+        .get(0);
+    assert_eq!(idle["counted"], json!(0));
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    assert_eq!(xid, None, "no transaction id was taken");
+    open.commit().expect("commit");
+}
+
+/// Review round 4 of #391: a fold whose window holds only messages it has
+/// folded as they are (none new, none larger, none earlier) writes nothing:
+/// it takes no transaction id and does not wait for the cost record's lock.
+#[test]
+fn a_fold_with_nothing_changed_takes_no_lock_and_no_id() {
+    let (store, schema) = store("cost_fold_unchanged");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_once", "model-x", now),
+        [100, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let mut client = admin(&schema);
+    let mut open = client.transaction().expect("begin");
+    // A wait for the lock would fail here, not hang.
+    open.batch_execute("set local lock_timeout = '2s'")
+        .expect("lock timeout");
+    let again: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("answered without the lock")
+        .get(0);
+    assert_eq!(again, 0, "nothing changed");
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    assert_eq!(xid, None, "no transaction id was taken");
+    open.commit().expect("commit");
+
+    // A larger usage of the same message is a change: it waits, then folds.
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_once", "model-x", now),
+        [200, 0, 0, 0],
+    );
+    let mut open = client.transaction().expect("begin");
+    open.batch_execute("set local lock_timeout = '500ms'")
+        .expect("lock timeout");
+    let waited = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect_err("a change waits for the lock");
+    assert_eq!(
+        waited.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{waited}"
+    );
+    open.rollback().expect("rollback");
+    held.commit().expect("release");
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+}
+
+/// Review rounds 5 and 6 of #391: the fold's pre-check makes the very
+/// selection the fold makes. A message held at 100 tokens, then lines of it
+/// at its time that are no usage (a count missing, a count that is not a
+/// number, no model, a count below zero) change nothing: no error, no lock,
+/// no transaction id. A larger line is a change both see: it waits for the
+/// lock, then folds to it; then nothing again. A 19-digit count folds
+/// exactly.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
+    let (store, schema) = store("cost_fold_same_lines");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_same", "model-x", now),
+        [100, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+
+    let mut writer = admin(&schema);
+    let execution: String = writer
+        .query_one(
+            "select execution_id from spawn_events
+              where session_id = $1 and event_name = 'execution.started'",
+            &[&worker.session],
+        )
+        .expect("the execution")
+        .get(0);
+    let mut line = |key: &str, detail: Value| {
+        writer
+            .execute(
+                "select spawn_append_trusted($1, $2, $3, 'claude', $4,
+                                             jsonb_build_object('name', 'model.usage',
+                                                                'detail', $5::jsonb))",
+                &[&worker.agent, &worker.session, &execution, &key, &detail],
+            )
+            .expect("append");
+    };
+    // A count missing, with a larger input; a count that is not a number.
+    line(
+        "usage:missing",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 500, "cache_write_tokens": 0, "cache_read_tokens": 0}),
+    );
+    line(
+        "usage:malformed",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": "lots", "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    // No model; a count below zero.
+    line(
+        "usage:no-model",
+        json!({"message_id": "msg_same", "at_ms": now,
+               "input_tokens": 900, "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    line(
+        "usage:negative",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 900, "output_tokens": -50, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let mut client = admin(&schema);
+    let unchanged = |client: &mut postgres::Client| {
+        let mut open = client.transaction().expect("begin");
+        // A wait for the lock would fail here, not hang.
+        open.batch_execute("set local lock_timeout = '2s'")
+            .expect("lock timeout");
+        let folded: i32 = open
+            .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+            .expect("answered without the lock, and without an error")
+            .get(0);
+        let xid: Option<String> = open
+            .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+            .expect("xid")
+            .get(0);
+        open.commit().expect("commit");
+        (folded, xid)
+    };
+    assert_eq!(unchanged(&mut client), (0, None), "no usage in those lines");
+
+    // A larger line at the same time: a change, for both.
+    line(
+        "usage:larger",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 200, "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    let mut open = client.transaction().expect("begin");
+    open.batch_execute("set local lock_timeout = '500ms'")
+        .expect("lock timeout");
+    let waited = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect_err("a change waits for the lock");
+    assert_eq!(
+        waited.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{waited}"
+    );
+    open.rollback().expect("rollback");
+    held.commit().expect("release");
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let input: i64 = client
+        .query_one(
+            "select input_tokens from spawn_cost_messages where message_id = 'msg_same'",
+            &[],
+        )
+        .expect("held")
+        .get(0);
+    assert_eq!(input, 200, "the larger line, never the one missing a count");
+    assert_eq!(unchanged(&mut client), (0, None), "nothing changed again");
+
+    // A 19-digit count is a count: it folds, exactly.
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_big", "model-x", now),
+        [1_000_000_000_000_000_000, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let big: i64 = client
+        .query_one(
+            "select input_tokens from spawn_cost_messages where message_id = 'msg_big'",
+            &[],
+        )
+        .expect("held")
+        .get(0);
+    assert_eq!(big, 1_000_000_000_000_000_000);
+    assert_eq!(
+        unchanged(&mut client),
+        (0, None),
+        "and then nothing changed"
+    );
+}
+
+/// Review round 7 of #391: a message whose four counts add past a bigint
+/// (`[i64::MAX, 1, 0, 0]`, a model with no price) folds, and every read of
+/// the record (the window, its summary, its trend, the token trend) sums
+/// it without an overflow. A time at a bigint's ends counts; one past them
+/// is no usage: skipped by the pre-check and the fold alike, with no error.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn counts_past_a_bigint_together_and_times_at_its_ends_read_cleanly() {
+    let (store, schema) = store("cost_bigint_ends");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    let largest = u64::try_from(i64::MAX).expect("i64::MAX");
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_huge", "model-unpriced", now),
+        [largest, 1, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let combined = "9223372036854775808";
+    let window = store
+        .cost_window(now - DAY_MS, now + 1000)
+        .expect("the window");
+    assert!(window.to_string().contains(combined), "{window}");
+    let summary = store
+        .cost_summary(now - DAY_MS, now + 1000)
+        .expect("the summary");
+    assert!(summary.to_string().contains(combined), "{summary}");
+    let trend = store
+        .cost_trend(now - DAY_MS, now + 1000, 3_600_000)
+        .expect("the trend");
+    assert!(trend.to_string().contains(combined), "{trend}");
+    let tokens = store
+        .token_trend(now - DAY_MS, now + 1000, 3_600_000)
+        .expect("the token trend");
+    assert!(tokens.to_string().contains(combined), "{tokens}");
+
+    // An unpriced session message past a bigint together: recorded, read
+    // whole, and recorded again unchanged (its held total compared in
+    // numeric, as is the new one's).
+    let huge = [session_message(
+        "msg_session_huge",
+        "model-unpriced",
+        now,
+        [i64::MAX, 1, 0, 0],
+    )];
+    let first = store
+        .cost_session_record(&prices(3.0), &huge, &[])
+        .expect("the session record");
+    assert_eq!(
+        (first.counted, first.changed, first.invalid),
+        (1, 0, 0),
+        "recorded"
+    );
+    let sessions = store
+        .cost_sessions(now - DAY_MS, now + 1000)
+        .expect("the sessions");
+    assert!(sessions.to_string().contains(combined), "{sessions}");
+    let again = store
+        .cost_session_record(&prices(3.0), &huge, &[])
+        .expect("the same message again");
+    assert_eq!(
+        (again.counted, again.changed, again.invalid),
+        (0, 0, 0),
+        "the same message again changes nothing"
+    );
+
+    // Times at a bigint's ends, and one past each.
+    let mut writer = admin(&schema);
+    let execution: String = writer
+        .query_one(
+            "select execution_id from spawn_events
+              where session_id = $1 and event_name = 'execution.started'",
+            &[&worker.session],
+        )
+        .expect("the execution")
+        .get(0);
+    for (id, at) in [
+        ("msg_min", "-9223372036854775808"),
+        ("msg_max", "9223372036854775807"),
+        ("msg_under", "-9223372036854775809"),
+        ("msg_over", "9223372036854775808"),
+    ] {
+        // As text, so the number reaches the store exactly.
+        let detail = format!(
+            r#"{{"message_id": "{id}", "model": "model-x", "at_ms": {at},
+                "input_tokens": 1, "output_tokens": 0, "cache_write_tokens": 0,
+                "cache_read_tokens": 0}}"#
+        );
+        writer
+            .execute(
+                "select spawn_append_trusted($1, $2, $3, 'claude', $4,
+                                             jsonb_build_object('name', 'model.usage',
+                                                                'detail', $5::text::jsonb))",
+                &[&worker.agent, &worker.session, &execution, &id, &detail],
+            )
+            .expect("append");
+    }
+    assert_eq!(
+        store.cost_record(&prices(3.0)).expect("no error"),
+        2,
+        "the two at the ends, not the two past them"
+    );
+    let ends: Vec<(String, i64)> = writer
+        .query(
+            "select message_id, at_ms from spawn_cost_messages
+              where message_id in ('msg_min', 'msg_max', 'msg_under', 'msg_over')
+              order by message_id",
+            &[],
+        )
+        .expect("held")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        ends,
+        vec![
+            ("msg_max".to_string(), i64::MAX),
+            ("msg_min".to_string(), i64::MIN),
+        ]
+    );
+    // Again: the two past the ends are still no change, before the lock.
+    let mut open = writer.transaction().expect("begin");
+    let again: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("no error")
+        .get(0);
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    open.commit().expect("commit");
+    assert_eq!((again, xid), (0, None));
 }

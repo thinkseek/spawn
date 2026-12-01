@@ -78,8 +78,10 @@ pub(crate) const WATERMARK: &str = concat!(
     "
       select coalesce(top.commit_xid, '0'::xid8)::text as xid,
              coalesce(top.id, 0) as id,
-             wm.wm_raced
+             wm.wm_raced,
+             (wm.safe_xid < pg_snapshot_xmax(snap.s)) as wm_held
         from wm
+        cross join snap
         left join lateral (
             select commit_xid, id
               from spawn_events
@@ -99,6 +101,16 @@ pub(crate) const NEXT_LEASE: &str = concat!(
     " where c.state not in ('finished', 'failed', 'cancelled')"
 );
 
+/// What [`PostgresStore::watermark_status`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatermarkStatus {
+    /// The committed watermark, as [`PostgresStore::watermark`] reads it.
+    pub watermark: i64,
+    /// An open transaction holds it back: a later commit may not be under
+    /// it yet, and is read once that transaction ends.
+    pub held: bool,
+}
+
 /// The channel `spawn_append_trusted` notifies on every append.
 const CHANNEL: &str = "spawn_events";
 
@@ -110,6 +122,19 @@ impl PostgresStore {
         let xid: String = row.get("xid");
         let commit_xid = parse_commit_xid(&xid)?;
         Ok(CommittedWatermark::new(commit_xid, row.get("id")))
+    }
+
+    /// The committed watermark ([`Self::watermark`]) and whether an open
+    /// transaction holds it back (`wm_held`: the safe bound is below the
+    /// snapshot's `xmax`, so an event committed after that transaction began
+    /// is not yet under the watermark). Read in the same statement; the
+    /// watermark itself is exactly [`Self::watermark`]'s.
+    pub fn watermark_status(&self) -> Result<WatermarkStatus, StoreError> {
+        let row = self.query_one_watermark(WATERMARK, &[])?;
+        Ok(WatermarkStatus {
+            watermark: row.get("id"),
+            held: row.get("wm_held"),
+        })
     }
 
     /// Scalar committed event watermark (`WATERMARK`), equivalent to

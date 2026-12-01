@@ -34,9 +34,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -375,6 +375,49 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Option<std::thread::JoinHa
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called as [`gathered`] begins (the script has ended and is reaped),
+    /// on the thread that runs the script: a test's hook into that moment.
+    pub(crate) static GATHERING: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a reader of the script's output gathered, waited for until `stop`
+/// is set or `limit` (since `begun`) is reached: an error then, and the
+/// reader left running (a process the script left behind holds the pipe).
+fn gathered(
+    handle: Option<std::thread::JoinHandle<String>>,
+    stop: &AtomicBool,
+    begun: Instant,
+    limit: Duration,
+) -> Result<String, String> {
+    #[cfg(test)]
+    GATHERING.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+    let Some(handle) = handle else {
+        return Ok(String::new());
+    };
+    while !handle.is_finished() {
+        // The script has ended (and is reaped): these say its output, not
+        // the script, outlasted the stop or the limit.
+        if stop.load(Ordering::SeqCst) {
+            return Err("output stayed open after stop".to_string());
+        }
+        if begun.elapsed() >= limit {
+            return Err(format!(
+                "output stayed open past its limit of {} s",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(handle.join().unwrap_or_default())
+}
+
 /// Run the extents script `script` under `nice -n 19 python3 -I -B` with
 /// `input` on its stdin; its JSON answer. It is stopped (killed) after
 /// `limit`, or as soon as `stop` is set.
@@ -384,48 +427,65 @@ pub(crate) fn run_script(
     limit: Duration,
     stop: &AtomicBool,
 ) -> Result<Value, String> {
+    use std::os::unix::process::CommandExt as _;
+    // In a process group of its own: stopped, it is killed with every
+    // process it started.
     let mut child = Command::new("nice")
         .args(["-n", "19", "python3", "-I", "-B"])
         .arg(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("could not start it: {error}"))?;
+    let group = rustix::process::Pid::from_child(&child);
+    // Its input is written on a thread of its own (and the pipe closed
+    // there), never waited for: a script that does not read it, or a
+    // process it started that holds the pipe, cannot hold up the watch of
+    // its stop and its limit below, nor the answer. Once the group is
+    // killed, the writer ends on the broken pipe.
+    let input = input.to_string().into_bytes();
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.to_string().as_bytes());
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
     }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let begun = Instant::now();
-    let stopped = |child: &mut std::process::Child, why: String| {
+    // Stopped: the whole group killed (what the script started too) while
+    // the script is still unreaped, so its id names its group and nothing
+    // else; then the script reaped. Its output readers are not waited for:
+    // a process that left the group may hold the pipes.
+    let abort = |child: &mut std::process::Child| {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.kill();
         let _ = child.wait();
-        Err(why)
     };
     let status = loop {
-        match child.try_wait() {
+        let why = match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => return stopped(&mut child, format!("could not wait for it: {error}")),
-        }
-        if stop.load(Ordering::SeqCst) {
-            return stopped(&mut child, "stopped by a hold".to_string());
-        }
-        if begun.elapsed() >= limit {
-            return stopped(
-                &mut child,
-                format!("stopped after its limit of {} s", limit.as_secs()),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+            Ok(None) if stop.load(Ordering::SeqCst) => "stopped by a hold".to_string(),
+            Ok(None) if begun.elapsed() >= limit => {
+                format!("stopped after its limit of {} s", limit.as_secs())
+            }
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => format!("could not wait for it: {error}"),
+        };
+        abort(&mut child);
+        return Err(why);
     };
-    let joined = |handle: Option<std::thread::JoinHandle<String>>| {
-        handle
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
-    };
-    let (stdout, stderr) = (joined(stdout), joined(stderr));
+    // It ended by itself (and is reaped: its id may name another process
+    // now, so no group is signalled). Its output is waited for under the
+    // same stop and limit: a process it left behind may hold the pipes, and
+    // its readers are then left to it.
+    let read = |handle| gathered(handle, stop, begun, limit);
+    let stdout = read(stdout)?;
+    let stderr = read(stderr)?;
     if !status.success() {
         return Err(format!("it failed ({status}): {}", last_line(&stderr)));
     }
@@ -521,8 +581,12 @@ pub(crate) trait World {
     fn holds(&mut self) -> Result<Value, String>;
     /// The Core lines file's settings.
     fn settings(&mut self) -> Result<StorageBytesSettings, String>;
-    /// Start a reading with these settings.
-    fn start(&mut self, settings: &StorageBytesSettings) -> Flight;
+    /// The plan of a reading with these settings: its sources, found on
+    /// disk. Made before [`Cancel::launch`] takes its lock, so a cancel never
+    /// waits on the disk.
+    fn prepare(&mut self, settings: &StorageBytesSettings) -> Plan;
+    /// Start a reading of `plan`: a thread spawned, nothing more.
+    fn start(&mut self, plan: Plan) -> Flight;
     /// The live database's entry.
     fn live_database(&mut self) -> Value;
     /// Record a reading; its event's id.
@@ -550,8 +614,12 @@ impl World for StoreWorld<'_> {
         crate::serve::core_lines::storage_bytes_settings()
     }
 
-    fn start(&mut self, settings: &StorageBytesSettings) -> Flight {
-        start(plan(self.root, settings))
+    fn prepare(&mut self, settings: &StorageBytesSettings) -> Plan {
+        plan(self.root, settings)
+    }
+
+    fn start(&mut self, plan: Plan) -> Flight {
+        start(plan)
     }
 
     fn live_database(&mut self) -> Value {
@@ -588,6 +656,54 @@ struct InFlight {
     settings: StorageBytesSettings,
 }
 
+/// Stops a [`Sampler`]'s readings from another thread (the loop's stop):
+/// the reading in flight is stopped (its script killed), and no other
+/// starts. A clone stops the same sampler.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cancel(Arc<Mutex<Cancelled>>);
+
+#[derive(Debug, Default)]
+struct Cancelled {
+    cancelled: bool,
+    /// The stop flag of the reading last started.
+    flight: Option<Arc<AtomicBool>>,
+}
+
+impl Cancel {
+    /// Stop the reading in flight, and every later one.
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(flight) = &state.flight {
+            flight.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether [`Self::cancel`] was called.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    /// Start a reading by `start` unless cancelled (`None` then: nothing
+    /// starts). The check, the start and the record of its stop flag are one
+    /// step under the lock: a cancel waits for a start it raced (a thread
+    /// spawned, quickly) and then stops it, and none starts after a cancel.
+    /// `start` only spawns: its plan is made before, outside the lock
+    /// ([`World::prepare`]).
+    fn launch(&self, start: impl FnOnce() -> Flight) -> Option<Flight> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            return None;
+        }
+        let flight = start();
+        state.flight = Some(Arc::clone(&flight.stop));
+        Some(flight)
+    }
+}
+
 /// The loop's daily `host.storage_bytes` readings.
 #[derive(Default)]
 pub(crate) struct Sampler {
@@ -598,9 +714,35 @@ pub(crate) struct Sampler {
     /// A reading stopped or given up whose thread may still run: no other
     /// starts before it ends.
     abandoned: Option<Reading<Map<String, Value>>>,
+    /// The loop's stop ([`Cancel`]).
+    cancel: Cancel,
 }
 
 impl Sampler {
+    /// What stops this sampler's readings from another thread.
+    pub(crate) fn canceller(&self) -> Cancel {
+        self.cancel.clone()
+    }
+
+    /// Stop the reading in flight (its script killed) and wait, at most
+    /// `bound`, for its thread to end: the loop's stop leaves no script
+    /// running. True when none runs.
+    pub(crate) fn settle(&mut self, bound: Duration) -> bool {
+        self.cancel.cancel();
+        if let Some(stopped) = self.reading.take() {
+            stopped.flight.stop.store(true, Ordering::SeqCst);
+            self.abandoned = Some(stopped.flight.reading);
+        }
+        let until = Instant::now() + bound;
+        while self.abandoned.as_ref().is_some_and(Reading::running) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     /// Looked at again [`RETRY_MS`] after `now_ms`.
     fn retry(&mut self, now_ms: i64) {
         self.next_ms = now_ms.saturating_add(RETRY_MS);
@@ -617,6 +759,14 @@ impl Sampler {
     ) -> Result<Option<String>, String> {
         if self.abandoned.as_ref().is_some_and(|old| !old.running()) {
             self.abandoned = None;
+        }
+        if self.cancel.cancelled() {
+            // The loop stops: no reading starts, and the one in flight ends.
+            if let Some(stopped) = self.reading.take() {
+                stopped.flight.stop.store(true, Ordering::SeqCst);
+                self.abandoned = Some(stopped.flight.reading);
+            }
+            return Ok(None);
         }
         if self.reading.is_some() {
             return self.in_flight(now_ms, world);
@@ -669,7 +819,13 @@ impl Sampler {
                 ));
             }
         }
-        let flight = world.start(&settings);
+        // The plan reads the disk, so it is made outside the cancel's lock;
+        // the loop may have stopped while the gate was read or the plan made:
+        // then nothing starts.
+        let plan = world.prepare(&settings);
+        let Some(flight) = self.cancel.launch(|| world.start(plan)) else {
+            return Ok(None);
+        };
         self.reading = Some(InFlight {
             flight,
             started_ms: now_ms,
