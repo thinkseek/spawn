@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use spawn_host::systemd::Notify;
@@ -36,6 +36,13 @@ fn reloaded(file: &BTreeMap<String, String>) -> Result<Config, crate::config::Co
 }
 
 fn gateway() -> Gateway {
+    // Each gateway its own spool: a spool is locked to one gateway.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let results = std::env::temp_dir().join(format!(
+        "spawn-node-gateway-reload-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let connector: Connector =
         Arc::new(|| -> Result<PostgresStore, String> { Err("no ledger here".to_string()) });
     Gateway::new(Settings {
@@ -43,10 +50,11 @@ fn gateway() -> Gateway {
         cells: vec!["c0".to_string()],
         public_prefix: String::new(),
         artifacts: "/data/artifacts".into(),
-        results: "/data/results".into(),
+        results,
         clock: system_clock(),
         connector,
     })
+    .expect("a spool of its own")
 }
 
 #[test]

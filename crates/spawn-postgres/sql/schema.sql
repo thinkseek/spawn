@@ -10039,28 +10039,50 @@ begin
     -- A retry of the result stored (its answer lost): acknowledged, also
     -- once judged valid or kept moved the epoch past it (the stored
     -- result names the epoch it was sent at).
-    return spawn_node_gw_result_acked(p_node_id, p_job_id, p_lease_epoch,
-                                      p_result ->> 'result_sha256');
+    return spawn_node_gw_result_preflight(p_node_id, p_job_id, p_lease_epoch,
+                                          p_result ->> 'result_sha256') = 'acked';
 end $$;
 
--- Whether node `p_node_id` (active) already completed `p_job_id` at
--- `p_lease_epoch` with the result whose metadata line hashes to
--- `p_result_sha256`, judged since or not. Read only: the gateway asks it
--- before it takes spool room for a result, so a retry whose answer was
--- lost is answered without writing again what the integrator may have
--- reclaimed. A row completed before results were stamped with their epoch
--- is found at its own.
-create or replace function spawn_node_gw_result_acked(
+-- What a result of node `p_node_id` for `p_job_id` at `p_lease_epoch`,
+-- its metadata line hashing to `p_result_sha256`, comes to, read only: the
+-- gateway asks before it takes spool room or writes a file.
+--   'acked'    the node (active) completed the job at that epoch with this
+--              very result, judged since or not: answered as it was;
+--   'accept'   the node (active) holds that epoch's lease (leased or
+--              result_pending): stored, then completed;
+--   'conflict' the node (active) completed that epoch with another
+--              result: refused, its body checked first (no file written);
+--   'fenced'   anything else (the lease moved, a W3 spill requeued the job,
+--              another node, no such job, a node not active): refused.
+-- A row completed before results were stamped with their epoch is found at
+-- its own.
+create or replace function spawn_node_gw_result_preflight(
     p_node_id text, p_job_id text, p_lease_epoch bigint, p_result_sha256 text
-) returns boolean language sql stable security definer as $$
-    select exists (select 1 from spawn_node_state n
-                    where n.node_id = p_node_id and n.status = 'active')
-       and exists (select 1 from spawn_remote_jobs j
-                    where j.job_id = p_job_id
-                      and (j.lease_epoch = p_lease_epoch
-                           or j.result ->> 'lease_epoch' = p_lease_epoch::text)
-                      and j.node_id = p_node_id and j.state = 'completed'
-                      and j.result_sha256 = p_result_sha256) $$;
+) returns text language sql stable security definer as $$
+    select case
+             when not exists (select 1 from spawn_node_state n
+                               where n.node_id = p_node_id and n.status = 'active')
+               then 'fenced'
+             when exists (select 1 from spawn_remote_jobs j
+                           where j.job_id = p_job_id
+                             and (j.lease_epoch = p_lease_epoch
+                                  or j.result ->> 'lease_epoch' = p_lease_epoch::text)
+                             and j.node_id = p_node_id and j.state = 'completed'
+                             and j.result_sha256 = p_result_sha256)
+               then 'acked'
+             when exists (select 1 from spawn_remote_jobs j
+                           where j.job_id = p_job_id and j.lease_epoch = p_lease_epoch
+                             and j.node_id = p_node_id
+                             and j.state in ('leased', 'result_pending'))
+               then 'accept'
+             when exists (select 1 from spawn_remote_jobs j
+                           where j.job_id = p_job_id
+                             and (j.lease_epoch = p_lease_epoch
+                                  or j.result ->> 'lease_epoch' = p_lease_epoch::text)
+                             and j.node_id = p_node_id and j.state = 'completed')
+               then 'conflict'
+             else 'fenced'
+           end $$;
 
 -- 5 of 5. POST /node/v1/agent-events: local-fusion incremental agent.observed
 -- ingest pushed by an active enrolled spawn-node host. Authoritatively binds
@@ -10170,8 +10192,10 @@ begin
                                   'server_time_ms', v_now);
     end if;
     -- The usage entries: at most 200 `model.usage` events, each with the
-    -- members spawn_cost_record reads (non-empty message id and model,
-    -- integer time and token counts), keyed as the events are.
+    -- members spawn_cost_record reads (a message id and a model of 1 to 256
+    -- bytes without a control character, as a key is: the cost fold keys
+    -- `remote:<terminal>:<message id>` in a B-tree; integer time and token
+    -- counts), keyed as the events are.
     v_usage := coalesce(p_payload -> 'usage', '[]'::jsonb);
     if (case when jsonb_typeof(v_usage) = 'array' then jsonb_array_length(v_usage) > 200
              else true end) then
@@ -10190,8 +10214,12 @@ begin
            or jsonb_typeof(v_detail) is distinct from 'object'
            or jsonb_typeof(v_detail -> 'message_id') is distinct from 'string'
            or coalesce(v_detail ->> 'message_id', '') = ''
+           or octet_length(v_detail ->> 'message_id') > 256
+           or (v_detail ->> 'message_id') ~ '[\x01-\x1f\x7f-\x9f]'
            or jsonb_typeof(v_detail -> 'model') is distinct from 'string'
            or coalesce(v_detail ->> 'model', '') = ''
+           or octet_length(v_detail ->> 'model') > 256
+           or (v_detail ->> 'model') ~ '[\x01-\x1f\x7f-\x9f]'
            or exists (select 1 from unnest(array['at_ms', 'input_tokens', 'output_tokens',
                                                  'cache_write_tokens', 'cache_read_tokens']) m
                        where jsonb_typeof(v_detail -> m) is distinct from 'number'
@@ -10471,8 +10499,8 @@ language sql immutable as $$
 -- ledger's events name `exec_<job_id>`); its terminal is its job (the
 -- ledger ties the terminal's usage to the job by it); a workspace (`repo` a slug without `..`, `base` a
 -- full commit), no `working_dir`; a known `prompt_mode`, and a non-empty
--- `resume_native_session_id` exactly under `resume`; the optional inputs
--- strings, the timeouts integers below 2^53; env names only of
+-- `resume_native_session_id` exactly under `resume`; no input but an
+-- agent's (`AgentInputs`' members); the optional inputs strings, the timeouts integers below 2^53; env names only of
 -- `AGENT_GRANT_ENV`, string values; `spec.requires` the holds (`registry`,
 -- `web_lock`, `toolchain`, `pg`: strings) and `spec.artifact_urls` the
 -- artifacts (a known role, a `sha256:` digest, an integer size, a gateway
@@ -10538,7 +10566,13 @@ begin
                   <> 'null' end) then
         return 'resume_native_session_id';
     end if;
-    if exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session',
+    -- Only an agent's members (Go `AgentGrantInputs`): a gate's (`repo`,
+    -- `candidate`, ...) or any other is no agent's input.
+    if exists (select 1 from jsonb_object_keys(v_inputs) as k
+                where k not in ('engine', 'terminal', 'workspace', 'working_dir',
+                                'prompt_mode', 'resume_native_session_id', 'initial_prompt',
+                                'model', 'herdr_session', 'turn_timeout_s'))
+       or exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session',
                                           'working_dir']) as f
                 where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))
        or exists (select 1 from (values (v_inputs -> 'turn_timeout_s'),
@@ -10869,7 +10903,7 @@ begin
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
-        'spawn_node_gw_result_acked(text, text, bigint, text)',
+        'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
@@ -10890,7 +10924,7 @@ begin
         'spawn_node_gw_beat(text, text, bigint, jsonb)',
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
-        'spawn_node_gw_result_acked(text, text, bigint, text)',
+        'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;

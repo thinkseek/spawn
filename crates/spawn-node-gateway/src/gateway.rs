@@ -18,7 +18,7 @@
 //!    `Spawn-Primary-Key`, `Spawn-Primary-Sig`) and carries
 //!    `server_time_ms`.
 
-use std::io::{BufRead as _, Read as _};
+use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -44,7 +44,7 @@ use spawn_node_proto::spec::{Holds, NodeSpec, spec_sha256};
 use spawn_node_proto::{
     Checked, Envelope, Limit, Method, PublicKey, Refusal, SigningKey, VERSION, Verb, check_request,
 };
-use spawn_postgres::{NodeEnroll, PostgresStore};
+use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
@@ -220,8 +220,9 @@ struct LedgerGrant {
 struct JobSpec {
     #[serde(default)]
     timeout_s: Option<u64>,
+    /// Read by the job's kind ([`GrantInputs::of_kind`]) once it is known.
     #[serde(default)]
-    inputs: Option<GrantInputs>,
+    inputs: Option<Value>,
     #[serde(default)]
     env: Option<OrderedMap<String>>,
     #[serde(default)]
@@ -231,11 +232,14 @@ struct JobSpec {
 }
 
 impl Gateway {
-    /// Constructs a new [`Gateway`] instance from validated [`Settings`].
-    pub fn new(settings: Settings) -> Self {
-        // No upload runs yet: the spool sweeps what an earlier process left.
-        let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES);
-        Self {
+    /// Constructs a new [`Gateway`] instance from validated [`Settings`],
+    /// once it holds its results spool ([`results::Spool::open`]): an
+    /// error, nothing swept, while another gateway serves that directory.
+    pub fn new(settings: Settings) -> io::Result<Self> {
+        // No upload of this process runs yet: under the spool's lock, the
+        // spool sweeps what an earlier process left.
+        let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES)?;
+        Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
             public_prefix: settings.public_prefix,
@@ -248,7 +252,7 @@ impl Gateway {
             in_flight: Arc::new(InFlight::default()),
             spool,
             db_calls: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -826,21 +830,31 @@ impl Gateway {
         };
         // The result's claim first: it serializes the ledger lookup below
         // with an upload of the same result and with the admin bridge's
-        // reclaim of it, so a lookup never reads `false` while another
-        // upload completes the result and it is reclaimed, then writes it
-        // back (or is refused by a full spool).
+        // reclaim of it, so a lookup never reads a state another upload or
+        // a reclaim changes before this request acts on it.
         let _claim = self
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
             .ok_or(Answer::Refuse(Refusal::RateLimited))?;
-        // A retry of a result the ledger holds (its answer lost): answered
-        // as it was, before any spool room is taken or a file written, so
-        // a result judged and reclaimed since is never written back, and a
-        // full spool never refuses it.
-        if self.ledger(store, |ledger| {
-            ledger.node_gw_result_acked(node_id, job_id, epoch, &result_sha256)
-        })? {
-            return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
+        // What the result comes to, before any spool room is taken or a
+        // file written: a retry of the result the ledger holds (its answer
+        // lost) is answered as it was, a fenced one refused, so neither is
+        // ever written back after a reclaim nor refused by a full spool; a
+        // conflicting one is refused once its body checks.
+        let preflight = self.ledger(store, |ledger| {
+            ledger.node_gw_result_preflight(node_id, job_id, epoch, &result_sha256)
+        })?;
+        match preflight {
+            ResultPreflight::Acked => {
+                return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
+            }
+            ResultPreflight::Fenced => return Err(Refusal::LeaseFenced.into()),
+            ResultPreflight::Conflict => {
+                results::check(meta.log_bytes, &meta.log_sha256, bundle, request.body())
+                    .map_err(|error| refused_result(job_id, error))?;
+                return Err(Refusal::LeaseFenced.into());
+            }
+            ResultPreflight::Accept => {}
         }
         // The spool's cap (4 GiB), the whole result reserved under it
         // until this request ends: past it, `503 busy`, and the node sends
@@ -865,15 +879,7 @@ impl Gateway {
             bundle,
             request.body(),
         )
-        .map_err(|error| match error {
-            results::Refused::Mismatch => BAD,
-            results::Refused::TooLarge => Refusal::TooLarge.into(),
-            results::Refused::Conflict => Refusal::LeaseFenced.into(),
-            results::Refused::Io(error) => {
-                eprintln!("spawn-node-gateway: result {job_id}: {error}");
-                Refusal::Unavailable.into()
-            }
-        })?;
+        .map_err(|error| refused_result(job_id, error))?;
         let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
         value["result_sha256"] = Value::String(result_sha256);
         let done = self.ledger(store, |ledger| {
@@ -920,6 +926,19 @@ impl Gateway {
     }
 }
 
+/// The answer to a result of `job_id` that was not stored.
+fn refused_result(job_id: &str, error: results::Refused) -> Answer {
+    match error {
+        results::Refused::Mismatch => BAD,
+        results::Refused::TooLarge => Refusal::TooLarge.into(),
+        results::Refused::Conflict => Refusal::LeaseFenced.into(),
+        results::Refused::Io(error) => {
+            eprintln!("spawn-node-gateway: result {job_id}: {error}");
+            Refusal::Unavailable.into()
+        }
+    }
+}
+
 /// A grant's exact bytes from a lease `spawn_node_gw_beat` returned: the
 /// job's kind, epoch, attempt and cost, and the grant fields of its spec
 /// (without the baseline bundle when the ledger says `needs_baseline:
@@ -942,6 +961,11 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         "agent" => JobKind::Agent,
         other => return Err(format!("{}: kind {other}", ledger.job_id)),
     };
+    let inputs = job
+        .inputs
+        .map(|value| GrantInputs::of_kind(kind, value))
+        .transpose()
+        .map_err(|error| format!("{}: job spec inputs: {error}", ledger.job_id))?;
     let mut artifact_urls = job.artifact_urls;
     if ledger.needs_baseline == Some(false)
         && let Some(urls) = artifact_urls.as_mut()
@@ -958,7 +982,7 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         attempt: ledger.attempt,
         cost: ledger.cost.filter(|cost| !cost.is_empty()),
         timeout_s: job.timeout_s,
-        inputs: job.inputs,
+        inputs,
         env: job.env,
         requires: job.requires.filter(|requires| !requires.is_empty()),
         artifact_urls,

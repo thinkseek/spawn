@@ -937,6 +937,36 @@ impl NodeAction {
     }
 }
 
+/// What a node's result comes to before the gateway stores a byte of it
+/// (`spawn_node_gw_result_preflight`, read only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultPreflight {
+    /// The node completed the job at that epoch with this very result
+    /// (judged since or not): answered as it was, nothing stored.
+    Acked,
+    /// The node holds that epoch's lease: the result is stored, then
+    /// completed.
+    Accept,
+    /// The node completed that epoch with another result: refused once its
+    /// body checks, nothing stored.
+    Conflict,
+    /// The lease is not the node's (moved, requeued, another node's, no
+    /// such job, the node not active): refused, nothing stored.
+    Fenced,
+}
+
+impl ResultPreflight {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "acked" => Some(Self::Acked),
+            "accept" => Some(Self::Accept),
+            "conflict" => Some(Self::Conflict),
+            "fenced" => Some(Self::Fenced),
+            _ => None,
+        }
+    }
+}
+
 /// Where a job judged a node's fault goes (`spawn_remote_job_fault`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1283,23 +1313,25 @@ impl PostgresStore {
         )
     }
 
-    /// Whether node `node_id` already completed `job_id` at `lease_epoch`
-    /// with the result whose metadata line hashes to `result_sha256`, judged
-    /// since or not (`spawn_node_gw_result_acked`, read only): the gateway
-    /// answers such a retry before it takes spool room or writes a file.
-    pub fn node_gw_result_acked(
+    /// What node `node_id`'s result for `job_id` at `lease_epoch`, its
+    /// metadata line hashing to `result_sha256`, comes to
+    /// (`spawn_node_gw_result_preflight`, read only): the gateway asks
+    /// before it takes spool room or writes a file.
+    pub fn node_gw_result_preflight(
         &self,
         node_id: &str,
         job_id: &str,
         lease_epoch: i64,
         result_sha256: &str,
-    ) -> Result<bool, StoreError> {
-        Ok(self
+    ) -> Result<ResultPreflight, StoreError> {
+        let answer: String = self
             .query_one(
-                "select spawn_node_gw_result_acked($1, $2, $3, $4)",
+                "select spawn_node_gw_result_preflight($1, $2, $3, $4)",
                 &[&node_id, &job_id, &lease_epoch, &result_sha256],
             )?
-            .get(0))
+            .get(0);
+        ResultPreflight::parse(&answer)
+            .ok_or_else(|| StoreError::Corrupt(format!("result preflight {answer:?}")))
     }
 
     /// `POST /node/v1/agent-events` (`spawn_node_gw_agent_events`): idempotent

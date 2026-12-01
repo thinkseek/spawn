@@ -89,7 +89,7 @@ A thin plane must not start until those are closed, or until it runs with
 | grant `env` | `AGENT_GRANT_ENV` (11 names); no `*DATABASE_URL*`, `PGPASSWORD`, `PGPASSFILE`; `NODE_OWNED_ENV` refused | `AllowedAgentGrantEnv`, `CheckGrantEnvForKind` |
 | grant `cost` | the ledger's chosen cost: `{"agent_<engine>": 1, "tmpfs_mb": N}` on L0, or `{"agent_<engine>": 1, "scratch_mb": N}` spilled to L1 (attended: `{"agent_<engine>": 1}`), ≤ 8 KiB; the gateway's `build_grant` maps `"agent"` to `JobKind::Agent` and validates it; `agent_grant` reads its own bytes back with `read_grant` | `Executor.reserve` routes by key: `tmpfs_mb` and `scratch_mb` to the tiers, the rest to the pools |
 | events | `POST /node/v1/agent-events`, `NodeAgentEventsPush` (≤ 200 entries, ≤ 256 KiB, `agent.observed` only) | `proto.AgentEventsPush` |
-| usage | an `agent.observed` entry with `event_kind: "model_usage"`, metadata exactly `{message_id, model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens}` and `observed_at_ms`; `agent_events::ledger_payload` (gateway and IPC alike) adds one `model.usage` entry keyed as its entry (≤ 256 bytes), which the ledger records under source `usage` (the entries under `observer`), so neither key space shadows the other; a malformed entry refuses the push | emitted from the transcript, key `n:<boot8>:<term>:usage:<message_id>:<hex12>` |
+| usage | an `agent.observed` entry with `event_kind: "model_usage"`, metadata exactly `{message_id, model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens}` and `observed_at_ms`; `agent_events::ledger_payload` (gateway and IPC alike) adds one `model.usage` entry keyed as its entry (≤ 256 bytes), which the ledger records under source `usage` (the entries under `observer`), so neither key space shadows the other; its `message_id` and `model` are bounded as a key is (1 to 256 bytes, no control character; the ledger keys the cost fold by `remote:<job>:<message_id>`, ≤ 328 bytes), and are redacted, as the entry is, before the usage entry is derived; a malformed entry refuses the push | emitted from the transcript, key `n:<boot8>:<term>:usage:<message_id>:<hex12>` |
 | result | `ResultMeta.agent_return: {base, head, bundle_bytes, bundle_sha256, report}` (`deny_unknown_fields`; bundle ≤ 64 MiB, 0 exactly when `head == base`, then the empty SHA-256; report ≤ 64 KiB); the body is the line, the log, the bundle; `wrapper_error: "agent_drained"` (`AGENT_DRAINED`); `AgentHandoff::of_line` reads `agent_handoff`, without `workspace_snapshot_digest` | `result.Meta.AgentReturn`, `AgentHandoff`, `WrapAgentDrained`, `WrapScratchBudgetExceeded` |
 | heartbeat | `Beat`: `scratch_budget_mb {free,total}`, `load1_milli`, `unready_reasons` (≤ 8 names `^[a-z][a-z0-9_]{0,31}$`, sorted, distinct, only on a `draining` beat), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none, budget ≤ avail ≤ total), `disks` (≤ 8 `{mount_point, fs_type, role: root\|data\|memory\|other, read_only?, total_bytes, avail_bytes, used_pct}`), `root_disk_misuse`; `scratch_budget_mb.total` ≤ 2^43 − 1 MiB (`MAX_SCRATCH_BUDGET_MB`); no `mem_available_mb`; the ledger's `spawn_node_beat_valid` checks the same | `proto.Heartbeat`, `proto/health.go` (O55 #4) |
 | IPC fixture | `testdata/spawn-ipc-v1/MANIFEST.sha256` already byte-equal (route `/ipc/v1/node/agent-events`) | same file |
@@ -154,7 +154,9 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   `working_dir`, an unknown `prompt_mode`, a `resume_native_session_id`
   missing or empty under `resume` or present outside it, an optional
   input of the wrong type, a timeout past 2^53, an env name outside
-  `AGENT_GRANT_ENV`, a `spec.requires` or `spec.artifact_urls` the
+  `AGENT_GRANT_ENV`, an input that is not one of an agent's (a gate's
+  `repo`, `candidate`, ...: a grant's inputs are read by its kind), a
+  `spec.requires` or `spec.artifact_urls` the
   gateway's `JobSpec` would not read (holds not strings; an unknown role,
   a digest not `sha256:`, a size not an integer below 2^53, a URL neither a gateway
   path as `check_target` takes it nor `https://`), a grant over 8 KiB
@@ -205,9 +207,15 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   `bad_request`) before it is answered as a conflict. A retry of the very
   result stored (its answer lost) is acknowledged by the ledger even after
   the result was judged valid or kept, which moves the epoch; the gateway
-  asks first (`spawn_node_gw_result_acked`) and answers it without spool
-  room or a write, so a full spool never refuses it and a reclaimed result
-  is never written back. An entry that
+  asks first, under the result's claim (`spawn_node_gw_result_preflight`:
+  acked, accept, conflict or fenced), and answers an acked or a fenced
+  result without spool room or a write, so a full spool never refuses it
+  and a reclaimed result is never written back (a W3 spill's old epoch is
+  fenced). The spool's root is one gateway's: `Spool::open` takes
+  `<results>/.spool.lock` (an exclusive `flock`, held for the gateway's
+  life) before it sweeps a part, so a second gateway over the same
+  directory, on any port, with or without the admin bridge, fails to
+  start and touches nothing. An entry that
   vanishes while the spool is scanned (a rename, a reclaim) counts as
   nothing rather than failing the upload.
   Past it a result is answered `503 busy` and the node sends it again.

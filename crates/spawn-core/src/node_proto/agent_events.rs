@@ -74,7 +74,7 @@ pub struct NodeAgentEventsAnswer {
     pub latest_event_id: Option<i64>,
 }
 
-fn valid_bounded_key(text: &str) -> bool {
+pub(super) fn valid_bounded_key(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_EVENT_KEY_BYTES && !text.chars().any(char::is_control)
 }
 
@@ -160,9 +160,9 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 /// The payload `spawn_node_gw_agent_events` records, the one copy the
 /// gateway and the IPC route share: `{events, usage}`. `events` are the
 /// entries, secret-redacted. `usage` holds, for every entry of event kind
-/// `model_usage`, the [`EventKind::ModelUsage`] it stands for
-/// ([`super::agent::model_usage`], at its `observed_at_ms`), keyed as its
-/// entry; the ledger records them under source `usage` (the entries under
+/// `model_usage`, the [`EventKind::ModelUsage`] its redacted entry stands
+/// for ([`super::agent::model_usage`], at its `observed_at_ms`; redacted
+/// again), keyed as its entry; the ledger records them under source `usage` (the entries under
 /// `observer`), so the two key spaces never meet, and under the job's
 /// execution, where the cost fold reads them. Refused whole: an entry
 /// [`NodeAgentEventsPush::validate`] refuses, or a malformed usage entry.
@@ -171,15 +171,16 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
-        if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
+        // Redacted first: no secret the entry carries reaches its usage.
+        let mut kind = entry.kind.clone();
+        redact_event(&mut kind);
+        if let Some(mut model_usage) = super::agent::model_usage(&kind)? {
             redact_event(&mut model_usage);
             usage.push(json!({
                 "source_event_id": entry.source_event_id,
                 "kind": model_usage,
             }));
         }
-        let mut kind = entry.kind.clone();
-        redact_event(&mut kind);
         items.push(json!({
             "source_event_id": entry.source_event_id,
             "kind": kind,
@@ -325,9 +326,69 @@ mod tests {
             ledger_payload(&[usage_entry(&over, usage.clone())]),
             Err(Error::Body("source_event_id"))
         );
-        let mut extra = usage;
+        let mut extra = usage.clone();
         extra["usd"] = json!(3);
         assert!(ledger_payload(&[usage_entry("n:t7:k-3", extra)]).is_err());
         assert!(ledger_payload(&[usage_entry("n:t7:k-4", json!({}))]).is_err());
+
+        // A message id or a model bounded as a key: 256 bytes, no control
+        // character (the ledger keys the cost fold by the message id).
+        for (field, bad) in [
+            ("message_id", noise(3000)),
+            ("model", noise(3000)),
+            ("message_id", "k".repeat(MAX_EVENT_KEY_BYTES + 1)),
+            ("message_id", "msg\u{85}01".to_string()),
+            ("model", "opus\n".to_string()),
+        ] {
+            let mut oversized = usage.clone();
+            oversized[field] = json!(bad);
+            assert_eq!(
+                ledger_payload(&[usage_entry("n:t7:k-5", oversized)]),
+                Err(Error::Body("model_usage")),
+                "{field}: {} bytes",
+                bad.len()
+            );
+        }
+        let mut widest = usage.clone();
+        widest["message_id"] = json!("m".repeat(MAX_EVENT_KEY_BYTES));
+        widest["model"] = json!("o".repeat(MAX_EVENT_KEY_BYTES));
+        assert!(ledger_payload(&[usage_entry("n:t7:k-6", widest)]).is_ok());
+
+        // A secret in a usage entry's message id or model is redacted in
+        // its entry and its usage alike.
+        let secret = "ghp_0123456789abcdefghij012345";
+        let mut leaky = usage;
+        leaky["message_id"] = json!(format!("msg {secret}"));
+        leaky["model"] = json!(format!("opus TOKEN={secret}"));
+        let payload = ledger_payload(&[usage_entry("n:t7:k-7", leaky)]).unwrap();
+        assert!(!payload.to_string().contains("ghp_012345"), "{payload}");
+        let detail = &payload["usage"][0]["kind"]["detail"];
+        for field in ["message_id", "model"] {
+            assert!(
+                detail[field].as_str().unwrap().contains(REDACTED),
+                "usage {field}: {detail}"
+            );
+            assert!(
+                payload["events"][0]["kind"]["detail"]["metadata"][field]
+                    .as_str()
+                    .unwrap()
+                    .contains(REDACTED),
+                "entry {field}"
+            );
+        }
+    }
+
+    /// `len` bytes no compressor shrinks much (a xorshift stream as hex).
+    fn noise(len: usize) -> String {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut text = String::with_capacity(len);
+        while text.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            text.push_str(&format!("{state:016x}"));
+        }
+        text.truncate(len);
+        text
     }
 }

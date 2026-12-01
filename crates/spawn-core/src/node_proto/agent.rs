@@ -230,7 +230,10 @@ struct Usage {
 /// The [`EventKind::ModelUsage`] an `agent.observed` entry of event kind
 /// [`MODEL_USAGE`] stands for, at its `observed_at_ms`; None for any other
 /// entry. A usage entry without its time, a message id or a model, or
-/// with metadata of another shape, is refused.
+/// with metadata of another shape, is refused, as is a message id or a
+/// model past [`super::agent_events::MAX_EVENT_KEY_BYTES`] or holding a
+/// control character (bounded as an entry's key: the ledger keeps the
+/// message id, prefixed with its job, in a B-tree key).
 pub fn model_usage(kind: &EventKind) -> Result<Option<EventKind>, Error> {
     let EventKind::AgentObserved {
         event_kind,
@@ -247,7 +250,9 @@ pub fn model_usage(kind: &EventKind) -> Result<Option<EventKind>, Error> {
     let usage: Usage =
         serde_json::from_value(metadata.clone()).map_err(|_| Error::Body("model_usage"))?;
     let at_ms = observed_at_ms.ok_or(Error::Body("model_usage observed_at_ms"))?;
-    if usage.message_id.is_empty() || usage.model.is_empty() {
+    if !super::agent_events::valid_bounded_key(&usage.message_id)
+        || !super::agent_events::valid_bounded_key(&usage.model)
+    {
         return Err(Error::Body("model_usage"));
     }
     Ok(Some(EventKind::ModelUsage {
@@ -400,6 +405,32 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// A grant's `inputs` are read by its `kind`, never by trying one shape
+    /// and then the other: an agent's inputs that also name a gate's
+    /// members are still an agent's (the extra members ignored, as any
+    /// unknown member), and the fixture reads back to its very bytes.
+    #[test]
+    fn an_agents_inputs_are_read_as_an_agents_whatever_else_they_name() {
+        let grant = read_grant(AGENT_GRANT.as_bytes()).expect("the fixture");
+        assert_eq!(grant.to_bytes(), AGENT_GRANT.as_bytes(), "byte for byte");
+        let gate_members = format!(
+            r#""inputs":{{"repo":"spawn","base":"{a}","candidate":"{b}","controller":"{c}","scenarios_sha256":"{d}","#,
+            a = "a".repeat(40),
+            b = "b".repeat(40),
+            c = "c".repeat(40),
+            d = "d".repeat(64)
+        );
+        let mixed = AGENT_GRANT.replace(r#""inputs":{"#, &gate_members);
+        assert_ne!(mixed, AGENT_GRANT);
+        let read = read_grant(mixed.as_bytes()).expect("an agent's grant");
+        assert!(
+            matches!(&read.inputs, Some(GrantInputs::Agent(inputs)) if inputs.engine == "claude"),
+            "{:?}",
+            read.inputs
+        );
+        assert_eq!(read, grant, "the gate's members ignored");
     }
 
     #[test]
