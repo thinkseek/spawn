@@ -30,6 +30,16 @@
 //! - a credential flag's value: `-u`/`--user user:pass` (the user stays),
 //!   `--password v`, `sshpass -p v`, and `-pv` on a `mysql`/`mariadb`
 //!   command line.
+//! - a PEM private key (OPENSSH, RSA, EC, DSA, ENCRYPTED, PKCS#8, PGP): a
+//!   whole `-----BEGIN … PRIVATE KEY-----` to `-----END …-----` block; a
+//!   marker without its pair (cut off, scrolled away, in another read) with
+//!   the key's base64 rows beside it; and, anywhere, a row only a key
+//!   explains: 60 or more base64 characters of both cases. A row may sit
+//!   behind a terminal's gutter: spaces, `│ ┃ ║ |` and `⎿` around it, and
+//!   line numbers followed by `→`, `:` or one of those.
+
+use std::borrow::Cow;
+use std::ops::Range;
 
 use serde_json::Value;
 
@@ -41,7 +51,8 @@ pub const REDACTED: &str = "[redacted]";
 /// `text` with every credential of an obvious shape replaced by
 /// [`REDACTED`]. Text without one comes back unchanged.
 pub fn redact(text: &str) -> String {
-    let text = prefixed_keys(text);
+    let text = private_keys(text);
+    let text = prefixed_keys(&text);
     let text = bearer(&text);
     let text = headers(&text);
     let text = userinfo(&text);
@@ -134,6 +145,302 @@ fn starts_with_ignoring_case(bytes: &[u8], at: usize, word: &str) -> bool {
     bytes
         .get(at..at + word.len())
         .is_some_and(|slice| slice.eq_ignore_ascii_case(word.as_bytes()))
+}
+
+/// A key's full row holds at least this many base64 characters (64 in a PEM
+/// file, 70 in an OpenSSH key); a shorter one is a key's only as its last.
+const KEY_ROW: usize = 8;
+/// A key's last row can be this short, padding included: `QQ==`.
+const KEY_LAST_ROW: usize = 2;
+/// Past other text on a lone marker's line, the key's rows beside it go only
+/// this many or more together: a word alone beside prose stays.
+const KEY_RUN: usize = 2;
+/// A row of both cases this long only a key explains, marker or not.
+const STRAY_KEY_ROW: usize = 60;
+
+/// PEM private keys, in one pass that copies `text` only from its first
+/// change. A `BEGIN` goes as one [`REDACTED`] to the first `END` after it,
+/// whatever its label. A marker without its pair goes with the key's rows
+/// beside it ([`key_row`]): full rows, and the key's last row, which may be
+/// short, touching the `END` or ending the rows after the `BEGIN`. Rows go
+/// whole, gutter and all. On the marker's own line only key tokens go
+/// ([`beside_marker`]); other text there stays, and past it the rows go only
+/// [`KEY_RUN`] or more together, in a cut of their own. Each text is redacted
+/// on its own, so the middle of a key read in three parts has no marker: a
+/// row only a key explains ([`stray_rows`]) goes wherever it is. Unlike the
+/// node's rule: on a lone marker's own line the key's tokens go and other
+/// text stays, past which the rows go only two or more together, and an
+/// OpenPGP checksum line does not stop the rows above a `PRIVATE KEY BLOCK`'s
+/// `END`.
+/// Limit: a terminal narrower than its gutter plus a key row splits rows (#359).
+fn private_keys(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut cut = |start: usize, stop: usize| {
+        out.push_str(&text[copied..start]);
+        out.push_str(REDACTED);
+        copied = stop;
+    };
+    let mut at = 0;
+    // Once a BEGIN finds no END after it, no later one looks again.
+    let mut ends_left = true;
+    while let Some((start, stop, begins)) = pem_marker(text, at, &["BEGIN ", "END "]) {
+        let end = if begins && ends_left {
+            pem_marker(text, stop, &["END "])
+        } else {
+            None
+        };
+        ends_left &= !begins || end.is_some();
+        // The marker's cut, and the rows' own cut past other text, in order.
+        let cuts = match (begins, end) {
+            (true, Some((_, end, _))) => [(start, end), (end, end)],
+            (true, None) => {
+                let (inline, rows) = rows_below(&text[stop..]);
+                [(start, stop + inline), (stop + rows.start, stop + rows.end)]
+            }
+            (false, _) => {
+                let block = text[..stop].ends_with(" BLOCK-----");
+                let (inline, rows) = rows_above(&text[at..start], block);
+                [(at + rows.start, at + rows.end), (start - inline, stop)]
+            }
+        };
+        for (from, to) in cuts.into_iter().filter(|(from, to)| from < to) {
+            stray_rows(text, at, from, &mut cut);
+            cut(from, to);
+            at = to;
+        }
+    }
+    stray_rows(text, at, text.len(), &mut cut);
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// The first PEM private-key marker from `from` whose word is one of `words`
+/// (`BEGIN `, `END `): where it starts and stops, and whether it begins a key.
+/// Its label is upper-case letters, digits and spaces ending in `PRIVATE KEY`
+/// or `PRIVATE KEY BLOCK`.
+fn pem_marker(text: &str, from: usize, words: &[&str]) -> Option<(usize, usize, bool)> {
+    let mut at = from;
+    while let Some(found) = text[at..].find("-----") {
+        let start = at + found;
+        at = start + 1;
+        let after = &text[start + 5..];
+        let Some(word) = words.iter().copied().find(|word| after.starts_with(word)) else {
+            continue;
+        };
+        let label = &after[word.len()..];
+        let length = label
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
+            .unwrap_or(label.len());
+        let name = &label[..length];
+        if name
+            .strip_suffix(" BLOCK")
+            .unwrap_or(name)
+            .ends_with("PRIVATE KEY")
+            && label[length..].starts_with("-----")
+        {
+            return Some((
+                start,
+                text.len() - label.len() + length + 5,
+                word == "BEGIN ",
+            ));
+        }
+    }
+    None
+}
+
+/// What a `BEGIN` without an `END` takes after its dashes: the key tokens on
+/// its line ([`beside_marker`]), then, unless the key ends there, the rows
+/// below, each with the newline before it: full rows and a last row that may
+/// be short. Past gutter alone the rows join the marker's cut, the rest of the
+/// line too; past other text, which stays, they go only [`KEY_RUN`] or more
+/// together, in their own cut (the range).
+fn rows_below(below: &str) -> (usize, Range<usize>) {
+    let mut rows = below.split('\n');
+    let line = rows.next().unwrap_or_default();
+    let (inline, beyond) = beside_marker(line, false);
+    if matches!(beyond, Beyond::End) {
+        return (inline, 0..0);
+    }
+    let (mut taken, mut count) = (0, 0);
+    for row in rows {
+        let length = key_row(row).map_or(0, str::len);
+        if length >= KEY_LAST_ROW {
+            taken += 1 + row.len();
+            count += 1;
+        }
+        if length < KEY_ROW {
+            break;
+        }
+    }
+    match beyond {
+        Beyond::Gutter if taken > 0 => (line.len() + taken, 0..0),
+        Beyond::Text if count >= KEY_RUN => (inline, line.len() + 1..line.len() + taken),
+        _ => (inline, 0..0),
+    }
+}
+
+/// What an `END` without its `BEGIN` takes before its dashes, in `above` (the
+/// text since the last cut): the key tokens on its line ([`beside_marker`]),
+/// then the full rows above, each with the newline after it. The row touching
+/// the `END` may be the key's short last row, and directly above a `PRIVATE
+/// KEY BLOCK`'s `END` (`block`) an OpenPGP checksum line may sit between them:
+/// `=` and a CRC-24's four base64 digits ([`base64_digit`]; three bytes need
+/// no padding), nothing else but gutter. Past gutter alone the rows join the
+/// marker's cut, the line's gutter too; past other text, which stays, they go
+/// only [`KEY_RUN`] or more together (the checksum line is no row), in their
+/// own cut (the range).
+fn rows_above(above: &str, block: bool) -> (usize, Range<usize>) {
+    let (rows, line) = above.rsplit_once('\n').unwrap_or(("", above));
+    let (inline, beyond) = beside_marker(line, true);
+    let mut rows = rows.rsplit('\n').peekable();
+    let checksum = |row: &&str| {
+        block
+            && unnumbered(row.trim_end_matches(gutter))
+                .strip_prefix('=')
+                .is_some_and(|crc| crc.len() == 4 && crc.bytes().all(base64_digit))
+    };
+    let mut taken = rows.next_if(checksum).map_or(0, |row| row.len() + 1);
+    let mut count = 0;
+    for (index, row) in rows.enumerate() {
+        let length = key_row(row).map_or(0, str::len);
+        if length < KEY_ROW && (index > 0 || inline > 0 || length < KEY_LAST_ROW) {
+            break;
+        }
+        taken += row.len() + 1;
+        count += 1;
+    }
+    let first = above.len() - line.len() - taken;
+    match beyond {
+        Beyond::Gutter if taken > 0 => (line.len() + taken, 0..0),
+        Beyond::Text if count >= KEY_RUN => (inline, first..first + taken - 1),
+        _ => (inline, 0..0),
+    }
+}
+
+/// What a lone marker's own line holds past the key tokens beside it.
+enum Beyond {
+    /// Gutter alone: the key's rows go on past the line, in the marker's cut.
+    Gutter,
+    /// Other text, which stays: the rows past the line go only [`KEY_RUN`] or
+    /// more together, in a cut of their own.
+    Text,
+    /// The key's short last token: the key ends on the line.
+    End,
+}
+
+/// What a lone marker takes of its own line, counted from the marker, and
+/// what the line holds past that ([`Beyond`]). Its tokens, split at spaces,
+/// tabs and CRs (`paste` leaves a CRLF file's CRs between them), go from the
+/// marker out while they are full rows ([`KEY_ROW`], padding included), and
+/// so does the key's short last row next to one: touching the `END`, or after
+/// the `BEGIN`'s full tokens. A token is bare base64 ([`bare_base64`]): with a
+/// gutter or line number of its own, as in `42:Permissions`, it is other
+/// text. The first other token stays, with the rest of the line. So a short
+/// token alone beside a marker stays: prose shares that line more often than
+/// a key's last row does.
+fn beside_marker(line: &str, before_end: bool) -> (usize, Beyond) {
+    let line = if before_end { unnumbered(line) } else { line };
+    let pieces: Vec<&str> = if before_end {
+        line.rsplit([' ', '\t', '\r']).collect()
+    } else {
+        line.split([' ', '\t', '\r']).collect()
+    };
+    // Each token's length as a key row, and how far from the marker it ends.
+    let mut tokens = Vec::new();
+    let mut edge = 0;
+    for piece in pieces {
+        edge += piece.len();
+        if !piece.is_empty() {
+            tokens.push((bare_base64(piece).map_or(0, str::len), edge));
+        }
+        edge += 1;
+    }
+    let length = |index: usize| tokens.get(index).map_or(0, |token| token.0);
+    let mut taken = usize::from(before_end && length(0) >= KEY_LAST_ROW && length(1) >= KEY_ROW);
+    while length(taken) >= KEY_ROW {
+        taken += 1;
+    }
+    let last = !before_end && taken > 0 && length(taken) >= KEY_LAST_ROW;
+    taken += usize::from(last);
+    let far = taken.checked_sub(1).map_or(0, |index| tokens[index].1);
+    let rest = if before_end {
+        &line[..line.len() - far]
+    } else {
+        &line[far..]
+    };
+    let beyond = if last {
+        Beyond::End
+    } else if rest.trim_matches(gutter).is_empty() {
+        Beyond::Gutter
+    } else {
+        Beyond::Text
+    };
+    (far, beyond)
+}
+
+/// Hands `cut` each row of `text[from..to]` that only a key explains: one
+/// base64 token of [`STRAY_KEY_ROW`] characters or more, with both cases. No
+/// hex digest has both, and a base64 SHA-256 is 44 characters.
+fn stray_rows(text: &str, from: usize, to: usize, cut: &mut impl FnMut(usize, usize)) {
+    let mut start = from;
+    for row in text[from..to].split('\n') {
+        let stray = row.len() >= STRAY_KEY_ROW
+            && key_row(row).is_some_and(|token| {
+                token.len() >= STRAY_KEY_ROW
+                    && token.bytes().any(|byte| byte.is_ascii_uppercase())
+                    && token.bytes().any(|byte| byte.is_ascii_lowercase())
+            });
+        if stray {
+            cut(start, start + row.len());
+        }
+        start += row.len() + 1;
+    }
+}
+
+/// The base64 a row holds once its gutter is off ([`bare_base64`]), or `None`.
+/// The gutter is what a terminal draws around a file's rows, a closed set so
+/// other text behind it stays: spaces, a bar (`│`, `┃`, `║`, `|`) or `⎿` on
+/// either side, and a line number followed by `→`, `:` or one of those
+/// (`cat -n`, `less -N`, `bat`, `grep -n`, a file-read tool).
+fn key_row(row: &str) -> Option<&str> {
+    bare_base64(unnumbered(row.trim_end_matches(gutter)))
+}
+
+/// `token` if it is base64 and nothing else: base64 digits ([`base64_digit`]),
+/// then at most two `=` (PEM pads the end only).
+fn bare_base64(token: &str) -> Option<&str> {
+    let data = token.trim_end_matches('=');
+    let base64 = data.bytes().all(base64_digit);
+    (base64 && !data.is_empty() && token.len() - data.len() <= 2).then_some(token)
+}
+
+/// A base64 digit: `A-Za-z0-9+/`. The padding `=` is none.
+fn base64_digit(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"+/".contains(&byte)
+}
+
+/// `row` without the gutter at its start, line numbers and all.
+fn unnumbered(row: &str) -> &str {
+    let mut token = row.trim_start_matches(gutter);
+    while let Some(rest) = token
+        .strip_prefix(|c: char| c.is_ascii_digit())
+        .map(|rest| rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .and_then(|rest| rest.strip_prefix(|c: char| c == '\u{2192}' || c == ':' || gutter(c)))
+    {
+        token = rest.trim_start_matches(gutter);
+    }
+    token
+}
+
+/// A gutter character: white space but VT and U+0085 (as in the node's rule),
+/// a bar or `⎿`.
+fn gutter(c: char) -> bool {
+    (c.is_whitespace() && !matches!(c, '\u{b}' | '\u{85}'))
+        || "\u{2502}\u{2503}\u{2551}|\u{23bf}".contains(c)
 }
 
 /// API keys by prefix, each with the least number of token bytes after the
@@ -554,8 +861,11 @@ fn assignments(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{REDACTED, redact, redact_event};
+    use std::borrow::Cow;
+
+    use super::{REDACTED, private_keys, redact, redact_event};
     use crate::event::EventKind;
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn api_keys_go_by_their_prefix() {
@@ -977,5 +1287,536 @@ mod tests {
         assert!(!qwire.contains("supersecret_token_999"));
         assert!(!qwire.contains("topsecret"));
         assert!(qwire.contains(REDACTED));
+    }
+
+    // Each key type, with a real key's size in bytes and row width (64 in a
+    // PEM file, 70 in an OpenSSH key).
+    const KEYS: [(&str, usize, usize); 7] = [
+        ("OPENSSH PRIVATE KEY", 401, 70),
+        ("RSA PRIVATE KEY", 1192, 64),
+        ("EC PRIVATE KEY", 121, 64),
+        ("DSA PRIVATE KEY", 444, 64),
+        ("ENCRYPTED PRIVATE KEY", 1298, 64),
+        ("PRIVATE KEY", 138, 64),
+        ("PGP PRIVATE KEY BLOCK", 400, 64),
+    ];
+
+    /// A gutter a terminal draws around screen line `row`, numbered `n`;
+    /// `first` marks a view's first line.
+    type Gutter = fn(bool, usize, &str) -> String;
+
+    /// The gutters of spawn-node#27, each named, and one numbered twice.
+    const GUTTERS: [(&str, Gutter); 21] = [
+        ("spaces", |_, _, row| format!("    {row}")),
+        ("nbsp", |_, _, row| format!("\u{a0}\u{a0}{row}")),
+        ("crlf", |_, _, row| format!("{row}\r")),
+        ("box-gutter", |_, _, row| format!("│ {row}")),
+        ("box-closed", |_, _, row| format!("│ {row:<40} │")),
+        ("heavy-box", |_, _, row| format!("┃ {row} ┃")),
+        ("double-box", |_, _, row| format!("║ {row} ║")),
+        ("ascii-box", |_, _, row| format!("| {row} |")),
+        ("line-number", |_, n, row| format!("{n:6}→{row}")),
+        ("cat-n-tab", |_, n, row| format!("{n:6}\t{row}")),
+        ("cat-n-screen", |_, n, row| format!("{n:6}  {row}")),
+        ("bat", |_, n, row| format!("{n:4} │ {row}")),
+        ("grep-n", |_, n, row| format!("{n}:{row}")),
+        // `cat -n`'s tab after a number ending at column 7 is one space.
+        ("cat-n-wide-number", |_, n, row| {
+            format!("{} {row}", 1_000_000 + n)
+        }),
+        ("cat-n-in-bar", |_, n, row| format!("|{n:6} {row} |")),
+        ("less-N", |_, n, row| format!("{n:7} {row}")),
+        ("number-bar", |_, n, row| format!("{n:4}│{row}")),
+        ("hook-on-first-line", |first, _, row| {
+            format!("{}{row}", if first { "  ⎿  " } else { "     " })
+        }),
+        ("hook-and-number", |first, n, row| {
+            format!("{}{n:6}→{row}", if first { "  ⎿  " } else { "     " })
+        }),
+        ("box-and-number", |_, n, row| format!("│ {n:4}→{row:<40} │")),
+        // A file-read tool's view of a `cat -n` dump.
+        ("numbered-twice", |_, n, row| format!("{n:6}→{n:6}\t{row}")),
+    ];
+
+    fn markers(label: &str) -> (String, String) {
+        (
+            format!("-----BEGIN {label}-----"),
+            format!("-----END {label}-----"),
+        )
+    }
+
+    /// `lines` as a screen shows them behind `gutter`, numbered from `n`.
+    fn screen(gutter: Gutter, n: usize, lines: &[&str]) -> Vec<String> {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| gutter(i == 0, n + i, line))
+            .collect()
+    }
+
+    /// A fake key's base64 rows, no real key: `bytes` bytes' worth of base64
+    /// characters drawn from SHA-256 of a counter, in rows of `width`, the
+    /// last one short and padded as an encoder leaves it.
+    fn fake_rows(bytes: usize, width: usize) -> Vec<String> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let padding = (3 - bytes % 3) % 3;
+        let mut body: String = (0_u32..)
+            .flat_map(|counter| Sha256::digest(counter.to_le_bytes()).to_vec())
+            .take(bytes.div_ceil(3) * 4 - padding)
+            .map(|byte| char::from(ALPHABET[usize::from(byte % 64)]))
+            .collect();
+        body.push_str(&"=".repeat(padding));
+        body.as_bytes()
+            .chunks(width)
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect()
+    }
+
+    /// The texts a store keeps of `lines` read in parts, each redacted on
+    /// its own: BEGIN alone, END alone (BEGIN scrolled off), two reads cut at
+    /// each line and their join redacted again (as a node's log is), and
+    /// three reads around each middle line.
+    fn stored_reads(gutter: Gutter, lines: &[&str]) -> Vec<String> {
+        let last = lines.len() - 1;
+        let shown = screen(gutter, 98, lines);
+        let mut stored = vec![
+            redact(&shown[..last].join("\n")),
+            redact(&screen(gutter, 99, &lines[1..]).join("\n")),
+        ];
+        for cut in 1..lines.len() {
+            let head = redact(&shown[..cut].join("\n"));
+            let tail = redact(&shown[cut..].join("\n"));
+            stored.push(redact(&format!("{head}\n{tail}")));
+            stored.extend([head, tail]);
+        }
+        stored.extend(shown[1..last].iter().map(|line| redact(line)));
+        stored
+    }
+
+    #[test]
+    fn a_whole_pem_private_key_goes_whatever_its_type_or_gutter() {
+        for (label, bytes, width) in KEYS {
+            let (begin, end) = markers(label);
+            let rows = fake_rows(bytes, width);
+            let mut lines = vec!["$ cat key", begin.as_str()];
+            lines.extend(rows.iter().map(String::as_str));
+            lines.extend([&end[..], "$ ls"]);
+            for (name, gutter) in GUTTERS {
+                let shown = screen(gutter, 98, &lines).join("\n");
+                let start = shown.find(&begin).expect("a BEGIN line");
+                let stop = shown.find(&end).expect("an END line") + end.len();
+                let whole = format!("{}{REDACTED}{}", &shown[..start], &shown[stop..]);
+                assert_eq!(redact(&shown), whole, "{label} behind {name}");
+            }
+        }
+        // A legacy encrypted key's headers and the blank line after them.
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let headers =
+            "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF";
+        let rows = fake_rows(97, 64).join("\n");
+        let shown = format!("$ cat key\n{begin}\n{headers}\n\n{rows}\n{end}\n$ ls");
+        assert_eq!(redact(&shown), format!("$ cat key\n{REDACTED}\n$ ls"));
+        // A certificate before the key, as a server's bundle holds them: its
+        // markers are no key's and stay.
+        let certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        let bundle = format!("{certificate}\n{begin}\n{rows}\n{end}");
+        assert_eq!(redact(&bundle), format!("{certificate}\n{REDACTED}"));
+        // A BEGIN reaches to the first END after it, another BEGIN between.
+        let two = format!("{begin}\n{rows}\n$ cat b.pem\n{begin}\n{rows}\n{end}\n$ ls");
+        assert_eq!(redact(&two), format!("{REDACTED}\n$ ls"));
+        // Any label ending in PRIVATE KEY: a TPM's key file.
+        let tpm =
+            format!("-----BEGIN TSS2 PRIVATE KEY-----\n{rows}\n-----END TSS2 PRIVATE KEY-----");
+        assert_eq!(redact(&tpm), REDACTED);
+        // A key in an environment variable, as `env` prints it, goes whole
+        // before the assignment rule takes its value up to the first space.
+        let env = format!("SSH_KEY={begin}\n{rows}\n{end}");
+        assert_eq!(redact(&env), format!("SSH_KEY={REDACTED}"));
+    }
+
+    #[test]
+    fn a_key_read_in_parts_leaves_no_row_in_any_read() {
+        for (label, bytes, width) in KEYS {
+            let (begin, end) = markers(label);
+            let rows = fake_rows(bytes, width);
+            let mut lines = vec![&begin[..]];
+            lines.extend(rows.iter().map(String::as_str));
+            lines.push(&end);
+            for (name, gutter) in GUTTERS {
+                // The key's last row is short: a middle read holding it
+                // alone has no marker and no full row, so it is left out.
+                let mut stored = stored_reads(gutter, &lines);
+                stored.remove(stored.len() - 1);
+                for text in stored {
+                    for row in &rows {
+                        assert!(
+                            !text.contains(row.as_str()),
+                            "{label} behind {name}: {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_one_case_go_with_the_marker_beside_them() {
+        // One case on purpose: with no marker a row needs both cases, so only
+        // the rule for rows beside a marker can take these.
+        let body = [
+            "AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0001",
+            "AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0002",
+            "AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0003",
+            "AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0004",
+        ];
+        for (label, _, _) in KEYS {
+            let (begin, end) = markers(label);
+            let mut lines = vec![&begin[..]];
+            lines.extend(body);
+            lines.push(&end);
+            for (name, gutter) in GUTTERS {
+                // A middle read without a marker keeps rows of one case.
+                let middles = lines.len() - 2;
+                let mut stored = stored_reads(gutter, &lines);
+                stored.truncate(stored.len() - middles);
+                for text in stored {
+                    assert!(!text.contains("FAKE"), "{label} behind {name}: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn beside_a_marker_a_key_row_has_eight_characters_and_its_last_row_two() {
+        let r = REDACTED;
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let (_, pgp) = markers("PGP PRIVATE KEY BLOCK");
+        // Two 12-character rows and the short last row.
+        let rows = "MIIBOg+BAA/B\nAKj34GkxFhD9\nQQ==";
+        for (text, stored) in [
+            (format!("{begin}\n{rows}\nDone"), format!("{r}\nDone")),
+            (format!("Done\n{rows}\n{end}"), format!("Done\n{r}")),
+            // A 1-character row, and three `=`, are not base64 rows.
+            (format!("11axQb4\nQ\n{end}"), format!("11axQb4\nQ\n{r}")),
+            (
+                format!("{begin}\nAAAA====\nDone"),
+                format!("{r}\nAAAA====\nDone"),
+            ),
+            // Inner rows need 8 characters: 8 is taken, 7 stops the scan.
+            (
+                format!("{begin}\nAKj34Gkx\nMIIBOg+B\nQQ==\nDone"),
+                format!("{r}\nDone"),
+            ),
+            (
+                format!("Done\nAKj34Gkx\nMIIBOg+B\nQQ==\n{end}"),
+                format!("Done\n{r}"),
+            ),
+            (
+                format!("Done\nAKj34Gk\nMIIBOg+B\nQQ==\n{end}"),
+                format!("Done\nAKj34Gk\n{r}"),
+            ),
+            // Digits are base64: a last row of digits goes too.
+            (format!("Done\nAKj34Gkx\n12==\n{end}"), format!("Done\n{r}")),
+            // A number, one space and a short word beside a lone marker has
+            // the shape of a `less -N` key's short last row, so it goes; with
+            // no marker it stays (below).
+            (format!("      7 passed\n{end}"), r.to_string()),
+            (
+                format!("{begin}\n      7 passed\nDone"),
+                format!("{r}\nDone"),
+            ),
+            // On a marker's own line a token of 8 with its padding is full.
+            (format!("AKj34G== {end}"), r.to_string()),
+            (format!("{begin} AKj34G=="), r.to_string()),
+            // OpenPGP's checksum line, `=` and four base64 digits (`+`, `/`
+            // and digits too), sits between the key's rows and its END, and
+            // is no row of a run past other text; `=` and three or five is no
+            // checksum, nor `=` and a space, nor a line above an RSA key's END.
+            (
+                format!("Done\nAKj34Gkx\nQQ==\n=HCeX\n{pgp}"),
+                format!("Done\n{r}"),
+            ),
+            (format!("Done\nQQ==\n=2026\n{pgp}"), format!("Done\n{r}")),
+            (format!("Done\nQQ==\n=HC+/\n{pgp}"), format!("Done\n{r}")),
+            (
+                format!("Deployment\n=HCeX\nA PGP key ends with {pgp} here."),
+                format!("Deployment\n=HCeX\nA PGP key ends with {r} here."),
+            ),
+            (format!("Done\n=abc\n{pgp}"), format!("Done\n=abc\n{r}")),
+            (format!("Done\n=HCeXY\n{pgp}"), format!("Done\n=HCeXY\n{r}")),
+            (format!("Done\n= 2026\n{pgp}"), format!("Done\n= 2026\n{r}")),
+            (format!("Done\n=2026\n{end}"), format!("Done\n=2026\n{r}")),
+        ] {
+            assert_eq!(redact(&text), stored);
+        }
+        // Go's `pem.EncodeToMemory` of 97 bytes: rows of 64, 64 and 4, here
+        // behind a file-read tool's line numbers.
+        let rows = ["U1NT".repeat(16), "QUFB".repeat(16), "QQ==".to_string()];
+        let lines = [&begin, &rows[0], &rows[1], &rows[2], &end];
+        let lines: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{:6}→{line}", i + 1))
+            .collect();
+        for text in [lines[..4].join("\n"), lines[1..].join("\n")] {
+            let stored = redact(&text);
+            assert!(
+                rows.iter().all(|row| !stored.contains(row.as_str())),
+                "{stored:?}"
+            );
+        }
+        // The same rows on a lone marker's own line, as `paste -s` joins all or
+        // some of them: the short last row goes next to a full one, the rows
+        // go on past the line, and the text beyond the key stays.
+        let [full, next, last] = &rows;
+        for (text, stored) in [
+            (
+                format!("Done\n{full} {next} {last} {end}"),
+                format!("Done\n{r}"),
+            ),
+            (
+                format!("Done\n{full}\n{next}\t{last} {end}"),
+                format!("Done\n{r}"),
+            ),
+            (
+                format!("{begin} {full} {next} {last}\nDone"),
+                format!("{r}\nDone"),
+            ),
+            (
+                format!("{begin} {full}\n{next}\n{last}\nDone"),
+                format!("{r}\nDone"),
+            ),
+            // Two spaces between tokens; a 1-character token is no key's.
+            (format!("Done\n{full}  {last} {end}"), format!("Done\n{r}")),
+            (format!("{full} x {end}"), format!("{full} x {r}")),
+        ] {
+            assert_eq!(redact(&text), stored);
+        }
+    }
+
+    #[test]
+    fn text_that_is_no_key_stays_beside_a_lone_marker() {
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        for line in [
+            // `=` is base64 padding only at the end.
+            "│ BuildMode=Debug │",
+            "│ ===== │",
+            // Go and Rust listings: cat -n raw and on screen, grep -n, a
+            // file-read tool and bat.
+            "     3\tfunc isKey(line string) bool {",
+            "     4          return strings.HasPrefix(line, header)",
+            "12:func isKey(line string) bool {",
+            "    40→fn redact(text: &str) -> String {",
+            "  41 │     let text = private_keys(text);",
+            // Tables, prose, a URL, a tool summary and status lines.
+            "│ file        │ purpose      │",
+            "| name | value |",
+            "    12→ hello world, this is prose",
+            "    12 hello world, this is prose",
+            "https://example.com/keys/id_ed25519.pub",
+            "  ⎿  Read 40 lines",
+            "      7 passed, 0 failed",
+            "• Explored",
+        ] {
+            assert_eq!(
+                redact(&format!("{begin}\n{line}")),
+                format!("{REDACTED}\n{line}")
+            );
+            assert_eq!(
+                redact(&format!("{line}\n{end}")),
+                format!("{line}\n{REDACTED}")
+            );
+        }
+        // A label with lower-case letters is no marker, as in the node's rule.
+        let text = "-----BEGIN My PRIVATE KEY-----\nAKj34Gkx\n-----END My PRIVATE KEY-----";
+        assert_eq!(redact(text), text);
+        // Prose on a lone marker's own line stays, a short word beside the
+        // marker too, and so does all beyond it.
+        for (line, stored) in [
+            (
+                format!("An RSA key ends with {end} here."),
+                format!("An RSA key ends with {REDACTED} here."),
+            ),
+            (format!("{begin} and more"), format!("{REDACTED} and more")),
+            (format!("{begin} (PKCS#1)"), format!("{REDACTED} (PKCS#1)")),
+        ] {
+            assert_eq!(redact(&line), stored);
+            assert_eq!(
+                redact(&format!("Done\n{line}\nDone")),
+                format!("Done\n{stored}\nDone")
+            );
+        }
+        // A box's border after a lone BEGIN stays when no key row follows.
+        assert_eq!(
+            redact(&format!("│ 1:{begin} │")),
+            format!("│ 1:{REDACTED} │")
+        );
+    }
+
+    #[test]
+    fn with_no_marker_only_a_long_base64_row_of_both_cases_goes() {
+        let sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        for (row, goes) in [
+            ("1f9e0c2b7a4d5e6f8091a2b3c4d5e6f708192a3b".to_string(), false), // a git SHA
+            (sha256.to_string(), false),
+            (sha256.to_uppercase(), false),
+            ("n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=".to_string(), false), // base64 SHA-256
+            (format!("{}Ab1", "Ab+/".repeat(14)), false), // 59 characters
+            ("12 apples".to_string(), false),
+            ("      7 passed".to_string(), false),
+            (format!("commit {sha256} fixes it"), false),
+            ("let x = handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows();".to_string(), false),
+            ("Ab+/".repeat(15), true), // 60 characters
+            (format!("{}Ab==", "Ab+/".repeat(14)), true), // 60, padding included
+            // A base64 SHA-512 is 88 characters of both cases, and so is a
+            // long camelCase name alone on its row: both go.
+            ("7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==".to_string(), true),
+            ("handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows".to_string(), true),
+            (format!("│ {} │", "Rk9V".repeat(16)), true),
+        ] {
+            // The row first, in the middle, and last with no newline after it.
+            for text in [format!("{row}\nafter"), format!("before\n{row}\nafter"), format!("before\n{row}")] {
+                let stored = if goes { text.replacen(&row, REDACTED, 1) } else { text.clone() };
+                assert_eq!(redact(&text), stored);
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_without_a_key_comes_back_borrowed() {
+        // Read in place: no copy of a log without a key row, however long.
+        let text = format!(
+            "{}{}{}",
+            "\n".repeat(4096),
+            "ok\n".repeat(4096),
+            "a lower-case row long enough to pass the length check, and more\n".repeat(64)
+        );
+        assert!(matches!(private_keys(&text), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_key_on_screen_is_stored_as_one_redaction_in_place() {
+        let (begin, end) = markers("OPENSSH PRIVATE KEY");
+        let rows = fake_rows(401, 70);
+        let shown = format!(
+            "$ cat ~/.ssh/id_ed25519\n{begin}\n{}\n{end}\n$ ",
+            rows.join("\n")
+        );
+        assert_eq!(
+            redact(&shown),
+            format!("$ cat ~/.ssh/id_ed25519\n{REDACTED}\n$ ")
+        );
+        // A file-read tool's view of it, read in two parts.
+        let mut lines = vec![begin];
+        lines.extend(rows);
+        lines.push(end);
+        let lines: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{:6}→{line}", i + 1))
+            .collect();
+        assert_eq!(redact(&lines[..4].join("\n")), format!("     1→{REDACTED}"));
+        assert_eq!(
+            redact(&format!("{}\n    11→", lines[4..].join("\n"))),
+            format!("{REDACTED}\n    11→")
+        );
+    }
+
+    #[test]
+    fn rows_beside_a_lone_marker_go_whatever_else_its_line_holds() {
+        let r = REDACTED;
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        // A 121-byte key's rows: 64, 64 and a 36-character last row.
+        let rows = fake_rows(121, 64);
+        let (full, next, last) = (&rows[0], &rows[1], &rows[2]);
+        assert_eq!(last.len(), 36);
+        // A diff's added key, a quoted marker, a word before it and a comment
+        // after a BEGIN: that text stays, and the rows go in their own cut.
+        for (text, stored) in [
+            (
+                format!("+{full}\n+{next}\n+{last}\n+{end}"),
+                format!("{r}\n+{r}"),
+            ),
+            (
+                format!("{full}\n{next}\n{last}\n'{end}'"),
+                format!("{r}\n'{r}'"),
+            ),
+            (
+                format!("{full}\n{next}\n{last}\nfoo {end}"),
+                format!("{r}\nfoo {r}"),
+            ),
+            (
+                format!("{begin} # mine\n{full}\n{next}\n{last}\nnext line"),
+                format!("{r} # mine\n{r}\nnext line"),
+            ),
+            (
+                format!("{begin} # mine\n{full}\nQQ==\nnext line"),
+                format!("{r} # mine\n{r}\nnext line"),
+            ),
+            // A key file with CRLF line ends, its rows joined by `paste`: a CR
+            // splits the tokens like a space, before an END and after a BEGIN.
+            (
+                format!("out:\r\n{full}\r {last}\r {end}\r\n"),
+                format!("out:\r\n{r}\r\n"),
+            ),
+            (
+                format!("{begin}\r {full}\r {next}\r\nnext line\r\n"),
+                format!("{r}\r\nnext line\r\n"),
+            ),
+        ] {
+            assert_eq!(redact(&text), stored);
+        }
+    }
+
+    #[test]
+    fn rows_only_a_key_explains_go_before_between_and_after_marker_cuts() {
+        let r = REDACTED;
+        let (begin, end) = markers("RSA PRIVATE KEY");
+        let rows = fake_rows(97, 64);
+        let row = &rows[0];
+        let block = format!("{begin}\n{}\n{end}", rows.join("\n"));
+        for (text, stored) in [
+            (
+                format!("{row}\n$ cat key\n{block}\n$ ls\n{row}"),
+                format!("{r}\n$ cat key\n{r}\n$ ls\n{r}"),
+            ),
+            (
+                format!("{row}\n$ ls\n{row}\n$ ls\n{block}"),
+                format!("{r}\n$ ls\n{r}\n$ ls\n{r}"),
+            ),
+            // A row goes whole: its CR too, as gutter.
+            (format!("$ a\r\n{row}\r\n$ b"), format!("$ a\r\n{r}\n$ b")),
+            // Key rows `echo $KEY` printed on a BEGIN's line go with it, here
+            // at the text's end.
+            (
+                format!("$ echo $KEY\n{begin} {}", rows[..2].join(" ")),
+                format!("$ echo $KEY\n{r}"),
+            ),
+            // A BEGIN goes to the first END after it, whatever its label, as
+            // in the node's rule.
+            (
+                format!(
+                    "{begin}\n{}\n-----END EC PRIVATE KEY-----\n$ ls",
+                    rows.join("\n")
+                ),
+                format!("{r}\n$ ls"),
+            ),
+            // A lone END keeps no later BEGIN from its own END.
+            (format!("{end}\n$ ls\n{block}"), format!("{r}\n$ ls\n{r}")),
+        ] {
+            assert_eq!(redact(&text), stored);
+        }
+    }
+
+    #[test]
+    fn pr357_review_padded_output_is_not_a_checksum() {
+        for value in ["=QUI=", "=QQ=="] {
+            let text = format!(
+                "Deployment\nOK\n{value}\nA PGP key ends with -----END PGP PRIVATE KEY BLOCK----- here."
+            );
+            let expected = format!("Deployment\nOK\n{value}\nA PGP key ends with [redacted] here.");
+            assert_eq!(crate::redact::redact(&text), expected);
+        }
     }
 }
