@@ -49,7 +49,7 @@ use spawn_host::d6_workspace::D6Workspace;
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{
     CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, LocalWorkspaceStore,
-    RefLedger,
+    RefLedger, SnapshotRecord,
 };
 use spawn_postgres::{PostgresStore, RefKind};
 
@@ -404,6 +404,10 @@ impl RefLedger for BorrowedPgRefLedger<'_> {
         pg_record_snapshot(self.0, id, git_oid, tree, parents, project, created_at_ms)
     }
 
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        pg_record_snapshots(self.0, rows)
+    }
+
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
         self.0
             .get_snapshot(&id.to_string())
@@ -654,6 +658,31 @@ fn pg_recorded_snapshots(
         .collect()
 }
 
+/// [`RefLedger::record_snapshots`] over PostgreSQL: one statement per 1,000
+/// rows, so an import's whole history costs a few round trips, not one per
+/// commit.
+fn pg_record_snapshots(
+    pg: &PostgresStore,
+    rows: &[SnapshotRecord],
+) -> Result<Vec<Digest>, D6StoreError> {
+    let rows: Vec<spawn_postgres::SnapshotRecordRow> = rows
+        .iter()
+        .map(|row| spawn_postgres::SnapshotRecordRow {
+            id: row.id.to_string(),
+            git_oid: row.git_oid.to_hex(),
+            tree: row.tree.to_string(),
+            parents: row.parents.iter().map(Digest::to_string).collect(),
+            project: row.project.clone(),
+            created_at_ms: row.created_at_ms,
+        })
+        .collect();
+    pg.record_snapshots(&rows)
+        .map_err(|error| D6StoreError::Ledger(error.to_string()))?
+        .iter()
+        .map(|id| Digest::parse(id).map_err(D6StoreError::from))
+        .collect()
+}
+
 fn pg_record_snapshot(
     pg: &PostgresStore,
     id: &Digest,
@@ -768,6 +797,10 @@ impl RefLedger for PostgresRefLedger {
         )
     }
 
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        pg_record_snapshots(&self.store, rows)
+    }
+
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
         self.store
             .get_snapshot(&id.to_string())
@@ -856,6 +889,10 @@ impl RefLedger for LazyPgRefLedger {
         self.with_store(|pg| {
             pg_record_snapshot(pg, id, git_oid, tree, parents, project, created_at_ms)
         })
+    }
+
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        self.with_store(|pg| pg_record_snapshots(pg, rows))
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
@@ -5105,6 +5142,242 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `count` distinct snapshot rows, each parented by the one before so the
+    /// batched write's `jsonb` -> `text[]` conversion is exercised.
+    fn batch_snapshot_rows(count: usize, tag: &str) -> Vec<spawn_host::SnapshotRecord> {
+        let mut rows: Vec<spawn_host::SnapshotRecord> = Vec::with_capacity(count);
+        for index in 0..count {
+            let id = spawn_cas::sha256_of(format!("{tag}-snapshot-{index}").as_bytes());
+            let git_oid_hex: String = id.to_string().chars().skip(7).take(40).collect();
+            let parents = rows
+                .last()
+                .map(|previous| vec![previous.id.clone()])
+                .unwrap_or_default();
+            rows.push(spawn_host::SnapshotRecord {
+                id,
+                git_oid: spawn_cas::GitOid::parse_hex(&git_oid_hex).expect("git oid"),
+                tree: spawn_cas::sha256_of(format!("{tag}-tree-{index}").as_bytes()),
+                parents,
+                project: format!("{tag}-project"),
+                created_at_ms: 1_000_000 + i64::try_from(index).expect("index"),
+            });
+        }
+        rows
+    }
+
+    /// The batched write over PostgreSQL: 2,500 rows cross three 1,000-row
+    /// chunks, the ids come back in input order, recording again returns the
+    /// same ids, and conflicting content is refused with the single call's
+    /// `23505`.
+    #[test]
+    fn pg_batched_snapshot_recording_keeps_order_is_idempotent_and_refuses_conflicts() {
+        use spawn_host::RefLedger;
+
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_batched_records");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect"),
+        );
+        let ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
+        let rows = batch_snapshot_rows(2_500, "batch");
+        let expected: Vec<spawn_cas::Digest> = rows.iter().map(|row| row.id.clone()).collect();
+
+        let ids = ledger.record_snapshots(&rows).expect("record 2,500 rows");
+        assert_eq!(ids, expected, "ids come back in input order");
+
+        let again = ledger.record_snapshots(&rows).expect("re-record");
+        assert_eq!(again, expected, "re-recording returns the same ids");
+
+        let recorded = ledger
+            .recorded_snapshots(&rows.iter().map(|row| row.git_oid).collect::<Vec<_>>())
+            .expect("read back");
+        assert_eq!(recorded.len(), rows.len(), "every row is recorded");
+        for row in &rows {
+            assert_eq!(
+                recorded[&row.git_oid].parents, row.parents,
+                "the parents survive the jsonb round trip"
+            );
+        }
+
+        let conflict = spawn_host::SnapshotRecord {
+            id: spawn_cas::sha256_of(b"batch-conflict"),
+            git_oid: rows[10].git_oid,
+            tree: spawn_cas::sha256_of(b"batch-conflict-tree"),
+            parents: Vec::new(),
+            project: "batch-project".to_string(),
+            created_at_ms: 1_000_010,
+        };
+        let single = ledger
+            .record_snapshot(
+                &conflict.id,
+                &conflict.git_oid,
+                &conflict.tree,
+                &conflict.parents,
+                &conflict.project,
+                conflict.created_at_ms,
+            )
+            .expect_err("the single call refuses conflicting content");
+        assert!(
+            single.to_string().contains("23505"),
+            "the single call refuses with 23505: {single}"
+        );
+        let batched = ledger
+            .record_snapshots(&[conflict])
+            .expect_err("the batched call refuses conflicting content");
+        assert!(
+            batched.to_string().contains("23505"),
+            "the batched call refuses with 23505: {batched}"
+        );
+    }
+
+    /// The lazy and borrowed adapters forward the batched write too, so an
+    /// import through either records a whole history in one call.
+    #[test]
+    fn pg_lazy_and_borrowed_ledgers_forward_the_batched_write() {
+        use spawn_host::RefLedger;
+
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_batched_forward");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect"),
+        );
+        let lazy_ledger = super::LazyPgRefLedger {
+            store: std::sync::Mutex::new(Some(std::sync::Arc::clone(&store))),
+            cas: None,
+        };
+        let borrowed_ledger = super::BorrowedPgRefLedger::new(&store);
+        for (tag, ledger) in [
+            ("lazy", &lazy_ledger as &dyn RefLedger),
+            ("borrowed", &borrowed_ledger as &dyn RefLedger),
+        ] {
+            let rows = batch_snapshot_rows(5, tag);
+            let expected: Vec<spawn_cas::Digest> = rows.iter().map(|row| row.id.clone()).collect();
+            assert_eq!(
+                ledger.record_snapshots(&rows).expect("batched write"),
+                expected,
+                "{tag} records the rows in input order"
+            );
+        }
+    }
+
+    /// A batch whose row is answered under another id (its Git commit
+    /// recorded already, as by a concurrent writer) while a later row names
+    /// that row as its parent is refused whole: the child would record a
+    /// parent digest that is no row. The unrelated rows before it, a whole
+    /// 1,000-row chunk run earlier in the same transaction, are rolled back
+    /// with it.
+    #[test]
+    fn pg_batched_snapshot_recording_refuses_a_child_of_a_remapped_row_and_records_nothing() {
+        use spawn_host::RefLedger;
+
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_batched_remap");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect"),
+        );
+        let ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
+        let oid_of = |digest: &spawn_cas::Digest| {
+            let hex: String = digest.to_string().chars().skip(7).take(40).collect();
+            spawn_cas::GitOid::parse_hex(&hex).expect("git oid")
+        };
+
+        let canonical_id = spawn_cas::sha256_of(b"remap-canonical");
+        let ancestor_oid = oid_of(&canonical_id);
+        let tree = spawn_cas::sha256_of(b"remap-tree");
+        let canonical = ledger
+            .record_snapshot(
+                &canonical_id,
+                &ancestor_oid,
+                &tree,
+                &[],
+                "remap-project",
+                1_000_000,
+            )
+            .expect("the writer's row");
+        assert_eq!(canonical, canonical_id);
+
+        let mut rows = batch_snapshot_rows(1_000, "remap-x");
+        let rebuilt = spawn_host::SnapshotRecord {
+            id: spawn_cas::sha256_of(b"remap-rebuilt"),
+            git_oid: ancestor_oid,
+            tree,
+            parents: Vec::new(),
+            project: "remap-project".to_string(),
+            created_at_ms: 1_000_001,
+        };
+        let child_id = spawn_cas::sha256_of(b"remap-child");
+        let child = spawn_host::SnapshotRecord {
+            id: child_id.clone(),
+            git_oid: oid_of(&child_id),
+            tree: spawn_cas::sha256_of(b"remap-child-tree"),
+            parents: vec![rebuilt.id.clone()],
+            project: "remap-project".to_string(),
+            created_at_ms: 1_000_002,
+        };
+        rows.push(rebuilt.clone());
+        rows.push(child.clone());
+
+        let error = ledger
+            .record_snapshots(&rows)
+            .expect_err("the child of a remapped row is refused");
+        assert!(
+            matches!(error, spawn_host::D6StoreError::Ledger(_)),
+            "a ledger refusal, which an import retries on a fresh lookup: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&rebuilt.id.to_string()), "{message}");
+        assert!(message.contains(&canonical_id.to_string()), "{message}");
+
+        for (what, oid) in [
+            ("the first unrelated row", rows[0].git_oid),
+            ("the last unrelated row", rows[999].git_oid),
+            ("the child", child.git_oid),
+        ] {
+            assert_eq!(
+                ledger.get_snapshot_by_oid(&oid).expect("read back"),
+                None,
+                "{what} is rolled back"
+            );
+        }
+        assert_eq!(
+            ledger
+                .get_snapshot(&rebuilt.id)
+                .expect("read back")
+                .map(|row| row.id),
+            None,
+            "the rebuilt digest is no row"
+        );
+        assert_eq!(
+            ledger
+                .get_snapshot_by_oid(&ancestor_oid)
+                .expect("read back")
+                .map(|row| row.id),
+            Some(canonical_id),
+            "the writer's row stands"
+        );
     }
 
     #[test]

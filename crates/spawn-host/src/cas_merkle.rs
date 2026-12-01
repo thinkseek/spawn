@@ -246,6 +246,25 @@ pub struct LedgerSnapshot {
     pub created_at_ms: i64,
 }
 
+/// One snapshot row for [`RefLedger::record_snapshots`]: the fields
+/// [`RefLedger::record_snapshot`] takes, grouped so a whole import can be
+/// recorded in one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// Canonical `sha256:<64 hex>` snapshot digest.
+    pub id: Digest,
+    /// Deterministic 40-hex projected Git commit OID.
+    pub git_oid: GitOid,
+    /// Canonical `spawn-tree-v1` root digest.
+    pub tree: Digest,
+    /// Parent snapshot digests in Git first-parent order.
+    pub parents: Vec<Digest>,
+    /// The project whose import records the row.
+    pub project: String,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// Recorded ref row in [`RefLedger`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerRef {
@@ -283,6 +302,66 @@ pub trait RefLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError>;
+
+    /// Idempotently record `rows`, returning the canonical id of each row in
+    /// the input order.
+    ///
+    /// An id may differ from the row's when a concurrent writer already
+    /// recorded the same Git commit under another digest, exactly as
+    /// [`RefLedger::record_snapshot`] answers; callers check each returned id
+    /// against the row they asked for. A ledger with a batched write overrides
+    /// this, so recording a whole import never costs a round trip per commit.
+    ///
+    /// A row whose parent is another row of `rows` answered under another
+    /// id is refused ([`remapped_parent_error`]): it would record a parent
+    /// digest that is no row. A batched override refuses the whole batch,
+    /// recording nothing; this default records the rows before it.
+    ///
+    /// This default records one row at a time, so it learns a parent's
+    /// canonical id only once that parent is recorded: a parent within
+    /// `rows` must come before its children (an import's history order).
+    /// A row naming itself or a later row of `rows` as its parent is
+    /// refused (`InvalidInput`) before any row is recorded.
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        let in_batch: HashSet<&Digest> = rows.iter().map(|row| &row.id).collect();
+        let mut seen: HashSet<&Digest> = HashSet::with_capacity(rows.len());
+        for row in rows {
+            if let Some(parent) = row.parents.iter().find(|&parent| {
+                *parent == row.id || (in_batch.contains(parent) && !seen.contains(parent))
+            }) {
+                return Err(D6StoreError::InvalidInput(format!(
+                    "snapshot {} (git_oid {}) names parent {parent}, which is itself or a later \
+                     row of the batch: record parents before their children",
+                    row.id, row.git_oid
+                )));
+            }
+            seen.insert(&row.id);
+        }
+        let mut remapped: HashMap<&Digest, Digest> = HashMap::new();
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Some((parent, canonical)) = row
+                .parents
+                .iter()
+                .find_map(|parent| remapped.get(parent).map(|canonical| (parent, canonical)))
+            {
+                return Err(remapped_parent_error(row, parent, canonical));
+            }
+            let id = self.record_snapshot(
+                &row.id,
+                &row.git_oid,
+                &row.tree,
+                &row.parents,
+                &row.project,
+                row.created_at_ms,
+            )?;
+            if id != row.id {
+                remapped.insert(&row.id, id.clone());
+            }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
 
     /// Look up snapshot metadata by its canonical `sha256:` digest.
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError>;
@@ -350,12 +429,101 @@ pub trait RefLedger {
     }
 }
 
+/// The refusal of `row`, which names as its parent `parent`, a row of the
+/// same batch the ledger answered as `canonical` (the commit recorded
+/// already under another digest: a native `spawn-commit-v2`, or a
+/// concurrent writer's row). Recording `row` would record a parent digest
+/// that is no row; its writer rebuilds it on `canonical`.
+fn remapped_parent_error(
+    row: &SnapshotRecord,
+    parent: &Digest,
+    canonical: &Digest,
+) -> D6StoreError {
+    D6StoreError::Ledger(format!(
+        "snapshot {} (git_oid {}) names parent {parent}, which the ledger records as {canonical}",
+        row.id, row.git_oid
+    ))
+}
+
+/// Refuse a batch in which a row names as its parent another row of the
+/// batch that `ids` answered under another id ([`remapped_parent_error`]).
+fn refuse_remapped_parents(rows: &[SnapshotRecord], ids: &[Digest]) -> Result<(), D6StoreError> {
+    let remapped: HashMap<&Digest, &Digest> = rows
+        .iter()
+        .zip(ids)
+        .filter(|(row, id)| row.id != **id)
+        .map(|(row, id)| (&row.id, id))
+        .collect();
+    if remapped.is_empty() {
+        return Ok(());
+    }
+    for row in rows {
+        if let Some((parent, canonical)) = row
+            .parents
+            .iter()
+            .find_map(|parent| remapped.get(parent).map(|canonical| (parent, *canonical)))
+        {
+            return Err(remapped_parent_error(row, parent, canonical));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct InMemoryState {
     snapshots: HashMap<Digest, LedgerSnapshot>,
     by_oid: HashMap<GitOid, Digest>,
     refs: BTreeMap<(String, String), LedgerRef>,
     next_seq: u64,
+}
+
+impl InMemoryState {
+    /// The row recorded under `id`, here or in `staged` (the rows a batch
+    /// recorded before this one).
+    fn snapshot<'a>(&'a self, staged: &'a Self, id: &Digest) -> Option<&'a LedgerSnapshot> {
+        staged.snapshots.get(id).or_else(|| self.snapshots.get(id))
+    }
+
+    /// The id recording `row` answers, as `spawn_snapshot_record` does,
+    /// with `staged` counted as recorded: `Some` for content recorded
+    /// already (under `row.id`, or under another id for the same Git
+    /// commit), `None` for a new row, and an error for conflicting content.
+    fn recorded_id(
+        &self,
+        staged: &Self,
+        row: &SnapshotRecord,
+    ) -> Result<Option<Digest>, D6StoreError> {
+        if let Some(existing) = self.snapshot(staged, &row.id) {
+            // `project` and `created_at_ms` are first-writer-wins metadata
+            // (mirrors SQL): a snapshot is its content.
+            if existing.git_oid == row.git_oid
+                && existing.tree == row.tree
+                && existing.parents == row.parents
+            {
+                return Ok(Some(existing.id.clone()));
+            }
+            return Err(D6StoreError::Ledger(format!(
+                "snapshot {} already recorded with different metadata",
+                row.id
+            )));
+        }
+        let Some(other) = staged
+            .by_oid
+            .get(&row.git_oid)
+            .or_else(|| self.by_oid.get(&row.git_oid))
+        else {
+            return Ok(None);
+        };
+        match self.snapshot(staged, other) {
+            Some(existing) if existing.tree == row.tree && existing.parents == row.parents => {
+                Ok(Some(existing.id.clone()))
+            }
+            _ => Err(D6StoreError::Ledger(format!(
+                "git_oid {} already mapped to snapshot {other}",
+                row.git_oid
+            ))),
+        }
+    }
 }
 
 /// Pure in-memory [`RefLedger`] mirroring SQL CAS/idempotency/main-protection semantics
@@ -382,7 +550,25 @@ impl RefLedger for InMemoryRefLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError> {
-        if project.trim().is_empty() {
+        let row = SnapshotRecord {
+            id: id.clone(),
+            git_oid: *git_oid,
+            tree: tree.clone(),
+            parents: parents.to_vec(),
+            project: project.to_string(),
+            created_at_ms,
+        };
+        self.record_snapshots(std::slice::from_ref(&row))?
+            .pop()
+            .ok_or_else(|| D6StoreError::Ledger(format!("no id recorded for snapshot {id}")))
+    }
+
+    /// All of `rows` or none, as PostgreSQL's one transaction: each row is
+    /// checked against the recorded rows and the ones staged before it, and
+    /// the staged rows are recorded only when no row names as its parent a
+    /// row answered under another id ([`refuse_remapped_parents`]).
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        if rows.iter().any(|row| row.project.trim().is_empty()) {
             return Err(D6StoreError::Ledger(
                 "project must be non-empty".to_string(),
             ));
@@ -391,39 +577,32 @@ impl RefLedger for InMemoryRefLedger {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.snapshots.get(id) {
-            // `project` and `created_at_ms` are first-writer-wins metadata
-            // (mirrors SQL): a snapshot is its content.
-            if existing.git_oid == *git_oid && existing.tree == *tree && existing.parents == parents
-            {
-                return Ok(existing.id.clone());
-            }
-            return Err(D6StoreError::Ledger(format!(
-                "snapshot {id} already recorded with different metadata"
-            )));
+        let mut staged = InMemoryState::default();
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = if let Some(id) = guard.recorded_id(&staged, row)? {
+                id
+            } else {
+                staged.by_oid.insert(row.git_oid, row.id.clone());
+                staged.snapshots.insert(
+                    row.id.clone(),
+                    LedgerSnapshot {
+                        id: row.id.clone(),
+                        git_oid: row.git_oid,
+                        tree: row.tree.clone(),
+                        parents: row.parents.clone(),
+                        project: row.project.clone(),
+                        created_at_ms: row.created_at_ms,
+                    },
+                );
+                row.id.clone()
+            };
+            ids.push(id);
         }
-        if let Some(other) = guard.by_oid.get(git_oid) {
-            if let Some(existing) = guard.snapshots.get(other)
-                && existing.tree == *tree
-                && existing.parents == parents
-            {
-                return Ok(existing.id.clone());
-            }
-            return Err(D6StoreError::Ledger(format!(
-                "git_oid {git_oid} already mapped to snapshot {other}"
-            )));
-        }
-        let row = LedgerSnapshot {
-            id: id.clone(),
-            git_oid: *git_oid,
-            tree: tree.clone(),
-            parents: parents.to_vec(),
-            project: project.to_string(),
-            created_at_ms,
-        };
-        guard.by_oid.insert(*git_oid, id.clone());
-        guard.snapshots.insert(id.clone(), row);
-        Ok(id.clone())
+        refuse_remapped_parents(rows, &ids)?;
+        guard.by_oid.extend(staged.by_oid);
+        guard.snapshots.extend(staged.snapshots);
+        Ok(ids)
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
@@ -2707,6 +2886,159 @@ mod tests {
     use super::*;
     use crate::scratch::Scratch;
 
+    /// [`InMemoryRefLedger`] behind the trait's default
+    /// [`RefLedger::record_snapshots`]: only the required methods forward.
+    struct DefaultBatchLedger(InMemoryRefLedger);
+
+    impl RefLedger for DefaultBatchLedger {
+        fn record_snapshot(
+            &self,
+            id: &Digest,
+            git_oid: &GitOid,
+            tree: &Digest,
+            parents: &[Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<Digest, D6StoreError> {
+            self.0
+                .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+
+        fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.0.get_snapshot(id)
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.0.get_snapshot_by_oid(git_oid)
+        }
+
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: D6RefKind,
+            expected: Option<&Digest>,
+            new_snapshot: &Digest,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.0
+                .cas_ref(project, name, kind, expected, new_snapshot, reason)
+        }
+
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&Digest>,
+            new_snapshot: &Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.0
+                .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+
+        fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            self.0.list_refs(project)
+        }
+    }
+
+    /// A snapshot row named `tag`, with its own Git OID, a fixed tree and
+    /// `parents`.
+    fn batch_row(tag: &str, parents: Vec<Digest>) -> SnapshotRecord {
+        let id = sha256_of(tag.as_bytes());
+        let hex: String = id.to_string().chars().skip(7).take(40).collect();
+        SnapshotRecord {
+            id,
+            git_oid: GitOid::parse_hex(&hex).expect("git oid"),
+            tree: sha256_of(b"default-batch-tree"),
+            parents,
+            project: "default-batch".to_string(),
+            created_at_ms: 1_000,
+        }
+    }
+
+    /// The default batch records one row at a time, so it can see a
+    /// parent's canonical id only once that parent is recorded: a child
+    /// listed before its parent, and a row naming itself (even under the id
+    /// of a valid row before it), are refused before any row is recorded,
+    /// the valid row leading the batch included.
+    #[test]
+    fn default_record_snapshots_refuses_a_child_before_its_parent_and_records_nothing() {
+        let ledger = DefaultBatchLedger(InMemoryRefLedger::new());
+        let lead = batch_row("default-batch-lead", Vec::new());
+        let parent = batch_row("default-batch-parent", Vec::new());
+        let child = batch_row("default-batch-child", vec![parent.id.clone()]);
+        let looped = batch_row("default-batch-self", vec![sha256_of(b"default-batch-self")]);
+        let lead_looped = batch_row("default-batch-lead", vec![lead.id.clone()]);
+        assert_eq!(lead_looped.id, lead.id, "the same id as the leading row");
+
+        for (what, batch) in [
+            (
+                "a child before its parent",
+                vec![lead.clone(), child.clone(), parent.clone()],
+            ),
+            ("a row naming itself", vec![lead.clone(), looped.clone()]),
+            (
+                "a repeated id naming itself",
+                vec![lead.clone(), lead_looped],
+            ),
+        ] {
+            let error = ledger.record_snapshots(&batch).expect_err(what);
+            assert!(
+                matches!(error, D6StoreError::InvalidInput(_)),
+                "{what}: {error:?}"
+            );
+            for row in [&lead, &parent, &child, &looped] {
+                assert_eq!(
+                    ledger.get_snapshot(&row.id).expect("ledger"),
+                    None,
+                    "{what}: nothing is recorded"
+                );
+            }
+        }
+    }
+
+    /// Parent first, the default batch learns that the parent's Git commit
+    /// is recorded under another id and refuses the child, which would
+    /// name a parent digest that is no row.
+    #[test]
+    fn default_record_snapshots_refuses_a_child_of_a_remapped_parent() {
+        let ledger = DefaultBatchLedger(InMemoryRefLedger::new());
+        let canonical = batch_row("default-batch-canonical", Vec::new());
+        ledger
+            .record_snapshot(
+                &canonical.id,
+                &canonical.git_oid,
+                &canonical.tree,
+                &canonical.parents,
+                &canonical.project,
+                canonical.created_at_ms,
+            )
+            .expect("the canonical row");
+        let rebuilt = SnapshotRecord {
+            id: sha256_of(b"default-batch-rebuilt"),
+            ..canonical.clone()
+        };
+        let child = batch_row("default-batch-remapped-child", vec![rebuilt.id.clone()]);
+
+        let error = ledger
+            .record_snapshots(&[rebuilt.clone(), child.clone()])
+            .expect_err("the child of a remapped parent is refused");
+        assert!(matches!(error, D6StoreError::Ledger(_)), "{error:?}");
+        assert_eq!(ledger.get_snapshot(&child.id).expect("ledger"), None);
+        assert_eq!(ledger.get_snapshot(&rebuilt.id).expect("ledger"), None);
+        assert_eq!(
+            ledger
+                .get_snapshot_by_oid(&canonical.git_oid)
+                .expect("ledger")
+                .map(|row| row.id),
+            Some(canonical.id),
+        );
+    }
     #[test]
     fn refs_journal_lock_serializes_threads_and_rejects_symlink_lock_file() {
         let scratch = Scratch::new("cas-merkle-jlock");

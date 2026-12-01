@@ -2,6 +2,7 @@
 //! atomic ref CAS (`spawn_refs`), append-only ref history (`spawn_ref_log`),
 //! and cluster identity for `spawn-cas` GC fencing.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -170,6 +171,41 @@ pub struct DbIdentity {
 
 const SNAPSHOT_COLUMNS: &str = "id, git_oid, tree, parents, project, state, created_at_ms";
 
+/// Rows per statement in [`PostgresStore::record_snapshots`]: one round trip
+/// carries a thousand rows, and an import of any size costs one per thousand.
+const SNAPSHOT_RECORD_CHUNK: usize = 1_000;
+
+/// One chunk of [`PostgresStore::record_snapshots`]: `$1` is the chunk's rows
+/// as a `jsonb` array, answered one canonical id per row in input order.
+const RECORD_SNAPSHOTS_SQL: &str = "select spawn_snapshot_record(
+            item.value ->> 'id',
+            item.value ->> 'git_oid',
+            item.value ->> 'tree',
+            coalesce((select array_agg(parent)
+                        from jsonb_array_elements_text(item.value -> 'parents') as parent),
+                     '{}'::text[]),
+            item.value ->> 'project',
+            (item.value ->> 'created_at_ms')::bigint)
+   from jsonb_array_elements($1::jsonb) with ordinality as item(value, ord)
+  order by item.ord";
+
+/// One row of [`PostgresStore::record_snapshots`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRecordRow {
+    /// Canonical `sha256:<64 hex>` snapshot digest.
+    pub id: String,
+    /// Deterministic 40-hex projected Git commit OID.
+    pub git_oid: String,
+    /// Canonical `spawn-tree-v1` root digest.
+    pub tree: String,
+    /// Parent snapshot digests in Git first-parent order.
+    pub parents: Vec<String>,
+    /// The project whose import records the row.
+    pub project: String,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
 fn snapshot_row(row: &Row) -> Result<SnapshotRow, StoreError> {
     Ok(SnapshotRow {
         id: row.get(0),
@@ -265,6 +301,76 @@ impl PostgresStore {
         .iter()
         .map(snapshot_row)
         .collect()
+    }
+
+    /// Idempotently record `rows`, up to [`SNAPSHOT_RECORD_CHUNK`] per
+    /// statement (`spawn_snapshot_record`, owner only), all in one
+    /// transaction, returning each row's canonical id in the input order.
+    ///
+    /// Exactly the single [`PostgresStore::record_snapshot`] semantics, with
+    /// the same `23505` refusal for a row whose content conflicts: one
+    /// statement records a whole chunk, so an import never pays a round trip
+    /// per commit. All of `rows` or none: a row answered under another id
+    /// (its Git commit recorded already, by a native `spawn-commit-v2` or a
+    /// concurrent writer) that another row of `rows` names as its parent
+    /// refuses the batch (`Rejected`) and rolls every chunk back, since that
+    /// child would record a parent digest that is no row.
+    pub fn record_snapshots(&self, rows: &[SnapshotRecordRow]) -> Result<Vec<String>, StoreError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payloads = rows
+            .chunks(SNAPSHOT_RECORD_CHUNK)
+            .map(|chunk| {
+                serde_json::to_value(chunk)
+                    .map_err(|error| StoreError::Rejected(format!("snapshot rows: {error}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let parents: HashSet<&str> = rows
+            .iter()
+            .flat_map(|row| row.parents.iter().map(String::as_str))
+            .collect();
+        // A refusal is the inner `Err`: returning it drops the transaction
+        // uncommitted, which rolls back every chunk run so far. A stale
+        // statement is the outer one: the transaction is dropped the same
+        // way, and `with_statement` prepares again and runs the whole batch
+        // once more.
+        self.with_statement(
+            &mut self.lock(),
+            RECORD_SNAPSHOTS_SQL,
+            |client, statement| {
+                let mut transaction = client.transaction()?;
+                let mut ids = Vec::with_capacity(rows.len());
+                for (chunk, payload) in rows.chunks(SNAPSHOT_RECORD_CHUNK).zip(&payloads) {
+                    let answered = transaction.query(statement, &[payload])?;
+                    if answered.len() != chunk.len() {
+                        return Ok(Err(format!(
+                            "snapshot rows: {} ids answered for {} rows",
+                            answered.len(),
+                            chunk.len()
+                        )));
+                    }
+                    for (row, answer) in chunk.iter().zip(&answered) {
+                        let id: String = answer.get(0);
+                        if id != row.id && parents.contains(row.id.as_str()) {
+                            let child = rows
+                                .iter()
+                                .find(|child| child.parents.contains(&row.id))
+                                .map_or("", |child| child.id.as_str());
+                            return Ok(Err(format!(
+                                "snapshot {child} names parent {}, which is recorded as {id} \
+                                 (git_oid {}); no row of the batch is recorded",
+                                row.id, row.git_oid
+                            )));
+                        }
+                        ids.push(id);
+                    }
+                }
+                transaction.commit()?;
+                Ok(Ok(ids))
+            },
+        )?
+        .map_err(StoreError::Rejected)
     }
 
     /// Atomically compare-and-swap a non-main ref (`branch`, `wip`, `tag`) and

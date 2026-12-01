@@ -28,8 +28,8 @@ use spawn_core::port::{Branch, WorkspaceStore};
 use spawn_host::cas_merkle::PublishCommitV2Request;
 use spawn_host::{
     BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, GitBorderAdapter,
-    InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, TrackedSetPolicy,
-    format_commit_body, test_git_command,
+    InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, SnapshotRecord,
+    TrackedSetPolicy, format_commit_body, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{PostgresStore, RefKind};
@@ -1203,13 +1203,17 @@ fn chain_repo(scratch: &Scratch, n: usize) -> PathBuf {
 }
 
 /// [`InMemoryRefLedger`] counting how the import asks it: batched lookups
-/// ([`RefLedger::recorded_snapshots`]) and per-commit ones
-/// ([`RefLedger::get_snapshot_by_oid`]).
+/// ([`RefLedger::recorded_snapshots`]), per-commit ones
+/// ([`RefLedger::get_snapshot_by_oid`]), batched writes
+/// ([`RefLedger::record_snapshots`]) and per-commit ones
+/// ([`RefLedger::record_snapshot`]).
 #[derive(Default)]
 struct CountingLedger {
     inner: InMemoryRefLedger,
     batched: AtomicUsize,
     by_oid: AtomicUsize,
+    batched_records: AtomicUsize,
+    single_records: AtomicUsize,
 }
 
 impl RefLedger for CountingLedger {
@@ -1222,8 +1226,14 @@ impl RefLedger for CountingLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError> {
+        self.single_records.fetch_add(1, Ordering::Relaxed);
         self.inner
             .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        self.batched_records.fetch_add(1, Ordering::Relaxed);
+        self.inner.record_snapshots(rows)
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
@@ -1392,6 +1402,137 @@ fn an_import_through_an_arc_ledger_asks_it_once_for_the_whole_history() {
         0,
         "never one lookup per commit"
     );
+}
+
+/// The first import records every commit it built in one batched ledger
+/// call, never one per commit: the write side of #355's 2026-12-01 redeploy
+/// (7,798 commits at ~180 ms of round trip each) must not repeat on a fresh
+/// root. A second import records nothing at all.
+#[test]
+fn a_first_import_records_its_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record");
+    let bare = chain_repo(&scratch, 4);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "one batched record call for the whole history"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record", &bare, "second import")
+        .expect("second import");
+    assert_eq!(second.snapshots_imported, 0);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "a second import records nothing"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "a second import records nothing"
+    );
+}
+
+/// The same batched record call reaches the ledger through the `Arc` the
+/// live workspace holds: its `RefLedger` wrapper forwards
+/// [`RefLedger::record_snapshots`], so the PostgreSQL override runs.
+#[test]
+fn an_import_through_an_arc_ledger_records_its_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record_arc");
+    let bare = chain_repo(&scratch, 4);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = Arc::new(CountingLedger::default());
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record-arc", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "one batched record call, through the Arc"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record-arc", &bare, "second import")
+        .expect("second import");
+    assert_eq!(second.snapshots_imported, 0);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "a second import records nothing"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "a second import records nothing"
+    );
+}
+
+/// A fresh root sharing the ledger rebuilds every recorded commit whose
+/// envelope it lacks (`reuse_recorded` declines them) and records the
+/// rebuilt rows in one batched call, as a first import does: the rows are
+/// the ledger's own (v1 snapshots of the same commits), so each id the
+/// batch answers is the one built, and every ref names the same snapshot
+/// as on the first root.
+#[test]
+fn a_fresh_root_reimport_records_its_rebuilt_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record_fresh");
+    let bare = chain_repo(&scratch, 4);
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+
+    let first_cas = CasMerkleStore::open(scratch.join("cas-1")).expect("open first cas");
+    let first = adapter
+        .import_bare_repo(&first_cas, &ledger, "batched-fresh", &bare, "first root")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(ledger.batched_records.load(Ordering::Relaxed), 1);
+
+    let fresh = CasMerkleStore::open(scratch.join("cas-2")).expect("open fresh cas");
+    let second = adapter
+        .import_bare_repo(&fresh, &ledger, "batched-fresh", &bare, "fresh root")
+        .expect("the fresh root rebuilds and records the ledger's rows");
+    assert_eq!(
+        second.snapshots_imported, 4,
+        "every row lacks its envelope on the fresh root"
+    );
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        2,
+        "the rebuilt commits are recorded in one batched call"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+    for (a, b) in first.refs.iter().zip(&second.refs) {
+        assert_eq!(a.git_ref, b.git_ref);
+        assert_eq!(a.snapshot, b.snapshot, "{}", a.git_ref);
+        assert!(fresh.cas().has(&b.snapshot), "{}", b.git_ref);
+    }
+    assert_eq!(first.refs.len(), second.refs.len());
 }
 
 /// Two D6 projects that import the same history share its rows, because a
@@ -1870,16 +2011,181 @@ fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
 /// root lacks has a later checkpoint on top, no ref has it as its tip. The
 /// refusal names a ref that reaches it (`refs/heads/spawn/w1`), never the
 /// first ref listed (`refs/heads/main`, which does not reach it).
+///
+/// The fresh root rebuilds every commit (`reuse_recorded` declines rows
+/// whose envelope it lacks), and the import records in one batch: the
+/// refusal comes before that batch, so the tip, whose parent is the
+/// ancestor's missing row, never reaches the ledger as a Git OID mapped
+/// elsewhere, and nothing of the refused import is recorded.
 #[test]
-#[allow(clippy::too_many_lines)] // the v1 import, two native checkpoints, a fresh root
 fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
     let scratch = Scratch::new("v2_missing_ancestor");
-    let source_repo = chain_repo(&scratch, 1);
+    let ledger = CountingLedger::default();
+    let fixture = native_checkpoints(&scratch, &ledger, "v2-ancestor");
+    let adapter = GitBorderAdapter::new();
+    let fresh = CasMerkleStore::open(scratch.join("cas-fresh")).expect("fresh cas");
+    let batched_before = ledger.batched_records.load(Ordering::Relaxed);
+    let single_before = ledger.single_records.load(Ordering::Relaxed);
+    let error = adapter
+        .import_bare_repo(
+            &fresh,
+            &ledger,
+            "v2-ancestor",
+            &fixture.mirror,
+            "fresh root",
+        )
+        .expect_err("the missing envelope is refused");
+    let D6StoreError::MissingSnapshotObject {
+        reference,
+        git_oid,
+        snapshot,
+        ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        git_oid,
+        &fixture.ancestor.git_oid.to_hex(),
+        "the first checkpoint missing is the ancestor: {error}"
+    );
+    assert_eq!(snapshot, &fixture.ancestor.id.to_string(), "{error}");
+    assert_eq!(reference, "refs/heads/spawn/w1", "{error}");
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        batched_before,
+        "the refused import records no batch"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        single_before,
+        "nor any single row"
+    );
+}
+
+/// [`InMemoryRefLedger`] on which a concurrent writer records `row` right
+/// after the import's first lookup ([`RefLedger::recorded_snapshots`]),
+/// before the import records anything; counting the lookups and the
+/// batched writes.
+struct RacingLedger {
+    inner: InMemoryRefLedger,
+    row: std::sync::Mutex<Option<LedgerSnapshot>>,
+    lookups: AtomicUsize,
+    batches: AtomicUsize,
+}
+
+impl RacingLedger {
+    fn new(row: LedgerSnapshot) -> Self {
+        Self {
+            inner: InMemoryRefLedger::new(),
+            row: std::sync::Mutex::new(Some(row)),
+            lookups: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl RefLedger for RacingLedger {
+    fn record_snapshot(
+        &self,
+        id: &Digest,
+        git_oid: &GitOid,
+        tree: &Digest,
+        parents: &[Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<Digest, D6StoreError> {
+        self.inner
+            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        self.inner.record_snapshots(rows)
+    }
+
+    fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        self.inner.get_snapshot(id)
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &GitOid,
+    ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+        self.inner.get_snapshot_by_oid(git_oid)
+    }
+
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let found = self.inner.recorded_snapshots(git_oids)?;
+        let row = self.row.lock().expect("racing row").take();
+        if let Some(row) = row {
+            self.inner.record_snapshot(
+                &row.id,
+                &row.git_oid,
+                &row.tree,
+                &row.parents,
+                &row.project,
+                row.created_at_ms,
+            )?;
+        }
+        Ok(found)
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: D6RefKind,
+        expected: Option<&Digest>,
+        new_snapshot: &Digest,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        self.inner
+            .cas_ref(project, name, kind, expected, new_snapshot, reason)
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&Digest>,
+        new_snapshot: &Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, D6StoreError> {
+        self.inner
+            .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+    }
+
+    fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+        self.inner.list_refs(project)
+    }
+}
+
+/// A root holding a v1 `main` and two native checkpoints on top of it (the
+/// ancestor and the tip of `spawn/w1`), exported to `mirror`.
+struct NativeCheckpoints {
+    cas: CasMerkleStore,
+    mirror: PathBuf,
+    main_oid: GitOid,
+    ancestor: LedgerSnapshot,
+    tip_oid: GitOid,
+}
+
+fn native_checkpoints(
+    scratch: &Scratch,
+    ledger: &dyn RefLedger,
+    project: &str,
+) -> NativeCheckpoints {
+    let source_repo = chain_repo(scratch, 1);
     let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
-    let ledger = InMemoryRefLedger::new();
     let adapter = GitBorderAdapter::new();
     let imported = adapter
-        .import_bare_repo(&cas, &ledger, "v2-ancestor", &source_repo, "import v1")
+        .import_bare_repo(&cas, ledger, project, &source_repo, "import v1")
         .expect("import v1");
     let main = imported
         .refs
@@ -1901,9 +2207,9 @@ fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
     };
     let publish = |tree: &Digest, parent: &Digest, expected: Option<&Digest>, at_ms: i64| {
         cas.publish_commit_v2(
-            &ledger,
+            ledger,
             &PublishCommitV2Request {
-                project: "v2-ancestor",
+                project,
                 ref_name: "spawn/w1",
                 kind: D6RefKind::Branch,
                 expected_ref: expected,
@@ -1942,7 +2248,7 @@ fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
     adapter
         .export_refs(
             &cas,
-            Some(&ledger),
+            Some(ledger),
             &mirror,
             &[
                 BorderRefTarget {
@@ -1956,23 +2262,120 @@ fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
             ],
         )
         .expect("export");
+    let ancestor = ledger
+        .get_snapshot(&ancestor.snapshot)
+        .expect("ledger")
+        .expect("ancestor row");
+    NativeCheckpoints {
+        cas,
+        mirror,
+        main_oid: main_row.git_oid,
+        ancestor,
+        tip_oid: tip.git_oid,
+    }
+}
 
+/// Review probe (#371 x #377): a concurrent writer records the native
+/// ancestor after the import's lookup. The import's batch, carrying the
+/// ancestor rebuilt as v1 and the tip on it, is refused whole (the tip
+/// would name a parent that is no row), and the import runs again on a
+/// fresh lookup: the root holds the writer's envelope, so the ancestor is
+/// reused and the tip is recorded on it, never on the rebuilt digest.
+#[test]
+fn a_concurrent_native_ancestor_is_reused_when_the_root_holds_it() {
+    let scratch = Scratch::new("race_native_held");
+    let fixture = native_checkpoints(&scratch, &InMemoryRefLedger::new(), "race-held");
+    let ledger = RacingLedger::new(fixture.ancestor.clone());
+    let adapter = GitBorderAdapter::new();
+
+    let report = adapter
+        .import_bare_repo(&fixture.cas, &ledger, "race-held", &fixture.mirror, "race")
+        .expect("the import runs again and reuses the writer's row");
+    assert_eq!(
+        ledger.lookups.load(Ordering::Relaxed),
+        2,
+        "one more lookup after the refused batch"
+    );
+    assert_eq!(
+        ledger.batches.load(Ordering::Relaxed),
+        2,
+        "the refused batch and the one recorded"
+    );
+    assert_eq!(
+        report.snapshots_imported, 2,
+        "main and the tip; the ancestor is reused"
+    );
+    let ancestor = ledger
+        .get_snapshot_by_oid(&fixture.ancestor.git_oid)
+        .expect("ledger")
+        .expect("the ancestor row");
+    assert_eq!(ancestor.id, fixture.ancestor.id, "only the writer's row");
+    let tip = ledger
+        .get_snapshot_by_oid(&fixture.tip_oid)
+        .expect("ledger")
+        .expect("the tip row");
+    assert_eq!(
+        tip.parents,
+        vec![fixture.ancestor.id.clone()],
+        "the tip names the writer's ancestor, never the rebuilt one"
+    );
+    let w1 = report
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/spawn/w1")
+        .expect("the spawn/w1 ref");
+    assert_eq!(w1.snapshot, tip.id);
+    assert!(
+        ledger
+            .get_snapshot_by_oid(&fixture.main_oid)
+            .expect("ledger")
+            .is_some(),
+        "main is recorded"
+    );
+}
+
+/// The same race on a fresh root, which lacks the writer's envelope: the
+/// refused batch records nothing, and the import's second run refuses the
+/// ancestor, naming the writer's row, before recording the tip.
+#[test]
+fn a_concurrent_native_ancestor_missing_from_a_fresh_root_is_refused() {
+    let scratch = Scratch::new("race_native_fresh");
+    let fixture = native_checkpoints(&scratch, &InMemoryRefLedger::new(), "race-fresh");
+    let ledger = RacingLedger::new(fixture.ancestor.clone());
+    let adapter = GitBorderAdapter::new();
     let fresh = CasMerkleStore::open(scratch.join("cas-fresh")).expect("fresh cas");
+
     let error = adapter
-        .import_bare_repo(&fresh, &ledger, "v2-ancestor", &mirror, "fresh root")
-        .expect_err("the missing envelope is refused");
+        .import_bare_repo(&fresh, &ledger, "race-fresh", &fixture.mirror, "race")
+        .expect_err("the writer's envelope is missing here");
     let D6StoreError::MissingSnapshotObject {
-        reference, git_oid, ..
+        git_oid, snapshot, ..
     } = &error
     else {
         panic!("{error:?}");
     };
+    assert_eq!(git_oid, &fixture.ancestor.git_oid.to_hex(), "{error}");
+    assert_eq!(snapshot, &fixture.ancestor.id.to_string(), "{error}");
+    assert_eq!(ledger.lookups.load(Ordering::Relaxed), 2);
     assert_eq!(
-        git_oid,
-        &ancestor.git_oid.to_hex(),
-        "the first checkpoint missing is the ancestor: {error}"
+        ledger.batches.load(Ordering::Relaxed),
+        1,
+        "only the refused batch; the second run refuses before recording"
     );
-    assert_eq!(reference, "refs/heads/spawn/w1", "{error}");
+    assert_eq!(
+        ledger
+            .get_snapshot_by_oid(&fixture.tip_oid)
+            .expect("ledger"),
+        None,
+        "the tip is never recorded"
+    );
+    assert_eq!(
+        ledger
+            .get_snapshot_by_oid(&fixture.main_oid)
+            .expect("ledger"),
+        None,
+        "the refused batch recorded nothing"
+    );
 }
 
 /// Review probe (P2-5): materializing a D6-only landing candidate writes

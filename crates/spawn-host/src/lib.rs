@@ -51,7 +51,7 @@ pub use archive_mask::CollectorMaskConfig;
 pub use cas_merkle::{
     CasMerkleStore, D6RefKind, D6StoreError, GcFenceStatus, InMemoryRefLedger, LedgerRef,
     LedgerSnapshot, PublishRequest, PublishedSnapshot, ReconcileReport, RefLedger, RefsJournalLock,
-    TrackedSetPolicy, bind_store_gc_fence, check_gc_fence, format_commit_body,
+    SnapshotRecord, TrackedSetPolicy, bind_store_gc_fence, check_gc_fence, format_commit_body,
     reconcile_refs_journal, run_persistent_gc_for_ledger,
 };
 pub use container::{BwrapCapability, ContainerEnv, detect_container, probe_bwrap};

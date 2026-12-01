@@ -23,7 +23,7 @@ use spawn_cas::{
 };
 
 use crate::cas_merkle::{
-    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
+    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger, SnapshotRecord,
     is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
@@ -38,6 +38,22 @@ struct ImportCaches {
     blobs: HashMap<(GitOid, bool), (Digest, u64)>,
     trees: HashMap<GitOid, Digest>,
     complete: HashSet<Digest>,
+}
+
+/// Runs of one import ([`GitBorderAdapter::import_bare_repo`]): the first,
+/// and one more for each fresh ledger lookup that answers other rows after
+/// the batched record refused a row a concurrent writer recorded meanwhile.
+const MAX_IMPORT_ATTEMPTS: usize = 3;
+
+/// The import's `commit_map` entry for a commit whose ledger row it reuses:
+/// the row's id, tree, parents and creation time.
+fn recorded_entry(row: &LedgerSnapshot) -> (Digest, Digest, Vec<Digest>, i64) {
+    (
+        row.id.clone(),
+        row.tree.clone(),
+        row.parents.clone(),
+        row.created_at_ms,
+    )
 }
 
 /// A directory one call created exclusively under the temporary directory
@@ -916,87 +932,81 @@ impl GitBorderAdapter {
         // project's refs may name it). A recorded commit whose envelope this
         // root does not have (a fresh root sharing the ledger) is imported
         // like any other ([`Self::reuse_recorded`]).
-        let recorded = ledger.recorded_snapshots(&commit_order)?;
+        let mut recorded = ledger.recorded_snapshots(&commit_order)?;
         let mut reused: HashSet<GitOid> = HashSet::new();
         let mut caches = ImportCaches::default();
         let mut commit_map: HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)> = HashMap::new();
 
-        for commit_oid in &commit_order {
-            if let Some(snap) = recorded.get(commit_oid)
-                && self.reuse_recorded(store, project, source_repo, &raw_refs, snap, &mut caches)?
-            {
-                commit_map.insert(
+        // A concurrent writer can record one of these commits under another
+        // id after the lookup. The batched record then refuses the row's
+        // children (`Ledger`: their parent would name a digest that is no
+        // row) and records nothing, and the import runs again on a fresh
+        // lookup, which reuses the writer's row or names its missing
+        // envelope. A lookup answering the same rows would fail the same
+        // way: its error stands.
+        for attempt in 1..=MAX_IMPORT_ATTEMPTS {
+            reused.clear();
+            commit_map.clear();
+            for commit_oid in &commit_order {
+                let row = recorded.get(commit_oid);
+                if let Some(row) = row
+                    && self.reuse_recorded(
+                        store,
+                        project,
+                        source_repo,
+                        &raw_refs,
+                        row,
+                        &mut caches,
+                    )?
+                {
+                    commit_map.insert(*commit_oid, recorded_entry(row));
+                    reused.insert(*commit_oid);
+                    continue;
+                }
+                let built = self.build_commit_snapshot(
+                    store,
+                    source_repo,
                     *commit_oid,
-                    (
-                        snap.id.clone(),
-                        snap.tree.clone(),
-                        snap.parents.clone(),
-                        snap.created_at_ms,
-                    ),
-                );
-                reused.insert(*commit_oid);
-                continue;
+                    &commit_map,
+                    &mut caches,
+                )?;
+                // The ledger holds this commit under another id (a native
+                // `spawn-commit-v2`): its children must name that row.
+                if let Some(row) = row
+                    && row.id != built.0
+                {
+                    self.reuse_canonical(store, project, source_repo, &raw_refs, row, &mut caches)?;
+                    commit_map.insert(*commit_oid, recorded_entry(row));
+                    reused.insert(*commit_oid);
+                    continue;
+                }
+                commit_map.insert(*commit_oid, built);
             }
-            let parsed = self.read_git_commit(source_repo, *commit_oid)?;
-            let tree_digest = self.import_git_tree_recursive(
+
+            // Durability barrier before publishing snapshots/refs to PG ledger & refs.journal.
+            store.cas().sync_store()?;
+
+            match self.record_imported_snapshots(
                 store,
+                ledger,
+                project,
                 source_repo,
-                parsed.tree_oid,
-                &mut caches.blobs,
-                &mut caches.trees,
-            )?;
-
-            let expected_tree_oid = store.project_tree_oid(&tree_digest)?;
-            if expected_tree_oid != parsed.tree_oid {
-                return Err(D6StoreError::OidMismatch {
-                    what: "tree",
-                    expected: parsed.tree_oid.to_hex(),
-                    actual: expected_tree_oid.to_hex(),
-                });
+                &raw_refs,
+                &commit_order,
+                &reused,
+                &mut commit_map,
+            ) {
+                Ok(()) => break,
+                Err(error @ D6StoreError::Ledger(_)) if attempt < MAX_IMPORT_ATTEMPTS => {
+                    let fresh = ledger.recorded_snapshots(&commit_order)?;
+                    if fresh == recorded {
+                        return Err(error);
+                    }
+                    recorded = fresh;
+                }
+                Err(error) => return Err(error),
             }
-
-            let mut parent_digests = Vec::with_capacity(parsed.parent_oids.len());
-            for p_oid in &parsed.parent_oids {
-                let (p_digest, ..) = commit_map.get(p_oid).ok_or_else(|| {
-                    D6StoreError::InvalidInput(format!("missing imported parent commit {p_oid}"))
-                })?;
-                parent_digests.push(p_digest.clone());
-            }
-
-            let snapshot = Snapshot {
-                tree: tree_digest.clone(),
-                parents: parent_digests.clone(),
-                commit_body: parsed.commit_body,
-            };
-            let snap_id = store.cas().put_merkle_snapshot(&snapshot)?;
-            let projected_oid = store.project_snapshot_oid(&snapshot, &parsed.parent_oids)?;
-            if projected_oid != *commit_oid {
-                return Err(D6StoreError::OidMismatch {
-                    what: "commit",
-                    expected: commit_oid.to_hex(),
-                    actual: projected_oid.to_hex(),
-                });
-            }
-
-            commit_map.insert(
-                *commit_oid,
-                (snap_id, tree_digest, parent_digests, parsed.committer_ms),
-            );
         }
-
-        // Durability barrier before publishing snapshots/refs to PG ledger & refs.journal.
-        store.cas().sync_store()?;
-
-        self.record_imported_snapshots(
-            store,
-            ledger,
-            project,
-            source_repo,
-            &raw_refs,
-            &commit_order,
-            &reused,
-            &mut commit_map,
-        )?;
 
         let imported_refs = self.publish_imported_refs(
             store,
@@ -1013,6 +1023,62 @@ impl GitBorderAdapter {
             snapshots_imported: commit_order.len() - reused.len(),
             refs: imported_refs,
         })
+    }
+
+    /// Build `commit_oid`'s snapshot from `source_repo` into `store`: its
+    /// tree, its parents as `commit_map` names them (each imported before
+    /// it, in history order), and the snapshot, whose projected Git OIDs
+    /// must be the source's. Returns the snapshot's `commit_map` entry: its
+    /// id, tree, parents and committer time.
+    fn build_commit_snapshot(
+        &self,
+        store: &CasMerkleStore,
+        source_repo: &Path,
+        commit_oid: GitOid,
+        commit_map: &HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
+        caches: &mut ImportCaches,
+    ) -> Result<(Digest, Digest, Vec<Digest>, i64), D6StoreError> {
+        let parsed = self.read_git_commit(source_repo, commit_oid)?;
+        let tree_digest = self.import_git_tree_recursive(
+            store,
+            source_repo,
+            parsed.tree_oid,
+            &mut caches.blobs,
+            &mut caches.trees,
+        )?;
+
+        let expected_tree_oid = store.project_tree_oid(&tree_digest)?;
+        if expected_tree_oid != parsed.tree_oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "tree",
+                expected: parsed.tree_oid.to_hex(),
+                actual: expected_tree_oid.to_hex(),
+            });
+        }
+
+        let mut parent_digests = Vec::with_capacity(parsed.parent_oids.len());
+        for p_oid in &parsed.parent_oids {
+            let (p_digest, ..) = commit_map.get(p_oid).ok_or_else(|| {
+                D6StoreError::InvalidInput(format!("missing imported parent commit {p_oid}"))
+            })?;
+            parent_digests.push(p_digest.clone());
+        }
+
+        let snapshot = Snapshot {
+            tree: tree_digest.clone(),
+            parents: parent_digests.clone(),
+            commit_body: parsed.commit_body,
+        };
+        let snap_id = store.cas().put_merkle_snapshot(&snapshot)?;
+        let projected_oid = store.project_snapshot_oid(&snapshot, &parsed.parent_oids)?;
+        if projected_oid != commit_oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "commit",
+                expected: commit_oid.to_hex(),
+                actual: projected_oid.to_hex(),
+            });
+        }
+        Ok((snap_id, tree_digest, parent_digests, parsed.committer_ms))
     }
 
     /// Record in `ledger` the commits this import built (not the ones it
@@ -1040,38 +1106,92 @@ impl GitBorderAdapter {
         reused: &HashSet<GitOid>,
         commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
     ) -> Result<(), D6StoreError> {
+        let mut rows = Vec::with_capacity(commit_order.len() - reused.len());
         for commit_oid in commit_order {
             if reused.contains(commit_oid) {
                 continue;
             }
-            let canonical_id = {
-                let (snap_id, tree_digest, parents, at_ms) = &commit_map[commit_oid];
-                ledger.record_snapshot(
-                    snap_id,
-                    commit_oid,
-                    tree_digest,
-                    parents,
-                    project,
-                    *at_ms,
-                )?
-            };
+            let (snap_id, tree_digest, parents, at_ms) = &commit_map[commit_oid];
+            rows.push(SnapshotRecord {
+                id: snap_id.clone(),
+                git_oid: *commit_oid,
+                tree: tree_digest.clone(),
+                parents: parents.clone(),
+                project: project.to_string(),
+                created_at_ms: *at_ms,
+            });
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ids = ledger.record_snapshots(&rows)?;
+        if ids.len() != rows.len() {
+            return Err(D6StoreError::Ledger(format!(
+                "ledger returned {} ids for {} recorded snapshots",
+                ids.len(),
+                rows.len()
+            )));
+        }
+        for (row, canonical_id) in rows.iter().zip(ids) {
+            let commit_oid = &row.git_oid;
             let Some(entry) = commit_map.get_mut(commit_oid) else {
                 continue;
             };
             if entry.0 != canonical_id {
                 if !store.cas().has(&canonical_id) {
-                    return Err(D6StoreError::MissingSnapshotObject {
-                        project: project.to_string(),
-                        reference: self.reaching_ref(source_repo, raw_refs, commit_oid),
-                        git_oid: commit_oid.to_hex(),
-                        snapshot: canonical_id.to_string(),
-                        missing: canonical_id.to_string(),
-                    });
+                    return Err(self.missing_canonical_snapshot(
+                        project,
+                        source_repo,
+                        raw_refs,
+                        commit_oid,
+                        &canonical_id,
+                    ));
                 }
                 entry.0 = canonical_id;
             }
         }
         Ok(())
+    }
+
+    /// Reuse `row`, the ledger's row of a commit this import built under
+    /// another id (a native `spawn-commit-v2`): the ledger answers that row
+    /// for the commit, so its children must name it as their parent. Its
+    /// envelope may have arrived in this root's CAS since
+    /// [`Self::reuse_recorded`] first looked; without it, refuse here, in
+    /// history order, before any child is recorded on the digest built here.
+    fn reuse_canonical(
+        &self,
+        store: &CasMerkleStore,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        row: &LedgerSnapshot,
+        caches: &mut ImportCaches,
+    ) -> Result<(), D6StoreError> {
+        if self.reuse_recorded(store, project, source_repo, raw_refs, row, caches)? {
+            return Ok(());
+        }
+        Err(self.missing_canonical_snapshot(project, source_repo, raw_refs, &row.git_oid, &row.id))
+    }
+
+    /// The refusal for a commit the ledger records as `canonical`, a
+    /// snapshot whose envelope this root's CAS lacks: names the project, a
+    /// ref that reaches the commit, its Git OID and the missing digest.
+    fn missing_canonical_snapshot(
+        &self,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        commit_oid: &GitOid,
+        canonical: &Digest,
+    ) -> D6StoreError {
+        D6StoreError::MissingSnapshotObject {
+            project: project.to_string(),
+            reference: self.reaching_ref(source_repo, raw_refs, commit_oid),
+            git_oid: commit_oid.to_hex(),
+            snapshot: canonical.to_string(),
+            missing: canonical.to_string(),
+        }
     }
 
     /// Whether `recorded`, the ledger's row of one of this import's commits,
