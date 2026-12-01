@@ -184,6 +184,21 @@ pub(crate) const USAGE: &str = "usage:
   spawn task steal --id N --to <resident> [--reason <text>]
       (owner: a queued, unstarted task of a busy resident moves to an idle resident of the
        same pool, recorded as task.stolen; refused, naming the rule, otherwise)
+  spawn task remote --id N [--engine claude] [--model M] [--attended-on <node>] [--timeout-s 14400]
+                     [--root <dir>]
+      (owner, AR-5C: an assigned task, or one sent back, delivered to an agent on a node instead
+       of a session on this host. It starts from the source's main, or for a revision from the
+       head of its spawn/<worker>; that base is published for the gateway (SPAWN_NODE_ARTIFACTS,
+       or its admin bridge) from the mirror under --root (SPAWN_WORKSPACE_ROOT). The brief is the
+       session's prompt, inline only: more than 6 KiB with its footer is refused. --model takes a
+       model, or a profile (cheap: SPAWN_CHEAP_MODEL, small: SPAWN_SMALL_MODEL, default:
+       SPAWN_DEFAULT_MODEL or the engine's own). Unattended (no --attended-on) it runs `oneshot`
+       on a jailed node, taking an engine slot and 32 GiB of L0; attended, `interactive` on that
+       node only. The job is queued and task.delivered recorded naming it, in one transaction.
+       The integrator collects its return: the commits pushed to spawn/<worker>, the report
+       recorded as task.reported. A job that ends dead-lettered raises an alert and is never
+       run on this host. Prints {task, delivered, remote_job, base, engine, model, attended_on,
+       prompt_mode})
   spawn task stages --id N   (each stage with its verdict, time, and how long since the one before)
   spawn task commits <id> [--json]
       (lists commits ahead of main on the task's preserved ref, distinguishing author vs
@@ -2406,6 +2421,15 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             print(&moved);
         }
         "stages" => print(&store.task_stages(id(&flags, "id")?).map_err(err)?),
+        // AR-5C: the task's agent on a node (decision D1).
+        "remote" => {
+            let lookup = crate::config::env_value;
+            let remote = crate::agent_jobs::Remote::parse(&flags, &lookup)?;
+            let root = crate::config::workspace_root(&flags)
+                .map(std::path::PathBuf::from)
+                .ok_or("--root or SPAWN_WORKSPACE_ROOT is required: the mirrors are under it")?;
+            print(&crate::agent_jobs::dispatch(&store, &root, &remote, &lookup)?);
+        }
         _ => return Err(USAGE.to_string()),
     }
     Ok(0)

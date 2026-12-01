@@ -1332,6 +1332,18 @@ fn controller_of(gate: &std::path::Path, inside: &str) -> std::path::PathBuf {
     controller
 }
 
+/// What an owner's landing gate judges, wherever it runs: the candidate
+/// on main in the mirror, its scenarios (the candidate's own), the gate's
+/// environment for an owner's push, and whether it runs on a test database.
+pub(super) struct OwnerGate<'a> {
+    pub(super) mirror: &'a std::path::Path,
+    pub(super) main: &'a str,
+    pub(super) candidate: &'a str,
+    pub(super) scenarios: &'a std::path::Path,
+    pub(super) gate_env: &'a [(String, String)],
+    pub(super) test_database: bool,
+}
+
 impl super::Judge {
     /// An owner judging (design-owner-push-between-gates.md): `request`, a
     /// gated owner's request on `mission`'s source, judged by the mission's
@@ -1463,7 +1475,6 @@ impl super::Judge {
         candidate: &str,
         work: &std::path::Path,
     ) -> Result<Judged, Result<serde_json::Value, String>> {
-        use crate::gate::RoomFailure;
         let mirror_path = mirror.to_string_lossy().to_string();
         // A candidate without the mission's scenarios directory cannot be
         // judged by it: refused, the owner's to fix. Writing its tree out is
@@ -1486,39 +1497,33 @@ impl super::Judge {
             Ok(scenarios) => scenarios,
             Err(error) => return Err(Err(error)),
         };
-        let controller = controller_of(std::path::Path::new(&mission.gate), &inside);
-        if let Some(judged) = self.give_modules(store, request, &controller, &work.join("tree")) {
-            return Ok(judged);
-        }
         let test_database = super::needs_test_database(&scenarios);
-        let room = if test_database {
-            self.room.clone()
-        } else {
-            self.room.without_test_database()
-        };
-        match room.check(&self.gate_env) {
-            Ok(_) => {}
-            Err(RoomFailure::Short { short, .. }) => {
-                return Ok(Judged::NoVerdict(format!(
-                    "no room to judge now ({})",
-                    short.check()
-                )));
-            }
-            Err(RoomFailure::Bad(reason)) => return Err(Err(reason)),
-        }
         let gate_env = self.owner_gate_env(&scenarios, jobs);
-        let started = super::now_ms();
-        let judged = crate::gate::judge(
-            &super::pinned(&self.gate),
+        let gate = OwnerGate {
             mirror,
             main,
             candidate,
-            &scenarios,
-            None,
-            &gate_env,
-            super::gate_wall_clock(),
-            &self.host_load_env,
-        );
+            scenarios: &scenarios,
+            gate_env: &gate_env,
+            test_database,
+        };
+        let started = super::now_ms();
+        // A node first (AR-5C §3.1 item 2): this host builds and measures
+        // nothing for the gate unless its route judges here.
+        let (judged, judged_here) = match self.owner_on_node(store, request, &gate) {
+            Some(Ok(verdict)) => (Ok(verdict), false),
+            Some(Err(why)) => {
+                let why = format!("{}: {why}", super::remote::REMOTE_REQUIRED);
+                return Ok(Judged::NoVerdict(why));
+            }
+            None => {
+                let controller = controller_of(std::path::Path::new(&mission.gate), &inside);
+                match self.owner_gate_here(store, request, &controller, work, &gate) {
+                    Ok(judged) => (judged, true),
+                    Err(early) => return early,
+                }
+            }
+        };
         let ended = super::now_ms();
         // The gate's wall clock, and the mission whose gate judged it, on
         // the judging's record when the gate gave a verdict: the
@@ -1538,8 +1543,12 @@ impl super::Judge {
         };
         match judged {
             Ok(verdict) if verdict.accepted => Err(Ok(accepted_extra(&verdict, run))),
+            // This host's test server says nothing of a node's: a node's
+            // rejection naming no failure of the work's never gets here
+            // ([`Self::owner_on_node`]).
             Ok(verdict)
-                if test_database
+                if judged_here
+                    && test_database
                     && let Some(fault) =
                         super::host::host_fault(&verdict.reason, &verdict.output, || {
                             self.crash_in(started, ended)
@@ -1568,6 +1577,135 @@ impl super::Judge {
                 Ok(self.no_verdict_kept(store, request, why, log.as_deref(), again))
             }
         }
+    }
+
+    /// An owner's landing gate on a node (AR-5C §3.1 item 2), as a task's
+    /// candidate gate is queued ([`super::Judge::remote_primary`]), ahead of
+    /// the tasks' gates ([`super::remote::OWNER_PRIORITY`]), its job named
+    /// `owner-…`. None when it is judged here: the route judges here and no
+    /// node gave a verdict to believe, or a believed rejection names no
+    /// failure of the work's. `Err` when it is not judged at all (no node's
+    /// verdict on a route that judges nothing here, or the judging stopped).
+    pub(super) fn owner_on_node(
+        &self,
+        store: &PostgresStore,
+        request: &Request,
+        gate: &OwnerGate<'_>,
+    ) -> Option<Result<crate::gate::Verdict, String>> {
+        use super::remote::{PrimaryOutcome, Route};
+        let primary = match &self.remote {
+            Route::Here => return None,
+            Route::Refused(why) => return Some(Err(why.clone())),
+            Route::Nodes(primary) => primary,
+        };
+        // The candidate's tree is its own controller: a node names the
+        // commit it judged by it.
+        if let Some(controller) = super::inputs::controller_of(gate.scenarios)
+            && super::inputs::controller_commit(&controller).is_none()
+        {
+            let named = controller.join(".controller");
+            if let Err(error) = std::fs::write(&named, format!("{}\n", gate.candidate)) {
+                eprintln!(
+                    "integrate: owner request {}: write {}: {error}",
+                    request.id,
+                    named.display()
+                );
+            }
+        }
+        let whose = format!("owner request {}", request.id);
+        let queued = super::remote::PrimaryRequest {
+            task: None,
+            whose: whose.clone(),
+            priority: Some(super::remote::OWNER_PRIORITY),
+            prefix: "owner",
+            judging_id: super::judging::current_id(),
+            repo: gate.mirror,
+            base: gate.main,
+            candidate: gate.candidate,
+            scenarios: gate.scenarios,
+            scenario: None,
+            gate_env: gate.gate_env,
+            test_database: gate.test_database,
+            d6_border: None,
+        };
+        let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());
+        match primary.judge(store, &queued, &stopped) {
+            PrimaryOutcome::Believed(believed) => {
+                let believed = *believed;
+                let verdict = believed.verdict;
+                if super::remote::names_no_work_failure(&verdict, gate.test_database) {
+                    if !self.remote.judges_here() {
+                        return Some(Err(format!(
+                            "{}'s rejection names no failure of the work's",
+                            believed.job_id
+                        )));
+                    }
+                    println!(
+                        "integrate: {whose}: the node's rejection on {} names no failure of the \
+                         work's: judged on this host",
+                        believed.job_id
+                    );
+                    return None;
+                }
+                Some(Ok(verdict))
+            }
+            PrimaryOutcome::Local { why } => {
+                println!("integrate: {whose}: judged on this host (fallback_local): {why}");
+                None
+            }
+            PrimaryOutcome::Refused { why } => Some(Err(why)),
+            PrimaryOutcome::Stopped => Some(Err(crate::gate::STOPPED.to_string())),
+        }
+    }
+
+    /// An owner's landing gate run on this host: the candidate's web
+    /// dependencies ([`Self::give_modules`]), the host's room, then the
+    /// gate. `Err` with what the judging ends with when the gate never ran.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn owner_gate_here(
+        &self,
+        store: &PostgresStore,
+        request: &Request,
+        controller: &std::path::Path,
+        work: &std::path::Path,
+        gate: &OwnerGate<'_>,
+    ) -> Result<
+        Result<crate::gate::Verdict, crate::gate::GateFailure>,
+        Result<Judged, Result<serde_json::Value, String>>,
+    > {
+        use crate::gate::RoomFailure;
+        if let Some(refusal) = self.remote.refusal("an owner's landing gate") {
+            return Err(Ok(Judged::NoVerdict(no_verdict(refusal))));
+        }
+        if let Some(judged) = self.give_modules(store, request, controller, &work.join("tree")) {
+            return Err(Ok(judged));
+        }
+        let room = if gate.test_database {
+            self.room.clone()
+        } else {
+            self.room.without_test_database()
+        };
+        match room.check(&self.gate_env) {
+            Ok(_) => {}
+            Err(RoomFailure::Short { short, .. }) => {
+                return Err(Ok(Judged::NoVerdict(format!(
+                    "no room to judge now ({})",
+                    short.check()
+                ))));
+            }
+            Err(RoomFailure::Bad(reason)) => return Err(Err(reason)),
+        }
+        Ok(crate::gate::judge(
+            &super::pinned(&self.gate),
+            gate.mirror,
+            gate.main,
+            gate.candidate,
+            gate.scenarios,
+            None,
+            gate.gate_env,
+            super::gate_wall_clock(),
+            &self.host_load_env,
+        ))
     }
 
     /// The candidate's `web/node_modules`, made before the room check and

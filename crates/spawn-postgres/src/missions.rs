@@ -512,7 +512,11 @@ select jsonb_build_object(
     from open o
     left join lateral (
       select jsonb_build_object('id', e.id, 'type', x.r ->> 'type', 'at_ms', e.recorded_at_ms,
-                                'age_ms', (select ms from now) - e.recorded_at_ms) as record
+                                'age_ms', (select ms from now) - e.recorded_at_ms,
+                                -- A delivery to a node (AR-5C): its job and where it is.
+                                'remote_job', x.r ->> 'remote_job',
+                                'remote_state', (select j.state from spawn_remote_jobs j
+                                                  where j.job_id = x.r ->> 'remote_job')) as record
         from spawn_events e
        cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
        where e.session_id = 'session_control' and e.event_name = 'control.recorded'

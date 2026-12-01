@@ -9,11 +9,20 @@
 //! | --- | --- | --- | --- |
 //! | `delivery` | assigned or sent back, and its session's turn ([`deliver::next_up`]) | `task.assigned`, or the review or verdict that sent it back | `SPAWN_STALL_DELIVERY_SECS` (600) |
 //! | `activity` | delivered | the later of `task.delivered` and the session's latest fact | `SPAWN_STALL_ACTIVITY_SECS` (900) |
+//! | `activity` | delivered to a node, its remote job ended without a return | `task.delivered` | 0 |
 //! | `judgement` | reported, under review | `task.reported` | `SPAWN_STALL_REVIEW_SECS` (1800) |
 //! | `judgement` | the task the integrator judges next in its gated mission | the later of the record that made it ready and the mission's latest verdict that is not `stale` | `SPAWN_STALL_GATE_SECS` (3600) |
 //! | `landing` | landing, its source not held by the owner | the later of its `task.gated` accepted and the record that ended the latest hold on its source | `SPAWN_STALL_LANDING_SECS` (600) |
 //! | `stop` | an ephemeral task closed whose worker still runs | the record that closed it | `SPAWN_STALL_STOP_SECS` (300) |
 //! | `halted` | a halted mission with open tasks | its `mission.halted` | `SPAWN_STALL_HALTED_SECS` (0) |
+//!
+//! A task delivered to an agent on a node (AR-5C, `task.delivered` naming
+//! its `remote_job`) is working while that job is queued, leased, its
+//! result pending, or completed and not yet collected: its session on this
+//! host is silent by design. A job that ends otherwise (dead-lettered, or
+//! gone) is escalated at once, and is never delivered again on this host:
+//! that would start the agent's session on the control plane (owner
+//! decision 3A); the dispatcher raises its alert too ([`dead_remote_jobs`]).
 //!
 //! A task queued behind another of its session, or behind the task its
 //! mission's gate judges next, is not escalated: the one ahead of it is.
@@ -143,7 +152,17 @@ pub(crate) struct Record {
     #[serde(rename = "type")]
     pub(crate) kind: String,
     pub(crate) at_ms: i64,
+    /// A delivery to a node: the remote job it names (AR-5C).
+    #[serde(default)]
+    pub(crate) remote_job: Option<String>,
+    /// Where that job is (`spawn_remote_jobs.state`); none when it is gone.
+    #[serde(default)]
+    pub(crate) remote_state: Option<String>,
 }
+
+/// The states of a remote agent job while its task waits on it: queued,
+/// held by a node, its result on the way, or stored and not yet collected.
+const REMOTE_ACTIVE: [&str; 4] = ["queued", "leased", "result_pending", "completed"];
 
 /// The latest `stale` verdict on a task.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -498,6 +517,45 @@ fn activity(
     })
 }
 
+/// A task delivered to an agent on a node (AR-5C): no step while its job is
+/// [`REMOTE_ACTIVE`]; a job that ended otherwise is escalated at once
+/// (bound 0) from its delivery, and never delivered again on this host.
+fn remote(record: &Record, now: i64) -> Option<Measured> {
+    let job = record.remote_job.as_deref()?;
+    let state = record.remote_state.as_deref().unwrap_or("gone from the ledger");
+    if REMOTE_ACTIVE.contains(&state) {
+        return None;
+    }
+    Some(Measured {
+        step: Step::Activity,
+        n: record.id,
+        since_ms: record.at_ms,
+        bound_ms: 0,
+        line: format!(
+            "delivered to a node by {} as remote job {job}, which is {state}: Spawn never runs \
+             its agent on this host (owner decision 3A); a person decides what the task gets next",
+            named(record, now)
+        ),
+    })
+}
+
+/// The delivered tasks whose remote agent job is dead-lettered, with the
+/// job: the dispatcher raises each one's alert
+/// ([`crate::agent_jobs::alert_dead_letter`], once per job).
+pub(crate) fn dead_remote_jobs(stalls: &Stalls) -> Vec<(i64, String)> {
+    stalls
+        .tasks
+        .iter()
+        .filter(|task| task.state == TaskState::Delivered)
+        .filter_map(|task| {
+            let record = task.record.as_ref()?;
+            let job = record.remote_job.as_ref()?;
+            (record.remote_state.as_deref() == Some("dead_letter"))
+                .then(|| (task.id, job.clone()))
+        })
+        .collect()
+}
+
 /// A gated task's `judgement` step, if the gate judges it next: from
 /// the later of the record that made it ready and the mission's latest
 /// verdict that is not `stale`.
@@ -653,6 +711,7 @@ fn measure(
                 ),
             ))
         }
+        TaskState::Delivered if record.remote_job.is_some() => remote(record, now),
         TaskState::Delivered => activity(task, record, context, facts, bounds.activity),
         TaskState::Reported if !(task.gated && task.accept == "gate") => {
             let told = context.told.contains(&format!(

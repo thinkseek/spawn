@@ -9,7 +9,7 @@ use super::shortfall::Shortfall;
 /// The verdict file's `base_check` (a check's name, `check-<name>.sh`),
 /// whatever else it says: the gate writes it there first, and every fact
 /// it writes after keeps it.
-pub(super) fn seen_base_check(file: &str) -> Option<String> {
+pub(crate) fn seen_base_check(file: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(file.trim()).ok()?;
     value
         .get("base_check")
