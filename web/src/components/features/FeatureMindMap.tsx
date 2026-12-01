@@ -352,7 +352,7 @@ export function FeatureMindMap({
   // press elsewhere is seen. What the pointers do is `CanvasGestures`
   // (featuresGraph.ts); here it meets the DOM: capture, clicks, the dragging
   // state, and the viewport.
-  const follow = useCallback((canvas: HTMLElement, next: CanvasGestures, pointer: CanvasPointer) => {
+  const follow = useCallback((canvas: HTMLElement, next: CanvasGestures, pointer?: CanvasPointer) => {
     const before = gesturesRef.current;
     gesturesRef.current = next;
     for (const device of Object.keys(next) as PointerDevice[]) {
@@ -363,29 +363,34 @@ export function FeatureMindMap({
         for (const held of was.pointers) swallowPointersRef.current.add(held.id);
       }
     }
-    const gesture = next[pointer.device];
     // A pointer that moves the map is captured by the canvas: its release and
     // its click land on the canvas, not on the card it began on, and the
     // cards it passes over do not light up.
-    if (
-      gesture.kind === "move" &&
-      gesture.pointers.some((held) => held.id === pointer.id) &&
-      !canvas.hasPointerCapture(pointer.id)
-    ) {
-      canvas.setPointerCapture(pointer.id);
+    if (pointer) {
+      const gesture = next[pointer.device];
+      const moving = gesture.kind === "move" && gesture.pointers.some((held) => held.id === pointer.id);
+      if (moving && !canvas.hasPointerCapture(pointer.id)) canvas.setPointerCapture(pointer.id);
     }
     setDragging(Object.values(next).some((each) => each.kind === "move"));
   }, []);
 
   useEffect(() => {
+    // The gestures as `device` finds them: a press whose card or button has
+    // left the page is over, before its pointer moves or another one joins.
+    const current = (device: PointerDevice) => {
+      const gestures = gesturesRef.current;
+      const gone = gestures[device].kind === "press" && !pressTargetsRef.current[device]?.isConnected;
+      return gone ? gestureEnd(gestures, device) : gestures;
+    };
     const down = (event: PointerEvent) => {
       const canvas = viewportRef.current;
       if (!canvas) return;
       const pointer = canvasPointer(event);
+      const gestures = current(pointer.device);
       const target = event.target instanceof Element && canvas.contains(event.target) ? event.target : null;
       let next: CanvasGestures;
       if (target && event.button === 0) {
-        next = gesturePointerDown(gesturesRef.current, pointer, event.isPrimary, canvasView(canvas, transformRef.current));
+        next = gesturePointerDown(gestures, pointer, event.isPrimary, canvasView(canvas, transformRef.current));
         const pressed = next[pointer.device];
         if (pressed.kind === "press" && pressed.pointer === pointer) {
           const control = target.closest(CONTROLS);
@@ -398,7 +403,7 @@ export function FeatureMindMap({
       } else {
         // A primary pointer goes down only when its device's earlier
         // pointers are up: a gesture still going missed its release.
-        next = event.isPrimary ? gestureEnd(gesturesRef.current, pointer.device) : gesturesRef.current;
+        next = event.isPrimary ? gestureEnd(gestures, pointer.device) : gestures;
       }
       follow(canvas, next, pointer);
       swallowPointersRef.current.delete(pointer.id);
@@ -412,31 +417,44 @@ export function FeatureMindMap({
     const move = (event: PointerEvent) => {
       const canvas = viewportRef.current;
       const pointer = canvasPointer(event);
-      const gesture = gesturesRef.current[pointer.device];
-      if (!canvas || gesture.kind === "idle") return;
+      if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
       // Released where no release reached the page.
       if (event.buttons === 0) return end(event);
-      // The card or button it pressed has left the page: the press is over.
-      if (gesture.kind === "press" && !pressTargetsRef.current[pointer.device]?.isConnected) {
-        return follow(canvas, gestureEnd(gesturesRef.current, pointer.device), pointer);
-      }
-      const moved = gesturePointerMove(gesturesRef.current, pointer, canvasView(canvas, transformRef.current));
+      const moved = gesturePointerMove(current(pointer.device), pointer, canvasView(canvas, transformRef.current));
       follow(canvas, moved.gestures, pointer);
       if (moved.viewport) {
         userTransformedRef.current = true;
         setViewport(moved.viewport);
       }
     };
+    // While another tab or window has focus, the page sees no pointer, and a
+    // release there never reaches it. Every gesture ends, and the canvas lets
+    // go of the pointers it holds, so the next press goes where it lands.
+    const blur = () => {
+      const canvas = viewportRef.current;
+      if (!canvas) return;
+      // The pointers the canvas may hold: every gesture's, and those of a move
+      // another device took over, which keep their capture until released.
+      const held = new Set(swallowPointersRef.current);
+      for (const gesture of Object.values(gesturesRef.current)) {
+        if (gesture.kind === "press") held.add(gesture.pointer.id);
+        if (gesture.kind === "still" || gesture.kind === "move") for (const { id } of gesture.pointers) held.add(id);
+      }
+      for (const id of held) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      follow(canvas, NO_GESTURES);
+    };
     // Capture phase: nothing on the page can stop these from arriving.
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointermove", move, true);
     window.addEventListener("pointerup", end, true);
     window.addEventListener("pointercancel", end, true);
+    window.addEventListener("blur", blur);
     return () => {
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointermove", move, true);
       window.removeEventListener("pointerup", end, true);
       window.removeEventListener("pointercancel", end, true);
+      window.removeEventListener("blur", blur);
     };
   }, [follow, setViewport]);
 

@@ -1286,12 +1286,26 @@ export interface CanvasView {
   corner: CanvasPoint;
 }
 
-/** Where moving pointers took hold of the map: the viewport then, and the
- * centre (in canvas pixels) and spread of the first two pointers then. */
+/** Where pointers took hold of the map: the viewport then, and the centre
+ * (in canvas pixels) and spread of the first two pointers then. */
 export interface CanvasHold {
   viewport: MindMapViewport;
   center: CanvasPoint;
   spread: number;
+}
+
+/** Pointers that hold the map. The content under the centre of the first
+ * two follows that centre, and two pointers zoom by how far apart they are
+ * now, compared with when they took hold (`hold`). A third is carried along.
+ * Every step is measured from the hold, so a zoom held at a limit, two
+ * fingers moving one after the other, or a spread passing through zero
+ * loses nothing. `view` is the map as this gesture last left it: if the map
+ * has changed since (a wheel, Fit, a zoom button, a refit, the canvas moving
+ * on the page, another device), the pointers take hold of it again as it is. */
+export interface CanvasGrip {
+  pointers: CanvasPointers;
+  hold: CanvasHold;
+  view: CanvasView;
 }
 
 /** What one device's pointers are doing on the canvas. */
@@ -1301,19 +1315,15 @@ export type CanvasGesture =
    * went down (`from`). So far it is a click, and the browser delivers it
    * where it would anyway. */
   | { kind: "press"; pointer: CanvasPointer; from: CanvasPoint }
-  /** The pointers move the map from where they took hold of it (`hold`).
-   * The content under the centre of the first two follows that centre, and
-   * two pointers zoom by how far apart they are now, compared with then.
-   * Every step is measured from the hold, so a zoom held at a limit, two
-   * fingers moving one after the other, or a spread passing through zero
-   * loses nothing. `view` is the map as this gesture last left it: if the
-   * map has changed since (a wheel, Fit, a zoom button, a refit, the canvas
-   * moving on the page), the pointers take hold of it again as it is. */
-  | { kind: "move"; pointers: CanvasPointers; hold: CanvasHold; view: CanvasView };
+  /** A second pointer landed: the pointers hold the map but have not moved
+   * it, so they take it from no other device yet. */
+  | ({ kind: "still" } & CanvasGrip)
+  /** The pointers move the map. */
+  | ({ kind: "move" } & CanvasGrip);
 
 /** The canvas's gestures, one per device: mouse, pen and touch. A device's
- * press never disturbs another's gesture, and at most one device moves the
- * map: the one that started moving last. */
+ * press or still pointers never disturb another's gesture, and at most one
+ * device moves the map: the one that started moving it last. */
 export type CanvasGestures = Readonly<Record<PointerDevice, CanvasGesture>>;
 
 export const NO_GESTURES: CanvasGestures = { mouse: { kind: "idle" }, touch: { kind: "idle" }, pen: { kind: "idle" } };
@@ -1322,7 +1332,7 @@ export const NO_GESTURES: CanvasGestures = { mouse: { kind: "idle" }, touch: { k
  * wobbles more than a mouse, and a tap within it must still select its card. */
 export const TAP_SLOP: Record<PointerDevice, number> = { mouse: 3, touch: 10, pen: 10 };
 
-type MoveGesture = Extract<CanvasGesture, { kind: "move" }>;
+type GripGesture = Extract<CanvasGesture, CanvasGrip>;
 
 function sameView(a: CanvasView, b: CanvasView): boolean {
   return (
@@ -1347,13 +1357,13 @@ function pointerSpan([a, b]: CanvasPointers, corner: CanvasPoint): { center: Can
 }
 
 /** The pointers take hold of the map as `view` shows it, where they are. */
-function takeHold(pointers: CanvasPointers, view: CanvasView): MoveGesture {
+function takeHold(kind: GripGesture["kind"], pointers: CanvasPointers, view: CanvasView): GripGesture {
   const { center, spread } = pointerSpan(pointers, view.corner);
-  return { kind: "move", pointers, hold: { viewport: view.viewport, center, spread }, view };
+  return { kind, pointers, hold: { viewport: view.viewport, center, spread }, view };
 }
 
-/** If `device` moves the map, any other device's drag ends: it does
- * nothing more until that device presses again. */
+/** If `device` moves the map, any other device's move ends: its pointers do
+ * nothing more until they press again. Presses and still pointers stay. */
 function movesAlone(gestures: CanvasGestures, device: PointerDevice): CanvasGestures {
   if (gestures[device].kind !== "move") return gestures;
   const next = { ...gestures };
@@ -1365,8 +1375,9 @@ function movesAlone(gestures: CanvasGestures, device: PointerDevice): CanvasGest
 
 /** A pointer went down on the canvas. A primary pointer is a new press; if
  * its device's gesture was still going, that gesture's release was never
- * seen. Another pointer of a device that is already pressing or moving joins
- * it, and all its pointers take hold of the map where they are. */
+ * seen. Another pointer of a device that is already pressing or holding the
+ * map joins it, and all its pointers take hold of the map where they are:
+ * still after a press, moving if they were. A landing moves nothing. */
 export function gesturePointerDown(
   gestures: CanvasGestures,
   pointer: CanvasPointer,
@@ -1374,11 +1385,13 @@ export function gesturePointerDown(
   view: CanvasView,
 ): CanvasGestures {
   const gesture = gestures[pointer.device];
-  const next =
+  const next: CanvasGesture =
     primary || gesture.kind === "idle"
       ? press(pointer)
-      : takeHold(gesture.kind === "press" ? [gesture.pointer, pointer] : [...gesture.pointers, pointer], view);
-  return movesAlone({ ...gestures, [pointer.device]: next }, pointer.device);
+      : gesture.kind === "press"
+        ? takeHold("still", [gesture.pointer, pointer], view)
+        : takeHold(gesture.kind, [...gesture.pointers, pointer], view);
+  return { ...gestures, [pointer.device]: next };
 }
 
 function step(
@@ -1397,29 +1410,37 @@ function step(
       }
       // Past the slop: a drag that holds the map where the pointer went down,
       // so it moves the map exactly as far as the pointer has moved.
-      return step(takeHold([{ ...pointer, ...from }], view), pointer, view);
+      return step(takeHold("still", [{ ...pointer, ...from }], view), pointer, view);
     }
+    case "still":
     case "move": {
-      if (!gesture.pointers.some((held) => held.id === pointer.id)) return { gesture, viewport: null };
+      const index = gesture.pointers.findIndex((held) => held.id === pointer.id);
+      if (index < 0) return { gesture, viewport: null };
+      const was = gesture.pointers[index];
+      const [first, ...rest] = gesture.pointers.map((held) => (held.id === pointer.id ? pointer : held));
+      const pointers: CanvasPointers = [first, ...rest];
+      // The map moves only when one of the first two pointers moves: a third
+      // is carried along, and an event that moves no pointer (a change of
+      // pressure) moves nothing.
+      if (index > 1 || (was.x === pointer.x && was.y === pointer.y)) {
+        return { gesture: { ...gesture, pointers }, viewport: null };
+      }
       // Take hold of the map again, as it is and where the pointers were, and
       // apply this move from there: when something else moved the map since
       // this gesture did, or when two pointers took hold at one point, which
       // gives no spread to pinch from.
       const regrip = !sameView(view, gesture.view) || (gesture.pointers.length > 1 && gesture.hold.spread === 0);
-      const moving = regrip ? takeHold(gesture.pointers, view) : gesture;
-      const [first, ...rest] = moving.pointers.map((held) => (held.id === pointer.id ? pointer : held));
-      const pointers: CanvasPointers = [first, ...rest];
+      const { hold } = regrip ? takeHold(gesture.kind, gesture.pointers, view) : gesture;
       const { center, spread } = pointerSpan(pointers, view.corner);
-      const { hold } = moving;
       const scale = hold.spread > 0 ? (hold.viewport.scale * spread) / hold.spread : hold.viewport.scale;
       const viewport = moveViewport(hold.viewport, hold.center, center, scale);
-      return { gesture: { ...moving, pointers, view: { viewport, corner: view.corner } }, viewport };
+      return { gesture: { kind: "move", pointers, hold, view: { viewport, corner: view.corner } }, viewport };
     }
   }
 }
 
 /** A pointer moved: the gestures after it, and where the map goes if it
- * moves. A press that passes its slop takes the map from any other device. */
+ * moves. Pointers that start moving the map take it from any other device. */
 export function gesturePointerMove(
   gestures: CanvasGestures,
   pointer: CanvasPointer,
@@ -1435,10 +1456,11 @@ function release(gesture: CanvasGesture, pointerId: number, view: CanvasView): C
       return gesture;
     case "press":
       return gesture.pointer.id === pointerId ? { kind: "idle" } : gesture;
+    case "still":
     case "move": {
       if (!gesture.pointers.some((held) => held.id === pointerId)) return gesture;
       const [first, ...rest] = gesture.pointers.filter((held) => held.id !== pointerId);
-      return first ? takeHold([first, ...rest], view) : { kind: "idle" };
+      return first ? takeHold(gesture.kind, [first, ...rest], view) : { kind: "idle" };
     }
   }
 }
@@ -1450,8 +1472,8 @@ export function gesturePointerUp(gestures: CanvasGestures, pointer: CanvasPointe
 }
 
 /** A device's gesture is over without a release: its pointer pressed again
- * somewhere else, so the release was missed, or the control it pressed left
- * the page. */
+ * somewhere else, or the page lost focus, so the release was missed; or the
+ * control it pressed left the page. */
 export function gestureEnd(gestures: CanvasGestures, device: PointerDevice): CanvasGestures {
   return gestures[device].kind === "idle" ? gestures : { ...gestures, [device]: { kind: "idle" } };
 }
