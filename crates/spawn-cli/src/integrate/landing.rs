@@ -471,6 +471,49 @@ fn advance_d6_main(
     })
 }
 
+/// The snapshot at `oid` in this D6 project's ledger, importing `mirror`
+/// when the row is absent: the gate may have judged a source main D6 had not
+/// imported yet, and the landing pushed, so the mirror holds the candidate
+/// as main and the base as its ancestor. An import never moves an existing
+/// D6 main. `what` names the absent row in the error when an import leaves
+/// it absent; a row that exists is never imported over.
+fn ensure_landed_snapshot(
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+    mirror: &Path,
+    oid: &spawn_cas::GitOid,
+    reason: &str,
+    what: &str,
+) -> Result<spawn_host::LedgerSnapshot, String> {
+    let find = || {
+        d6.ledger()
+            .get_snapshot_by_oid(oid)
+            .map_err(|error| error.to_string())
+    };
+    if let Some(snap) = find()? {
+        return Ok(snap);
+    }
+    spawn_host::GitBorderAdapter::new()
+        .import_bare_repo(
+            d6.store(),
+            d6.ledger().as_ref(),
+            d6.project_name(),
+            mirror,
+            reason,
+        )
+        .map_err(|error| {
+            format!(
+                "import {what} into D6 project {}: {error}",
+                d6.project_name()
+            )
+        })?;
+    find()?.ok_or_else(|| {
+        format!(
+            "{what} has no snapshot row in D6 project {}",
+            d6.project_name()
+        )
+    })
+}
+
 fn land_d6_main(
     store: &std::sync::Arc<PostgresStore>,
     root: &Path,
@@ -482,58 +525,6 @@ fn land_d6_main(
     let d6 = workspace.d6_workspace();
     let oid = spawn_cas::GitOid::parse_hex(candidate)
         .map_err(|error| format!("landing candidate {candidate}: {error}"))?;
-    let Some(candidate_snap) = d6
-        .ledger()
-        .get_snapshot_by_oid(&oid)
-        .map_err(|error| error.to_string())?
-    else {
-        // A git-only project: the candidate is not a D6 snapshot, and the
-        // project owns no D6 main to advance.
-        return Ok(());
-    };
-    let task_base = task
-        .base
-        .as_deref()
-        .ok_or_else(|| format!("landing task {} has no base to land", task.id))?;
-    let base_oid = spawn_cas::GitOid::parse_hex(task_base)
-        .map_err(|error| format!("landing base {task_base}: {error}"))?;
-    // The gate may have judged a main that D6 has not imported yet (the
-    // source moved on first): import the source's main here, so the landed
-    // task's base is a row `spawn_ref_land_main` can place.
-    if d6
-        .ledger()
-        .get_snapshot_by_oid(&base_oid)
-        .map_err(|error| error.to_string())?
-        .is_none()
-    {
-        spawn_host::GitBorderAdapter::new()
-            .import_bare_repo(
-                d6.store(),
-                d6.ledger().as_ref(),
-                d6.project_name(),
-                mirror,
-                "landing base",
-            )
-            .map_err(|error| {
-                format!(
-                    "import the landed task {} base {task_base} into D6 project {}: {error}",
-                    task.id,
-                    d6.project_name()
-                )
-            })?;
-        if d6
-            .ledger()
-            .get_snapshot_by_oid(&base_oid)
-            .map_err(|error| error.to_string())?
-            .is_none()
-        {
-            return Err(format!(
-                "the landed task {} base {task_base} has no snapshot row in D6 project {}",
-                task.id,
-                d6.project_name()
-            ));
-        }
-    }
     let refs = d6
         .ledger()
         .list_refs(Some(d6.project_name()))
@@ -542,15 +533,37 @@ fn land_d6_main(
         .iter()
         .find(|row| row.name == "main" && row.kind == spawn_host::D6RefKind::Main)
     else {
+        // A git-only project: the candidate is not a D6 snapshot, and the
+        // project owns no D6 main to advance.
         return Ok(());
     };
-    if main.snapshot == candidate_snap.id {
-        return Ok(());
-    }
-    if d6_reaches(d6.ledger().as_ref(), &candidate_snap.id, &main.snapshot)? {
-        return Ok(());
-    }
     let expected = main.snapshot.clone();
+    let candidate_snap = ensure_landed_snapshot(
+        d6,
+        mirror,
+        &oid,
+        "landing candidate",
+        &format!("the landed candidate {candidate}"),
+    )?;
+    if expected == candidate_snap.id {
+        return Ok(());
+    }
+    if d6_reaches(d6.ledger().as_ref(), &candidate_snap.id, &expected)? {
+        return Ok(());
+    }
+    let task_base = task
+        .base
+        .as_deref()
+        .ok_or_else(|| format!("landing task {} has no base to land", task.id))?;
+    let base_oid = spawn_cas::GitOid::parse_hex(task_base)
+        .map_err(|error| format!("landing base {task_base}: {error}"))?;
+    ensure_landed_snapshot(
+        d6,
+        mirror,
+        &base_oid,
+        "landing base",
+        &format!("the landed task {} base {task_base}", task.id),
+    )?;
     let _journal_lock = d6
         .store()
         .lock_refs_journal()

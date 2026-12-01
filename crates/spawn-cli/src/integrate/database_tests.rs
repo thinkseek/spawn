@@ -3905,6 +3905,99 @@ fn an_accepted_landing_catches_d6_main_up_to_the_landed_git_main() {
     let _ = std::fs::remove_dir_all(&w.base);
 }
 
+/// P1-3 (the live mechanism): D6's main is many commits behind the source's
+/// when the gate builds a git candidate, because the source moved on and was
+/// never imported again. The accepted landing imports the source and advances
+/// D6's main over the whole lag; the task is recorded landed only once D6's
+/// main is the landed git main.
+#[test]
+fn an_accepted_landing_catches_up_a_d6_main_many_commits_behind() {
+    let tag = "d6-long-lag";
+    let (base, source, scenarios, integrator) = world(tag, "exit 1\n");
+    let db = Db::new(&tag.replace('-', "_"));
+    let mirror = mirror_of(&integrator, &source);
+    let first_main = source_main(&source);
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    let agent = agent_of(&db, mission, task);
+    let root = integrator.judge.root.clone();
+    let project = {
+        let repo =
+            crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
+                .expect("open the mission's D6 store");
+        let d6 = repo.d6_workspace();
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                Path::new(&mirror),
+                "mission source",
+            )
+            .expect("import the mirror into D6");
+        d6.project_name().to_string()
+    };
+    // The source's main moves on many commits while D6's main stays at the
+    // first import: the fork path never moves an existing D6 main.
+    let mut moved = first_main.clone();
+    for step in 0..12 {
+        moved = main_moves(&base, &source, &format!("moved-{step}.txt"));
+    }
+    crate::sources::refresh(Path::new(&mirror), &source).expect("refresh main");
+    // The agent's work on the moved main. Neither the moved main nor the work
+    // is a D6 snapshot, so the gate's candidate is a git merge, the live
+    // shape of `judge_pushed`'s git branch.
+    let pushed = push_work(&base, &source, &agent, "work.txt");
+    git(&[
+        "--git-dir",
+        &mirror,
+        "fetch",
+        "-q",
+        &source,
+        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
+    ])
+    .expect("fetch the branch into the mirror");
+    let candidate = super::landing_candidate(&mirror, &moved, &pushed, "Land the work (task 0)")
+        .expect("a git landing candidate")
+        .expect("a clean merge");
+    let repo = crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
+        .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        first_main,
+        "D6's main is many commits behind the source's"
+    );
+    db.record(&json!({"type": "task.gated", "id": task, "revision": 0,
+                      "verdict": "accepted", "base": moved, "candidate": candidate,
+                      "project": project}));
+    let landed = super::land(
+        &db.store,
+        &root,
+        Path::new(&mirror),
+        &source,
+        &ready_task(&db, task),
+    )
+    .expect("the accepted landing");
+    assert_eq!(landed, super::Landing::Landed);
+    assert_eq!(source_main(&source), candidate, "git landed the candidate");
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        candidate,
+        "D6's main caught up over the whole lag to the landed git main"
+    );
+    assert_eq!(task_state(&db, mission, task), "landed");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// P1-3: a landing whose D6 advance is refused keeps the task `landing` and
 /// D6's main where it was. The git push happened, so the next pass finds main
 /// at the candidate and retries; the task is never recorded landed while D6's
