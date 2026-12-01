@@ -65,7 +65,7 @@ pub const MIN_TOKEN: usize = 16;
 /// The most bytes a token file may hold.
 pub const MAX_TOKEN_FILE: u64 = 4096;
 /// The result files the bridge reads back.
-pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", "bundle"];
+pub const RESULT_FILES: [&str; 4] = [results::META, results::LOG, "verdict", results::BUNDLE];
 /// Worker threads of the admin listener: one integrator, a few requests.
 pub const WORKERS: usize = 2;
 /// The name every scratch file of the bridge starts with (under
