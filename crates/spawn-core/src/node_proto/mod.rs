@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod agent_events;
+pub mod cas_sync;
 pub mod codec;
 pub mod grant;
 pub mod json;
@@ -27,6 +28,12 @@ pub const VERSION: u64 = 1;
 pub enum Limit {
     /// A heartbeat body: hard cap 4 KB.
     Beat,
+    /// A CAS presence-probe request batch: 512 KiB.
+    CasHave,
+    /// A single CAS object/chunk/tree/snapshot/commit/chunk-index transfer: 4 MiB.
+    CasObject,
+    /// A workspace checkpoint declaration: 64 KiB.
+    Checkpoint,
     /// A spec body: 64 KB.
     Spec,
     /// A batch of locally fused `agent.observed` events: 256 KiB.
@@ -52,7 +59,9 @@ impl Limit {
     pub const fn bytes(self) -> usize {
         match self {
             Self::Beat => 4096,
-            Self::Spec | Self::Verdict => 64 * 1024,
+            Self::CasHave => 512 * 1024,
+            Self::CasObject => 4 * 1024 * 1024,
+            Self::Checkpoint | Self::Spec | Self::Verdict => 64 * 1024,
             Self::AgentEvents | Self::ResultMeta => 256 * 1024,
             Self::Enroll => 64 * 1024 + 1024,
             Self::GetBody => 0,
@@ -141,7 +150,8 @@ impl Error {
         match self {
             Self::Signature | Self::Key => Refusal::BadSignature,
             Self::TooLarge {
-                limit: Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle,
+                limit:
+                    Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle | Limit::CasObject,
                 ..
             } => Refusal::TooLarge,
             _ => Refusal::BadRequest,

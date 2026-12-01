@@ -19,6 +19,8 @@ pub mod admin;
 pub mod artifacts;
 /// In-memory node public-key cache with TTL and capacity eviction.
 pub mod cache;
+/// Cross-host D6 CAS incremental sync and checkpoint handlers.
+pub mod cas_sync;
 /// Environment and CLI configuration parsing.
 pub mod config;
 /// Request validation, signature checks, and PostgreSQL gateway handlers.

@@ -468,6 +468,41 @@ impl Store {
         self.stream_blob_with(digest, &mut out, on_damage)?;
         Ok(out)
     }
+
+    /// Persist a validated [`ChunkIndex`] into `chunk-index/` and record its
+    /// logical `file_id` access in `namespace`.
+    pub fn put_chunk_index(&self, namespace: &str, index: &ChunkIndex) -> Result<(), CasError> {
+        if index.file_id.algo() != crate::Algo::Sha256
+            || index
+                .chunks
+                .iter()
+                .any(|c| c.id.algo() != crate::Algo::Sha256)
+        {
+            return Err(bad_format("chunk index requires sha256 digests"));
+        }
+        let encoded = index.encode()?;
+        if encoded.len() > CHUNK_MAX {
+            return Err(CasError::TooLarge {
+                kind: "chunk index",
+                size: encoded.len(),
+                max: CHUNK_MAX,
+            });
+        }
+        self.write_chunk_index(namespace, &index.file_id, &encoded)
+    }
+
+    /// Read and validate the raw `spawn-chunks-v1` bytes for `file_digest`.
+    pub fn read_chunk_index_bytes(&self, file_digest: &Digest) -> Result<Vec<u8>, CasError> {
+        let bytes = self.read_plain_bytes(&self.chunk_index_path(file_digest))?;
+        let index = ChunkIndex::decode(&bytes)?;
+        if &index.file_id != file_digest {
+            return Err(CasError::CorruptIndex {
+                want: file_digest.clone(),
+                reason: "file_id mismatches requested digest",
+            });
+        }
+        Ok(bytes)
+    }
 }
 
 impl Hasher {

@@ -51,6 +51,7 @@ fn gateway() -> Gateway {
         public_prefix: String::new(),
         artifacts: "/data/artifacts".into(),
         results,
+        cas_dir: None,
         clock: system_clock(),
         connector,
     })
