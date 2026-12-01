@@ -189,6 +189,15 @@ create index if not exists spawn_events_name_time
 create index if not exists spawn_events_claude_time
     on spawn_events (session_id, recorded_at_ms, id) where source = 'claude';
 
+-- A remote agent job's own events (AR-5C), found by its execution without
+-- reading the rest: its usage (source `usage`) and its node's
+-- `agent.observed` entries, which tell a remotely delivered task's activity
+-- (`TASK_ACTIVITY`) and none of which is any local session's.
+create index if not exists spawn_events_remote_execution
+    on spawn_events (execution_id, id)
+    where execution_id is not null
+      and (source = 'usage' or event_name = 'agent.observed');
+
 -- Projection: one row per session, written by `spawn_append` in the same
 -- transaction as the event, so `agent_state`, `agent_status` and
 -- `agent_freshness` read one row instead of folding the log. The log stays
@@ -3083,9 +3092,11 @@ begin
           from changed m
          cross join lateral (
                select coalesce(
-                   -- A remote agent job's execution is its job (AR-5C): its task.
+                   -- A remote agent job's execution is `exec_<job_id>` (AR-5C):
+                   -- its job's task.
                    (select j.task_id from spawn_remote_jobs j
-                     where j.job_id = m.execution_id and j.kind = 'agent'),
+                     where left(m.execution_id, 5) = 'exec_'
+                       and j.job_id = substr(m.execution_id, 6) and j.kind = 'agent'),
                    (select k.id from mission_tasks k
                      where k.agent_id = m.agent_id and k.created_at_ms <= m.at_ms
                      order by k.created_at_ms desc, k.id desc limit 1),
@@ -9471,7 +9482,8 @@ begin
         v_sizes := v_sizes || jsonb_build_array(p_beat #> '{scratch_budget_mb,free}',
                                                 p_beat #> '{scratch_budget_mb,total}');
     end if;
-    if jsonb_typeof(v_disks) is distinct from 'array' or jsonb_array_length(v_disks) > 8 then
+    if (case when jsonb_typeof(v_disks) = 'array' then jsonb_array_length(v_disks) > 8
+             else true end) then
         return false;
     end if;
     for v in select d from jsonb_array_elements(v_disks) d loop
@@ -9483,8 +9495,8 @@ begin
     end loop;
     -- Every size first, so the casts below cannot fail.
     for v in select x from jsonb_array_elements(v_sizes) x loop
-        if jsonb_typeof(v) is distinct from 'number' or v::text !~ '^[0-9]{1,16}$'
-           or v::text::numeric > c_max then
+        if (case when jsonb_typeof(v) = 'number' and v::text ~ '^[0-9]{1,16}$'
+                 then v::text::numeric > c_max else true end) then
             return false;
         end if;
     end loop;
@@ -9521,7 +9533,8 @@ begin
         end if;
         v_mounts := v_mounts || v_mount;
     end loop;
-    if jsonb_typeof(v_unready) is distinct from 'array' or jsonb_array_length(v_unready) > 8 then
+    if (case when jsonb_typeof(v_unready) = 'array' then jsonb_array_length(v_unready) > 8
+             else true end) then
         return false;
     end if;
     v_prev := null;
@@ -9538,10 +9551,11 @@ begin
         return false;
     end if;
     if v_misuse is not null then
-        if jsonb_typeof(v_misuse) is distinct from 'object'
-           or jsonb_typeof(v_misuse -> 'paths') is distinct from 'array'
-           or jsonb_array_length(v_misuse -> 'paths') not between 1 and 4
-           or jsonb_typeof(v_misuse -> 'recommend') is distinct from 'string' then
+        if (case when jsonb_typeof(v_misuse) = 'object'
+                      and jsonb_typeof(v_misuse -> 'paths') = 'array'
+                 then jsonb_array_length(v_misuse -> 'paths') not between 1 and 4
+                      or jsonb_typeof(v_misuse -> 'recommend') is distinct from 'string'
+                 else true end) then
             return false;
         end if;
         v_mount := v_misuse ->> 'recommend';
@@ -9586,10 +9600,10 @@ language sql immutable as $$
 create or replace function spawn_node_ready(p_beat jsonb) returns boolean
 language sql immutable as $$
     select coalesce(p_beat ->> 'state', 'idle') <> 'draining'
-       and case when p_beat ? 'unready_reasons'
-                then jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
-                     and jsonb_array_length(p_beat -> 'unready_reasons') = 0
-                else true end $$;
+       and case when not (p_beat ? 'unready_reasons') then true
+                when jsonb_typeof(p_beat -> 'unready_reasons') = 'array'
+                then jsonb_array_length(p_beat -> 'unready_reasons') = 0
+                else false end $$;
 
 -- Null when the node `p_name` (its `p_spec`, what its beat says is free
 -- `p_avail`, its warm bases and 1-minute load) may not run `p_job`.
@@ -9636,7 +9650,11 @@ begin
     end if;
     o_cost := p_job.cost;
     if not spawn_node_fits(p_avail, o_cost) then                        -- W1: spill L0 -> L1
-        if not (o_cost ? 'tmpfs_mb') then
+        -- Only a positive L0 charge, never onto an L1 one (a zero L0 key
+        -- must not replace it).
+        if not coalesce(case when jsonb_typeof(o_cost -> 'tmpfs_mb') = 'number'
+                                  and not (o_cost ? 'scratch_mb')
+                             then (o_cost ->> 'tmpfs_mb')::numeric > 0 end, false) then
             o_cost := null;
             return;
         end if;
@@ -10030,11 +10048,15 @@ end $$;
 --
 -- AR-5C: a terminal named after an `agent` job this node holds or held
 -- (the control plane sends `inputs.terminal = job_id`) is that job's
--- execution: its events carry `execution_id = job_id`, and the payload's
+-- execution: its events carry `execution_id = 'exec_' || job_id` (an
+-- execution id as every reader of the log parses it), and the payload's
 -- `usage` entries (`model.usage`, one per model call, keyed as the entry
 -- that carried it) are recorded under it, so the cost fold finds the job's
 -- task. They are source `usage`, the entries `observer`: an observation's
--- key never shadows a usage record's, nor the reverse. Usage of a terminal that is no job's is dropped, counted.
+-- key never shadows a usage record's, nor the reverse. A usage record's
+-- `message_id` is the job's (`remote:<job_id>:<message_id>`): a call of
+-- one job never merges into another job's, or a local session's, in the
+-- fold. Usage of a terminal that is no job's is dropped, counted.
 create or replace function spawn_node_gw_agent_events(
     p_node_id text, p_boot_id text, p_terminal text, p_payload jsonb
 ) returns jsonb language plpgsql security definer as $$
@@ -10102,7 +10124,7 @@ begin
     -- lease was fenced or requeued (W3), so its late usage still lands
     -- under the job's execution; `excluded_nodes` a holder from before
     -- `holders`.
-    select j.job_id into v_execution from spawn_remote_jobs j
+    select 'exec_' || j.job_id into v_execution from spawn_remote_jobs j
      where j.job_id = p_terminal and j.kind = 'agent'
        and (j.node_id = p_node_id or p_node_id = any(j.holders)
             or p_node_id = any(j.excluded_nodes));
@@ -10124,7 +10146,8 @@ begin
     -- members spawn_cost_record reads (non-empty message id and model,
     -- integer time and token counts), keyed as the events are.
     v_usage := coalesce(p_payload -> 'usage', '[]'::jsonb);
-    if jsonb_typeof(v_usage) is distinct from 'array' or jsonb_array_length(v_usage) > 200 then
+    if (case when jsonb_typeof(v_usage) = 'array' then jsonb_array_length(v_usage) > 200
+             else true end) then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
     end if;
@@ -10212,8 +10235,11 @@ begin
     else
         for v_ev in select value from jsonb_array_elements(v_usage) loop
             select a.out_inserted into v_inserted
-              from spawn_append_trusted(v_agent, v_session, v_execution, 'usage',
-                                        v_ev ->> 'source_event_id', v_ev -> 'kind') a;
+              from spawn_append_trusted(
+                       v_agent, v_session, v_execution, 'usage', v_ev ->> 'source_event_id',
+                       jsonb_set(v_ev -> 'kind', '{detail,message_id}',
+                                 to_jsonb('remote:' || p_terminal || ':'
+                                          || (v_ev #>> '{kind,detail,message_id}')))) a;
             if v_inserted then
                 v_usage_inserted := v_usage_inserted + 1;
             end if;
@@ -10398,20 +10424,34 @@ begin
     return true;
 end $$;
 
+-- Whether `p_target` is a gateway path as `spawn_core::node_proto::
+-- check_target` takes it (rule 3): `/node/v1/` then 1 to 220 of
+-- `[A-Za-z0-9._:/-]`, an optional query of 1 to 200 `[A-Za-z0-9._=&-]`;
+-- no `//` (the tail never starts with `/`), no `.` or `..` segment.
+create or replace function spawn_node_target_ok(p_target text) returns boolean
+language sql immutable as $$
+    select coalesce(p_target ~ '^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$'
+                    and split_part(substr(p_target, 10), '?', 1) !~ '^/|//|(^|/)\.\.?(/|$)',
+                    false) $$;
+
 -- The integrator's enqueue. `p_job`: {job_id, kind, cell_id?, priority?,
 -- judging_id?, mission_id?, task_id?, spec, requires, cost, base_commit?,
 -- max_attempts?, queue_wait_ms?, attended_on?}. Returns the job's id.
 -- What is wrong with agent job `p_job` (null: nothing), as agent runtime 2
 -- (Go `startRuntime2`), the gateway's grant (`Grant::validate`) and the
 -- ledger read it, so a job queued here is never one the gateway refuses
--- to grant: its terminal is its job (the ledger ties the terminal's usage
--- to the job by it); a workspace (`repo` a slug without `..`, `base` a
+-- to grant: its id a terminal and an execution id's body (no `.`: the
+-- ledger's events name `exec_<job_id>`); its terminal is its job (the
+-- ledger ties the terminal's usage to the job by it); a workspace (`repo` a slug without `..`, `base` a
 -- full commit), no `working_dir`; a known `prompt_mode`, and a non-empty
 -- `resume_native_session_id` exactly under `resume`; the optional inputs
 -- strings, the timeouts integers below 2^53; env names only of
--- `AGENT_GRANT_ENV`, string values; the grant within 8 KiB (bounded from
--- above by the spec's text); one slot of its engine's pool; never both
--- tiers; unattended exactly when `oneshot`, then an engine that needs no
+-- `AGENT_GRANT_ENV`, string values; `spec.requires` the holds (`registry`,
+-- `web_lock`, `toolchain`, `pg`: strings) and `spec.artifact_urls` the
+-- artifacts (a known role, a `sha256:` digest, an integer size, a gateway
+-- path or an `https://` URL) the gateway's `JobSpec` reads; the grant
+-- within 8 KiB (bounded from above by the spec's text); one slot of its
+-- engine's pool; a tier key only as a positive number; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
 -- operator and one tier charged; attended, never L0 (the jail's tmpfs).
 create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
 language plpgsql immutable as $$
@@ -10427,11 +10467,17 @@ declare
     v_unattended boolean := p_job ->> 'attended_on' is null;
     v_mode text := p_job #>> '{spec,inputs,prompt_mode}';
     v_env jsonb := coalesce(nullif(p_job #> '{spec,env}', 'null'::jsonb), '{}'::jsonb);
+    v_requires jsonb := coalesce(nullif(p_job #> '{spec,requires}', 'null'::jsonb), '{}'::jsonb);
+    v_artifacts jsonb := coalesce(nullif(p_job #> '{spec,artifact_urls}', 'null'::jsonb),
+                                  '[]'::jsonb);
     c_env constant text[] := array['LANG', 'TERM', 'NO_COLOR', 'SPAWN_AGENT_MODEL',
                                    'SPAWN_EXECUTION_ID', 'SPAWN_SESSION_ID', 'SPAWN_TASK_ID',
                                    'SPAWN_MISSION_ID', 'CLAUDE_MODEL', 'ANTHROPIC_MODEL',
                                    'OPENAI_MODEL'];
 begin
+    if coalesce(p_job ->> 'job_id', '') !~ '^[a-z0-9][a-z0-9_-]{7,63}$' then
+        return 'job_id';
+    end if;
     if jsonb_typeof(v_inputs) is distinct from 'object'
        or coalesce(v_engine, '') !~ '^[a-z0-9][a-z0-9_-]{0,31}$' then
         return 'engine';
@@ -10477,14 +10523,43 @@ begin
              end) then
         return 'env';
     end if;
+    if (case when jsonb_typeof(v_requires) <> 'object' then true
+             else exists (select 1 from jsonb_each(v_requires) h
+                           where h.key in ('registry', 'web_lock', 'toolchain', 'pg')
+                             and jsonb_typeof(h.value) not in ('null', 'string'))
+             end) then
+        return 'requires';
+    end if;
+    if (case when jsonb_typeof(v_artifacts) <> 'array' then true
+             else exists (select 1 from jsonb_array_elements(v_artifacts) a
+                           where case when jsonb_typeof(a) <> 'object' then true
+                                      else coalesce(a ->> 'role', '') not in
+                                               ('delta_bundle', 'baseline_bundle', 'controller_pack')
+                                           or jsonb_typeof(a -> 'role') is distinct from 'string'
+                                           or jsonb_typeof(a -> 'digest') is distinct from 'string'
+                                           or (a ->> 'digest') !~ '^sha256:[0-9a-f]{64}$'
+                                           or jsonb_typeof(a -> 'size') is distinct from 'number'
+                                           or (a -> 'size')::text !~ '^[0-9]{1,16}$'
+                                           or jsonb_typeof(a -> 'url') is distinct from 'string'
+                                           or not (case when left(a ->> 'url', 1) = '/'
+                                                        then spawn_node_target_ok(a ->> 'url')
+                                                        else left(a ->> 'url', 8) = 'https://' end)
+                                      end)
+             end) then
+        return 'artifact_urls';
+    end if;
     if octet_length(v_inputs::text) + octet_length(v_env::text) + octet_length(v_cost::text)
-       + 512 > 8192 then
+       + octet_length(v_requires::text) + octet_length(v_artifacts::text) + 512 > 8192 then
         return 'size';
     end if;
     if (v_cost -> ('agent_' || v_engine)) is distinct from '1'::jsonb then
         return 'engine slot';
     end if;
-    if v_l0 and v_l1 then
+    if v_l0 and v_l1
+       or exists (select 1 from unnest(array['tmpfs_mb', 'scratch_mb']) as k
+                   where v_cost ? k
+                     and case when jsonb_typeof(v_cost -> k) <> 'number' then true
+                              else (v_cost ->> k)::numeric <= 0 end) then
         return 'tier';
     end if;
     if v_unattended <> (coalesce(v_mode, '') = 'oneshot') then
@@ -10600,8 +10675,10 @@ begin
     if not found or v_j.node_id = any(v_j.excluded_nodes) then
         return jsonb_build_object('ok', false);
     end if;
-    v_spill := p_evidence = 'tmpfs_budget_exceeded' and v_j.cost ? 'tmpfs_mb'
-               and p_next = 'queued';
+    v_spill := p_evidence = 'tmpfs_budget_exceeded' and p_next = 'queued'
+               and coalesce(case when jsonb_typeof(v_j.cost -> 'tmpfs_mb') = 'number'
+                                      and not (v_j.cost ? 'scratch_mb')
+                                 then (v_j.cost ->> 'tmpfs_mb')::numeric > 0 end, false);
     v_max_attempts := v_j.max_attempts + case when v_spill then 1 else 0 end;
     v_poison := coalesce(p_strike, false) and cardinality(v_j.fault_nodes) >= 1
                 and not (v_j.node_id = any(v_j.fault_nodes));
@@ -10751,7 +10828,7 @@ begin
         'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
         'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
-        'spawn_remote_agent_job_problem(jsonb)'] loop
+        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;

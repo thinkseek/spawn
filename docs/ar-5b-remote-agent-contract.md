@@ -118,8 +118,16 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   of that id this node holds or ever held (`holders`, every node a lease
   of the job was granted to, kept through a fence and a W3 requeue) and
   records the terminal's events, and the payload's `usage`, with
-  `execution_id = job_id`. `spawn_cost_record` gives a message of such an
-  execution the job's `task_id` first. Usage of a terminal that is no
+  `execution_id = exec_<job_id>` (an execution id, so typed readers such
+  as `read_global` parse it; the grant's `SPAWN_EXECUTION_ID` env is
+  unchanged). Each usage entry's `message_id` is stored as
+  `remote:<job_id>:<message_id>`, so two remote jobs and a local session
+  that report the same message id are three cost rows.
+  `spawn_cost_record` gives a message of such an execution the job's
+  `task_id` first. A task delivered to a remote job is busy by that job's
+  usage and `agent.observed` entries (`task_activity`, read by
+  `task_stalled`), and remote usage is never a session fact for the
+  Observer. Usage of a terminal that is no
   job's is dropped and counted (`usage_dropped`); the node's answer is
   unchanged, the gateway logs the new members.
 - **Returns.** Events go through `agent-events`. The result body is the
@@ -136,12 +144,17 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
 - **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
   agent runtime 2 or the gateway's grant would refuse
   (`spawn_remote_agent_job_problem`), so a queued job is never one the
-  gateway cannot grant: its terminal not its job, no workspace or a
+  gateway cannot grant: an id that is not an execution id's body (a
+  `.`), its terminal not its job, no workspace or a
   `working_dir`, an unknown `prompt_mode`, a `resume_native_session_id`
   missing or empty under `resume` or present outside it, an optional
   input of the wrong type, a timeout past 2^53, an env name outside
-  `AGENT_GRANT_ENV`, a grant over 8 KiB (bounded from above), no slot of
-  its engine's pool, both tiers, unattended (no `attended_on`) without
+  `AGENT_GRANT_ENV`, a `spec.requires` or `spec.artifact_urls` the
+  gateway's `JobSpec` would not read (holds not strings; an unknown role,
+  a digest not `sha256:`, a size not an integer, a URL neither a gateway
+  path as `check_target` takes it nor `https://`), a grant over 8 KiB
+  (bounded from above, those two included), no slot of its engine's pool,
+  a tier key not a positive number, both tiers, unattended (no `attended_on`) without
   `oneshot` or the reverse, an unattended engine outside `claude` and
   `codex` or charging no tier, an attended one charging L0.
 - **Placement.** A beat grants only while the node is ready
@@ -151,7 +164,9 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   another node never starve the ones behind them.
   `spawn_node_place` gives each queued job the cost to grant and a rank:
   L0 (`tmpfs_mb`) when it fits the beat's free RAM tier, else spilled to
-  L1 (`scratch_mb`, the same size) when that fits, else nothing. Ranks
+  L1 (`scratch_mb`, the same size) when that fits, else nothing. Only a
+  positive L0 charge with no L1 key spills, here and in W3, so a zero
+  `tmpfs_mb` never replaces a job's `scratch_mb`. Ranks
   prefer L0, a warm base, the most slot or CPU headroom, the most L0 left.
   A job younger than 10 s is left to a fresh, ready node of the cell that
   ranks strictly better. A spill at placement is not stored. A job the
@@ -167,6 +182,12 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   each upload reserves its whole result (metadata line, log, bundle) under
   the cap until it ends (`results::Spool`), so uploads at once never pass
   it together, and a retry of a stored result is credited what it holds.
+  One upload per result directory at a time; its `.part` files are
+  removed when it ends however it ends (the reservation's drop), a `.part`
+  no upload owns counts toward the cap, and the gateway sweeps every
+  `.part` when it opens the spool. A retry whose metadata differs from
+  the stored result is still checked in full (a corrupt body is
+  `bad_request`) before it is answered as a conflict.
   Past it a result is answered `503 busy` and the node sends it again.
   The integrator deletes `<results>/<job>.<epoch>/` once it judged the
   result. Concurrent agents are bounded by the engines' pools and the

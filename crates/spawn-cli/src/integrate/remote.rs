@@ -5054,7 +5054,7 @@ pub(super) mod tests {
             row(&judged),
             (TMPFS_BUDGET_EXCEEDED, false, Some(FaultNext::Queued))
         );
-        let outcome = settle(&ledger.store, &completed, &judged).unwrap();
+        let outcome = settle(&ledger.store, &completed, &judged).unwrap().fault();
         assert_eq!(
             outcome.and_then(FaultOutcome::next),
             Some(FaultNext::Queued)
