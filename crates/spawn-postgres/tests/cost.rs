@@ -1532,7 +1532,11 @@ fn appended(client: &mut impl postgres::GenericClient, session: &str) -> i64 {
         .query_one(
             "select out_id from spawn_append_trusted(replace($1, 'session_', 'agent_'), $1,
                                                      null, 'bridge', null, $2)",
-            &[&session, &json!({"name": "message.received", "detail": {}})],
+            &[
+                &session,
+                // A unit variant, as the store writes it: no `detail`.
+                &serde_json::to_value(EventKind::MessageReceived).expect("the kind"),
+            ],
         )
         .expect("append")
         .get(0)
@@ -1709,4 +1713,111 @@ fn a_fold_with_nothing_changed_takes_no_lock_and_no_id() {
     open.rollback().expect("rollback");
     held.commit().expect("release");
     assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+}
+
+/// Review round 5 of #391: the fold's pre-check makes the very selection the
+/// fold makes. A message held at 100 tokens, then lines of it at its time
+/// that are no usage (a count missing, a count that is not a number) change
+/// nothing: no error, no lock, no transaction id. A larger line is a change
+/// both see: it waits for the lock, then folds to it; then nothing again.
+#[test]
+fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
+    let (store, schema) = store("cost_fold_same_lines");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_same", "model-x", now),
+        [100, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+
+    let mut writer = admin(&schema);
+    let execution: String = writer
+        .query_one(
+            "select execution_id from spawn_events
+              where session_id = $1 and event_name = 'execution.started'",
+            &[&worker.session],
+        )
+        .expect("the execution")
+        .get(0);
+    let mut line = |key: &str, detail: Value| {
+        writer
+            .execute(
+                "select spawn_append_trusted($1, $2, $3, 'claude', $4,
+                                             jsonb_build_object('name', 'model.usage',
+                                                                'detail', $5::jsonb))",
+                &[&worker.agent, &worker.session, &execution, &key, &detail],
+            )
+            .expect("append");
+    };
+    // A count missing, with a larger input; a count that is not a number.
+    line(
+        "usage:missing",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 500, "cache_write_tokens": 0, "cache_read_tokens": 0}),
+    );
+    line(
+        "usage:malformed",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": "lots", "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+
+    let mut holder = admin(&schema);
+    let mut held = holder.transaction().expect("begin");
+    held.execute("select pg_advisory_xact_lock(1399957341)", &[])
+        .expect("hold the cost record's lock");
+    let mut client = admin(&schema);
+    let unchanged = |client: &mut postgres::Client| {
+        let mut open = client.transaction().expect("begin");
+        // A wait for the lock would fail here, not hang.
+        open.batch_execute("set local lock_timeout = '2s'")
+            .expect("lock timeout");
+        let folded: i32 = open
+            .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+            .expect("answered without the lock, and without an error")
+            .get(0);
+        let xid: Option<String> = open
+            .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+            .expect("xid")
+            .get(0);
+        open.commit().expect("commit");
+        (folded, xid)
+    };
+    assert_eq!(unchanged(&mut client), (0, None), "no usage in those lines");
+
+    // A larger line at the same time: a change, for both.
+    line(
+        "usage:larger",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 200, "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    let mut open = client.transaction().expect("begin");
+    open.batch_execute("set local lock_timeout = '500ms'")
+        .expect("lock timeout");
+    let waited = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect_err("a change waits for the lock");
+    assert_eq!(
+        waited.code(),
+        Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+        "{waited}"
+    );
+    open.rollback().expect("rollback");
+    held.commit().expect("release");
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let input: i64 = client
+        .query_one(
+            "select input_tokens from spawn_cost_messages where message_id = 'msg_same'",
+            &[],
+        )
+        .expect("held")
+        .get(0);
+    assert_eq!(input, 200, "the larger line, never the one missing a count");
+    assert_eq!(unchanged(&mut client), (0, None), "nothing changed again");
 }

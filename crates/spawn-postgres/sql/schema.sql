@@ -2951,25 +2951,54 @@ begin
         raise exception 'the prices are a JSON object, not %', p_prices;
     end if;
     perform spawn_lock_migrate_shared();
-    -- Nothing in the window the fold reads that it would change (a message
-    -- it does not hold, a larger usage, an earlier time: `changed` below,
-    -- line by line): nothing to write, no lock, no transaction id (an idle
-    -- pass holds the commit watermark back for no one).
+    -- Nothing in the window the fold reads that it would change (`changed`,
+    -- the very selection the fold makes below): nothing to write, no lock,
+    -- no transaction id (an idle pass holds the commit watermark back for no
+    -- one).
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
     if not exists (
-        select 1
+    with raw as (
+        -- A usage line's fields, each count and its time an integer or null
+        -- (never a cast error on a malformed line).
+        select e.id, e.recorded_at_ms, e.agent_id, e.session_id, e.execution_id,
+               x.d ->> 'message_id' as message_id, x.d ->> 'model' as model,
+               case when x.d ->> 'at_ms' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'at_ms')::bigint end as at_ms,
+               case when x.d ->> 'input_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'input_tokens')::bigint end as i,
+               case when x.d ->> 'output_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'output_tokens')::bigint end as o,
+               case when x.d ->> 'cache_write_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'cache_write_tokens')::bigint end as w,
+               case when x.d ->> 'cache_read_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'cache_read_tokens')::bigint end as r
           from spawn_events e
          cross join lateral (select e.kind -> 'detail' as d offset 0) x
-          left join spawn_cost_messages c on c.message_id = x.d ->> 'message_id'
          where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
            and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
-           and (c.message_id is null
-                or (x.d ->> 'input_tokens')::bigint + (x.d ->> 'output_tokens')::bigint
-                   + (x.d ->> 'cache_write_tokens')::bigint
-                   + (x.d ->> 'cache_read_tokens')::bigint
-                   > c.input_tokens + c.output_tokens + c.cache_write_tokens
-                     + c.cache_read_tokens
-                or (x.d ->> 'at_ms')::bigint < c.at_ms)) then
+    ), fresh as (
+        -- A line without its time or one of its four counts is no usage.
+        select * from raw
+         where at_ms is not null and i is not null and o is not null and w is not null
+           and r is not null
+    ), messages as (
+        -- The execution whose transcript held it first, its earliest line's
+        -- time and model, its largest usage.
+        select b.message_id, f.execution_id, f.agent_id, f.session_id, t.model, t.at_ms,
+               b.i, b.o, b.w, b.r, g.event_id, g.event_at_ms
+          from (select distinct on (message_id) message_id, i, o, w, r
+                  from fresh order by message_id, i + o + w + r desc nulls last, id) b
+          join (select distinct on (message_id) message_id, execution_id, agent_id, session_id
+                  from fresh order by message_id, id) f using (message_id)
+          join (select distinct on (message_id) message_id, model, at_ms
+                  from fresh order by message_id, at_ms, id) t using (message_id)
+          join (select message_id, max(id) as event_id, max(recorded_at_ms) as event_at_ms
+                  from fresh group by message_id) g using (message_id)
+    ), changed as (
+        select m.*
+          from messages m
+          left join spawn_cost_messages c on c.message_id = m.message_id
+         where c.message_id is null
+            or m.i + m.o + m.w + m.r
+               > c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens
+            or m.at_ms < c.at_ms
+    )
+    select 1 from changed) then
         return 0;
     end if;
     -- The cost record's lock (cost coverage 1b): the engine folds and the
@@ -2977,24 +3006,32 @@ begin
     -- message is never taken by both sides at once.
     perform pg_advisory_xact_lock(1399957341);
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
-    with fresh as (
+    with raw as (
+        -- A usage line's fields, each count and its time an integer or null
+        -- (never a cast error on a malformed line).
         select e.id, e.recorded_at_ms, e.agent_id, e.session_id, e.execution_id,
-               d ->> 'message_id' as message_id, d ->> 'model' as model,
-               (d ->> 'at_ms')::bigint as at_ms,
-               (d ->> 'input_tokens')::bigint as i, (d ->> 'output_tokens')::bigint as o,
-               (d ->> 'cache_write_tokens')::bigint as w,
-               (d ->> 'cache_read_tokens')::bigint as r
+               x.d ->> 'message_id' as message_id, x.d ->> 'model' as model,
+               case when x.d ->> 'at_ms' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'at_ms')::bigint end as at_ms,
+               case when x.d ->> 'input_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'input_tokens')::bigint end as i,
+               case when x.d ->> 'output_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'output_tokens')::bigint end as o,
+               case when x.d ->> 'cache_write_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'cache_write_tokens')::bigint end as w,
+               case when x.d ->> 'cache_read_tokens' ~ '^-?[0-9]{1,18}$' then (x.d ->> 'cache_read_tokens')::bigint end as r
           from spawn_events e
          cross join lateral (select e.kind -> 'detail' as d offset 0) x
          where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
-           and e.execution_id is not null and nullif(d ->> 'message_id', '') is not null
+           and e.execution_id is not null and nullif(x.d ->> 'message_id', '') is not null
+    ), fresh as (
+        -- A line without its time or one of its four counts is no usage.
+        select * from raw
+         where at_ms is not null and i is not null and o is not null and w is not null
+           and r is not null
     ), messages as (
         -- The execution whose transcript held it first, its earliest line's
         -- time and model, its largest usage.
         select b.message_id, f.execution_id, f.agent_id, f.session_id, t.model, t.at_ms,
                b.i, b.o, b.w, b.r, g.event_id, g.event_at_ms
           from (select distinct on (message_id) message_id, i, o, w, r
-                  from fresh order by message_id, i + o + w + r desc, id) b
+                  from fresh order by message_id, i + o + w + r desc nulls last, id) b
           join (select distinct on (message_id) message_id, execution_id, agent_id, session_id
                   from fresh order by message_id, id) f using (message_id)
           join (select distinct on (message_id) message_id, model, at_ms

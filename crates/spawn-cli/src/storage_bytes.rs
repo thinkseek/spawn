@@ -375,6 +375,33 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Option<std::thread::JoinHa
     })
 }
 
+/// What a reader of the script's output gathered, waited for until `stop`
+/// is set or `limit` (since `begun`) is reached: an error then, and the
+/// reader left running (a process the script left behind holds the pipe).
+fn gathered(
+    handle: Option<std::thread::JoinHandle<String>>,
+    stop: &AtomicBool,
+    begun: Instant,
+    limit: Duration,
+) -> Result<String, String> {
+    let Some(handle) = handle else {
+        return Ok(String::new());
+    };
+    while !handle.is_finished() {
+        if stop.load(Ordering::SeqCst) {
+            return Err("stopped by a hold".to_string());
+        }
+        if begun.elapsed() >= limit {
+            return Err(format!(
+                "stopped after its limit of {} s (its output stayed open)",
+                limit.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(handle.join().unwrap_or_default())
+}
+
 /// Run the extents script `script` under `nice -n 19 python3 -I -B` with
 /// `input` on its stdin; its JSON answer. It is stopped (killed) after
 /// `limit`, or as soon as `stop` is set.
@@ -437,13 +464,12 @@ pub(crate) fn run_script(
         return Err(why);
     };
     // It ended by itself (and is reaped: its id may name another process
-    // now, so no group is signalled).
-    let joined = |handle: Option<std::thread::JoinHandle<String>>| {
-        handle
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
-    };
-    let (stdout, stderr) = (joined(stdout), joined(stderr));
+    // now, so no group is signalled). Its output is waited for under the
+    // same stop and limit: a process it left behind may hold the pipes, and
+    // its readers are then left to it.
+    let read = |handle| gathered(handle, stop, begun, limit);
+    let stdout = read(stdout)?;
+    let stderr = read(stderr)?;
     if !status.success() {
         return Err(format!("it failed ({status}): {}", last_line(&stderr)));
     }
