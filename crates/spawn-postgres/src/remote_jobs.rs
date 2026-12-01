@@ -1523,6 +1523,73 @@ impl PostgresStore {
         )?)
     }
 
+    /// What a remote delivery of `task` and the collection of its agent's
+    /// return read (owner only, AR-5C): `{id, mission_id, state, brief,
+    /// agent_id, session_id, source, remote_job}` (`source` the mission's
+    /// first, or null; `remote_job` the job its latest `task.delivered`
+    /// names, or null), or `None` when there is no such task.
+    pub fn task_remote_facts(&self, task: i64) -> Result<Option<Value>, StoreError> {
+        Ok(self
+            .query_one(
+                "select (select jsonb_build_object(
+                            'id', k.id, 'mission_id', k.mission_id, 'state', k.state,
+                            'brief', k.brief, 'agent_id', k.agent_id,
+                            'session_id', k.session_id, 'source', m.sources ->> 0,
+                            'remote_job', (
+                              select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+                                from spawn_events e
+                               where e.session_id = 'session_control'
+                                 and e.event_name = 'control.recorded'
+                                 and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+                                 and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text
+                               order by e.id desc limit 1))
+                           from mission_tasks k
+                           join mission_missions m on m.id = k.mission_id
+                          where k.id = $1)",
+                &[&task],
+            )?
+            .get(0))
+    }
+
+    /// Record the work a node returned for agent job `job_id` at
+    /// `lease_epoch` as the agent's checkpoint (owner only, AR-5C):
+    /// `artifact.committed` with reason `node_returned`, under the agent's
+    /// session and the job's execution (the job id, as the node's agent
+    /// events and the cost fold name it), keyed
+    /// `node-return:<job_id>:<lease_epoch>` so a collection that runs again
+    /// records it once. True when it was recorded now.
+    pub fn node_return_record(
+        &self,
+        agent: &str,
+        session: &str,
+        job_id: &str,
+        lease_epoch: i64,
+        artifact: spawn_core::event::ArtifactRef,
+    ) -> Result<bool, StoreError> {
+        let mut kind = spawn_core::event::EventKind::ArtifactCommitted {
+            reason: spawn_core::event::CheckpointReason::NodeReturned,
+            artifact,
+            files: Vec::new(),
+        };
+        spawn_core::redact::redact_event(&mut kind);
+        let kind =
+            serde_json::to_value(&kind).map_err(|error| StoreError::Backend(error.to_string()))?;
+        let execution = Some(job_id.to_string());
+        let key = Some(format!("node-return:{job_id}:{lease_epoch}"));
+        let row = self.query_one(
+            crate::event_log::APPEND,
+            &[
+                &agent,
+                &session,
+                &execution,
+                &spawn_core::event::Source::Bridge.as_str(),
+                &key,
+                &kind,
+            ],
+        )?;
+        Ok(row.get("out_inserted"))
+    }
+
     /// One remote job, or `None`.
     pub fn remote_job(&self, job_id: &str) -> Result<Option<RemoteJob>, StoreError> {
         self.query_opt_json(

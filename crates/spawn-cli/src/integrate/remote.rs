@@ -12,14 +12,17 @@
 //!   cached per controller and set) and the registry pack with its
 //!   `registry-manifest.json` (`tree_sha256_v1` of `$CARGO_HOME/registry` and
 //!   `$CARGO_HOME/git`, cargo's lock files skipped).
-//! - **The grant's environment** ([`grant_env`]): [`gate::GATE_ENV`] minus
-//!   what the node sets itself ([`NODE_OWNED_ENV`]: `PATH`, `HOME`,
-//!   `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`,
-//!   `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`). A node never receives a
+//! - **The grant's environment** ([`grant_env`]): [`gate::GATE_ENV`] and
+//!   the judging's own flags ([`GATE_FLAGS`]: a red main's base check, an
+//!   owner's candidate) minus what the node sets itself ([`NODE_OWNED_ENV`]:
+//!   `PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`,
+//!   `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`)
+//!   and what it sizes itself ([`NODE_SIZED_ENV`]). A node never receives a
 //!   database URL: a value that names one is dropped too.
 //! - **Queue and fallback** ([`look`], [`Primary::follow`]): a job is
 //!   queued with `spawn_remote_job_enqueue`; a job no node leased within
-//!   `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s) is taken back with
+//!   `SPAWN_REMOTE_QUEUE_WAIT_SECS` (30 s; 1800 s under `node-required`,
+//!   [`REQUIRED_QUEUE_WAIT`]) is taken back with
 //!   `spawn_remote_job_take_local`, the fenced compare-and-set a node's
 //!   result also goes through: exactly one of the two wins. What happens to
 //!   a gate no node gave a verdict on is the [`Fallback`]: judged on this
@@ -103,6 +106,37 @@ pub(super) const QUEUE_WAIT_ENV: &str = "SPAWN_REMOTE_QUEUE_WAIT_SECS";
 /// The default of [`QUEUE_WAIT_ENV`] (design §6.1, `remote_queue_wait_s`).
 pub(super) const DEFAULT_QUEUE_WAIT: Duration = Duration::from_secs(30);
 
+/// The default of [`QUEUE_WAIT_ENV`] under [`Fallback::RemoteRequired`]
+/// (AR-5C §3.3 item 10): a thin control plane has nowhere else to judge, so
+/// a busy fleet's queue is waited on instead of refused and queued again.
+/// An explicit [`QUEUE_WAIT_ENV`] still wins.
+pub(super) const REQUIRED_QUEUE_WAIT: Duration = Duration::from_mins(30);
+
+/// The judging's own flags a grant carries beside [`gate::GATE_ENV`]
+/// (AR-5C §3.1): a red main's check run on the base first, the checks a red
+/// main leaves unsolved for an owner's push, and an owner's own candidate.
+/// The integrator sets them per judging; a node's gate reads them as a
+/// local one does. The head's re-judging never carries the base check.
+pub(super) const GATE_FLAGS: [&str; 3] = [
+    "SPAWN_GATE_BASE_CHECK",
+    "SPAWN_GATE_RED_UNSOLVED",
+    "SPAWN_GATE_OWNER_CANDIDATE",
+];
+
+/// What a node sizes for itself and a grant never carries (AR-5C §3.2 item
+/// 7): the control plane's own scenario and build shares would throttle a
+/// node many times its size.
+pub(super) const NODE_SIZED_ENV: [&str; 3] = [
+    "SPAWN_GATE_JOBS",
+    "SPAWN_GATE_HOST_JOBS",
+    "SPAWN_GATE_BUILD_JOBS",
+];
+
+/// The priority of an owner's landing gate on the queue (AR-5C §3.1 item
+/// 2): ahead of the tasks' gates (0), as the owner's requests take their
+/// source's slot first here.
+pub(super) const OWNER_PRIORITY: i32 = 10;
+
 /// The artifact directory the gateway serves (shared with it).
 pub(super) const ARTIFACTS_ENV: &str = "SPAWN_NODE_ARTIFACTS";
 
@@ -141,9 +175,14 @@ pub(super) const REGISTRY_MANIFEST: &str = "registry-manifest.json";
 /// [`QUEUE_WAIT_ENV`]'s text as a wait: whole seconds from 1; anything
 /// else is the default.
 pub(super) fn queue_wait(text: Option<&str>) -> Duration {
+    queue_wait_or(text, DEFAULT_QUEUE_WAIT)
+}
+
+/// [`queue_wait`] with `default` for a text that names no wait.
+fn queue_wait_or(text: Option<&str>, default: Duration) -> Duration {
     text.and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|secs| *secs >= 1)
-        .map_or(DEFAULT_QUEUE_WAIT, Duration::from_secs)
+        .map_or(default, Duration::from_secs)
 }
 
 /// Whether `value` names a database (a URL a node must never receive).
@@ -153,15 +192,19 @@ fn names_a_database(value: &str) -> bool {
 }
 
 /// The environment a grant carries: the gate's own ([`gate::GATE_ENV`],
-/// read into `gate_env` by [`gate::gate_env`]) minus every variable the
-/// node sets itself ([`NODE_OWNED_ENV`]; a grant naming one is refused by
-/// the node), minus anything that names a database; with the node's floor
-/// ([`NODE_MIN_FREE_GB`]) and a `LANG`.
+/// read into `gate_env` by [`gate::gate_env`]) and the judging's flags
+/// ([`GATE_FLAGS`]), minus every variable the node sets itself
+/// ([`NODE_OWNED_ENV`]; a grant naming one is refused by the node) or sizes
+/// itself ([`NODE_SIZED_ENV`]), minus anything that names a database; with
+/// the node's floor ([`NODE_MIN_FREE_GB`]) and a `LANG`.
 pub(super) fn grant_env(gate_env: &[(String, String)]) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = gate_env
         .iter()
-        .filter(|(name, _)| gate::GATE_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            gate::GATE_ENV.contains(&name.as_str()) || GATE_FLAGS.contains(&name.as_str())
+        })
         .filter(|(name, _)| !NODE_OWNED_ENV.contains(&name.as_str()))
+        .filter(|(name, _)| !NODE_SIZED_ENV.contains(&name.as_str()))
         .filter(|(_, value)| !names_a_database(value))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -1991,6 +2034,9 @@ pub(super) struct GateJob {
     /// `judging`: F11).
     pub(super) judging_id: Option<String>,
     pub(super) task_id: Option<i64>,
+    /// Its place on the queue: higher first, none for 0 (an owner's landing
+    /// gate is [`OWNER_PRIORITY`]).
+    pub(super) priority: Option<i32>,
     /// The repository's name for the node's mirror.
     pub(super) repo: String,
     /// `{base, candidate, controller, scenarios_sha256, scenario}`.
@@ -2013,7 +2059,7 @@ impl GateJob {
             job_id: self.job_id.clone(),
             kind: self.kind,
             cell_id: None,
-            priority: None,
+            priority: self.priority,
             judging_id: self.judging_id.clone(),
             mission_id: None,
             task_id: self.task_id,
@@ -2729,7 +2775,9 @@ impl Settlement {
 /// or `local`, on this host as ever; `node`, on spawn-node v1 first
 /// ([`Primary`]), on this host when no node gives a verdict; `node-required`,
 /// on spawn-node v1 only ([`Fallback::RemoteRequired`]). Any other value is
-/// refused, and the gates stay local.
+/// refused, and no gate is judged anywhere ([`Route::Refused`], AR-5C §3.1
+/// item 4): only a value that reads as `node` keeps judging here when its
+/// other settings are refused.
 pub(super) const GATE_REMOTE_ENV: &str = "SPAWN_GATE_REMOTE";
 
 /// What a gate no node gave a verdict to believe becomes (owner decision
@@ -2774,19 +2822,33 @@ pub(super) fn remote_required(why: &str) -> GateFailure {
 /// Where an integrator's gates are judged (`SPAWN_GATE_REMOTE`).
 #[derive(Clone)]
 pub(super) enum Route {
-    /// On this host: unset, empty or `local`; or `node`, or a value not
-    /// known, with a setting refused (said once, at the start).
+    /// On this host: unset, empty or `local`; or `node` with a setting
+    /// refused (said once, at the start).
     Here,
     /// On spawn-node v1 first ([`Primary`]); what no node gave a verdict
     /// on goes by its [`Fallback`].
     Nodes(Arc<Primary>),
     /// Nowhere: `node-required` with a setting it needs missing or refused,
-    /// for `why`. A thin control plane does not fall back to judging here
-    /// because its settings are wrong: every judging is refused.
+    /// or a value of [`GATE_REMOTE_ENV`] not known, for `why`. A thin
+    /// control plane does not fall back to judging here because its
+    /// settings are wrong: every judging is refused.
     Refused(String),
 }
 
 impl Route {
+    /// Whether a gate may run on this host at all: always [`Self::Here`],
+    /// and the primary path whose [`Fallback`] judges here what no node
+    /// judged. Under `node-required`, configured or refused, nothing that
+    /// compiles or measures for a gate runs here: no warm, no room check,
+    /// no adopted gate, no local judging (owner decision 3A).
+    pub(super) fn judges_here(&self) -> bool {
+        match self {
+            Self::Here => true,
+            Self::Nodes(primary) => primary.settings.fallback == Fallback::FallbackLocal,
+            Self::Refused(_) => false,
+        }
+    }
+
     /// The failure a gate this host would run on `what` ends with instead,
     /// when no gate runs here (`node-required`, configured or refused);
     /// None when this host judges it.
@@ -2806,7 +2868,10 @@ impl Route {
 
 /// `1` beside `SPAWN_GATE_REMOTE=node`: a node's rejection on the job's own
 /// inputs is believed too (M3b). Unset, empty or `0`: only an acceptance is
-/// (M3a), and a node's rejection is judged again here.
+/// (M3a), and a node's rejection is judged again here. Under
+/// `node-required` nothing is judged again here, so M3b is forced (AR-5C
+/// decision D6): unset, empty or `1` is M3b, and any other value, `0`
+/// included, is a setting refused.
 pub(super) const BELIEVE_REJECT_ENV: &str = "SPAWN_GATE_REMOTE_BELIEVE_REJECT";
 
 /// How often the primary path looks at its job while it waits.
@@ -2867,13 +2932,7 @@ pub(super) fn primary_settings(
     let Some(fallback) = gate_remote(&lookup)? else {
         return Ok(None);
     };
-    let believe_reject = match lookup(BELIEVE_REJECT_ENV).as_deref().map(str::trim) {
-        None | Some("" | "0") => false,
-        Some("1") => true,
-        Some(other) => {
-            return Err(format!("{BELIEVE_REJECT_ENV} is 1 or 0, not {other:?}"));
-        }
-    };
+    let believe_reject = believe_reject_of(fallback, lookup(BELIEVE_REJECT_ENV).as_deref())?;
     let spool = spool_of(&lookup)?;
     let cargo_home = lookup("CARGO_HOME")
         .filter(|text| !text.trim().is_empty())
@@ -2885,10 +2944,49 @@ pub(super) fn primary_settings(
         believe_reject,
         spool,
         cargo_home,
-        queue_wait: queue_wait(lookup(QUEUE_WAIT_ENV).as_deref()),
+        queue_wait: queue_wait_or(
+            lookup(QUEUE_WAIT_ENV).as_deref(),
+            match fallback {
+                Fallback::FallbackLocal => DEFAULT_QUEUE_WAIT,
+                Fallback::RemoteRequired => REQUIRED_QUEUE_WAIT,
+            },
+        ),
         every: PRIMARY_EVERY,
         limit: Duration::from_secs(GATE_TIMEOUT_S) + PRIMARY_GRACE,
     }))
+}
+
+/// [`BELIEVE_REJECT_ENV`]'s `text` under `fallback`: M3a or M3b beside
+/// `node`; M3b, and nothing else, under `node-required` (decision D6).
+fn believe_reject_of(fallback: Fallback, text: Option<&str>) -> Result<bool, String> {
+    match (fallback, text.map(str::trim)) {
+        (Fallback::FallbackLocal, None | Some("" | "0")) => Ok(false),
+        (_, Some("1")) | (Fallback::RemoteRequired, None | Some("")) => Ok(true),
+        (Fallback::FallbackLocal, Some(other)) => {
+            Err(format!("{BELIEVE_REJECT_ENV} is 1 or 0, not {other:?}"))
+        }
+        (Fallback::RemoteRequired, Some(other)) => Err(format!(
+            "{GATE_REMOTE_ENV}=node-required believes a node's rejection: {BELIEVE_REJECT_ENV} \
+             is 1 or unset, not {other:?}"
+        )),
+    }
+}
+
+/// Where the gateway's files are, from the environment (`lookup`), whatever
+/// [`GATE_REMOTE_ENV`] says ([`spool_of`]): what `spawn task remote`
+/// publishes an agent's base through (AR-5C §3.4).
+pub(super) fn spool_from(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
+    spool_of(lookup)
+}
+
+/// The repository's name a node's mirror has for `mirror` (a gate's and an
+/// agent's `repo`): its directory's name without `.git`.
+pub(super) fn repo_slug(mirror: &Path) -> String {
+    mirror
+        .file_name()
+        .map(|name| name.to_string_lossy().trim_end_matches(".git").to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "repo".to_string())
 }
 
 /// Where the gateway's files are, from the environment (`lookup`): the two
@@ -2934,11 +3032,19 @@ fn spool_of(lookup: &impl Fn(&str) -> Option<String>) -> Result<Spool, String> {
     }
 }
 
-/// One candidate's gate to judge on a node: the task, the judging it
-/// serves, the mirror holding both commits, the gate directory and the
+/// One candidate's gate to judge on a node: the task (none for an owner's
+/// landing gate), its place on the queue and the job's prefix, the judging
+/// it serves, the mirror holding both commits, the gate directory and the
 /// task's scenario, and the gate's environment for this judging.
 pub(super) struct PrimaryRequest<'a> {
-    pub(super) task: i64,
+    pub(super) task: Option<i64>,
+    /// Who the judging is for, as the log names it (`task 7`, `owner
+    /// request 12`).
+    pub(super) whose: String,
+    /// Higher first on the queue; none for 0.
+    pub(super) priority: Option<i32>,
+    /// The job id's prefix (`gate`, `owner`).
+    pub(super) prefix: &'static str,
     pub(super) judging_id: Option<String>,
     pub(super) repo: &'a Path,
     pub(super) base: &'a str,
@@ -2953,6 +3059,20 @@ pub(super) struct PrimaryRequest<'a> {
     /// Optional D6 store + ledger handles so primary remote gate bundles export
     /// natively via [`GitBorderAdapter`] without a bare mirror on disk.
     pub(super) d6_border: Option<(Arc<CasMerkleStore>, DynRefLedger)>,
+}
+
+/// The head's re-judging to queue on a node (integrate.rs
+/// `Judge::head_on_node`): the mirror holding it, its own base, the gate
+/// directory and scenario, its environment (never the red check), and
+/// whether its gate runs on a test database.
+pub(super) struct HeadRequest<'a> {
+    pub(super) mirror: &'a Path,
+    pub(super) base: &'a str,
+    pub(super) head: &'a str,
+    pub(super) scenarios: &'a Path,
+    pub(super) scenario: Option<&'a Path>,
+    pub(super) gate_env: &'a [(String, String)],
+    pub(super) test_database: bool,
 }
 
 /// What the primary path came to.
@@ -2979,9 +3099,10 @@ pub(super) enum PrimaryOutcome {
 
 /// A node's verdict the primary path believed: `given` is what the node
 /// judged, `env` where (`runner` `node:<name>`), `belief` the rule (`M3a`,
-/// `M3b`). No red check is ever run on a node (a grant cannot carry
-/// `SPAWN_GATE_BASE_CHECK`): a gate on a red main is judged here
-/// (integrate.rs `Judge::remote_primary`).
+/// `M3b`), and `base_check` the red check the node's gate passed on the
+/// base before the candidate ([`gate::seen_base_check`] of its verdict
+/// file): a grant carries `SPAWN_GATE_BASE_CHECK` ([`GATE_FLAGS`]), so a
+/// node finds a red main green again as a local gate does.
 #[derive(Debug)]
 pub(super) struct Believed {
     pub(super) job_id: String,
@@ -2989,6 +3110,7 @@ pub(super) struct Believed {
     pub(super) given: Value,
     pub(super) env: Value,
     pub(super) belief: &'static str,
+    pub(super) base_check: Option<String>,
 }
 
 /// Where one look at a job leaves it ([`look`]).
@@ -3256,7 +3378,10 @@ impl Primary {
         let registry = self.registry(stopped)?;
         std::fs::create_dir_all(&self.work)
             .map_err(|error| format!("{}: {error}", self.work.display()))?;
-        let snapshot = self.work.join(unique(&format!("task-{}", request.task)));
+        let snapshot = self.work.join(unique(&match request.task {
+            Some(task) => format!("task-{task}"),
+            None => request.prefix.to_string(),
+        }));
         let copied = ran(
             Command::new("cp")
                 .arg("-R")
@@ -3305,17 +3430,13 @@ impl Primary {
                 .map(|name| name.to_string_lossy().to_string()),
         });
         let requires = self.requires_of(&controller, registry.registry, stopped)?;
-        let repo = request
-            .repo
-            .file_name()
-            .map(|name| name.to_string_lossy().trim_end_matches(".git").to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "repo".to_string());
+        let repo = repo_slug(request.repo);
         Ok(GateJob {
             kind: RemoteJobKind::Gate,
-            job_id: job_id("gate", request.candidate),
+            job_id: job_id(request.prefix, request.candidate),
             judging_id: request.judging_id.clone(),
-            task_id: Some(request.task),
+            task_id: request.task,
+            priority: request.priority,
             repo,
             inputs,
             env: grant_env(request.gate_env),
@@ -3349,7 +3470,7 @@ impl Primary {
         request: &PrimaryRequest<'_>,
         stopped: &dyn Fn() -> bool,
     ) -> PrimaryOutcome {
-        let task = request.task;
+        let whose = request.whose.as_str();
         // A stop before, during or right after the artifacts are
         // published: nothing is queued, so no node runs it for nothing.
         if stopped() {
@@ -3373,12 +3494,12 @@ impl Primary {
             }
         };
         println!(
-            "integrate: task {task}: its gate queued for a node as {job_id} (a lease within {} s)",
+            "integrate: {whose}: its gate queued for a node as {job_id} (a lease within {} s)",
             self.settings.queue_wait.as_secs()
         );
         self.follow(
             store,
-            task,
+            whose,
             &job_id,
             &job.inputs,
             request.test_database,
@@ -3397,7 +3518,7 @@ impl Primary {
     pub(super) fn follow(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         job_id: &str,
         given: &Value,
         test_database: bool,
@@ -3440,7 +3561,7 @@ impl Primary {
                 }
                 Err(error) => {
                     failures += 1;
-                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id}: {error}");
                     if failures >= PRIMARY_READ_FAILURES {
                         Self::abandon(store, job_id);
                         return PrimaryOutcome::Local {
@@ -3459,7 +3580,7 @@ impl Primary {
                 }
                 Look::Raced => {
                     println!(
-                        "integrate: task {task}'s node gate {job_id}: a node leased it as it \
+                        "integrate: {whose}'s node gate {job_id}: a node leased it as it \
                          was taken back; its result is waited for"
                     );
                     since = Instant::now();
@@ -3474,7 +3595,7 @@ impl Primary {
                 }
                 Look::Completed => match self.completed(
                     store,
-                    task,
+                    whose,
                     &row,
                     given,
                     test_database,
@@ -3522,7 +3643,7 @@ impl Primary {
     pub(super) fn completed(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         row: &RemoteJob,
         given: &Value,
         test_database: bool,
@@ -3530,7 +3651,7 @@ impl Primary {
         stopped: Stopped<'_>,
     ) -> Settled {
         let job_id = &row.job_id;
-        let stored = match self.stored_of(store, task, row, deadline, stopped) {
+        let stored = match self.stored_of(store, whose, row, deadline, stopped) {
             Ok(stored) => stored,
             Err(settled) => return settled,
         };
@@ -3548,7 +3669,7 @@ impl Primary {
             // and the epoch stay as they are (neither struck nor reset).
             if names_no_work_failure(&verdict, test_database) {
                 println!(
-                    "integrate: task {task}: node {node}'s rejection on {job_id} names no \
+                    "integrate: {whose}: node {node}'s rejection on {job_id} names no \
                      failure of the work's: its strikes are not reset"
                 );
                 // Believed or not, the integrator judges such a rejection
@@ -3564,7 +3685,7 @@ impl Primary {
                 }
                 let settled = settle(store, row, &judged);
                 if let Err(error) = &settled {
-                    eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id} on {node}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
                 // A stop seen while the result was reclaimed: settled, but
@@ -3581,7 +3702,7 @@ impl Primary {
             return match belief(&judged, self.settings.believe_reject) {
                 Some(rule) => {
                     println!(
-                        "integrate: task {task}: node {node}'s verdict on {job_id} believed \
+                        "integrate: {whose}: node {node}'s verdict on {job_id} believed \
                          ({rule}): {word}"
                     );
                     Settled::Believed(PrimaryOutcome::Believed(Box::new(Believed {
@@ -3590,6 +3711,11 @@ impl Primary {
                         given: given.clone(),
                         verdict,
                         belief: rule,
+                        base_check: stored
+                            .meta
+                            .verdict_raw
+                            .as_deref()
+                            .and_then(gate::seen_base_check),
                     })))
                 }
                 None => Settled::Local(format!(
@@ -3608,7 +3734,7 @@ impl Primary {
         }
         match &settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
-                "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \
+                "integrate: {whose}'s node gate {job_id} on {node}: {} ({}): strike {}, \
                  next {:?}{}",
                 judged.evidence,
                 judged.reason,
@@ -3625,7 +3751,7 @@ impl Primary {
                 | Settlement::Nothing
                 | Settlement::Valid { .. },
             ) => {}
-            Err(error) => eprintln!("integrate: task {task}'s node gate {job_id}: {error}"),
+            Err(error) => eprintln!("integrate: {whose}'s node gate {job_id}: {error}"),
         }
         match settled {
             Ok(Settlement::Fault(FaultOutcome::Applied {
@@ -3647,7 +3773,7 @@ impl Primary {
     fn stored_of(
         &self,
         store: &PostgresStore,
-        task: i64,
+        whose: &str,
         row: &RemoteJob,
         deadline: Instant,
         stopped: Stopped<'_>,
@@ -3663,7 +3789,7 @@ impl Primary {
             Err(Unread::Unreadable(error)) => {
                 let settled = settle(store, row, &Judged::unreadable(error.clone()));
                 if let Err(error) = &settled {
-                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
+                    eprintln!("integrate: {whose}'s node gate {job_id}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
                 // A stop seen while it was settled: neither judged here nor
@@ -3876,17 +4002,15 @@ pub(super) mod tests {
         }
         assert!(env.values().all(|value| !names_a_database(value)));
         assert!(env.values().all(|value| !value.contains("not-a-real-key")));
-        // Only GATE_ENV's names, every one the node does not own.
-        assert!(
-            env.keys()
-                .all(|name| gate::GATE_ENV.contains(&name.as_str()))
-        );
-        assert_eq!(env["SPAWN_GATE_JOBS"], "value-of-SPAWN_GATE_JOBS");
-        assert_eq!(env["SPAWN_GATE_HOST_JOBS"], "value-of-SPAWN_GATE_HOST_JOBS");
-        assert_eq!(
-            env["SPAWN_GATE_BUILD_JOBS"],
-            "value-of-SPAWN_GATE_BUILD_JOBS"
-        );
+        // Only GATE_ENV's names and the judging's flags, every one the node
+        // does not own.
+        assert!(env.keys().all(|name| {
+            gate::GATE_ENV.contains(&name.as_str()) || GATE_FLAGS.contains(&name.as_str())
+        }));
+        // What a node sizes itself never reaches it (AR-5C §3.2 item 7).
+        for sized in NODE_SIZED_ENV {
+            assert!(!env.contains_key(sized), "{sized} reaches the node");
+        }
         assert_eq!(env["LANG"], "value-of-LANG");
         // The node's floor (F4), whatever the primary's.
         assert_eq!(env["SPAWN_GATE_MIN_FREE_GB"], NODE_MIN_FREE_GB);
@@ -3929,6 +4053,7 @@ pub(super) mod tests {
             job_id: job_id("gs", CANDIDATE),
             judging_id: Some("0123456789ab0123456789abcdef".into()),
             task_id: Some(7),
+            priority: None,
             repo: "spawn".into(),
             inputs: job_inputs(),
             env: grant_env(&[("SPAWN_GATE_JOBS".into(), "8".into())]),
@@ -3955,7 +4080,8 @@ pub(super) mod tests {
         assert_eq!(value["spec"]["timeout_s"], 7200);
         assert_eq!(value["spec"]["inputs"]["repo"], "spawn");
         assert_eq!(value["spec"]["inputs"]["candidate"], CANDIDATE);
-        assert_eq!(value["spec"]["env"]["SPAWN_GATE_JOBS"], "8");
+        // A node sizes itself (AR-5C §3.2 item 7): the plane's share is dropped.
+        assert_eq!(value["spec"]["env"].get("SPAWN_GATE_JOBS"), None);
         assert_eq!(value["spec"]["artifact_urls"][0]["role"], "delta_bundle");
         let url = value["spec"]["artifact_urls"][0]["url"].as_str().unwrap();
         assert!(url.starts_with("/node/v1/artifacts/sha256:"), "{url}");
@@ -4970,6 +5096,7 @@ pub(super) mod tests {
             job_id: job_id("gate", CANDIDATE),
             judging_id: Some(judging.to_string()),
             task_id: Some(7),
+            priority: None,
             repo: "spawn".into(),
             inputs: job_inputs(),
             env: grant_env(&[]),
@@ -5724,7 +5851,10 @@ pub(super) mod tests {
         let scenarios = dir.0.join("scenarios");
         std::fs::create_dir_all(&scenarios).unwrap();
         let request = PrimaryRequest {
-            task: 7,
+            task: Some(7),
+            whose: "task 7".to_string(),
+            priority: None,
+            prefix: "gate",
             judging_id: Some(JUDGING.to_string()),
             repo: &dir.0,
             base: BASE,
@@ -5748,7 +5878,14 @@ pub(super) mod tests {
         // refused rather than judged here.
         let remote_required = primary(Fallback::RemoteRequired);
         let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
-        let followed = remote_required.follow(&ledger.store, 7, &job, &job_inputs(), false, &never);
+        let followed = remote_required.follow(
+            &ledger.store,
+            "task 7",
+            &job,
+            &job_inputs(),
+            false,
+            &never,
+        );
         match remote_required.settings.fallback.apply(followed) {
             PrimaryOutcome::Refused { why } => assert!(why.contains("taken back"), "{why}"),
             other => panic!("judged here under RemoteRequired: {other:?}"),
@@ -5759,5 +5896,118 @@ pub(super) mod tests {
             RemoteJobState::FallbackLocal,
             "the ledger's take-back"
         );
+    }
+
+    /// AR-5C §3.1, §3.2 item 7: a grant carries the judging's flags (a red
+    /// main's base check, an owner's candidate) and never the plane's own
+    /// sizing; the node sets and sizes those itself.
+    #[test]
+    fn a_grant_carries_the_judgings_flags_and_never_the_planes_sizing() {
+        let mut gate_env: Vec<(String, String)> = vec![
+            ("SPAWN_GATE_BASE_CHECK".into(), "check-tests.sh".into()),
+            ("SPAWN_GATE_RED_UNSOLVED".into(), "1".into()),
+            ("SPAWN_GATE_OWNER_CANDIDATE".into(), "1".into()),
+        ];
+        gate_env.extend(NODE_SIZED_ENV.map(|name| (name.to_string(), "64".to_string())));
+        let env = grant_env(&gate_env);
+        assert_eq!(env["SPAWN_GATE_BASE_CHECK"], "check-tests.sh");
+        assert_eq!(env["SPAWN_GATE_RED_UNSOLVED"], "1");
+        assert_eq!(env["SPAWN_GATE_OWNER_CANDIDATE"], "1");
+        for sized in NODE_SIZED_ENV {
+            assert!(!env.contains_key(sized), "{sized} reaches the node");
+        }
+        // A grant naming the flags is one the node takes.
+        let grant = Grant {
+            v: 1,
+            job_id: "gate-0123456789ab-k3x9q2ma".into(),
+            lease_epoch: 1,
+            node_id: "a".repeat(64),
+            kind: JobKind::Gate,
+            expires_ms: 1,
+            attempt: None,
+            cost: None,
+            timeout_s: None,
+            inputs: None,
+            env: Some(env.into_iter().collect()),
+            requires: None,
+            artifact_urls: None,
+        };
+        grant.validate().unwrap();
+        // Nothing else of the plane's environment rides along with them.
+        let env = grant_env(&[("SPAWN_GATE_SLOT_PRIORITY".into(), "low".into())]);
+        assert!(!env.contains_key("SPAWN_GATE_SLOT_PRIORITY"));
+    }
+
+    /// AR-5C §3.3 items 9 and 10 (decision D6): under `node-required` M3b
+    /// is forced (unset, empty or 1) and anything else, 0 included, is a
+    /// setting refused; a lease is awaited 1800 s unless set. `node` keeps
+    /// M3a by default and its 30 s wait.
+    #[test]
+    fn node_required_forces_m3b_and_waits_half_an_hour_for_a_lease() {
+        let dirs = [
+            ("SPAWN_NODE_ARTIFACTS", "/a"),
+            ("SPAWN_NODE_RESULTS", "/r"),
+            ("CARGO_HOME", "/c"),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            settings_of(&[dirs.as_slice(), extra].concat())
+        };
+        for reject in [None, Some(""), Some("1"), Some(" 1 ")] {
+            let mut extra = vec![(GATE_REMOTE_ENV, "node-required")];
+            if let Some(reject) = reject {
+                extra.push((BELIEVE_REJECT_ENV, reject));
+            }
+            let on = with(extra.as_slice()).unwrap().expect("on");
+            assert!(on.believe_reject, "{reject:?}: M3b under node-required");
+            assert_eq!(on.queue_wait, REQUIRED_QUEUE_WAIT);
+            assert_eq!(on.queue_wait, Duration::from_mins(30));
+        }
+        for refused in ["0", "yes", "true"] {
+            let error = with(&[(GATE_REMOTE_ENV, "node-required"), (BELIEVE_REJECT_ENV, refused)])
+                .expect_err(refused);
+            assert!(error.contains(BELIEVE_REJECT_ENV), "{error}");
+        }
+        let explicit = with(&[(GATE_REMOTE_ENV, "node-required"), (QUEUE_WAIT_ENV, "45")])
+            .unwrap()
+            .expect("on");
+        assert_eq!(explicit.queue_wait, Duration::from_secs(45), "an explicit wait wins");
+        let node = with(&[(GATE_REMOTE_ENV, "node")]).unwrap().expect("on");
+        assert!(!node.believe_reject, "M3a by default beside node");
+        assert_eq!(node.queue_wait, DEFAULT_QUEUE_WAIT);
+        let node_m3a = with(&[(GATE_REMOTE_ENV, "node"), (BELIEVE_REJECT_ENV, "0")]).unwrap();
+        assert!(!node_m3a.expect("on").believe_reject);
+    }
+
+    /// Only a route that judges here lets anything of a gate run on this
+    /// host (AR-5C §3.1 item 3).
+    #[test]
+    fn only_a_route_that_judges_here_runs_anything_of_a_gate_here() {
+        let dir = Scratch::new("judges-here");
+        let nodes = |fallback: Fallback| {
+            Route::Nodes(Arc::new(Primary::new(
+                PrimarySettings {
+                    fallback,
+                    believe_reject: true,
+                    spool: Spool::Shared {
+                        artifacts: dir.0.join("artifacts"),
+                        results: dir.0.join("results"),
+                    },
+                    cargo_home: dir.0.join("cargo"),
+                    queue_wait: Duration::from_secs(1),
+                    every: Duration::from_millis(20),
+                    limit: Duration::from_mins(1),
+                },
+                dir.0.join("work"),
+            )))
+        };
+        assert!(Route::Here.judges_here());
+        assert!(nodes(Fallback::FallbackLocal).judges_here());
+        assert!(!nodes(Fallback::RemoteRequired).judges_here());
+        assert!(!Route::Refused("x".into()).judges_here());
+        // And what does not judge here refuses: the two agree.
+        for route in [nodes(Fallback::RemoteRequired), Route::Refused("x".into())] {
+            assert!(route.refusal("a gate").is_some());
+        }
+        assert!(nodes(Fallback::FallbackLocal).refusal("a gate").is_none());
     }
 }

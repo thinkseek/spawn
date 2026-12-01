@@ -196,7 +196,10 @@ impl Fixture {
 
     fn request(&self) -> PrimaryRequest<'_> {
         PrimaryRequest {
-            task: 7,
+            task: Some(7),
+            whose: "task 7".to_string(),
+            priority: None,
+            prefix: "gate",
             judging_id: Some("0123456789ab0123456789abcdef".to_string()),
             repo: &self.repo,
             base: &self.base,
@@ -440,6 +443,7 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
         env,
         belief,
         job_id,
+        ..
     } = believed(outcome);
     assert!(verdict.accepted);
     assert_eq!(belief, "M3a");
@@ -1106,7 +1110,7 @@ fn a_take_back_that_loses_to_a_lease_waits_for_the_nodes_result() {
 fn follow(world: &Fixture, job: &GateJob) -> PrimaryOutcome {
     world.primary.follow(
         &world.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1129,7 +1133,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let stop = || since.elapsed() > Duration::from_millis(200);
     let outcome = world.primary.follow(
         &world.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1154,7 +1158,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let stop = || since.elapsed() > Duration::from_millis(200);
     let outcome = leased.primary.follow(
         &leased.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1895,9 +1899,10 @@ fn node_required_with_a_setting_refused_judges_nothing_here() {
 }
 
 /// `node-required` with M3b: a node's believed rejection of a real merge
-/// would re-judge the head alone; that re-judging is refused (an abort
-/// naming remote_required and the head), never a gate on this host. Under
-/// `node` the same rejection re-judges the head here and finds the work
+/// re-judges the head alone on a node too (AR-5C §3.3 item 12); with no
+/// node to take it, that re-judging is refused (an abort naming
+/// remote_required and the head), never a gate on this host. Under `node`
+/// the same rejection re-judges the head here and finds the work
 /// `incompatible`, so the merge is a real one.
 #[test]
 fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
@@ -1907,6 +1912,8 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
                 PrimarySettings {
                     fallback,
                     believe_reject: true,
+                    // The head's job waits this long for a node no one runs.
+                    queue_wait: Duration::from_secs(2),
                     ..settings
                 },
                 work,
@@ -1938,6 +1945,309 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
     assert!(reason.contains("judging the head"), "{reason}");
     assert!(gated[0]["head_base"].is_string(), "{gated:?}");
     assert!(required.ledger.records("task.landed").is_empty());
+}
+
+// ---- node-required: nothing of a gate on this host (AR-5C §3.1–§3.3). ----
+
+impl World {
+    /// The tripwires' runs: each `cargo` or `rustc` a gate of this host
+    /// started ([`with_tripwire`]).
+    fn tripped(&self) -> usize {
+        std::fs::read_to_string(self.dir.0.join("tripwire")).map_or(0, |runs| runs.lines().count())
+    }
+}
+
+/// `integrator` with a tripwire `cargo` and `rustc` first on its gates'
+/// `PATH`, beside the world whose primary work directory is `work`: any
+/// build this host starts for a gate notes itself in `tripwire`.
+fn with_tripwire(mut integrator: Integrator, work: &Path) -> Integrator {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = work
+        .parent()
+        .and_then(Path::parent)
+        .expect("the world's directory");
+    let bin = dir.join("tripwire-bin");
+    std::fs::create_dir_all(&bin).expect("the tripwire's directory");
+    for tool in ["cargo", "rustc"] {
+        let path = bin.join(tool);
+        let marker = dir.join("tripwire");
+        let script = format!("#!/bin/sh\necho {tool} >>\"{}\"\nexit 1\n", marker.display());
+        std::fs::write(&path, script).expect("a tripwire");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("0755");
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    integrator.judge.gate_env.retain(|(name, _)| name != "PATH");
+    integrator
+        .judge
+        .gate_env
+        .push(("PATH".to_string(), format!("{}:{path}", bin.display())));
+    integrator
+}
+
+/// A world judging under `node-required`, M3b, a lease awaited `wait`, its
+/// gates' builds tripwired.
+fn required_world(case: &str, wait: Duration) -> World {
+    World::build(case, &noting_gate("accepted"), |i, settings, work| {
+        with_tripwire(i, &work).with_remote_primary(
+            PrimarySettings {
+                fallback: remote::Fallback::RemoteRequired,
+                believe_reject: true,
+                queue_wait: wait,
+                ..settings
+            },
+            work,
+        )
+    })
+}
+
+/// Its only verdict: an abort naming remote_required, and nothing judged,
+/// built or landed here.
+fn judged_nothing_here(world: &World, case: &str) {
+    assert_eq!(world.local_runs(), 0, "{case}: no gate on this host");
+    assert_eq!(world.tripped(), 0, "{case}: no build on this host");
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{case}: {gated:?}");
+    assert_eq!(gated[0]["verdict"], "aborted", "{case}: {gated:?}");
+    let reason = gated[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("remote_required"), "{case}: {reason}");
+    assert!(world.ledger.records("task.landed").is_empty(), "{case}");
+}
+
+/// AR-5C §3.1 item 4 and §3.3 item 9: a `SPAWN_GATE_REMOTE` that is no
+/// mode, and `node-required` with M3a asked for, are settings refused:
+/// every judging is, and nothing is queued, judged or built here.
+#[test]
+fn node_required_with_an_unknown_mode_or_m3a_judges_nothing_here() {
+    let unknown = [("SPAWN_GATE_REMOTE", "node-requird")];
+    let m3a = [
+        ("SPAWN_GATE_REMOTE", "node-required"),
+        ("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "0"),
+    ];
+    for (case, pairs) in [("required_unknown", &unknown[..]), ("required_m3a", &m3a[..])] {
+        let world = World::build(case, &noting_gate("accepted"), |i, _, work| {
+            with_tripwire(i, &work).with_remote_primary_from(lookup(pairs))
+        });
+        assert!(
+            matches!(world.integrator.judge.remote, remote::Route::Refused(_)),
+            "{case}: refused"
+        );
+        world.pass();
+        assert!(world.gate_jobs().is_empty(), "{case}: nothing queued");
+        judged_nothing_here(&world, case);
+    }
+}
+
+/// AR-5C §3.1 item 1: under `node-required` a red main's gate is queued
+/// for a node with its base check (`SPAWN_GATE_BASE_CHECK` in the grant);
+/// the node's pass on the base finds main green again, and nothing runs
+/// here.
+#[test]
+fn node_required_sends_a_red_mains_base_check_to_a_node_and_finds_it_green() {
+    let mut world = required_world("required_red", Duration::from_secs(30));
+    let main =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main")
+            .trim()
+            .to_string();
+    world
+        .ledger
+        .store
+        .integrator_record(&json!({
+            "type": "source.main_red", "source": world.source, "main": main,
+            "scenario": "check-tests.sh", "runs": "1, 1",
+            "failures": [{"test": "api::tests::adds", "message": "m", "class": "work"}],
+            "task": world.task, "mission": world.mission,
+        }))
+        .expect("main is red");
+    world.integrator.red_probe_ms = 1;
+    std::thread::sleep(Duration::from_millis(5));
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let mut verdict: Value =
+            serde_json::from_str(&verdict_for("accepted", &grant)).expect("a verdict");
+        verdict["base_check"] = json!("check-tests.sh");
+        let verdict = verdict.to_string();
+        node.finish(&results, &grant, Some(0), Some(&verdict), "| node gate\n", |_| {});
+        grant
+    });
+    world.pass();
+    let grant = ran.join().expect("the node");
+    assert_eq!(grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"], "check-tests.sh");
+    assert_eq!(world.local_runs(), 0, "no gate on this host");
+    assert_eq!(world.tripped(), 0, "no build on this host");
+    let greens = world.ledger.records("source.main_green");
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    assert_eq!(greens[0]["scenario"], "check-tests.sh");
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "accepted");
+    assert_eq!(gated[0]["env"]["runner"], "node:n1");
+}
+
+/// AR-5C §3.2 item 5: a judging an earlier integrator left with its gate
+/// is never adopted under `node-required`: it is abandoned, and its task
+/// judged afresh on a node (here none takes it: refused).
+#[test]
+fn node_required_stops_a_left_gate_instead_of_adopting_it() {
+    let world = required_world("required_left", Duration::from_millis(300));
+    let root = world.dir.0.join("host");
+    let main =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main")
+            .trim()
+            .to_string();
+    let judging = super::judging::Judging::create(
+        &root,
+        &json!({"kind": "task", "mission": world.mission, "task": world.task, "revision": 0,
+                "source": world.source, "base": main, "count": 0,
+                "shares_server": false, "jobs": null, "gate": "/nonexistent/gate.sh",
+                "scenarios": world.controller.join("rsi/scenarios"), "probe": false,
+                "candidate": main, "branch": main}),
+        true,
+    )
+    .expect("a judging");
+    let directory = judging.directory().to_path_buf();
+    let private = directory.join(format!("spawn-gate-{}-left-1", std::process::id()));
+    std::fs::create_dir(&private).expect("its gate's directory");
+    let mut child = std::process::Command::new("true").spawn().expect("true");
+    let gone = spawn_host::process::ProcessId::of(child.id());
+    child.wait().expect("gone");
+    std::fs::write(
+        private.join("runner.json"),
+        json!({"unit": format!("spawn-gate-{}-left-1.service", std::process::id()),
+               "runner": gone.record(), "started_ms": super::now_ms(), "limit_s": 7200})
+        .to_string(),
+    )
+    .expect("runner.json");
+    world.pass();
+    assert!(!directory.exists(), "the left judging is abandoned");
+    judged_nothing_here(&world, "left");
+}
+
+/// AR-5C §3.1 item 3: a control plane that judges no gate warms no base
+/// after a landing; a host that judges does.
+#[test]
+fn node_required_warms_no_base_after_a_landing() {
+    let dir = Scratch::new("required-warm");
+    let integrator = |tag: &str| {
+        Integrator::new(
+            dir.0.join(format!("host-{tag}")),
+            dir.0.join("gate.sh"),
+            Vec::new(),
+            room_to_spare(),
+            super::DEFAULT_GATES,
+        )
+    };
+    let required = integrator("required")
+        .with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node-required")]))
+        .with_warm(dir.0.join("warm-required"));
+    assert!(required.warms.borrow().is_none(), "no warm under node-required");
+    let here = integrator("here").with_warm(dir.0.join("warm-here"));
+    assert!(here.warms.borrow().is_some(), "a host that judges warms");
+}
+
+/// AR-5C §3.2 item 8: under `node-required` a node's rejection naming only
+/// test-database errors (no failure of the work's) is refused, never
+/// judged again here.
+#[test]
+fn node_required_refuses_a_rejection_naming_no_failure_of_the_work() {
+    let world = required_world("required_no_work", Duration::from_secs(30));
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let given = granted_inputs(&grant);
+        let verdict = json!({"v": 1, "verdict": "rejected",
+                             "reason": crate::integrate::host::CHECK_TESTS_REGRESSION,
+                             "base": given["base"], "candidate": given["candidate"]})
+        .to_string();
+        node.finish(&results, &grant, Some(0), Some(&verdict), DB_ONLY_STDOUT, |_| {});
+    });
+    world.pass();
+    ran.join().expect("the node");
+    judged_nothing_here(&world, "no work failure");
+    let reason = world.gated()[0]["reason"].as_str().unwrap_or_default().to_string();
+    assert!(reason.contains("names no failure of the work's"), "{reason}");
+}
+
+/// AR-5C §3.1 item 2: an owner's landing gate under `node-required` is
+/// queued for a node first, ahead of the tasks' gates (`owner-…`, priority
+/// 10, no task), and with no node's verdict it ends refused; nothing of it
+/// (its web dependencies, the room check, the gate) runs here. A setting
+/// refused refuses it at once.
+#[test]
+fn node_required_queues_an_owners_landing_gate_on_a_node_and_never_here() {
+    let world = Fixture::new("owner_required", true, Duration::from_millis(300));
+    let marker = world.dir.0.join("owner-gate-ran");
+    let gate_script = world.dir.0.join("owner-gate.sh");
+    std::fs::write(&gate_script, format!("#!/bin/sh\necho ran >>\"{}\"\n", marker.display()))
+        .expect("a tripwire gate");
+    let request: super::owner::Request = serde_json::from_value(json!({
+        "request": 4242, "source": "/nowhere/source.git", "commit": world.candidate,
+    }))
+    .expect("a request");
+    let gate = super::owner::OwnerGate {
+        mirror: &world.repo,
+        main: &world.base,
+        candidate: &world.candidate,
+        scenarios: &world.scenarios,
+        gate_env: &[],
+        test_database: false,
+    };
+    let integrator = |tag: &str| {
+        Integrator::new(
+            world.dir.0.join(format!("host-{tag}")),
+            gate_script.clone(),
+            Vec::new(),
+            room_to_spare(),
+            super::DEFAULT_GATES,
+        )
+    };
+    let store = &world.ledger.store;
+    let mode = [("SPAWN_GATE_REMOTE", "node-required")];
+    let refused = integrator("refused").with_remote_primary_from(lookup(&mode));
+    match refused.judge.owner_on_node(store, &request, &gate) {
+        Some(Err(why)) => assert!(why.contains("SPAWN_"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    let work = world.dir.0.join("owner-work");
+    match refused
+        .judge
+        .owner_gate_here(store, &request, &world.controller, &work, &gate)
+    {
+        Err(Ok(super::owner::Judged::NoVerdict(why))) => {
+            assert!(why.contains("remote_required"), "{why}");
+        }
+        other => panic!("judged here: {other:?}"),
+    }
+    let required = integrator("required").with_remote_primary(
+        PrimarySettings {
+            fallback: remote::Fallback::RemoteRequired,
+            ..world.primary.settings.clone()
+        },
+        world.dir.0.join("owner-node"),
+    );
+    match required.judge.owner_on_node(store, &request, &gate) {
+        Some(Err(why)) => assert!(why.contains("no node leased"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    let jobs = world
+        .ledger
+        .admin()
+        .query(
+            "select job_id, priority, task_id, state from spawn_remote_jobs where kind = 'gate'",
+            &[],
+        )
+        .expect("jobs");
+    assert_eq!(jobs.len(), 1, "one owner's gate queued");
+    let job_id: String = jobs[0].get(0);
+    assert!(job_id.starts_with("owner-"), "{job_id}");
+    assert_eq!(jobs[0].get::<_, i32>(1), remote::OWNER_PRIORITY);
+    assert_eq!(jobs[0].get::<_, Option<i64>>(2), None);
+    assert_eq!(jobs[0].get::<_, String>(3), "fallback_local");
+    assert!(!marker.exists(), "no gate on this host");
 }
 
 // ---- The gateway on another host: its loopback admin bridge. ----
@@ -2938,7 +3248,7 @@ fn a_result_is_kept_on_the_gateway_unless_its_settlement_closed_the_epoch() {
     old.lease_epoch = epoch;
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &old,
         &job.inputs,
         false,
@@ -3038,7 +3348,7 @@ fn a_stop_after_the_read_settles_nothing() {
     let strikes = world.ledger.strikes("n1");
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,
@@ -3123,7 +3433,7 @@ fn a_stop_during_the_reclaim_returns_no_verdict() {
     };
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,
@@ -3210,7 +3520,7 @@ fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
     };
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,

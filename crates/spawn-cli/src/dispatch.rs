@@ -1001,6 +1001,12 @@ pub(crate) fn read_plan(
     // deliveries: the next pass measures the same stalls again.
     match load_stalls(store) {
         Ok(stalls) => {
+            // A task's remote agent that will not run again: its alert, once
+            // per job; nothing delivers it again here (AR-5C §3.6).
+            for (task, job) in stall::dead_remote_jobs(&stalls) {
+                let why = "its job is dead-lettered";
+                crate::agent_jobs::alert_dead_letter(store, &job, Some(task), why);
+            }
             host.extend(stall::items(&rows, &work, &stalls, bounds));
             // Stalls and jobs are measured on the database's clock, which
             // `stalls.now_ms` names; the loop waits on its own. Only the

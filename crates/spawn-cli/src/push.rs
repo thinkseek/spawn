@@ -65,6 +65,15 @@ pub(crate) fn push_branch(mirror: &Path, source: &str, branch: &str) -> Pushed {
     push_refspec(mirror, source, &refspec)
 }
 
+/// Push `commit` (a full id the mirror holds) from `mirror` to the source's
+/// `spawn/<branch>`, without force: [`Pushed::Rejected`] when the branch is
+/// not an ancestor of it (AR-5C: a node's returned work on a branch that
+/// moved meanwhile).
+pub(crate) fn push_commit(mirror: &Path, source: &str, commit: &str, branch: &str) -> Pushed {
+    let refspec = format!("{commit}:{}", pushed_ref(branch));
+    push_refspec(mirror, source, &refspec)
+}
+
 /// Force-push a dedicated `refs/spawn/*` reference from `mirror` to `source`.
 /// Refuses any target outside `refs/spawn/` so `refs/heads/*` is never overwritten.
 pub(crate) fn push_ref(mirror: &Path, source: &str, local_ref: &str, remote_ref: &str) -> Pushed {

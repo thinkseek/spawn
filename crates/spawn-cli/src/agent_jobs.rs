@@ -1,0 +1,839 @@
+//! Remote agent sessions (AR-5C, `docs/ar-5b-remote-agent-contract.md`): a
+//! task's work done by an agent on a node instead of a session on this
+//! host, and the work it returns collected.
+//!
+//! - **Dispatch** ([`dispatch`], `spawn task remote`, decision D1): an
+//!   assigned task, or one sent back, becomes an `agent` job. Its base is
+//!   the source's main, or for a revision the head of the task's
+//!   `spawn/<agent>`, published for the gateway; its brief is the session's
+//!   prompt, inline only and at most [`MAX_PROMPT_BYTES`] (a grant is capped
+//!   at 8 KiB); it takes an engine slot (`agent_<engine>`) and, unattended,
+//!   [`UNATTENDED_TMPFS_MB`] of the node's L0. It is queued with the task's
+//!   `task.delivered` in one transaction (`spawn_task_delivered_remote`).
+//! - **Collection** ([`collect`], every integrator pass while
+//!   `SPAWN_NODE_RESULTS` is set): each completed agent job whose result is
+//!   in `<results>/<job>.<epoch>/` is read. Its bundle is checked (size and
+//!   SHA-256), fetched into the source's mirror and pushed without force to
+//!   the agent's `spawn/<agent>`; the head is recorded as the agent's
+//!   checkpoint (`artifact.committed`, reason `node_returned`, under the
+//!   job's execution) and the report as the task's (`task.reported` naming
+//!   the head); then the run is judged valid. Anything else is the node's
+//!   fault, judged on the ledger alone ([`Failure`],
+//!   `spawn_remote_job_fault`): never on the task, its halts or its
+//!   back-offs.
+//! - A job that ends dead-lettered raises an alert ([`alert_dead_letter`])
+//!   and waits for a person: this host never starts an agent session for it
+//!   (owner decision 3A).
+//!
+//! A job's results directory is removed only once the ledger has judged its
+//! run, so a pass that fails on the way (a source not reached, the ledger
+//! not answering) leaves it for the next pass, which does the same steps
+//! again: the push of the same head, the checkpoint (keyed
+//! `node-return:<job>:<epoch>`) and the report are each done once.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use spawn_core::event::ArtifactRef;
+use spawn_core::id::{BranchName, CommitId};
+use spawn_core::node_proto::grant::{
+    AgentInputs, ArtifactUrl, TMPFS_MB, UNATTENDED_ENGINES, is_engine,
+};
+use spawn_core::node_proto::result::{
+    AGENT_DRAINED, AgentReturn, ResultMeta, RunOutcome, SCRATCH_BUDGET_EXCEEDED,
+    TMPFS_BUDGET_EXCEEDED,
+};
+use spawn_postgres::{
+    FaultNext, PostgresStore, RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec,
+};
+
+use crate::Flags;
+use crate::push::Pushed;
+
+/// The engine a remote agent runs unless `--engine` names another.
+pub(crate) const DEFAULT_ENGINE: &str = "claude";
+
+/// A remote agent's wall clock unless `--timeout-s` says otherwise.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_hours(4);
+
+/// The longest wall clock `--timeout-s` takes.
+const MAX_TIMEOUT: Duration = Duration::from_hours(24);
+
+/// The largest inline prompt (brief and footer): a grant is capped at 8 KiB
+/// and carries the rest of the job beside it.
+pub(crate) const MAX_PROMPT_BYTES: usize = 6 * 1024;
+
+/// What an unattended agent takes of a node's L0, in MiB (32 GiB).
+pub(crate) const UNATTENDED_TMPFS_MB: i64 = 32_768;
+
+/// What every remote agent's prompt ends with: how its work comes back.
+pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this workspace (every \
+     change you want kept, on the current branch) and write your report to `.spawn/report.md`: \
+     what you changed, how you checked it, and what is left open.";
+
+/// The results directory the gateway writes (shared with it).
+const RESULTS_ENV: &str = "SPAWN_NODE_RESULTS";
+
+/// The bundle that follows an agent's log in its stored result.
+const BUNDLE: &str = "bundle";
+
+/// The wrapper errors that are no fault of the node's run (AR-5C §3.5): the
+/// job's own L0 footprint (spilled to the same node's L1), the node's disk,
+/// a cooperative drain. Each queues the job again, the node not struck.
+const REQUEUED: [&str; 3] = [TMPFS_BUDGET_EXCEEDED, SCRATCH_BUDGET_EXCEEDED, AGENT_DRAINED];
+
+/// The ref a returned head is fetched to in the source's mirror, under the
+/// job's id; kept after a push the source refused, so the work stays
+/// reachable for a person.
+const RETURNS_REF: &str = "refs/spawn/node-returns";
+
+/// `spawn task remote`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Remote {
+    pub(crate) task: i64,
+    pub(crate) engine: String,
+    /// The model the engine starts with ([`resolve_model`]); none for the
+    /// engine's own.
+    pub(crate) model: Option<String>,
+    /// The node whose operator watches the session, the only node it runs
+    /// on; none for an unattended session, which needs a jailed node.
+    pub(crate) attended_on: Option<String>,
+    pub(crate) timeout_s: u64,
+}
+
+impl Remote {
+    /// `--id <task> [--engine E] [--model M] [--attended-on <node>]
+    /// [--timeout-s S]`, the model's profile names read through `lookup`.
+    pub(crate) fn parse(
+        flags: &Flags,
+        lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let task = flags
+            .get("id")
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or("--id N, the task to deliver, is required")?;
+        let engine = flags
+            .get("engine")
+            .map_or_else(|| DEFAULT_ENGINE.to_string(), |text| text.trim().to_string());
+        if !is_engine(&engine) {
+            return Err(format!("--engine {engine:?} is not an engine's name"));
+        }
+        let attended_on = match flags.get("attended-on") {
+            None => None,
+            Some(node) if node.trim().is_empty() => {
+                return Err("--attended-on names a node".to_string());
+            }
+            Some(node) => Some(node.trim().to_string()),
+        };
+        if attended_on.is_none() && !UNATTENDED_ENGINES.contains(&engine.as_str()) {
+            return Err(format!(
+                "the engine {engine} runs only with an operator: name its node with --attended-on"
+            ));
+        }
+        let model = match flags.get("model") {
+            None => None,
+            Some(text) => resolve_model(&text, lookup)?,
+        };
+        let timeout_s = match flags.get("timeout-s") {
+            None => DEFAULT_TIMEOUT.as_secs(),
+            Some(text) => text
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|secs| (1..=MAX_TIMEOUT.as_secs()).contains(secs))
+                .ok_or_else(|| {
+                    format!(
+                        "--timeout-s is whole seconds from 1 to {}, not {text:?}",
+                        MAX_TIMEOUT.as_secs()
+                    )
+                })?,
+        };
+        Ok(Self {
+            task,
+            engine,
+            model,
+            attended_on,
+            timeout_s,
+        })
+    }
+}
+
+/// `--model`'s `text` as the model an engine starts with: a profile's name
+/// read as the deployment names its model (`cheap`: `SPAWN_CHEAP_MODEL`,
+/// `small`: `SPAWN_SMALL_MODEL`, `default`: `SPAWN_DEFAULT_MODEL` or the
+/// engine's own when unset), anything else as given. A profile whose model
+/// is unset is refused, never sent by its name.
+pub(crate) fn resolve_model(
+    text: &str,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let set = |name: &str| {
+        lookup(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let profile = |name: &str, variable: &str| {
+        set(variable)
+            .ok_or_else(|| format!("--model {name} is {variable}'s model, and it is unset"))
+    };
+    let model = match text.trim() {
+        "" => return Err("--model names a model, or a profile: default, cheap or small".into()),
+        "default" => return Ok(set("SPAWN_DEFAULT_MODEL")),
+        "cheap" => profile("cheap", "SPAWN_CHEAP_MODEL")?,
+        "small" => profile("small", "SPAWN_SMALL_MODEL")?,
+        other => other.to_string(),
+    };
+    if model.len() > 128 || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("--model {model:?} is not a model's name"));
+    }
+    Ok(Some(model))
+}
+
+/// The session's prompt for `brief`: the brief and [`PROMPT_FOOTER`],
+/// refused past [`MAX_PROMPT_BYTES`] (a prompt is inline only).
+pub(crate) fn prompt(brief: &str) -> Result<String, String> {
+    let prompt = format!("{}\n\n{PROMPT_FOOTER}", brief.trim_end());
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err(format!(
+            "the task's brief makes a prompt of {} bytes: a remote agent's prompt is inline, at \
+             most {MAX_PROMPT_BYTES} bytes (a grant is capped at 8 KiB); shorten the brief",
+            prompt.len()
+        ));
+    }
+    Ok(prompt)
+}
+
+/// One agent job to queue: its id, the task and mission, the repository and
+/// base it works on, its prompt, the arguments and the base's artifacts.
+pub(crate) struct Job<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) task: i64,
+    pub(crate) mission: i64,
+    pub(crate) repo: &'a str,
+    pub(crate) base: &'a str,
+    pub(crate) prompt: &'a str,
+    pub(crate) remote: &'a Remote,
+    pub(crate) artifacts: &'a [ArtifactUrl],
+}
+
+/// The job as `spawn_task_delivered_remote` queues it: an engine slot, and
+/// unattended the L0 it takes (`oneshot`); attended, the operator's own
+/// disk (`interactive`). Its `env` ties the session to the task, the
+/// mission and the job's execution (the job id).
+pub(crate) fn job_spec(job: &Job<'_>) -> RemoteJobSpec {
+    let remote = job.remote;
+    let mut cost = BTreeMap::from([(format!("agent_{}", remote.engine), 1)]);
+    let prompt_mode = if remote.attended_on.is_some() {
+        "interactive"
+    } else {
+        cost.insert(TMPFS_MB.to_string(), UNATTENDED_TMPFS_MB);
+        "oneshot"
+    };
+    let mut inputs = json!({
+        "engine": remote.engine,
+        "terminal": job.job_id,
+        "workspace": {"repo": job.repo, "base": job.base},
+        "prompt_mode": prompt_mode,
+        "initial_prompt": job.prompt,
+    });
+    if let Some(model) = &remote.model {
+        inputs["model"] = json!(model);
+    }
+    RemoteJobSpec {
+        job_id: job.job_id.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: Some(job.mission),
+        task_id: Some(job.task),
+        spec: json!({
+            "timeout_s": remote.timeout_s,
+            "inputs": inputs,
+            "env": {
+                "SPAWN_TASK_ID": job.task.to_string(),
+                "SPAWN_MISSION_ID": job.mission.to_string(),
+                "SPAWN_EXECUTION_ID": job.job_id,
+            },
+            "artifact_urls": job.artifacts,
+        }),
+        requires: BTreeMap::new(),
+        cost,
+        base_commit: Some(job.base.to_string()),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: remote.attended_on.clone(),
+    }
+}
+
+/// `spec`'s inputs as a node reads them ([`AgentInputs::validate`]): a job
+/// a node would refuse is never queued.
+fn check_inputs(spec: &RemoteJobSpec) -> Result<(), String> {
+    let inputs: AgentInputs = serde_json::from_value(spec.spec["inputs"].clone())
+        .map_err(|error| format!("the agent's inputs: {error}"))?;
+    inputs
+        .validate()
+        .map_err(|error| format!("the agent's inputs: {error:?}"))
+}
+
+/// A task as a remote delivery and its collection read it
+/// (`PostgresStore::task_remote_facts`).
+#[derive(Debug, Clone, Deserialize)]
+struct TaskFacts {
+    mission_id: i64,
+    state: String,
+    #[serde(default)]
+    brief: String,
+    agent_id: String,
+    session_id: String,
+    #[serde(default)]
+    source: Option<String>,
+    /// The job its latest delivery names, if it was delivered to a node.
+    #[serde(default)]
+    remote_job: Option<String>,
+}
+
+impl TaskFacts {
+    fn read(store: &PostgresStore, task: i64) -> Result<Self, String> {
+        let value = store
+            .task_remote_facts(task)
+            .map_err(|error| format!("task {task}: {error}"))?
+            .ok_or_else(|| format!("no task {task}"))?;
+        serde_json::from_value(value).map_err(|error| format!("task {task}: {error}"))
+    }
+}
+
+/// `spawn task remote`: deliver `remote.task` to an agent on a node, with
+/// the integrator's mirrors under `root` and the gateway's files where
+/// `lookup` says. Nothing is published before the task and its prompt are
+/// checked, and nothing is queued unless the task is recorded delivered in
+/// the same transaction.
+pub(crate) fn dispatch(
+    store: &PostgresStore,
+    root: &Path,
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Value, String> {
+    let task = remote.task;
+    let facts = TaskFacts::read(store, task)?;
+    let revise = match facts.state.as_str() {
+        "assigned" => None,
+        "revise" => Some(facts.agent_id.as_str()),
+        other => {
+            return Err(format!(
+                "task {task} is {other}: only an assigned task, or one sent back, is delivered"
+            ));
+        }
+    };
+    let source = facts.source.as_deref().ok_or_else(|| {
+        format!("task {task}'s mission has no source: a remote agent works on a repository")
+    })?;
+    let initial = prompt(&facts.brief)?;
+    let base = crate::integrate::publish_agent_base(root, source, revise, lookup)?;
+    let job_id = crate::integrate::agent_job_id(&base.base);
+    let spec = job_spec(&Job {
+        job_id: &job_id,
+        task,
+        mission: facts.mission_id,
+        repo: &base.repo,
+        base: &base.base,
+        prompt: &initial,
+        remote,
+        artifacts: std::slice::from_ref(&base.baseline),
+    });
+    check_inputs(&spec)?;
+    let delivered = store
+        .task_delivered_remote(task, &spec)
+        .map_err(|error| format!("task {task}: {error}"))?;
+    if !delivered {
+        return Err(format!(
+            "task {task} was not delivered: it is no longer assigned or sent back"
+        ));
+    }
+    Ok(json!({
+        "task": task,
+        "delivered": true,
+        "remote_job": job_id,
+        "base": base.base,
+        "engine": remote.engine,
+        "model": remote.model,
+        "attended_on": remote.attended_on,
+        "prompt_mode": spec.spec["inputs"]["prompt_mode"],
+    }))
+}
+
+/// Why a node's agent result is the node's fault: the evidence the ledger
+/// records (`tmpfs_budget_exceeded` exactly, for its spill to L1), whether
+/// the node is struck, where the job goes, and the reason said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub(crate) evidence: String,
+    pub(crate) strike: bool,
+    pub(crate) next: FaultNext,
+    pub(crate) reason: String,
+}
+
+impl Failure {
+    /// The node's own fault: struck, and the job to another node.
+    fn node(evidence: &str, reason: impl Into<String>) -> Self {
+        Self {
+            evidence: evidence.to_string(),
+            strike: true,
+            next: FaultNext::Queued,
+            reason: reason.into(),
+        }
+    }
+
+    /// No fault of the node's: the job queued again (an L0 budget spills to
+    /// the same node's L1).
+    fn requeue(evidence: &str, reason: impl Into<String>) -> Self {
+        Self {
+            strike: false,
+            ..Self::node(evidence, reason)
+        }
+    }
+
+    /// A job no node runs again: dead-lettered, and an alert.
+    fn dead(evidence: &str, reason: impl Into<String>) -> Self {
+        Self {
+            strike: false,
+            next: FaultNext::DeadLetter,
+            ..Self::node(evidence, reason)
+        }
+    }
+}
+
+/// What a stored agent result's ending says before its work is read: its
+/// return, or the node's [`Failure`] (the table of AR-5C §3.5).
+pub(crate) fn ending(meta: &ResultMeta) -> Result<&AgentReturn, Failure> {
+    let failure = match meta.outcome() {
+        Err(error) => Failure::node("corrupt_result", format!("meta.json: {error:?}")),
+        Ok(RunOutcome::TimedOut) => Failure::dead("timed_out", "the agent ran past its wall clock"),
+        Ok(RunOutcome::SelfFenced) => Failure::requeue("self_fenced", "the node fenced itself"),
+        Ok(RunOutcome::WrapperError(wrapper)) if REQUEUED.contains(&wrapper) => {
+            Failure::requeue(wrapper, format!("the node stopped it: {wrapper}"))
+        }
+        Ok(RunOutcome::WrapperError(wrapper)) => {
+            Failure::node("wrapper_error", format!("the node's wrapper: {wrapper}"))
+        }
+        Ok(RunOutcome::Signalled(_) | RunOutcome::Exited { .. }) => match &meta.agent_return {
+            Some(returned) => return Ok(returned),
+            None => Failure::node("no_agent_return", "the result names no agent_return"),
+        },
+    };
+    Err(failure)
+}
+
+/// `<dir>/{meta.json,log}` of `job`: the metadata line, strict, for this
+/// job at this epoch, and the log it binds.
+fn read_meta(dir: &Path, job: &RemoteAgentCompleted) -> Result<ResultMeta, Failure> {
+    let unreadable = |path: &Path, error: std::io::Error| {
+        Failure::node("unreadable_result", format!("{}: {error}", path.display()))
+    };
+    let path = dir.join("meta.json");
+    let bytes = std::fs::read(&path).map_err(|error| unreadable(&path, error))?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let meta = ResultMeta::parse(line)
+        .map_err(|error| Failure::node("corrupt_result", format!("meta.json: {error:?}")))?;
+    if meta.job_id != job.job_id || i64::try_from(meta.lease_epoch).ok() != Some(job.lease_epoch) {
+        return Err(Failure::node(
+            "corrupt_result",
+            format!(
+                "meta.json is for {} at epoch {}, not {} at {}",
+                meta.job_id, meta.lease_epoch, job.job_id, job.lease_epoch
+            ),
+        ));
+    }
+    let path = dir.join("log");
+    let log = std::fs::read(&path).map_err(|error| unreadable(&path, error))?;
+    meta.check_log(&log)
+        .map_err(|error| Failure::node("corrupt_result", format!("log: {error:?}")))?;
+    Ok(meta)
+}
+
+/// The bundle of `returned` in `dir`, checked against its size and SHA-256;
+/// None when it returns no commit (`head == base`, no bundle).
+fn check_bundle(dir: &Path, returned: &AgentReturn) -> Result<Option<PathBuf>, Failure> {
+    if returned.bundle_bytes == 0 {
+        return Ok(None);
+    }
+    let path = dir.join(BUNDLE);
+    let bytes = std::fs::read(&path).map_err(|error| {
+        Failure::node("bundle_mismatch", format!("{}: {error}", path.display()))
+    })?;
+    if returned.check_bundle(&bytes).is_err() {
+        return Err(Failure::node(
+            "bundle_mismatch",
+            format!(
+                "the bundle is {} bytes, not the {} bytes of SHA-256 {} its result names",
+                bytes.len(),
+                returned.bundle_bytes,
+                returned.bundle_sha256
+            ),
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// What collecting one job came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Collected {
+    /// Its work pushed to the agent's branch, recorded, the task reported
+    /// with `head`, the run judged valid.
+    Reported { task: i64, head: String },
+    /// Judged valid with nothing pushed or reported: no task waits for it
+    /// (cancelled, moved on, or delivered again since).
+    Unclaimed(String),
+    /// Judged the node's fault; where the ledger sent it.
+    Faulted {
+        failure: Failure,
+        next: Option<FaultNext>,
+    },
+    /// Left for a later pass, its results kept: a source or the ledger
+    /// could not be reached.
+    Later(String),
+}
+
+/// What stopped a job's work on the way to the agent's branch.
+enum Stop {
+    Fault(Failure),
+    Later(String),
+}
+
+/// Collect every completed agent job whose result the gateway stored under
+/// `results`, with the integrator's mirrors under `root`: one line each,
+/// and what each came to.
+pub(crate) fn collect(
+    store: &PostgresStore,
+    root: &Path,
+    results: &Path,
+) -> Vec<(String, Collected)> {
+    let jobs = match store.remote_agent_jobs_completed() {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            eprintln!("integrate: the remote agents' completed jobs: {error}");
+            return Vec::new();
+        }
+    };
+    let mut collected = Vec::new();
+    for job in jobs {
+        let dir = results.join(format!("{}.{}", job.job_id, job.lease_epoch));
+        if !dir.is_dir() {
+            continue;
+        }
+        let outcome = collect_one(store, root, &job, &dir);
+        match &outcome {
+            Collected::Reported { task, head } => println!(
+                "integrate: task {task}: its remote agent {} returned {head}: pushed and reported",
+                job.job_id
+            ),
+            Collected::Unclaimed(why) => println!(
+                "integrate: remote agent {} judged valid, nothing reported: {why}",
+                job.job_id
+            ),
+            Collected::Faulted { failure, next } => println!(
+                "integrate: remote agent {} on {}: {} ({}): strike {}, next {next:?}",
+                job.job_id, job.node, failure.evidence, failure.reason, failure.strike
+            ),
+            Collected::Later(why) => eprintln!(
+                "integrate: remote agent {}: collected on a later pass: {why}",
+                job.job_id
+            ),
+        }
+        collected.push((job.job_id, outcome));
+    }
+    collected
+}
+
+/// [`collect`] on `SPAWN_NODE_RESULTS` (an absolute directory shared with
+/// the gateway), from the integrator's pass; nothing when it is unset.
+pub(crate) fn collect_from_env(store: &PostgresStore, root: &Path) {
+    let Some(results) = crate::config::env_value(RESULTS_ENV)
+        .map(|text| PathBuf::from(text.trim()))
+        .filter(|path| path.is_absolute())
+    else {
+        return;
+    };
+    collect(store, root, &results);
+}
+
+/// One completed job, its result in `dir`.
+fn collect_one(
+    store: &PostgresStore,
+    root: &Path,
+    job: &RemoteAgentCompleted,
+    dir: &Path,
+) -> Collected {
+    let meta = match read_meta(dir, job) {
+        Ok(meta) => meta,
+        Err(failure) => return fault(store, job, failure, dir),
+    };
+    let returned = match ending(&meta) {
+        Ok(returned) => returned.clone(),
+        Err(failure) => return fault(store, job, failure, dir),
+    };
+    let bundle = match check_bundle(dir, &returned) {
+        Ok(bundle) => bundle,
+        Err(failure) => return fault(store, job, failure, dir),
+    };
+    let base = match store.remote_job(&job.job_id) {
+        Ok(Some(row)) => row.base_commit,
+        Ok(None) => return Collected::Later(format!("{} is gone from the ledger", job.job_id)),
+        Err(error) => return Collected::Later(error.to_string()),
+    };
+    if base.as_deref() != Some(returned.base.as_str()) {
+        let reason = format!("it returned work on {}, not on its base", returned.base);
+        return fault(store, job, Failure::node("base_mismatch", reason), dir);
+    }
+    let Some(task) = job.task_id else {
+        return valid(store, job, dir, Collected::Unclaimed("it serves no task".into()));
+    };
+    let facts = match TaskFacts::read(store, task) {
+        Ok(facts) => facts,
+        Err(error) => return Collected::Later(error),
+    };
+    if facts.state != "delivered" || facts.remote_job.as_deref() != Some(job.job_id.as_str()) {
+        let why = format!("task {task} is {} and no longer waits for it", facts.state);
+        return valid(store, job, dir, Collected::Unclaimed(why));
+    }
+    let Some(source) = facts.source.as_deref() else {
+        let why = format!("task {task}'s mission has no source");
+        return valid(store, job, dir, Collected::Unclaimed(why));
+    };
+    match deliver_work(store, root, job, &facts, source, &returned, bundle.as_deref()) {
+        Ok(()) => {}
+        Err(Stop::Fault(failure)) => return fault(store, job, failure, dir),
+        Err(Stop::Later(why)) => return Collected::Later(why),
+    }
+    let report = if returned.report.trim().is_empty() {
+        "(the remote agent wrote no report)"
+    } else {
+        returned.report.as_str()
+    };
+    if let Err(error) = store.task_reported_with(task, report, Some(&returned.head)) {
+        return Collected::Later(format!("report task {task}: {error}"));
+    }
+    let head = returned.head;
+    valid(store, job, dir, Collected::Reported { task, head })
+}
+
+/// The returned head on the agent's branch and on its record: fetched from
+/// `bundle` into the source's mirror (when there are commits), pushed
+/// without force to `spawn/<agent>`, and recorded as the agent's checkpoint.
+fn deliver_work(
+    store: &PostgresStore,
+    root: &Path,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    source: &str,
+    returned: &AgentReturn,
+    bundle: Option<&Path>,
+) -> Result<(), Stop> {
+    let mirror = crate::sources::ensure_mirror(root, Some(source))
+        .map_err(|error| Stop::Later(error.to_string()))?;
+    let path = mirror.to_string_lossy().to_string();
+    if !ensure_base(&path, source, &facts.agent_id, &returned.base) {
+        return Err(Stop::Later(format!(
+            "the mirror of {source} holds no {}",
+            returned.base
+        )));
+    }
+    let scratch = match bundle {
+        Some(bundle) => Some(
+            fetch_bundle(&path, bundle, &job.job_id, &returned.head).map_err(Stop::Fault)?,
+        ),
+        None => None,
+    };
+    let agent = facts.agent_id.as_str();
+    match crate::push::push_commit(&mirror, source, &returned.head, agent) {
+        Pushed::Done => {}
+        // The work stays in the mirror at its scratch ref for a person.
+        Pushed::Rejected(why) => {
+            let kept = scratch.as_deref().unwrap_or("its base");
+            return Err(Stop::Fault(Failure::dead(
+                "non_fast_forward",
+                format!("spawn/{agent} refused {} ({why}); kept at {kept}", returned.head),
+            )));
+        }
+        Pushed::Failed(why) => return Err(Stop::Later(format!("push to {source}: {why}"))),
+    }
+    if let Some(scratch) = &scratch {
+        let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
+    }
+    let artifact = ArtifactRef {
+        project: crate::integrate::mirror_repo(&mirror),
+        branch: BranchName::new(agent).map_err(|error| Stop::Later(error.to_string()))?,
+        commit: CommitId::new(returned.head.as_str())
+            .map_err(|error| Stop::Later(error.to_string()))?,
+    };
+    store
+        .node_return_record(agent, &facts.session_id, &job.job_id, job.lease_epoch, artifact)
+        .map(|_| ())
+        .map_err(|error| Stop::Later(format!("record {}'s return: {error}", job.job_id)))
+}
+
+/// `git` with `arguments`, its stdout.
+fn git(arguments: &[&str]) -> Result<String, String> {
+    crate::sources::git(arguments).map_err(|error| error.to_string())
+}
+
+/// Whether `mirror` holds `commit`.
+fn holds(mirror: &str, commit: &str) -> bool {
+    git(&["--git-dir", mirror, "cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
+}
+
+/// Whether `mirror` holds `base`, the bundle's prerequisite, after fetching
+/// the source's main and the agent's branch when it did not.
+fn ensure_base(mirror: &str, source: &str, agent: &str, base: &str) -> bool {
+    if holds(mirror, base) {
+        return true;
+    }
+    let Ok(source) = crate::sources::MissionSource::parse(source) else {
+        return false;
+    };
+    for wanted in ["refs/heads/main".to_string(), format!("refs/heads/spawn/{agent}")] {
+        let fetched = git(&[
+            "--git-dir",
+            mirror,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            source.as_str(),
+            &wanted,
+        ]);
+        if let Err(error) = fetched {
+            eprintln!("integrate: fetch {wanted} of {}: {error}", source.as_str());
+        }
+    }
+    holds(mirror, base)
+}
+
+/// `head` fetched from `bundle` into `mirror` at the job's scratch ref
+/// ([`RETURNS_REF`]): the bundle must hold a ref at `head`, and git must
+/// read it. The scratch ref, on success.
+fn fetch_bundle(mirror: &str, bundle: &Path, job: &str, head: &str) -> Result<String, Failure> {
+    let file = bundle.to_string_lossy().to_string();
+    let heads = git(&["--git-dir", mirror, "bundle", "list-heads", &file])
+        .map_err(|error| Failure::node("bundle_unreadable", error))?;
+    let name = heads
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(oid, _)| *oid == head)
+        .map(|(_, name)| name.trim().to_string())
+        .ok_or_else(|| {
+            Failure::node(
+                "bundle_mismatch",
+                format!("the bundle holds no ref at the returned head {head}"),
+            )
+        })?;
+    let scratch = format!("{RETURNS_REF}/{job}");
+    git(&[
+        "--git-dir",
+        mirror,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--",
+        &file,
+        &format!("+{name}:{scratch}"),
+    ])
+    .map_err(|error| Failure::node("bundle_unreadable", error))?;
+    let fetched = git(&["--git-dir", mirror, "rev-parse", &scratch]).unwrap_or_default();
+    if fetched.trim() != head {
+        let _ = git(&["--git-dir", mirror, "update-ref", "-d", &scratch]);
+        return Err(Failure::node(
+            "bundle_mismatch",
+            format!("the bundle's {name} is {}, not {head}", fetched.trim()),
+        ));
+    }
+    Ok(scratch)
+}
+
+/// `job`'s run judged the node's fault (`spawn_remote_job_fault`), its
+/// results removed once the ledger answered; a job it dead-lettered raises
+/// an alert. A ledger error leaves both for a later pass.
+fn fault(
+    store: &PostgresStore,
+    job: &RemoteAgentCompleted,
+    failure: Failure,
+    dir: &Path,
+) -> Collected {
+    match store.remote_job_fault(
+        &job.job_id,
+        job.lease_epoch,
+        &failure.evidence,
+        failure.strike,
+        failure.next,
+    ) {
+        Ok(outcome) => {
+            remove_results(dir);
+            let next = outcome.next();
+            if next == Some(FaultNext::DeadLetter) {
+                alert_dead_letter(store, &job.job_id, job.task_id, &failure.reason);
+            }
+            Collected::Faulted { failure, next }
+        }
+        Err(error) => Collected::Later(format!("judge {}'s fault: {error}", job.job_id)),
+    }
+}
+
+/// `job`'s run judged valid (`spawn_remote_job_valid`), its results removed
+/// once the ledger answered; `collected` is what it came to.
+fn valid(
+    store: &PostgresStore,
+    job: &RemoteAgentCompleted,
+    dir: &Path,
+    collected: Collected,
+) -> Collected {
+    match store.remote_job_valid(&job.job_id, job.lease_epoch) {
+        Ok(_) => {
+            remove_results(dir);
+            collected
+        }
+        Err(error) => Collected::Later(format!("judge {} valid: {error}", job.job_id)),
+    }
+}
+
+/// A judged job's results directory, removed (said when it cannot be).
+fn remove_results(dir: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(dir)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("integrate: remove {}: {error}", dir.display());
+    }
+}
+
+/// The alert of a remote agent job that will not run again (dead-lettered,
+/// for `why`): once per job (key `remote_agent_dead:<job>`), open until a
+/// person judges it. The task stays delivered: nothing on this host starts
+/// its work instead (owner decision 3A).
+pub(crate) fn alert_dead_letter(store: &PostgresStore, job_id: &str, task: Option<i64>, why: &str) {
+    let key = format!("remote_agent_dead:{job_id}");
+    let subject = match task {
+        Some(task) => format!("task #{task}"),
+        None => format!("remote job {job_id}"),
+    };
+    let record = json!({
+        "type": "alert.fired", "key": key, "kind": "remote_agent_dead_letter",
+        "subject": subject,
+        "evidence": {"job_id": job_id, "task": task, "reason": why},
+        "text": format!(
+            "{subject}: its remote agent job {job_id} is dead-lettered ({why}); this host never \
+             runs it instead: a person decides what the task gets next"
+        ),
+        "notice": false,
+    });
+    match store.alert_record(&record) {
+        Ok(_) => println!("spawn: {subject}: remote agent job {job_id} dead-lettered: {why}"),
+        Err(error) if error.to_string().contains("was already fired") => {}
+        Err(error) => eprintln!("spawn: alert {key}: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests;
