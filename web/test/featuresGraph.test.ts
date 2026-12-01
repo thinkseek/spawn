@@ -1577,15 +1577,16 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(mindMap, /window\.addEventListener\("pointerdown", down, true\);\s*window\.addEventListener\("pointermove", move, true\);\s*window\.addEventListener\("pointerup", end, true\);\s*window\.addEventListener\("pointercancel", end, true\);\s*window\.addEventListener\("blur", blur\)/);
   // A page that loses focus misses releases: it ends every gesture and the
   // canvas lets go of its pointers.
-  assert.match(mindMap, /if \(canvas\.hasPointerCapture\(id\)\) canvas\.releasePointerCapture\(id\);\s*follow\(canvas, NO_GESTURES\)/);
-  // A press whose card left the page is over before its pointer moves or
-  // another pointer joins it.
+  assert.match(mindMap, /if \(canvas\.hasPointerCapture\(id\)\) canvas\.releasePointerCapture\(id\);\s*pressTargetsRef\.current\.clear\(\);\s*follow\(canvas, NO_GESTURES\)/);
+  // A press, or still pointers, one of whose cards left the page, is over
+  // before a pointer moves or another joins.
+  assert.match(mindMap, /const pressing = gesture\.kind === "press" \? \[gesture\.pointer\] : gesture\.kind === "still" \? gesture\.pointers : \[\];/);
   assert.match(mindMap, /const gestures = current\(pointer\.device\);/);
   assert.match(mindMap, /gesturePointerMove\(current\(pointer\.device\), pointer/);
   // Two captures: a press on the map itself (a card or a button keeps its
   // own click), and a pointer that moves the map.
   assert.equal((mindMap.match(/setPointerCapture\(/g) ?? []).length, 2);
-  assert.match(mindMap, /if \(!control\) canvas\.setPointerCapture\(pointer\.id\)/);
+  assert.match(mindMap, /pressed\.pointer === pointer && !control\) canvas\.setPointerCapture\(pointer\.id\)/);
   assert.match(mindMap, /const moving = gesture\.kind === "move" && gesture\.pointers\.some\(\(held\) => held\.id === pointer\.id\);/);
   // The map counts as moved by hand only once a gesture moves it.
   assert.match(mindMap, /if \(moved\.viewport\) \{\s*userTransformedRef\.current = true;/);
