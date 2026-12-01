@@ -189,14 +189,12 @@ create index if not exists spawn_events_name_time
 create index if not exists spawn_events_claude_time
     on spawn_events (session_id, recorded_at_ms, id) where source = 'claude';
 
--- A remote agent job's own events (AR-5C), found by its execution without
--- reading the rest: its usage (source `usage`) and its node's
--- `agent.observed` entries, which tell a remotely delivered task's activity
--- (`TASK_ACTIVITY`) and none of which is any local session's.
-create index if not exists spawn_events_remote_execution
-    on spawn_events (execution_id, id)
-    where execution_id is not null
-      and (source = 'usage' or event_name = 'agent.observed');
+-- A remote agent job's own events (AR-5C) are found by their execution
+-- through spawn_events_remote_execution. It is not made here, as
+-- spawn_events_node is not: this file runs in one transaction under the
+-- append lock, and a first build reads all of spawn_events.
+-- `PostgresStore::migrate` builds it after that transaction commits,
+-- concurrently (spawn-postgres nodes.rs `REMOTE_EXECUTION_INDEX`).
 
 -- Projection: one row per session, written by `spawn_append` in the same
 -- transaction as the event, so `agent_state`, `agent_status` and
@@ -9220,7 +9218,10 @@ create table if not exists spawn_remote_jobs (
     leased_at_ms      bigint,
     finished_at_ms    bigint,
     exit_code         integer,
-    result            jsonb check (result is null or octet_length(result::text) <= 262144),
+    -- The metadata line (at most 256 KiB as sent) as jsonb's text writes
+    -- it back (a space after each `:` and `,`), with `result_sha256` and
+    -- the stamped epoch: 512 KiB holds every line a gateway takes.
+    result            jsonb check (result is null or octet_length(result::text) <= 524288),
     result_sha256     text,
     log_sha256        text,
     log_bytes         bigint check (log_bytes is null or log_bytes between 0 and 33554432),
@@ -9245,6 +9246,19 @@ do $$ begin
         alter table spawn_remote_jobs drop constraint if exists spawn_remote_jobs_kind_check;
         alter table spawn_remote_jobs add constraint spawn_remote_jobs_kind_check
             check (kind in ('gate', 'gate_shadow', 'build', 'de_batch', 'agent'));
+    end if;
+end $$;
+-- A database made before the 512 KiB bound gets it here (its 256 KiB one
+-- refused a line of 256 KiB, as jsonb writes it back longer); a fresh one
+-- has it above, and this does nothing.
+do $$ begin
+    if not exists (select 1 from pg_constraint
+                    where conrelid = 'spawn_remote_jobs'::regclass
+                      and conname = 'spawn_remote_jobs_result_check'
+                      and pg_get_constraintdef(oid) like '%524288%') then
+        alter table spawn_remote_jobs drop constraint if exists spawn_remote_jobs_result_check;
+        alter table spawn_remote_jobs add constraint spawn_remote_jobs_result_check
+            check (result is null or octet_length(result::text) <= 524288);
     end if;
 end $$;
 -- Null: unattended (it needs the jail); a node's name: only that node,

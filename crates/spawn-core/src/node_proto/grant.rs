@@ -371,12 +371,23 @@ impl TryFrom<GrantWire> for Grant {
     type Error = serde_json::Error;
 
     fn try_from(wire: GrantWire) -> Result<Self, Self::Error> {
-        let inputs = match (wire.kind, wire.inputs) {
-            (_, None) => None,
-            // An agent's inputs it cannot read (a gate's, say) are none:
-            // [`Grant::validate`] refuses that grant (`agent inputs`).
-            (JobKind::Agent, Some(value)) => GrantInputs::of_kind(JobKind::Agent, value).ok(),
-            (kind, Some(value)) => Some(GrantInputs::of_kind(kind, value)?),
+        // Read by the kind. Inputs that are not that kind's but read as the
+        // other kind's are kept so (that grant [`Grant::validate`] refuses:
+        // `agent inputs` or `inputs`); inputs that are neither (a
+        // `prompt_mode` no agent has, say) are the kind's own error.
+        let inputs = match wire.inputs {
+            None => None,
+            Some(value) => match GrantInputs::of_kind(wire.kind, value.clone()) {
+                Ok(inputs) => Some(inputs),
+                Err(error) => Some(match wire.kind {
+                    JobKind::Agent => GrantInputs::Gate(
+                        serde_json::from_value::<GateInputs>(value).map_err(|_| error)?,
+                    ),
+                    JobKind::Gate | JobKind::Build | JobKind::DeBatch => GrantInputs::Agent(
+                        serde_json::from_value::<AgentInputs>(value).map_err(|_| error)?,
+                    ),
+                }),
+            },
         };
         Ok(Self {
             v: wire.v,

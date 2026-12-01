@@ -294,6 +294,47 @@ fn a_result_line_holding_a_nul_is_refused_before_the_spool() {
     assert!(dir.join("meta.json").exists());
 }
 
+/// The longest metadata line a gateway takes (256 KiB, its strings
+/// escaped: `\u0001` is six bytes on the wire, and as jsonb writes it back)
+/// is stored and completed: the ledger's bound on the stored result holds
+/// it with `result_sha256`, the stamped epoch and jsonb's spaces, so the
+/// lease is never wedged by a valid line.
+#[test]
+fn the_longest_metadata_line_is_stored_and_completed() {
+    let (_schema, owner, harness) = setup("gw_result_longest_line");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let log = b"the gate's log";
+    let with_host = |host: String| {
+        result_body_with(JOB, 1, log, move |meta| {
+            meta.env = Some([("host", host)].into_iter().collect());
+        })
+    };
+    let limit = spawn_node_proto::Limit::ResultMeta.bytes();
+    let (empty, _) = with_host(String::new());
+    let (line, body) = with_host("\u{1}".repeat((limit - empty.len()) / 6));
+    assert!(
+        line.len() <= limit && line.len() > limit - 6,
+        "{} bytes",
+        line.len()
+    );
+    let done = post_result(&harness, 3, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    let stored = owner.remote_job(JOB).unwrap().unwrap();
+    assert_eq!(stored.state(), RemoteJobState::Completed);
+    let RemoteJobProgress::Completed { completion, .. } = &stored.progress else {
+        panic!("expected completed job progress, got {:?}", stored.progress);
+    };
+    assert_eq!(
+        completion.result["env"]["host"].as_str().map(str::len),
+        Some((limit - empty.len()) / 6)
+    );
+}
+
 /// A retry for an epoch the ledger moved past (a W3 spill requeued the
 /// job on L1 at the next epoch; the integrator reclaimed the old result)
 /// is `409 lease_fenced` from the ledger alone: no spool room asked, even

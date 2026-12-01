@@ -792,11 +792,13 @@ impl PostgresStore {
                     attempt += 1;
                     std::thread::sleep(retry_pause(attempt));
                 }
-                // The node index after the schema's transaction, built
-                // concurrently: appends never wait for it (nodes.rs).
+                // The node and remote execution indexes after the schema's
+                // transaction, built concurrently: appends never wait for
+                // them (nodes.rs).
                 result => {
                     return result
                         .and_then(|()| self.node_index())
+                        .and_then(|()| self.remote_execution_index())
                         .map_err(|error| backend(&error));
                 }
             }

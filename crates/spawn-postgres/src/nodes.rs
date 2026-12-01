@@ -190,6 +190,17 @@ create index concurrently if not exists spawn_events_node
                      (kind -> 'detail' -> 'record' ->> 'name'), session_seq)
     where session_id = 'session_control' and event_name = 'node.recorded'";
 
+/// A remote agent job's own events (AR-5C), found by its execution without
+/// reading the rest: its usage (source `usage`) and its node's
+/// `agent.observed` entries, which tell a remotely delivered task's activity
+/// (`TASK_ACTIVITY`) and none of which is any local session's. Built as the
+/// node index is, after the schema's transaction.
+const REMOTE_EXECUTION_INDEX: &str = r"
+create index concurrently if not exists spawn_events_remote_execution
+    on spawn_events (execution_id, id)
+    where execution_id is not null
+      and (source = 'usage' or event_name = 'agent.observed')";
+
 /// Historical P1 `node.heartbeat` samples in `[since_ms, until_ms)`, oldest first.
 const NODE_HEARTBEAT_HISTORY: &str = r"
 select coalesce(jsonb_agg(row_json order by at_ms), '[]'::jsonb)
@@ -267,21 +278,33 @@ impl PostgresStore {
     /// concurrently, outside any transaction, so no append waits for it.
     /// A second migration finds it and does nothing.
     pub(crate) fn node_index(&self) -> Result<(), postgres::Error> {
+        self.concurrent_index("spawn_events_node", NODE_INDEX)
+    }
+
+    /// Build the remote execution index ([`REMOTE_EXECUTION_INDEX`]) as
+    /// [`Self::node_index`] builds its own.
+    pub(crate) fn remote_execution_index(&self) -> Result<(), postgres::Error> {
+        self.concurrent_index("spawn_events_remote_execution", REMOTE_EXECUTION_INDEX)
+    }
+
+    /// The index `name` of the schema, built by `ddl` (a `create index
+    /// concurrently if not exists`) when it is not there, or not valid
+    /// (dropped concurrently first).
+    fn concurrent_index(&self, name: &str, ddl: &str) -> Result<(), postgres::Error> {
         let mut client = self.lock();
         let valid: Option<bool> = client
             .query_opt(
-                "select i.indisvalid from pg_index i
-                  where i.indexrelid = to_regclass('spawn_events_node')",
-                &[],
+                "select i.indisvalid from pg_index i where i.indexrelid = to_regclass($1)",
+                &[&name],
             )?
             .map(|row| row.get(0));
         match valid {
             Some(true) => return Ok(()),
             Some(false) => {
-                client.batch_execute("drop index concurrently if exists spawn_events_node")?;
+                client.batch_execute(&format!("drop index concurrently if exists {name}"))?;
             }
             None => {}
         }
-        client.batch_execute(NODE_INDEX)
+        client.batch_execute(ddl)
     }
 }

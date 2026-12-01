@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::event::EventKind;
-use crate::redact::redact_event;
+use crate::redact::{redact_event, safe_key};
 use crate::tui::TerminalAddress;
 
 use super::json as proto_json;
@@ -159,7 +159,7 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 
 /// The payload `spawn_node_gw_agent_events` records, the one copy the
 /// gateway and the IPC route share: `{events, usage}`. `events` are the
-/// entries, secret-redacted. `usage` holds, for every entry of event kind
+/// entries, secret-redacted, each keyed as [`safe_key`] keeps its key. `usage` holds, for every entry of event kind
 /// `model_usage`, the [`EventKind::ModelUsage`] it stands for
 /// ([`super::agent::model_usage`], at its `observed_at_ms`), its message
 /// id and model checked as sent (bounded as a key: redaction never
@@ -175,6 +175,10 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
+        // The entry's key as kept: the node's may embed a message id (the
+        // Go emitter's `n:<boot8>:<terminal>:usage:<message_id>:<hex12>`),
+        // and with it a credential ([`safe_key`]).
+        let key = safe_key(&entry.source_event_id);
         // Checked as sent, then redacted: no secret reaches the usage.
         if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
             redact_event(&mut model_usage);
@@ -190,14 +194,14 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
                 }
             }
             usage.push(json!({
-                "source_event_id": entry.source_event_id,
+                "source_event_id": key,
                 "kind": model_usage,
             }));
         }
         let mut kind = entry.kind.clone();
         redact_event(&mut kind);
         items.push(json!({
-            "source_event_id": entry.source_event_id,
+            "source_event_id": key,
             "kind": kind,
         }));
     }
@@ -441,15 +445,113 @@ mod tests {
         }
     }
 
+    /// The Go emitter's usage key embeds the message id
+    /// (`n:<boot8>:<terminal>:usage:<message_id>:<hex12>`): a credential in
+    /// it reaches no part of the payload, and the key stays one per call,
+    /// the same on a retry; a plain key written as a credential call's
+    /// generated one never aliases it.
+    #[test]
+    fn a_usage_key_holding_a_credential_is_kept_safe_and_distinct() {
+        let usage_entry = |key: &str, message_id: &str| NodeAgentEventEntry {
+            source_event_id: key.to_string(),
+            kind: EventKind::AgentObserved {
+                terminal_address: "t7".to_string(),
+                managed_session_id: None,
+                engine: Some("claude".to_string()),
+                native_session_id: None,
+                fidelity: "session_enriched".to_string(),
+                origins: vec!["native_session".to_string()],
+                event_kind: super::super::agent::MODEL_USAGE.to_string(),
+                summary: None,
+                observed_at_ms: Some(1_764_400_000_000),
+                metadata: json!({"message_id": message_id, "model": "claude-opus-5-5",
+                                 "input_tokens": 1, "output_tokens": 1,
+                                 "cache_write_tokens": 0, "cache_read_tokens": 0}),
+            },
+        };
+        let go_call = |secret: &str| {
+            let message_id = format!("msg {secret}");
+            let key = format!("n:deadbeef:t7:usage:{message_id}:0123456789ab");
+            ledger_payload(&[usage_entry(&key, &message_id)]).expect("a payload")
+        };
+        let keys = |payload: &Value| {
+            (
+                payload["events"][0]["source_event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                payload["usage"][0]["source_event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                payload["usage"][0]["kind"]["detail"]["message_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        };
+        let (first, second) = (
+            "ghp_0123456789abcdefghij012345",
+            "ghp_9876543210abcdefghij012345",
+        );
+        let one = go_call(first);
+        let two = go_call(second);
+        for (payload, secret) in [(&one, first), (&two, second)] {
+            let text = payload.to_string();
+            assert!(!text.contains(secret) && !text.contains("ghp_"), "{text}");
+        }
+        let (one_keys, two_keys) = (keys(&one), keys(&two));
+        assert_eq!(
+            one_keys.0, one_keys.1,
+            "the entry and its usage keyed alike"
+        );
+        assert!(one_keys.0.starts_with(REDACTED), "{}", one_keys.0);
+        assert_ne!(one_keys.0, two_keys.0, "two calls, two keys");
+        assert_ne!(one_keys.2, two_keys.2, "two calls, two message ids");
+        assert_eq!(keys(&go_call(first)), one_keys, "a retry, the same keys");
+
+        // A plain call whose key and message id are written as the
+        // credential call's generated ones: kept apart from it.
+        let forged = ledger_payload(&[usage_entry(&one_keys.0, &one_keys.2)]).unwrap();
+        let forged_keys = keys(&forged);
+        assert!(
+            forged_keys.0.starts_with("literal:sha256:"),
+            "{}",
+            forged_keys.0
+        );
+        assert!(
+            forged_keys.2.starts_with("literal:sha256:"),
+            "{}",
+            forged_keys.2
+        );
+        assert_ne!(forged_keys.0, one_keys.0);
+        assert_ne!(forged_keys.2, one_keys.2, "never the same cost row");
+        // A plain key is kept as sent.
+        let plain = ledger_payload(&[usage_entry(
+            "n:deadbeef:t7:usage:msg_01:0123456789ab",
+            "msg_01",
+        )])
+        .unwrap();
+        assert_eq!(
+            keys(&plain),
+            (
+                "n:deadbeef:t7:usage:msg_01:0123456789ab".to_string(),
+                "n:deadbeef:t7:usage:msg_01:0123456789ab".to_string(),
+                "msg_01".to_string()
+            )
+        );
+    }
+
     /// `len` bytes no compressor shrinks much (a xorshift stream as hex).
     fn noise(len: usize) -> String {
+        use std::fmt::Write as _;
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut text = String::with_capacity(len);
         while text.len() < len {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            text.push_str(&format!("{state:016x}"));
+            let _ = write!(text, "{state:016x}");
         }
         text.truncate(len);
         text

@@ -109,15 +109,13 @@ pub fn redact_event(kind: &mut EventKind) {
             redact_strings(metadata);
         }
         // A remote node's model call (AR-5C): its ids are the node's text.
-        // A message id that held a credential is the cost fold's key: it
-        // becomes a digest of what it was, so two such calls stay two rows
-        // and a retry of one stays one, and no credential text is kept.
+        // Its message id is the cost fold's key: kept safe ([`safe_key`]),
+        // so two calls stay two rows and a retry of one stays one, and no
+        // credential text is kept.
         EventKind::ModelUsage {
             message_id, model, ..
         } => {
-            if redact(message_id) != *message_id {
-                *message_id = redacted_key(message_id);
-            }
+            *message_id = safe_key(message_id);
             clean(model);
         }
         EventKind::AgentQueueUpdated { summary, error, .. } => {
@@ -132,11 +130,25 @@ pub fn redact_event(kind: &mut EventKind) {
     }
 }
 
-/// The key a credential-bearing `text` is kept under: [`REDACTED`] and the
-/// first 128 bits of its SHA-256, in hex (`[redacted]:sha256:<32 hex>`).
-pub(crate) fn redacted_key(text: &str) -> String {
-    let digest = crate::node_proto::codec::sha256_hex(text.as_bytes());
-    format!("{REDACTED}:sha256:{}", &digest[..32])
+/// The key `text` (a node's key or message id) is kept under, the same
+/// for the same text and distinct for distinct texts, with no credential
+/// in it:
+///
+/// - one holding a credential: `[redacted]:sha256:<32 hex>`, the first 128
+///   bits of its SHA-256;
+/// - one that reads as a generated key (it starts `[redacted]:` or
+///   `literal:`): `literal:sha256:<32 hex>` of itself, so a plain key can
+///   never alias a credential's;
+/// - any other: itself.
+pub(crate) fn safe_key(text: &str) -> String {
+    let digest = || crate::node_proto::codec::sha256_hex(text.as_bytes())[..32].to_string();
+    if redact(text) != text {
+        format!("{REDACTED}:sha256:{}", digest())
+    } else if text.starts_with(&format!("{REDACTED}:")) || text.starts_with("literal:") {
+        format!("literal:sha256:{}", digest())
+    } else {
+        text.to_string()
+    }
 }
 
 fn redact_strings(value: &mut Value) {
@@ -1882,5 +1894,22 @@ mod tests {
         );
         assert_ne!(redacted(second, "opus").0, key, "two calls, two keys");
         assert_eq!(redacted("msg_01", "opus").0, "msg_01", "nothing to redact");
+
+        // A plain message id written as the credential call's key is kept
+        // apart from it: never the same cost row.
+        let (literal, _) = redacted(&key, "opus");
+        assert!(literal.starts_with("literal:sha256:"), "{literal}");
+        assert_ne!(literal, key);
+        assert_eq!(
+            redacted(&key, "opus").0,
+            literal,
+            "the same text, the same key"
+        );
+        assert_ne!(
+            redacted(&literal, "opus").0,
+            literal,
+            "a literal of a literal"
+        );
+        assert_eq!(super::safe_key(&key), literal);
     }
 }

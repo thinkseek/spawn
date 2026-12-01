@@ -826,6 +826,8 @@ impl Gateway {
         let dir = results::result_dir(&self.results, job_id, meta.lease_epoch);
         let node_id = &checked.envelope.node_id;
         let result_sha256 = sha256_hex(meta_line);
+        // The very value the ledger is sent, before the spool is touched.
+        value["result_sha256"] = Value::String(result_sha256.clone());
         let answered = ResultAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -884,7 +886,6 @@ impl Gateway {
             request.body(),
         )
         .map_err(|error| refused_result(job_id, error))?;
-        value["result_sha256"] = Value::String(result_sha256);
         let done = self.ledger(store, |ledger| {
             ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
         })?;
