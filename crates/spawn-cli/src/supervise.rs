@@ -45,6 +45,7 @@
 //! fleet's weather).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ENGINE;
@@ -434,7 +435,8 @@ fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if items.len() > CAPACITY_MAX_ITEMS {
-        text.push_str(&format!(", +{} more", items.len() - CAPACITY_MAX_ITEMS));
+        // Writing to a String never fails.
+        let _ = write!(text, ", +{} more", items.len() - CAPACITY_MAX_ITEMS);
     }
     text
 }
@@ -1598,6 +1600,10 @@ build_skew 2 distinct builds (counts: 3, 1)",
         assert!(!charter("spawn", "mission.md").contains("CLUSTER CAPACITY"));
     }
 
+    /// A node row the PG16 test writes: name, key seed, beat age (ms),
+    /// drained, degraded, and its beat (none: SQL null).
+    type LedgerRow = (&'static str, u8, i64, bool, bool, Option<serde_json::Value>);
+
     /// PG16: the section reads the ledger as it is, beats included, and
     /// changes nothing in it.
     #[test]
@@ -1634,7 +1640,7 @@ build_skew 2 distinct builds (counts: 3, 1)",
             }
             Some(beat)
         };
-        let rows: [(&str, u8, i64, bool, bool, Option<serde_json::Value>); 7] = [
+        let rows: [LedgerRow; 7] = [
             ("n252", 1, 1_000, false, false, beat(3, json!({}))),
             (
                 "n199",
