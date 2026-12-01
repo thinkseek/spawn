@@ -518,6 +518,51 @@ fn the_node_index_is_built_after_the_schema_and_again_when_invalid() {
     assert_eq!(valid(&mut client), Some(true));
 }
 
+/// The remote execution index (AR-5C: a remotely delivered task's
+/// activity) is built as the node index is: after the schema's
+/// transaction, concurrently, valid; a second migration leaves the very
+/// index there; an invalid or missing one is built again.
+#[test]
+fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
+    let (store, schema) = store("nodes_remote_execution_index");
+    let mut client = admin(&schema);
+    let index = |client: &mut postgres::Client| -> Option<(u32, bool)> {
+        client
+            .query_opt(
+                "select indexrelid::oid, indisvalid from pg_index
+                  where indexrelid = to_regclass('spawn_events_remote_execution')",
+                &[],
+            )
+            .expect("the catalog")
+            .map(|row| (row.get(0), row.get(1)))
+    };
+    let built = index(&mut client).expect("built by the migration");
+    assert!(built.1, "valid");
+    let sql = include_str!("../sql/schema.sql");
+    assert!(!sql.contains("create index if not exists spawn_events_remote_execution"));
+    store.migrate().expect("migrated again");
+    assert_eq!(
+        index(&mut client),
+        Some(built),
+        "a second migration: the same index"
+    );
+    client
+        .batch_execute(
+            "update pg_index set indisvalid = false
+              where indexrelid = to_regclass('spawn_events_remote_execution')",
+        )
+        .ok();
+    if index(&mut client).is_some_and(|(_, valid)| !valid) {
+        store.migrate().expect("migrated again");
+        assert!(index(&mut client).is_some_and(|(_, valid)| valid));
+    }
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    store.migrate().expect("migrated again");
+    assert!(index(&mut client).is_some_and(|(_, valid)| valid));
+}
+
 /// A join reached over tcp or udp: `endpoint` instead of `ssh`.
 fn reached(name: &str, transport: &str, endpoint: &str) -> Value {
     let mut record = joined(name, "unused");

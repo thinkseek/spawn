@@ -3763,13 +3763,14 @@ fn a_result_names_its_calls_epoch_or_is_stamped_with_it() {
 /// `len` hex bytes of a xorshift stream: text no compressor shrinks much
 /// (an incompressible key is what passes PostgreSQL's B-tree limit).
 fn noise(len: usize) -> String {
+    use std::fmt::Write as _;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut text = String::with_capacity(len);
     while text.len() < len {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        text.push_str(&format!("{state:016x}"));
+        let _ = write!(text, "{state:016x}");
     }
     text.truncate(len);
     text
