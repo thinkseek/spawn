@@ -3,8 +3,9 @@
 use super::super::classify::{classify, stop_fact};
 use super::super::facts::{Facts, Stop, StopAction, StopFact, StopKind};
 use super::super::one::One;
-use super::super::prompts::{CANCELLED_REVIVAL, handoff_interruption};
+use super::super::prompts::{CANCELLED_REVIVAL, handoff_interruption, resume_text_for};
 use super::super::records::{Interrupted, RecordedSchedule, RecoverySchedule};
+use super::super::revive::resume_prompt;
 use super::super::schedule::{stopped_path, way};
 use super::super::step::{kept, reassigned_away};
 use super::super::{Cause, Path, RESUME_ATTEMPTS};
@@ -176,6 +177,42 @@ fn the_revival_after_a_cancelled_tasks_stop_does_not_continue_it() {
     assert!(!crashed.is_cancelled_stop());
     assert!(One::input_text(&crashed).contains("Continue your task"));
     assert!(!record(Cause::Stopped, json!({"principal": "bb-person"})).is_cancelled_stop());
+}
+
+/// The recovery's resume of the supervisor (first attempt and retry
+/// both word it with `resume_prompt`) ends with the cluster's capacity, as
+/// its handoff does; a worker's resume reads no ledger and says nothing of
+/// it.
+#[test]
+fn the_supervisors_recovery_resume_carries_the_cluster_capacity() {
+    let last = Interrupted {
+        event_id: 1,
+        at_ms: 1_000,
+        cause: Cause::Crashed,
+        schedule: RecordedSchedule::Explicit(RecoverySchedule::Resume { due_ms: 1_000 }),
+        attempt: 1,
+        fact_event_id: 0,
+        evidence: json!({"exit_code": 1}),
+    };
+    let section = "\n\nCLUSTER CAPACITY (from the nodes' last beats):\nnodes 1: active 1, \
+draining 0, stale 0, offline 0\n";
+    let supervisor = resume_prompt(
+        crate::supervise::SUPERVISOR_SESSION,
+        "exec_7",
+        &last,
+        || section.to_string(),
+    );
+    assert!(
+        supervisor.starts_with(&resume_text_for("exec_7", &last)),
+        "{supervisor}"
+    );
+    assert!(supervisor.ends_with(section), "{supervisor}");
+    assert!(supervisor.contains("Continue your task"), "{supervisor}");
+    let worker = resume_prompt("session_worker_a_7", "exec_7", &last, || {
+        panic!("a worker's resume never reads the ledger")
+    });
+    assert_eq!(worker, resume_text_for("exec_7", &last));
+    assert!(!worker.contains("CLUSTER CAPACITY"), "{worker}");
 }
 
 /// Mission rows with task 7 of `session_worker_a_7` delivered and

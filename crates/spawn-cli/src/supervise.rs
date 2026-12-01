@@ -290,12 +290,28 @@ pub(crate) fn handoff(store: &PostgresStore) -> String {
     text
 }
 
+/// A resume prompt of `session`: the supervisor's ends with the cluster's
+/// capacity (`capacity`, called only then); any other session's is
+/// `prompt` as it is. The recovery's resumes (`crate::recover`, first
+/// attempt and retry) word it so; the liveness rule's resume, the
+/// supervisor's only, adds [`cluster_capacity`] itself.
+pub(crate) fn resume_with_capacity(
+    session: &str,
+    mut prompt: String,
+    capacity: impl FnOnce() -> String,
+) -> String {
+    if session == SUPERVISOR_SESSION {
+        prompt.push_str(&capacity());
+    }
+    prompt
+}
+
 /// Most bytes the cluster capacity section adds to a supervisor prompt,
 /// whatever the number of nodes.
 pub(crate) const CAPACITY_MAX_BYTES: usize = 1024;
 
-/// Most entries of one list in the section (pools, reasons, build shas,
-/// nodes needing attention); the rest are counted.
+/// Most entries of one list in the section (pools, reasons, build shas);
+/// the rest are counted.
 const CAPACITY_MAX_ITEMS: usize = 6;
 
 /// Hex digits a build sha is shown with.
@@ -319,10 +335,11 @@ pub(crate) fn cluster_capacity(store: &PostgresStore) -> String {
 enum NodeHealth {
     /// Enrolled, beating within the lost threshold, taking grants.
     Active,
-    /// Beating, but taking no grant: drained, degraded or unready.
+    /// Beating, but taking no grant: drained, degraded, unready, or the
+    /// node's own beat says `draining`.
     Draining,
-    /// Enrolled, but its last beat is older than the lost threshold (or
-    /// it never beat).
+    /// Enrolled, but its last beat is older than the lost threshold, or
+    /// there is no beat to read (never beat, or no beat object).
     Stale,
     /// Not enrolled (`pending`) or `revoked`.
     Offline,
@@ -332,12 +349,14 @@ impl NodeHealth {
     fn of(node: &NodeV1, now_ms: i64, lost_after_ms: i64) -> Self {
         if node.status != NodeStatus::Active {
             Self::Offline
-        } else if node
-            .last_beat_ms
-            .is_none_or(|beat| now_ms.saturating_sub(beat) > lost_after_ms)
+        } else if node.beat_state.is_none()
+            || node
+                .last_beat_ms
+                .is_none_or(|beat| now_ms.saturating_sub(beat) > lost_after_ms)
         {
             Self::Stale
-        } else if node.drained || node.degraded || !unready(node).is_empty() {
+        } else if node.drained || node.degraded || !unready(node).is_empty() || self_draining(node)
+        {
             Self::Draining
         } else {
             Self::Active
@@ -345,35 +364,59 @@ impl NodeHealth {
     }
 }
 
-/// A snake-case word of at most 32 bytes: the only pool names and unready
-/// reasons the section repeats.
-fn is_word(text: &str) -> bool {
-    (1..=32).contains(&text.len())
-        && text.starts_with(|c: char| c.is_ascii_lowercase())
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
+/// The readiness reasons a node may give (spawn-node's closed
+/// `proto.UnreadyReason`); any other reads as [`OTHER_REASON`].
+const UNREADY_REASONS: [&str; 4] = [
+    "disk_low_root",
+    "disk_low_workdir",
+    "executor_missing",
+    "mem_low",
+];
 
-/// A node's unready reasons the section may repeat, sorted and distinct.
-fn unready(node: &NodeV1) -> BTreeSet<&str> {
+/// What the section says for a reason it does not know: never the
+/// node's own text.
+const OTHER_REASON: &str = "other";
+
+/// The pool every `agent_*` pool no registered driver names is summed
+/// into: never the node's own key.
+const AGENT_OTHER: &str = "agent_other";
+
+/// A node's unready reasons as the section names them, sorted and
+/// distinct: known codes, the rest as [`OTHER_REASON`].
+fn unready(node: &NodeV1) -> BTreeSet<&'static str> {
     node.unready_reasons
         .iter()
-        .map(String::as_str)
-        .filter(|reason| is_word(reason))
+        .map(|reason| {
+            UNREADY_REASONS
+                .iter()
+                .copied()
+                .find(|known| reason.as_str() == *known)
+                .unwrap_or(OTHER_REASON)
+        })
         .collect()
 }
 
-/// A node's name as the section shows it: the ledger's name charset only
-/// (no `:`, `@` or `/`, so never a URL or an IPv6 address), and never one
-/// of only digits and dots (an IPv4 address).
-fn shown_name(name: &str) -> &str {
-    let safe = (1..=63).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && !name.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    if safe { name } else { "(name withheld)" }
+/// Whether the node's own beat says it takes no grant.
+fn self_draining(node: &NodeV1) -> bool {
+    node.beat_state.as_deref() == Some("draining")
+}
+
+/// The name the section sums pool `key` under: `gate_sandbox`, an agent
+/// pool a registered driver (or the `ccr` route) names, [`AGENT_OTHER`]
+/// for any other `agent_*`, and nothing for the rest.
+fn pool_name(key: &str) -> Option<String> {
+    if key == "gate_sandbox" {
+        return Some(key.to_string());
+    }
+    let engine = key.strip_prefix("agent_")?;
+    if engine == "ccr" {
+        return Some("agent_ccr".to_string());
+    }
+    // The registry's id, never the node's text.
+    Some(spawn_core::driver::driver(engine).map_or_else(
+        || AGENT_OTHER.to_string(),
+        |driver| format!("agent_{}", driver.id()),
+    ))
 }
 
 /// `items` joined by `, `, at most [`CAPACITY_MAX_ITEMS`] of them, then
@@ -442,7 +485,7 @@ primary.\n"
         .filter(|(h, node)| *h != NodeHealth::Offline && node.degraded)
         .count();
     lines.extend(alerts_line(degraded, &beating));
-    lines.extend(attention_line(&health));
+    lines.extend(not_taking_grants_line(&health));
     lines.push("(read only; `spawn node list` for detail)".to_string());
     bounded_section(&lines)
 }
@@ -462,22 +505,22 @@ fn free_total_line(active: &[&NodeV1]) -> String {
     if active.is_empty() {
         return "free/total: none (no node takes grants)".to_string();
     }
-    let mut pools: BTreeMap<&str, FreeTotal> = BTreeMap::new();
+    let mut pools: BTreeMap<String, FreeTotal> = BTreeMap::new();
     let mut tmpfs: Option<FreeTotal> = None;
     let mut scratch: Option<FreeTotal> = None;
     for node in active {
         if let Some(map) = node.capacities.as_ref().and_then(|c| c.as_object()) {
-            for (name, pool) in map {
-                if !(name == "gate_sandbox" || name.starts_with("agent_")) || !is_word(name) {
+            for (key, pool) in map {
+                let Some(name) = pool_name(key) else {
                     continue;
-                }
+                };
                 let (Some(free), Some(total)) = (
                     pool.get("free").and_then(serde_json::Value::as_u64),
                     pool.get("total").and_then(serde_json::Value::as_u64),
                 ) else {
                     continue;
                 };
-                pools.entry(name.as_str()).or_default().add(free, total);
+                pools.entry(name).or_default().add(free, total);
             }
         }
         if let (Some(free), Some(total)) = (node.tmpfs_free_mb, node.tmpfs_total_mb) {
@@ -495,7 +538,8 @@ fn free_total_line(active: &[&NodeV1]) -> String {
     parts.push(bounded_list(
         pools
             .iter()
-            .filter(|(name, _)| **name != "gate_sandbox")
+            .filter(|(name, _)| !matches!(name.as_str(), "gate_sandbox" | AGENT_OTHER))
+            .chain(pools.get_key_value(AGENT_OTHER))
             .map(|(name, p)| format!("{name} {}/{}", p.free, p.total)),
     ));
     parts.retain(|part| !part.is_empty());
@@ -520,7 +564,7 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     }
     let unready_nodes = beating.iter().filter(|n| !unready(n).is_empty()).count();
     if unready_nodes > 0 {
-        let mut reasons: BTreeSet<&str> = BTreeSet::new();
+        let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
         for node in beating {
             reasons.extend(unready(node));
         }
@@ -533,18 +577,21 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     if misuse > 0 {
         alerts.push(format!("root_disk_misuse {misuse}"));
     }
+    // Builds are told apart by their full sha; only the display is short.
     let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
     for node in beating {
-        if let Some(sha) = node
-            .build_sha
-            .as_deref()
-            .filter(|sha| sha.len() >= SHORT_SHA && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            *builds.entry(&sha[..SHORT_SHA]).or_default() += 1;
+        if let Some(sha) = node.build_sha.as_deref().filter(|sha| {
+            (SHORT_SHA..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            *builds.entry(sha).or_default() += 1;
         }
     }
     if builds.len() > 1 {
-        let mut ranked: Vec<(&str, usize)> = builds.into_iter().collect();
+        let shown = short_shas(builds.keys().copied());
+        let mut ranked: Vec<(&str, usize)> = builds
+            .iter()
+            .map(|(sha, n)| (shown.get(sha).copied().unwrap_or(*sha), *n))
+            .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         alerts.push(format!(
             "build_sha skew {} ({})",
@@ -555,34 +602,54 @@ fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
     (!alerts.is_empty()).then(|| format!("alerts: {}", alerts.join("; ")))
 }
 
-/// The nodes that take no grant, by name, with why; none, no line.
-fn attention_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
-    let mut attention: Vec<String> = health
+/// Each of `shas` (distinct, full) shortened to the fewest hex digits,
+/// at least [`SHORT_SHA`], that keep every one of them apart.
+fn short_shas<'a>(shas: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, &'a str> {
+    let shas: Vec<&str> = shas.into_iter().collect();
+    let longest = shas.iter().map(|sha| sha.len()).max().unwrap_or(SHORT_SHA);
+    let cut = |sha: &'a str, len: usize| -> &'a str { &sha[..len.min(sha.len())] };
+    let len = (SHORT_SHA..=longest)
+        .find(|len| {
+            let shown: BTreeSet<&str> = shas.iter().map(|sha| cut(*sha, *len)).collect();
+            shown.len() == shas.len()
+        })
+        .unwrap_or(longest);
+    shas.iter().map(|sha| (*sha, cut(*sha, len))).collect()
+}
+
+/// How many nodes take no grant, and why, as counts only (never a node's
+/// name); none, no line. A draining node may count under several causes.
+fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
+    let idle = health
         .iter()
         .filter(|(h, _)| *h != NodeHealth::Active)
-        .map(|(h, node)| {
-            let why = match h {
-                NodeHealth::Draining => {
-                    let flags = [
-                        (node.drained, "drained"),
-                        (node.degraded, "degraded"),
-                        (!unready(node).is_empty(), "unready"),
-                    ];
-                    let why: Vec<&str> = flags
-                        .iter()
-                        .filter(|(on, _)| *on)
-                        .map(|(_, word)| *word)
-                        .collect();
-                    format!("draining:{}", why.join("+"))
-                }
-                NodeHealth::Stale => "stale".to_string(),
-                NodeHealth::Offline | NodeHealth::Active => node.status.as_str().to_string(),
-            };
-            format!("{} {why}", shown_name(&node.name))
-        })
+        .count();
+    if idle == 0 {
+        return None;
+    }
+    let draining = in_health(health, &[NodeHealth::Draining]);
+    let causes = [
+        ("drained", draining.iter().filter(|n| n.drained).count()),
+        ("degraded", draining.iter().filter(|n| n.degraded).count()),
+        (
+            "unready",
+            draining.iter().filter(|n| !unready(n).is_empty()).count(),
+        ),
+        (
+            "self_draining",
+            draining.iter().filter(|n| self_draining(n)).count(),
+        ),
+    ];
+    let named: Vec<String> = causes
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(cause, count)| format!("{cause} {count}"))
         .collect();
-    attention.sort();
-    (!attention.is_empty()).then(|| format!("not taking grants: {}", bounded_list(attention)))
+    Some(if named.is_empty() {
+        format!("not_taking_grants={idle}")
+    } else {
+        format!("not_taking_grants={idle} (draining: {})", named.join(", "))
+    })
 }
 
 /// The section's heading and `lines`, cut at whole lines to
@@ -799,8 +866,8 @@ task; when it is finished, {finish}.",
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPACITY_MAX_BYTES, Charter, Revive, capacity_text, charter, cluster_capacity, decide,
-        next_due,
+        CAPACITY_MAX_BYTES, Charter, Revive, SUPERVISOR_SESSION, capacity_text, charter,
+        cluster_capacity, decide, next_due, resume_with_capacity, short_shas,
     };
     use serde_json::json;
     use spawn_postgres::{LivenessFacts, NodeStatus, NodeV1};
@@ -1136,7 +1203,7 @@ work.",
     const NOW: i64 = 10_000_000;
     const LOST: i64 = 30_000;
 
-    /// An active node that beat a second ago with `free` of 4 gate
+    /// An active, idle node that beat a second ago with `free` of 4 gate
     /// sandboxes, one `agent_claude` slot of 2, and 1024 of 2048 tmpfs MiB.
     fn node(name: &str, free: u64) -> NodeV1 {
         NodeV1 {
@@ -1167,6 +1234,7 @@ work.",
                 "gate_sandbox": {"free": free, "total": 4},
                 "agent_claude": {"free": 1, "total": 2}
             })),
+            beat_state: Some("idle".to_string()),
             unready_reasons: Vec::new(),
             root_disk_misuse: false,
             scratch_free_mb: None,
@@ -1199,10 +1267,13 @@ primary.\n"
     /// that take grants; no alert line when nothing is wrong.
     #[test]
     fn healthy_and_busy_nodes_sum_their_free_capacity() {
-        let mut busy = node("n199", 0);
-        busy.scratch_free_mb = Some(10);
-        busy.scratch_total_mb = Some(40);
-        let shown = text(&[node("n252", 3), busy]);
+        let nodes = || {
+            let mut busy = node("n199", 0);
+            busy.scratch_free_mb = Some(10);
+            busy.scratch_total_mb = Some(40);
+            vec![node("n252", 3), busy]
+        };
+        let shown = text(&nodes());
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
@@ -1211,15 +1282,52 @@ free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/40
 scratch_mb 10/40\n\
 (read only; `spawn node list` for detail)\n"
         );
+        assert_eq!(shown, text(&nodes()), "the same rows, the same bytes");
+    }
+
+    /// A node whose own beat says `draining` (no reason given) and a node
+    /// with no beat to read (a recent timestamp, but no beat object) take
+    /// no grant: neither adds its slots to the active capacity.
+    #[test]
+    fn a_self_draining_or_unreported_node_adds_no_capacity() {
+        let mut self_draining = node("n-self", 4);
+        self_draining.beat_state = Some("draining".to_string());
+        let mut unreported = node("n-null", 4);
+        unreported.beat_state = None;
+        let shown = text(&[node("n252", 1), self_draining, unreported]);
+        let lines: Vec<&str> = shown.trim().lines().collect();
         assert_eq!(
-            shown,
-            text(&[node("n252", 3), {
-                let mut busy = node("n199", 0);
-                busy.scratch_free_mb = Some(10);
-                busy.scratch_total_mb = Some(40);
-                busy
-            }]),
-            "the same rows, the same bytes"
+            lines[1], "nodes 3: active 1, draining 1, stale 1, offline 0",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[2],
+            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[3], "not_taking_grants=2 (draining: self_draining 1)",
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("alerts:"),
+            "no reason, no unready alert: {shown}"
+        );
+        // Alone, they leave the cluster with nothing to grant.
+        let mut alone = node("n-self", 4);
+        alone.beat_state = Some("draining".to_string());
+        let shown = text(&[alone]);
+        assert!(
+            shown.contains("free/total: none (no node takes grants)"),
+            "{shown}"
+        );
+        let mut alone = node("n-null", 4);
+        alone.beat_state = None;
+        let shown = text(&[alone]);
+        assert!(shown.contains("active 0, draining 0, stale 1"), "{shown}");
+        assert!(
+            shown.contains("free/total: none (no node takes grants)"),
+            "{shown}"
         );
     }
 
@@ -1240,7 +1348,7 @@ scratch_mb 10/40\n\
         unready.unready_reasons = vec![
             "disk_low_root".to_string(),
             "mem_low".to_string(),
-            "Bad Reason; rm -rf /".to_string(),
+            "bad_reason_rm_rf".to_string(),
         ];
         unready.root_disk_misuse = true;
         let mut degraded = node("n-degraded", 4);
@@ -1270,18 +1378,15 @@ scratch_mb 10/40\n\
         );
         assert_eq!(
             lines[3],
-            "alerts: degraded 1; unready 1 (disk_low_root, mem_low); root_disk_misuse 2; \
+            "alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 2; \
 build_sha skew 2 (0123456 x3, fedcba9 x1)",
             "{shown}"
         );
         assert_eq!(
-            lines[4],
-            "not taking grants: n-degraded draining:drained+degraded, n-never stale, \
-n-pending pending, n-stale stale, n-unready draining:unready",
+            lines[4], "not_taking_grants=5 (draining: drained 1, degraded 1, unready 1)",
             "{shown}"
         );
-        assert!(!shown.contains("rm -rf"), "{shown}");
-        assert!(!shown.contains("Bad Reason"), "{shown}");
+        assert!(!shown.contains("bad_reason"), "{shown}");
         // A drained-only fleet takes no grant.
         let mut drained = node("n252", 4);
         drained.drained = true;
@@ -1291,6 +1396,37 @@ n-pending pending, n-stale stale, n-unready draining:unready",
             "{shown}"
         );
         assert!(!shown.contains("alerts:"), "{shown}");
+    }
+
+    /// Two builds whose shas share their first 7 digits are still two
+    /// builds, shown with as many digits as tell them apart.
+    #[test]
+    fn a_build_skew_is_found_on_full_shas() {
+        let mut one = node("n1", 4);
+        one.build_sha = Some(format!("0123456a{}", "0".repeat(32)));
+        let mut two = node("n2", 4);
+        two.build_sha = Some(format!("0123456b{}", "0".repeat(32)));
+        let shown = text(&[one, two, node("n3", 4)]);
+        assert!(
+            shown.contains("build_sha skew 3 (01234567 x1, 0123456a x1, 0123456b x1)"),
+            "{shown}"
+        );
+        let mut one = node("n1", 4);
+        one.build_sha = Some(format!("0123456a{}", "0".repeat(32)));
+        let mut two = node("n2", 4);
+        two.build_sha = Some(format!("0123456b{}", "0".repeat(32)));
+        let shown = text(&[one, two]);
+        assert!(
+            shown.contains("build_sha skew 2 (0123456a x1, 0123456b x1)"),
+            "{shown}"
+        );
+        // One build reported at two lengths is the same text only when the
+        // full shas are equal.
+        let shas = short_shas(["abcdef0", "abcdef0123"]);
+        assert_eq!(shas["abcdef0"], "abcdef0");
+        assert_eq!(shas["abcdef0123"], "abcdef01");
+        let shas = short_shas(["0123456789", "fedcba9876"]);
+        assert_eq!(shas["0123456789"], "0123456");
     }
 
     /// Many nodes, many pools, long reasons: the section stays within its
@@ -1305,6 +1441,7 @@ n-pending pending, n-stale stale, n-unready draining:unready",
                 format!("agent_engine_{:010}", index % 40),
                 json!({"free": 1, "total": 2}),
             );
+            pools.insert("agent_codex".to_string(), json!({"free": 0, "total": 1}));
             pools.insert("gate_sandbox".to_string(), json!({"free": 1, "total": 4}));
             one.capacities = Some(serde_json::Value::Object(pools));
             if index % 7 == 0 {
@@ -1315,6 +1452,7 @@ n-pending pending, n-stale stale, n-unready draining:unready",
             one.build_sha = Some(format!("{index:07x}{}", "0".repeat(33)));
             one.degraded = index % 11 == 0;
             one.root_disk_misuse = index % 13 == 0;
+            one.beat_state = Some(if index % 17 == 0 { "draining" } else { "idle" }.to_string());
             one.last_beat_ms = Some(NOW - (if index % 5 == 0 { LOST * 2 } else { 0 }));
             nodes.push(one);
         }
@@ -1325,19 +1463,17 @@ n-pending pending, n-stale stale, n-unready draining:unready",
         assert!(shown.is_ascii(), "{shown}");
         assert!(shown.contains("nodes 500:"), "{shown}");
         assert_eq!(shown, text(&nodes), "deterministic");
-        // Pool names past the cap are counted, never listed.
+        // Unknown agent pools fold into one bucket, never named.
         let pools_line = shown
             .lines()
             .find(|line| line.starts_with("free/total"))
             .expect("pools");
         assert!(pools_line.contains("gate_sandbox "), "{pools_line}");
-        // Residues that are multiples of 5 are only on stale nodes: 32 pools.
-        assert!(pools_line.contains(", +26 more"), "{pools_line}");
-        assert_eq!(
-            pools_line.matches("agent_engine_").count(),
-            6,
-            "{pools_line}"
-        );
+        assert!(pools_line.contains("agent_codex 0/"), "{pools_line}");
+        assert!(pools_line.contains("agent_other "), "{pools_line}");
+        assert!(!shown.contains("agent_engine_"), "{shown}");
+        assert!(!shown.contains("reason_"), "{shown}");
+        assert!(!shown.contains("node-with"), "{shown}");
     }
 
     /// Lines past the budget are cut whole, with a marker, never mid-line.
@@ -1361,27 +1497,69 @@ n-pending pending, n-stale stale, n-unready draining:unready",
         assert_eq!(shown.lines().count(), 6, "{shown}");
     }
 
-    /// Names that read as addresses, or hold what the ledger never allows,
-    /// are withheld; no key, token or digest reaches the text.
+    /// Nothing a node chose reaches the text: no name (an address, a
+    /// digest-like or key-like one included), no pool key a registered
+    /// driver does not name, no reason outside the closed vocabulary, no
+    /// key, token or digest.
     #[test]
-    fn the_section_holds_no_address_or_secret() {
-        let mut by_ip = node("10.0.0.5", 4);
+    fn the_section_holds_no_node_supplied_text() {
+        let key_like = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
+        let mut by_ip = node("edge-192.0.2.4", 4);
         by_ip.drained = true;
-        let mut odd = node("n@host:22", 4);
-        odd.drained = true;
-        let shown = text(&[by_ip, odd, node("n252", 4)]);
-        assert!(!shown.contains("10.0.0.5"), "{shown}");
-        assert!(!shown.contains("n@host"), "{shown}");
+        let mut keyed = node(key_like, 4);
+        keyed.beat_state = Some("draining".to_string());
+        let mut odd = node("n252", 4);
+        odd.capacities = Some(json!({
+            "gate_sandbox": {"free": 1, "total": 1},
+            "agent_secret_token_xyz": {"free": 2, "total": 3},
+            "agent_claude": {"free": 1, "total": 1},
+            "agent_ccr": {"free": 1, "total": 1},
+            "agent_agy": {"free": 1, "total": 1},
+            "ssh_tunnel_10_0_0_5": {"free": 9, "total": 9}
+        }));
+        let mut why = node("n-why", 4);
+        why.unready_reasons = vec!["leaked_password_hunter2".to_string()];
+        let shown = text(&[by_ip, keyed, odd, why, node("n199", 4)]);
+        for leak in [
+            "edge-192.0.2.4",
+            "192.0.2.4",
+            key_like,
+            "n252",
+            "n199",
+            "n-why",
+            "secret_token",
+            "ssh_tunnel",
+            "10_0_0_5",
+            "hunter2",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            "0123456789abcdef0123",
+        ] {
+            assert!(!shown.contains(leak), "{leak} leaked: {shown}");
+        }
+        assert!(shown.contains("agent_agy 1/1"), "{shown}");
+        assert!(shown.contains("agent_ccr 1/1"), "{shown}");
+        assert!(shown.contains("agent_other 2/3"), "{shown}");
+        assert!(shown.contains("unready 1 (other)"), "{shown}");
         assert!(
-            shown.contains("(name withheld) draining:drained"),
+            shown.contains("not_taking_grants=3 (draining: drained 1, unready 1, self_draining 1)"),
             "{shown}"
         );
-        assert!(!shown.contains(&"a".repeat(64)), "no node id: {shown}");
-        assert!(!shown.contains(&"b".repeat(64)), "no spec digest: {shown}");
-        assert!(
-            !shown.contains("0123456789abcdef0123"),
-            "short shas only: {shown}"
-        );
+    }
+
+    /// The supervisor's resume carries the section, read only when it is
+    /// the supervisor's; any other session's prompt is left as it is.
+    #[test]
+    fn only_the_supervisors_resume_carries_the_section() {
+        let section = capacity_text(Some(&[node("n252", 1)]), NOW, LOST);
+        let prompt = resume_with_capacity(SUPERVISOR_SESSION, "Continue.".to_string(), || {
+            section.clone()
+        });
+        assert_eq!(prompt, format!("Continue.{section}"));
+        let worker = resume_with_capacity("session_worker_7", "Continue.".to_string(), || {
+            panic!("a worker's resume never reads the ledger")
+        });
+        assert_eq!(worker, "Continue.");
     }
 
     /// The section is never part of the charter: the charter's hash names
@@ -1422,9 +1600,9 @@ n-pending pending, n-stale stale, n-unready draining:unready",
             for (key, value) in extra.as_object().expect("an object") {
                 beat[key] = value.clone();
             }
-            beat
+            Some(beat)
         };
-        let rows: [(&str, u8, i64, bool, bool, serde_json::Value); 4] = [
+        let rows: [(&str, u8, i64, bool, bool, Option<serde_json::Value>); 6] = [
             ("n252", 1, 1_000, false, false, beat(3, json!({}))),
             (
                 "n199",
@@ -1447,10 +1625,20 @@ n-pending pending, n-stale stale, n-unready draining:unready",
                 beat(
                     4,
                     json!({"state": "draining",
-                           "unready_reasons": ["mem_low", "disk_low_root", "mem_low", 5, "X Y"],
+                           "unready_reasons": ["mem_low", "disk_low_root", "mem_low", 5,
+                                               true, false, null, "X Y", "edge_10_0_0_5"],
                            "root_disk_misuse": {"mount": "/"}}),
                 ),
             ),
+            (
+                "n-self",
+                5,
+                1_000,
+                false,
+                false,
+                beat(4, json!({"state": "draining"})),
+            ),
+            ("n-null", 6, 1_000, false, false, None),
             ("n-stale", 4, 600_000, false, true, beat(4, json!({}))),
         ];
         for (name, seed, ago, drained, degraded, beat) in &rows {
@@ -1486,19 +1674,37 @@ n-pending pending, n-stale stale, n-unready draining:unready",
         assert_eq!(snapshot(&mut admin), before, "read only");
         let nodes = store.nodes_v1().expect("nodes_v1");
         let unready = nodes.iter().find(|n| n.name == "n-unready").expect("row");
-        assert_eq!(unready.unready_reasons, ["disk_low_root", "mem_low"]);
+        assert_eq!(
+            unready.unready_reasons,
+            ["disk_low_root", "edge_10_0_0_5", "mem_low"],
+            "strings only, never a boolean read as text"
+        );
         assert!(unready.root_disk_misuse);
+        let null = nodes.iter().find(|n| n.name == "n-null").expect("row");
+        assert_eq!(null.beat_state, None);
+        assert!(null.last_beat_ms.is_some(), "a recent timestamp");
         assert_eq!(
             shown,
             "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
-nodes 4: active 2, draining 1, stale 1, offline 0\n\
+nodes 6: active 2, draining 2, stale 2, offline 0\n\
 free/total on active nodes: gate_sandbox 4/8, agent_claude 2/4, tmpfs_mb 1024/2048, \
 scratch_mb 7/9\n\
-alerts: degraded 1; unready 1 (disk_low_root, mem_low); root_disk_misuse 1; \
-build_sha skew 2 (abcdef0 x2, 1234567 x1)\n\
-not taking grants: n-stale stale, n-unready draining:unready\n\
+alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 1; \
+build_sha skew 2 (abcdef0 x3, 1234567 x1)\n\
+not_taking_grants=4 (draining: unready 1, self_draining 2)\n\
 (read only; `spawn node list` for detail)\n"
         );
         assert!(shown.len() <= CAPACITY_MAX_BYTES);
+        for name in [
+            "n252",
+            "n199",
+            "n-unready",
+            "n-self",
+            "n-null",
+            "n-stale",
+            "edge_10",
+        ] {
+            assert!(!shown.contains(name), "{name}: {shown}");
+        }
     }
 }

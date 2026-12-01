@@ -1544,7 +1544,18 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
             ),
         ),
         (
-            json!(["Mem Low", 5, null, {"a": 1}, "x".repeat(40), "executor_missing"]),
+            json!([
+                "Mem Low",
+                5,
+                1.5,
+                null,
+                true,
+                false,
+                {"a": 1},
+                ["mem_low"],
+                "x".repeat(40),
+                "executor_missing"
+            ]),
             json!(true),
             json!({"free": -1, "total": 1.5}),
             (vec!["executor_missing".to_string()], false, None, None),
@@ -1579,15 +1590,47 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
         assert_eq!(readiness(one), want, "{reasons} {misuse} {scratch}");
     }
 
-    // A null beat reads as ready, with no advisory.
-    client
-        .execute(
-            "update spawn_node_state set beat = null where name = 'nrdy1'",
-            &[],
-        )
-        .expect("clear the beat");
+    // The beat's state, as the node said it; `unknown` when it said none.
     let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
-    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+    assert_eq!(row.beat_state.as_deref(), Some("idle"));
+    let mut draining = beat(&[], &[], 2, 1024);
+    draining["state"] = json!("draining");
+    assert_eq!(beat_once(&store, &n1, &b1, 2, &draining)["ok"], true);
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(row.beat_state.as_deref(), Some("draining"));
+    assert!(row.unready_reasons.is_empty(), "self-draining, no reason");
+    for bad in [json!(7), json!("Draining Now"), Value::Null] {
+        client
+            .execute(
+                "update spawn_node_state set beat = beat || jsonb_build_object('state', $1::jsonb)
+                  where name = 'nrdy1'",
+                &[&bad],
+            )
+            .expect("write a beat state");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(row.beat_state.as_deref(), Some("unknown"), "{bad}");
+    }
+
+    // No beat object at all (null, or not an object): no beat state, ready,
+    // no advisory.
+    for (sql, what) in [
+        (
+            "update spawn_node_state set beat = null where name = 'nrdy1'",
+            "null",
+        ),
+        (
+            "update spawn_node_state set beat = '[1]'::jsonb where name = 'nrdy1'",
+            "array",
+        ),
+    ] {
+        client.execute(sql, &[]).expect("clear the beat");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(row.beat_state, None, "{what}");
+        assert_eq!(readiness(&row), (Vec::new(), false, None, None), "{what}");
+        let listed = store.nodes_v1().expect("nodes_v1");
+        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+        assert_eq!(one.beat_state, None, "{what}");
+    }
 }
 
 #[test]
