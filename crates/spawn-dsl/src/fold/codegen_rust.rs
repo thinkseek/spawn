@@ -1,8 +1,9 @@
 //! Rust ADT and pure fold reducer generator for `FoldSpec`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::fold::ast::{BinOp, EventDecl, Expr, ProtocolSpec, TypeExpr};
+use crate::fold::ast::{BinOp, EnumDecl, EventDecl, Expr, ProtocolSpec, TypeExpr};
 use crate::fold::codegen_sql::to_snake;
 
 /// Emit pure Rust `serde` types (`Event`, `State`, enums) and `apply()` reducer.
@@ -26,11 +27,12 @@ fn emit_rust_enums(out: &mut String, spec: &ProtocolSpec) {
     for en in &spec.enums {
         let _ = writeln!(
             out,
-            "#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(rename_all = \"snake_case\")]\npub enum {} {{",
-            en.name
+            "/// Protocol enum `{}`.\n#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(rename_all = \"snake_case\")]\npub enum {} {{",
+            en.name, en.name
         );
         for v in &en.variants {
-            let _ = writeln!(out, "    {},", to_pascal(v));
+            let pascal = to_pascal(v);
+            let _ = writeln!(out, "    /// `{pascal}` variant.\n    {pascal},");
         }
         let _ = writeln!(out, "}}\n");
     }
@@ -39,11 +41,12 @@ fn emit_rust_enums(out: &mut String, spec: &ProtocolSpec) {
 fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
     let _ = writeln!(
         out,
-        "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(tag = \"kind\", rename_all = \"snake_case\")]\npub enum {}Event {{",
-        spec.name
+        "/// Wire events for the `{}` protocol.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\n#[serde(tag = \"kind\", rename_all = \"snake_case\")]\npub enum {}Event {{",
+        spec.name, spec.name
     );
     for ev in &spec.events {
         let variant = to_pascal(&ev.name);
+        let _ = writeln!(out, "    /// `{}` event payload.", ev.name);
         if ev.fields.is_empty() {
             let _ = writeln!(out, "    {variant},");
         } else {
@@ -54,7 +57,11 @@ fn emit_rust_events(out: &mut String, spec: &ProtocolSpec) {
                 } else {
                     rust_type(&f.ty)
                 };
-                let _ = writeln!(out, "        {}: {rty},", to_snake(&f.name));
+                let snake = to_snake(&f.name);
+                let _ = writeln!(
+                    out,
+                    "        /// Event field `{snake}`.\n        {snake}: {rty},"
+                );
             }
             let _ = writeln!(out, "    }},");
         }
@@ -66,13 +73,13 @@ fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
-        "#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\npub struct {state_name} {{"
+        "/// Folded protocol view state `{state_name}`.\n#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]\npub struct {state_name} {{"
     );
     for sf in &spec.state.fields {
+        let snake = to_snake(&sf.name);
         let _ = writeln!(
             out,
-            "    pub {}: {},",
-            to_snake(&sf.name),
+            "    /// State field `{snake}`.\n    pub {snake}: {},",
             rust_type(&sf.ty)
         );
     }
@@ -87,7 +94,7 @@ fn emit_rust_state(out: &mut String, spec: &ProtocolSpec) {
             out,
             "            {}: {},",
             to_snake(&sf.name),
-            rust_expr(&sf.default)
+            rust_expr(&sf.default, None, &spec.enums, true)
         );
     }
     let _ = writeln!(out, "        }}\n    }}\n}}\n");
@@ -97,32 +104,36 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
     let state_name = &spec.state.name;
     let _ = writeln!(
         out,
-        "impl {state_name} {{\n    pub fn apply(&mut self, event: &{}Event) {{\n        match event {{",
-        spec.name
+        "impl {state_name} {{\n    /// Apply one [`{}Event`] to mutate `{state_name}` deterministically.\n    pub fn apply(&mut self, event: &{}Event) {{\n        match event {{",
+        spec.name, spec.name
     );
+    let mut handled_events = BTreeSet::new();
     for fold in &spec.folds {
+        handled_events.insert(fold.event.as_str());
         let ev_decl = spec.events.iter().find(|e| e.name == fold.event);
         let variant = to_pascal(&fold.event);
-        let pat_fields = ev_decl
-            .map(|ev| {
-                ev.fields
-                    .iter()
-                    .map(|f| to_snake(&f.name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        if pat_fields.is_empty() {
+
+        let mut referenced = BTreeSet::new();
+        if let Some(guard) = &fold.guard {
+            collect_event_refs(guard, &mut referenced);
+        }
+        for assign in &fold.assignments {
+            collect_event_refs(&assign.value, &mut referenced);
+        }
+
+        let pat_str = format_event_pattern(ev_decl, &referenced);
+        if pat_str.is_empty() {
             let _ = writeln!(out, "            {}Event::{variant} => {{", spec.name);
         } else {
             let _ = writeln!(
                 out,
-                "            {}Event::{variant} {{ {pat_fields} }} => {{",
+                "            {}Event::{variant} {pat_str} => {{",
                 spec.name
             );
         }
+
         let indent = if let Some(guard) = &fold.guard {
-            let cond = rust_expr(guard);
+            let cond = rust_expr(guard, ev_decl, &spec.enums, true);
             let _ = writeln!(out, "                if {cond} {{");
             "                    "
         } else {
@@ -135,7 +146,7 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
                 .iter()
                 .find(|f| f.name == assign.field)
                 .map(|f| &f.ty);
-            let rhs = rust_assign_expr(&assign.value, ev_decl, ftype);
+            let rhs = rust_assign_expr(&assign.value, ev_decl, ftype, &spec.enums);
             let _ = writeln!(out, "{indent}self.{} = {rhs};", to_snake(&assign.field));
         }
         if fold.guard.is_some() {
@@ -143,7 +154,54 @@ fn emit_rust_apply(out: &mut String, spec: &ProtocolSpec) {
         }
         let _ = writeln!(out, "            }}");
     }
-    let _ = writeln!(out, "            _ => {{}}\n        }}\n    }}\n}}");
+    if spec
+        .events
+        .iter()
+        .any(|ev| !handled_events.contains(ev.name.as_str()))
+    {
+        let _ = writeln!(out, "            _ => {{}}");
+    }
+    let _ = writeln!(out, "        }}\n    }}\n}}");
+}
+
+fn collect_event_refs(expr: &Expr, out: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Member(root, member) if root == "event" => {
+            out.insert(member.clone());
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_event_refs(left, out);
+            collect_event_refs(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn format_event_pattern(ev_decl: Option<&EventDecl>, referenced: &BTreeSet<String>) -> String {
+    let Some(ev) = ev_decl else {
+        return String::new();
+    };
+    if ev.fields.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = ev
+        .fields
+        .iter()
+        .filter(|f| referenced.contains(&f.name))
+        .map(|f| to_snake(&f.name))
+        .collect();
+    if parts.len() < ev.fields.len() {
+        parts.push("..".to_string());
+    }
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn is_copy_field(ty: &TypeExpr, enums: &[EnumDecl]) -> bool {
+    match ty {
+        TypeExpr::Int | TypeExpr::TimestampMs | TypeExpr::Bool => true,
+        TypeExpr::Named(name) => enums.iter().any(|e| &e.name == name),
+        _ => false,
+    }
 }
 
 fn rust_type(ty: &TypeExpr) -> String {
@@ -157,23 +215,31 @@ fn rust_type(ty: &TypeExpr) -> String {
     }
 }
 
-fn rust_assign_expr(expr: &Expr, ev: Option<&EventDecl>, target_ty: Option<&TypeExpr>) -> String {
-    let base = rust_expr(expr);
+fn rust_assign_expr(
+    expr: &Expr,
+    ev: Option<&EventDecl>,
+    target_ty: Option<&TypeExpr>,
+    enums: &[EnumDecl],
+) -> String {
     if let Expr::Member(root, member) = expr
         && root == "event"
         && let Some(ev_decl) = ev
         && let Some(f) = ev_decl.fields.iter().find(|f| &f.name == member)
-        && matches!(
-            f.ty,
-            TypeExpr::String | TypeExpr::CommitId | TypeExpr::List(_)
-        )
     {
-        return if matches!(target_ty, Some(TypeExpr::Option(_))) && !f.optional {
-            format!("Some({base}.clone())")
+        let snake = to_snake(member);
+        let value_expr = if is_copy_field(&f.ty, enums) {
+            format!("*{snake}")
         } else {
-            format!("{base}.clone()")
+            format!("{snake}.clone()")
+        };
+        return if matches!(target_ty, Some(TypeExpr::Option(_))) && !f.optional {
+            format!("Some({value_expr})")
+        } else {
+            value_expr
         };
     }
+
+    let base = rust_expr(expr, ev, enums, true);
     if matches!(target_ty, Some(TypeExpr::Option(_)))
         && !matches!(expr, Expr::Null)
         && !base.starts_with("Some(")
@@ -183,26 +249,60 @@ fn rust_assign_expr(expr: &Expr, ev: Option<&EventDecl>, target_ty: Option<&Type
     base
 }
 
-fn rust_expr(expr: &Expr) -> String {
+fn rust_expr(expr: &Expr, ev: Option<&EventDecl>, enums: &[EnumDecl], top_level: bool) -> String {
     match expr {
         Expr::StringLit(s) => format!("{s:?}.to_string()"),
         Expr::IntLit(n) => n.to_string(),
         Expr::BoolLit(b) => b.to_string(),
         Expr::Null => "None".to_string(),
         Expr::Member(root, member) => match root.as_str() {
-            "event" => to_snake(member),
+            "event" => {
+                let snake = to_snake(member);
+                let copy = ev
+                    .and_then(|decl| decl.fields.iter().find(|f| &f.name == member))
+                    .is_some_and(|f| is_copy_field(&f.ty, enums));
+                if copy { format!("*{snake}") } else { snake }
+            }
             "state" => format!("self.{}", to_snake(member)),
             enum_name => format!("{enum_name}::{}", to_pascal(member)),
         },
         Expr::Ident(id) => id.clone(),
         Expr::Binary { op, left, right } => {
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let is_eq = matches!(op, BinOp::Eq);
+                if let Expr::BoolLit(b) = right.as_ref() {
+                    let inner = rust_expr(left, ev, enums, false);
+                    return if is_eq == *b {
+                        inner
+                    } else {
+                        format!("!{inner}")
+                    };
+                }
+                if let Expr::BoolLit(b) = left.as_ref() {
+                    let inner = rust_expr(right, ev, enums, false);
+                    return if is_eq == *b {
+                        inner
+                    } else {
+                        format!("!{inner}")
+                    };
+                }
+            }
             let sym = match op {
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
                 BinOp::And => "&&",
                 BinOp::Or => "||",
             };
-            format!("({} {sym} {})", rust_expr(left), rust_expr(right))
+            let rendered = format!(
+                "{} {sym} {}",
+                rust_expr(left, ev, enums, false),
+                rust_expr(right, ev, enums, false)
+            );
+            if top_level {
+                rendered
+            } else {
+                format!("({rendered})")
+            }
         }
     }
 }

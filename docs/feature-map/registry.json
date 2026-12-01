@@ -2347,6 +2347,7 @@
         "crates/spawn-cli/src/integrate/tests.rs",
         "crates/spawn-cli/src/integrate/verdicts.rs",
         "crates/spawn-cli/src/integrate/warm.rs",
+        "crates/spawn-core/src/fold_specs.rs",
         "crates/spawn-dsl/Cargo.toml",
         "crates/spawn-dsl/src/fold/ast.rs",
         "crates/spawn-dsl/src/fold/check.rs",
@@ -2372,7 +2373,9 @@
         "crates/spawn-gate/src/main.rs",
         "crates/spawn-gate/src/protected.rs",
         "crates/spawn-gate/src/runner.rs",
+        "crates/spawn-gate/src/static_checks.rs",
         "crates/spawn-gate/src/verdict.rs",
+        "crates/spawn-gate/tests/gate_contract.rs",
         "crates/spawn-gate/tests/gate_engine.rs",
         "crates/spawn-postgres/tests/probe.rs",
         "deploy/gate-env.sh",
@@ -2490,7 +2493,10 @@
         "specs/generated/gates/040-queue-core.ir.json",
         "specs/generated/gates/040-queue-core.sh",
         "specs/generated/gates/check-version.ir.json",
-        "specs/generated/gates/check-version.sh"
+        "specs/generated/gates/check-version.sh",
+        "web/src/generated/folds/session_lifecycle.ts",
+        "web/src/generated/folds/task_landing.ts",
+        "web/test/foldSpecs.test.ts"
       ],
       "relations": [
         {

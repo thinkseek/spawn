@@ -1,11 +1,13 @@
-//! TypeScript types and runtime validators generated from `FoldSpec`.
+//! TypeScript types, runtime validators, and pure reducers generated from `FoldSpec`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::fold::ast::{ProtocolSpec, TypeExpr};
+use crate::fold::ast::{BinOp, Expr, ProtocolSpec, TypeExpr};
 use crate::fold::codegen_sql::to_snake;
 
-/// Emit TypeScript enums, discriminated union events, state interface, and runtime validator.
+/// Emit TypeScript enums, discriminated union events, state interface, default
+/// constructor, runtime validator, and pure `apply` reducer.
 pub fn emit_typescript(spec: &ProtocolSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -45,25 +47,78 @@ pub fn emit_typescript(spec: &ProtocolSpec) -> String {
     }
     let _ = writeln!(out, "}}\n");
 
+    emit_ts_default_state(&mut out, spec);
+
     let kinds: Vec<String> = spec
         .events
         .iter()
         .map(|e| format!("{:?}", e.name))
         .collect();
+    let upper_name = to_snake(&spec.name).to_ascii_uppercase();
     let _ = writeln!(
         out,
-        "const KNOWN_{}_KINDS = new Set<string>([{}]);\n",
-        to_snake(&spec.name).to_ascii_uppercase(),
+        "const KNOWN_{upper_name}_KINDS = new Set<string>([{}]);\n",
         kinds.join(", ")
     );
     let _ = writeln!(
         out,
-        "export function is{}Event(raw: unknown): raw is {}Event {{\n  if (typeof raw !== \"object\" || raw === null) return false;\n  const rec = raw as Record<string, unknown>;\n  return typeof rec.kind === \"string\" && KNOWN_{}_KINDS.has(rec.kind);\n}}",
-        spec.name,
-        spec.name,
-        to_snake(&spec.name).to_ascii_uppercase()
+        "export function is{}Event(raw: unknown): raw is {}Event {{\n  if (typeof raw !== \"object\" || raw === null) return false;\n  const rec = raw as Record<string, unknown>;\n  return typeof rec.kind === \"string\" && KNOWN_{upper_name}_KINDS.has(rec.kind);\n}}\n",
+        spec.name, spec.name
     );
+
+    emit_ts_apply(&mut out, spec);
     out
+}
+
+fn emit_ts_default_state(out: &mut String, spec: &ProtocolSpec) {
+    let state_name = &spec.state.name;
+    let _ = writeln!(
+        out,
+        "export function default{state_name}(): {state_name} {{\n  return {{"
+    );
+    for sf in &spec.state.fields {
+        let _ = writeln!(out, "    {}: {},", sf.name, ts_expr(&sf.default, true));
+    }
+    let _ = writeln!(out, "  }};\n}}\n");
+}
+
+fn emit_ts_apply(out: &mut String, spec: &ProtocolSpec) {
+    let state_name = &spec.state.name;
+    let proto = &spec.name;
+    let _ = writeln!(
+        out,
+        "export function apply{proto}Event(\n  state: {state_name},\n  event: {proto}Event,\n): {state_name} {{\n  switch (event.kind) {{"
+    );
+
+    let mut handled = BTreeSet::new();
+    for fold in &spec.folds {
+        handled.insert(fold.event.as_str());
+        let _ = writeln!(out, "    case {:?}: {{", fold.event);
+        if let Some(guard) = &fold.guard {
+            let cond = ts_expr(guard, true);
+            let _ = writeln!(out, "      if (!({cond})) return state;");
+        }
+        let _ = writeln!(out, "      return {{\n        ...state,");
+        for assign in &fold.assignments {
+            let _ = writeln!(
+                out,
+                "        {}: {},",
+                assign.field,
+                ts_expr(&assign.value, true)
+            );
+        }
+        let _ = writeln!(out, "      }};\n    }}");
+    }
+
+    if spec
+        .events
+        .iter()
+        .any(|ev| !handled.contains(ev.name.as_str()))
+    {
+        let _ = writeln!(out, "    default:\n      return state;");
+    }
+
+    let _ = writeln!(out, "  }}\n}}");
 }
 
 fn ts_type(ty: &TypeExpr) -> String {
@@ -74,5 +129,34 @@ fn ts_type(ty: &TypeExpr) -> String {
         TypeExpr::Option(inner) => format!("{} | null", ts_type(inner)),
         TypeExpr::List(inner) => format!("Array<{}>", ts_type(inner)),
         TypeExpr::Named(name) => name.clone(),
+    }
+}
+
+fn ts_expr(expr: &Expr, top_level: bool) -> String {
+    match expr {
+        Expr::StringLit(s) => format!("{s:?}"),
+        Expr::IntLit(n) => n.to_string(),
+        Expr::BoolLit(b) => b.to_string(),
+        Expr::Null => "null".to_string(),
+        Expr::Member(root, member) => match root.as_str() {
+            "event" => format!("event.{member}"),
+            "state" => format!("state.{member}"),
+            _enum_name => format!("{:?}", to_snake(member)),
+        },
+        Expr::Ident(id) => id.clone(),
+        Expr::Binary { op, left, right } => {
+            let sym = match op {
+                BinOp::Eq => "===",
+                BinOp::Ne => "!==",
+                BinOp::And => "&&",
+                BinOp::Or => "||",
+            };
+            let rendered = format!("{} {sym} {}", ts_expr(left, false), ts_expr(right, false));
+            if top_level {
+                rendered
+            } else {
+                format!("({rendered})")
+            }
+        }
     }
 }

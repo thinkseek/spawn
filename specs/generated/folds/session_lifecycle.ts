@@ -17,10 +17,62 @@ export interface SessionView {
   updated_at_ms: number;
 }
 
+export function defaultSessionView(): SessionView {
+  return {
+    phase: "idle",
+    active_turn: 0,
+    last_stop_command_id: null,
+    last_stop_outcome: null,
+    updated_at_ms: 0,
+  };
+}
+
 const KNOWN_SESSION_LIFECYCLE_KINDS = new Set<string>(["turn_started", "turn_completed", "stop_requested", "stop_confirmed"]);
 
 export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEvent {
   if (typeof raw !== "object" || raw === null) return false;
   const rec = raw as Record<string, unknown>;
   return typeof rec.kind === "string" && KNOWN_SESSION_LIFECYCLE_KINDS.has(rec.kind);
+}
+
+export function applySessionLifecycleEvent(
+  state: SessionView,
+  event: SessionLifecycleEvent,
+): SessionView {
+  switch (event.kind) {
+    case "turn_started": {
+      return {
+        ...state,
+        phase: "working",
+        active_turn: event.turn,
+        updated_at_ms: event.at_ms,
+      };
+    }
+    case "turn_completed": {
+      if (!(state.phase === "working")) return state;
+      return {
+        ...state,
+        phase: "idle",
+        updated_at_ms: event.at_ms,
+      };
+    }
+    case "stop_requested": {
+      return {
+        ...state,
+        phase: "stopping",
+        last_stop_command_id: event.command_id,
+        updated_at_ms: event.at_ms,
+      };
+    }
+    case "stop_confirmed": {
+      if (!(event.outcome === "succeeded")) return state;
+      return {
+        ...state,
+        phase: "stopped",
+        last_stop_command_id: event.command_id,
+        last_stop_outcome: event.outcome,
+        updated_at_ms: event.at_ms,
+      };
+    }
+  }
 }

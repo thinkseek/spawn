@@ -73,6 +73,16 @@ protocol TaskLanding version 1 {
             .typescript
             .contains("export function isTaskLandingEvent(")
     );
+    assert!(
+        compiled
+            .typescript
+            .contains("export function defaultLandingView(")
+    );
+    assert!(
+        compiled
+            .typescript
+            .contains("export function applyTaskLandingEvent(")
+    );
 
     // Buggy FoldSpec: `fold on task_gated` sets `landed = true` before `task_landed`!
     let buggy = spec.replace(
@@ -108,6 +118,7 @@ scenario "check-version" ratchet {
     assert!(bundle.posix_sh.contains("#!/bin/sh"));
     assert!(bundle.posix_sh.contains("# rsi: ratchet"));
     assert!(bundle.posix_sh.contains("export SPAWN_LOG='off'"));
+    assert!(bundle.posix_sh.contains("\"$SPAWN_BIN\" 'version'"));
     assert!(bundle.posix_sh.contains("grep -Fq 'spawn '"));
 
     // Conflicting ratchet + task_only must fail static check.
@@ -136,6 +147,7 @@ fn repo_specs_match_generated_artifacts_with_zero_drift() {
     let specs_dir = repo_root.join("specs");
     let fold_dir = specs_dir.join("folds");
     let gen_fold_dir = specs_dir.join("generated/folds");
+    let web_fold_dir = repo_root.join("web/src/generated/folds");
     let gate_dir = specs_dir.join("gates");
     let gen_gate_dir = specs_dir.join("generated/gates");
 
@@ -156,6 +168,12 @@ fn repo_specs_match_generated_artifacts_with_zero_drift() {
         assert_eq!(rust, compiled.rust, "Rust drift for {stem}.fold");
         let ts = fs::read_to_string(gen_fold_dir.join(format!("{stem}.ts"))).expect("read .ts");
         assert_eq!(ts, compiled.typescript, "TS drift for {stem}.fold");
+        let web_ts =
+            fs::read_to_string(web_fold_dir.join(format!("{stem}.ts"))).expect("read web .ts");
+        assert_eq!(
+            web_ts, compiled.typescript,
+            "web/src/generated/folds drift for {stem}.fold"
+        );
     }
     assert!(fold_count >= 2, "expected at least 2 .fold specs");
 

@@ -14,6 +14,7 @@ cargo run --offline --quiet -p spawn-check -- audit-manifests \
 cargo run --offline --quiet -p spawn-check -- audit-tests \
     crates/spawn-check/tests/static_checks.rs \
     crates/spawn-sandbox/tests/sandbox_plans.rs \
+    crates/spawn-gate/tests/gate_contract.rs \
     crates/spawn-gate/tests/gate_engine.rs \
     crates/spawn-dsl/tests/dsl_pipeline.rs \
     crates/spawn-sim/tests/causal_chaos.rs \

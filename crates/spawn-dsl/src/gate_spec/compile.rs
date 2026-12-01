@@ -83,7 +83,7 @@ fn emit_stmt(out: &mut String, stmt: &StepStmt) {
         StepStmt::Run { argv, .. } => {
             let cmd = argv
                 .iter()
-                .map(|a| sh_quote(a))
+                .map(|a| sh_quote_arg(a))
                 .collect::<Vec<_>>()
                 .join(" ");
             let _ = writeln!(out, "set +e");
@@ -150,4 +150,31 @@ fn emit_stmt(out: &mut String, stmt: &StepStmt) {
 fn sh_quote(s: &str) -> String {
     let escaped = s.replace('\'', "'\\''");
     format!("'{escaped}'")
+}
+
+fn sh_quote_arg(s: &str) -> String {
+    if is_safe_shell_var_ref(s) {
+        format!("\"{s}\"")
+    } else {
+        sh_quote(s)
+    }
+}
+
+fn is_safe_shell_var_ref(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('$') else {
+        return false;
+    };
+    let ident = rest
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+        .unwrap_or(rest);
+    if ident.is_empty() {
+        return false;
+    }
+    let mut chars = ident.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

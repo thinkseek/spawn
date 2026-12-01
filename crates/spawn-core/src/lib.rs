@@ -21,6 +21,7 @@ pub mod driver_gemini;
 pub mod event;
 pub mod feature_coverage;
 pub mod feature_deps;
+pub mod fold_specs;
 pub mod grading;
 pub mod id;
 pub mod ingest;

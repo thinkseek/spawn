@@ -8,7 +8,7 @@ last_rc=0
 last_out=""
 # step: version output
 set +e
-last_out=$('$SPAWN_BIN' 'version' 2>&1)
+last_out=$("$SPAWN_BIN" 'version' 2>&1)
 last_rc=$?
 set -e
 [ "$last_rc" -eq 0 ] || exit 1
