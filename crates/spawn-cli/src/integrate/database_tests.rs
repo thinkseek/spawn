@@ -4108,7 +4108,25 @@ fn main_rewritten(base: &Path, source: &str) -> String {
 /// `B'`, never `C`, so no retry finds a split it cannot record.
 #[test]
 fn a_d6_main_off_the_sources_line_refuses_the_landing_before_any_push() {
-    let tag = "d6-diverged";
+    d6_main_off_the_sources_line_refuses_before_any_push("d6-diverged", false);
+}
+
+/// The R4 P1-3 probe: the same divergence, with a decoy branch
+/// `refs/heads/archive/refs/heads/main` at D6's old main `X` beside the real
+/// `refs/heads/main` at `B'`. `ls-remote` lists the decoy first for the
+/// pattern `refs/heads/main`; read as main, it would put main off the base,
+/// skip the D6 preflight, and let the lease on the real main move it to `C`.
+/// Main is read by its exact ref: the preflight still refuses, nothing is
+/// pushed, and the decoy is left as it was.
+#[test]
+fn a_same_tail_decoy_branch_never_skips_the_d6_preflight() {
+    d6_main_off_the_sources_line_refuses_before_any_push("d6-diverged-decoy", true);
+}
+
+/// [`a_d6_main_off_the_sources_line_refuses_the_landing_before_any_push`],
+/// with a same-tail decoy branch at D6's old main when `decoy`.
+fn d6_main_off_the_sources_line_refuses_before_any_push(tag: &str, decoy: bool) {
+    const DECOY: &str = "refs/heads/archive/refs/heads/main";
     let (base, source, scenarios, integrator) = world(tag, "exit 1\n");
     let db = Db::new(&tag.replace('-', "_"));
     let mirror = mirror_of(&integrator, &source);
@@ -4120,6 +4138,22 @@ fn a_d6_main_off_the_sources_line_refuses_the_landing_before_any_push() {
     let project = d6_import(&db, &root, &mirror);
     assert_eq!(d6_main_of(&db, &root, &mirror), old_main);
     let rewritten = main_rewritten(&base, &source);
+    if decoy {
+        git(&["--git-dir", &source, "update-ref", DECOY, &old_main]).expect("decoy branch");
+        let listed = git(&["ls-remote", "--", &source, "refs/heads/main"]).expect("ls-remote");
+        assert!(
+            listed
+                .lines()
+                .next()
+                .is_some_and(|line| line.ends_with(DECOY)),
+            "ls-remote lists the decoy first: {listed}"
+        );
+        assert_eq!(
+            super::source_head(&source).expect("source head"),
+            ("refs/heads/main".to_string(), rewritten.clone()),
+            "main is read by its exact ref, never the decoy"
+        );
+    }
     crate::sources::refresh(Path::new(&mirror), &source).expect("refresh main");
     let pushed = push_work(&base, &source, &agent, "work.txt");
     git(&[
@@ -4155,6 +4189,13 @@ fn a_d6_main_off_the_sources_line_refuses_the_landing_before_any_push() {
         assert!(error.contains(needle), "{needle}: {error}");
     }
     assert_eq!(source_main(&source), rewritten, "git's main stays at B'");
+    if decoy {
+        assert_eq!(
+            git(&["--git-dir", &source, "rev-parse", DECOY]).expect("decoy"),
+            old_main,
+            "the decoy stays at X"
+        );
+    }
     assert_eq!(d6_main_of(&db, &root, &mirror), old_main, "D6's main stays");
     assert_eq!(task_state(&db, mission, task), "landing");
     assert!(task_records(&db, "task.landed", task).is_empty());
