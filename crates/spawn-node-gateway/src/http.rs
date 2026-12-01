@@ -1379,13 +1379,16 @@ mod tests {
         assert_eq!(nodes.cut(), Some(until), "the whole grace");
         let admin = Stop::cutting_early(DRAIN_HEADROOM);
         admin.ask(until);
-        assert_eq!(admin.cut(), Some(until - DRAIN_HEADROOM));
+        assert_eq!(
+            admin.cut(),
+            Some(until.checked_sub(DRAIN_HEADROOM).unwrap())
+        );
         let short = Stop::cutting_early(DRAIN_HEADROOM);
         let soon = Instant::now() + Duration::from_secs(2);
         short.ask(soon);
         let cut = short.cut().unwrap();
         assert!(
-            cut < soon && cut >= soon - Duration::from_millis(500),
+            cut < soon && cut >= soon.checked_sub(Duration::from_millis(500)).unwrap(),
             "a quarter at most"
         );
     }

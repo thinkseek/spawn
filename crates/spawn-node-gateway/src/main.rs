@@ -246,9 +246,9 @@ fn serve_until_drained(
     notify.tell(Notice::Stopping(&words));
     // The admin bridge drains alongside, within the same grace.
     let admin_drain = admin_server.map(|admin| std::thread::spawn(move || admin.drain(DRAIN)));
-    let served = server.drain(DRAIN);
-    let admin_served = admin_drain.is_none_or(|drain| drain.join().unwrap_or(false));
-    let words = if served && admin_served {
+    let public_drained = server.drain(DRAIN);
+    let admin_drained = admin_drain.is_none_or(|drain| drain.join().unwrap_or(false));
+    let words = if public_drained && admin_drained {
         "drained: every connection taken was served"
     } else {
         "drained: the grace passed with connections still open"
