@@ -24,6 +24,18 @@ pub const EDGE_COALESCE_MS: u64 = 500;
 pub const MAX_BATTERY_PCT: u8 = 100;
 /// Maximum remaining battery estimate in minutes (matches PG 9-digit limit).
 pub const MAX_REMAINING_MINS: u32 = 999_999_999;
+/// The most `disks` a beat lists (Go `proto.MaxBeatDisks`).
+pub const MAX_BEAT_DISKS: usize = 8;
+/// The longest disk mount point, in bytes (Go `proto.MaxMountPointLen`).
+pub const MAX_MOUNT_POINT_LEN: usize = 256;
+/// The longest filesystem type, in bytes (Go `proto.MaxFSTypeLen`).
+pub const MAX_FS_TYPE_LEN: usize = 32;
+/// The most `unready_reasons` a beat lists.
+pub const MAX_UNREADY_REASONS: usize = 8;
+/// The most paths a `root_disk_misuse` names.
+pub const MAX_MISUSED_PATHS: usize = 4;
+/// The node paths a `root_disk_misuse` may name (Go `proto.Path*`).
+pub const MISUSED_PATHS: [&str; 4] = ["agent_work_root", "cas", "tmpdir", "work_root"];
 
 /// The node's own wish (`state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +77,100 @@ pub enum Phase {
     Running,
     /// Node is collecting and hashing job outputs.
     Collecting,
+}
+
+/// A filesystem's part in placement (Go `proto.DiskRole`, O55 #2's
+/// `MountRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MountRole {
+    /// `/`.
+    Root,
+    /// A writable local disk: where node data belongs (L1).
+    Data,
+    /// A sized tmpfs or ramfs, held in RAM (L0).
+    Memory,
+    /// A read-only or boot filesystem.
+    Other,
+}
+
+/// One filesystem of a beat's `disks` (Go `proto.Disk`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    /// A clean absolute path of at most [`MAX_MOUNT_POINT_LEN`] printable bytes.
+    pub mount_point: String,
+    /// `[A-Za-z0-9._-]`, at most [`MAX_FS_TYPE_LEN`] bytes.
+    pub fs_type: String,
+    /// `root` exactly for `/`; `data` is never read-only.
+    pub role: MountRole,
+    /// Mounted read-only (absent when not).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// Size in bytes.
+    pub total_bytes: u64,
+    /// Available bytes, within `total_bytes`.
+    pub avail_bytes: u64,
+    /// df's Use%, at most 100.
+    pub used_pct: u8,
+}
+
+/// A beat's placement advisory (Go `proto.RootDiskMisuse`): node paths on
+/// `/` while a data disk is far roomier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootDiskMisuse {
+    /// One to [`MAX_MISUSED_PATHS`] of [`MISUSED_PATHS`], sorted, distinct.
+    pub paths: Vec<String>,
+    /// The data disk to move them to (a mount point, never `/`).
+    pub recommend: String,
+}
+
+/// A clean absolute path (Go `path.Clean(p) == p`) of at most
+/// [`MAX_MOUNT_POINT_LEN`] bytes without a control character.
+fn is_mount_point(path: &str) -> bool {
+    path.len() <= MAX_MOUNT_POINT_LEN
+        && !path.chars().any(|c| c < ' ' || c == '\u{7f}')
+        && (path == "/"
+            || (path.starts_with('/')
+                && path[1..]
+                    .split('/')
+                    .all(|segment| !matches!(segment, "" | "." | ".."))))
+}
+
+/// `^[a-z][a-z0-9_]{0,31}$`: an unready reason, known to this side or not.
+fn is_unready_reason(reason: &str) -> bool {
+    let bytes = reason.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// Sorted (bytewise) and distinct.
+fn sorted_distinct(items: &[String]) -> bool {
+    items.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+impl Disk {
+    /// Go `proto.ValidateDisk`.
+    pub fn validate(&self) -> Result<(), Error> {
+        let fs_type = self.fs_type.as_bytes();
+        if !is_mount_point(&self.mount_point)
+            || fs_type.is_empty()
+            || fs_type.len() > MAX_FS_TYPE_LEN
+            || !fs_type
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || (self.role == MountRole::Root) != (self.mount_point == "/")
+            || (self.role == MountRole::Data && self.read_only)
+            || self.avail_bytes > self.total_bytes
+            || self.used_pct > 100
+        {
+            return Err(Error::Body("disks"));
+        }
+        Ok(())
+    }
 }
 
 /// A pool's free and total slots.
@@ -144,8 +250,13 @@ pub struct Beat {
     pub spec_sha256: String,
     /// What is free after every lease the node holds, pool by pool.
     pub capacities: OrderedMap<Pool>,
-    /// Free and total ephemeral tmpfs budget in MiB.
+    /// Free and total ephemeral tmpfs budget in MiB: the RAM tier (L0),
+    /// whose free part follows the node's memory (§1.2).
     pub tmpfs_budget_mb: Pool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Free and total scratch budget in MiB on the data disks (L1), where a
+    /// job spills when L0 is short; free within total.
+    pub scratch_budget_mb: Option<Pool>,
     #[serde(default)]
     /// Active job leases currently held by the node.
     pub leases: Vec<Lease>,
@@ -159,9 +270,6 @@ pub struct Beat {
     /// 1-minute host load average scaled by 1000 (milli-load).
     pub load1_milli: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Available host memory in MiB.
-    pub mem_available_mb: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional host power and battery telemetry.
     pub power: Option<PowerTelemetry>,
     /// Event that triggered this beat.
@@ -173,6 +281,32 @@ pub struct Beat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// The daemon's version string: 1 to 64 bytes of printable ASCII.
     pub node_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Why the node takes no new grant (`mem_low`, `disk_low_root`,
+    /// `disk_low_workdir`, `executor_missing`; a reason this side does not
+    /// know still means unready): at most [`MAX_UNREADY_REASONS`] short
+    /// names, sorted and distinct, only on a `draining` beat.
+    pub unready_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `min(MemTotal, cgroup memory.max)` in bytes; the memory block's three
+    /// members come together or not at all.
+    pub mem_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `min(MemAvailable, memory.max − memory.current)` in bytes, within
+    /// the total.
+    pub mem_avail_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// What the RAM tier may hold: `max(0, avail − max(32 GiB, total/4))`
+    /// bytes, within available.
+    pub ephemeral_ram_budget_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The host's filesystems, at most [`MAX_BEAT_DISKS`], each mount point
+    /// once; dropped first when a beat nears 4 KB (after the leases'
+    /// phases).
+    pub disks: Vec<Disk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Node paths on `/` that belong on a data disk.
+    pub root_disk_misuse: Option<RootDiskMisuse>,
 }
 
 impl Beat {
@@ -190,7 +324,8 @@ impl Beat {
     }
 
     /// Validates beat version, hashes, warm bases, job ids, power telemetry,
-    /// and the optional `build_sha` and `node_version`.
+    /// the optional `build_sha` and `node_version`, and the hardware
+    /// telemetry ([`Self::validate_hardware`]).
     pub fn validate(&self) -> Result<(), Error> {
         if self.v != VERSION {
             return Err(Error::Body("v"));
@@ -228,12 +363,72 @@ impl Beat {
         {
             return Err(Error::Body("node_version"));
         }
+        self.validate_hardware()
+    }
+
+    /// The §1.4 fields, as strictly as the Go node's checks (and the
+    /// ledger's `spawn_node_beat_valid`): the memory block whole or absent,
+    /// budget ≤ available ≤ total; the scratch budget's free within its
+    /// total; the unready reasons; the disks; the misuse advisory.
+    pub fn validate_hardware(&self) -> Result<(), Error> {
+        match (
+            self.mem_total_bytes,
+            self.mem_avail_bytes,
+            self.ephemeral_ram_budget_bytes,
+        ) {
+            (None, None, None) => {}
+            (Some(total), Some(avail), Some(budget)) if budget <= avail && avail <= total => {}
+            _ => return Err(Error::Body("memory")),
+        }
+        if self
+            .scratch_budget_mb
+            .is_some_and(|scratch| scratch.free > scratch.total)
+        {
+            return Err(Error::Body("scratch_budget_mb"));
+        }
+        if self.unready_reasons.len() > MAX_UNREADY_REASONS
+            || !self
+                .unready_reasons
+                .iter()
+                .all(|reason| is_unready_reason(reason))
+            || !sorted_distinct(&self.unready_reasons)
+            || (!self.unready_reasons.is_empty() && self.state != NodeState::Draining)
+        {
+            return Err(Error::Body("unready_reasons"));
+        }
+        if self.disks.len() > MAX_BEAT_DISKS {
+            return Err(Error::Body("disks"));
+        }
+        for (at, disk) in self.disks.iter().enumerate() {
+            disk.validate()?;
+            if self.disks[..at]
+                .iter()
+                .any(|earlier| earlier.mount_point == disk.mount_point)
+            {
+                return Err(Error::Body("disks"));
+            }
+        }
+        if let Some(misuse) = &self.root_disk_misuse
+            && (misuse.paths.is_empty()
+                || misuse.paths.len() > MAX_MISUSED_PATHS
+                || !misuse
+                    .paths
+                    .iter()
+                    .all(|path| MISUSED_PATHS.contains(&path.as_str()))
+                || !sorted_distinct(&misuse.paths)
+                || misuse.recommend == "/"
+                || !misuse.recommend.starts_with('/')
+                || !is_mount_point(&misuse.recommend))
+        {
+            return Err(Error::Body("root_disk_misuse"));
+        }
         Ok(())
     }
 
     /// The bytes a node sends: the whole beat, or, when that passes 4 KB,
-    /// the beat without the leases' `phase` and `elapsed_s`; a beat that
-    /// still does not fit is refused locally.
+    /// the beat without the leases' `phase` and `elapsed_s`, then also
+    /// without its `disks` (and their advisory); a beat that still does not
+    /// fit is refused locally.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let full = json::to_vec(self);
         if full.len() <= Limit::Beat.bytes() {
@@ -244,13 +439,19 @@ impl Beat {
             lease.phase = None;
             lease.elapsed_s = None;
         }
-        let lean = json::to_vec(&lean);
-        if lean.len() <= Limit::Beat.bytes() {
-            Ok(lean)
+        let bytes = json::to_vec(&lean);
+        if bytes.len() <= Limit::Beat.bytes() {
+            return Ok(bytes);
+        }
+        lean.disks.clear();
+        lean.root_disk_misuse = None;
+        let bytes = json::to_vec(&lean);
+        if bytes.len() <= Limit::Beat.bytes() {
+            Ok(bytes)
         } else {
             Err(Error::TooLarge {
                 limit: Limit::Beat,
-                size: lean.len(),
+                size: bytes.len(),
             })
         }
     }
@@ -332,6 +533,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             tmpfs_budget_mb: Pool { free: 1, total: 2 },
+            scratch_budget_mb: None,
             leases: (0..leases)
                 .map(|n| Lease {
                     job_id: format!("gate-0123456789ab-{n:08}"),
@@ -343,11 +545,28 @@ mod tests {
             lease_results_pending: vec![],
             warm_bases: vec![],
             load1_milli: Some(1250),
-            mem_available_mb: None,
             power: None,
             edge: Edge::Timer,
             build_sha: None,
             node_version: None,
+            unready_reasons: vec![],
+            mem_total_bytes: None,
+            mem_avail_bytes: None,
+            ephemeral_ram_budget_bytes: None,
+            disks: vec![],
+            root_disk_misuse: None,
+        }
+    }
+
+    fn disk(mount_point: &str, role: MountRole) -> Disk {
+        Disk {
+            mount_point: mount_point.into(),
+            fs_type: "xfs".into(),
+            role,
+            read_only: false,
+            total_bytes: 100,
+            avail_bytes: 40,
+            used_pct: 60,
         }
     }
 
@@ -479,5 +698,146 @@ mod tests {
             Beat::parse(bytes.as_bytes()),
             Err(Error::Shape(_))
         ));
+    }
+
+    /// A beat with every §1.4 field, in bounds.
+    fn hardware_beat() -> Beat {
+        let mut good = beat(1);
+        good.mem_total_bytes = Some(2_000);
+        good.mem_avail_bytes = Some(1_500);
+        good.ephemeral_ram_budget_bytes = Some(0);
+        good.scratch_budget_mb = Some(Pool { free: 5, total: 5 });
+        good.disks = vec![
+            disk("/", MountRole::Root),
+            disk("/data01", MountRole::Data),
+            disk("/dev/shm", MountRole::Memory),
+        ];
+        good.root_disk_misuse = Some(RootDiskMisuse {
+            paths: vec!["cas".into(), "tmpdir".into()],
+            recommend: "/data01".into(),
+        });
+        good
+    }
+
+    /// [`hardware_beat`] changed by `change` is refused naming `field`.
+    fn refused(change: fn(&mut Beat), field: &'static str) {
+        let mut bad = hardware_beat();
+        change(&mut bad);
+        assert_eq!(bad.validate(), Err(Error::Body(field)), "{field}");
+    }
+
+    /// The §1.4 fields round-trip and are refused out of bounds, field by
+    /// field; an older daemon's `mem_available_mb` is read no more.
+    #[test]
+    fn a_beats_hardware_telemetry_is_strict() {
+        let good = hardware_beat();
+        let bytes = good.to_bytes().unwrap();
+        assert_eq!(Beat::parse(&bytes).unwrap(), good);
+        let mut draining = good.clone();
+        draining.state = NodeState::Draining;
+        draining.unready_reasons =
+            vec!["disk_low_workdir".into(), "mem_low".into(), "zz_new".into()];
+        assert_eq!(
+            Beat::parse(&draining.to_bytes().unwrap()).unwrap(),
+            draining
+        );
+
+        let old = String::from_utf8(beat(0).to_bytes().unwrap())
+            .unwrap()
+            .replace(
+                r#""edge":"timer""#,
+                r#""edge":"timer","mem_available_mb":10"#,
+            );
+        assert_eq!(Beat::parse(old.as_bytes()).unwrap(), beat(0));
+
+        refused(|b| b.mem_avail_bytes = Some(2_001), "memory");
+        refused(|b| b.ephemeral_ram_budget_bytes = Some(1_501), "memory");
+        refused(|b| b.ephemeral_ram_budget_bytes = None, "memory");
+        refused(
+            |b| b.scratch_budget_mb = Some(Pool { free: 6, total: 5 }),
+            "scratch_budget_mb",
+        );
+        refused(
+            |b| b.unready_reasons = vec!["mem_low".into()],
+            "unready_reasons",
+        );
+        refused(
+            |b| {
+                b.state = NodeState::Draining;
+                b.unready_reasons = vec!["mem_low".into(), "disk_low_root".into()];
+            },
+            "unready_reasons",
+        );
+        refused(
+            |b| {
+                b.state = NodeState::Draining;
+                b.unready_reasons = vec!["mem_low".into(), "mem_low".into()];
+            },
+            "unready_reasons",
+        );
+        refused(
+            |b| {
+                b.state = NodeState::Draining;
+                b.unready_reasons = vec!["Mem-Low".into()];
+            },
+            "unready_reasons",
+        );
+    }
+
+    /// The disks and the misuse advisory are checked as the Go node checks
+    /// them; a role or a size of another shape is refused as a shape.
+    #[test]
+    fn a_beats_disks_and_their_advisory_are_strict() {
+        refused(|b| b.disks[1].mount_point = "/data01/".into(), "disks");
+        refused(|b| b.disks[1].mount_point = "/data01/../x".into(), "disks");
+        refused(|b| b.disks[1].mount_point = "data01".into(), "disks");
+        refused(|b| b.disks[1].mount_point = "/".into(), "disks");
+        refused(|b| b.disks[0].role = MountRole::Data, "disks");
+        refused(|b| b.disks[1].read_only = true, "disks");
+        refused(|b| b.disks[1].avail_bytes = 101, "disks");
+        refused(|b| b.disks[1].used_pct = 101, "disks");
+        refused(|b| b.disks[1].fs_type = "x fs".into(), "disks");
+        refused(|b| b.disks[2].mount_point = "/data01".into(), "disks");
+        refused(|b| b.disks = vec![disk("/m", MountRole::Other); 9], "disks");
+        refused(
+            |b| b.root_disk_misuse.as_mut().unwrap().recommend = "/".into(),
+            "root_disk_misuse",
+        );
+        refused(
+            |b| b.root_disk_misuse.as_mut().unwrap().paths = vec!["tmpdir".into(), "cas".into()],
+            "root_disk_misuse",
+        );
+        refused(
+            |b| b.root_disk_misuse.as_mut().unwrap().paths = vec!["home".into()],
+            "root_disk_misuse",
+        );
+        let bytes = hardware_beat().to_bytes().unwrap();
+        for (from, to) in [
+            (r#""role":"data""#, r#""role":"ssd""#),
+            (r#""used_pct":60"#, r#""used_pct":300"#),
+        ] {
+            let text = String::from_utf8(bytes.clone())
+                .unwrap()
+                .replacen(from, to, 1);
+            assert!(
+                matches!(Beat::parse(text.as_bytes()), Err(Error::Shape(_))),
+                "{to}"
+            );
+        }
+    }
+
+    /// Past 4 KB the leases' phases go first, then the disks.
+    #[test]
+    fn a_beat_near_four_kilobytes_drops_its_disks_after_the_phases() {
+        let mut big = beat(60);
+        big.disks = (0..8)
+            .map(|n| disk(&format!("/{}", "d".repeat(100 + n)), MountRole::Data))
+            .collect();
+        let bytes = big.to_bytes().unwrap();
+        assert!(bytes.len() <= 4096);
+        assert!(!bytes.windows(7).any(|w| w == b"\"disks\""));
+        assert!(!bytes.windows(7).any(|w| w == b"\"phase\""));
+        let parsed = Beat::parse(&bytes).unwrap();
+        assert_eq!((parsed.leases.len(), parsed.disks.len()), (60, 0));
     }
 }

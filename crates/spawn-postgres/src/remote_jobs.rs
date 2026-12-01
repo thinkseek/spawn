@@ -81,10 +81,10 @@ pub enum RemoteJobKind {
     Build,
     /// A batch of DE work.
     DeBatch,
-    /// A remote agent session (AR-5B, `docs/ar-5b-remote-agent-contract.md`):
-    /// the wire's `JobKind::Agent`. The ledger's `kind` check admits it only
-    /// once the AR-5C schema step lands; until then enqueueing one is refused
-    /// by the database (fail closed).
+    /// A remote agent session (AR-5C, `docs/ar-5b-remote-agent-contract.md`):
+    /// the wire's `JobKind::Agent`, placed only on a node that may run it
+    /// (`spawn_node_place`, owner decision 5A) and dead-lettered when it runs
+    /// out of attempts.
     Agent,
 }
 
@@ -148,6 +148,26 @@ pub struct RemoteJobSpec {
     /// How long it may wait for a lease (30 000 when none).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_wait_ms: Option<i64>,
+    /// An agent job only: the node whose operator watches it, the only
+    /// node it runs on; none for an unattended job, which needs the jail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attended_on: Option<String>,
+}
+
+/// An `agent` job a node completed and nobody has consumed yet
+/// ([`PostgresStore::remote_agent_jobs_completed`]): its result waits in
+/// `<results>/<job_id>.<lease_epoch>/`, since judging it valid or a fault
+/// moves the epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RemoteAgentCompleted {
+    /// The job (its terminal and execution id).
+    pub job_id: String,
+    /// The epoch its result was stored at.
+    pub lease_epoch: i64,
+    /// The task it was delivered for, if any.
+    pub task_id: Option<i64>,
+    /// The node that ran it, by name.
+    pub node: String,
 }
 
 /// Stored node enrollment/lifecycle state in `spawn_node_state.status`.
@@ -1415,6 +1435,41 @@ impl PostgresStore {
             &[&job_id, &lease_epoch],
         )?;
         Ok(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    /// Deliver task `task` to a remote agent (owner only, atomic): the
+    /// checks of a delivery, then `job` (an `agent` job of this task)
+    /// queued and `task.delivered` recorded naming it. False, with nothing
+    /// queued, when the task is not `assigned` or `revise`.
+    pub fn task_delivered_remote(
+        &self,
+        task: i64,
+        job: &RemoteJobSpec,
+    ) -> Result<bool, StoreError> {
+        let job =
+            serde_json::to_value(job).map_err(|error| StoreError::Backend(error.to_string()))?;
+        Ok(self
+            .query_one("select spawn_task_delivered_remote($1, $2)", &[&task, &job])?
+            .get(0))
+    }
+
+    /// Every `agent` job completed and not yet judged, oldest first: the
+    /// ones whose results the integrator collects, each still at the epoch
+    /// its result was stored at (judging it valid or a fault moves the
+    /// epoch), so its files are `<results>/<job_id>.<lease_epoch>/`.
+    pub fn remote_agent_jobs_completed(&self) -> Result<Vec<RemoteAgentCompleted>, StoreError> {
+        decode(self.query_json(
+            "select coalesce(jsonb_agg(jsonb_build_object(
+                        'job_id', j.job_id, 'lease_epoch', j.lease_epoch, 'task_id', j.task_id,
+                        'node', coalesce(n.name, j.node_id))
+                        order by j.finished_at_ms, j.job_id), '[]'::jsonb)
+               from spawn_remote_jobs j
+               left join spawn_node_state n on n.node_id = j.node_id
+              where j.kind = 'agent' and j.state = 'completed'
+                -- Judged (valid or a kept fault) moves the epoch past the result's.
+                and j.result ->> 'lease_epoch' = j.lease_epoch::text",
+            &[],
+        )?)
     }
 
     /// One remote job, or `None`.

@@ -256,7 +256,8 @@ fn too_large_row_for_a_result_over_its_caps_before_any_body_byte() {
     for (name, value) in envelope.to_headers() {
         let _ = write!(head, "{name}: {value}\r\n");
     }
-    let over = Limit::ResultMeta.bytes() + 1 + Limit::ResultLog.bytes() + 1;
+    let over =
+        Limit::ResultMeta.bytes() + 1 + Limit::ResultLog.bytes() + Limit::ResultBundle.bytes() + 1;
     let _ = write!(head, "Content-Length: {over}\r\n\r\n");
     // Only the head is sent: the refusal comes before any body byte.
     let reply = harness.raw(head.as_bytes());

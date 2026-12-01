@@ -138,7 +138,13 @@ impl Verb {
             Self::Spec => Limit::Spec.bytes(),
             Self::AgentEvents => Limit::AgentEvents.bytes(),
             Self::Artifact(_) | Self::RegistryManifest => 0,
-            Self::Result { .. } => Limit::ResultMeta.bytes() + 1 + Limit::ResultLog.bytes(),
+            // The metadata line, its newline, the log and an agent's bundle.
+            Self::Result { .. } => {
+                Limit::ResultMeta.bytes()
+                    + 1
+                    + Limit::ResultLog.bytes()
+                    + Limit::ResultBundle.bytes()
+            }
         }
     }
 }

@@ -7,10 +7,13 @@
 //! - **Who may run it** ([`eligible`]): a node that advertises agent
 //!   support (`versions["spawn-hc"]`, which only `spawn-node@94e5bc16` and
 //!   later write, so an older node that would refuse `kind: "agent"` is
-//!   never granted one), a free pool for the engine (`agent_<engine>`), and,
-//!   for an unattended run, the Linux namespace (`bwrap`) sandbox
+//!   never granted one) at agent runtime 2 (`versions["agent-runtime"]`,
+//!   AR-5C: it reads `inputs.workspace` and returns a bundle), a pool for
+//!   the engine (`agent_<engine>`), and, for an unattended run, the jail
 //!   ([`Isolation`]). A node without it, such as a Mac, runs only attended
-//!   sessions an operator watches (owner decision 5A).
+//!   sessions its own operator watches (owner decision 5A). The ledger's
+//!   `spawn_node_place` makes the same choice; `remote_agent.rs` holds the
+//!   two to one table.
 //! - **The grant** ([`agent_grant`]): an `agent` grant's exact fields,
 //!   validated as the Go node checks them, within 8 KiB, its own bytes
 //!   read back as a node reads them ([`read_grant`]).
@@ -28,8 +31,10 @@ use super::json::{self, OrderedMap};
 use super::spec::NodeSpec;
 use super::{Error, Limit, VERSION};
 
-/// The capacity pool the Go node zeroes when it has no namespace sandbox
-/// (a non-Linux host on its default launcher).
+/// The gates' capacity pool, which the Go node zeroes when it has no
+/// namespace sandbox (a non-Linux host on its default launcher). An agent
+/// job's isolation does not read it: an operator may stop gates and keep
+/// agents running.
 pub const SANDBOX_POOL: &str = "gate_sandbox";
 
 /// The label an operator gives a node whose sandbox is the namespace one
@@ -38,6 +43,19 @@ pub const SANDBOX_LABEL: &str = "sandbox:namespace";
 
 /// The `versions` key a node writes once its `spawn-hc` probe passed.
 pub const HERDR_VERSION: &str = "spawn-hc";
+
+/// The `versions` key naming the agent runtime a node runs; agent jobs go
+/// only to [`AGENT_RUNTIME_VERSION`].
+pub const AGENT_RUNTIME: &str = "agent-runtime";
+
+/// The agent runtime this side grants to (AR-5C: `inputs.workspace`, the
+/// jail, the returned bundle).
+pub const AGENT_RUNTIME_VERSION: &str = "2";
+
+/// The `versions` key a Linux node writes once its jail probe passed (a
+/// tmpfs write works, `/` is read-only, `node.key` is unreadable):
+/// `"bwrap <version>"`.
+pub const AGENT_JAIL: &str = "agent-jail";
 
 /// The `agent.observed` event kind that carries one model call's usage.
 pub const MODEL_USAGE: &str = "model_usage";
@@ -48,22 +66,26 @@ pub fn engine_pool(engine: &str) -> String {
     format!("agent_{engine}")
 }
 
-/// Who watches an agent session (owner decision 5A).
+/// Who watches an agent session (owner decision 5A): the job's
+/// `attended_on`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Attendance {
-    /// Nobody: the session runs on its own, so it needs the sandbox.
+pub enum Attendance<'a> {
+    /// Nobody: the session runs on its own, so it needs the jail.
     Unattended,
-    /// An operator watches and controls it (a Mac, or a node being tried).
-    Attended,
+    /// The operator of `node` watches and controls it (a Mac, or a node
+    /// being tried): it runs on that node only.
+    Attended {
+        /// The node's name (`spec.name`).
+        node: &'a str,
+    },
 }
 
 /// How a node isolates what it runs, read from its spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
-    /// The Linux namespace (`bwrap`) sandbox: the node's
-    /// [`SANDBOX_POOL`] has slots (the node's own probe) and its operator
-    /// labelled it [`SANDBOX_LABEL`] (it is not `direct-unsafe`, which
-    /// keeps the pool on any host).
+    /// The jail: a Linux namespace (`bwrap`) sandbox whose probe passed
+    /// ([`AGENT_JAIL`] in its versions), on a node its operator labelled
+    /// [`SANDBOX_LABEL`] (it is not `direct-unsafe`).
     Namespace,
     /// No sandbox this side can rely on.
     Unisolated,
@@ -72,17 +94,21 @@ pub enum Isolation {
 impl Isolation {
     /// What `spec` says.
     pub fn of(spec: &NodeSpec) -> Self {
-        let pool = spec
-            .capacities_total
-            .get(SANDBOX_POOL)
-            .copied()
-            .unwrap_or(0);
-        if pool > 0 && spec.labels.iter().any(|label| label == SANDBOX_LABEL) {
+        let jail = version(spec, AGENT_JAIL).is_some_and(|version| !version.is_empty());
+        if jail && spec.labels.iter().any(|label| label == SANDBOX_LABEL) {
             Self::Namespace
         } else {
             Self::Unisolated
         }
     }
+}
+
+/// The version `spec` reports for `key`, if any.
+fn version<'a>(spec: &'a NodeSpec, key: &str) -> Option<&'a str> {
+    spec.versions
+        .as_ref()
+        .and_then(|versions| versions.get(key))
+        .map(String::as_str)
 }
 
 /// Why a node may not run an agent job.
@@ -92,23 +118,33 @@ pub enum Ineligible {
     /// `spawn-node@94e5bc16` (and would refuse the kind) or its probe failed.
     #[error("the node runs no agent (no {HERDR_VERSION} in its versions)")]
     NoAgentSupport,
+    /// The node runs another agent runtime than [`AGENT_RUNTIME_VERSION`]
+    /// (an older node reads no `inputs.workspace` and returns no work).
+    #[error("the node runs no agent runtime {AGENT_RUNTIME_VERSION}")]
+    OldRuntime,
     /// The engine's pool is absent or empty on the node.
     #[error("the node has no free pool for engine {0}")]
     NoEngine(String),
     /// An unattended session on a node without the namespace sandbox.
-    #[error("an unattended agent needs the namespace sandbox; this node runs attended ones only")]
+    #[error("an unattended agent needs the jail; this node runs attended ones only")]
     Unisolated,
+    /// An attended session another node's operator watches.
+    #[error("the session is attended on {0}, not this node")]
+    AttendedElsewhere(String),
 }
 
-/// Whether the node `spec` describes may run `engine` with `attendance`.
-pub fn eligible(spec: &NodeSpec, engine: &str, attendance: Attendance) -> Result<(), Ineligible> {
-    let herdr = spec
-        .versions
-        .as_ref()
-        .and_then(|versions| versions.get(HERDR_VERSION))
-        .is_some_and(|version| !version.is_empty());
-    if !herdr {
+/// Whether the node `spec` describes may run `engine` with `attendance`
+/// (the ledger's `spawn_node_place` decides the same).
+pub fn eligible(
+    spec: &NodeSpec,
+    engine: &str,
+    attendance: Attendance<'_>,
+) -> Result<(), Ineligible> {
+    if version(spec, HERDR_VERSION).is_none_or(str::is_empty) {
         return Err(Ineligible::NoAgentSupport);
+    }
+    if version(spec, AGENT_RUNTIME) != Some(AGENT_RUNTIME_VERSION) {
+        return Err(Ineligible::OldRuntime);
     }
     let slots = spec
         .capacities_total
@@ -118,9 +154,13 @@ pub fn eligible(spec: &NodeSpec, engine: &str, attendance: Attendance) -> Result
     if slots == 0 {
         return Err(Ineligible::NoEngine(engine.to_string()));
     }
-    match (attendance, Isolation::of(spec)) {
-        (Attendance::Unattended, Isolation::Unisolated) => Err(Ineligible::Unisolated),
-        (Attendance::Unattended, Isolation::Namespace) | (Attendance::Attended, _) => Ok(()),
+    match attendance {
+        Attendance::Unattended => match Isolation::of(spec) {
+            Isolation::Namespace => Ok(()),
+            Isolation::Unisolated => Err(Ineligible::Unisolated),
+        },
+        Attendance::Attended { node } if node == spec.name => Ok(()),
+        Attendance::Attended { node } => Err(Ineligible::AttendedElsewhere(node.to_string())),
     }
 }
 
@@ -281,8 +321,7 @@ mod tests {
         AgentInputs {
             engine: "claude".into(),
             terminal: Some("t7".into()),
-            workspace_ref: None,
-            snapshot_digest: None,
+            workspace: None,
             working_dir: Some("spawn".into()),
             prompt_mode: Some(PromptMode::Oneshot),
             initial_prompt: Some("Fix the failing test".into()),
@@ -302,8 +341,22 @@ mod tests {
         .collect()
     }
 
-    /// A node as `spawn-node@94e5bc16` describes itself after its probes.
-    fn spec(name: &str, sandbox_slots: u64, labels: &[&str], herdr: bool) -> NodeSpec {
+    /// The versions of a node whose agent probes all passed: spawn-hc,
+    /// agent runtime 2 and the jail.
+    const PROBED: [(&str, &str); 3] = [
+        (HERDR_VERSION, "0.4.1"),
+        (AGENT_RUNTIME, AGENT_RUNTIME_VERSION),
+        (AGENT_JAIL, "bwrap 0.9.0"),
+    ];
+
+    /// A node as spawn-node describes itself after its probes, reporting
+    /// `versions` (none when empty).
+    fn spec(
+        name: &str,
+        sandbox_slots: u64,
+        labels: &[&str],
+        versions: &[(&str, &str)],
+    ) -> NodeSpec {
         NodeSpec {
             v: VERSION,
             name: name.into(),
@@ -319,7 +372,12 @@ mod tests {
                 .collect(),
             tmpfs_budget_mb: 262_144,
             holds: Holds::default(),
-            versions: herdr.then(|| [(HERDR_VERSION, "0.4.1".to_string())].into_iter().collect()),
+            versions: (!versions.is_empty()).then(|| {
+                versions
+                    .iter()
+                    .map(|(key, value)| (*key, (*value).to_string()))
+                    .collect()
+            }),
         }
     }
 
@@ -528,26 +586,39 @@ mod tests {
 
     #[test]
     fn unattended_agents_run_only_on_namespace_sandboxed_nodes() {
-        let n252 = spec("n252", 4, &[SANDBOX_LABEL], true);
+        let n252 = spec("n252", 4, &[SANDBOX_LABEL], &PROBED);
         assert_eq!(Isolation::of(&n252), Isolation::Namespace);
         assert_eq!(eligible(&n252, "claude", Attendance::Unattended), Ok(()));
-        assert_eq!(eligible(&n252, "claude", Attendance::Attended), Ok(()));
+        assert_eq!(
+            eligible(&n252, "claude", Attendance::Attended { node: "n252" }),
+            Ok(())
+        );
 
-        // Mac24 on its default launcher: the Go node zeroes gate_sandbox.
-        let mac24 = spec("mac24", 0, &[], true);
+        // Mac24: no jail (never advertised off Linux), no gates.
+        let mac24 = spec("mac24", 0, &[], &PROBED[..2]);
         assert_eq!(Isolation::of(&mac24), Isolation::Unisolated);
         assert_eq!(
             eligible(&mac24, "claude", Attendance::Unattended),
             Err(Ineligible::Unisolated)
         );
-        assert_eq!(eligible(&mac24, "claude", Attendance::Attended), Ok(()));
+        assert_eq!(
+            eligible(&mac24, "claude", Attendance::Attended { node: "mac24" }),
+            Ok(())
+        );
+        // An attended session runs on the node its operator watches only.
+        assert_eq!(
+            eligible(&n252, "claude", Attendance::Attended { node: "mac24" }),
+            Err(Ineligible::AttendedElsewhere("mac24".into()))
+        );
 
-        // A Mac on `direct-unsafe` keeps the pool, but nobody labels it
-        // namespace-sandboxed; a label without the pool is not believed either.
+        // A jail on a node nobody labels namespace-sandboxed
+        // (`direct-unsafe`), or the label without a jail that probed, is
+        // not believed.
         for unproven in [
-            spec("mac-direct", 4, &[], true),
-            spec("liar", 0, &[SANDBOX_LABEL], true),
+            spec("mac-direct", 4, &[], &PROBED),
+            spec("liar", 4, &[SANDBOX_LABEL], &PROBED[..2]),
         ] {
+            assert_eq!(Isolation::of(&unproven), Isolation::Unisolated);
             assert_eq!(
                 eligible(&unproven, "claude", Attendance::Unattended),
                 Err(Ineligible::Unisolated),
@@ -555,20 +626,50 @@ mod tests {
                 unproven.name
             );
         }
+        // An operator who stops gates keeps agents: the jail is not the
+        // gates' pool.
+        let gates_off = spec("n252-agents", 0, &[SANDBOX_LABEL], &PROBED);
+        assert_eq!(Isolation::of(&gates_off), Isolation::Namespace);
+        assert_eq!(
+            eligible(&gates_off, "claude", Attendance::Unattended),
+            Ok(())
+        );
     }
 
     #[test]
     fn an_older_or_unprobed_node_and_a_missing_engine_are_never_granted_agent() {
-        let older = spec("n252-old", 4, &[SANDBOX_LABEL], false);
-        for attendance in [Attendance::Unattended, Attendance::Attended] {
+        let attended = Attendance::Attended { node: "n252-old" };
+        let older = spec("n252-old", 4, &[SANDBOX_LABEL], &[]);
+        for attendance in [Attendance::Unattended, attended] {
             assert_eq!(
                 eligible(&older, "claude", attendance),
                 Err(Ineligible::NoAgentSupport)
             );
         }
-        let n252 = spec("n252", 4, &[SANDBOX_LABEL], true);
+        // Stage 1 (`spawn-node@94e5bc16`): spawn-hc, but no runtime 2, so
+        // it reads no workspace and returns no work.
+        let mut stage1 = spec("n252-old", 4, &[SANDBOX_LABEL], &PROBED);
+        stage1.versions = Some([(HERDR_VERSION, "0.4.1".to_string())].into_iter().collect());
+        for runtime in [None, Some("1"), Some("3"), Some("")] {
+            let mut node = stage1.clone();
+            if let Some(runtime) = runtime {
+                node.versions
+                    .as_mut()
+                    .unwrap()
+                    .0
+                    .push((AGENT_RUNTIME.to_string(), runtime.to_string()));
+            }
+            for attendance in [Attendance::Unattended, attended] {
+                assert_eq!(
+                    eligible(&node, "claude", attendance),
+                    Err(Ineligible::OldRuntime),
+                    "{runtime:?}"
+                );
+            }
+        }
+        let n252 = spec("n252", 4, &[SANDBOX_LABEL], &PROBED);
         assert_eq!(
-            eligible(&n252, "codex", Attendance::Attended),
+            eligible(&n252, "codex", Attendance::Attended { node: "n252" }),
             Err(Ineligible::NoEngine("codex".into()))
         );
         let mut zeroed = n252;
@@ -655,10 +756,9 @@ mod tests {
             .expect("a handoff");
         assert_eq!(handoff.engine.as_deref(), Some("claude"));
         assert_eq!(handoff.native_session_id.as_deref(), Some("nat-1"));
-        assert_eq!(
-            handoff.workspace_snapshot_digest.as_deref(),
-            Some("sha256:ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd")
-        );
+        // Stage 1's snapshot digest is read no more (decision D3): an
+        // agent's work comes back as `agent_return`'s bundle.
+        assert_eq!(handoff.latest_key.as_deref(), Some("k-2"));
         // A gate's line carries none; a malformed line is refused first.
         let gate = GO_DRAINED.replace(
             &GO_DRAINED[GO_DRAINED.find(",\"agent_handoff\"").unwrap()..GO_DRAINED.len() - 1],

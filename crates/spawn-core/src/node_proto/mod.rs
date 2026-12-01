@@ -41,6 +41,8 @@ pub enum Limit {
     ResultMeta,
     /// A result's log: 32 MiB.
     ResultLog,
+    /// An agent result's git bundle (its work since the base): 64 MiB.
+    ResultBundle,
     /// A result's `verdict_raw`: 64 KiB.
     Verdict,
 }
@@ -56,6 +58,7 @@ impl Limit {
             Self::GetBody => 0,
             Self::Grant => 8 * 1024,
             Self::ResultLog => 32 * 1024 * 1024,
+            Self::ResultBundle => 64 * 1024 * 1024,
         }
     }
 }
@@ -138,7 +141,7 @@ impl Error {
         match self {
             Self::Signature | Self::Key => Refusal::BadSignature,
             Self::TooLarge {
-                limit: Limit::ResultMeta | Limit::ResultLog,
+                limit: Limit::ResultMeta | Limit::ResultLog | Limit::ResultBundle,
                 ..
             } => Refusal::TooLarge,
             _ => Refusal::BadRequest,
