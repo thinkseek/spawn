@@ -676,6 +676,7 @@ impl Fleet {
     /// not reach the database never ends the loop.
     fn pass(&mut self) -> Result<(), String> {
         let now = now_ms();
+        let mut laps = Laps::start();
         let mut lines: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         // What the Bridge measured (each end's kill and its wait), logged.
@@ -706,6 +707,7 @@ impl Fleet {
             },
             None => None,
         };
+        laps.lap("open+watermark");
         // A time the records named runs its step now, never behind the pass
         // interval; a change of the log may wait for that interval, so a
         // burst of appends inside one interval is one pass's work.
@@ -719,9 +721,10 @@ impl Fleet {
                 (&mut warnings, &mut notes),
                 &mut errors,
             );
+            laps.lap("bridge.work");
             if due {
                 self.steps_at = Some(std::time::Instant::now());
-                self.steps(&open, watermark, now, &mut lines, &mut errors);
+                self.steps(&open, watermark, now, (&mut lines, &mut errors), &mut laps);
             }
         }
         // The screens and transcripts the Bridge reads are not announced by
@@ -738,6 +741,7 @@ impl Fleet {
                     Fleet::fail(&mut errors, "bridge", &error.to_string());
                 }
             }
+            laps.lap("bridge.poll");
         }
         // The resolver, each pass, after the Bridge has read the screens: a
         // dialog the table answers gets its keys as commands of
@@ -754,7 +758,12 @@ impl Fleet {
                 Ok(more) => lines.extend(more),
                 Err(error) => lines.push(format!("resolve: {error}")),
             }
+            laps.lap("resolve");
         }
+        // A pass that held up the Bridge's claims and deliveries says where
+        // its time went (over a remote database, each statement is a round
+        // trip).
+        lines.extend(laps.slow(SLOW_PASS));
         for warning in &warnings {
             eprintln!("spawn loop warning: {warning}");
         }
@@ -840,8 +849,8 @@ impl Fleet {
         open: &std::sync::Arc<PostgresStore>,
         watermark: i64,
         now: i64,
-        lines: &mut Vec<String>,
-        errors: &mut Vec<String>,
+        (lines, errors): (&mut Vec<String>, &mut Vec<String>),
+        laps: &mut Laps,
     ) {
         if self.schedule.observer.runs(watermark, now) && self.sessions == Sessions::Open {
             let observer = &mut self.runtime.observer;
@@ -855,6 +864,7 @@ impl Fleet {
                     Fleet::fail(errors, "observer", &error.to_string());
                 }
             }
+            laps.lap("observer");
         }
         // The disk watch never fails a pass: a fleet must not stop because it
         // cannot record a warning. It reads free space on its own clock
@@ -864,12 +874,14 @@ impl Fleet {
                 .check(open)
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
+        laps.lap("disk");
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
         // takes the one way back that cause has. The dispatcher's
         // one-resume rule and the liveness rule's revival give way to what
         // it has recorded (docs/fleet-architecture.md §3.1).
         self.recovery_step(open, watermark, now, lines, errors);
+        laps.lap("recovery");
         if self.dispatching && self.schedule.dispatch.runs(watermark, now) {
             match dispatch::step(
                 open,
@@ -886,6 +898,7 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "dispatch", &error),
             }
+            laps.lap("dispatch");
         }
         // Under the disk floor no resident is revived (a new execution); the
         // supervisor still is, to act on the warning.
@@ -897,6 +910,7 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "residents", &error),
             }
+            laps.lap("residents");
         }
         if self.supervised && self.schedule.alive.runs(watermark, now) {
             match supervise::keep_alive(open) {
@@ -906,6 +920,7 @@ impl Fleet {
                 }
                 Err(error) => Fleet::fail(errors, "supervise", &error),
             }
+            laps.lap("supervise");
         }
     }
 
@@ -1034,6 +1049,59 @@ impl Fleet {
             }
         }
     }
+}
+
+/// A pass at least this long says where its time went ([`Laps::slow`]).
+const SLOW_PASS: Duration = Duration::from_secs(5);
+
+/// Where one pass's time went: each phase that ran, and how long it took.
+struct Laps {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    laps: Vec<(&'static str, Duration)>,
+}
+
+impl Laps {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+            laps: Vec::new(),
+        }
+    }
+
+    /// The phase `name` ended now: it took the time since the last one.
+    fn lap(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.laps
+            .push((name, now.saturating_duration_since(self.last)));
+        self.last = now;
+    }
+
+    /// The pass's line for the log when it took `at_least` or longer: its
+    /// total and each phase's share, slowest first.
+    fn slow(&self, at_least: Duration) -> Option<String> {
+        said(self.started.elapsed(), &self.laps, at_least)
+    }
+}
+
+/// [`Laps::slow`]'s line for a pass of `total` made of `laps`.
+fn said(total: Duration, laps: &[(&str, Duration)], at_least: Duration) -> Option<String> {
+    if total < at_least {
+        return None;
+    }
+    let mut slowest: Vec<&(&str, Duration)> = laps.iter().collect();
+    slowest.sort_by(|left, right| right.1.cmp(&left.1));
+    let phases: Vec<String> = slowest
+        .iter()
+        .map(|(name, took)| format!("{name} {} ms", took.as_millis()))
+        .collect();
+    Some(format!(
+        "loop: slow pass {} ms: {}",
+        total.as_millis(),
+        phases.join(", ")
+    ))
 }
 
 /// The loop's housekeeping: the steps that only record what happened (the
@@ -1224,7 +1292,7 @@ mod tests {
 
     use super::{
         MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Schedule, Step, Waited, backoff, beside,
-        pause_unless_stopped, stop_on_signal, tick_bridge, wait_unless_stopped,
+        pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1313,6 +1381,25 @@ mod tests {
             step.ran(watermark, None);
         }
         schedule
+    }
+
+    /// A pass under the bound says nothing; one at or over it says its
+    /// total and every phase, slowest first.
+    #[test]
+    fn a_slow_pass_says_where_its_time_went() {
+        let laps = [
+            ("bridge.work", Duration::from_millis(1_200)),
+            ("dispatch", Duration::from_millis(58_000)),
+            ("observer", Duration::from_millis(300)),
+        ];
+        let bound = Duration::from_secs(5);
+        assert_eq!(said(Duration::from_millis(4_999), &laps, bound), None);
+        assert_eq!(
+            said(Duration::from_millis(60_000), &laps, bound).as_deref(),
+            Some(
+                "loop: slow pass 60000 ms: dispatch 58000 ms, bridge.work 1200 ms, observer 300 ms"
+            )
+        );
     }
 
     /// The housekeeping runs beside the passes: a pass of it that waits
