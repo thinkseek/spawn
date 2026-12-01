@@ -545,10 +545,7 @@ fn land_d6_main(
         "landing candidate",
         &format!("the landed candidate {candidate}"),
     )?;
-    if expected == candidate_snap.id {
-        return Ok(());
-    }
-    if d6_reaches(d6.ledger().as_ref(), &candidate_snap.id, &expected)? {
+    if main_holds(d6.ledger().as_ref(), &candidate_snap.id, &expected)? {
         return Ok(());
     }
     let task_base = task
@@ -593,6 +590,27 @@ fn land_d6_main(
         })
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Whether D6 `main` already holds `candidate`: it is main, or one of main's
+/// recorded ancestors. An accepted landing's candidate descends from main
+/// (its base, or a main behind it), and the walk back from the candidate
+/// finds main within the task's own commits: then main cannot hold it, and
+/// the walk back from main, which reads the whole history one ledger row at
+/// a time (2026-12-01: ~5,600 reads, about 17 minutes over the remote
+/// database, at every landing), is never made.
+fn main_holds(
+    ledger: &dyn spawn_host::RefLedger,
+    candidate: &spawn_cas::Digest,
+    main: &spawn_cas::Digest,
+) -> Result<bool, String> {
+    if candidate == main {
+        return Ok(true);
+    }
+    if d6_reaches(ledger, main, candidate)? {
+        return Ok(false);
+    }
+    d6_reaches(ledger, candidate, main)
 }
 
 /// Whether `target` is `tip` or one of its recorded ancestors (ledger rows
@@ -1179,7 +1197,12 @@ pub(super) fn landing_elsewhere(missions: &[Mission], mission: &Mission) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{change_trailers, foreign, with_change_trailers};
+    use super::{change_trailers, foreign, main_holds, with_change_trailers};
+    use spawn_cas::{Digest, GitOid};
+    use spawn_host::{
+        D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef, LedgerSnapshot, RefLedger,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::sources::test_git as git;
 
     /// Decision D1: a landing whose branch brings in a checkpoint ends with
@@ -1312,5 +1335,108 @@ mod tests {
             )))
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// [`InMemoryRefLedger`] counting the snapshot reads a walk makes.
+    struct CountingReads {
+        inner: InMemoryRefLedger,
+        reads: AtomicUsize,
+    }
+
+    impl RefLedger for CountingReads {
+        fn record_snapshot(
+            &self,
+            id: &Digest,
+            git_oid: &GitOid,
+            tree: &Digest,
+            parents: &[Digest],
+            project: &str,
+            created_at_ms: i64,
+        ) -> Result<Digest, D6StoreError> {
+            self.inner
+                .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+        }
+
+        fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_snapshot(id)
+        }
+
+        fn get_snapshot_by_oid(
+            &self,
+            git_oid: &GitOid,
+        ) -> Result<Option<LedgerSnapshot>, D6StoreError> {
+            self.inner.get_snapshot_by_oid(git_oid)
+        }
+
+        fn cas_ref(
+            &self,
+            project: &str,
+            name: &str,
+            kind: D6RefKind,
+            expected: Option<&Digest>,
+            new_snapshot: &Digest,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .cas_ref(project, name, kind, expected, new_snapshot, reason)
+        }
+
+        fn land_main_ref(
+            &self,
+            project: &str,
+            name: &str,
+            expected_base: Option<&Digest>,
+            new_snapshot: &Digest,
+            task_id: Option<i64>,
+            reason: &str,
+        ) -> Result<u64, D6StoreError> {
+            self.inner
+                .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+        }
+
+        fn list_refs(&self, project: Option<&str>) -> Result<Vec<LedgerRef>, D6StoreError> {
+            self.inner.list_refs(project)
+        }
+    }
+
+    fn snap(n: u64) -> Digest {
+        Digest::parse(&format!("sha256:{n:064x}")).expect("digest")
+    }
+
+    /// A landing asks whether D6 main already holds its candidate. A
+    /// candidate a few commits ahead of main is answered by walking back
+    /// from the candidate, never by reading main's whole history row by row
+    /// (2026-12-01: ~5,600 reads over the remote database at every landing);
+    /// a candidate main holds, main itself and a candidate off a side branch
+    /// keep their answers.
+    #[test]
+    fn a_candidate_ahead_of_main_is_answered_without_reading_mains_history() {
+        let ledger = CountingReads {
+            inner: InMemoryRefLedger::new(),
+            reads: AtomicUsize::new(0),
+        };
+        let tree = snap(u64::MAX);
+        for n in 1..=2_000_u64 {
+            let parents = if n == 1 { Vec::new() } else { vec![snap(n - 1)] };
+            let oid = GitOid::parse_hex(&format!("{n:040x}")).expect("oid");
+            ledger
+                .record_snapshot(&snap(n), &oid, &tree, &parents, "p", 0)
+                .expect("record");
+        }
+        let side_oid = GitOid::parse_hex(&format!("{:040x}", 9_999_u64)).expect("oid");
+        ledger
+            .record_snapshot(&snap(9_999), &side_oid, &tree, &[snap(100)], "p", 0)
+            .expect("record side");
+        let main = snap(1_990);
+
+        ledger.reads.store(0, Ordering::Relaxed);
+        assert!(!main_holds(&ledger, &snap(1_995), &main).expect("ahead"));
+        let reads = ledger.reads.load(Ordering::Relaxed);
+        assert!(reads <= 10, "a candidate 5 commits ahead read {reads} rows");
+
+        assert!(main_holds(&ledger, &snap(1_000), &main).expect("held"));
+        assert!(main_holds(&ledger, &main, &main).expect("main itself"));
+        assert!(!main_holds(&ledger, &snap(9_999), &main).expect("side branch"));
     }
 }
