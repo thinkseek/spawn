@@ -788,29 +788,30 @@ impl PostgresStore {
     /// the server shares: one migration at a time per server. Invalid
     /// URL/passfile config or fatal SQL errors fail closed at once;
     /// transient maintenance-DB unavailability retries boundedly, and a
-    /// maintenance database out of reach falls back to the lock in the
-    /// target database itself ([`DatabaseMigrationLock`]).
+    /// maintenance database out of reach goes on without the server's lock.
     ///
-    /// The lock is held over the schema's transaction and the indexes built
-    /// concurrently after it (nodes.rs): no other migration alters
-    /// `spawn_events` while one is built. Every wait for it is tried between
-    /// statements ([`try_lock_until`]), never in one: a waiting statement
-    /// holds a snapshot, which a concurrent index build waits for.
+    /// Every migration, with the server's lock or without it, then takes
+    /// the target database's own ([`DatabaseMigrationLock`]): a migration
+    /// that fell back and one that did not still go one at a time in a
+    /// database. Both are held over the schema's transaction and the
+    /// indexes built concurrently after it (nodes.rs): no other migration
+    /// alters `spawn_events` while one is built. Lock order: the server's,
+    /// the database's, then the schema's and the index builds'. Every wait
+    /// is tried between statements ([`try_lock_until`]), never in one: a
+    /// waiting statement holds a snapshot, which a concurrent index build
+    /// waits for.
     pub(crate) fn migrate_in(&self, maintenance_db: &str) -> Result<(), StoreError> {
         let server = server_migration_lock_in(
             self.url.expose_secret(),
             maintenance_db,
             self.options.passfile.as_deref(),
         )?;
-        let fallback = match &server {
-            ServerMigrationLock::Held(_) => None,
-            ServerMigrationLock::Fallback(_) => Some(DatabaseMigrationLock::take(self)?),
-        };
+        let database = DatabaseMigrationLock::take(self)?;
         let migrated = self
             .migrate_schema()
             .and_then(|()| self.node_index())
             .and_then(|()| self.remote_execution_index());
-        let released = fallback.map_or(Ok(()), DatabaseMigrationLock::release);
+        let released = database.release();
         drop(server);
         migrated.and(released)
     }
@@ -875,7 +876,13 @@ impl PostgresStore {
 /// schema's own `(1399957400, <schema>)` included.
 const MIGRATION_LOCK_KEY: i64 = 1_399_957_400;
 
-/// How long a migration tries for the migration lock before it gives up:
+/// Key of the target database's own migration lock
+/// ([`DatabaseMigrationLock`]), apart from [`MIGRATION_LOCK_KEY`]: a
+/// database that is also the maintenance one holds both without waiting
+/// on itself.
+const DATABASE_MIGRATION_LOCK_KEY: i64 = 1_399_957_406;
+
+/// How long a migration tries for a migration lock before it gives up:
 /// every migration of the server queues on it (a test suite's hundreds).
 const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_mins(10);
 
@@ -908,10 +915,11 @@ pub(crate) fn try_lock_until<E>(
     }
 }
 
-/// The migration lock taken in the target database itself, on the store's
-/// own session, when the server's maintenance database is out of reach:
-/// two stores' migrations of one database still go one at a time. The
-/// store's connection is locked for each statement only, never across the
+/// The target database's own migration lock
+/// ([`DATABASE_MIGRATION_LOCK_KEY`]), on the store's own session, taken by
+/// every migration after the server's (when it had it): migrations of one
+/// database go one at a time, those whose maintenance database was out of
+/// reach included. The store's connection is locked for each statement only, never across the
 /// migration. Released when dropped (a panic's unwinding included);
 /// [`Self::release`] answers whether the release worked.
 struct DatabaseMigrationLock<'a> {
@@ -924,7 +932,10 @@ impl<'a> DatabaseMigrationLock<'a> {
         let had = try_lock_until(MIGRATION_LOCK_WAIT, || {
             store
                 .lock()
-                .query_one("select pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+                .query_one(
+                    "select pg_try_advisory_lock($1)",
+                    &[&DATABASE_MIGRATION_LOCK_KEY],
+                )
                 .map(|row| row.get::<_, bool>(0))
         })
         .map_err(|error| backend(&error))?;
@@ -946,7 +957,10 @@ impl<'a> DatabaseMigrationLock<'a> {
         let released: bool = self
             .store
             .lock()
-            .query_one("select pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+            .query_one(
+                "select pg_advisory_unlock($1)",
+                &[&DATABASE_MIGRATION_LOCK_KEY],
+            )
             .map_err(|error| backend(&error))?
             .get(0);
         if released {
