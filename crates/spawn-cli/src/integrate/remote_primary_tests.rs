@@ -3276,5 +3276,113 @@ fn a_judging_stopped_while_it_publishes_queues_nothing() {
         !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
         "nothing staged is kept"
     );
+    let staged: Vec<_> = std::fs::read_dir(world.dir.0.join("work-bridge/.artifacts/.tmp"))
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    assert!(staged.is_empty(), "no staged file left: {staged:?}");
     world.no_task_record();
+}
+
+/// A loopback bridge that answers a `HEAD` `404`, then takes a `PUT`'s
+/// head, says `100 Continue`, reads `taken` bytes of its body and reads no
+/// more (the upload stalls, as on a choked tunnel); how many body bytes it
+/// saw in all, once the client let go.
+fn stalling_bridge(taken: usize) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = std::thread::spawn(move || {
+        let head_of = |stream: &mut std::net::TcpStream| {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+        };
+        let (mut miss, _) = listener.accept().unwrap();
+        head_of(&mut miss);
+        let _ = miss.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        drop(miss);
+        let (mut put, _) = listener.accept().unwrap();
+        put.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        head_of(&mut put);
+        let _ = put.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let mut body = vec![0_u8; taken];
+        let _ = put.read_exact(&mut body);
+        // Then nothing is read for a while (the client's stop comes
+        // meanwhile); what it had sent by then is counted.
+        std::thread::sleep(Duration::from_secs(2));
+        let mut rest = Vec::new();
+        put.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let _ = put.read_to_end(&mut rest);
+        taken + rest.len()
+    });
+    (url, serving)
+}
+
+/// A stop while an upload's body is going out ends it at once, with the
+/// body unfinished: the bridge never gets the whole artifact.
+#[test]
+fn a_stop_mid_body_ends_the_upload_at_once() {
+    let dir = Scratch::new("admin-stop-mid-body");
+    let size: u64 = 64 * 1024 * 1024;
+    let staged = dir.0.join("staged");
+    std::fs::File::create(&staged)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let published = remote::Published {
+        digest: spawn_cas::Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap(),
+        size,
+    };
+    let (url, serving) = stalling_bridge(64 * 1024);
+    let bridge = remote::AdminBridge::new(&url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(500);
+    let failed = bridge.publish(&staged, &published, &stop);
+    let took = started.elapsed();
+    assert!(failed.is_err(), "stopped");
+    assert!(
+        took < Duration::from_millis(1500),
+        "within a slice of the stop: {took:?}"
+    );
+    let seen = u64::try_from(serving.join().unwrap()).unwrap();
+    assert!(seen < size, "the body was never finished: {seen} of {size}");
+}
+
+/// A stop while a cached artifact's `HEAD` waits on a bridge that does not
+/// answer ends it at once with an error, never a miss: nothing is rebuilt
+/// or uploaded for a judging that was stopped.
+#[test]
+fn a_stop_during_a_cache_head_rebuilds_nothing() {
+    let dir = Scratch::new("admin-stop-cache-head");
+    // Answers nothing, holding the connection until the client lets go.
+    let script = Scripted::lingering(vec![String::new()], Duration::from_secs(20));
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging.clone(), bridge);
+    // A cache entry for the base's baseline bundle.
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::create_dir_all(staging.join(".cache")).unwrap();
+    std::fs::write(
+        staging.join(".cache").join(format!("baseline-{base}")),
+        format!("sha256:{} 5\n", "b".repeat(64)),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(300);
+    // The repository is never reached: no bundle is made.
+    let refused = artifacts.baseline_bundle(&dir.0.join("no-repo"), base, &stop);
+    let took = started.elapsed();
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        took < Duration::from_millis(1500),
+        "within a slice of the stop: {took:?}"
+    );
+    assert_eq!(script.finish().len(), 1, "the HEAD alone");
+    let staged: Vec<_> = std::fs::read_dir(staging.join(".tmp"))
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    assert!(staged.is_empty(), "nothing built: {staged:?}");
 }
