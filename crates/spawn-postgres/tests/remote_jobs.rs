@@ -3304,3 +3304,146 @@ fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
         "{used}"
     );
 }
+
+/// Admission reads a job's terminal, artifact sizes and tier charges as
+/// the gateway deserializes them: the terminal the very string of the job
+/// id (never the number an all-digit id reads as), a size below 2^53, a
+/// tier charge a positive integer below 2^53 (never zero, fractional,
+/// negative or past 2^53, before placement casts it).
+#[test]
+fn an_agent_jobs_terminal_sizes_and_tier_charges_are_exact() {
+    let (store, schema) = store("rj_agent_exact_numbers");
+    let mut digits = agent_job("12345678", None);
+    digits.spec["inputs"]["terminal"] = json!(12_345_678);
+    assert!(
+        store.remote_job_enqueue(&digits).is_err(),
+        "a numeric terminal"
+    );
+    digits.spec["inputs"]["terminal"] = json!("12345678");
+    store
+        .remote_job_enqueue(&digits)
+        .expect("the same id as a string");
+
+    let sized = |id: &str, size: u64| {
+        let mut job = agent_job(id, None);
+        job.spec["artifact_urls"] = json!([{"role": "delta_bundle",
+            "digest": format!("sha256:{}", "a".repeat(64)), "size": size,
+            "url": "https://example.com/x"}]);
+        job
+    };
+    assert!(
+        store
+            .remote_job_enqueue(&sized("agent-exact-size-01", 9_007_199_254_740_992))
+            .is_err(),
+        "a size of 2^53"
+    );
+    store
+        .remote_job_enqueue(&sized("agent-exact-size-02", 9_007_199_254_740_991))
+        .expect("2^53 - 1");
+    let mut wide = agent_job("agent-exact-tier-01", None);
+    wide.cost.insert("tmpfs_mb".into(), 9_007_199_254_740_992);
+    assert!(store.remote_job_enqueue(&wide).is_err(), "an L0 of 2^53");
+
+    // What the typed spec cannot carry, through the check itself.
+    let mut client = admin(&schema);
+    let base = serde_json::to_value(agent_job("agent-exact-tier-02", None)).expect("json");
+    let mut problem = |cost: Value| -> Option<String> {
+        let mut job = base.clone();
+        job["cost"] = cost;
+        client
+            .query_one("select spawn_remote_agent_job_problem($1)", &[&job])
+            .expect("checked")
+            .get(0)
+    };
+    for tmpfs in [
+        json!(1.5),
+        json!(0),
+        json!(-1),
+        json!("32768"),
+        json!(1e300),
+    ] {
+        assert_eq!(
+            problem(json!({"agent_claude": 1, "tmpfs_mb": tmpfs})).as_deref(),
+            Some("tier"),
+            "tmpfs_mb {tmpfs}"
+        );
+    }
+    assert_eq!(
+        problem(json!({"agent_claude": 1, "scratch_mb": 2.5})).as_deref(),
+        Some("tier")
+    );
+    assert_eq!(
+        problem(json!({"agent_claude": 1, "tmpfs_mb": 32_768})),
+        None,
+        "not vacuous"
+    );
+}
+
+/// A fault judged `keep` closes the completion like any judging: the epoch
+/// moves, so an agent job kept is not listed for collection again, and
+/// neither a second fault nor a valid judging at the old epoch applies.
+#[test]
+fn a_kept_agent_fault_is_never_collected_or_judged_again() {
+    let (store, _schema) = store("rj_agent_kept_fault");
+    let node = enroll_with(&store, "n252", 43, &agent_spec("n252"));
+    let id = "agent-kept-000001";
+    store
+        .remote_job_enqueue(&agent_job(id, None))
+        .expect("enqueue");
+    let answer = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&answer), [(id.to_string(), 1)]);
+    let mut returned = result(0, 'a');
+    returned["lease_epoch"] = json!(1);
+    returned["agent_return"] = json!({"base": "c".repeat(40), "head": "d".repeat(40),
+                                      "bundle_bytes": 81, "bundle_sha256": "b".repeat(64),
+                                      "report": "done"});
+    let done = store
+        .node_gw_result(&node, id, 1, &returned, |done| *done)
+        .expect("a result");
+    assert!(done.answer);
+    assert_eq!(
+        store
+            .remote_agent_jobs_completed()
+            .expect("list")
+            .iter()
+            .map(|job| (job.job_id.as_str(), job.lease_epoch))
+            .collect::<Vec<_>>(),
+        [(id, 1)]
+    );
+    let kept = store
+        .remote_job_fault(id, 1, "unreadable_result", false, FaultNext::Keep)
+        .expect("a fault");
+    assert!(
+        matches!(
+            kept,
+            FaultOutcome::Applied {
+                next: FaultNext::Keep,
+                ..
+            }
+        ),
+        "{kept:?}"
+    );
+    let row = state(&store, id);
+    assert_eq!(
+        (row.state(), row.lease_epoch),
+        (RemoteJobState::Completed, 2)
+    );
+    assert_eq!(
+        store.remote_agent_jobs_completed().expect("list"),
+        [],
+        "judged: never collected again"
+    );
+    assert_eq!(
+        store
+            .remote_job_fault(id, 1, "unreadable_result", false, FaultNext::Keep)
+            .expect("a second fault"),
+        FaultOutcome::NotApplied
+    );
+    assert!(!store.remote_job_valid(id, 1).expect("a stale valid"));
+}

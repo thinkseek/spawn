@@ -32,6 +32,9 @@ pub const BUNDLE_PART: &str = "bundle.part";
 /// The metadata line, as received.
 pub const META: &str = "meta.json";
 const META_PART: &str = "meta.json.part";
+/// The files an upload writes before it renames them: its own while it
+/// runs, and no other `.part` ever is.
+const UPLOAD_PARTS: [&str; 3] = [LOG_PART, BUNDLE_PART, META_PART];
 
 /// The most the results spool holds (§1.5): past it a result is answered
 /// `503 busy` and the node sends it again later.
@@ -197,16 +200,17 @@ pub fn remove(dir: &Path) {
 }
 
 /// The bytes under `root` now (none when it does not exist yet): every
-/// file of every `<job>.<epoch>/`, but the `.part` files of the results
-/// in `uploading`, which their [`Reservation`]s count instead. A `.part`
-/// no upload owns (a failed rename, say) counts as what it is: disk.
+/// file of every `<job>.<epoch>/`, but the [`UPLOAD_PARTS`] of the results
+/// in `uploading`, which their [`Reservation`]s count instead. Any other
+/// file, a `.part` of any other name included, counts as what it is: disk.
 fn disk_bytes(root: &Path, uploading: &HashSet<PathBuf>) -> io::Result<u64> {
     let mut total = 0_u64;
     for dir in result_dirs(root)? {
-        let parts_counted = !uploading.contains(&dir);
+        let reserved = uploading.contains(&dir);
         for file in files(&dir)? {
             let metadata = file.metadata()?;
-            if metadata.is_file() && (parts_counted || !is_part(&file.file_name())) {
+            let owned = reserved && UPLOAD_PARTS.iter().any(|name| file.file_name() == *name);
+            if metadata.is_file() && !owned {
                 total = total.saturating_add(metadata.len());
             }
         }
@@ -235,17 +239,17 @@ fn files(dir: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
     }
 }
 
-/// Whether `name` is a file being written (`log.part`, `bundle.part`,
-/// `meta.json.part`).
-fn is_part(name: &std::ffi::OsStr) -> bool {
-    name.to_string_lossy().ends_with(".part")
-}
-
-/// Removes the `.part` files of the result in `dir`.
-fn remove_parts(dir: &Path) {
-    for name in [LOG_PART, BUNDLE_PART, META_PART] {
-        let _ = std::fs::remove_file(dir.join(name));
+/// Removes the [`UPLOAD_PARTS`] of the result in `dir`; one already gone
+/// is fine, any other failure is the caller's.
+fn remove_parts(dir: &Path) -> io::Result<()> {
+    for name in UPLOAD_PARTS {
+        if let Err(error) = std::fs::remove_file(dir.join(name))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
     }
+    Ok(())
 }
 
 /// The results spool under its cap: the bytes the uploads running now
@@ -276,13 +280,20 @@ pub struct Reservation<'a> {
 
 impl Spool {
     /// The spool of the results under `root`, at most `cap` bytes. No
-    /// upload runs yet, so every `.part` file under `root` is a leftover of
-    /// an earlier process (a crash, a failed rename): removed.
+    /// upload runs yet, so every [`UPLOAD_PARTS`] file under `root` is a
+    /// leftover of an earlier process (a crash, a failed rename): removed.
+    /// One that cannot be is logged and stays counted as disk, as does any
+    /// other file.
     pub fn open(root: &Path, cap: u64) -> Self {
         match result_dirs(root) {
             Ok(dirs) => {
                 for dir in &dirs {
-                    remove_parts(dir);
+                    if let Err(error) = remove_parts(dir) {
+                        eprintln!(
+                            "spawn-node-gateway: results spool sweep {}: {error}",
+                            dir.display()
+                        );
+                    }
                 }
             }
             Err(error) => eprintln!("spawn-node-gateway: results spool sweep: {error}"),
@@ -308,12 +319,16 @@ impl Spool {
     /// `meta.json` written) needs no new room: [`store`] answers its retry
     /// without writing. Anything else in `dir` (a log an upload left
     /// without its `meta.json`) is no credit: [`store`] writes the whole
-    /// result anew.
+    /// result anew. The [`UPLOAD_PARTS`] an earlier upload left in `dir`
+    /// are removed first, since the reservation counts them from now on;
+    /// one that cannot be removed fails the reservation (an error), never
+    /// hides its bytes.
     pub fn reserve(&self, dir: &Path, bytes: u64) -> io::Result<Option<Reservation<'_>>> {
         let mut held = self.lock();
         if held.uploading.contains(dir) {
             return Ok(None);
         }
+        remove_parts(dir)?;
         let disk = disk_bytes(&self.root, &held.uploading)?;
         let need = if dir.join(META).is_file() { 0 } else { bytes };
         if disk.saturating_add(held.reserved).saturating_add(need) > self.cap {
@@ -338,7 +353,13 @@ impl Spool {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         let mut held = self.spool.lock();
-        remove_parts(&self.dir);
+        // A part left behind is no longer this upload's: counted as disk.
+        if let Err(error) = remove_parts(&self.dir) {
+            eprintln!(
+                "spawn-node-gateway: results upload {}: {error}",
+                self.dir.display()
+            );
+        }
         held.reserved = held.reserved.saturating_sub(self.bytes);
         held.uploading.remove(&self.dir);
     }
@@ -642,6 +663,66 @@ mod tests {
         drop(upload);
         assert!(!fresh.join(LOG_PART).exists(), "removed with its upload");
         assert_eq!(spool.used().unwrap(), 65);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A reservation hides only its own [`UPLOAD_PARTS`]: any other file
+    /// of its directory, a stray `.part` included, counts against the cap
+    /// while the upload runs.
+    #[test]
+    fn a_stray_part_counts_while_its_directory_is_reserved() {
+        let root = scratch("spool-stray");
+        let spool = Spool::open(&root, 100);
+        let a = result_dir(&root, "agent-a", 1);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("orphan.part"), [0_u8; 30]).unwrap();
+        let upload = spool.reserve(&a, 50).unwrap().expect("30 + 50 fit");
+        assert_eq!(
+            spool.used().unwrap(),
+            80,
+            "the stray part and the reservation"
+        );
+        std::fs::write(a.join(LOG_PART), [0_u8; 20]).unwrap();
+        assert_eq!(
+            spool.used().unwrap(),
+            80,
+            "its own part is the reservation's"
+        );
+        let b = result_dir(&root, "agent-b", 1);
+        assert!(spool.reserve(&b, 21).unwrap().is_none(), "80 + 21 > 100");
+        drop(upload);
+        assert!(a.join("orphan.part").exists(), "not an upload's to remove");
+        assert_eq!(spool.used().unwrap(), 30);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A reservation removes the [`UPLOAD_PARTS`] an earlier upload of its
+    /// directory left; one it cannot remove fails it, so no bytes are
+    /// hidden and the directory is not taken.
+    #[test]
+    fn a_reservation_removes_stale_parts_or_fails_closed() {
+        let root = scratch("spool-stale");
+        let spool = Spool::open(&root, 100);
+        let a = result_dir(&root, "agent-a", 1);
+        std::fs::create_dir_all(&a).unwrap();
+        for name in UPLOAD_PARTS {
+            std::fs::write(a.join(name), [0_u8; 10]).unwrap();
+        }
+        let upload = spool.reserve(&a, 40).unwrap().expect("room");
+        for name in UPLOAD_PARTS {
+            assert!(!a.join(name).exists(), "{name} removed");
+        }
+        assert_eq!(spool.used().unwrap(), 40);
+        drop(upload);
+
+        // A `log.part` that is a directory cannot be unlinked.
+        std::fs::create_dir_all(a.join(LOG_PART).join("x")).unwrap();
+        assert!(spool.reserve(&a, 40).is_err(), "fails closed");
+        assert_eq!(spool.used().unwrap(), 0, "nothing reserved");
+        std::fs::remove_dir_all(a.join(LOG_PART)).unwrap();
+        let again = spool.reserve(&a, 40).unwrap();
+        assert!(again.is_some(), "the directory was never taken");
+        drop(again);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
