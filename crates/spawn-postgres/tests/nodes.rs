@@ -526,6 +526,14 @@ const INDEX_LOCK: i32 = 1_399_957_405;
 /// the maintenance database (a one-key lock).
 const MIGRATION_LOCK: i64 = 1_399_957_400;
 
+/// The target database's own migration lock (`spawn_postgres`'s
+/// `DATABASE_MIGRATION_LOCK_KEY`), taken by every migration.
+const DATABASE_MIGRATION_LOCK: i64 = 1_399_957_406;
+
+/// A maintenance database no server has: a migration naming it goes on
+/// without the server's lock.
+const NO_MAINTENANCE_DB: &str = "spawn_no_such_maintenance_db";
+
 /// The remote execution index as the store builds it.
 const REMOTE_EXECUTION_DDL: &str = "create index concurrently spawn_events_remote_execution
      on spawn_events (execution_id, id)
@@ -574,6 +582,12 @@ impl HeldLock {
     /// The migration lock, in the database of `schema`.
     fn migration(schema: &str) -> Self {
         Self::take(schema, format!("{MIGRATION_LOCK}::bigint"))
+    }
+
+    /// The target database's own migration lock, in the database of
+    /// `schema`.
+    fn database_migration(schema: &str) -> Self {
+        Self::take(schema, format!("{DATABASE_MIGRATION_LOCK}::bigint"))
     }
 
     /// Drop the remote execution index and build it again concurrently,
@@ -798,6 +812,72 @@ fn concurrent_migrations_targeting_the_maintenance_db_do_not_deadlock() {
         drop(lock);
         let migrated = migration.join().expect("no panic");
         assert!(seen, "the migration tries for the migration lock");
+        built.expect("built by the lock's holder while the migration waits");
+        assert!(
+            !touching,
+            "the waiting migration takes no lock on the events"
+        );
+        assert!(waited, "the migration waits while the lock is held");
+        migrated.expect("migrated once let through");
+        holders
+    });
+    let holders = holders.expect("the holder's index");
+    assert!(holders.1, "valid");
+    assert_eq!(
+        execution_index(&mut client, &schema),
+        Some(holders),
+        "the holder's index kept"
+    );
+    drop(second);
+    drop(first);
+}
+
+/// A migration without the server's lock (its maintenance database out of
+/// reach) and one with it still go one at a time in their database: two at
+/// once both finish, one building the index; and the one without it waits
+/// for the database's own migration lock between statements, holding no
+/// snapshot and taking no lock on the events (the schema's `alter table`
+/// is not reached), while the lock's holder builds the index concurrently;
+/// let through, it keeps the holder's index.
+#[test]
+fn a_fallback_migration_waits_for_a_normal_migrations_index_build() {
+    use spawn_postgres::testing::migrate_with_maintenance_db;
+    let (first, schema) = store("nodes_migrate_fallback");
+    let mut client = admin(&schema);
+    let name = session_name();
+    let second = named_store(&schema, &name);
+
+    client
+        .batch_execute("drop index spawn_events_remote_execution")
+        .expect("dropped");
+    std::thread::scope(|scope| {
+        let normal = scope.spawn(|| first.migrate());
+        let fallback = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        normal
+            .join()
+            .expect("no panic")
+            .expect("the normal one migrated");
+        fallback
+            .join()
+            .expect("no panic")
+            .expect("the fallback one migrated");
+    });
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "built by one of them"
+    );
+
+    let holders = std::thread::scope(|scope| {
+        let mut lock = HeldLock::database_migration(&schema);
+        let migration = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        let seen = seen_trying(&mut client, &name, "select pg_try_advisory_lock($1)");
+        let built = lock.rebuild();
+        let holders = execution_index(&mut client, &schema);
+        let touching = locks_events(&mut client, &schema, &name);
+        let waited = !migration.is_finished();
+        drop(lock);
+        let migrated = migration.join().expect("no panic");
+        assert!(seen, "the fallback migration tries for the database's lock");
         built.expect("built by the lock's holder while the migration waits");
         assert!(
             !touching,
