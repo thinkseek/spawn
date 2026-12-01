@@ -243,11 +243,19 @@ impl Config {
             pgpassfile.as_deref().map(OsStr::new),
             home.as_deref().map(OsStr::new),
         );
+        let admin = admin_config(&env)?;
+        // The admin bridge opens the artifacts' root without following a
+        // symlink: with it on, the path must name the directory itself. A
+        // gateway without it takes the path as ever.
+        let artifacts = PathBuf::from(required(ENV_ARTIFACTS)?);
+        if admin.is_some() {
+            plain_artifacts_dir(&artifacts)?;
+        }
         Ok(Self {
             database_url,
             key_file: required(ENV_KEY_FILE)?.into(),
             listen,
-            artifacts: artifacts_dir(required(ENV_ARTIFACTS)?)?,
+            artifacts,
             results: required(ENV_RESULTS)?.into(),
             cells,
             public_prefix: normalize_prefix(&public_prefix)?,
@@ -258,7 +266,7 @@ impl Config {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
             notify_socket: env(ENV_NOTIFY_SOCKET).filter(|value| !value.is_empty()),
-            admin: admin_config(&env)?,
+            admin,
         })
     }
 
@@ -392,19 +400,18 @@ fn is_cell_id(cell: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// [`ENV_ARTIFACTS`]'s directory as given, but never through a `.` or `..`
-/// component or a trailing `/` ([`crate::admin::plain_dir`]): its last
-/// component is opened without following a symlink, which such a path
-/// would defeat (`artifacts-link/.` walks the link). The error names the
-/// setting, never its value.
-fn artifacts_dir(value: String) -> Result<PathBuf, String> {
-    let path = PathBuf::from(value);
-    if crate::admin::plain_dir(&path) {
-        Ok(path)
+/// With the admin bridge on, [`ENV_ARTIFACTS`] must name its directory
+/// itself: no `.` or `..` component, no trailing `/`
+/// ([`crate::admin::plain_dir`]). Its last component is opened without
+/// following a symlink, which such a path would defeat (`artifacts-link/.`
+/// walks the link). The error names the setting, never its value.
+fn plain_artifacts_dir(path: &Path) -> Result<(), String> {
+    if crate::admin::plain_dir(path) {
+        Ok(())
     } else {
         Err(format!(
-            "{ENV_ARTIFACTS} must name its directory itself: no `.` or `..` component, no \
-             trailing /"
+            "{ENV_ARTIFACTS} must name its directory itself with the admin bridge on: no `.` \
+             or `..` component, no trailing /"
         ))
     }
 }
@@ -461,31 +468,44 @@ mod tests {
         (ENV_RESULTS, "/r"),
     ];
 
-    /// The artifacts' directory is named by itself: a `.` or `..`
-    /// component (`artifacts-link/.` would walk a symlink the gateway opens
-    /// without following) or a trailing `/` is refused.
+    /// With the admin bridge on, the artifacts' directory is named by
+    /// itself: a `.` or `..` component (`artifacts-link/.` would walk a
+    /// symlink the bridge opens without following) or a trailing `/` is
+    /// refused. A gateway without the bridge takes such a path as ever.
     #[test]
-    fn the_artifacts_directory_is_named_by_itself() {
-        for refused in [
+    fn with_the_admin_bridge_the_artifacts_directory_is_named_by_itself() {
+        let with = |artifacts: &'static str, admin: bool| {
+            let mut pairs = BASE.to_vec();
+            pairs.retain(|(name, _)| *name != ENV_ARTIFACTS);
+            pairs.push((ENV_ARTIFACTS, artifacts));
+            if admin {
+                pairs.push((ENV_ADMIN_LISTEN, "127.0.0.1:18097"));
+                pairs.push((ENV_ADMIN_TOKEN_FILE, "/t/admin.token"));
+            }
+            Config::from_env(env(&pairs), &[])
+        };
+        for path in [
             "/srv/artifacts-link/.",
             "/srv/artifacts-link/..",
             "/srv/./artifacts",
             "/srv/../artifacts",
             "/srv/artifacts/",
             "artifacts-link/.",
+            "./artifacts",
             ".",
-            "",
         ] {
-            let mut pairs = BASE.to_vec();
-            pairs.retain(|(name, _)| *name != ENV_ARTIFACTS);
-            pairs.push((ENV_ARTIFACTS, refused));
-            let error = Config::from_env(env(&pairs), &[])
+            let error = with(path, true)
                 .err()
-                .unwrap_or_else(|| panic!("{refused:?} taken"));
-            assert!(error.contains(ENV_ARTIFACTS), "{refused:?}: {error}");
+                .unwrap_or_else(|| panic!("{path:?} taken with the bridge on"));
+            assert!(error.contains(ENV_ARTIFACTS), "{path:?}: {error}");
+            let config = with(path, false)
+                .unwrap_or_else(|error| panic!("{path:?} refused without the bridge: {error}"));
+            assert_eq!(config.artifacts, PathBuf::from(path));
         }
-        let config = Config::from_env(env(&BASE), &[]).unwrap();
-        assert_eq!(config.artifacts, PathBuf::from("/a"));
+        assert!(with("", false).is_err() && with("", true).is_err());
+        let config = with("/srv/artifacts", true).unwrap();
+        assert_eq!(config.artifacts, PathBuf::from("/srv/artifacts"));
+        assert!(config.admin.is_some());
     }
 
     #[test]

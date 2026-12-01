@@ -857,6 +857,11 @@ impl AdminBridge {
             if name.is_empty() || !name.bytes().all(Self::tchar) {
                 return Err(bad("a header's name"));
             }
+            // No control byte in a value (NUL, DEL, any below a space but
+            // a tab).
+            if value.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t')) {
+                return Err(bad("a header's value"));
+            }
             headers.push((
                 name.to_string(),
                 value.trim_matches([' ', '\t']).to_string(),
@@ -936,17 +941,23 @@ impl AdminBridge {
         if lengths.len() > 1 {
             return Err(bad("an answer with a repeated Content-Length"));
         }
+        // A length is digits, whether a body follows or not (a `HEAD`).
+        let length = lengths
+            .first()
+            .map(|value| {
+                Some(*value)
+                    .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .ok_or_else(|| bad("an answer with a malformed Content-Length"))
+            })
+            .transpose()?;
         let mut answer = AdminAnswer {
             status,
             headers: Vec::new(),
             body: Vec::new(),
         };
         if !head_only {
-            let len: u64 = lengths
-                .first()
-                .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| bad("an answer without one Content-Length"))?;
+            let len = length.ok_or_else(|| bad("an answer without one Content-Length"))?;
             if len > ADMIN_MAX_ANSWER {
                 return Err(bad("an answer over 64 MiB"));
             }
@@ -3535,6 +3546,11 @@ impl Primary {
                     eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
+                // A stop seen while it was settled: neither judged here nor
+                // refused, the judging ends.
+                if stopped() {
+                    return Err(Settled::Stopped);
+                }
                 Err(Settled::Local(format!(
                     "{job_id}'s result cannot be read: {error}"
                 )))
