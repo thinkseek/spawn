@@ -4199,6 +4199,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// P1-2 (the scratch project): a session without a source works in
+    /// `<root>/.sources/scratch.git`, which has no mission source to rebuild
+    /// from. Moving the old root aside and reopening the same path must fail
+    /// the branch by name, naming that project, the ref, the Git OID and the
+    /// missing digest — never `Ok(Existing)`: its mount could only ENOENT.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one root's loss, step by step
+    fn a_scratch_projects_unmountable_checkpoint_fails_by_name() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_scratch_unmountable");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-scratch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let mission = store
+            .mission_add(
+                "a mission without a source",
+                &serde_json::json!([]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let scratch = super::mirror_path(&root, None).expect("scratch path");
+        let scratch_name = scratch.to_string_lossy().to_string();
+        let workspaces = settings.one_shot(&scratch, &root, store.clone());
+        let first = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "d6_scratch",
+                "publish a checkpoint",
+                "default",
+            )
+            .expect("task_assign");
+        let agent = agent_of_task(&store, first);
+        let branch = BranchName::new(agent.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&branch, None)
+            .expect("the first branch");
+        let workspace = workspaces.mount(&branch).expect("mount");
+        std::fs::write(
+            Path::new(workspace.path()).join("checkpoint.txt"),
+            "checkpoint\n",
+        )
+        .expect("write");
+        let Commit::Created(head) = workspaces.commit(&workspace, "checkpoint").expect("commit")
+        else {
+            panic!("a checkpoint is a new commit");
+        };
+        workspaces.unmount(&workspace).expect("unmount");
+        let routed = workspaces.route(&agent).expect("routed");
+        assert_eq!(
+            routed.store.d6_workspace().project_name(),
+            scratch_name,
+            "a session without a source works in the scratch project"
+        );
+        let digest = routed
+            .store
+            .d6_workspace()
+            .branch_snapshot(branch.as_str())
+            .expect("branch snapshot")
+            .expect("the checkpoint's snapshot")
+            .id
+            .to_string();
+        drop(workspaces);
+
+        // The old root goes aside; the same path opens with a fresh CAS over
+        // the same ledger: the scratch project's rows are there, the objects
+        // are not.
+        let old = base.join("d6-root-old");
+        std::fs::rename(&root, &old).expect("the old root goes aside");
+        let reopened = settings.one_shot(&scratch, &root, store.clone());
+        let error = reopened
+            .ensure_branch(&branch, None)
+            .expect_err("a scratch checkpoint this root cannot mount fails by name");
+        let said = error.to_string();
+        assert!(
+            said.contains(&scratch_name),
+            "names the scratch project: {said}"
+        );
+        assert!(
+            said.contains(&format!("refs/heads/{agent}")),
+            "names the branch's ref: {said}"
+        );
+        assert!(
+            said.contains(head.as_str()),
+            "names the checkpoint's Git OID: {said}"
+        );
+        assert!(said.contains(&digest), "names the missing digest: {said}");
+        let routed = reopened.route(&agent).expect("routed");
+        assert!(
+            routed
+                .store
+                .d6_workspace()
+                .branch_snapshot(branch.as_str())
+                .expect("branch snapshot")
+                .is_some(),
+            "the ledger kept the branch; only its object is gone"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A source that is reachable and lost `refs/heads/main` after the mirror
     /// was warmed refuses the next fork by name (P2-4): the mirror's main is
     /// then only the last copy, never the source's. A source that is absent

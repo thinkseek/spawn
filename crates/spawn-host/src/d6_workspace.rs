@@ -900,6 +900,16 @@ impl<L: RefLedger> D6Workspace<L> {
         )))
     }
 
+    /// The branch's head must be a snapshot this root's CAS holds. A ref
+    /// whose checkpoint only the ledger names (the store was moved aside,
+    /// the ledger kept) cannot be mounted, and is refused by name here.
+    fn require_branch_object(&self, branch: &str) -> Result<(), WorkspaceError> {
+        let head = self.branch_snapshot(branch)?.ok_or_else(|| {
+            WorkspaceError::Unavailable(format!("branch {branch} has no snapshot"))
+        })?;
+        self.require_snapshot_object(&head, &format!("refs/heads/{branch}"))
+    }
+
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
     pub fn resolve_snapshot(&self, rev: &str) -> Result<LedgerSnapshot, WorkspaceError> {
         self.try_resolve_snapshot(rev)?.ok_or_else(|| {
@@ -1837,6 +1847,12 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         let _lock = self.lock_branch(branch.as_str())?;
         let main_snap = self.ensure_base_seeded()?;
         if self.find_ref(branch.as_str())?.is_some() {
+            // A branch whose checkpoint this root's CAS lacks (a ledger kept
+            // while the store was moved aside) is never answered as existing:
+            // its mount cannot succeed, and the refusal names the project,
+            // the ref, the Git OID and the missing digest now, not ENOENT
+            // later (D3).
+            self.require_branch_object(branch.as_str())?;
             return Ok(Branch::Existing);
         }
 
@@ -1887,6 +1903,7 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         let head = self.branch_snapshot(branch.as_str())?.ok_or_else(|| {
             WorkspaceError::Unavailable(format!("branch {branch} has no snapshot"))
         })?;
+        self.require_snapshot_object(&head, &format!("refs/heads/{}", branch.as_str()))?;
         self.refuse_files_outside_d6(&head.id)?;
 
         let parent_tree = head
