@@ -546,8 +546,9 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     cost::sessions::start(crate::config::home_dir(), root.as_deref(), &prices);
     let monitor = disk::Monitor::new(root.as_deref());
     // The housekeeping, beside the passes: nothing it waits for holds up
-    // the Bridge.
-    Housekeeping {
+    // the Bridge. Dropped when this returns, by a stop or an error, it is
+    // stopped and drained ([`Running`]).
+    let _housekeeping = Housekeeping {
         storage: crate::storage::Sampler::new(root.as_deref()),
         storage_bytes: crate::storage_bytes::Sampler::default(),
         core_lines,
@@ -559,7 +560,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         alerts: Step::new(),
         interval: loop_interval(),
     }
-    .start(Arc::clone(&stopping))?;
+    .start()?;
     let mut fleet = Fleet {
         runtime: runtime(flags)?,
         sessions: Sessions::Open,
@@ -697,9 +698,10 @@ impl Fleet {
             }
             self.listener = None;
         }
-        let watermark = match &self.store {
-            Some(open) => match open.watermark() {
-                Ok(watermark) => Some(watermark),
+        // The watermark and the queue's readiness, in one round trip.
+        let frontier = match &self.store {
+            Some(open) => match open.frontier() {
+                Ok(frontier) => Some(frontier),
                 Err(error) => {
                     Fleet::fail(&mut errors, "watermark", &error.to_string());
                     None
@@ -713,10 +715,11 @@ impl Fleet {
         // burst of appends inside one interval is one pass's work.
         let due =
             self.schedule.due(now) || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval);
-        if let (Some(open), Some(watermark)) = (self.store.clone(), watermark) {
+        if let (Some(open), Some(frontier)) = (self.store.clone(), frontier) {
+            let watermark = frontier.watermark;
             self.bridge_work(
                 &open,
-                watermark,
+                frontier,
                 now,
                 (&mut warnings, &mut notes),
                 &mut errors,
@@ -794,16 +797,24 @@ impl Fleet {
     /// reads, and the one step that turns a submitted command into work, so
     /// it runs whenever the watermark moved or its lease says so, never
     /// behind the pass interval the heavier steps keep to.
+    ///
+    /// A command the queue says may be claimed now runs it too, whatever
+    /// the watermark: the watermark is held back while any transaction that
+    /// wrote this schema is open (a long cost fold beside the passes), and
+    /// a command committed after it must not wait for that commit.
     fn bridge_work(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
-        watermark: i64,
+        frontier: spawn_postgres::Frontier,
         now: i64,
         (warnings, notes): (&mut Vec<String>, &mut Vec<String>),
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
-        if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
+        let watermark = frontier.watermark;
+        if !(self.schedule.bridge.runs(watermark, now) || frontier.queue_due(now))
+            || self.sessions == Sessions::Lost
+        {
             return;
         }
         let mut final_due = None;
@@ -1143,140 +1154,281 @@ struct Housekeeping {
     interval: Duration,
 }
 
+/// The longest the loop's stop waits for what runs beside the passes to
+/// end (a statement in flight, the storage-bytes script): a thread still
+/// in a call past it is left to the process's exit, and the database rolls
+/// back its open transaction.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// A failed cost fold is tried again this long after, at the latest (the
+/// next change of the log tries it sooner).
+const COST_RETRY_MS: i64 = 30_000;
+
 impl Housekeeping {
-    /// Run beside the passes until `stop` is set.
-    fn start(mut self, stop: Arc<AtomicBool>) -> Result<(), String> {
+    /// Run beside the passes until the [`Running`] it returns is dropped.
+    fn start(self) -> Result<Running, String> {
+        let cancel = self.storage_bytes.canceller();
         let interval = self.interval;
         beside(
             "loop-housekeeping",
-            stop,
             interval,
-            || open_store().map(Arc::new),
-            move |open: &Arc<PostgresStore>| self.pass(open),
+            self,
+            Box::new(move || cancel.cancel()),
         )
-        .map(drop)
     }
 
-    /// One pass over `open`: its watermark read (an error ends the pass and
-    /// opens a new connection next time), then every step due. The lines
-    /// for the loop's log.
-    fn pass(&mut self, open: &Arc<PostgresStore>) -> Result<Vec<String>, String> {
-        let watermark = open
-            .watermark()
-            .map_err(|error| format!("watermark: {error}"))?;
+    /// One pass over `open`: its watermark read (an error ends the pass),
+    /// then every step due. A step that could not reach the database is
+    /// said, and the connection is opened again before the next pass.
+    fn run_steps(&mut self, open: &Arc<PostgresStore>) -> Passed {
+        let mut passed = Passed::default();
+        let watermark = match open.watermark() {
+            Ok(watermark) => watermark,
+            Err(error) => {
+                passed.lost = Some(format!("watermark: {error}"));
+                return passed;
+            }
+        };
         let now = now_ms();
-        let mut lines = Vec::new();
         // The storage sample never fails a pass either: one that could not
         // be written is tried again a minute later.
-        match self.storage.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
+        let storage = self.storage.check(open, now);
+        passed.said(storage);
         // Nor the Core lines sample: its reading runs beside the passes and
         // one that could not be read or written is tried a minute later.
-        match self.core_lines.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
+        let core_lines = self.core_lines.check(open, now);
+        passed.said(core_lines);
         // Nor the daily storage reading (objective 180): its script runs
         // beside the passes, and a reading held off, or one that could not
         // be taken or written, is looked at again ten minutes later.
-        match self
+        let storage_bytes = self
             .storage_bytes
-            .check(open, self.workspace_root.as_deref(), now)
-        {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
+            .check(open, self.workspace_root.as_deref(), now);
+        passed.said(storage_bytes);
         // Nor agent grading's upkeep: bounded to one run a period, and a run
         // that failed is said and tried again a minute later.
-        match self.grading.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
+        let grading = self.grading.check(open, now);
+        passed.said(grading);
         // The cost step before the alerts, so a budget's reading sees the
-        // calls recorded so far. Only the Bridge's records give it work; an
-        // error is said and tried again at the next change of the log.
-        if self.cost.runs(watermark, now) {
-            match cost::record(open, &self.prices) {
-                Ok(line) => lines.extend(line),
-                Err(error) => lines.push(error),
-            }
-            self.cost.ran(watermark, None);
-        }
+        // calls recorded so far.
+        let prices = &self.prices;
+        let cost = cost_step(&mut self.cost, watermark, now, || {
+            cost::record(open, prices)
+        });
+        passed.said(cost);
         // The alerts: an error is said and tried again at the next check,
         // like the disk watch's.
         if self.alerts.runs(watermark, now) {
-            match self.alerting.check(open) {
-                Ok(more) => lines.extend(more),
-                Err(error) => lines.push(format!("alerts: {error}")),
-            }
+            let checked = self.alerting.check(open);
             self.alerts.ran(watermark, Some(self.alerting.due_ms()));
+            match checked {
+                Ok(more) => passed.lines.extend(more),
+                Err(error) => passed.said(Err(format!("alerts: {error}"))),
+            }
         }
         // An agy at a version Spawn was not checked against: one notice per
         // version, refusing nothing.
-        lines.extend(crate::serve::capabilities::alert_untested(open));
-        Ok(lines)
+        passed
+            .lines
+            .extend(crate::serve::capabilities::alert_untested(open));
+        passed
     }
 }
 
-/// Run `pass` on a thread named `name`, beside the loop's passes, until
-/// `stop` is set: over a connection `open` makes, once an `interval`, each
-/// line it returns printed for the loop's log. A pass that fails (or a
-/// connection that cannot be opened) is said, its connection dropped and
-/// opened again, after a pause that grows to [`MAX_OUTAGE_INTERVALS`]
-/// intervals. Returns once the thread runs: nothing `open` or `pass` waits
-/// for holds up the caller.
-fn beside<S: 'static>(
-    name: &str,
+impl Beside for Housekeeping {
+    type Store = Arc<PostgresStore>;
+
+    fn open(&mut self) -> Result<Self::Store, String> {
+        open_store().map(Arc::new)
+    }
+
+    fn pass(&mut self, store: &Self::Store) -> Passed {
+        self.run_steps(store)
+    }
+
+    fn finish(&mut self, bound: Duration) {
+        if !self.storage_bytes.settle(bound) {
+            eprintln!(
+                "spawn loop: loop-housekeeping: the storage-bytes reading did not end within {} s",
+                bound.as_secs()
+            );
+        }
+    }
+}
+
+/// The cost step on `step`: `record` runs when the step runs at
+/// `watermark`. Its mark moves to `watermark` only when the fold succeeded;
+/// one that failed keeps the mark it had, so the next pass folds again
+/// (and, on the same watermark, [`COST_RETRY_MS`] later at the latest).
+fn cost_step(
+    step: &mut Step,
+    watermark: i64,
+    now: i64,
+    record: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<String>, String> {
+    if !step.runs(watermark, now) {
+        return Ok(None);
+    }
+    match record() {
+        Ok(line) => {
+            step.ran(watermark, None);
+            Ok(line)
+        }
+        Err(error) => {
+            step.due = Some(now.saturating_add(COST_RETRY_MS));
+            Err(error)
+        }
+    }
+}
+
+/// What one pass beside the loop said, and whether it lost its connection.
+#[derive(Debug, Default)]
+struct Passed {
+    lines: Vec<String>,
+    /// The connection could not reach the database: said, and opened again
+    /// before the next pass.
+    lost: Option<String>,
+}
+
+impl Passed {
+    /// A step's answer: its line, or its error as a line (an error that
+    /// could not reach the database also loses the connection).
+    fn said(&mut self, answer: Result<Option<String>, String>) {
+        match answer {
+            Ok(line) => self.lines.extend(line),
+            Err(error) => {
+                if spawn_core::port::is_unreachable(&error) && self.lost.is_none() {
+                    self.lost = Some(error.clone());
+                }
+                self.lines.push(error);
+            }
+        }
+    }
+}
+
+/// What runs beside the loop's passes on a thread of its own ([`beside`]).
+trait Beside: Send + 'static {
+    /// Its connection.
+    type Store;
+    /// Open a connection.
+    fn open(&mut self) -> Result<Self::Store, String>;
+    /// One pass over `store`.
+    fn pass(&mut self, store: &Self::Store) -> Passed;
+    /// The loop stops: end what it started beside itself, within `bound`.
+    fn finish(&mut self, bound: Duration);
+}
+
+/// A thread beside the passes. Dropped (the loop's stop, or its exit on an
+/// error), it is stopped: its stop flag set, `cancel` called (which reaches
+/// work the thread started, even while the thread waits in a call), and the
+/// thread waited for, at most [`DRAIN`].
+struct Running {
+    name: String,
     stop: Arc<AtomicBool>,
+    cancel: Box<dyn Fn() + Send>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    /// Stop it and wait, at most `bound`, for its thread to end. True when
+    /// it ended (or had ended); false when it is still in a call.
+    fn stop_within(&mut self, bound: Duration) -> bool {
+        self.stop.store(true, Ordering::SeqCst);
+        (self.cancel)();
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        let until = std::time::Instant::now() + bound;
+        while !thread.is_finished() {
+            if std::time::Instant::now() >= until {
+                self.thread = Some(thread);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if thread.join().is_err() {
+            eprintln!("spawn loop: {}: its thread panicked", self.name);
+        }
+        true
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.stop_within(DRAIN) {
+            eprintln!(
+                "spawn loop: {}: still in a call after {} s; left to the exit",
+                self.name,
+                DRAIN.as_secs()
+            );
+        }
+    }
+}
+
+/// Run `work` on a thread named `name`, beside the loop's passes, until the
+/// [`Running`] it returns is stopped: a pass once an `interval` over a
+/// connection [`Beside::open`] makes, each line printed for the loop's log.
+/// A pass that lost its connection (or a connection that cannot be opened)
+/// is said, and the connection opened again after a pause that grows to
+/// [`MAX_OUTAGE_INTERVALS`] intervals. Stopped, it calls
+/// [`Beside::finish`]. Returns once the thread runs: nothing `work` waits
+/// for holds up the caller.
+fn beside<B: Beside>(
+    name: &str,
     interval: Duration,
-    mut open: impl FnMut() -> Result<S, String> + Send + 'static,
-    mut pass: impl FnMut(&S) -> Result<Vec<String>, String> + Send + 'static,
-) -> Result<std::thread::JoinHandle<()>, String> {
+    mut work: B,
+    cancel: Box<dyn Fn() + Send>,
+) -> Result<Running, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let label = name.to_string();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name(label.clone())
         .spawn(move || {
-            let mut store: Option<S> = None;
+            let mut store: Option<B::Store> = None;
             let mut failures = 0_u32;
-            while !stop.load(Ordering::SeqCst) {
+            while !stopped.load(Ordering::SeqCst) {
                 if store.is_none() {
-                    match open() {
+                    match work.open() {
                         Ok(opened) => store = Some(opened),
                         Err(error) => eprintln!("spawn loop: {label}: {error}"),
                     }
                 }
-                let passed = match &store {
-                    Some(opened) => match pass(opened) {
-                        Ok(lines) => {
-                            for line in &lines {
-                                println!("{line}");
-                            }
-                            true
+                let lost = match &store {
+                    Some(opened) => {
+                        let passed = work.pass(opened);
+                        for line in &passed.lines {
+                            println!("{line}");
                         }
-                        Err(error) => {
-                            eprintln!("spawn loop: {label}: {error}");
-                            false
+                        if let Some(error) = &passed.lost {
+                            eprintln!("spawn loop: {label}: {error}; opening a new connection");
                         }
-                    },
-                    None => false,
+                        passed.lost.is_some()
+                    }
+                    None => true,
                 };
-                if passed {
-                    failures = 0;
-                } else {
+                if lost {
                     store = None;
                     failures = failures.saturating_add(1);
+                } else {
+                    failures = 0;
                 }
                 if pause_unless_stopped(
                     backoff(interval, failures.min(MAX_OUTAGE_INTERVALS)),
-                    &stop,
+                    &stopped,
                 ) {
-                    return;
+                    break;
                 }
             }
+            work.finish(DRAIN);
         })
-        .map_err(|error| format!("start the {name} thread: {error}"))
+        .map_err(|error| format!("start the {name} thread: {error}"))?;
+    Ok(Running {
+        name: name.to_string(),
+        stop,
+        cancel,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(test)]
@@ -1291,8 +1443,9 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Schedule, Step, Waited, backoff, beside,
-        pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
+        Beside, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule, Step, Waited, backoff,
+        beside, cost_step, pause_unless_stopped, said, stop_on_signal, tick_bridge,
+        wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1402,28 +1555,94 @@ mod tests {
         );
     }
 
+    /// Work beside the passes for the tests: each pass sends `entered`,
+    /// waits for `release` when it has one, and loses its connection while
+    /// `failing` passes remain (and fails its first `failing_opens` opens);
+    /// `finish` is recorded.
+    struct Probe {
+        opens: Arc<AtomicUsize>,
+        passes: Arc<AtomicUsize>,
+        finished: Arc<AtomicBool>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+        failing_opens: usize,
+        failing: usize,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                opens: Arc::new(AtomicUsize::new(0)),
+                passes: Arc::new(AtomicUsize::new(0)),
+                finished: Arc::new(AtomicBool::new(false)),
+                entered: None,
+                release: None,
+                failing_opens: 0,
+                failing: 0,
+            }
+        }
+    }
+
+    impl Beside for Probe {
+        type Store = usize;
+
+        fn open(&mut self) -> Result<usize, String> {
+            let opened = self.opens.fetch_add(1, Ordering::SeqCst);
+            if opened < self.failing_opens {
+                Err("unreachable".to_string())
+            } else {
+                Ok(opened)
+            }
+        }
+
+        fn pass(&mut self, connection: &usize) -> Passed {
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = &self.release {
+                // Waits as a lock wait would, until the test lets it go.
+                let _ = release.recv();
+            }
+            let pass = self.passes.fetch_add(1, Ordering::SeqCst);
+            Passed {
+                lines: Vec::new(),
+                lost: (pass < self.failing)
+                    .then(|| format!("pass {pass} over connection {connection}")),
+            }
+        }
+
+        fn finish(&mut self, _bound: Duration) {
+            self.finished.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether `what` holds within 10 s.
+    fn within(what: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// The housekeeping runs beside the passes: a pass of it that waits
     /// (a lock held for minutes, a remote database) holds up neither its
-    /// start nor the loop, and the stop flag still ends it once the wait is
-    /// over.
+    /// start nor its caller, and once the wait is over it goes on.
     #[test]
     fn housekeeping_that_waits_holds_up_nothing() {
-        let stop = Arc::new(AtomicBool::new(false));
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let passes = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&passes);
+        let mut probe = Probe::new();
+        probe.release = Some(held);
+        let passes = Arc::clone(&probe.passes);
         let started = Instant::now();
-        let thread = beside(
+        let mut running = beside(
             "test-housekeeping-waits",
-            Arc::clone(&stop),
             Duration::from_millis(10),
-            || Ok(()),
-            move |_: &()| {
-                // Waits as a lock wait would, until the test lets it go.
-                held.recv().map_err(|error| error.to_string())?;
-                counted.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            },
+            probe,
+            Box::new(|| {}),
         )
         .expect("the thread starts");
         assert!(
@@ -1433,65 +1652,116 @@ mod tests {
         // The caller's own work goes on while the housekeeping waits.
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(passes.load(Ordering::SeqCst), 0, "still waiting");
-        assert!(!thread.is_finished());
         release.send(()).expect("release");
-        let until = Instant::now() + Duration::from_secs(5);
-        while passes.load(Ordering::SeqCst) == 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(passes.load(Ordering::SeqCst), 1);
-        stop.store(true, Ordering::SeqCst);
+        assert!(within(|| passes.load(Ordering::SeqCst) == 1));
         // The next pass waits again; a closed channel ends that wait.
         drop(release);
-        let until = Instant::now() + Duration::from_secs(5);
-        while !thread.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(thread.is_finished(), "the stop flag ends it");
-        thread.join().expect("joined");
+        assert!(running.stop_within(Duration::from_secs(10)));
     }
 
-    /// A housekeeping pass that fails drops its connection and opens a new
-    /// one next time, as a connection that cannot be opened is tried again.
+    /// A housekeeping pass that lost its connection opens a new one next
+    /// time, as a connection that cannot be opened is tried again.
     #[test]
     fn housekeeping_that_fails_opens_its_connection_again() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let opens = Arc::new(AtomicUsize::new(0));
-        let passes = Arc::new(AtomicUsize::new(0));
-        let (opened, counted, ended) = (Arc::clone(&opens), Arc::clone(&passes), Arc::clone(&stop));
-        let thread = beside(
+        let mut probe = Probe::new();
+        probe.failing_opens = 1;
+        probe.failing = 3;
+        let (opens, passes) = (Arc::clone(&probe.opens), Arc::clone(&probe.passes));
+        let mut running = beside(
             "test-housekeeping-fails",
-            Arc::clone(&stop),
             Duration::from_millis(1),
-            move || {
-                // The first open fails: no pass runs over no connection.
-                match opened.fetch_add(1, Ordering::SeqCst) {
-                    0 => Err("unreachable".to_string()),
-                    n => Ok(n),
-                }
-            },
-            move |connection: &usize| {
-                let pass = counted.fetch_add(1, Ordering::SeqCst);
-                if pass == 2 {
-                    ended.store(true, Ordering::SeqCst);
-                }
-                // Each pass fails, so each opens a connection of its own.
-                Err(format!("pass {pass} over connection {connection}"))
-            },
+            probe,
+            Box::new(|| {}),
         )
         .expect("the thread starts");
-        let until = Instant::now() + Duration::from_secs(10);
-        while !thread.is_finished() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(thread.is_finished(), "the stop flag ends it");
-        thread.join().expect("joined");
-        assert_eq!(passes.load(Ordering::SeqCst), 3);
+        // One failed open, one open per lost pass, then one that holds.
+        assert!(within(|| passes.load(Ordering::SeqCst) >= 6));
+        assert!(running.stop_within(Duration::from_secs(10)));
         assert_eq!(
             opens.load(Ordering::SeqCst),
-            4,
-            "one failed open, then one per failed pass"
+            5,
+            "1 failed + 3 lost + 1 kept"
         );
+    }
+
+    /// The loop's stop while the housekeeping waits in a call: the cancel
+    /// reaches it at once (the storage-bytes script is killed), the wait
+    /// for its thread is bounded, and once the call returns the thread
+    /// ends and finishes what it started.
+    #[test]
+    fn a_stop_while_housekeeping_waits_is_bounded_and_cancels_it() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, inside) = std::sync::mpsc::channel::<()>();
+        let mut probe = Probe::new();
+        probe.release = Some(held);
+        probe.entered = Some(entered);
+        let finished = Arc::clone(&probe.finished);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        let mut running = beside(
+            "test-housekeeping-stop",
+            Duration::from_millis(10),
+            probe,
+            Box::new(move || cancel.store(true, Ordering::SeqCst)),
+        )
+        .expect("the thread starts");
+        inside
+            .recv_timeout(Duration::from_secs(10))
+            .expect("in its pass");
+        let asked = Instant::now();
+        assert!(
+            !running.stop_within(Duration::from_millis(200)),
+            "still in its call"
+        );
+        assert!(asked.elapsed() < Duration::from_secs(2), "bounded");
+        assert!(cancelled.load(Ordering::SeqCst), "cancelled at once");
+        assert!(!finished.load(Ordering::SeqCst));
+        release.send(()).expect("release");
+        assert!(running.stop_within(Duration::from_secs(10)), "it ends");
+        assert!(finished.load(Ordering::SeqCst), "and finishes");
+    }
+
+    /// A cost fold that failed keeps the step's mark: the next pass, on the
+    /// same watermark, folds again; one that succeeded is not run again
+    /// until the watermark moves.
+    #[test]
+    fn a_failed_cost_fold_is_folded_again_at_the_same_watermark() {
+        let mut step = Step::new();
+        let failed = cost_step(&mut step, 7, 1_000, || Err("cost: gone".to_string()));
+        assert_eq!(failed, Err("cost: gone".to_string()));
+        assert_eq!(step.mark(), None, "the mark did not move");
+        let mut ran = false;
+        let again = cost_step(&mut step, 7, 1_001, || {
+            ran = true;
+            Ok(Some("cost: recorded 2 model calls".to_string()))
+        });
+        assert!(ran, "the same watermark folds again");
+        assert_eq!(again, Ok(Some("cost: recorded 2 model calls".to_string())));
+        assert_eq!(step.mark(), Some(7));
+        let quiet = cost_step(&mut step, 7, 1_002, || panic!("not run"));
+        assert_eq!(quiet, Ok(None));
+        // A failure on a later watermark keeps the earlier mark: due again.
+        let failed = cost_step(&mut step, 8, 2_000, || Err("cost: gone".to_string()));
+        assert!(failed.is_err());
+        assert_eq!(step.mark(), Some(7));
+        assert!(step.runs(8, 2_001));
+    }
+
+    /// A step's answer that could not reach the database loses the
+    /// connection; any other error is a line alone.
+    #[test]
+    fn an_unreachable_step_loses_the_housekeeping_connection() {
+        let mut passed = Passed::default();
+        passed.said(Ok(Some("storage: sampled".to_string())));
+        passed.said(Err("grading: refused".to_string()));
+        assert!(passed.lost.is_none());
+        let unreachable = format!(
+            "cost: {}",
+            spawn_core::port::StoreError::Unreachable("x".to_string())
+        );
+        passed.said(Err(unreachable.clone()));
+        assert_eq!(passed.lost.as_deref(), Some(unreachable.as_str()));
+        assert_eq!(passed.lines.len(), 3);
     }
 
     /// A step that saw a moved watermark and had nothing to do keeps the
@@ -2078,7 +2348,10 @@ mod tests {
         // A step that never ran runs whatever the watermark.
         fleet.bridge_work(
             &store,
-            0,
+            spawn_postgres::Frontier {
+                watermark: 0,
+                next_lease_ms: None,
+            },
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
@@ -2090,6 +2363,113 @@ mod tests {
             "{errors:?}"
         );
         assert_eq!(fleet.sessions, super::Sessions::Lost);
+        std::fs::remove_dir_all(&root).expect("remove the root");
+    }
+
+    /// Review H1 of PR #391: a transaction that wrote this schema and is
+    /// still open (a long cost fold beside the passes) holds the committed
+    /// watermark back; a command submitted after it is claimed anyway, on
+    /// the queue's own readiness, before that transaction commits.
+    #[test]
+    fn a_command_is_claimed_while_a_cost_write_holds_the_watermark_back() {
+        use spawn_core::command::{CommandAction, Submission};
+        use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
+        use spawn_core::port::CommandQueue;
+
+        let schema = spawn_postgres::testing::TestSchema::new("loop_claim_held");
+        let store = Arc::new(schema.store());
+        let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
+        let mut config = BridgeConfig::new("spawn-loop-claim");
+        config.recover_worker_leases = true;
+        let bridge = Bridge::new(store.clone(), store.clone(), memory.clone(), memory, config);
+        let observer = spawn_core::observe::Observer::new(store.clone());
+        let runtime =
+            crate::runtime::Runtime::recovered(bridge, observer, store.clone()).expect("the start");
+        let root = std::env::temp_dir().join(format!("spawn-loop-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("root");
+        let mut fleet = fleet_over(runtime, &root);
+        let (mut warnings, mut notes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+        let before = store.frontier().expect("frontier");
+        fleet.bridge_work(
+            &store,
+            before,
+            super::now_ms(),
+            (&mut warnings, &mut notes),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let connect = || {
+            let mut client =
+                postgres::Client::connect(schema.url(), postgres::NoTls).expect("connect");
+            client
+                .batch_execute(&format!("set search_path to {}", schema.name()))
+                .expect("the schema");
+            client
+        };
+        // A cost write, open on a connection of its own.
+        let mut cost = connect();
+        let mut held = cost.transaction().expect("begin");
+        held.execute(
+            "insert into spawn_cost_messages
+                 (message_id, execution_id, agent_id, session_id, model, at_ms,
+                  input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+                  event_id, event_at_ms, recorded_at_ms)
+             values ('msg_held', 'exec_held', 'agent_held', 'session_held', 'model-x', 1,
+                     1, 0, 0, 0, 0, 0, 1)",
+            &[],
+        )
+        .expect("the cost write");
+        // A command, submitted and committed on a second connection.
+        schema
+            .store()
+            .submit(
+                &Principal::new("human").expect("principal"),
+                &Submission {
+                    agent_id: AgentId::new("agent_claim_1").expect("agent"),
+                    session_id: SessionId::new("session_claim_1").expect("session"),
+                    idempotency_key: IdempotencyKey::new("claim-held-1").expect("key"),
+                    action: CommandAction::Input {
+                        text: "hello".to_string(),
+                        tags: Vec::new(),
+                    },
+                },
+            )
+            .expect("submit");
+        let mut watch = connect();
+        let pending = |watch: &mut postgres::Client| -> i64 {
+            watch
+                .query_one(
+                    "select count(*) from spawn_commands
+                      where session_id = 'session_claim_1' and state = 'pending'
+                        and lease_attempt = 0",
+                    &[],
+                )
+                .expect("pending")
+                .get(0)
+        };
+        assert_eq!(pending(&mut watch), 1);
+        let now = super::now_ms();
+        let frontier = store.frontier().expect("frontier");
+        assert_eq!(
+            frontier.watermark, before.watermark,
+            "the open cost write holds the watermark back"
+        );
+        assert!(frontier.queue_due(now), "{frontier:?}");
+        fleet.bridge_work(
+            &store,
+            frontier,
+            now,
+            (&mut warnings, &mut notes),
+            &mut errors,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            pending(&mut watch),
+            0,
+            "claimed before the cost write commits"
+        );
+        held.commit().expect("commit");
         std::fs::remove_dir_all(&root).expect("remove the root");
     }
 }
