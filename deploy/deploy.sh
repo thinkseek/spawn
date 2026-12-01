@@ -1727,6 +1727,7 @@ completing_at_start=0
 on_exit() {
   local status=$?
   rm -rf "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
+  [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
     [ "$completing_at_start" = 1 ] || (complete_pending) || printf "deploy: the pending deploy is not complete: %s\n" "$pending" >&2
@@ -1942,12 +1943,40 @@ select t.id, m.sources ->> 0, t.candidate
 CUTOVER_SQL
 )
 
+# remote_main_holds <source> <commit>: whether <commit> is in the history of
+# the refs/heads/main of a <source> this host cannot read as a directory
+# (R4): main is fetched into a scratch bare repository (commits and trees
+# only, where the server filters) and its commits are listed. Membership,
+# not `merge-base --is-ancestor`, which exits 128 for a commit the source
+# never received (a candidate not pushed yet) just as for a failure.
+# 0: under main; 1: not in main's history; 2: main could not be fetched or
+# listed, so nothing is known. The scratch directory is removed on every
+# return, and by on_exit if the deploy dies inside.
+cutover_dir=""
+remote_main_holds() {
+  local source=$1 commit=$2 status=2 found=0
+  cutover_dir=$(mktemp -d "${TMPDIR:-/tmp}/spawn-cutover.XXXXXX") || return 2
+  if git init -q --bare "$cutover_dir/main.git" &&
+    { git -C "$cutover_dir/main.git" fetch -q --no-tags --filter=blob:none -- "$source" refs/heads/main 2>/dev/null </dev/null ||
+      git -C "$cutover_dir/main.git" fetch -q --no-tags -- "$source" refs/heads/main </dev/null; } &&
+    git -C "$cutover_dir/main.git" rev-list FETCH_HEAD >"$cutover_dir/history"; then
+    grep -Fxq -- "$commit" "$cutover_dir/history" || found=$?
+    case $found in
+      0) status=0 ;;
+      1) status=1 ;;
+    esac
+  fi
+  rm -rf "$cutover_dir"
+  cutover_dir=""
+  return "$status"
+}
+
 # check_landing_cutover: stop the deploy while a landing the running binary
 # pushed under an acceptance without its project is not recorded yet
 # (header, "The landing cutover"). Run with the integrator stopped and the
 # schema migrated, before the install.
 check_landing_cutover() {
-  local rows task source candidate main
+  local rows task source candidate main held
   rows=$(with_db "$SPAWN_DATABASE_URL" env PGOPTIONS='-c default_transaction_read_only=on' \
     psql -XAtq -v ON_ERROR_STOP=1 -F $'\t' -c "$landing_cutover_sql") ||
     die "could not read the landing tasks for the landing cutover (#363); nothing was installed"
@@ -1955,8 +1984,21 @@ check_landing_cutover() {
     [ -n "$task" ] || continue
     main=$(git ls-remote --heads -- "$source" refs/heads/main | awk -F '\t' '$2 == "refs/heads/main" { print $1 }') ||
       die "task $task is landing on $source, whose main cannot be read for the landing cutover (#363); nothing was installed"
-    if [ "$main" = "$candidate" ] || { [ -n "$main" ] && [ -d "$source" ] &&
-      git --git-dir="$source" merge-base --is-ancestor "$candidate" "$main" 2>/dev/null; }; then
+    held=1
+    if [ "$main" = "$candidate" ]; then
+      held=0
+    elif [ -n "$main" ] && [ -d "$source" ]; then
+      held=0
+      git --git-dir="$source" merge-base --is-ancestor "$candidate" "$main" 2>/dev/null || held=$?
+    elif [ -n "$main" ]; then
+      # A remote source: main fetched here, never skipped (R4). What cannot
+      # be read stops the deploy rather than passing as "not landed".
+      held=0
+      remote_main_holds "$source" "$candidate" || held=$?
+      [ "$held" -ne 2 ] ||
+        die "task $task is landing on $source, whose main $main could not be fetched to tell whether its candidate $candidate is already on it, for the landing cutover (#363); nothing was installed"
+    fi
+    if [ "$held" -eq 0 ]; then
       die "task $task is landing on $source with its candidate $candidate on main already, pushed under an acceptance without its project (from before #363) and not recorded yet: nothing was installed; the services restart on the running binary, which records it at its next pass; then deploy again"
     fi
   done <<<"$rows"

@@ -780,27 +780,32 @@ pub(super) fn land(
     // Git's main moves only to a candidate D6's main can follow (#363): the
     // D6 advance after the push must never be refused, or git's main and
     // D6's split, and every retry finds main at the candidate and hits the
-    // same refusal. Read only when the push can move main (main is at the
-    // base): a candidate an earlier pass pushed is recorded below as it was.
-    if before == base
-        && let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))?
-    {
-        println!("integrate: task {}: {reason}; judging again", task.id);
-        return judged_again(store, task, (base, candidate), Some(reason.as_str()));
-    }
-    let pushed = git(&[
-        "--git-dir",
-        &mirror_path,
-        "push",
-        "--quiet",
-        &format!("--force-with-lease={branch}:{base}"),
-        "--",
-        source,
-        &format!("{candidate}:{branch}"),
-    ]);
+    // same refusal. The lease push is issued only when main is at the base,
+    // and never without this preflight (R4 P1-3): a main not at the base
+    // would refuse the lease anyway, so none is issued, and a candidate an
+    // earlier pass pushed is recorded below as it was.
+    let pushed = if before == base {
+        if let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))? {
+            println!("integrate: task {}: {reason}; judging again", task.id);
+            return judged_again(store, task, (base, candidate), Some(reason.as_str()));
+        }
+        git(&[
+            "--git-dir",
+            &mirror_path,
+            "push",
+            "--quiet",
+            &format!("--force-with-lease={branch}:{base}"),
+            "--",
+            source,
+            &format!("{candidate}:{branch}"),
+        ])
+        .is_ok()
+    } else {
+        false
+    };
     // A push that failed may still have happened (a crash, a lost reply).
     let (_, now) = source_head(source)?;
-    if pushed.is_err() && now != candidate {
+    if !pushed && now != candidate {
         // Main moved on: past this candidate (it landed before), or past
         // its base without it. The fetch brings `now` into the mirror; one
         // that fails decides nothing this pass.
