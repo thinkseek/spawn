@@ -3749,6 +3749,12 @@ auth = "none"
         assert!(gem_plan.env.unset.iter().any(|k| k == "GEMINI_API_KEY"));
         assert!(gem_plan.env.unset.iter().any(|k| k == "GOOGLE_API_KEY"));
 
+        assert_relay_and_azure_env_translation();
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    fn assert_relay_and_azure_env_translation() {
         let relay = RelayProfile {
             base_url: "https://gw.example/v1".to_string(),
             api_key: SecretRef::FromEnv {
@@ -3777,7 +3783,5 @@ auth = "none"
         };
         assert!(azure.translate_env(Engine::Codex).is_ok());
         assert!(azure.translate_env(Engine::OpenCode).is_err());
-
-        let _ = fs::remove_dir_all(&scratch);
     }
 }

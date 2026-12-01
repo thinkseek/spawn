@@ -238,6 +238,9 @@ fn has_should_panic_attr(attrs: &[Attribute]) -> bool {
 fn is_noop_stmt(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Expr(Expr::Tuple(tuple), _) if tuple.elems.is_empty() => true,
+        // syn 3 has no `Stmt::Empty`: a bare `;` parses as an expression
+        // statement whose verbatim token stream is empty.
+        Stmt::Expr(Expr::Verbatim(tokens), Some(_)) if tokens.is_empty() => true,
         Stmt::Expr(Expr::Block(block), _) => block.block.stmts.iter().all(is_noop_stmt),
         _ => false,
     }

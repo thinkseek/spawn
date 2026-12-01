@@ -448,3 +448,72 @@ fn broken() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("spawn-check AST audit"), "{stdout}");
 }
+
+#[test]
+fn touched_src_lib_rs_comment_and_bare_semicolon_is_empty_body_at_attr_line() {
+    // Parity with scripts/rsi/test-gate.sh's `rust-emptied-comment` case
+    // (lines ~1800-1804): the seed `src/lib.rs` has `#[test]` for `b` at
+    // line 19; the sed-rewritten body occupies lines 20-23 (`fn b() {`, a
+    // comment, a bare `;`, `}`), and touched-rust records `src/lib.rs\t20-23`.
+    // The rejection must anchor the `#[test]` attribute at line 19.
+    let tmp = TempDir::new("emptied-comment");
+    let (_changed_nul, _protected, base_dir, cand_dir) = setup_base_pair(tmp.path());
+    let touched = tmp.path().join("touched-rust");
+
+    let rs_emptied_comment = r"//! A crate with tests.
+
+/// One.
+///
+/// ```
+/// assert_eq!(t::one(), 1);
+/// ```
+pub fn one() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a() {
+        assert_eq!(super::one(), 1);
+    }
+
+    #[test]
+    fn b() {
+        // kept for later
+        ;
+    }
+
+    #[test]
+    #[ignore]
+    fn c() { assert_eq!(super::one(), 1); }
+}
+";
+    // Guard the exact line layout the shell scenario relies on.
+    let lines: Vec<&str> = rs_emptied_comment.lines().collect();
+    assert_eq!(lines.len(), 28, "post-sed seed is 28 lines");
+    assert_eq!(lines[18], "    #[test]");
+    assert_eq!(lines[19], "    fn b() {");
+    assert_eq!(lines[20], "        // kept for later");
+    assert_eq!(lines[21], "        ;");
+    assert_eq!(lines[22], "    }");
+
+    write_file(&cand_dir, "src/lib.rs", rs_emptied_comment.as_bytes());
+    fs::write(&touched, "src/lib.rs\t20-23\n").expect("write touched");
+
+    let rej = run_static_checks(
+        StaticCheckStage::LintsAndTests,
+        &StaticCheckInput {
+            base_dir: Some(&base_dir),
+            candidate_dir: Some(&cand_dir),
+            touched_rust_path: Some(&touched),
+            ..Default::default()
+        },
+    )
+    .expect("emptied-comment static check")
+    .expect("must reject");
+    assert_eq!(
+        rej.reason,
+        "candidate adds or edits a test with an empty body (src/lib.rs:19 b)"
+    );
+}

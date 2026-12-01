@@ -229,3 +229,33 @@ fn core_purity_and_commit_map_invariants() {
     assert_eq!(warnings[0].kind, CheckKind::UnmappedCommitCompare);
     assert!(warnings[0].message.contains("check_head"));
 }
+
+#[test]
+fn bare_semicolon_after_comment_is_an_empty_test_body_at_attr_line() {
+    // Mirrors scripts/rsi/test-gate.sh's `rust-emptied-comment` case: a body
+    // containing only a comment and a bare `;` is an empty test body. syn 3
+    // parses the bare `;` as `Stmt::Expr(Expr::Verbatim(empty), Some(_))`
+    // (there is no `Stmt::Empty`), and the diagnostic anchors the
+    // `#[test]` attribute at line 1.
+    let src = r"#[test]
+fn b() {
+    // kept for later
+    ;
+}
+";
+    let diags = audit_rust_tests("crates/demo/src/lib.rs", src);
+    let empty_bodies: Vec<_> = diags
+        .iter()
+        .filter(|d| d.kind == CheckKind::EmptyTestBody)
+        .collect();
+    assert_eq!(
+        empty_bodies.len(),
+        1,
+        "expected one EmptyTestBody: {diags:?}"
+    );
+    assert_eq!(
+        empty_bodies[0].line, 1,
+        "attribute line must be reported: {diags:?}"
+    );
+    assert_eq!(empty_bodies[0].message, "test `b` has an empty body");
+}
