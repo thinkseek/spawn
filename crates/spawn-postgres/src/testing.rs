@@ -210,6 +210,226 @@ impl Drop for TestSchema {
     }
 }
 
+/// A database of the test's own on the server `SPAWN_TEST_DATABASE_URL`
+/// names, named in the same `spawn_test_<pid>_<nanos>_<n>_<case>` style as
+/// [`TestSchema`] (with a `spawn_db_` prefix so the two kinds are told
+/// apart), created immediately and dropped, with the four per-database
+/// logins the migration makes for it, when the guard goes — whether the
+/// test passed or failed (unless `SPAWN_TEST_KEEP_FAILED=1`, which keeps it
+/// and names it, as for [`TestSchema`]).
+///
+/// A stress test whose sampler counts
+/// `pg_stat_activity where datname = current_database()` needs a database
+/// exclusive to it: the tests of one `cargo test` run share the database
+/// `SPAWN_TEST_DATABASE_URL` names and each uses a schema of its own, so the
+/// count in that shared database includes every other test's connections
+/// (a full package run read 83 against a 22-connection bound). In this
+/// database `current_database()` holds only the system under test's
+/// connections — every pool and helper the test started connects here — so
+/// the bound's whole-footprint meaning (all pools, under 1C1G) is unchanged.
+///
+/// The name is kept short enough that the per-database role names
+/// `spawn_<base>_<name>` stay within PostgreSQL's 63-byte identifier limit,
+/// which is exactly the condition `spawn_login_role` uses to name them
+/// `<base>_<database>` instead of its hashed fallback; the drop therefore
+/// removes precisely the roles the migration made.
+///
+/// Hold the guard before the connections that use the database, so those
+/// are dropped first (a guard declared first is dropped last). The drop
+/// runs `DROP DATABASE ... WITH (FORCE)` to terminate connections a
+/// detached worker still holds, then drops the four roles; a cleanup
+/// failure is reported, never panicked on (a panic while a failing test
+/// unwinds would abort the test binary).
+#[derive(Debug)]
+pub struct TestDatabase {
+    name: String,
+    /// The URL the guard was made from (the shared test database, or the
+    /// gate's per-run database): used to create and to drop. Never printed.
+    control_url: crate::SecretString,
+    /// The same server and credentials, naming this guard's database.
+    url: crate::SecretString,
+    keep_failed: bool,
+}
+
+impl TestDatabase {
+    /// A fresh database named for `case` and create it on the test server.
+    ///
+    /// The name is `spawn_db_<pid>_<nanos>_<ordinal>_<case>`, all lowercase
+    /// ASCII letters, digits and `_`. `case` should be a short token (the
+    /// stress cases use `serve1k` and `gw1k`): the longest per-database
+    /// role is `spawn_node_gateway_<name>` and must fit 63 bytes.
+    ///
+    /// # Panics
+    ///
+    /// When `SPAWN_TEST_DATABASE_URL` is unset, `case` is not bare
+    /// `[a-z0-9_]+`, the generated name is too long for the per-database
+    /// role names, or the database cannot be created (the test login needs
+    /// `CREATEDB`, as the per-test databases in `tests/roles.rs` already
+    /// require).
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(case: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        assert!(
+            !case.is_empty()
+                && case
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+            "a test database's case is lowercase letters, digits and _: {case:?}"
+        );
+        let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let control = std::env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
+            panic!("{TEST_DATABASE_URL} must point at a disposable database; tests do not skip")
+        });
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let name = format!(
+            "spawn_db_{}_{nanos:x}_{ordinal:x}_{case}",
+            std::process::id()
+        );
+        // `spawn_login_role` takes the short branch only when
+        // length(p_base) + 1 + length(database) <= 63; the longest base is
+        // `spawn_node_gateway` (18). Assert the same invariant so the drop
+        // can name exactly the roles the migration created.
+        assert!(
+            name.len() + 1 + "spawn_node_gateway".len() <= 63,
+            "test database name too long for the per-database role names: {name}"
+        );
+        let keep_failed = std::env::var(KEEP_FAILED).is_ok_and(|value| value == "1");
+        let mut admin = client(&control).expect("connect to the test server to create a database");
+        admin
+            .batch_execute(&format!("create database {name}"))
+            .expect("create the test database");
+        let url = url_with_database(&control, &name)
+            .expect("the new database's URL keeps the server and credentials");
+        Self {
+            name,
+            control_url: crate::SecretString::new(control),
+            url: crate::SecretString::new(url),
+            keep_failed,
+        }
+    }
+
+    /// The database's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// A URL to this database: the control URL's scheme, credentials, host,
+    /// port and parameters, with the database replaced (never printed: it
+    /// may hold a password).
+    pub fn url(&self) -> &str {
+        self.url.expose_secret()
+    }
+
+    /// A migrated owner store in this database: connected with the test
+    /// connect options and migrated (the migration creates the schema
+    /// objects in the default search path and provisions the four
+    /// per-database logins and their passwords).
+    ///
+    /// # Panics
+    ///
+    /// When the store cannot connect or migrate.
+    pub fn store(&self) -> PostgresStore {
+        let store = PostgresStore::connect_with_options(self.url(), &test_connect_options())
+            .unwrap_or_else(|error| panic!("connect to test database {}: {error}", self.name));
+        store
+            .migrate()
+            .unwrap_or_else(|error| panic!("migrate test database {}: {error}", self.name));
+        store
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let failed = std::thread::panicking();
+        if failed && self.keep_failed {
+            eprintln!(
+                "the failed test's database is kept: {} (in the server {TEST_DATABASE_URL} names; \
+                 {KEEP_FAILED}=1)",
+                self.name
+            );
+            return;
+        }
+        let cleaned = client(self.control_url.expose_secret()).and_then(|mut admin| {
+            // Separate simple-query calls: DROP DATABASE cannot run inside a
+            // multi-statement implicit transaction. The SET is session-local
+            // to this cleanup connection and bounds the drop's lock wait.
+            let _ = admin.batch_execute("set lock_timeout = '5s'");
+            admin
+                .batch_execute(&format!(
+                    "drop database if exists {} with (force)",
+                    self.name
+                ))
+                .map_err(|error| error.to_string())?;
+            // The migration made one cluster-wide login per base name, named
+            // after this database by `spawn_login_role`; drop them so repeated
+            // runs do not accumulate roles on the shared test server. The
+            // force drop above terminated any backend still using them and
+            // removed the privileges recorded inside this database.
+            for base in crate::LOGINS {
+                let role = format!("{base}_{}", self.name);
+                let _ = admin.batch_execute(&format!("drop role if exists {role}"));
+            }
+            Ok(())
+        });
+        match cleaned {
+            Err(error) => eprintln!("cannot drop the test database {}: {error}", self.name),
+            Ok(()) if failed => eprintln!(
+                "the failed test's database is dropped: {} ({KEEP_FAILED}=1 keeps it)",
+                self.name
+            ),
+            Ok(()) => {}
+        }
+    }
+}
+
+/// Replace the database path of a postgres URL with `db`, keeping scheme,
+/// user info, host, port and query parameters. `db` is a bare
+/// `[a-z0-9_]+` identifier (the generated names are), so it needs no
+/// percent-encoding. The rebuilt URL is parsed back with the driver and
+/// checked to name `db` and the same server and credentials as the input.
+fn url_with_database(url: &str, db: &str) -> Result<String, String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "the test URL must be scheme://...".to_string())?;
+    // The authority ends at the first literal '/', '?' or '#'. Percent-encoded
+    // socket directories (%2F) are not literal slashes and stay in the host.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    let query = tail.find('?').map(|index| &tail[index..]);
+    let mut rebuilt = format!("{scheme}://{authority}/{db}");
+    if let Some(query) = query {
+        // A `dbname=` query parameter overrides the path in libpq; drop any
+        // such pair so the path replacement is authoritative.
+        let kept: Vec<&str> = query[1..]
+            .split('&')
+            .filter(|pair| !pair.starts_with("dbname=") && !pair.is_empty())
+            .collect();
+        if !kept.is_empty() {
+            rebuilt.push('?');
+            rebuilt.push_str(&kept.join("&"));
+        }
+    }
+    let original: postgres::Config = url
+        .parse()
+        .map_err(|error: postgres::Error| error.to_string())?;
+    let parsed: postgres::Config = rebuilt
+        .parse()
+        .map_err(|error: postgres::Error| error.to_string())?;
+    if parsed.get_dbname() != Some(db) {
+        return Err("the rebuilt URL does not name the new database".to_string());
+    }
+    if parsed.get_user() != original.get_user()
+        || parsed.get_hosts() != original.get_hosts()
+        || parsed.get_ports() != original.get_ports()
+    {
+        return Err("the rebuilt URL changed the server or credentials".to_string());
+    }
+    Ok(rebuilt)
+}
+
 /// `fleet_health`'s statement, for a test to read its plan (its
 /// interventions count must read the day, not the log: tests/experience.rs).
 pub const FLEET_HEALTH: &str = crate::fleet::FLEET_HEALTH;
@@ -228,7 +448,7 @@ pub const NODE_MEMBERS: &str = crate::nodes::MEMBERS;
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods)]
-    use super::TestSchema;
+    use super::{TestDatabase, TestSchema};
 
     fn exists(name: &str) -> bool {
         let url = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
@@ -373,6 +593,111 @@ mod tests {
     fn two_schemas_named_at_once_differ() {
         let first = TestSchema::new("same");
         let second = TestSchema::new("same");
+        assert_ne!(first.name(), second.name());
+    }
+
+    fn database_exists(admin: &mut postgres::Client, name: &str) -> i64 {
+        admin
+            .query_one(
+                "select count(*) from pg_database where datname = $1",
+                &[&name],
+            )
+            .expect("count databases")
+            .get(0)
+    }
+
+    fn role_exists(admin: &mut postgres::Client, role: &str) -> i64 {
+        admin
+            .query_one("select count(*) from pg_roles where rolname = $1", &[&role])
+            .expect("count roles")
+            .get(0)
+    }
+
+    /// A passed test's own database, with the four per-database logins the
+    /// migration makes, goes with its guard; the database URL names it and
+    /// connects.
+    #[test]
+    fn a_database_goes_with_a_passed_test_and_its_logins() {
+        let database = TestDatabase::new("guard_db");
+        let name = database.name().to_string();
+        let url = database.url().to_string();
+        let store = database.store();
+        drop(store);
+
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let mut admin = super::client(&control).expect("connect to the control server");
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            1,
+            "the database was created"
+        );
+        for base in crate::LOGINS {
+            let role = format!("{base}_{name}");
+            assert_eq!(
+                role_exists(&mut admin, &role),
+                1,
+                "the migration made {role}"
+            );
+        }
+
+        let mut own =
+            postgres::Client::connect(&url, postgres::NoTls).expect("connect to the own database");
+        let current: String = own
+            .query_one("select current_database()", &[])
+            .expect("current database")
+            .get(0);
+        assert_eq!(current, name);
+        drop(own);
+
+        drop(database);
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            0,
+            "the database is dropped"
+        );
+        for base in crate::LOGINS {
+            let role = format!("{base}_{name}");
+            assert_eq!(
+                role_exists(&mut admin, &role),
+                0,
+                "the role {role} is dropped"
+            );
+        }
+    }
+
+    /// A failed test's own database goes with its guard as the test unwinds,
+    /// exactly as [`TestSchema`]'s does.
+    #[test]
+    fn a_failed_tests_database_is_dropped_as_it_unwinds() {
+        let name = std::thread::spawn(|| {
+            let database = TestDatabase::new("guard_db_fail");
+            let name = database.name().to_string();
+            drop(database.store());
+            std::panic::panic_any(name);
+        })
+        .join()
+        .expect_err("the case fails")
+        .downcast::<String>()
+        .expect("its database's name");
+        let control = std::env::var(super::TEST_DATABASE_URL).expect("the test database");
+        let mut admin = super::client(&control).expect("connect to the control server");
+        assert_eq!(
+            database_exists(&mut admin, &name),
+            0,
+            "a failed test's database is dropped"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a test database's case is lowercase letters, digits and _")]
+    fn a_database_case_that_is_no_bare_identifier_is_refused() {
+        let _ = TestDatabase::new("x; drop database postgres");
+    }
+
+    #[test]
+    fn two_databases_named_at_once_differ() {
+        let first = TestDatabase::new("same");
+        let second = TestDatabase::new("same");
         assert_ne!(first.name(), second.name());
     }
 }

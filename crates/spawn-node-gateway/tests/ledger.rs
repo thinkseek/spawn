@@ -28,7 +28,7 @@ use spawn_node_proto::grant::JobKind;
 use spawn_node_proto::heartbeat::Ack;
 use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey};
-use spawn_postgres::testing::TestSchema;
+use spawn_postgres::testing::{TestDatabase, TestSchema};
 use spawn_postgres::{
     ConnectOptions, NodeAction, PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec,
     RemoteJobState,
@@ -742,10 +742,18 @@ fn thousand_concurrent_gateway_requests_stay_bounded_under_1c1g_pg() {
     const NODES: usize = 100;
     const CONCURRENCY: usize = 1000;
 
-    let schema = TestSchema::new("gw_stress_1000");
-    let owner = schema.store();
+    // The sampler counts every backend in `current_database()`. The shared
+    // `SPAWN_TEST_DATABASE_URL` database also carries the other parallel
+    // ledger cases and the rest of the workspace's suites, which polluted
+    // the count past the 22 bound (the base run read 81). This test owns a
+    // database of its own: the guard creates it, migrates it (provisioning
+    // the four per-database logins) and drops it with those logins when the
+    // test ends, including after a panic. The bound then covers only this
+    // gateway's whole footprint (workers, owner and observer).
+    let database = TestDatabase::new("gw1k");
+    let owner = database.store();
     let base_gw_url =
-        spawn_postgres::role_url_with_passfile(&schema_url(&schema), "spawn_node_gateway", None)
+        spawn_postgres::role_url_with_passfile(database.url(), "spawn_node_gateway", None)
             .expect("gateway url");
     let sep = if base_gw_url.contains('?') { '&' } else { '?' };
     let gateway_url = format!("{base_gw_url}{sep}application_name=spawn_gw_stress_1000");
@@ -771,7 +779,7 @@ fn thousand_concurrent_gateway_requests_stay_bounded_under_1c1g_pg() {
     let boot = boot_id();
     let signers = enroll_stress_nodes(&owner, &harness, &spec_bytes, &beat_bytes, &boot, NODES);
 
-    let observer = postgres::Client::connect(schema.url(), postgres::NoTls).expect("observer pg");
+    let observer = postgres::Client::connect(database.url(), postgres::NoTls).expect("observer pg");
     let sampling = Arc::new(AtomicBool::new(true));
     let monitor = spawn_gw_activity_sampler(observer, &sampling);
     let (mut latencies_us, ok, failures, too_many_clients, elapsed) =
