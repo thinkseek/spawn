@@ -130,6 +130,19 @@ pub fn redact_event(kind: &mut EventKind) {
     }
 }
 
+/// The key a credential-bearing `text` is kept under:
+/// `[redacted]:sha256:<32 hex>`, the first 128 bits of its SHA-256. The
+/// same for the same text, distinct for distinct texts, no credential in
+/// it; never a key [`safe_key`] keeps as sent.
+pub(crate) fn redacted_key(text: &str) -> String {
+    format!("{REDACTED}:sha256:{}", key_digest(text))
+}
+
+/// The first 128 bits of `text`'s SHA-256, in hex.
+fn key_digest(text: &str) -> String {
+    crate::node_proto::codec::sha256_hex(text.as_bytes())[..32].to_string()
+}
+
 /// The key `text` (a node's key or message id) is kept under, the same
 /// for the same text and distinct for distinct texts, with no credential
 /// in it:
@@ -141,11 +154,10 @@ pub fn redact_event(kind: &mut EventKind) {
 ///   never alias a credential's;
 /// - any other: itself.
 pub(crate) fn safe_key(text: &str) -> String {
-    let digest = || crate::node_proto::codec::sha256_hex(text.as_bytes())[..32].to_string();
     if redact(text) != text {
-        format!("{REDACTED}:sha256:{}", digest())
+        redacted_key(text)
     } else if text.starts_with(&format!("{REDACTED}:")) || text.starts_with("literal:") {
-        format!("literal:sha256:{}", digest())
+        format!("literal:sha256:{}", key_digest(text))
     } else {
         text.to_string()
     }
