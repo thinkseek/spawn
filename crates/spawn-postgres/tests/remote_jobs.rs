@@ -1457,6 +1457,53 @@ fn v1_beat_build_sha_and_node_version_project_into_node_v1_and_nodes_v1() {
 }
 
 #[test]
+fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
+    let (store, schema) = store("rj_beat_memory");
+    let n1 = enroll(&store, "nmem1", 71, &json!({}));
+    let b1 = boot(1);
+    let memory = |row: &spawn_postgres::NodeV1| (row.mem_total_bytes, row.mem_avail_bytes);
+
+    // A daemon that sends no memory block reads as none.
+    assert_eq!(
+        beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
+        true
+    );
+    let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+    assert_eq!(memory(&row), (None, None));
+
+    // The flat memory block projects into node_v1 and nodes_v1.
+    let total: u64 = 2_162_164_400_128;
+    let avail: u64 = 2_138_391_445_504;
+    let mut with_memory = beat(&[], &[], 2, 1024);
+    with_memory["mem_total_bytes"] = json!(total);
+    with_memory["mem_avail_bytes"] = json!(avail);
+    with_memory["ephemeral_ram_budget_bytes"] = json!(0);
+    with_memory["mem_available_mb"] = json!(avail / (1024 * 1024));
+    assert_eq!(beat_once(&store, &n1, &b1, 2, &with_memory)["ok"], true);
+    let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+    assert_eq!(memory(&row), (Some(total), Some(avail)));
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "nmem1").expect("nmem1");
+    assert_eq!(memory(one), (Some(total), Some(avail)));
+
+    // Malformed values (written around the gateway) read as none.
+    let mut client = admin(&schema);
+    for bad in [json!(-1), json!(1.5), json!("2162164400128"), json!([1])] {
+        client
+            .execute(
+                "update spawn_node_state
+                    set beat = beat || jsonb_build_object('mem_total_bytes', $1::jsonb,
+                                                          'mem_avail_bytes', $1::jsonb)
+                  where name = 'nmem1'",
+                &[&bad],
+            )
+            .expect("write a malformed beat");
+        let row = store.node_v1("nmem1").expect("node_v1").expect("row");
+        assert_eq!(memory(&row), (None, None), "{bad}");
+    }
+}
+
+#[test]
 fn spawn_reader_reads_nodes_v1_with_build_sha_and_node_version_without_secrets() {
     let (store, schema) = store("rj_reader_nodes_v1");
     let n1 = enroll(&store, "n252", 61, &json!({}));

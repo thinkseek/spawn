@@ -634,6 +634,14 @@ pub struct NodeV1 {
     /// Available host memory in MiB (`beat.mem_available_mb`), if reported.
     #[serde(default)]
     pub mem_available_mb: Option<u64>,
+    /// The host's total memory in bytes as the node measured it
+    /// (`beat.mem_total_bytes`), if reported.
+    #[serde(default)]
+    pub mem_total_bytes: Option<u64>,
+    /// The host's available memory in bytes as the node measured it
+    /// (`beat.mem_avail_bytes`, sent together with `mem_total_bytes`), if reported.
+    #[serde(default)]
+    pub mem_avail_bytes: Option<u64>,
     /// Free ephemeral tmpfs budget in MiB (`beat.tmpfs_budget_mb.free`), if reported.
     #[serde(default)]
     pub tmpfs_free_mb: Option<u64>,
@@ -671,6 +679,10 @@ struct RawNodeV1 {
     load1_milli: Option<u64>,
     #[serde(default)]
     mem_available_mb: Option<u64>,
+    #[serde(default)]
+    mem_total_bytes: Option<u64>,
+    #[serde(default)]
+    mem_avail_bytes: Option<u64>,
     #[serde(default)]
     tmpfs_free_mb: Option<u64>,
     #[serde(default)]
@@ -715,6 +727,8 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             node_version: raw.node_version,
             load1_milli: raw.load1_milli,
             mem_available_mb: raw.mem_available_mb,
+            mem_total_bytes: raw.mem_total_bytes,
+            mem_avail_bytes: raw.mem_avail_bytes,
             tmpfs_free_mb: raw.tmpfs_free_mb,
             tmpfs_total_mb: raw.tmpfs_total_mb,
             capacities: raw.capacities,
@@ -726,7 +740,8 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// (`spawn_node_state.beat`), each null unless well formed: `power` an
 /// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
 /// printable ASCII characters, non-negative integer telemetry fields
-/// (`load1_milli`, `mem_available_mb`, `tmpfs_free_mb`, `tmpfs_total_mb`),
+/// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
+/// `tmpfs_free_mb`, `tmpfs_total_mb`),
 /// and `capacities` object. The gateway refuses a beat with a malformed
 /// one; the checks here keep a row written another way from reaching the
 /// readers.
@@ -749,6 +764,14 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         case when jsonb_typeof(n.beat -> 'mem_available_mb') = 'number'
                   and (n.beat ->> 'mem_available_mb') ~ '^[0-9]{1,18}$'
              then n.beat -> 'mem_available_mb' end,
+        'mem_total_bytes',
+        case when jsonb_typeof(n.beat -> 'mem_total_bytes') = 'number'
+                  and (n.beat ->> 'mem_total_bytes') ~ '^[0-9]{1,18}$'
+             then n.beat -> 'mem_total_bytes' end,
+        'mem_avail_bytes',
+        case when jsonb_typeof(n.beat -> 'mem_avail_bytes') = 'number'
+                  and (n.beat ->> 'mem_avail_bytes') ~ '^[0-9]{1,18}$'
+             then n.beat -> 'mem_avail_bytes' end,
         'tmpfs_free_mb',
         case when jsonb_typeof(n.beat #> '{tmpfs_budget_mb,free}') = 'number'
                   and (n.beat #>> '{tmpfs_budget_mb,free}') ~ '^[0-9]{1,18}$'
@@ -1391,6 +1414,8 @@ mod tests {
             "node_version": null,
             "load1_milli": null,
             "mem_available_mb": null,
+            "mem_total_bytes": null,
+            "mem_avail_bytes": null,
             "tmpfs_free_mb": null,
             "tmpfs_total_mb": null,
             "capacities": null,
@@ -1450,16 +1475,24 @@ mod tests {
         assert_eq!(active.status, NodeStatus::Active);
         assert_eq!(active.load1_milli, None);
         assert_eq!(active.mem_available_mb, None);
+        assert_eq!(
+            (active.mem_total_bytes, active.mem_avail_bytes),
+            (None, None)
+        );
 
         let mut with_telemetry = base_node_json();
         with_telemetry["load1_milli"] = json!(2450);
         with_telemetry["mem_available_mb"] = json!(18_432);
+        with_telemetry["mem_total_bytes"] = json!(34_359_738_368_u64);
+        with_telemetry["mem_avail_bytes"] = json!(19_327_352_832_u64);
         with_telemetry["tmpfs_free_mb"] = json!(4096);
         with_telemetry["tmpfs_total_mb"] = json!(8192);
         with_telemetry["capacities"] = json!({"gate_sandbox": {"free": 3, "total": 4}});
         let parsed: NodeV1 = serde_json::from_value(with_telemetry).unwrap();
         assert_eq!(parsed.load1_milli, Some(2450));
         assert_eq!(parsed.mem_available_mb, Some(18_432));
+        assert_eq!(parsed.mem_total_bytes, Some(34_359_738_368));
+        assert_eq!(parsed.mem_avail_bytes, Some(19_327_352_832));
         assert_eq!(parsed.tmpfs_free_mb, Some(4096));
         assert_eq!(parsed.tmpfs_total_mb, Some(8192));
         assert_eq!(
