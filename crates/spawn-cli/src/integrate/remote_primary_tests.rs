@@ -126,12 +126,22 @@ fn settings(dir: &Path, believe_reject: bool, wait: Duration) -> PrimarySettings
     PrimarySettings {
         fallback: remote::Fallback::FallbackLocal,
         believe_reject,
-        artifacts: dir.join("artifacts"),
-        results: dir.join("results"),
+        spool: remote::Spool::Shared {
+            artifacts: dir.join("artifacts"),
+            results: dir.join("results"),
+        },
         cargo_home: cargo_home(dir),
         queue_wait: wait,
         every: Duration::from_millis(20),
         limit: Duration::from_mins(2),
+    }
+}
+
+/// The two directories of a shared [`remote::Spool`]: artifacts, results.
+fn shared(settings: &PrimarySettings) -> (PathBuf, PathBuf) {
+    match &settings.spool {
+        remote::Spool::Shared { artifacts, results } => (artifacts.clone(), results.clone()),
+        remote::Spool::Bridge(bridge) => panic!("not shared: {bridge:?}"),
     }
 }
 
@@ -200,7 +210,7 @@ impl Fixture {
     }
 
     fn results(&self) -> PathBuf {
-        self.primary.settings.results.clone()
+        shared(&self.primary.settings).1
     }
 
     /// A node enrolled holding what the gate requires.
@@ -348,8 +358,7 @@ fn the_primary_path_on_needs_its_directories_and_m3b_is_its_own_switch() {
     assert!(!on.believe_reject, "M3a by default");
     assert_eq!(on.queue_wait, Duration::from_secs(30));
     assert_eq!(on.cargo_home, PathBuf::from("/h/.cargo"));
-    assert_eq!(on.artifacts, PathBuf::from("/a"));
-    assert_eq!(on.results, PathBuf::from("/r"));
+    assert_eq!(shared(&on), (PathBuf::from("/a"), PathBuf::from("/r")));
     let m3b = remote::primary_settings(env(&[
         ("SPAWN_GATE_REMOTE", "node"),
         ("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "1"),
@@ -469,7 +478,7 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
         roles,
         ["delta_bundle", "baseline_bundle", "controller_pack"]
     );
-    let artifacts = remote::Artifacts::new(world.primary.settings.artifacts.clone());
+    let artifacts = remote::Artifacts::new(shared(&world.primary.settings).0);
     for url in grant["spec"]["artifact_urls"].as_array().expect("urls") {
         let digest = spawn_cas::Digest::parse(url["digest"].as_str().unwrap()).expect("a digest");
         let bytes = std::fs::read(artifacts.path_of(&digest)).expect("published");
@@ -477,10 +486,8 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
     }
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(
-            world
-                .primary
-                .settings
-                .artifacts
+            shared(&world.primary.settings)
+                .0
                 .join(remote::REGISTRY_MANIFEST),
         )
         .expect("the registry's manifest"),
@@ -1059,7 +1066,10 @@ fn a_job_no_node_leases_in_its_wait_is_taken_back_and_judged_here() {
 #[test]
 fn a_take_back_that_loses_to_a_lease_waits_for_the_nodes_result() {
     let world = Fixture::new("race", false, Duration::ZERO);
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     let job_id = remote::enqueue(&world.ledger.store, &job).expect("queued");
     // The integrator read it queued, past its wait ...
     let stale = world
@@ -1110,7 +1120,10 @@ fn follow(world: &Fixture, job: &GateJob) -> PrimaryOutcome {
 #[test]
 fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let world = Fixture::new("stopped", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let since = Instant::now();
     let stop = || since.elapsed() > Duration::from_millis(200);
@@ -1132,7 +1145,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let leased = Fixture::new("stopped_leased", false, Duration::from_secs(30));
     let job = leased
         .primary
-        .publish(&leased.request())
+        .publish(&leased.request(), &|| false)
         .expect("published");
     remote::enqueue(&leased.ledger.store, &job).expect("queued");
     let mut node = leased.node("n1");
@@ -1157,7 +1170,10 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
 #[test]
 fn a_lease_fenced_back_to_the_queue_is_waited_for_again() {
     let world = Fixture::new("fenced", false, Duration::from_millis(1500));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut first = world.node("na");
     assert_eq!(first.beat().len(), 1);
@@ -1194,7 +1210,10 @@ fn a_lease_fenced_back_to_the_queue_is_waited_for_again() {
 #[test]
 fn a_predecessors_queued_gate_job_is_taken_back_at_the_first_pass() {
     let world = Fixture::new("orphans", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     let id = remote::enqueue(&world.ledger.store, &job).expect("queued");
     let off = Integrator::new(
         world.dir.0.join("host-off"),
@@ -1227,7 +1246,10 @@ fn a_predecessors_queued_gate_job_is_taken_back_at_the_first_pass() {
     // Once: a job queued later is this integrator's own business.
     let later = remote::enqueue(
         &world.ledger.store,
-        &world.primary.publish(&world.request()).expect("published"),
+        &world
+            .primary
+            .publish(&world.request(), &|| false)
+            .expect("published"),
     )
     .expect("queued");
     on.pass_on(&world.ledger.store).expect("the next pass");
@@ -1329,7 +1351,7 @@ impl World {
             .map(|path| vec![("PATH".to_string(), path)])
             .unwrap_or_default();
         let settings = settings(&dir.0, false, Duration::from_secs(30));
-        let (cargo, results) = (settings.cargo_home.clone(), settings.results.clone());
+        let (cargo, results) = (settings.cargo_home.clone(), shared(&settings).1);
         let integrator = configure(
             Integrator::new(
                 dir.0.join("host"),
@@ -1718,7 +1740,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
     let world = Fixture::new("repack_gate_script", false, Duration::from_secs(30));
     let first = world
         .primary
-        .publish(&world.request())
+        .publish(&world.request(), &|| false)
         .expect("first publish");
     let pack_digest = |job: &remote::GateJob| -> String {
         job.artifacts
@@ -1736,7 +1758,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
 
     let second = world
         .primary
-        .publish(&world.request())
+        .publish(&world.request(), &|| false)
         .expect("second publish");
     let second_pack = pack_digest(&second);
     assert_eq!(first.inputs["controller"], second.inputs["controller"]);
@@ -1750,8 +1772,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
     );
 
     let parsed = spawn_cas::Digest::parse(&second_pack).expect("digest");
-    let pack_path =
-        remote::Artifacts::new(world.primary.settings.artifacts.clone()).path_of(&parsed);
+    let pack_path = remote::Artifacts::new(shared(&world.primary.settings).0).path_of(&parsed);
     let extracted = std::process::Command::new("tar")
         .args(["-xOf"])
         .arg(&pack_path)
@@ -1917,4 +1938,1490 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
     assert!(reason.contains("judging the head"), "{reason}");
     assert!(gated[0]["head_base"].is_string(), "{gated:?}");
     assert!(required.ledger.records("task.landed").is_empty());
+}
+
+// ---- The gateway on another host: its loopback admin bridge. ----
+
+/// The bridge token the tests use.
+const ADMIN_TOKEN: &str = "admin-bridge-test-token-0123456789";
+
+/// A token file (0600) holding `token`.
+fn token_file(dir: &Path, token: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(format!("admin-{}.token", token.len()));
+    std::fs::write(&path, format!("{token}\n")).expect("a token file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+    path
+}
+
+/// `SPAWN_GATE_REMOTE=node(-required)` reaches a gateway on another host
+/// through its admin bridge (`SPAWN_NODE_GATEWAY_ADMIN_URL` and its token
+/// file) instead of shared directories: loopback only, both or neither,
+/// never beside the directories, the token never shown.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole() {
+    let dir = Scratch::new("admin-settings");
+    // Paths as the environment holds them (kept for the test's life).
+    let text = |path: PathBuf| -> &'static str {
+        Box::leak(path.to_string_lossy().to_string().into_boxed_str())
+    };
+    let token = text(token_file(&dir.0, ADMIN_TOKEN));
+    let bridge = |url: &'static str| -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("SPAWN_GATE_REMOTE", "node-required"),
+            (remote::ADMIN_URL_ENV, url),
+            (remote::ADMIN_TOKEN_FILE_ENV, token),
+            ("CARGO_HOME", "/c"),
+        ]
+    };
+    for url in [
+        "http://127.0.0.1:18097",
+        "http://127.0.0.1:18097/",
+        " http://127.0.0.2:9 ",
+        "http://[::1]:18097",
+    ] {
+        let on = remote::primary_settings(lookup(&bridge(url)))
+            .unwrap_or_else(|error| panic!("{url}: {error}"))
+            .expect("on");
+        assert!(matches!(on.spool, remote::Spool::Bridge(_)), "{url}");
+        assert_eq!(on.fallback, remote::Fallback::RemoteRequired);
+        assert!(
+            !format!("{on:?}").contains(ADMIN_TOKEN),
+            "the token is never shown"
+        );
+    }
+
+    let short = text(token_file(&dir.0, "short-token"));
+    let open = dir.0.join("open.token");
+    std::fs::write(&open, format!("{ADMIN_TOKEN}\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let open = text(open);
+    let missing = text(dir.0.join("missing.token"));
+    // Owner-executable, a link to a good token, one byte over the most.
+    let exec = dir.0.join("exec.token");
+    std::fs::write(&exec, format!("{ADMIN_TOKEN}\n")).unwrap();
+    let link = dir.0.join("link.token");
+    std::os::unix::fs::symlink(token, &link).unwrap();
+    let huge = dir.0.join("huge.token");
+    std::fs::write(&huge, "x".repeat(4097)).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (exec, link, huge) = (text(exec), text(link), text(huge));
+    let mut refused: Vec<Vec<(&'static str, &'static str)>> = Vec::new();
+    for url in [
+        "http://0.0.0.0:18097",
+        "http://10.0.0.5:18097",
+        "http://35.215.71.93:18097",
+        "https://127.0.0.1:18097",
+        "http://localhost:18097",
+        "http://127.0.0.1:18097/internal",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "127.0.0.1:18097",
+    ] {
+        refused.push(bridge(url));
+    }
+    let url = "http://127.0.0.1:18097";
+    // Half the bridge.
+    refused.push(vec![
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ADMIN_URL_ENV, url),
+        ("CARGO_HOME", "/c"),
+    ]);
+    refused.push(vec![
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ADMIN_TOKEN_FILE_ENV, token),
+        ("CARGO_HOME", "/c"),
+    ]);
+    // Both ways at once, whole or half.
+    refused.push(
+        [
+            bridge(url),
+            vec![(remote::ARTIFACTS_ENV, "/a"), (remote::RESULTS_ENV, "/r")],
+        ]
+        .concat(),
+    );
+    refused.push([bridge(url), vec![(remote::RESULTS_ENV, "/r")]].concat());
+    // A token file that is not one.
+    for file in ["relative.token", short, open, missing, exec, link, huge] {
+        refused.push(vec![
+            ("SPAWN_GATE_REMOTE", "node"),
+            (remote::ADMIN_URL_ENV, url),
+            (remote::ADMIN_TOKEN_FILE_ENV, file),
+            ("CARGO_HOME", "/c"),
+        ]);
+    }
+    for pairs in &refused {
+        let error = remote::primary_settings(lookup(pairs))
+            .err()
+            .unwrap_or_else(|| panic!("{pairs:?} is taken"));
+        assert!(error.contains("SPAWN_"), "{pairs:?}: {error}");
+        assert!(
+            !error.contains(ADMIN_TOKEN),
+            "{pairs:?}: the token is never shown"
+        );
+    }
+
+    // The shared directories alone are as before.
+    let shared = remote::primary_settings(lookup(&[
+        ("SPAWN_GATE_REMOTE", "node"),
+        (remote::ARTIFACTS_ENV, "/a"),
+        (remote::RESULTS_ENV, "/r"),
+        ("CARGO_HOME", "/c"),
+    ]))
+    .unwrap()
+    .expect("on");
+    assert_eq!(
+        shared.spool,
+        remote::Spool::Shared {
+            artifacts: PathBuf::from("/a"),
+            results: PathBuf::from("/r"),
+        }
+    );
+}
+
+/// What a fake admin bridge holds and was asked.
+#[derive(Default)]
+struct BridgeState {
+    /// `(method, target, authorized)`, in order.
+    calls: Vec<(String, String, bool)>,
+    artifacts: std::collections::HashMap<String, Vec<u8>>,
+    manifest: Option<Vec<u8>>,
+    /// The next this many result reads are answered `503` (the gateway
+    /// busy, a tunnel's blip).
+    busy_reads: usize,
+    /// Every `DELETE` answered `503`, nothing removed.
+    refuse_deletes: bool,
+}
+
+/// A loopback admin bridge answering as the gateway's does (a real HTTP
+/// listener on 127.0.0.1, `100 Continue` included), its results a real
+/// directory as the gateway's spool is, recording every request.
+struct FakeBridge {
+    url: String,
+    results: PathBuf,
+    state: Arc<std::sync::Mutex<BridgeState>>,
+    server: Arc<tiny_http::Server>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeBridge {
+    fn start(results: PathBuf) -> Self {
+        std::fs::create_dir_all(&results).expect("the results directory");
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
+        let addr = server.server_addr().to_ip().expect("an IP address");
+        let state = Arc::new(std::sync::Mutex::new(BridgeState::default()));
+        let (listening, shared, spool) = (Arc::clone(&server), Arc::clone(&state), results.clone());
+        let serving = std::thread::spawn(move || {
+            for request in listening.incoming_requests() {
+                Self::answer(&shared, &spool, request);
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            results,
+            state,
+            server,
+            serving: Some(serving),
+        }
+    }
+
+    fn answer(
+        state: &std::sync::Mutex<BridgeState>,
+        spool: &Path,
+        mut request: tiny_http::Request,
+    ) {
+        use tiny_http::{Header, Response};
+        let method = request.method().as_str().to_string();
+        let target = request.url().to_string();
+        let authorized = request
+            .headers()
+            .iter()
+            .filter(|header| header.field.equiv("Authorization"))
+            .map(|header| header.value.as_str().to_string())
+            .collect::<Vec<_>>()
+            == [format!("Bearer {ADMIN_TOKEN}")];
+        let mut body = Vec::new();
+        // Says `100 Continue` to a client that expects it.
+        let _ = request.as_reader().read_to_end(&mut body);
+        let mut state = state.lock().unwrap();
+        state
+            .calls
+            .push((method.clone(), target.clone(), authorized));
+        let status = |code: u16| Response::from_data(Vec::new()).with_status_code(code);
+        let response = if !authorized {
+            status(401)
+        } else if let Some(digest) = target.strip_prefix("/internal/v1/artifacts/") {
+            match method.as_str() {
+                "HEAD" => match state.artifacts.get(digest) {
+                    Some(bytes) => status(200).with_header(
+                        Header::from_bytes("Spawn-Artifact-Size", bytes.len().to_string()).unwrap(),
+                    ),
+                    None => status(404),
+                },
+                "PUT" if format!("sha256:{}", core_sha256(&body)) == digest => {
+                    state.artifacts.insert(digest.to_string(), body);
+                    Response::from_data(b"{\"ok\":true}".to_vec()).with_status_code(200)
+                }
+                _ => status(400),
+            }
+        } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
+            state.manifest = Some(body);
+            status(200)
+        } else if let Some(rest) = target.strip_prefix("/internal/v1/results/") {
+            match (method.as_str(), rest.split_once('/')) {
+                ("GET", Some(_)) if state.busy_reads > 0 => {
+                    state.busy_reads -= 1;
+                    Response::from_data(b"{\"error\":\"io\"}".to_vec()).with_status_code(503)
+                }
+                ("GET", Some((name, file))) => match std::fs::read(spool.join(name).join(file)) {
+                    // Content-Length framed, as the gateway answers.
+                    Ok(bytes) => Response::from_data(bytes)
+                        .with_status_code(200)
+                        .with_chunked_threshold(usize::MAX),
+                    Err(_) => status(404),
+                },
+                ("DELETE", None) if state.refuse_deletes => status(503),
+                ("DELETE", None) => match std::fs::remove_dir_all(spool.join(rest)) {
+                    Ok(()) => status(200),
+                    Err(_) => status(404),
+                },
+                _ => status(400),
+            }
+        } else {
+            status(404)
+        };
+        drop(state);
+        let _ = request.respond(response);
+    }
+
+    /// The requests since the last look, as `METHOD target`; every one
+    /// carried the token.
+    fn take_calls(&self) -> Vec<String> {
+        let calls = std::mem::take(&mut self.state.lock().unwrap().calls);
+        calls
+            .into_iter()
+            .map(|(method, target, authorized)| {
+                assert!(authorized, "{method} {target} without the token");
+                format!("{method} {target}")
+            })
+            .collect()
+    }
+
+    fn bridge(&self, dir: &Path) -> remote::AdminBridge {
+        remote::AdminBridge::new(&self.url, &token_file(dir, ADMIN_TOKEN)).expect("the bridge")
+    }
+}
+
+impl Drop for FakeBridge {
+    fn drop(&mut self) {
+        self.server.unblock();
+        if let Some(serving) = self.serving.take() {
+            let _ = serving.join();
+        }
+    }
+}
+
+fn core_sha256(bytes: &[u8]) -> String {
+    spawn_core::node_proto::codec::sha256_hex(bytes)
+}
+
+/// A long deadline for a test's read.
+fn soon() -> Instant {
+    Instant::now() + Duration::from_mins(1)
+}
+
+/// A node's stored result for `job` at `epoch` in the spool `results`.
+fn store_one(results: &Path, job: &str, epoch: i64) -> (ResultMeta, Vec<u8>) {
+    let (meta, log) = fixtures::meta(
+        job,
+        epoch,
+        Some(0),
+        Some(fixtures::verdict_on("accepted", fixtures::BASE, fixtures::CANDIDATE).as_str()),
+        "| out\n",
+        "warn\n",
+        Some(&fixtures::job_inputs()),
+    );
+    fixtures::store_result(results, &meta, &log);
+    (meta, log)
+}
+
+/// The integrator's side of the bridge against a real loopback listener:
+/// an artifact is uploaded once (a second publication is one `HEAD`, the
+/// cache hit), nothing stays staged here, the registry manifest is put, a
+/// node's result is read back and its spool reclaimed; a wrong token is
+/// refused.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
+    let dir = Scratch::new("admin-bridge");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging.clone(), bridge.clone());
+
+    // An artifact: a miss, so uploaded (after 100 Continue).
+    let source = dir.0.join("package-lock.json");
+    let content: Vec<u8> = (0..200_000_u32).map(|n| (n % 247) as u8).collect();
+    std::fs::write(&source, &content).unwrap();
+    let first = artifacts.put_copy(&source, &|| false).expect("published");
+    let target = format!("/internal/v1/artifacts/{}", first.digest);
+    assert_eq!(first.size, content.len() as u64);
+    assert_eq!(
+        fake.take_calls(),
+        [format!("HEAD {target}"), format!("PUT {target}")]
+    );
+    assert_eq!(
+        fake.state
+            .lock()
+            .unwrap()
+            .artifacts
+            .get(&first.digest.to_string()),
+        Some(&content),
+        "the exact bytes"
+    );
+    // Again: the gateway holds it, so a HEAD and no upload.
+    let second = artifacts
+        .put_copy(&source, &|| false)
+        .expect("published again");
+    assert_eq!(first, second);
+    assert_eq!(fake.take_calls(), [format!("HEAD {target}")]);
+    // Nothing kept here but the scratch directory.
+    assert!(!staging.join("sha256").exists());
+    let left: Vec<_> = std::fs::read_dir(staging.join(".tmp")).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // The registry: its pack uploaded, the manifest put.
+    let cargo = cargo_home(&dir.0);
+    let manifest = artifacts
+        .registry_manifest(&cargo, &|| false)
+        .expect("the manifest");
+    let pack = format!("/internal/v1/artifacts/{}", manifest.pack.digest);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {pack}"),
+            format!("PUT {pack}"),
+            "PUT /internal/v1/registry-manifest".to_string(),
+        ]
+    );
+    assert_eq!(
+        fake.state.lock().unwrap().manifest.as_deref(),
+        Some(format!("{}\n", manifest.to_json()).as_bytes())
+    );
+    assert!(!staging.join(remote::REGISTRY_MANIFEST).exists());
+    // Again: the cached pack is still on the gateway (a HEAD), the
+    // manifest put again.
+    assert_eq!(
+        artifacts.registry_manifest(&cargo, &|| false).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("HEAD {pack}"),
+            "PUT /internal/v1/registry-manifest".to_string(),
+        ]
+    );
+
+    // A node's result, read back over the bridge and reclaimed.
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let (meta, log) = store_one(&fake.results, job, 3);
+    let spool = remote::Spool::Bridge(bridge);
+    let stored = spool
+        .read_stored(job, 3, soon(), &|| false)
+        .expect("read back");
+    assert_eq!(stored.meta, meta);
+    assert_eq!(stored.log, log);
+    assert!(
+        matches!(
+            spool.read_stored(job, 2, soon(), &|| false),
+            Err(remote::Unread::Unreadable(_))
+        ),
+        "another epoch: missing, the node's"
+    );
+    spool.reclaim(job, 3, &|| false);
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("GET /internal/v1/results/{job}.3/meta.json"),
+            format!("GET /internal/v1/results/{job}.3/log"),
+            format!("GET /internal/v1/results/{job}.2/meta.json"),
+            format!("DELETE /internal/v1/results/{job}.3"),
+        ]
+    );
+    assert!(!fake.results.join(format!("{job}.3")).exists(), "reclaimed");
+    assert!(
+        spool.read_stored(job, 3, soon(), &|| false).is_err(),
+        "gone"
+    );
+    spool.reclaim(job, 3, &|| false);
+    let _ = fake.take_calls();
+
+    // Another token: refused, and said without the token.
+    let other = "another-token-of-enough-length";
+    let wrong = remote::AdminBridge::new(&fake.url, &token_file(&dir.0, other)).unwrap();
+    let refused = wrong.head_artifact(&first.digest, soon()).expect_err("401");
+    assert!(matches!(refused, remote::BridgeFault::Permanent(_)));
+    let refused = refused.to_string();
+    assert!(refused.contains("401"), "{refused}");
+    assert!(!refused.contains(other) && !refused.contains(ADMIN_TOKEN));
+    let calls = std::mem::take(&mut fake.state.lock().unwrap().calls);
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].2, "sent without the bridge's token");
+}
+
+/// A gateway busy (`503`) or a tunnel's blip while a result is read is
+/// tried again within the judging's deadline, never the node's fault; past
+/// the deadline it is [`remote::Unread::Unreached`], and nothing is
+/// removed.
+#[test]
+fn transient_bridge_trouble_is_tried_again_and_never_the_nodes_fault() {
+    let dir = Scratch::new("admin-retry");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let (meta, _) = store_one(&fake.results, job, 1);
+    fake.state.lock().unwrap().busy_reads = 2;
+    let stored = spool
+        .read_stored(job, 1, soon(), &|| false)
+        .expect("read on the third try");
+    assert_eq!(stored.meta, meta);
+    let calls = fake.take_calls();
+    let meta_reads = format!("GET /internal/v1/results/{job}.1/meta.json");
+    assert_eq!(
+        calls.iter().filter(|call| **call == meta_reads).count(),
+        3,
+        "{calls:?}"
+    );
+
+    fake.state.lock().unwrap().busy_reads = usize::MAX;
+    let started = Instant::now();
+    let unread = spool.read_stored(
+        job,
+        1,
+        Instant::now() + Duration::from_millis(1200),
+        &|| false,
+    );
+    assert!(
+        matches!(unread, Err(remote::Unread::Unreached(_))),
+        "{unread:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "within its deadline"
+    );
+    assert!(
+        fake.take_calls()
+            .iter()
+            .all(|call| call.starts_with("GET ")),
+        "nothing removed"
+    );
+    assert!(fake.results.join(format!("{job}.1")).exists());
+
+    // Nobody listening at all: transient too.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        remote::Spool::Bridge(
+            remote::AdminBridge::new(&format!("http://{addr}"), &token_file(&dir.0, ADMIN_TOKEN))
+                .unwrap(),
+        )
+    };
+    let unread = gone.read_stored(job, 1, Instant::now() + Duration::from_millis(700), &|| {
+        false
+    });
+    assert!(
+        matches!(unread, Err(remote::Unread::Unreached(_))),
+        "{unread:?}"
+    );
+}
+
+/// A loopback server answering each connection in turn with the next of
+/// its scripted answers as soon as the request's head is in, then keeping
+/// what else the client sent (a body sent after a refusal would show).
+struct Scripted {
+    url: String,
+    seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Scripted {
+    fn start(answers: Vec<String>) -> Self {
+        Self::lingering(answers, Duration::from_millis(500))
+    }
+
+    /// As [`Self::start`], keeping each connection open up to `linger`
+    /// after its answer (until the client closes it).
+    fn lingering(answers: Vec<String>, linger: Duration) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let serving = std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(answer.as_bytes());
+                stream.set_read_timeout(Some(linger)).unwrap();
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest);
+                kept.lock().unwrap().push(rest);
+            }
+        });
+        Self {
+            url,
+            seen,
+            serving: Some(serving),
+        }
+    }
+
+    /// What came after each request's head, once every answer is given.
+    fn finish(mut self) -> Vec<Vec<u8>> {
+        if let Some(serving) = self.serving.take() {
+            serving.join().unwrap();
+        }
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+/// An answer of `status` with a JSON body.
+fn scripted_answer(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Whatever\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// What the client believes of the bridge's answers: a refusal sent
+/// before a `PUT`'s body ends it with no body sent; an answer framed two
+/// ways, or by a repeated length, is malformed; only an allowlisted error
+/// code of an answer is ever shown. Reading a result, only a `404` is
+/// evidence against it (the node's, [`remote::Unread::Unreadable`]): a
+/// refusal, an unexpected status or a malformed answer is the bridge's
+/// ([`remote::Unread::Unreached`]), and nothing is settled on it.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
+    let dir = Scratch::new("admin-answers");
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, vec![1_u8; 4 * 1024 * 1024]).unwrap();
+    let digest = spawn_cas::Digest::parse(&format!(
+        "sha256:{}",
+        core_sha256(&std::fs::read(&staged).unwrap())
+    ))
+    .unwrap();
+    let published = remote::Published {
+        digest,
+        size: 4 * 1024 * 1024,
+    };
+
+    // HEAD misses; the PUT is refused as soon as its head is in.
+    let script = Scripted::start(vec![
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        scripted_answer(413, r#"{"error":"too_large"}"#),
+    ]);
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let refused = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("413");
+    assert!(refused.contains("413 too_large"), "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "no wait for a body"
+    );
+    let seen = script.finish();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].is_empty(), "no body byte after the refusal");
+
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let secret = "do-not-show-0123456789";
+    for (answer, unreadable, shown) in [
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        ("garbage\r\n\r\n".to_string(), false, None),
+        (
+            scripted_answer(400, &format!(r#"{{"error":"{secret}"}}"#)),
+            false,
+            Some("400"),
+        ),
+        (
+            scripted_answer(400, r#"{"error":"bad_result"}"#),
+            false,
+            Some("400 bad_result"),
+        ),
+        (
+            scripted_answer(401, r#"{"error":"unauthorized"}"#),
+            false,
+            Some("401"),
+        ),
+        (
+            scripted_answer(403, r#"{"error":"forbidden"}"#),
+            false,
+            Some("403"),
+        ),
+        (
+            scripted_answer(404, r#"{"error":"not_found"}"#),
+            true,
+            Some("404"),
+        ),
+        // A status of four digits, or one run into its reason: no status.
+        (
+            "HTTP/1.1 4040 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404x Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // A header's name with a space before its colon, or around it: no
+        // token, so no length (never a 404 read as one).
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length : 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\n Content-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\n: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // A control byte in the reason: NUL, DEL, another CTL.
+        (
+            "HTTP/1.1 404 Not\0Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not\x7fFound\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not\x1bFound\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // A control byte in a header's value.
+        (
+            "HTTP/1.1 404 Not Found\r\nX-Note: a\0b\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // Not the protocol spoken.
+        (
+            "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        // A status line cut off at a lone CR, then the end of the stream;
+        // a head that never ends in a blank line; a bare LF.
+        ("HTTP/1.1 404 Not Found\r".to_string(), false, None),
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\nContent-Length: 0\n\n".to_string(),
+            false,
+            None,
+        ),
+    ] {
+        let script = Scripted::start(vec![answer.clone()]);
+        let bridge =
+            remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+        let started = Instant::now();
+        let unread = bridge.read_stored(job, 1, soon(), &|| false);
+        let why = match (&unread, unreadable) {
+            (Err(remote::Unread::Unreadable(why)), true)
+            | (Err(remote::Unread::Unreached(why)), false) => why.clone(),
+            other => panic!("{answer:?}: {other:?}"),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{answer:?}: not tried again"
+        );
+        assert!(!why.contains(secret), "{why}");
+        if let Some(shown) = shown {
+            assert!(why.contains(shown), "{why}");
+        }
+        script.finish();
+    }
+}
+
+/// Through the bridge, a node's verdict is judged and settled on the ledger
+/// first; only then is its result removed from the gateway (the last
+/// request), the artifacts having gone up through the bridge too.
+#[test]
+fn a_result_through_the_bridge_is_removed_only_once_its_run_is_settled() {
+    let mut world = Fixture::new("bridge_settle", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let mut node = world.node("n1");
+    let results = fake.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+        let verdict = verdict_for("accepted", &grant);
+        node.finish(&results, &grant, Some(0), Some(&verdict), "| ok\n", |_| {});
+        grant
+    });
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| false);
+    let grant = ran.join().expect("the node");
+    assert!(believed(outcome).verdict.accepted);
+    let name = format!(
+        "{}.{}",
+        grant["job_id"].as_str().unwrap(),
+        grant["lease_epoch"].as_i64().unwrap()
+    );
+    let calls = fake.take_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("PUT /internal/v1/artifacts/")),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"PUT /internal/v1/registry-manifest".to_string()));
+    assert_eq!(
+        calls[calls.len() - 3..],
+        [
+            format!("GET /internal/v1/results/{name}/meta.json"),
+            format!("GET /internal/v1/results/{name}/log"),
+            format!("DELETE /internal/v1/results/{name}"),
+        ]
+    );
+    assert!(!fake.results.join(&name).exists(), "reclaimed once settled");
+    assert_eq!(
+        world.ledger.strikes("n1"),
+        (0, false),
+        "its valid run settled"
+    );
+    assert!(
+        !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
+        "nothing staged is kept"
+    );
+}
+
+/// A stop while a result's read waits out the bridge's trouble ends the
+/// read at once ([`remote::Unread::Stopped`]), not at its deadline.
+#[test]
+fn a_stop_while_the_bridge_is_retried_ends_the_read_at_once() {
+    let dir = Scratch::new("admin-stop");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    store_one(&fake.results, job, 1);
+    fake.state.lock().unwrap().busy_reads = usize::MAX;
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(300);
+    let unread = spool.read_stored(job, 1, soon(), &stop);
+    assert!(matches!(unread, Err(remote::Unread::Stopped)), "{unread:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "within a slice of the stop: {:?}",
+        started.elapsed()
+    );
+    // Already stopped: not even one request.
+    let _ = fake.take_calls();
+    let unread = spool.read_stored(job, 1, soon(), &|| true);
+    assert!(matches!(unread, Err(remote::Unread::Stopped)), "{unread:?}");
+    assert!(fake.take_calls().is_empty());
+    assert!(fake.results.join(format!("{job}.1")).exists(), "kept");
+}
+
+/// An artifact `PUT` and its interim answer: bytes that begin an answer
+/// but do not finish its head within the `100 Continue` wait end the
+/// upload (no body byte sent); a `100 Continue` framing a body of its own
+/// (a `Transfer-Encoding`, a repeated or non-zero `Content-Length`) is
+/// malformed, and no body byte follows it either.
+#[test]
+fn an_interim_answer_is_bounded_and_frames_no_body() {
+    let dir = Scratch::new("admin-interim");
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, vec![7_u8; 256 * 1024]).unwrap();
+    let digest = spawn_cas::Digest::parse(&format!(
+        "sha256:{}",
+        core_sha256(&std::fs::read(&staged).unwrap())
+    ))
+    .unwrap();
+    let published = remote::Published {
+        digest,
+        size: 256 * 1024,
+    };
+    let miss = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    // A status line begun, then nothing: aborted at the interim wait.
+    let script = Scripted::lingering(
+        vec![miss.to_string(), "HTTP/1.1 100".to_string()],
+        Duration::from_secs(20),
+    );
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let failed = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("stalled");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(2500) && took < Duration::from_secs(8),
+        "about the interim wait: {took:?} ({failed})"
+    );
+    let seen = script.finish();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].is_empty(), "no body byte after a half interim");
+
+    for interim in [
+        "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        // A control byte in the reason: malformed, no Continue.
+        "HTTP/1.1 100 Cont\0inue\r\n\r\n",
+        "HTTP/1.1 100 Cont\x7finue\r\n\r\n",
+        "HTTP/1.1 100 Cont\x01inue\r\n\r\n",
+        // A control byte in a header's value: malformed, no Continue.
+        "HTTP/1.1 100 Continue\r\nX-Note: a\0b\r\n\r\n",
+        // A header's name that is no token: malformed, no Continue.
+        "HTTP/1.1 100 Continue\r\nContent-Length : 0\r\n\r\n",
+        // Cut off at a lone CR, then the end of the stream: no Continue.
+        "HTTP/1.1 100 Continue\r",
+        "HTTP/1.1 100 Continue\r\n",
+        "HTTP/1.1 1000 Continue\r\n\r\n",
+    ] {
+        let script = Scripted::start(vec![miss.to_string(), interim.to_string()]);
+        let bridge =
+            remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+        let failed = bridge.publish(&staged, &published, &|| false);
+        assert!(failed.is_err(), "{interim:?}");
+        let seen = script.finish();
+        assert_eq!(seen.len(), 2, "{interim:?}");
+        assert!(seen[1].is_empty(), "{interim:?}: no body byte");
+    }
+}
+
+/// The bridge's token file: a mode with any bit beyond the owner's read
+/// (and write) is refused, the sticky bit included.
+#[test]
+fn a_bridge_token_with_a_special_mode_bit_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Scratch::new("admin-token-mode");
+    let path = token_file(&dir.0, ADMIN_TOKEN);
+    assert!(remote::AdminBridge::new("http://127.0.0.1:18097", &path).is_ok());
+    for mode in [0o1600, 0o2600, 0o4600] {
+        let set = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .map(|()| std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777);
+        if set.ok() != Some(mode) {
+            // This filesystem or user cannot set the bit: nothing to see.
+            continue;
+        }
+        assert!(
+            remote::AdminBridge::new("http://127.0.0.1:18097", &path).is_err(),
+            "{mode:o}"
+        );
+    }
+}
+
+/// Which settlements close a run's epoch (and so reclaim its result).
+#[test]
+fn only_a_settlement_that_closes_the_epoch_reclaims() {
+    use remote::Settlement;
+    use spawn_postgres::FaultOutcome;
+    let applied = |next| {
+        Settlement::Fault(FaultOutcome::Applied {
+            next,
+            poison: false,
+            strike: None,
+        })
+    };
+    for (settlement, closes) in [
+        (Settlement::Nothing, false),
+        (Settlement::Valid { applied: false }, false),
+        (Settlement::Valid { applied: true }, true),
+        (Settlement::Fault(FaultOutcome::NotApplied), false),
+        (applied(FaultNext::Keep), false),
+        (applied(FaultNext::Queued), true),
+        (applied(FaultNext::FallbackLocal), true),
+        (applied(FaultNext::DeadLetter), true),
+    ] {
+        assert_eq!(settlement.closes_epoch(), closes, "{settlement:?}");
+    }
+}
+
+/// Through the bridge, a result stays on the gateway unless the ledger
+/// closed its epoch: a valid run judged again at an epoch the ledger has
+/// moved past (`spawn_remote_job_valid` says not applied), a kept job
+/// (`Keep`), a fault not applied and a ledger error send no `DELETE`;
+/// a settlement that closed the epoch does.
+#[test]
+fn a_result_is_kept_on_the_gateway_unless_its_settlement_closed_the_epoch() {
+    use remote::Settlement;
+    use spawn_postgres::FaultOutcome;
+    let mut world = Fixture::new("bridge_keep", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    // The first judging's reclaim refused: the result stays.
+    fake.state.lock().unwrap().refuse_deletes = true;
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let results = fake.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+        let verdict = verdict_for("accepted", &grant);
+        node.finish(&results, &grant, Some(0), Some(&verdict), "| ok\n", |_| {});
+        grant
+    });
+    let outcome = follow(&world, &job);
+    let grant = ran.join().expect("the node");
+    assert!(believed(outcome).verdict.accepted);
+    let epoch = grant["lease_epoch"].as_i64().unwrap();
+    let name = format!("{}.{epoch}", job.job_id);
+    assert!(fake.results.join(&name).exists(), "its DELETE refused");
+    fake.state.lock().unwrap().refuse_deletes = false;
+    let _ = fake.take_calls();
+
+    // Judged again at the old epoch: the ledger moved past it, so the valid
+    // run is not applied again, and nothing is removed.
+    let mut old = world.job();
+    assert_ne!(old.lease_epoch, epoch, "the valid run closed the epoch");
+    old.lease_epoch = epoch;
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &old,
+        &job.inputs,
+        false,
+        soon(),
+        &|| false,
+    );
+    assert!(
+        matches!(settled, remote::Settled::Believed(_)),
+        "{settled:?}"
+    );
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("GET /internal/v1/results/{name}/meta.json"),
+            format!("GET /internal/v1/results/{name}/log"),
+        ],
+        "no DELETE for a valid run not applied"
+    );
+    assert!(fake.results.join(&name).exists());
+
+    let applied = |next| {
+        Ok(Settlement::Fault(FaultOutcome::Applied {
+            next,
+            poison: false,
+            strike: None,
+        }))
+    };
+    for kept in [
+        applied(FaultNext::Keep),
+        Ok(Settlement::Fault(FaultOutcome::NotApplied)),
+        Ok(Settlement::Valid { applied: false }),
+        Ok(Settlement::Nothing),
+        Err("the ledger is down".to_string()),
+    ] {
+        world.primary.reclaim_if_settled(&old, &kept, &|| false);
+        assert!(fake.take_calls().is_empty(), "{kept:?}");
+        assert!(fake.results.join(&name).exists(), "{kept:?}");
+    }
+    world
+        .primary
+        .reclaim_if_settled(&old, &applied(FaultNext::Queued), &|| false);
+    assert_eq!(
+        fake.take_calls(),
+        [format!("DELETE /internal/v1/results/{name}")]
+    );
+    assert!(!fake.results.join(&name).exists(), "reclaimed");
+}
+
+/// A stop that comes as a result's read through the bridge ends returns
+/// [`remote::Unread::Stopped`], never the result.
+#[test]
+fn a_stop_as_the_read_ends_returns_no_result() {
+    let dir = Scratch::new("admin-stop-late");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    store_one(&fake.results, job, 1);
+    let state = Arc::clone(&fake.state);
+    // Stopped once the log (the last file read) was asked for.
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(_, target, _)| target.ends_with("/log"))
+    };
+    let unread = spool.read_stored(job, 1, soon(), &stop);
+    assert!(matches!(unread, Err(remote::Unread::Stopped)), "{unread:?}");
+    assert!(fake.results.join(format!("{job}.1")).exists(), "kept");
+}
+
+/// A stop that comes once a node's result is read (here, a shared spool
+/// read whole) settles nothing on the ledger and returns no verdict: the
+/// job stays completed at its epoch, the node's strikes as they were.
+#[test]
+fn a_stop_after_the_read_settles_nothing() {
+    let world = Fixture::new("stopped_late", false, Duration::from_secs(30));
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    node.finish(
+        &world.results(),
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    let strikes = world.ledger.strikes("n1");
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &|| true,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    let after = world.job();
+    assert_eq!(after.state(), RemoteJobState::Completed);
+    assert_eq!(after.lease_epoch, row.lease_epoch, "nothing settled");
+    assert_eq!(world.ledger.strikes("n1"), strikes);
+    world.no_task_record();
+}
+
+/// Removing a settled result is bounded: a stop ends it before a request
+/// is sent, or between tries of a gateway that refuses it.
+#[test]
+fn a_stop_ends_a_results_reclaim_at_once() {
+    let dir = Scratch::new("admin-reclaim-stop");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    store_one(&fake.results, job, 1);
+    spool.reclaim(job, 1, &|| true);
+    assert!(fake.take_calls().is_empty(), "nothing sent once stopped");
+
+    fake.state.lock().unwrap().refuse_deletes = true;
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(300);
+    spool.reclaim(job, 1, &stop);
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "within a slice of the stop: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        fake.take_calls(),
+        [format!("DELETE /internal/v1/results/{job}.1")],
+        "one try, then stopped in its pause"
+    );
+    assert!(fake.results.join(format!("{job}.1")).exists());
+}
+
+/// A stop seen while a settled result is removed from the gateway returns
+/// no verdict: the run is settled on the ledger, but the judging ends
+/// [`remote::Settled::Stopped`].
+#[test]
+fn a_stop_during_the_reclaim_returns_no_verdict() {
+    let mut world = Fixture::new("bridge_stop_reclaim", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    node.finish(
+        &fake.results,
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    let _ = fake.take_calls();
+    let state = Arc::clone(&fake.state);
+    // Stopped once the result's DELETE was asked for.
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(method, _, _)| method == "DELETE")
+    };
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &stop,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    let calls = fake.take_calls();
+    assert_eq!(
+        calls.last(),
+        Some(&format!(
+            "DELETE /internal/v1/results/{}.{}",
+            row.job_id, row.lease_epoch
+        )),
+        "{calls:?}"
+    );
+    assert_ne!(
+        world.job().lease_epoch,
+        row.lease_epoch,
+        "its valid run settled before the stop was seen"
+    );
+    world.no_task_record();
+}
+
+/// A `HEAD` answer's `Content-Length` is checked as any answer's, though
+/// no body follows: one that is no number is malformed, never a size.
+#[test]
+fn a_head_answers_length_is_checked_too() {
+    let dir = Scratch::new("admin-head-length");
+    let digest = spawn_cas::Digest::parse(&format!("sha256:{}", core_sha256(b"x"))).unwrap();
+    for answer in [
+        "HTTP/1.1 200 OK\r\nSpawn-Artifact-Size: 1\r\nContent-Length: nope\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: nope\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+    ] {
+        let script = Scripted::start(vec![answer.to_string()]);
+        let bridge =
+            remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+        let fault = bridge.head_artifact(&digest, soon());
+        assert!(
+            matches!(fault, Err(remote::BridgeFault::Permanent(_))),
+            "{answer:?}: {fault:?}"
+        );
+        script.finish();
+    }
+}
+
+/// A stop seen while an unreadable result is settled on the ledger ends
+/// the judging ([`remote::Settled::Stopped`]): it is neither judged here
+/// nor refused.
+#[test]
+fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
+    let world = Fixture::new("stopped_unreadable", false, Duration::from_secs(30));
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    // Its result stored where the primary path never reads: missing.
+    let elsewhere = world.dir.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    node.finish(
+        &elsewhere,
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    // Stopped once the ledger holds the settlement (the row changed).
+    let stop = || {
+        world
+            .ledger
+            .store
+            .remote_job(&row.job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|now| now != row)
+    };
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &stop,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    assert_ne!(world.job(), row, "its unreadable result was settled first");
+    world.no_task_record();
+}
+
+/// A judging stopped before or while its artifacts go up through the
+/// bridge ends [`PrimaryOutcome::Stopped`]: the upload is cut short and no
+/// job is queued, so no node runs it for nothing.
+#[test]
+fn a_judging_stopped_while_it_publishes_queues_nothing() {
+    let mut world = Fixture::new("bridge_stop_publish", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let jobs = || -> i64 {
+        world
+            .ledger
+            .admin()
+            .query_one("select count(*) from spawn_remote_jobs", &[])
+            .expect("count")
+            .get(0)
+    };
+
+    // Stopped before anything: nothing sent, nothing queued.
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| true);
+    assert!(matches!(outcome, PrimaryOutcome::Stopped), "{outcome:?}");
+    assert!(fake.take_calls().is_empty(), "nothing uploaded");
+    assert_eq!(jobs(), 0);
+
+    // Stopped once the first upload was asked for: cut short, the rest
+    // never sent, nothing queued.
+    let state = Arc::clone(&fake.state);
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(method, _, _)| method == "PUT")
+    };
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &stop);
+    assert!(matches!(outcome, PrimaryOutcome::Stopped), "{outcome:?}");
+    let calls = fake.take_calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.starts_with("PUT ")).count(),
+        1,
+        "no upload after the stop: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&"PUT /internal/v1/registry-manifest".to_string()),
+        "{calls:?}"
+    );
+    assert_eq!(jobs(), 0, "nothing queued");
+    assert!(
+        !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
+        "nothing staged is kept"
+    );
+    let staged = staged_files(&world.dir.0.join("work-bridge/.artifacts/.tmp"));
+    assert!(staged.is_empty(), "no staged file left: {staged:?}");
+    world.no_task_record();
+}
+
+/// The names in `dir`, a staging scratch directory: none when it was
+/// never made; any other failure to read it fails the test.
+fn staged_files(dir: &Path) -> Vec<std::ffi::OsString> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{}: {error}", dir.display()),
+    }
+}
+
+/// The next connection to `listener`, within `within` (a test's server
+/// never waits forever for a client that gave up).
+fn accept_within(
+    listener: &std::net::TcpListener,
+    within: Duration,
+) -> (std::net::TcpStream, std::net::SocketAddr) {
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + within;
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                stream.set_nonblocking(false).unwrap();
+                return (stream, peer);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < until, "no connection within {within:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
+}
+
+/// A loopback bridge that answers a `HEAD` `404`, then takes a `PUT`'s
+/// head, says `100 Continue`, reads `taken` bytes of its body and reads no
+/// more (the upload stalls, as on a choked tunnel); how many body bytes it
+/// saw in all, once the client let go.
+fn stalling_bridge(taken: usize) -> (String, std::thread::JoinHandle<usize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let serving = std::thread::spawn(move || {
+        let head_of = |stream: &mut std::net::TcpStream| {
+            let mut head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                head.push(byte[0]);
+            }
+        };
+        let (mut miss, _) = accept_within(&listener, Duration::from_secs(10));
+        head_of(&mut miss);
+        let _ = miss.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        drop(miss);
+        let (mut put, _) = accept_within(&listener, Duration::from_secs(10));
+        put.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        head_of(&mut put);
+        let _ = put.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let mut body = vec![0_u8; taken];
+        put.read_exact(&mut body)
+            .expect("the first bytes of the body");
+        // Then nothing is read for a while (the client's stop comes
+        // meanwhile); what it had sent by then is counted.
+        std::thread::sleep(Duration::from_secs(2));
+        let mut rest = Vec::new();
+        put.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let _ = put.read_to_end(&mut rest);
+        taken + rest.len()
+    });
+    (url, serving)
+}
+
+/// A stop while an upload's body is going out ends it at once, with the
+/// body unfinished: the bridge never gets the whole artifact.
+#[test]
+fn a_stop_mid_body_ends_the_upload_at_once() {
+    let dir = Scratch::new("admin-stop-mid-body");
+    let size: u64 = 64 * 1024 * 1024;
+    let staged = dir.0.join("staged");
+    std::fs::File::create(&staged)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let published = remote::Published {
+        digest: spawn_cas::Digest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap(),
+        size,
+    };
+    let (url, serving) = stalling_bridge(64 * 1024);
+    let bridge = remote::AdminBridge::new(&url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(500);
+    let failed = bridge.publish(&staged, &published, &stop);
+    let took = started.elapsed();
+    assert!(failed.is_err(), "stopped");
+    assert!(
+        took < Duration::from_millis(1500),
+        "within a slice of the stop: {took:?}"
+    );
+    let seen = u64::try_from(serving.join().unwrap()).unwrap();
+    assert!(seen < size, "the body was never finished: {seen} of {size}");
+}
+
+/// A stop while a cached artifact's `HEAD` waits on a bridge that does not
+/// answer ends it at once with an error, never a miss: nothing is rebuilt
+/// or uploaded for a judging that was stopped.
+#[test]
+fn a_stop_during_a_cache_head_rebuilds_nothing() {
+    let dir = Scratch::new("admin-stop-cache-head");
+    // Answers nothing, holding the connection until the client lets go.
+    let script = Scripted::lingering(vec![String::new()], Duration::from_secs(20));
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let staging = dir.0.join("staging");
+    let artifacts = remote::Artifacts::bridged(staging.clone(), bridge);
+    // A cache entry for the base's baseline bundle.
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::create_dir_all(staging.join(".cache")).unwrap();
+    std::fs::write(
+        staging.join(".cache").join(format!("baseline-{base}")),
+        format!("sha256:{} 5\n", "b".repeat(64)),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let stop = || started.elapsed() > Duration::from_millis(300);
+    // The repository is never reached: no bundle is made.
+    let refused = artifacts.baseline_bundle(&dir.0.join("no-repo"), base, &stop);
+    let took = started.elapsed();
+    let refused = refused.expect_err("stopped");
+    assert!(
+        refused.contains("stopped"),
+        "the stop, not the missing repository: {refused}"
+    );
+    assert!(
+        took < Duration::from_millis(1500),
+        "within a slice of the stop: {took:?}"
+    );
+    assert_eq!(script.finish().len(), 1, "the HEAD alone");
+    let staged = staged_files(&staging.join(".tmp"));
+    assert!(staged.is_empty(), "nothing built: {staged:?}");
 }

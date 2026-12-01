@@ -174,13 +174,7 @@ impl Harness {
 
     /// One raw request, its answer.
     pub fn raw(&self, bytes: &[u8]) -> Reply {
-        let mut stream = TcpStream::connect(self.addr).unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .unwrap();
-        // A refused upload may be closed before all of it is written.
-        let _ = stream.write_all(bytes);
-        Reply::read_from(&mut stream)
+        raw_to(self.addr, bytes)
     }
 
     /// A request with these headers (and `Content-Length` when `body` is
@@ -192,17 +186,26 @@ impl Harness {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Reply {
-        let mut head = format!("{method} {target} HTTP/1.1\r\nHost: gateway\r\n");
-        for (name, value) in headers {
-            let _ = write!(head, "{name}: {value}\r\n");
-        }
-        if let Some(body) = body {
-            let _ = write!(head, "Content-Length: {}\r\n", body.len());
-        }
-        head.push_str("Connection: close\r\n\r\n");
-        let mut bytes = head.into_bytes();
-        bytes.extend_from_slice(body.unwrap_or_default());
-        self.raw(&bytes)
+        send_to(self.addr, method, target, headers, body)
+    }
+
+    /// The admin bridge over this gateway's directories (and its uploads
+    /// in flight), answering `token`, on a loopback port of its own: its
+    /// address.
+    pub fn admin(&self, token: &str) -> SocketAddr {
+        self.admin_server(token).addr()
+    }
+
+    /// [`Harness::admin`]'s server itself, to drain.
+    pub fn admin_server(&self, token: &str) -> spawn_node_gateway::http::Server {
+        let bridge = Arc::new(spawn_node_gateway::admin::Admin::new(
+            self.artifacts.clone(),
+            self.results.clone(),
+            spawn_node_gateway::admin::AdminToken::new(token).unwrap(),
+            self.gateway.in_flight(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        spawn_node_gateway::admin::spawn(listener, &bridge).unwrap()
     }
 
     /// A request signed by `signer` (see [`Req`]), with `extra` headers.
@@ -272,6 +275,43 @@ impl Harness {
     }
 }
 
+/// One raw request to `addr`, its answer (a `HEAD`'s has no body).
+pub fn raw_to(addr: SocketAddr, bytes: &[u8]) -> Reply {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    // A refused upload may be closed before all of it is written.
+    let _ = stream.write_all(bytes);
+    if bytes.starts_with(b"HEAD ") {
+        Reply::read_head_from(&mut stream)
+    } else {
+        Reply::read_from(&mut stream)
+    }
+}
+
+/// A request to `addr` with these headers (and `Content-Length` when
+/// `body` is not `None`).
+pub fn send_to(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Reply {
+    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: gateway\r\n");
+    for (name, value) in headers {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    if let Some(body) = body {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body.unwrap_or_default());
+    raw_to(addr, &bytes)
+}
+
 /// A request to sign: the signature covers `signed_body` (the whole body,
 /// or a result's metadata line); `body` is sent (with its
 /// `Content-Length`) when not `None`.
@@ -294,6 +334,16 @@ pub struct Reply {
 
 impl Reply {
     pub fn read_from(stream: &mut TcpStream) -> Self {
+        Self::read_with(stream, false)
+    }
+
+    /// A `HEAD`'s answer: its head, and no body after it (the connection
+    /// closed, or nothing more sent).
+    pub fn read_head_from(stream: &mut TcpStream) -> Self {
+        Self::read_with(stream, true)
+    }
+
+    fn read_with(stream: &mut TcpStream, head_only: bool) -> Self {
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).expect("a status line");
@@ -319,7 +369,11 @@ impl Reply {
             .map(|(_, value)| value.parse().unwrap())
             .expect("every answer has a Content-Length");
         let mut body = vec![0; len];
-        reader.read_exact(&mut body).unwrap();
+        if head_only {
+            body.clear();
+        } else {
+            reader.read_exact(&mut body).unwrap();
+        }
         Self {
             status,
             headers,

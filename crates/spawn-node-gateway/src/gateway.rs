@@ -98,7 +98,9 @@ pub struct Gateway {
     connector: Connector,
     keys: KeyCache,
     limiter: Limiter,
-    in_flight: InFlight,
+    /// Shared with the admin bridge: a result is never removed while a
+    /// node uploads it.
+    in_flight: Arc<InFlight>,
     db_calls: AtomicU64,
 }
 
@@ -240,7 +242,7 @@ impl Gateway {
             connector: settings.connector,
             keys: KeyCache::default(),
             limiter: Limiter::default(),
-            in_flight: InFlight::default(),
+            in_flight: Arc::new(InFlight::default()),
             db_calls: AtomicU64::new(0),
         }
     }
@@ -265,6 +267,12 @@ impl Gateway {
     /// called).
     pub fn db_calls(&self) -> u64 {
         self.db_calls.load(Ordering::SeqCst)
+    }
+
+    /// The results being uploaded right now, for the admin bridge
+    /// ([`crate::admin::Admin`]) to respect.
+    pub fn in_flight(&self) -> Arc<InFlight> {
+        Arc::clone(&self.in_flight)
     }
 
     /// The key cache.
@@ -319,10 +327,22 @@ impl Gateway {
         now: u64,
         rid: &Rid,
     ) -> Flow {
-        // 1. Structure, before any body byte.
-        let target = strip_public_prefix(&request.target, &self.public_prefix)
-            .ok_or(BAD)?
-            .to_string();
+        // 1. Structure, before any body byte. The admin bridge's routes
+        // live on its own loopback listener only ([`crate::admin`]): here
+        // they do not exist, under the public prefix (stripped first, so a
+        // prefix of `/internal` serves the nodes' routes beneath it) or
+        // without it.
+        let Some(target) = strip_public_prefix(&request.target, &self.public_prefix) else {
+            return Err(if crate::admin::is_internal(&request.target) {
+                Answer::NotFound
+            } else {
+                BAD
+            });
+        };
+        let target = target.to_string();
+        if crate::admin::is_internal(&target) {
+            return Err(Answer::NotFound);
+        }
         let method = Method::parse(&request.method).map_err(|_| BAD)?;
         let verb = Verb::route(method, &target).map_err(|_| BAD)?;
         if REQUEST_HEADERS
