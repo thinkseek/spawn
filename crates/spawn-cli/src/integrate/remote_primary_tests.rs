@@ -2602,6 +2602,12 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
             false,
             None,
         ),
+        // A control byte in a header's value.
+        (
+            "HTTP/1.1 404 Not Found\r\nX-Note: a\0b\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
         // Not the protocol spoken.
         (
             "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
@@ -2774,6 +2780,8 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
         "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        // A control byte in a header's value: malformed, no Continue.
+        "HTTP/1.1 100 Continue\r\nX-Note: a\0b\r\n\r\n",
         // A header's name that is no token: malformed, no Continue.
         "HTTP/1.1 100 Continue\r\nContent-Length : 0\r\n\r\n",
         // Cut off at a lone CR, then the end of the stream: no Continue.
@@ -3083,5 +3091,76 @@ fn a_stop_during_the_reclaim_returns_no_verdict() {
         row.lease_epoch,
         "its valid run settled before the stop was seen"
     );
+    world.no_task_record();
+}
+
+/// A `HEAD` answer's `Content-Length` is checked as any answer's, though
+/// no body follows: one that is no number is malformed, never a size.
+#[test]
+fn a_head_answers_length_is_checked_too() {
+    let dir = Scratch::new("admin-head-length");
+    let digest = spawn_cas::Digest::parse(&format!("sha256:{}", core_sha256(b"x"))).unwrap();
+    for answer in [
+        "HTTP/1.1 200 OK\r\nSpawn-Artifact-Size: 1\r\nContent-Length: nope\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: nope\r\n\r\n",
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+    ] {
+        let script = Scripted::start(vec![answer.to_string()]);
+        let bridge =
+            remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+        let fault = bridge.head_artifact(&digest, soon());
+        assert!(
+            matches!(fault, Err(remote::BridgeFault::Permanent(_))),
+            "{answer:?}: {fault:?}"
+        );
+        script.finish();
+    }
+}
+
+/// A stop seen while an unreadable result is settled on the ledger ends
+/// the judging ([`remote::Settled::Stopped`]): it is neither judged here
+/// nor refused.
+#[test]
+fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
+    let world = Fixture::new("stopped_unreadable", false, Duration::from_secs(30));
+    let job = world.primary.publish(&world.request()).expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    // Its result stored where the primary path never reads: missing.
+    let elsewhere = world.dir.0.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    node.finish(
+        &elsewhere,
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    // Stopped once the ledger holds the settlement (the row changed).
+    let stop = || {
+        world
+            .ledger
+            .store
+            .remote_job(&row.job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|now| now != row)
+    };
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &stop,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    assert_ne!(world.job(), row, "its unreadable result was settled first");
     world.no_task_record();
 }
