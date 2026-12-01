@@ -2,15 +2,27 @@ import type { NavView } from "./navigation.ts";
 
 export type LazyNavView = Exclude<NavView, "fleet">;
 export type ModuleLoader = () => Promise<unknown>;
+/** What can be warmed: a view's chunk, or one of the two overlays any view
+ * opens (the devices drawer and the Master drawer). */
+export type PrefetchTarget = NavView | "devices" | "master";
 
-/** Primary and commonly visited side-tab views warmed automatically in idle time. */
-export const PRIMARY_PREFETCH_ORDER: ReadonlyArray<NavView> = [
+/** Every view and overlay warmed in idle time after the first paint, most
+ * visited first; each is a small chunk. */
+export const PRIMARY_PREFETCH_ORDER: ReadonlyArray<PrefetchTarget> = [
   "missions",
   "agents",
   "features",
+  "hardware",
+  "devices",
   "cost",
   "sessions",
+  "grading",
+  "scorecard",
+  "master",
 ];
+
+/** How long a data warm-up counts: a second hover within it reads nothing. */
+export const DATA_WARM_MS = 15_000;
 
 export interface NetworkConnectionHint {
   saveData?: boolean;
@@ -18,7 +30,7 @@ export interface NetworkConnectionHint {
 }
 
 /** Return the ordered list of route chunks to prefetch after initial paint. */
-export function prefetchPlan(activeView: NavView): NavView[] {
+export function prefetchPlan(activeView: NavView): PrefetchTarget[] {
   return PRIMARY_PREFETCH_ORDER.filter((view) => view !== activeView);
 }
 
@@ -32,16 +44,16 @@ export function shouldSkipIdlePrefetch(connection?: NetworkConnectionHint | null
 /** Registry interface created via dependency inversion so Sidebar/shell helpers
  * can trigger prefetch without downward imports to feature view modules. */
 export interface RoutePrefetcher {
-  register(loaders: Partial<Record<NavView, ModuleLoader>>): void;
-  prefetch(view: NavView): Promise<void>;
+  register(loaders: Partial<Record<PrefetchTarget, ModuleLoader>>): void;
+  prefetch(view: PrefetchTarget): Promise<void>;
 }
 
 /** Build a deduplicated route-module prefetcher that retries if a previous load failed. */
 export function createPrefetcher(
-  initialLoaders: Partial<Record<NavView, ModuleLoader>> = {},
+  initialLoaders: Partial<Record<PrefetchTarget, ModuleLoader>> = {},
 ): RoutePrefetcher {
-  const registry: Partial<Record<NavView, ModuleLoader>> = { ...initialLoaders };
-  const inflight = new Map<NavView, Promise<unknown>>();
+  const registry: Partial<Record<PrefetchTarget, ModuleLoader>> = { ...initialLoaders };
+  const inflight = new Map<PrefetchTarget, Promise<unknown>>();
 
   return {
     register(loaders) {
@@ -70,16 +82,59 @@ export function createPrefetcher(
   };
 }
 
+/** Warms a target's first read on intent (a pointer over its link, focus):
+ * at most once per [`DATA_WARM_MS`], failures ignored. The read lands in
+ * the page's read cache, so the view paints with it when it opens. */
+export interface DataWarmer {
+  register(warmers: Partial<Record<PrefetchTarget, ModuleLoader>>): void;
+  warm(target: PrefetchTarget): void;
+}
+
+export function createDataWarmer(now: () => number = Date.now): DataWarmer {
+  const registry: Partial<Record<PrefetchTarget, ModuleLoader>> = {};
+  const warmedAt = new Map<PrefetchTarget, number>();
+  return {
+    register(warmers) {
+      Object.assign(registry, warmers);
+    },
+    warm(target) {
+      const warmer = registry[target];
+      if (!warmer) return;
+      const last = warmedAt.get(target);
+      const at = now();
+      if (last !== undefined && at - last < DATA_WARM_MS) return;
+      warmedAt.set(target, at);
+      void warmer().catch(() => {
+        // A failed warm-up is retried by the next intent.
+        if (warmedAt.get(target) === at) warmedAt.delete(target);
+      });
+    },
+  };
+}
+
 const sharedPrefetcher = createPrefetcher();
+const sharedWarmer = createDataWarmer();
 
 /** Register route chunk loaders from the composition root (`App.tsx`). */
-export function registerRouteLoaders(loaders: Partial<Record<NavView, ModuleLoader>>): void {
+export function registerRouteLoaders(loaders: Partial<Record<PrefetchTarget, ModuleLoader>>): void {
   sharedPrefetcher.register(loaders);
 }
 
+/** Register first-read warmers from the composition root (`App.tsx`). */
+export function registerDataWarmers(warmers: Partial<Record<PrefetchTarget, ModuleLoader>>): void {
+  sharedWarmer.register(warmers);
+}
+
 /** Preload a view's split chunk (also warms Service Worker `/assets/*` cache). */
-export function prefetchView(view: NavView): Promise<void> {
+export function prefetchView(view: PrefetchTarget): Promise<void> {
   return sharedPrefetcher.prefetch(view);
+}
+
+/** The user is about to open `target` (pointer over its link, focus): load
+ * its chunk and warm its first read, so the click paints at once. */
+export function prefetchIntent(target: PrefetchTarget): void {
+  void sharedPrefetcher.prefetch(target);
+  sharedWarmer.warm(target);
 }
 
 /** Stagger idle-time chunk downloads after initial mount without competing with API reads. */

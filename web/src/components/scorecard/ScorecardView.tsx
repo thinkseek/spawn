@@ -1,7 +1,7 @@
 import { ChevronRight, Gauge, Info, OctagonAlert, Target } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { readApi, usePoll } from "../../api";
+import { peekApi, readApi, usePoll } from "../../api";
 import type { FleetHealth } from "../../fleet";
 import { decisionsFromApi, decisionsFromHealth } from "../../fleetDecisions";
 import { relativeTime } from "../../format";
@@ -63,6 +63,10 @@ interface Loaded {
   at_ms: number;
 }
 
+/** The last card read for each query, kept while the page is open: going
+ * back to the Scorecard, or to a window read before, paints it at once. */
+const LAST_LOADED = new Map<string, Loaded>();
+
 /**
  * How the fleet and each mission did over a window: nine dimensions
  * (throughput, lead time, report to live, first-pass quality, rework,
@@ -91,13 +95,16 @@ export function ScorecardView({
   );
   const [mission, setMission] = useState<number | null>(null);
   const query = { mission, since };
+  const scorecardKey = `scorecard${scorecardQuery(query)}`;
   const scorecard = usePoll<Loaded>(
-    `scorecard${scorecardQuery(query)}`,
-    async (signal) => ({
-      card: await fetchScorecard(query, signal),
-      at_ms: Date.now(),
-    }),
+    scorecardKey,
+    async (signal) => {
+      const loaded = { card: await fetchScorecard(query, signal), at_ms: Date.now() };
+      LAST_LOADED.set(scorecardKey, loaded);
+      return loaded;
+    },
     POLL_MS,
+    { initial: () => LAST_LOADED.get(scorecardKey) ?? null },
   );
   // Keep the last card on screen while a new window or scope loads: a click
   // on the window toggle must not blank the table and re-render it.
@@ -117,6 +124,7 @@ export function ScorecardView({
     `scorecard-fleet?window=${since}`,
     (signal) => readApi(`/api/scorecard/fleet?window=${since}`, signal, decisionsFromApi),
     POLL_MS,
+    { initial: () => peekApi(`/api/scorecard/fleet?window=${since}`, decisionsFromApi) },
   );
   const decisions = fleetWindow.data ?? (health ? decisionsFromHealth(health) : null);
 

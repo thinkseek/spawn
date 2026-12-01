@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import { snapshotFreshness } from "../src/ordering.ts";
 import { decisionsFromApi, decisionsFromHealth } from "../src/fleetDecisions.ts";
+import { liveScreen, paneIntervalMs } from "../src/agentStatus.ts";
 
 
 const health = {
@@ -135,4 +136,24 @@ test("an agent is watched only when the server says so of a live execution", () 
   assert.doesNotMatch(fleetSrc, /liveness_state|silence_ms|AgentLivenessState/);
   const ordering = readFileSync(new URL("../src/ordering.ts", import.meta.url), "utf8");
   assert.doesNotMatch(ordering, /agentLiveness|WorkingGrade|agentQuietMs|agentStalledMs/);
+});
+
+test("liveScreen: the pane when readable, the judged screen marked as such when not, else a short note", () => {
+  const pane = (live: boolean, text = "") => ({ live, terminal: "t1", session_id: "s", captured_at_ms: 1, text });
+  const judged = { text: "kept screen", at: 42 };
+  assert.deepEqual(liveScreen(null, judged), { kind: "connecting" });
+  assert.deepEqual(liveScreen(pane(true, "now"), judged), { kind: "live", text: "now" });
+  assert.deepEqual(liveScreen(pane(true, ""), { text: null, at: null }), { kind: "live", text: "" });
+  assert.deepEqual(liveScreen(pane(false), judged), { kind: "snapshot", text: "kept screen", at: 42 });
+  assert.deepEqual(liveScreen(pane(false), { text: "  \n", at: 42 }), { kind: "elsewhere" });
+  assert.deepEqual(liveScreen(pane(false), { text: null, at: null }), { kind: "elsewhere" });
+});
+
+test("paneIntervalMs: 3 s while the pane is readable and the agent runs, 30 s otherwise", () => {
+  const pane = (live: boolean) => ({ live, terminal: null, session_id: null, captured_at_ms: 0, text: "" });
+  assert.equal(paneIntervalMs(null, true), 3_000);
+  assert.equal(paneIntervalMs(pane(true), true), 3_000);
+  assert.equal(paneIntervalMs(pane(false), true), 30_000);
+  assert.equal(paneIntervalMs(pane(true), false), 30_000);
+  assert.equal(paneIntervalMs(null, false), 30_000);
 });

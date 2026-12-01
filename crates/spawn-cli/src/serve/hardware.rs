@@ -8,14 +8,19 @@
 //!    - Legacy P1 hosts (`nodes` + `node_heartbeat_history` in PostgreSQL)
 //! 2. **Token volume & cost** (`spawn_cost_messages` bucketed via `PostgresStore::token_trend`).
 //! 3. **Rolling 7-day 1-minute sample ring** persisted atomically (`0600`) across restarts.
+//!
+//! Only the `hardware-sampler` thread samples this host (`/proc/stat` deltas
+//! over its 60-second tick) and writes the ring to disk; a `GET` reads the
+//! latest snapshot and the ring, and its computed answer is kept
+//! [`PAYLOAD_TTL`] per `(window, node)` so rapid polls reuse it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,6 +41,10 @@ const DISK_FLUSH_INTERVAL_MS: i64 = 5 * 60_000;
 const HEARTBEAT_HISTORY_LIMIT: i64 = 5_000;
 const SAMPLER_TICK: Duration = Duration::from_mins(1);
 const LOCAL_CONTROL_PLANE_NAME: &str = "control-plane";
+/// How long a computed `/api/hardware` answer is reused for the same `(window, node)`.
+const PAYLOAD_TTL: Duration = Duration::from_secs(5);
+/// At most this many `(window, node)` answers are kept.
+const PAYLOAD_CACHE_MAX: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowSpec {
@@ -166,6 +175,48 @@ fn parse_gpu_spec(spec: Option<&Value>, labels: &[String]) -> Value {
     Value::Null
 }
 
+/// The memory a v1 node's last beat reports: its own measurement
+/// (`mem_total_bytes`/`mem_avail_bytes`, newer daemons) and the older
+/// `mem_available_mb`.
+#[derive(Debug, Clone, Copy)]
+struct BeatMemory {
+    total_bytes: Option<u64>,
+    avail_bytes: Option<u64>,
+    available_mb: Option<u64>,
+}
+
+impl BeatMemory {
+    fn of_node(node: &NodeV1) -> Self {
+        Self {
+            total_bytes: node.mem_total_bytes,
+            avail_bytes: node.mem_avail_bytes,
+            available_mb: node.mem_available_mb,
+        }
+    }
+
+    fn of_beat(beat: &Value) -> Self {
+        Self {
+            total_bytes: beat["mem_total_bytes"].as_u64(),
+            avail_bytes: beat["mem_avail_bytes"].as_u64(),
+            available_mb: beat["mem_available_mb"].as_u64(),
+        }
+    }
+
+    /// The `(total, available)` bytes to show: the beat's own pair when it
+    /// measured a non-zero total (available from `mem_avail_bytes`, else
+    /// `mem_available_mb`), otherwise `declared_total` (the spec's
+    /// `resources_total.mem_mb`) with `mem_available_mb`. Taking the
+    /// measured total keeps a declared total below the measured available
+    /// from reading as 0 % used.
+    fn pair(self, declared_total: Option<u64>) -> (Option<u64>, Option<u64>) {
+        let available_mb = self.available_mb.map(|mb| mb.saturating_mul(MIB));
+        match self.total_bytes.filter(|total| *total > 0) {
+            Some(total) => (Some(total), self.avail_bytes.or(available_mb)),
+            None => (declared_total, available_mb),
+        }
+    }
+}
+
 /// Hardware specs and live telemetry projected out of `NodeV1.spec` + beat fields.
 #[derive(Debug, Clone)]
 pub(super) struct V1HardwareProjection {
@@ -220,11 +271,12 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         .and_then(|r| r.get("cores"))
         .and_then(Value::as_u64)
         .filter(|c| *c > 0);
-    let mem_total_bytes = res
+    let declared_mem_total = res
         .and_then(|r| r.get("mem_mb"))
         .and_then(Value::as_u64)
         .filter(|m| *m > 0)
         .map(|mb| mb.saturating_mul(MIB));
+    let (mem_total_bytes, mem_available_bytes) = BeatMemory::of_node(node).pair(declared_mem_total);
     let disk_total_bytes = res
         .and_then(|r| r.get("disk_mb"))
         .and_then(Value::as_u64)
@@ -239,7 +291,6 @@ pub(super) fn project_v1_hardware(node: &NodeV1) -> V1HardwareProjection {
         .load1_milli
         .map(|milli| (milli as f64) / 1000.0)
         .filter(|v| v.is_finite());
-    let mem_available_bytes = node.mem_available_mb.map(|mb| mb.saturating_mul(MIB));
     let (mem_used_bytes, mem_used_pct) = compute_mem_usage(mem_total_bytes, mem_available_bytes);
     let cpu_pct = compute_cpu_pct(load1, cores);
 
@@ -291,6 +342,8 @@ struct RingState {
     dirty: bool,
     last_flush_ms: i64,
     last_proc_stat: Option<(u64, u64)>,
+    /// This host as the sampler last saw it; none before its first tick.
+    latest_host: Option<LocalHostSnapshot>,
     nodes: BTreeMap<String, VecDeque<TelemetrySample>>,
 }
 
@@ -400,23 +453,43 @@ impl HardwareTelemetryStore {
         let _ = write_atomic_0600(&payload.0, &bytes);
     }
 
+    /// Record samples into the in-memory ring only; the disk copy is
+    /// written by the sampler thread ([`Self::flush_due`]).
     pub(super) fn record_samples(&self, batch: &[(&str, TelemetrySample)], now_ms: i64) {
         if batch.is_empty() {
             return;
         }
-        {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            self.ensure_loaded(&mut guard, now_ms);
-            for (name, sample) in batch {
-                Self::record_locked(&mut guard, name, sample.clone(), now_ms);
-            }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ensure_loaded(&mut guard, now_ms);
+        for (name, sample) in batch {
+            Self::record_locked(&mut guard, name, sample.clone(), now_ms);
         }
+    }
+
+    /// Write the ring to disk when it changed and the last write is
+    /// [`DISK_FLUSH_INTERVAL_MS`] old; called by the sampler thread only.
+    fn flush_due(&self, now_ms: i64) {
         self.maybe_flush(now_ms, false);
     }
 
     #[cfg(test)]
     pub(super) fn flush_now(&self, now_ms: i64) {
         self.maybe_flush(now_ms, true);
+    }
+
+    fn set_latest_host(&self, host: LocalHostSnapshot) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest_host = Some(host);
+    }
+
+    fn latest_host(&self) -> Option<LocalHostSnapshot> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest_host
+            .clone()
     }
 
     pub(super) fn update_proc_stat_cpu(&self, stat: Option<(u64, u64)>) -> Option<f64> {
@@ -498,6 +571,8 @@ fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
 /// Live hardware snapshot of this control-plane host.
 #[derive(Debug, Clone)]
 pub(super) struct LocalHostSnapshot {
+    /// When it was read, epoch milliseconds.
+    pub(super) at_ms: i64,
     pub(super) arch: String,
     pub(super) os: String,
     pub(super) cores: Option<u64>,
@@ -509,7 +584,16 @@ pub(super) struct LocalHostSnapshot {
     pub(super) mem_used_pct: Option<f64>,
 }
 
-fn sample_local_host(store: &HardwareTelemetryStore) -> LocalHostSnapshot {
+fn read_proc_stat_cpu() -> Option<(u64, u64)> {
+    fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|raw| parse_proc_stat_cpu(&raw))
+}
+
+/// Read this host's load and memory; `busy_pct` is the `/proc/stat` busy
+/// share since the sampler's previous tick, when there is one, else CPU
+/// falls back to load over cores. Changes no state.
+fn sample_local_host(busy_pct: Option<f64>, at_ms: i64) -> LocalHostSnapshot {
     let cores = std::thread::available_parallelism()
         .ok()
         .and_then(|n| u64::try_from(n.get()).ok())
@@ -519,12 +603,7 @@ fn sample_local_host(store: &HardwareTelemetryStore) -> LocalHostSnapshot {
         .and_then(|raw| raw.split_whitespace().next()?.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|one| (one * 100.0).round() / 100.0);
-    let proc_stat = fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|raw| parse_proc_stat_cpu(&raw));
-    let cpu_pct = store
-        .update_proc_stat_cpu(proc_stat)
-        .or_else(|| compute_cpu_pct(load1, cores));
+    let cpu_pct = busy_pct.or_else(|| compute_cpu_pct(load1, cores));
 
     let mem = crate::memory::report();
     let mem_total_bytes = mem["total_bytes"].as_u64();
@@ -532,6 +611,7 @@ fn sample_local_host(store: &HardwareTelemetryStore) -> LocalHostSnapshot {
     let (mem_used_bytes, mem_used_pct) = compute_mem_usage(mem_total_bytes, mem_available_bytes);
 
     LocalHostSnapshot {
+        at_ms,
         arch: std::env::consts::ARCH.to_string(),
         os: std::env::consts::OS.to_string(),
         cores,
@@ -544,22 +624,27 @@ fn sample_local_host(store: &HardwareTelemetryStore) -> LocalHostSnapshot {
     }
 }
 
-/// Record an incoming `spawn-node` v1 heartbeat into the rolling ring immediately.
+/// Record an incoming `spawn-node` v1 heartbeat into the in-memory ring
+/// (no disk write on the heartbeat path).
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn record_v1_beat(node_name: &str, beat: &Value, at_ms: i64) {
     let load1 = beat["load1_milli"]
         .as_u64()
         .map(|milli| (milli as f64) / 1000.0);
-    let mem_avail = beat["mem_available_mb"]
-        .as_u64()
-        .map(|mb| mb.saturating_mul(MIB));
+    // No spec here: a beat without its own total leaves the total to the
+    // node's card when the curve is drawn (`enrich_historical_sample`).
+    let (mem_total, mem_avail) = BeatMemory::of_beat(beat).pair(None);
     if load1.is_none() && mem_avail.is_none() {
         return;
     }
+    let (mem_used_bytes, mem_used_pct) = compute_mem_usage(mem_total, mem_avail);
     let sample = TelemetrySample {
         at_ms,
         load1,
         mem_available_bytes: mem_avail,
+        mem_used_bytes,
+        mem_total_bytes: mem_total,
+        mem_used_pct,
         ..TelemetrySample::default()
     };
     HardwareTelemetryStore::global().record_samples(&[(node_name, sample)], at_ms);
@@ -582,55 +667,63 @@ fn sampler_loop(reader_pool: Option<&Arc<RoleConnPool>>) {
     }
 }
 
+/// One sampler tick: this host's `/proc/stat` busy share since the last
+/// tick becomes the snapshot every `GET` shows, every live card (this
+/// host, P1 and v1 nodes) goes into the ring, and the ring is written to
+/// disk when due. The only place that samples this host or writes the ring.
 fn sampler_tick(reader_pool: Option<&Arc<RoleConnPool>>) {
     let now = epoch_now_ms();
     let hw_store = HardwareTelemetryStore::global();
-    let host = sample_local_host(hw_store);
-    let host_sample = TelemetrySample {
-        at_ms: now,
-        cpu_pct: host.cpu_pct,
-        load1: host.load1,
-        mem_available_bytes: host.mem_available_bytes,
-        mem_used_bytes: host.mem_used_bytes,
-        mem_total_bytes: host.mem_total_bytes,
-        mem_used_pct: host.mem_used_pct,
-    };
-    hw_store.record_samples(&[(LOCAL_CONTROL_PLANE_NAME, host_sample)], now);
+    let host = sample_local_host(hw_store.update_proc_stat_cpu(read_proc_stat_cpu()), now);
+    hw_store.set_latest_host(host.clone());
 
-    let read_pg = |store: &PostgresStore| {
-        if let Ok(v1) = store.nodes_v1() {
-            for node in &v1 {
-                if let Some(beat_ms) = node.last_beat_ms
-                    && now.saturating_sub(beat_ms) <= 120_000
-                {
-                    let proj = project_v1_hardware(node);
-                    let s = TelemetrySample {
-                        at_ms: now,
-                        cpu_pct: proj.cpu_pct,
-                        load1: proj.load1,
-                        mem_available_bytes: proj.mem_available_bytes,
-                        mem_used_bytes: proj.mem_used_bytes,
-                        mem_total_bytes: proj.mem_total_bytes,
-                        mem_used_pct: proj.mem_used_pct,
-                    };
-                    hw_store.record_samples(&[(node.name.as_str(), s)], now);
-                }
-            }
-        }
-        Ok::<(), String>(())
-    };
-    if let Some(pool) = reader_pool {
-        let _ = run_with_reader_pool_status(
+    let mut cards = reader_pool.map_or_else(Vec::new, |pool| {
+        run_with_reader_pool_status(
             pool,
             true,
             || match open_optional_store() {
-                Ok(Some(pg)) => read_pg(&pg),
-                _ => Ok(()),
+                Ok(Some(pg)) => load_cards(&pg, now),
+                _ => Vec::new(),
             },
             |_| false,
-            |err| Err(err.status_and_message().1),
-        );
+            |_| Vec::new(),
+        )
+    });
+    if !cards.iter().any(|c| c.name == LOCAL_CONTROL_PLANE_NAME) {
+        cards.push(card_from_local_host(&host));
     }
+    hw_store.record_samples(&live_ring_samples(&cards, now), now);
+    hw_store.flush_due(now);
+}
+
+/// The ring samples of the cards seen live within the last two minutes, at
+/// the time each was last seen.
+fn live_ring_samples(cards: &[NodeHardwareCard], now_ms: i64) -> Vec<(&str, TelemetrySample)> {
+    cards
+        .iter()
+        .filter(|c| {
+            matches!(c.state.as_str(), "live" | "active" | "drained" | "degraded")
+                || c.kind == "control-plane"
+        })
+        .filter_map(|c| {
+            let at = c.last_seen_ms.unwrap_or(now_ms);
+            if now_ms.saturating_sub(at) > 120_000 {
+                return None;
+            }
+            Some((
+                c.name.as_str(),
+                TelemetrySample {
+                    at_ms: at,
+                    cpu_pct: c.cpu_pct,
+                    load1: c.load1,
+                    mem_available_bytes: c.mem_available_bytes,
+                    mem_used_bytes: c.mem_used_bytes,
+                    mem_total_bytes: c.mem_total_bytes,
+                    mem_used_pct: c.mem_used_pct,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn epoch_now_ms() -> i64 {
@@ -767,7 +860,7 @@ fn card_from_p1(node: &Value) -> Option<NodeHardwareCard> {
     })
 }
 
-fn card_from_local_host(host: &LocalHostSnapshot, now: i64) -> NodeHardwareCard {
+fn card_from_local_host(host: &LocalHostSnapshot) -> NodeHardwareCard {
     NodeHardwareCard {
         name: LOCAL_CONTROL_PLANE_NAME.to_string(),
         kind: "control-plane",
@@ -795,7 +888,7 @@ fn card_from_local_host(host: &LocalHostSnapshot, now: i64) -> NodeHardwareCard 
         power: Value::Null,
         build_sha: option_env!("SPAWN_BUILD_SHA").map(str::to_string),
         node_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        last_seen_ms: Some(now),
+        last_seen_ms: Some(host.at_ms),
     }
 }
 
@@ -996,13 +1089,8 @@ struct LoadedTelemetry {
     token_buckets: BTreeMap<i64, TokenBucket>,
 }
 
-fn load_store_inputs(
-    store: &PostgresStore,
-    since_ms: i64,
-    until_ms: i64,
-    step_ms: i64,
-    now_ms: i64,
-) -> LoadedTelemetry {
+/// The P1 and v1 node cards, P1 first on a shared name.
+fn load_cards(store: &PostgresStore, now_ms: i64) -> Vec<NodeHardwareCard> {
     let threshold = crate::nodes::power::low_battery_from_env();
     let mut cards = Vec::new();
     let mut seen_names = BTreeSet::new();
@@ -1027,7 +1115,17 @@ fn load_store_inputs(
             }
         }
     }
+    cards
+}
 
+fn load_store_inputs(
+    store: &PostgresStore,
+    since_ms: i64,
+    until_ms: i64,
+    step_ms: i64,
+    now_ms: i64,
+) -> LoadedTelemetry {
+    let cards = load_cards(store, now_ms);
     let mut pg_history: BTreeMap<String, Vec<TelemetrySample>> = BTreeMap::new();
     if let Ok(hist) = store.node_heartbeat_history(since_ms, until_ms, HEARTBEAT_HISTORY_LIMIT) {
         for item in hist.as_array().into_iter().flatten() {
@@ -1170,7 +1268,6 @@ fn build_hardware_payload(
     let until_ms = ((now_ms / ONE_MINUTE_MS) + 1) * ONE_MINUTE_MS;
     let since_ms = until_ms - window.length_ms;
 
-    let host = sample_local_host(hw_store);
     let LoadedTelemetry {
         mut cards,
         pg_history,
@@ -1179,41 +1276,14 @@ fn build_hardware_payload(
         .map(|pg| load_store_inputs(pg, since_ms, until_ms, window.step_ms, now_ms))
         .unwrap_or_default();
     if !cards.iter().any(|c| c.name == LOCAL_CONTROL_PLANE_NAME) {
-        cards.push(card_from_local_host(&host, now_ms));
+        // The sampler's latest snapshot; before its first tick, a read that
+        // changes nothing (CPU from load over cores).
+        let host = hw_store
+            .latest_host()
+            .unwrap_or_else(|| sample_local_host(None, now_ms));
+        cards.push(card_from_local_host(&host));
     }
     cards.sort_by(|a, b| a.name.cmp(&b.name));
-
-    // Record live snapshots into the in-memory + disk ring so curves populate on first poll too.
-    let mut live_batch: Vec<(&str, TelemetrySample)> = Vec::new();
-    let live_samples: Vec<(&str, TelemetrySample)> = cards
-        .iter()
-        .filter(|c| {
-            matches!(c.state.as_str(), "live" | "active" | "drained" | "degraded")
-                || c.kind == "control-plane"
-        })
-        .filter_map(|c| {
-            let at = c.last_seen_ms.unwrap_or(now_ms);
-            if now_ms.saturating_sub(at) > 120_000 {
-                return None;
-            }
-            Some((
-                c.name.as_str(),
-                TelemetrySample {
-                    at_ms: at,
-                    cpu_pct: c.cpu_pct,
-                    load1: c.load1,
-                    mem_available_bytes: c.mem_available_bytes,
-                    mem_used_bytes: c.mem_used_bytes,
-                    mem_total_bytes: c.mem_total_bytes,
-                    mem_used_pct: c.mem_used_pct,
-                },
-            ))
-        })
-        .collect();
-    for (n, s) in &live_samples {
-        live_batch.push((*n, s.clone()));
-    }
-    hw_store.record_samples(&live_batch, now_ms);
 
     let cards_by_name: BTreeMap<String, NodeHardwareCard> =
         cards.iter().map(|c| (c.name.clone(), c.clone())).collect();
@@ -1274,18 +1344,69 @@ fn build_hardware_payload(
     }))
 }
 
+/// An `/api/hardware` answer's cache key: the window's name and the
+/// selected node (none for all).
+type PayloadKey = (&'static str, Option<String>);
+
+/// Computed `/api/hardware` payloads, each reused for [`PAYLOAD_TTL`] and at
+/// most [`PAYLOAD_CACHE_MAX`] of them.
+#[derive(Default)]
+struct PayloadCache {
+    entries: Mutex<HashMap<PayloadKey, (Instant, Value)>>,
+}
+
+impl PayloadCache {
+    /// The payload computed for `key` less than [`PAYLOAD_TTL`] before `now`.
+    fn get(&self, key: &PayloadKey, now: Instant) -> Option<Value> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .get(key)
+            .filter(|(at, _)| now.saturating_duration_since(*at) < PAYLOAD_TTL)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Keep `value` for `key` as computed at `now`, sweeping expired
+    /// entries, then the oldest while the cache is full.
+    fn put(&self, key: PayloadKey, value: Value, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (at, _)| now.saturating_duration_since(*at) < PAYLOAD_TTL);
+        while entries.len() >= PAYLOAD_CACHE_MAX && !entries.contains_key(&key) {
+            let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+        entries.insert(key, (now, value));
+    }
+}
+
+static PAYLOADS: LazyLock<PayloadCache> = LazyLock::new(PayloadCache::default);
+
 /// Read-only `GET|HEAD /api/hardware[?window=1h|6h|24h|7d&node=<all|name>]` answer
-/// with weak `ETag` validation.
+/// with weak `ETag` validation. Reads only: the sampler thread samples the
+/// host and writes the ring; an answer computed within [`PAYLOAD_TTL`] for
+/// the same `(window, node)` is reused.
 pub(in crate::serve) fn hardware_answer(query: &str) -> answers::Answer {
     let read = (|| -> Result<Value, String> {
-        let _ = parse_hardware_query(query)?;
+        let (window, selected_node) = parse_hardware_query(query)?;
+        let key: PayloadKey = (window.name, selected_node);
+        let asked_at = Instant::now();
+        if let Some(hit) = PAYLOADS.get(&key, asked_at) {
+            return Ok(hit);
+        }
         let pg = open_optional_store()?;
-        build_hardware_payload(
+        let payload = build_hardware_payload(
             query,
             super::now_ms(),
             HardwareTelemetryStore::global(),
             pg.as_deref(),
-        )
+        )?;
+        PAYLOADS.put(key, payload.clone(), asked_at);
+        Ok(payload)
     })();
     answers::answer("/api/hardware", read, BAD_REQUEST)
 }
@@ -1322,6 +1443,8 @@ mod tests {
             node_version: Some("0.1.0".to_string()),
             load1_milli: Some(19_200),
             mem_available_mb: Some(1_031_500),
+            mem_total_bytes: None,
+            mem_avail_bytes: None,
             tmpfs_free_mb: Some(250_000),
             tmpfs_total_mb: Some(262_144),
             capacities: Some(json!({"gate_sandbox": {"free": 3, "total": 4}})),
@@ -1569,5 +1692,232 @@ mod tests {
         let parsed =
             parse_proc_stat_cpu("cpu  100 10 50 800 40 0 0 0 0 0\ncpu0 50 5 25 400 20 0 0 0 0 0\n");
         assert_eq!(parsed, Some((1000, 840)));
+    }
+
+    /// n252's live numbers: a declared `mem_mb` below what the beat
+    /// measures as available.
+    const N252_DECLARED_MB: u64 = 2_015_000;
+    const N252_TOTAL_BYTES: u64 = 2_162_164_400_128;
+    const N252_AVAIL_BYTES: u64 = 2_138_391_445_504;
+
+    fn n252_like() -> NodeV1 {
+        let mut node = sample_v1("n252");
+        node.spec.as_mut().expect("spec")["resources_total"]["mem_mb"] = json!(N252_DECLARED_MB);
+        node.mem_available_mb = Some(N252_AVAIL_BYTES / MIB);
+        node
+    }
+
+    #[test]
+    fn v1_memory_uses_the_beats_measured_pair_over_the_declared_total() {
+        let mut node = n252_like();
+        // Before: the declared total against the measured available read as 0 %.
+        let declared = project_v1_hardware(&node);
+        assert_eq!(declared.mem_total_bytes, Some(N252_DECLARED_MB * MIB));
+        assert_eq!(declared.mem_used_pct, Some(0.0));
+
+        node.mem_total_bytes = Some(N252_TOTAL_BYTES);
+        node.mem_avail_bytes = Some(N252_AVAIL_BYTES);
+        let hw = project_v1_hardware(&node);
+        assert_eq!(hw.mem_total_bytes, Some(N252_TOTAL_BYTES));
+        assert_eq!(hw.mem_available_bytes, Some(N252_AVAIL_BYTES));
+        assert_eq!(hw.mem_used_bytes, Some(N252_TOTAL_BYTES - N252_AVAIL_BYTES));
+        assert_eq!(hw.mem_used_pct, Some(1.1));
+
+        // A measured total without `mem_avail_bytes` pairs with `mem_available_mb`.
+        node.mem_avail_bytes = None;
+        let hw = project_v1_hardware(&node);
+        assert_eq!(hw.mem_total_bytes, Some(N252_TOTAL_BYTES));
+        assert_eq!(hw.mem_available_bytes, Some(N252_AVAIL_BYTES / MIB * MIB));
+        assert!(hw.mem_used_pct.is_some_and(|pct| pct > 0.0));
+    }
+
+    #[test]
+    fn v1_memory_before_any_beat_shows_the_declared_total_and_no_usage() {
+        let mut node = n252_like();
+        node.last_beat_ms = None;
+        node.load1_milli = None;
+        node.mem_available_mb = None;
+        let hw = project_v1_hardware(&node);
+        assert_eq!(hw.mem_total_bytes, Some(N252_DECLARED_MB * MIB));
+        assert_eq!(hw.mem_available_bytes, None);
+        assert_eq!((hw.mem_used_bytes, hw.mem_used_pct), (None, None));
+    }
+
+    #[test]
+    fn v1_memory_falls_back_to_the_spec_for_old_daemons_and_a_zero_total() {
+        // An old daemon sends no memory block: the spec total with `mem_available_mb`.
+        let old = sample_v1("n1");
+        let hw = project_v1_hardware(&old);
+        assert_eq!(hw.mem_total_bytes, Some(2_063_000 * MIB));
+        assert_eq!(hw.mem_available_bytes, Some(1_031_500 * MIB));
+        assert_eq!(hw.mem_used_pct, Some(50.0));
+
+        // A zero measured total is no measurement: same fallback.
+        let mut zero = sample_v1("n2");
+        zero.mem_total_bytes = Some(0);
+        zero.mem_avail_bytes = Some(0);
+        let hw = project_v1_hardware(&zero);
+        assert_eq!(hw.mem_total_bytes, Some(2_063_000 * MIB));
+        assert_eq!(hw.mem_available_bytes, Some(1_031_500 * MIB));
+        assert_eq!(hw.mem_used_pct, Some(50.0));
+    }
+
+    #[test]
+    fn history_and_ring_samples_use_the_measured_total() {
+        let mut node = n252_like();
+        node.mem_total_bytes = Some(N252_TOTAL_BYTES);
+        node.mem_avail_bytes = Some(N252_AVAIL_BYTES);
+        let card = card_from_v1(&node, 1_000_000, spawn_postgres::DEFAULT_NODE_LOST_MS, 20);
+        assert_eq!(card.mem_total_bytes, Some(N252_TOTAL_BYTES));
+
+        // A beat-path or PG-history sample carrying only what is available
+        // takes the card's (measured) total.
+        let raw = TelemetrySample {
+            at_ms: 990_000,
+            load1: Some(1.0),
+            mem_available_bytes: Some(N252_AVAIL_BYTES),
+            ..TelemetrySample::default()
+        };
+        let enriched = enrich_historical_sample(&card, &raw);
+        assert_eq!(enriched.mem_total_bytes, Some(N252_TOTAL_BYTES));
+        assert_eq!(enriched.mem_used_pct, Some(1.1));
+
+        // The sampler's ring sample of the card carries the pair itself.
+        let ring = live_ring_samples(std::slice::from_ref(&card), 1_000_000);
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0].1.mem_total_bytes, Some(N252_TOTAL_BYTES));
+        assert_eq!(ring[0].1.mem_used_pct, Some(1.1));
+
+        // A raw beat with the memory block pairs its own numbers.
+        let beat = json!({
+            "load1_milli": 1000,
+            "mem_available_mb": N252_AVAIL_BYTES / MIB,
+            "mem_total_bytes": N252_TOTAL_BYTES,
+            "mem_avail_bytes": N252_AVAIL_BYTES,
+        });
+        assert_eq!(
+            BeatMemory::of_beat(&beat).pair(None),
+            (Some(N252_TOTAL_BYTES), Some(N252_AVAIL_BYTES))
+        );
+        let old_beat = json!({"load1_milli": 1000, "mem_available_mb": 10});
+        assert_eq!(
+            BeatMemory::of_beat(&old_beat).pair(None),
+            (None, Some(10 * MIB))
+        );
+    }
+
+    fn temp_ring_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "spawn-hw-{tag}-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    #[test]
+    fn a_get_samples_nothing_records_nothing_and_writes_nothing() {
+        let path = temp_ring_path("get-readonly");
+        let _ = fs::remove_file(&path);
+        let store = HardwareTelemetryStore::from_path(Some(path.clone()));
+        let now = 2_000_000_000_000_i64;
+
+        // Warm-up: no sampler tick yet, the card comes from a read-only sample.
+        let first = build_hardware_payload("window=1h", now, &store, None).expect("payload");
+        let second =
+            build_hardware_payload("window=1h", now + 1_000, &store, None).expect("payload");
+        for payload in [&first, &second] {
+            let nodes = payload["nodes"].as_array().expect("nodes");
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0]["name"], LOCAL_CONTROL_PLANE_NAME);
+        }
+        {
+            let guard = store.state.lock().expect("state");
+            assert_eq!(guard.last_proc_stat, None, "a GET changed the CPU baseline");
+            assert!(guard.nodes.is_empty(), "a GET recorded ring samples");
+            assert!(!guard.dirty);
+        }
+        assert!(!path.exists(), "a GET wrote the ring to disk");
+
+        // After a tick, the card shows the sampler's snapshot, unchanged by GETs.
+        store.set_latest_host(LocalHostSnapshot {
+            at_ms: now - 30_000,
+            arch: "x86_64".into(),
+            os: "linux".into(),
+            cores: Some(4),
+            load1: Some(1.0),
+            cpu_pct: Some(42.5),
+            mem_total_bytes: Some(1000),
+            mem_available_bytes: Some(250),
+            mem_used_bytes: Some(750),
+            mem_used_pct: Some(75.0),
+        });
+        for at in [now, now + 200] {
+            let payload = build_hardware_payload("window=1h", at, &store, None).expect("payload");
+            let card = &payload["nodes"][0];
+            assert_eq!(card["cpu_pct"], json!(42.5));
+            assert_eq!(card["mem_used_pct"], json!(75.0));
+            assert_eq!(card["last_seen_ms"], json!(now - 30_000));
+        }
+        assert_eq!(store.state.lock().expect("state").last_proc_stat, None);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn record_samples_keeps_the_ring_in_memory_until_the_sampler_flushes() {
+        let path = temp_ring_path("record-memory");
+        let _ = fs::remove_file(&path);
+        let store = HardwareTelemetryStore::from_path(Some(path.clone()));
+        let now = 2_000_000_000_000_i64;
+        let sample = TelemetrySample {
+            at_ms: now,
+            load1: Some(1.0),
+            ..TelemetrySample::default()
+        };
+        store.record_samples(&[("n252", sample)], now);
+        assert!(!path.exists(), "record_samples wrote to disk");
+        assert_eq!(store.snapshot_samples(now - 1, now, None).len(), 1);
+        store.flush_due(now);
+        assert!(path.exists(), "the sampler's flush wrote the ring");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn payload_cache_hits_within_ttl_misses_after_and_keys_apart() {
+        let cache = PayloadCache::default();
+        let t0 = Instant::now();
+        let all_1h: PayloadKey = ("1h", None);
+        let n252_1h: PayloadKey = ("1h", Some("n252".into()));
+        let all_24h: PayloadKey = ("24h", None);
+
+        assert_eq!(cache.get(&all_1h, t0), None);
+        cache.put(all_1h.clone(), json!({"v": 1}), t0);
+        assert_eq!(
+            cache.get(&all_1h, t0 + Duration::from_secs(4)),
+            Some(json!({"v": 1}))
+        );
+        assert_eq!(cache.get(&n252_1h, t0), None);
+        assert_eq!(cache.get(&all_24h, t0), None);
+        assert_eq!(cache.get(&all_1h, t0 + PAYLOAD_TTL), None);
+
+        cache.put(n252_1h.clone(), json!({"v": 2}), t0);
+        assert_eq!(cache.get(&n252_1h, t0), Some(json!({"v": 2})));
+        assert_eq!(cache.get(&all_1h, t0), Some(json!({"v": 1})));
+
+        // Bounded: a full cache drops its oldest entry for a new key, and a
+        // put sweeps the expired ones.
+        for i in 0..PAYLOAD_CACHE_MAX {
+            let at = t0 + Duration::from_millis(u64::try_from(i).expect("i") + 1);
+            cache.put(("6h", Some(format!("n{i}"))), json!(i), at);
+        }
+        let entries = cache.entries.lock().expect("entries");
+        assert_eq!(entries.len(), PAYLOAD_CACHE_MAX);
+        assert!(!entries.contains_key(&all_1h));
+        drop(entries);
+        cache.put(
+            all_24h.clone(),
+            json!(0),
+            t0 + PAYLOAD_TTL + Duration::from_secs(1),
+        );
+        assert_eq!(cache.entries.lock().expect("entries").len(), 1);
     }
 }

@@ -21,7 +21,7 @@ import {
   stateLabel,
 } from "../../features";
 import type { FeatureTruthResponse } from "../../featureCoverage";
-import { fetchFeatureMap, fetchOptionalFeatureTruth } from "../../featuresApi";
+import { fetchFeatureMap, fetchOptionalFeatureTruth, peekFeatureMap, peekFeatureTruth } from "../../featuresApi";
 import type {
   FeatureMindMapTree,
   FileIndex,
@@ -50,6 +50,12 @@ const CoveragePage = retryableLazy(() =>
 
 export type ViewMode = "spine" | "mindmap" | "columns";
 
+/** Read the map ahead of a click (routePrefetch.ts); the truth enrichment
+ * waits for the view, which knows its mission. */
+export async function warmFeatureMap(): Promise<void> {
+  await fetchFeatureMap(new AbortController().signal);
+}
+
 interface FeatureMapViewProps {
   /** Open a task's session timeline: the evidence behind a capability. */
   onOpenSession: (sessionId: string) => void;
@@ -65,7 +71,13 @@ interface FeatureMapViewProps {
  * event log. */
 export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: FeatureMapViewProps) {
   const { locale } = useLocale();
-  const poll = usePoll("features", fetchFeatureMap, 4_000, { checked: true });
+  // The map paints at once from the page's last read, then reads again; a
+  // landing or task change (the stream's "missions") reads it sooner.
+  const poll = usePoll("features", fetchFeatureMap, 15_000, {
+    checked: true,
+    live: ["missions"],
+    initial: peekFeatureMap,
+  });
   const [chosen, setChosen] = useState<number | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("spine");
   const [groupingMode, setGroupingMode] = useState<GraphGroupingMode>("auto");
@@ -90,6 +102,9 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
   const missionId = mission?.id ?? null;
   useEffect(() => {
     const controller = new AbortController();
+    // The last read for this mission shows while it is read again.
+    const kept = peekFeatureTruth(missionId);
+    if (kept !== null) setTruthData(kept);
     // An abort (mission changed, view left) is no failure: swallow it so it
     // never surfaces as an unhandled rejection.
     fetchOptionalFeatureTruth(controller.signal, missionId).then(
@@ -319,7 +334,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           <div
             className={cx(
               "flex min-w-0 flex-1 flex-col",
-              fullscreen ? "min-h-0" : "gap-3 lg:flex-row",
+              fullscreen ? "min-h-0" : "gap-3",
             )}
           >
             <FeatureMindMap
@@ -334,10 +349,14 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
               fullscreen={fullscreen}
               onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
               canvasOverlay={
-                fullscreen && selectedNode ? (
+                // The inspector floats over the canvas, in and out of
+                // fullscreen: opening it never resizes the map, and the map
+                // pans the selected card into the part left in view. A sheet
+                // from the bottom on a phone, a panel on the right above.
+                selectedNode ? (
                   <div
                     data-mindmap-overlay-drawer="true"
-                    className="absolute inset-y-0 right-0 z-30 flex w-[400px] max-w-[92vw] flex-col overflow-hidden border-l border-surface-border bg-surface shadow-raised"
+                    className="absolute inset-x-0 bottom-0 z-30 flex h-[58%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-auto sm:w-[400px] sm:max-w-[92vw] sm:rounded-none sm:border-t-0 sm:border-l"
                   >
                     <FeatureInspector
                       mission={mission}
@@ -356,19 +375,6 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
                 ) : null
               }
             />
-            {!fullscreen && selectedNode && (
-              <InspectorDrawer
-                mission={mission}
-                node={selectedNode}
-                tree={tree}
-                fileIndex={fileIndex}
-                relationIndex={relationIndex}
-                truth={truthData}
-                onSelectNode={handleJumpToNode}
-                onOpenSession={onOpenSession}
-                onClose={() => setSelectedNodeId(null)}
-              />
-            )}
           </div>
           {!fullscreen && <UnmappedNotice mission={mission} />}
         </div>
