@@ -5011,4 +5011,32 @@ expect "so the gate after it is in the scenario order again" \
     "$(with_jobs 2 known "$good" "$known" >/dev/null; first_block)" '| == regression: 781.sh must still pass'
 refuse "with nothing said of a known failure" "$(cat "$work/gate.out")" 'known failure first'
 
+# 32. The gate raises its soft RLIMIT_NOFILE to the hard limit at startup.
+# A factory gate runs in a transient `systemd-run --user --unit=spawn-gate-*`
+# unit whose soft NOFILE is the user manager's default 1024; check-tests'
+# thousand-connection stress tests then hit EMFILE (and an EMFILE in a
+# destructor aborts the test binary). Pin the gate's parent soft limit to
+# 1024 and let a check scenario record what it inherits: the gate's own
+# `ulimit -n "$(ulimit -Hn)"` must have raised it to the hard limit, and the
+# value must reach the scenario through the bwrap sandbox (rlimits are
+# inherited, not reset).
+# shellcheck disable=SC3045 # dash's ulimit implements -Hn
+nofile_hard=$(ulimit -Hn)
+nofile_dir=$work/nofile
+mkdir -p "$nofile_dir"
+cp "$scenarios/protected" "$nofile_dir/protected"
+cat >"$nofile_dir/check-nofile.sh" <<'EOF'
+#!/bin/sh
+printf 'NOFILE_RECORD soft=%s hard=%s\n' "$(ulimit -Sn)" "$(ulimit -Hn)"
+EOF
+# shellcheck disable=SC3045 # dash's ulimit implements -Sn
+nofile_judge=$( ( ulimit -Sn 1024; judge "$good" "" "$nofile_dir" ) )
+expect "the nofile check gate is accepted with the parent soft NOFILE pinned to 1024" \
+    "$nofile_judge" 'exit=0 {"verdict":"accepted"}'
+nofile_seen=$(grep '^| NOFILE_RECORD' "$work/gate.out" |
+    sed -e 's/^| NOFILE_RECORD soft=//' -e 's/ .*$//' | sort -u)
+expect "every nofile scenario run sees the hard limit $nofile_hard, not the pinned parent soft 1024" \
+    "$nofile_seen" "$nofile_hard"
+refuse "no nofile scenario run stayed at the pinned soft limit 1024" "$nofile_seen" '1024'
+
 echo "gate: all cases pass"
