@@ -63,6 +63,22 @@ impl Bridge {
             Ok(length) => length.flatten(),
             Err(why) => return finished(self.give_up_mount(claimed, &workspace, why)),
         };
+        // An engine that wrote no transcript (one stopped at a first-run
+        // screen before its first prompt, say) left nothing to resume: a
+        // resume of it exits at once, and so would every retry. Its engine
+        // starts afresh under a native session of its own, as a start's
+        // does, and the prompt is typed all the same.
+        let (native, transcript_from) = match (native, transcript_from) {
+            (Some(id), None | Some(0)) => {
+                report.warnings.push(format!(
+                    "{}: native session {id} wrote no transcript, so there is nothing to \
+                     resume; its engine starts afresh",
+                    claimed.session_id
+                ));
+                (None, None)
+            }
+            kept => kept,
+        };
         self.link_parent_session(claimed, parent, &workspace)?;
         // The host's preparation of the mounted workspace (a contracted
         // task's context) comes before anything is launched in it.

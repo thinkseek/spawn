@@ -263,10 +263,35 @@ fn a_start_ends_an_execution_nothing_runs_and_starts() {
     }
 }
 
+/// The engine's first turn, in the transcript the resume reads: the memory
+/// host mounts every workspace under a path of its own (a real host keeps
+/// the agent's), and the resume's is its second.
+fn first_turn(store: &MemoryStore) {
+    let native = events(store)
+        .into_iter()
+        .find_map(|event| match event.kind {
+            EventKind::NativeSessionStarted {
+                native_session_id, ..
+            } => Some(native_session_id),
+            _ => None,
+        })
+        .expect("a native session");
+    let resumed = WorkspaceId::new("2:/workspaces/2").expect("valid workspace");
+    store.append_file(
+        &spawn_core::bridge::transcript_path(
+            &BridgeConfig::new("tester").claude_projects,
+            &resumed,
+            &native,
+        ),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{\"content\":\"go\"}}\n",
+    );
+}
+
 #[test]
 fn a_resume_ends_an_execution_nothing_runs_and_resumes_its_session() {
     for how in [Gone::Terminal, Gone::Restored] {
         let store = zombie(how);
+        first_turn(&store);
         submit(
             &store,
             "key_resume",
