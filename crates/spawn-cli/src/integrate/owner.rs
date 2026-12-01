@@ -1367,7 +1367,7 @@ impl super::Judge {
             return Judged::Ended(why);
         }
         if let Err(error) = sources::refresh(mirror, source) {
-            return Judged::NoVerdict(error);
+            return Judged::NoVerdict(error.into());
         }
         let (branch, main) = match source_head(source) {
             Ok(head) => head,

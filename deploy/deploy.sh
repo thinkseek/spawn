@@ -106,8 +106,10 @@
 #      (below, "Gates outlive the integrator"), or drained and stopped
 #      (below, "Draining") when its binary runs them as children, main is
 #      read again (it must still be the
-#      verdict's base), the staged binary migrates the schema, and only then
-#      binaries and UI are installed: the replaced copies become spawn.prev,
+#      verdict's base), the staged binary migrates the schema, no landing
+#      is left split across the D6 binding (below, "The landing cutover"),
+#      and only then binaries and UI are installed: the replaced copies
+#      become spawn.prev,
 #      spawn-hc.prev, spawn-node-gateway.prev and web.prev, unless the live
 #      copy already is this build (a deploy run again keeps its rollback
 #      copies; a first install of spawn-hc or the node gateway writes no
@@ -165,6 +167,24 @@
 # stays. A hold left by
 # a deploy killed outright expires on its own (SPAWN_SOURCE_HOLD_SECS, 3 h by
 # default).
+#
+# The landing cutover (#363). A binary from #363 on moves a source's main
+# only to a candidate D6's main can follow, through an acceptance bound to
+# the D6 project its gate judged (the verdict's `project`), and records a
+# landing only once D6's main is there. An acceptance recorded without its
+# `project` (by a binary from before) is judged again before anything is
+# pushed: nothing to do here. Except for a landing the running binary
+# pushed and was stopped before it recorded: its candidate is on its
+# source's main already, and the new binary would never record it (its D6
+# advance takes only a bound acceptance). So, with the integrator stopped
+# and the schema migrated, the deploy stops before the install while any
+# task is `landing` under an acceptance without its `project` whose
+# candidate is its source's main (or under it, for a source that is a
+# local repository): the services restart on the running binary, which
+# records that landing at its next pass, and the next deploy goes through.
+# A source whose main cannot be read stops the deploy the same way:
+# unchecked is not checked. A held source's tasks were never pushed, and
+# stop nothing.
 #
 # Gates outlive the integrator (gate v2 step 2). When the installed binary
 # runs its gates in systemd user units of their own (its startup line says
@@ -1707,6 +1727,7 @@ completing_at_start=0
 on_exit() {
   local status=$?
   rm -rf "$export_dir" "$live/bin/spawn.staged" "$live/bin/spawn-hc.staged" "$live/bin/spawn-node-gateway.staged" "$live/web.staged"
+  [ -z "${cutover_dir-}" ] || rm -rf "$cutover_dir"
   if [ "$status" -ne 0 ] && [ "$stopped" = 1 ]; then
     printf "deploy: failed (exit %s); restarting the services\n" "$status" >&2
     [ "$completing_at_start" = 1 ] || (complete_pending) || printf "deploy: the pending deploy is not complete: %s\n" "$pending" >&2
@@ -1902,6 +1923,87 @@ complete_pending() {
   fi
 }
 
+# The tasks the landing cutover reads (header, "The landing cutover"):
+# `landing`, with no accepted verdict on their candidate that names its
+# project. Kept as one heredoc: integrate/database_tests.rs runs this very
+# text against a database.
+landing_cutover_sql=$(cat <<'CUTOVER_SQL'
+select t.id, m.sources ->> 0, t.candidate
+  from mission_tasks t join mission_missions m on m.id = t.mission_id
+ where t.state = 'landing' and t.candidate is not null and m.sources ->> 0 is not null
+   and not exists (
+         select 1 from spawn_events e
+          where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+            and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+            and e.kind -> 'detail' -> 'record' ->> 'id' = t.id::text
+            and e.kind -> 'detail' -> 'record' ->> 'verdict' = 'accepted'
+            and e.kind -> 'detail' -> 'record' ->> 'candidate' = t.candidate
+            and (e.kind -> 'detail' -> 'record') ? 'project')
+ order by t.id
+CUTOVER_SQL
+)
+
+# remote_main_holds <source> <commit>: whether <commit> is in the history of
+# the refs/heads/main of a <source> this host cannot read as a directory
+# (R4): main is fetched into a scratch bare repository (commits and trees
+# only, where the server filters) and its commits are listed. Membership,
+# not `merge-base --is-ancestor`, which exits 128 for a commit the source
+# never received (a candidate not pushed yet) just as for a failure.
+# 0: under main; 1: not in main's history; 2: main could not be fetched or
+# listed, so nothing is known. The scratch directory is removed on every
+# return, and by on_exit if the deploy dies inside.
+cutover_dir=""
+remote_main_holds() {
+  local source=$1 commit=$2 status=2 found=0
+  cutover_dir=$(mktemp -d "${TMPDIR:-/tmp}/spawn-cutover.XXXXXX") || return 2
+  if git init -q --bare "$cutover_dir/main.git" &&
+    { git -C "$cutover_dir/main.git" fetch -q --no-tags --filter=blob:none -- "$source" refs/heads/main 2>/dev/null </dev/null ||
+      git -C "$cutover_dir/main.git" fetch -q --no-tags -- "$source" refs/heads/main </dev/null; } &&
+    git -C "$cutover_dir/main.git" rev-list FETCH_HEAD >"$cutover_dir/history"; then
+    grep -Fxq -- "$commit" "$cutover_dir/history" || found=$?
+    case $found in
+      0) status=0 ;;
+      1) status=1 ;;
+    esac
+  fi
+  rm -rf "$cutover_dir"
+  cutover_dir=""
+  return "$status"
+}
+
+# check_landing_cutover: stop the deploy while a landing the running binary
+# pushed under an acceptance without its project is not recorded yet
+# (header, "The landing cutover"). Run with the integrator stopped and the
+# schema migrated, before the install.
+check_landing_cutover() {
+  local rows task source candidate main held
+  rows=$(with_db "$SPAWN_DATABASE_URL" env PGOPTIONS='-c default_transaction_read_only=on' \
+    psql -XAtq -v ON_ERROR_STOP=1 -F $'\t' -c "$landing_cutover_sql") ||
+    die "could not read the landing tasks for the landing cutover (#363); nothing was installed"
+  while IFS=$'\t' read -r task source candidate; do
+    [ -n "$task" ] || continue
+    main=$(git ls-remote --heads -- "$source" refs/heads/main | awk -F '\t' '$2 == "refs/heads/main" { print $1 }') ||
+      die "task $task is landing on $source, whose main cannot be read for the landing cutover (#363); nothing was installed"
+    held=1
+    if [ "$main" = "$candidate" ]; then
+      held=0
+    elif [ -n "$main" ] && [ -d "$source" ]; then
+      held=0
+      git --git-dir="$source" merge-base --is-ancestor "$candidate" "$main" 2>/dev/null || held=$?
+    elif [ -n "$main" ]; then
+      # A remote source: main fetched here, never skipped (R4). What cannot
+      # be read stops the deploy rather than passing as "not landed".
+      held=0
+      remote_main_holds "$source" "$candidate" || held=$?
+      [ "$held" -ne 2 ] ||
+        die "task $task is landing on $source, whose main $main could not be fetched to tell whether its candidate $candidate is already on it, for the landing cutover (#363); nothing was installed"
+    fi
+    if [ "$held" -eq 0 ]; then
+      die "task $task is landing on $source with its candidate $candidate on main already, pushed under an acceptance without its project (from before #363) and not recorded yet: nothing was installed; the services restart on the running binary, which records it at its next pass; then deploy again"
+    fi
+  done <<<"$rows"
+}
+
 # install_build: the staged binaries and UI become the live ones. The copies
 # they replace become spawn.prev, spawn-hc.prev, spawn-node-gateway.prev and
 # web.prev, unless the live copy already is this build (a deploy run again):
@@ -2044,6 +2146,7 @@ stop_integrator
 [ "$(git --git-dir="$missions" rev-parse main)" = "$old" ] ||
   die "the missions main moved during the deploy: run the gate on the new main and deploy again"
 "$live/bin/spawn.staged" init-db >/dev/null
+check_landing_cutover
 install_build
 # What the integrator (restarted below) and the maintenance timer read: the
 # gate, the scenarios, the backlog. Switched with the integrator stopped, so

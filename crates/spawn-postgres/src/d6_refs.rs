@@ -208,8 +208,10 @@ fn ref_log_row(row: &Row) -> Result<RefLogRow, StoreError> {
 impl PostgresStore {
     /// Idempotently record a D6 CAS snapshot row (`spawn_snapshot_record`, owner only).
     ///
-    /// Returns `id` on insert or identical replay, or an error (`23505`) if `id`
-    /// already exists with different metadata or `git_oid` collides.
+    /// Returns `id` on insert or identical replay, the canonical id when the
+    /// same content is recorded already (by any project: a row's `project` is
+    /// the first writer's), or an error (`23505`) if `id` already exists with
+    /// different content or `git_oid` collides.
     pub fn record_snapshot(
         &self,
         id: &str,
@@ -298,9 +300,11 @@ impl PostgresStore {
     /// owner only) and append a `spawn_ref_log` entry.
     ///
     /// Bootstrapping (`expected_base == None`) requires `task_id == None` and an
-    /// absent ref; advancing from `expected_base` requires a `landing` task in
-    /// `mission_tasks` with a matching accepted `task.gated` verdict in
-    /// `spawn_events`. Returns the appended `spawn_ref_log.seq`.
+    /// absent ref; advancing from `expected_base` requires a `landing` task
+    /// whose candidate is `new_snapshot`'s commit, with an accepted
+    /// `task.gated` verdict bound to `project` ([`Self::task_landing_bound`]),
+    /// and a new main that descends from both `expected_base` and the task's
+    /// base. Returns the appended `spawn_ref_log.seq`.
     pub fn land_main_ref(
         &self,
         project: &str,
@@ -321,6 +325,20 @@ impl PostgresStore {
                     &task_id,
                     &reason,
                 ],
+            )?
+            .get(0))
+    }
+
+    /// Whether task `task_id` is `landing` on an accepted gate verdict bound
+    /// to `project` (`spawn_task_landing_bound`, owner only): the one
+    /// authorization [`Self::land_main_ref`] advances a main by, asked before
+    /// a landing moves Git main so that it never pushes a landing whose D6
+    /// advance would be refused.
+    pub fn task_landing_bound(&self, project: &str, task_id: i64) -> Result<bool, StoreError> {
+        Ok(self
+            .query_one(
+                "select spawn_task_landing_bound($1, $2)",
+                &[&project, &task_id],
             )?
             .get(0))
     }

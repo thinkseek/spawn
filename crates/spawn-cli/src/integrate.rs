@@ -1872,19 +1872,22 @@ fn git(arguments: &[&str]) -> Result<String, String> {
 
 /// The source's branch (`refs/heads/main`, the one rule every path uses)
 /// and its commit, as `git ls-remote` sees it. Never remote `HEAD`: its
-/// default may name another branch.
+/// default may name another branch. `ls-remote` matches its pattern against
+/// every ref's tail, so `refs/heads/main` also lists
+/// `refs/heads/archive/refs/heads/main`, which sorts first: only the line
+/// whose ref column is exactly `refs/heads/main` is main (R4 P1-3).
 pub(crate) fn source_head(source: &str) -> Result<(String, String), String> {
+    const MAIN: &str = "refs/heads/main";
     let source = sources::MissionSource::parse(source)?;
-    let listing = git(&["ls-remote", "--", source.as_str(), "refs/heads/main"])?;
+    let listing = git(&["ls-remote", "--heads", "--", source.as_str(), MAIN])?;
     let commit = listing
         .lines()
-        .find_map(|line| line.split_whitespace().next())
-        .unwrap_or_default()
-        .to_string();
-    if commit.is_empty() {
-        return Err(format!("{} has no refs/heads/main", source.as_str()));
-    }
-    Ok(("refs/heads/main".to_string(), commit))
+        .find_map(|line| {
+            line.split_once('\t')
+                .and_then(|(oid, name)| (name == MAIN && !oid.is_empty()).then_some(oid))
+        })
+        .ok_or_else(|| format!("{} has no {MAIN}", source.as_str()))?;
+    Ok((MAIN.to_string(), commit.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5305,6 +5308,10 @@ impl Judge {
                                           "revision": task.revisions, "base": main,
                                           "scenarios": count,
                                           "scenario_names": mission.scenarios_now});
+            // The project whose snapshots the gate judged: `spawn_ref_land_main`
+            // lands only that project's main, so an accepted verdict for one
+            // mission's task can never advance another mission's main.
+            record_value["project"] = json!(repo.d6_workspace().project_name());
             if let (Some(target), Some(extra)) = (record_value.as_object_mut(), extra.as_object()) {
                 target.extend(extra.clone());
             }
