@@ -571,13 +571,88 @@ fn a_script_with_a_child_holding_its_input_is_still_stopped_at_once() {
     );
 }
 
-/// Whether process `pid` runs (Linux `/proc`; a zombie waiting to be
-/// reaped has ended).
+/// Whether process `pid` runs, by `/proc` (a zombie waiting to be reaped
+/// has ended).
+#[cfg(target_os = "linux")]
 fn alive(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(')')
             .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
     })
+}
+
+/// Whether process `pid` exists, by signal 0 (no such process: ended).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn alive(pid: i32) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
+}
+
+/// Review round 5 of #391: a script that ends at once but leaves a process
+/// holding its output open is answered within its stop and its limit, not
+/// when that process lets the pipe go.
+#[test]
+fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
+    let dir = Scratch(scratch("fake-extents-leftover"));
+    let pid_file = dir.join("leftover.pid");
+    let leaves = fake(
+        &dir,
+        "leaves.py",
+        &format!(
+            "import subprocess\n\
+             child = subprocess.Popen(['sleep', '30'])\n\
+             open({:?}, 'w').write(str(child.pid))\n\
+             print('{{}}')\n",
+            pid_file.display().to_string()
+        ),
+    );
+    let input = json!({"bound_secs": 5, "sources": []});
+    // Each run's leftover is the test's to end.
+    let end_leftover = || {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    };
+    // Its limit: answered at it.
+    let go = AtomicBool::new(false);
+    let begun = std::time::Instant::now();
+    let over = run_script(&leaves, &input, Duration::from_millis(1_500), &go);
+    assert!(
+        over.as_ref().is_err_and(|why| why.contains("limit")),
+        "{over:?}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    end_leftover();
+    // A stop: answered at once.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&leaves, &input, Duration::from_mins(1), &stop);
+    let _ = setter.join();
+    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begun.elapsed()
+    );
+    end_leftover();
 }
 
 /// Review M4 of PR #391: a script that never reads its input, given more
