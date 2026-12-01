@@ -105,6 +105,24 @@ These six out-of-table endpoints implement persistent per-device authentication 
 - **`PATCH /api/auth/devices/<id>`**: Renames a bound active device's label (`{"label": "..."}`) with mutation guards enforced.
 - **`POST /api/auth/devices/<id>/revoke`**: Immediately revokes one bound device and flushes server-side cache entries without invalidating any other bound devices; clears the cookie when revoking the caller's own cookie session.
 
+### Out-of-table phone remote-control relay endpoints
+
+These eight endpoints relay `android_gui` v1 actions between a phone (Spawn Android) and operators. They are dispatched before `ROUTES` (`serve/devices.rs`), and `ROUTES` stays 33 GET + 9 POST patterns. The relay is in memory only and bounded. Every call is authorized against the device store itself, never the cache. Every answer is `Cache-Control: no-store`. The full contract (bodies, limits, status codes) is in [device-remote-control-protocol.md](device-remote-control-protocol.md).
+
+The four device calls need the phone's own operator `sd1.` bearer token and `X-Spawn-Profile-Id`. Any other principal gets `403`. A missing profile gets `400`. A profile other than the registered one gets `409 profile_mismatch` and ends the session; later calls get `410 session_ended`.
+
+- **`POST /api/devices/register`**: `{app_version?, capabilities}` starts a clean session bound to the token's device and the profile (`201`, `{device_id, state: "paused", limits}`).
+- **`POST /api/devices/heartbeat`**: `{state: "ready"|"paused", active_package?, screen?}` (a screen tree ≤ 256 KiB replaces the cached one, `null` wipes it; `413` past the limit).
+- **`POST /api/devices/commands/poll`**: `{max?: 1..4, wait_ms?: ≤ 20000}` delivers queued commands once, as bounded long polls (at most 4 wait at once; past that `retry_after_ms`).
+- **`POST /api/devices/commands/<command_id>/result`**: `{outcome: "executed"|"denied"|"needs_confirmation"|"failed", message?, screen?}`. A retry answers `replayed: true`.
+
+The four operator calls need a principal that may write (owner, admin token or operator device; a cookie needs this page's own `Origin` on writes). Viewers get `403`, reads included.
+
+- **`GET|HEAD /api/devices`**: every live or ended session, newest first. A typed text is never shown, and neither is the profile.
+- **`GET|HEAD /api/devices/<device_id>/screen`**: the cached screen tree and recent commands (`410` once ended, `404` unknown).
+- **`POST /api/devices/<device_id>/commands`**: `{action: <android_gui v1 action>}` (`202`). Refused with `409 device_paused`, `409 unsupported_action`, `429 queue_full` (8 pending), `410` or `404`.
+- **`POST /api/devices/<device_id>/revoke`**: ends the session at once. Pending commands are dropped, the screen is wiped, and waiting polls return. The phone may call this on its own id as its emergency stop. Revoking a device token (`POST /api/auth/devices/<id>/revoke`) ends its relay session too.
+
 ## Writes
 
 POST only (405 otherwise). The session and mission writes run as the

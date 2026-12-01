@@ -167,6 +167,7 @@ mod auth_token;
 pub(crate) mod capabilities;
 pub(crate) mod core_lines;
 mod device_auth;
+mod devices;
 mod digest;
 mod drain;
 pub(crate) mod feature_map;
@@ -2001,6 +2002,11 @@ fn handle_api_request(
     // Allow clearing stale/revoked device cookies unconditionally before failing closed in access().
     if path == "/api/auth/logout" {
         return device_auth::handle_logout(request, query, shared).map(|()| None);
+    }
+    // Phone remote control (serve/devices.rs) authorizes each call itself,
+    // against the store, never the cache.
+    if let Some(route) = devices::parse_route(path) {
+        return devices::respond(request, route, query, shared).map(|()| None);
     }
     let access = match access(&request, query, shared, device_auth::DeviceLookup::Cached) {
         Ok(principal) => principal,

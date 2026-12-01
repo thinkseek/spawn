@@ -931,10 +931,13 @@ fn store_revoke_device(shared: &Shared, id: &str) -> Result<DeviceTokenRecord, (
     if let Some(test_store) = &shared.test_devices {
         let rec = test_store.revoke(id).map_err(map_device_error)?;
         shared.device_cache.invalidate_all();
+        super::devices::token_revoked(id);
         return Ok(rec);
     }
     let rec = with_device_human(shared, |store| store.human_revoke_device_token(id))?;
     shared.device_cache.invalidate_all();
+    // Its phone remote-control session, if any, ends with it.
+    super::devices::token_revoked(id);
     Ok(rec)
 }
 
