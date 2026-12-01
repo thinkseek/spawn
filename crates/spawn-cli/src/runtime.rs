@@ -1407,6 +1407,22 @@ fn engines_for(
                 data_dir: None,
                 isolate_brain: false,
             }
+        } else if name == spawn_core::driver::GEMINI_ID {
+            let gemini_home = lookup("SPAWN_GEMINI_HOME").unwrap_or_else(|| {
+                let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
+                format!(
+                    "{}/{}",
+                    user.trim_end_matches('/'),
+                    spawn_core::driver::GEMINI_HOME
+                )
+            });
+            spawn_core::driver::EngineHome {
+                program: lookup("SPAWN_GEMINI_PROGRAM").unwrap_or_else(|| "gemini".to_string()),
+                sessions: gemini_home,
+                model: lookup("SPAWN_GEMINI_MODEL"),
+                data_dir: None,
+                isolate_brain: false,
+            }
         } else {
             let home = lookup("SPAWN_AGY_HOME").unwrap_or_else(|| {
                 let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
@@ -2568,6 +2584,20 @@ mod tests {
         assert_eq!(codex[0].1.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(codex[0].1.data_dir, None);
         assert!(!codex[0].1.isolate_brain);
+        let gemini = engines(lookup(&[
+            ("SPAWN_ENGINES", "claude,gemini"),
+            ("SPAWN_GEMINI_HOME", "/srv/gemini"),
+            ("SPAWN_GEMINI_PROGRAM", "/opt/gemini/bin/gemini"),
+            ("SPAWN_GEMINI_MODEL", "gemini-2.5-pro"),
+        ]))
+        .expect("gemini");
+        assert_eq!(gemini.len(), 1);
+        assert_eq!(gemini[0].0, "gemini");
+        assert_eq!(gemini[0].1.program, "/opt/gemini/bin/gemini");
+        assert_eq!(gemini[0].1.sessions, "/srv/gemini");
+        assert_eq!(gemini[0].1.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(gemini[0].1.data_dir, None);
+        assert!(!gemini[0].1.isolate_brain);
         let refused =
             engines(lookup(&[("SPAWN_ENGINES", "claude,opencode")])).expect_err("opencode");
         assert!(refused.contains("opencode"), "{refused}");

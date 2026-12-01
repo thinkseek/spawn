@@ -968,6 +968,9 @@ pub const DIALOG_RULES: &[DialogRule] = &[
         guard: DialogGuard::Always,
         outcome: DialogOutcome::Escalate(UNCAPTURED),
     },
+    GEMINI_DIALOG_RULES[0],
+    GEMINI_DIALOG_RULES[1],
+    GEMINI_DIALOG_RULES[2],
 ];
 
 /// Evaluate a slice of declarative [`DialogRule`] rows for `(engine, dialog, workspace)`.
@@ -1425,6 +1428,11 @@ pub use crate::driver_codex::{
     CODEX_DIALOG_RULES, CODEX_ENV_ALLOWLIST, CODEX_HARD_BLOCK_RULES, CODEX_HOME, CODEX_ID,
     CODEX_SPEC, CODEX_TESTED, CodexDriver, codex_arguments, codex_line, read_codex_screen,
 };
+pub use crate::driver_gemini::{
+    GEMINI_DIALOG_RULES, GEMINI_ENV_ALLOWLIST, GEMINI_HARD_BLOCK_RULES, GEMINI_HOME, GEMINI_ID,
+    GEMINI_SPEC, GEMINI_TESTED, GEMINI_TITLE, GeminiDriver, gemini_arguments, gemini_line,
+    mask_gemini_pane, read_gemini_screen,
+};
 
 static CLAUDE: ClaudeDriver = ClaudeDriver;
 
@@ -1432,7 +1440,9 @@ static AGY: AgyDriver = AgyDriver;
 
 static CODEX: CodexDriver = CodexDriver;
 
-static DRIVERS: [&dyn AgentDriver; 3] = [&CLAUDE, &AGY, &CODEX];
+static GEMINI: GeminiDriver = GeminiDriver;
+
+static DRIVERS: [&dyn AgentDriver; 4] = [&CLAUDE, &AGY, &CODEX, &GEMINI];
 
 /// Every registered driver.
 pub fn drivers() -> &'static [&'static dyn AgentDriver] {
@@ -1621,10 +1631,11 @@ mod tests {
     #[test]
     fn registry_holds_claude_alone() {
         assert_eq!(DEFAULT, ENGINE);
-        assert_eq!(drivers().len(), 3);
+        assert_eq!(drivers().len(), 4);
         assert_eq!(drivers()[0].id(), ENGINE);
         assert_eq!(driver("claude").map(AgentDriver::id), Some("claude"));
         assert_eq!(driver("codex").map(AgentDriver::id), Some("codex"));
+        assert_eq!(driver("gemini").map(AgentDriver::id), Some("gemini"));
         assert!(driver("opencode").is_none());
         assert!(driver("").is_none());
         assert!(driver("Claude").is_none());

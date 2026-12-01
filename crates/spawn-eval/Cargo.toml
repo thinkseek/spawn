@@ -1,0 +1,16 @@
+[package]
+name = "spawn-eval"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Offline golden replay evaluation harness for Observer rules and Jev System One prompts."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+spawn-core = { workspace = true }
+spawn-jev = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

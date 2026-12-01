@@ -51,6 +51,8 @@ pub(super) fn is_secret_candidate(path: &Path) -> bool {
                 | ".npmrc"
                 | ".pypirc"
                 | "antigravity-oauth-token"
+                | "oauth_creds.json"
+                | "google_accounts.json"
         )
 }
 

@@ -117,10 +117,23 @@ impl BwrapView {
             .collect()
     }
 
+    fn canonical_gemini_homes(&self) -> Vec<PathBuf> {
+        self.config
+            .below_home(".gemini")
+            .into_iter()
+            .filter_map(|dir| {
+                std::fs::canonicalize(&dir)
+                    .ok()
+                    .or_else(|| prospective_canonical(&dir).ok())
+            })
+            .collect()
+    }
+
     pub(super) fn allowed_self_homes_for(&self, engine: Option<ViewEngine>) -> Vec<PathBuf> {
         match engine {
             Some(ViewEngine::Claude) => self.canonical_claude_homes(),
             Some(ViewEngine::Codex) => self.canonical_codex_homes(),
+            Some(ViewEngine::Gemini) => self.canonical_gemini_homes(),
             Some(ViewEngine::Agy) | None => Vec::new(),
         }
     }

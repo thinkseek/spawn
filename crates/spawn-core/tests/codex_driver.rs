@@ -33,10 +33,11 @@ fn ws() -> WorkspaceId {
 
 #[test]
 fn registry_registers_codex_as_third_driver_and_keeps_claude_default() {
-    assert_eq!(drivers().len(), 3);
+    assert_eq!(drivers().len(), 4);
     assert_eq!(drivers()[0].id(), "claude");
     assert_eq!(drivers()[1].id(), "agy");
     assert_eq!(drivers()[2].id(), CODEX_ID);
+    assert_eq!(drivers()[3].id(), "gemini");
 
     let registered = driver("codex").expect("codex registered");
     assert_eq!(registered.id(), "codex");

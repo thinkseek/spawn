@@ -13,19 +13,22 @@ pub enum ViewEngine {
     Claude,
     /// OpenAI Codex CLI (`codex`).
     Codex,
+    /// Google Gemini CLI (`gemini`).
+    Gemini,
 }
 
 impl ViewEngine {
     /// Every supported engine variant in canonical order.
-    pub const ALL: [Self; 3] = [Self::Agy, Self::Claude, Self::Codex];
+    pub const ALL: [Self; 4] = [Self::Agy, Self::Claude, Self::Codex, Self::Gemini];
 
-    /// Parse a launch engine identifier (`"agy"`, `"claude"`, `"codex"`).
+    /// Parse a launch engine identifier (`"agy"`, `"claude"`, `"codex"`, `"gemini"`).
     #[must_use]
     pub fn parse(id: &str) -> Option<Self> {
         match id {
             "agy" => Some(Self::Agy),
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -37,6 +40,7 @@ impl ViewEngine {
             Self::Agy => "agy",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -47,6 +51,7 @@ impl ViewEngine {
             Self::Agy => "SPAWN_AGY_PROGRAM",
             Self::Claude => "SPAWN_CLAUDE_PROGRAM",
             Self::Codex => "SPAWN_CODEX_PROGRAM",
+            Self::Gemini => "SPAWN_GEMINI_PROGRAM",
         }
     }
 
@@ -57,14 +62,16 @@ impl ViewEngine {
             Self::Agy => "SPAWN_AGY_DATA_DIR",
             Self::Claude => "SPAWN_CLAUDE_DATA_DIR",
             Self::Codex => "SPAWN_CODEX_DATA_DIR",
+            Self::Gemini => "SPAWN_GEMINI_DATA_DIR",
         }
     }
 
     pub(super) const fn scrubbed_env_vars(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["CODEX_HOME"],
-            Self::Agy => &["CLAUDE_CONFIG_DIR", "CODEX_HOME"],
-            Self::Codex => &["CLAUDE_CONFIG_DIR"],
+            Self::Claude => &["CODEX_HOME", "GEMINI_CLI_HOME"],
+            Self::Agy => &["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME"],
+            Self::Codex => &["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"],
+            Self::Gemini => &["CLAUDE_CONFIG_DIR", "CODEX_HOME"],
         }
     }
 
@@ -72,6 +79,7 @@ impl ViewEngine {
         match self {
             Self::Claude => Some("CLAUDE_CONFIG_DIR"),
             Self::Codex => Some("CODEX_HOME"),
+            Self::Gemini => Some("GEMINI_CLI_HOME"),
             Self::Agy => None,
         }
     }
@@ -219,6 +227,8 @@ pub struct EngineViews {
     pub claude: Option<EnginePaths<PathBuf>>,
     /// OpenAI Codex CLI binary and optional off-home data root.
     pub codex: Option<EnginePaths<PathBuf>>,
+    /// Google Gemini CLI binary and optional off-home data root.
+    pub gemini: Option<EnginePaths<PathBuf>>,
 }
 
 impl EngineViews {
@@ -244,10 +254,17 @@ impl EngineViews {
             ViewEngine::Codex.id(),
         );
         let codex_data = clean_dir_env(lookup, ViewEngine::Codex.data_dir_env_var());
+        let gemini_program = resolve_program_env(
+            lookup,
+            ViewEngine::Gemini.program_env_var(),
+            ViewEngine::Gemini.id(),
+        );
+        let gemini_data = clean_dir_env(lookup, ViewEngine::Gemini.data_dir_env_var());
         Self {
             agy: EnginePaths::from_parts(agy_program, agy_data),
             claude: EnginePaths::from_parts(claude_program, claude_data),
             codex: EnginePaths::from_parts(codex_program, codex_data),
+            gemini: EnginePaths::from_parts(gemini_program, gemini_data),
         }
     }
 
@@ -258,6 +275,7 @@ impl EngineViews {
             ViewEngine::Agy => self.agy.as_ref().and_then(EnginePaths::program),
             ViewEngine::Claude => self.claude.as_ref().and_then(EnginePaths::program),
             ViewEngine::Codex => self.codex.as_ref().and_then(EnginePaths::program),
+            ViewEngine::Gemini => self.gemini.as_ref().and_then(EnginePaths::program),
         }
     }
 
@@ -273,6 +291,11 @@ impl EngineViews {
                 .map(PathBuf::as_path),
             ViewEngine::Codex => self
                 .codex
+                .as_ref()
+                .and_then(EnginePaths::data)
+                .map(PathBuf::as_path),
+            ViewEngine::Gemini => self
+                .gemini
                 .as_ref()
                 .and_then(EnginePaths::data)
                 .map(PathBuf::as_path),
@@ -293,7 +316,9 @@ impl EngineViews {
             ViewEngine::Agy => self
                 .agy_data()
                 .is_some_and(|data| data.home == AgyWorkerHome::PerWorker),
-            ViewEngine::Claude | ViewEngine::Codex => self.data_dir(engine).is_some(),
+            ViewEngine::Claude | ViewEngine::Codex | ViewEngine::Gemini => {
+                self.data_dir(engine).is_some()
+            }
         }
     }
 

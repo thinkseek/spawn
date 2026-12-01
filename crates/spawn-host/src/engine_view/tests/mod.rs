@@ -17,6 +17,7 @@ mod claude;
 mod codex;
 mod engines;
 mod env;
+mod gemini;
 mod masks;
 mod program;
 mod whitelist;

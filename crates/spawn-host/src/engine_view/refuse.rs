@@ -77,7 +77,11 @@ impl BwrapView {
             ));
         }
         for forbidden in self.forbidden_home_targets_for(engine) {
-            if (whitelist || matches!(engine, Some(ViewEngine::Claude | ViewEngine::Codex)))
+            if (whitelist
+                || matches!(
+                    engine,
+                    Some(ViewEngine::Claude | ViewEngine::Codex | ViewEngine::Gemini)
+                ))
                 && paths_overlap(engine_home, &forbidden)
             {
                 return Err(format!(

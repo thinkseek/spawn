@@ -17,6 +17,7 @@ pub mod control;
 pub mod coord;
 pub mod driver;
 pub mod driver_codex;
+pub mod driver_gemini;
 pub mod event;
 pub mod feature_coverage;
 pub mod feature_deps;

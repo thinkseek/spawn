@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::bwrap::BwrapView;
-use super::contexts::{AgyDataPlan, ClaudeDataPlan, CodexDataPlan};
+use super::contexts::{AgyDataPlan, ClaudeDataPlan, CodexDataPlan, GeminiDataPlan};
 use super::engines::AgyWorkerHome;
 use super::paths::path_word;
 
@@ -150,6 +150,39 @@ impl BwrapView {
             path_word(tmpdir),
             "--setenv".to_string(),
             "CODEX_HOME".to_string(),
+            path_word(engine_home),
+        ]);
+    }
+
+    pub(super) fn append_gemini_binds<'a>(
+        words: &mut Vec<String>,
+        bound_dests: &mut Vec<&'a Path>,
+        engine_home: &'a Path,
+        tmpdir: &Path,
+        plan: &GeminiDataPlan,
+    ) {
+        bound_dests.push(engine_home);
+        words.extend([
+            "--bind".to_string(),
+            path_word(&plan.worker_home),
+            path_word(engine_home),
+        ]);
+        for (src, rel, _is_dir) in &plan.ro_overlays {
+            words.extend([
+                "--ro-bind".to_string(),
+                path_word(src),
+                path_word(&engine_home.join(rel)),
+            ]);
+        }
+        words.extend([
+            "--bind".to_string(),
+            path_word(&plan.host_sessions),
+            path_word(&engine_home.join("sessions")),
+            "--bind".to_string(),
+            path_word(tmpdir),
+            path_word(tmpdir),
+            "--setenv".to_string(),
+            "GEMINI_CLI_HOME".to_string(),
             path_word(engine_home),
         ]);
     }

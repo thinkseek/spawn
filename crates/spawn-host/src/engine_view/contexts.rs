@@ -14,6 +14,7 @@ pub(super) struct PlannedBinds<'a> {
     pub(super) worker_runtime: &'a Path,
     pub(super) data_plan: Option<&'a EngineDataPlan>,
     pub(super) mask_claude_cc_socks: bool,
+    pub(super) mask_gemini_agy: bool,
     pub(super) extra_binds: &'a [(PathBuf, bool)],
     pub(super) engine_ro_binaries: &'a [(PathBuf, PathBuf)],
     pub(super) host_inherit_binds: &'a [(PathBuf, PathBuf)],
@@ -57,10 +58,18 @@ pub(super) struct CodexDataPlan {
     pub(super) ro_overlays: Vec<(PathBuf, &'static str, bool)>,
 }
 
+pub(super) struct GeminiDataPlan {
+    pub(super) worker_home: PathBuf,
+    pub(super) worker_tmp: PathBuf,
+    pub(super) host_sessions: PathBuf,
+    pub(super) ro_overlays: Vec<(PathBuf, &'static str, bool)>,
+}
+
 pub(super) enum EngineDataPlan {
     Agy(AgyDataPlan),
     Claude(ClaudeDataPlan),
     Codex(CodexDataPlan),
+    Gemini(GeminiDataPlan),
 }
 
 impl EngineDataPlan {
@@ -71,6 +80,7 @@ impl EngineDataPlan {
             }
             Self::Claude(plan) => Some(plan.worker_tmp.as_path()),
             Self::Codex(plan) => Some(plan.worker_tmp.as_path()),
+            Self::Gemini(plan) => Some(plan.worker_tmp.as_path()),
         }
     }
 }

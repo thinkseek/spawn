@@ -154,6 +154,15 @@ impl BwrapView {
                     plan,
                 );
             }
+            Some(EngineDataPlan::Gemini(plan)) => {
+                Self::append_gemini_binds(
+                    words,
+                    &mut bound_dests,
+                    binds.engine_home,
+                    binds.tmpdir,
+                    plan,
+                );
+            }
             None => {
                 Self::append_default_engine_binds(
                     words,
@@ -165,6 +174,12 @@ impl BwrapView {
                     words.extend([
                         "--tmpfs".to_string(),
                         path_word(&binds.engine_home.join("cc-socks")),
+                    ]);
+                }
+                if engine == Some(ViewEngine::Gemini) && binds.mask_gemini_agy {
+                    words.extend([
+                        "--tmpfs".to_string(),
+                        path_word(&binds.engine_home.join("antigravity-cli")),
                     ]);
                 }
                 if let Some(var) = engine.and_then(ViewEngine::home_env_var) {

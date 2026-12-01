@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use spawn_core::port::ViewedLaunch;
 
 use super::bwrap::BwrapView;
-use super::contexts::{AgyDataPlan, BindContext, ClaudeDataPlan, CodexDataPlan, EngineDataPlan};
+use super::contexts::{
+    AgyDataPlan, BindContext, ClaudeDataPlan, CodexDataPlan, EngineDataPlan, GeminiDataPlan,
+};
 use super::engines::{AgyBrain, AgyDataDir, AgyWorkerHome, ViewEngine};
 use super::files::{
     copy_file_atomic_noclobber, ensure_dir_0700, ensure_empty_mount_file,
@@ -212,6 +214,41 @@ impl BwrapView {
         })
     }
 
+    /// Prepare off-home per-worker directories for Gemini (`SPAWN_GEMINI_DATA_DIR`),
+    /// sharing `<host_engine_home>/sessions` writable for session logging and
+    /// RO-binding settings/credentials from `host_engine_home`.
+    fn prepare_gemini_data(
+        root: &Path,
+        launch: &ViewedLaunch<'_>,
+        host_engine_home: &Path,
+        ctx: &BindContext<'_>,
+        home: &Path,
+    ) -> Result<GeminiDataPlan, String> {
+        let (_canonical_root, _worker_base, worker_home, worker_tmp) =
+            prepare_worker_dirs(root, "SPAWN_GEMINI_DATA_DIR", launch, ctx, home)?;
+        for subdir in ["sessions", "tmp", "cache"] {
+            ensure_dir_0700(&worker_home.join(subdir), "gemini worker subdir")?;
+        }
+        let host_sessions =
+            ensure_dir_0700(&host_engine_home.join("sessions"), "gemini host sessions")?;
+        let ro_overlays = Self::collect_ro_file_overlays(
+            host_engine_home,
+            &worker_home,
+            &[
+                "settings.json",
+                "oauth_creds.json",
+                "google_accounts.json",
+                "installation_id",
+            ],
+        )?;
+        Ok(GeminiDataPlan {
+            worker_home,
+            worker_tmp,
+            host_sessions,
+            ro_overlays,
+        })
+    }
+
     pub(super) fn prepare_data_plan(
         &self,
         engine: Option<ViewEngine>,
@@ -245,6 +282,13 @@ impl BwrapView {
                 .map(|root| Self::prepare_codex_data(root, launch, engine_home, ctx, home))
                 .transpose()
                 .map(|opt| opt.map(EngineDataPlan::Codex)),
+            ViewEngine::Gemini => self
+                .config
+                .engines
+                .data_dir(ViewEngine::Gemini)
+                .map(|root| Self::prepare_gemini_data(root, launch, engine_home, ctx, home))
+                .transpose()
+                .map(|opt| opt.map(EngineDataPlan::Gemini)),
         }
     }
 }

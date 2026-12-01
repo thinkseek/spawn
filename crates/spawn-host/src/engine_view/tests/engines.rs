@@ -23,7 +23,7 @@ fn engine_views_adt_covers_all_variants() {
 
     // Empty (None, None) is unrepresentable in EnginePaths / EngineViews.
     assert_eq!(EnginePaths::<PathBuf>::from_parts(None, None), None);
-    for id in ["agy", "claude", "codex"] {
+    for id in ["agy", "claude", "codex", "gemini"] {
         let parsed = ViewEngine::parse(id).expect("known engine");
         assert_eq!(parsed.id(), id);
     }
@@ -47,6 +47,7 @@ fn engine_views_adt_covers_all_variants() {
         "SPAWN_AGY_DATA_DIR" => Some("/data01/agy".to_string()),
         "SPAWN_AGY_ISOLATE_BRAIN" => Some("1".to_string()),
         "SPAWN_CODEX_DATA_DIR" => Some("/data01/codex".to_string()),
+        "SPAWN_GEMINI_DATA_DIR" => Some("/data01/gemini".to_string()),
         _ => None,
     });
     assert_eq!(
@@ -68,6 +69,10 @@ fn engine_views_adt_covers_all_variants() {
         cfg.engines.codex,
         Some(EnginePaths::Data(PathBuf::from("/data01/codex")))
     );
+    assert_eq!(
+        cfg.engines.gemini,
+        Some(EnginePaths::Data(PathBuf::from("/data01/gemini")))
+    );
 
     cfg.engines.disable_agy_brain_isolation();
     assert!(!cfg.engines.isolates_agy_brain());
@@ -79,6 +84,7 @@ fn engine_views_adt_covers_all_variants() {
         vec![
             (ViewEngine::Agy, Path::new("/data01/agy")),
             (ViewEngine::Codex, Path::new("/data01/codex")),
+            (ViewEngine::Gemini, Path::new("/data01/gemini")),
         ]
     );
 }

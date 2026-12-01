@@ -102,6 +102,9 @@ impl BwrapView {
         } else {
             false
         };
+        let mask_gemini_agy = engine == Some(ViewEngine::Gemini)
+            && data_plan.is_none()
+            && engine_home.join("antigravity-cli").exists();
         let tmpdir = match data_plan.as_ref().and_then(EngineDataPlan::worker_tmp) {
             Some(worker_tmp) => worker_tmp.to_path_buf(),
             None => engine_tmpdir(&engine_home)?,
@@ -138,6 +141,7 @@ impl BwrapView {
                 worker_runtime: &worker_runtime,
                 data_plan: data_plan.as_ref(),
                 mask_claude_cc_socks,
+                mask_gemini_agy,
                 extra_binds: &extra_binds,
                 engine_ro_binaries: &engine_ro_binaries,
                 host_inherit_binds: &host_inherit_binds,
