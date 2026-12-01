@@ -2648,8 +2648,13 @@ mod tests {
         assert!(status.held, "the open fold holds the watermark back");
         assert_eq!(status.watermark, before, "and nothing past it is read");
 
-        // The pass that saw it held waits a short while, not an interval.
+        // The pass that saw it held waits a short while, not an interval:
+        // no step waits on a clock and no pass failed, so without the hold
+        // this wait would be the whole 5 s interval.
         fleet.interval = Duration::from_secs(5);
+        fleet.schedule = settled(status.watermark);
+        assert_eq!(fleet.schedule.earliest(), None);
+        assert_eq!((fleet.pace.failures, fleet.pace.outages), (0, 0));
         fleet.watermark_held = status.held;
         let stop = AtomicBool::new(false);
         let waited = Instant::now();
@@ -2660,10 +2665,15 @@ mod tests {
             waited.elapsed()
         );
 
-        // The fold commits: the next pass reads past it and claims.
+        // The fold commits: a pass soon after reads past it and claims
+        // (polled: other schemas' transactions may hold it a moment).
         held.commit().expect("commit");
-        let status = store.watermark_status().expect("status");
-        assert!(!status.held, "nothing holds it now");
+        let mut status = store.watermark_status().expect("status");
+        let until = Instant::now() + Duration::from_secs(2);
+        while status.watermark <= before && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            status = store.watermark_status().expect("status");
+        }
         assert!(
             status.watermark > before,
             "the command's acceptance is read"

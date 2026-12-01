@@ -411,9 +411,11 @@ pub(crate) fn run_script(
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let begun = Instant::now();
-    // The whole group killed (what the script started too), then the
-    // script itself reaped.
-    let ended = |child: &mut std::process::Child| {
+    // Stopped: the whole group killed (what the script started too) while
+    // the script is still unreaped, so its id names its group and nothing
+    // else; then the script reaped. Its output readers are not waited for:
+    // a process that left the group may hold the pipes.
+    let abort = |child: &mut std::process::Child| {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.kill();
         let _ = child.wait();
@@ -431,11 +433,11 @@ pub(crate) fn run_script(
             }
             Err(error) => format!("could not wait for it: {error}"),
         };
-        ended(&mut child);
+        abort(&mut child);
         return Err(why);
     };
-    // Done: what it left running goes too, so its output pipes close.
-    ended(&mut child);
+    // It ended by itself (and is reaped: its id may name another process
+    // now, so no group is signalled).
     let joined = |handle: Option<std::thread::JoinHandle<String>>| {
         handle
             .and_then(|handle| handle.join().ok())

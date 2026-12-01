@@ -50,8 +50,10 @@ pub(super) const MOST_TIME: Duration = Duration::from_mins(5);
 
 /// The most messages one call to the store carries: each call holds the
 /// cost record's lock while it runs, and the loop's cost step waits for it,
-/// so a call is kept short over a remote database. A call with no message
-/// (a file's mark alone) takes no lock.
+/// so a call is kept short over a remote database. Every call that carries
+/// anything takes that lock, a file's mark alone too (before it touches
+/// the file's row, so the two locks are taken in one order); a call with
+/// nothing in it takes none.
 const BATCH: usize = 200;
 
 /// The longest the counter waits between tries to reach the database.
