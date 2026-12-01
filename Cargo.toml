@@ -16,6 +16,8 @@ members = [
     "crates/spawn-check",
     "crates/spawn-sandbox",
     "crates/spawn-gate",
+    "crates/spawn-dsl",
+    "crates/spawn-sim",
 ]
 
 [workspace.package]
@@ -37,6 +39,8 @@ spawn-node-proto = { path = "crates/spawn-node-proto" }
 spawn-check = { path = "crates/spawn-check" }
 spawn-sandbox = { path = "crates/spawn-sandbox" }
 spawn-gate = { path = "crates/spawn-gate" }
+spawn-dsl = { path = "crates/spawn-dsl" }
+spawn-sim = { path = "crates/spawn-sim" }
 # Isolated in `crates/spawn-hc` (`spawn` invokes it out-of-process, keeping `spawn` free of async/CLI crates).
 herdr-core = { git = "https://github.com/herdrdev/herdr-core", rev = "329cb66ebce5eca3d917fcf7364a099046979b49" }
 serde = { version = "1", features = ["derive"] }

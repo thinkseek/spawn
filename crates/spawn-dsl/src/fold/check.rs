@@ -1,0 +1,382 @@
+//! Static type and §14 causal-invariant checker for `FoldSpec`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fold::ast::{
+    BinOp, EnumDecl, EventDecl, EventKind, Expr, InvariantDecl, ProtocolSpec, TypeExpr,
+};
+use crate::span::{DslError, Span};
+
+/// Validate types, references, and causal invariants in `spec`.
+pub fn check_fold_spec(spec: &ProtocolSpec) -> Result<(), DslError> {
+    let enums = collect_enums(spec)?;
+    let events = collect_events(spec, &enums)?;
+    let state_fields = collect_state_fields(spec, &enums)?;
+    check_folds(spec, &events, &state_fields, &enums)?;
+    check_invariants(spec, &events, &state_fields, &enums)
+}
+
+fn collect_enums(spec: &ProtocolSpec) -> Result<BTreeMap<&str, &EnumDecl>, DslError> {
+    let mut enums: BTreeMap<&str, &EnumDecl> = BTreeMap::new();
+    for en in &spec.enums {
+        if en.variants.is_empty() {
+            return Err(DslError::new(
+                en.span,
+                format!("enum `{}` must declare at least one variant", en.name),
+            ));
+        }
+        if enums.insert(en.name.as_str(), en).is_some() {
+            return Err(DslError::new(
+                en.span,
+                format!("duplicate enum `{}`", en.name),
+            ));
+        }
+    }
+    Ok(enums)
+}
+
+fn collect_events<'a>(
+    spec: &'a ProtocolSpec,
+    enums: &BTreeMap<&str, &EnumDecl>,
+) -> Result<BTreeMap<&'a str, &'a EventDecl>, DslError> {
+    let mut events: BTreeMap<&str, &EventDecl> = BTreeMap::new();
+    for ev in &spec.events {
+        if events.insert(ev.name.as_str(), ev).is_some() {
+            return Err(DslError::new(
+                ev.span,
+                format!("duplicate event `{}`", ev.name),
+            ));
+        }
+        let mut fnames = BTreeSet::new();
+        for f in &ev.fields {
+            if !fnames.insert(f.name.as_str()) {
+                return Err(DslError::new(
+                    f.span,
+                    format!("duplicate field `{}` in event `{}`", f.name, ev.name),
+                ));
+            }
+            check_type(&f.ty, enums, f.span)?;
+        }
+    }
+
+    for ev in &spec.events {
+        if let EventKind::OutcomeOf(effect) = &ev.kind {
+            match events.get(effect.as_str()) {
+                None => {
+                    return Err(DslError::new(
+                        ev.span,
+                        format!("event `{}` references unknown effect `{effect}`", ev.name),
+                    ));
+                }
+                Some(target) if target.kind != EventKind::Effect => {
+                    return Err(DslError::new(
+                        ev.span,
+                        format!("outcome_of({effect}) must reference an `effect` event"),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(events)
+}
+
+fn collect_state_fields<'a>(
+    spec: &'a ProtocolSpec,
+    enums: &BTreeMap<&str, &EnumDecl>,
+) -> Result<BTreeMap<&'a str, &'a TypeExpr>, DslError> {
+    let mut state_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
+    for sf in &spec.state.fields {
+        if state_fields.insert(sf.name.as_str(), &sf.ty).is_some() {
+            return Err(DslError::new(
+                sf.span,
+                format!("duplicate state field `{}`", sf.name),
+            ));
+        }
+        check_type(&sf.ty, enums, sf.span)?;
+        let default_ty = check_expr(&sf.default, None, &state_fields, enums, sf.span)?;
+        if !types_compatible(&sf.ty, &default_ty) {
+            return Err(DslError::new(
+                sf.span,
+                format!("default value type mismatch for state field `{}`", sf.name),
+            ));
+        }
+    }
+    Ok(state_fields)
+}
+
+fn check_folds(
+    spec: &ProtocolSpec,
+    events: &BTreeMap<&str, &EventDecl>,
+    state_fields: &BTreeMap<&str, &TypeExpr>,
+    enums: &BTreeMap<&str, &EnumDecl>,
+) -> Result<(), DslError> {
+    for fold in &spec.folds {
+        let Some(ev) = events.get(fold.event.as_str()) else {
+            return Err(DslError::new(
+                fold.span,
+                format!("fold references unknown event `{}`", fold.event),
+            ));
+        };
+        if let Some(guard) = &fold.guard {
+            let gty = check_expr(guard, Some(ev), state_fields, enums, fold.span)?;
+            if gty != ResolvedType::Concrete(TypeExpr::Bool) {
+                return Err(DslError::new(
+                    fold.span,
+                    "`when` guard expression must evaluate to Bool",
+                ));
+            }
+        }
+        for assign in &fold.assignments {
+            let Some(target_ty) = state_fields.get(assign.field.as_str()) else {
+                return Err(DslError::new(
+                    assign.span,
+                    format!("unknown state field `{}` in fold assignment", assign.field),
+                ));
+            };
+            let val_ty = check_expr(&assign.value, Some(ev), state_fields, enums, assign.span)?;
+            if !types_compatible(target_ty, &val_ty) {
+                return Err(DslError::new(
+                    assign.span,
+                    format!("type mismatch assigning to state field `{}`", assign.field),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_invariants(
+    spec: &ProtocolSpec,
+    events: &BTreeMap<&str, &EventDecl>,
+    state_fields: &BTreeMap<&str, &TypeExpr>,
+    enums: &BTreeMap<&str, &EnumDecl>,
+) -> Result<(), DslError> {
+    let mut inv_names = BTreeSet::new();
+    for inv in &spec.invariants {
+        match inv {
+            InvariantDecl::RequireOutcome {
+                name,
+                effect,
+                outcome,
+                span,
+            } => {
+                if !inv_names.insert(name.as_str()) {
+                    return Err(DslError::new(
+                        *span,
+                        format!("duplicate invariant `{name}`"),
+                    ));
+                }
+                let Some(eff_decl) = events.get(effect.as_str()) else {
+                    return Err(DslError::new(*span, format!("unknown effect `{effect}`")));
+                };
+                if eff_decl.kind != EventKind::Effect {
+                    return Err(DslError::new(
+                        *span,
+                        format!("`{effect}` must be declared as `event {effect} effect`"),
+                    ));
+                }
+                let Some(out_decl) = events.get(outcome.as_str()) else {
+                    return Err(DslError::new(*span, format!("unknown outcome `{outcome}`")));
+                };
+                if out_decl.kind != EventKind::OutcomeOf(effect.clone()) {
+                    return Err(DslError::new(
+                        *span,
+                        format!("`{outcome}` must declare `outcome_of({effect})`"),
+                    ));
+                }
+            }
+            InvariantDecl::ForbidUnrecordedTransition {
+                name,
+                field,
+                value,
+                required_event,
+                span,
+            } => {
+                if !inv_names.insert(name.as_str()) {
+                    return Err(DslError::new(
+                        *span,
+                        format!("duplicate invariant `{name}`"),
+                    ));
+                }
+                let Some(field_ty) = state_fields.get(field.as_str()) else {
+                    return Err(DslError::new(
+                        *span,
+                        format!("unknown state field `{field}` in invariant `{name}`"),
+                    ));
+                };
+                if !events.contains_key(required_event.as_str()) {
+                    return Err(DslError::new(
+                        *span,
+                        format!("unknown required event `{required_event}` in invariant `{name}`"),
+                    ));
+                }
+                let val_ty = check_expr(value, None, state_fields, enums, *span)?;
+                if !types_compatible(field_ty, &val_ty) {
+                    return Err(DslError::new(
+                        *span,
+                        format!("type mismatch in invariant `{name}` for field `{field}`"),
+                    ));
+                }
+                // Static §14 proof: no other event handler may set `field = value` without
+                // recording `required_event`.
+                for fold in &spec.folds {
+                    if &fold.event == required_event {
+                        continue;
+                    }
+                    if fold
+                        .assignments
+                        .iter()
+                        .any(|a| &a.field == field && &a.value == value)
+                    {
+                        return Err(DslError::new(
+                            fold.span,
+                            format!(
+                                "causal invariant `{name}` violated: `fold on {}` transitions `{field}` without recording `{required_event}`",
+                                fold.event
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedType {
+    Concrete(TypeExpr),
+    Null,
+}
+
+fn check_type(
+    ty: &TypeExpr,
+    enums: &BTreeMap<&str, &EnumDecl>,
+    span: Span,
+) -> Result<(), DslError> {
+    match ty {
+        TypeExpr::Option(inner) | TypeExpr::List(inner) => check_type(inner, enums, span),
+        TypeExpr::Named(name) if !enums.contains_key(name.as_str()) => {
+            Err(DslError::new(span, format!("unknown type `{name}`")))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_expr(
+    expr: &Expr,
+    event: Option<&EventDecl>,
+    state_fields: &BTreeMap<&str, &TypeExpr>,
+    enums: &BTreeMap<&str, &EnumDecl>,
+    span: Span,
+) -> Result<ResolvedType, DslError> {
+    match expr {
+        Expr::StringLit(_) => Ok(ResolvedType::Concrete(TypeExpr::String)),
+        Expr::IntLit(_) => Ok(ResolvedType::Concrete(TypeExpr::Int)),
+        Expr::BoolLit(_) => Ok(ResolvedType::Concrete(TypeExpr::Bool)),
+        Expr::Null => Ok(ResolvedType::Null),
+        Expr::Member(root, member) => match root.as_str() {
+            "event" => {
+                let Some(ev) = event else {
+                    return Err(DslError::new(
+                        span,
+                        "`event.*` cannot be used outside a `fold` rule",
+                    ));
+                };
+                let Some(f) = ev.fields.iter().find(|f| &f.name == member) else {
+                    return Err(DslError::new(
+                        span,
+                        format!("event `{}` has no field `{member}`", ev.name),
+                    ));
+                };
+                if f.optional {
+                    Ok(ResolvedType::Concrete(TypeExpr::Option(Box::new(
+                        f.ty.clone(),
+                    ))))
+                } else {
+                    Ok(ResolvedType::Concrete(f.ty.clone()))
+                }
+            }
+            "state" => {
+                let Some(ty) = state_fields.get(member.as_str()) else {
+                    return Err(DslError::new(
+                        span,
+                        format!("state has no field `{member}`"),
+                    ));
+                };
+                Ok(ResolvedType::Concrete((*ty).clone()))
+            }
+            enum_name => {
+                let Some(en) = enums.get(enum_name) else {
+                    return Err(DslError::new(
+                        span,
+                        format!("unknown scope or enum `{enum_name}`"),
+                    ));
+                };
+                if !en.variants.iter().any(|v| v == member) {
+                    return Err(DslError::new(
+                        span,
+                        format!("enum `{enum_name}` has no variant `{member}`"),
+                    ));
+                }
+                Ok(ResolvedType::Concrete(TypeExpr::Named(
+                    enum_name.to_string(),
+                )))
+            }
+        },
+        Expr::Ident(name) => Err(DslError::new(
+            span,
+            format!(
+                "unscoped identifier `{name}`; use `event.{name}`, `state.{name}`, or `Enum.Variant`"
+            ),
+        )),
+        Expr::Binary { op, left, right } => {
+            let lt = check_expr(left, event, state_fields, enums, span)?;
+            let rt = check_expr(right, event, state_fields, enums, span)?;
+            match op {
+                BinOp::Eq | BinOp::Ne => {
+                    if !resolved_compatible(&lt, &rt) {
+                        return Err(DslError::new(span, "incompatible types in comparison"));
+                    }
+                    Ok(ResolvedType::Concrete(TypeExpr::Bool))
+                }
+                BinOp::And | BinOp::Or => {
+                    if lt != ResolvedType::Concrete(TypeExpr::Bool)
+                        || rt != ResolvedType::Concrete(TypeExpr::Bool)
+                    {
+                        return Err(DslError::new(
+                            span,
+                            "logical operator requires Bool operands",
+                        ));
+                    }
+                    Ok(ResolvedType::Concrete(TypeExpr::Bool))
+                }
+            }
+        }
+    }
+}
+
+fn types_compatible(expected: &TypeExpr, actual: &ResolvedType) -> bool {
+    match actual {
+        ResolvedType::Null => matches!(expected, TypeExpr::Option(_)),
+        ResolvedType::Concrete(act) => match expected {
+            TypeExpr::Option(inner) => inner.as_ref() == act || expected == act,
+            TypeExpr::CommitId => matches!(act, TypeExpr::CommitId | TypeExpr::String),
+            TypeExpr::TimestampMs => matches!(act, TypeExpr::TimestampMs | TypeExpr::Int),
+            _ => expected == act,
+        },
+    }
+}
+
+fn resolved_compatible(a: &ResolvedType, b: &ResolvedType) -> bool {
+    match (a, b) {
+        (ResolvedType::Null, ResolvedType::Concrete(t))
+        | (ResolvedType::Concrete(t), ResolvedType::Null) => matches!(t, TypeExpr::Option(_)),
+        (ResolvedType::Null, ResolvedType::Null) => true,
+        (ResolvedType::Concrete(x), ResolvedType::Concrete(y)) => {
+            types_compatible(x, &ResolvedType::Concrete(y.clone()))
+                || types_compatible(y, &ResolvedType::Concrete(x.clone()))
+        }
+    }
+}

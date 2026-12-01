@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const NO_CRYPTO_NO_BASE64_CRATES: [&str; 9] = [
+const NO_CRYPTO_NO_BASE64_CRATES: [&str; 11] = [
     "spawn-core",
     "spawn-cas",
     "spawn-host",
@@ -20,6 +20,8 @@ const NO_CRYPTO_NO_BASE64_CRATES: [&str; 9] = [
     "spawn-check",
     "spawn-sandbox",
     "spawn-gate",
+    "spawn-dsl",
+    "spawn-sim",
 ];
 
 const BANNED_ALL: [&str; 8] = [
@@ -576,6 +578,8 @@ fn production_std_net_ratchet_matches_phase2d_allowlist() {
         "spawn-check",
         "spawn-sandbox",
         "spawn-gate",
+        "spawn-dsl",
+        "spawn-sim",
     ] {
         let found = collect_prod_std_net_files(&root, pure);
         assert!(
@@ -634,7 +638,7 @@ struct SafeCratePolicy {
     require_missing_docs: bool,
 }
 
-const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
+const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 16] = [
     SafeCratePolicy {
         name: "spawn-core",
         entry_files: &["lib.rs"],
@@ -703,6 +707,16 @@ const SAFE_WORKSPACE_CRATES: [SafeCratePolicy; 14] = [
     SafeCratePolicy {
         name: "spawn-gate",
         entry_files: &["lib.rs", "main.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-dsl",
+        entry_files: &["lib.rs"],
+        require_missing_docs: true,
+    },
+    SafeCratePolicy {
+        name: "spawn-sim",
+        entry_files: &["lib.rs"],
         require_missing_docs: true,
     },
 ];
