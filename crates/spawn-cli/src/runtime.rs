@@ -112,16 +112,7 @@ fn runtime_with(flags: &Flags, recover_worker_leases: bool) -> Result<Runtime, S
     let herdr_backend = true;
     let mut config = bridge_config_for(herdr_backend, std::path::Path::new(&root))?;
     let judge_url = resolve_judge_url(flags, env_value);
-    let preflight = preflight_model_endpoints_with(
-        config.model_relay.take(),
-        judge_url.as_deref(),
-        &env_value,
-        &spawn_jev::probe_http_endpoint,
-    )?;
-    for warning in &preflight.warnings {
-        eprintln!("{warning}");
-    }
-    config.model_relay = preflight.model_relay;
+    config.model_relay = startup_model_preflight(config.model_relay.take(), judge_url.as_deref())?;
     config.recover_worker_leases = recover_worker_leases;
     // The transcript archive's credential mask (objective 175): the
     // installed collector's places, or a stand-in honoured only in a gate's
@@ -1037,6 +1028,68 @@ fn kept_for_ccr(target: &str) -> String {
          hint=\"ccr is enabled (SPAWN_ENGINES) and runs only through the model relay; every \
          start checks it again\""
     )
+}
+
+/// The startup preflight of the model endpoints
+/// ([`preflight_model_endpoints_with`]) and, with `ccr` enabled, of the
+/// relay's CCR route ([`ccr_preflight`], the same health check the
+/// capability probe and every `ccr` start make); its warnings printed, the
+/// relay sessions get returned.
+fn startup_model_preflight(
+    relay: Option<ModelRelay>,
+    judge_url: Option<&str>,
+) -> Result<Option<ModelRelay>, String> {
+    let preflight = preflight_model_endpoints_with(
+        relay,
+        judge_url,
+        &env_value,
+        &spawn_jev::probe_http_endpoint,
+    )?;
+    let ccr = ccr_preflight(
+        preflight.model_relay.as_ref(),
+        &env_value,
+        &ModelRelay::ccr_ready,
+    )?;
+    for warning in preflight.warnings.iter().chain(&ccr) {
+        eprintln!("{warning}");
+    }
+    Ok(preflight.model_relay)
+}
+
+/// With `ccr` enabled (`SPAWN_ENGINES`) and `SPAWN_MODEL_PREFLIGHT` not
+/// `off`: whether the model relay serves `ccr`'s route, by `ready`
+/// ([`ModelRelay::ccr_ready`]). Not ready, `strict` refuses to start and
+/// `warn` returns the warning; the relay is named as `host:port` only.
+fn ccr_preflight(
+    relay: Option<&ModelRelay>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    ready: &dyn Fn(&ModelRelay) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let (mode, _) = ModelPreflightMode::parse(lookup("SPAWN_MODEL_PREFLIGHT").as_deref());
+    if mode == ModelPreflightMode::Off || !ccr_enabled(lookup) {
+        return Ok(None);
+    }
+    let (target, why) = match relay {
+        None => (
+            "none".to_string(),
+            "no model relay is configured".to_string(),
+        ),
+        Some(relay) => match ready(relay) {
+            Ok(()) => return Ok(None),
+            Err(why) => (spawn_jev::sanitize_endpoint_target(&relay.url), why),
+        },
+    };
+    let message = format!(
+        "spawn preflight: slot=ccr target={target} detail=\"{why}\" \
+         hint=\"ccr runs only through the model relay's CCR route: run spawn-model-relay with \
+         CCR_ANTHROPIC_URL and the CCR key (or remove ccr from SPAWN_ENGINES)\""
+    );
+    match mode {
+        ModelPreflightMode::Strict => Err(format!(
+            "model endpoint preflight failed (SPAWN_MODEL_PREFLIGHT=strict):\n{message}"
+        )),
+        _ => Ok(Some(message)),
+    }
 }
 
 /// Whether `SPAWN_ENGINES` names `ccr`, which runs only through the model
@@ -3093,6 +3146,75 @@ mod tests {
         .expect("warn with keep-relay succeeds");
         assert_eq!(kept.model_relay, Some(relay_keep));
         assert!(!kept.cheap_fell_back_to_default);
+    }
+
+    /// With `ccr` enabled the preflight asks the relay's CCR health (the
+    /// shared [`ModelRelay::ccr_ready`]): not ready, `strict` refuses to
+    /// start and `warn` warns; without `ccr`, or `off`, nothing is asked.
+    #[test]
+    fn ccr_preflight_asks_the_relays_ccr_route_when_ccr_is_enabled() {
+        use super::{ccr_preflight, resolve_model_relay};
+        use spawn_core::bridge::ModelRelay;
+        use std::cell::RefCell;
+        let asked = RefCell::new(Vec::new());
+        let not_ready = |relay: &ModelRelay| -> Result<(), String> {
+            asked.borrow_mut().push(relay.url.clone());
+            Err(spawn_core::bridge::CCR_NOT_READY.to_string())
+        };
+        let invalid = |_: &ModelRelay| -> Result<(), String> {
+            Err("its health check answered an invalid status".to_string())
+        };
+        let ready = |_: &ModelRelay| -> Result<(), String> { Ok(()) };
+        let env_with = |mode: &'static str, engines: &'static str| {
+            environment(&[
+                (
+                    "SPAWN_MODEL_RELAY",
+                    "http://user:Pass99@127.0.0.1:8791/v1?t=Tok77",
+                ),
+                ("SPAWN_ENGINES", engines),
+                ("SPAWN_MODEL_PREFLIGHT", mode),
+            ])
+        };
+        let strict = env_with("strict", "claude,ccr");
+        let relay = resolve_model_relay(&strict).expect("relay");
+        let err = ccr_preflight(Some(&relay), &strict, &not_ready).expect_err("strict refuses");
+        assert!(err.contains("SPAWN_MODEL_PREFLIGHT=strict"), "{err}");
+        assert!(err.contains("slot=ccr"), "{err}");
+        assert!(err.contains("serves no CCR route"), "{err}");
+        assert!(err.contains("127.0.0.1:8791"), "{err}");
+        for secret in ["Pass99", "Tok77", "user"] {
+            assert!(!err.contains(secret), "{secret} leaked: {err}");
+        }
+        let err = ccr_preflight(Some(&relay), &strict, &invalid).expect_err("strict refuses");
+        assert!(err.contains("invalid status"), "{err}");
+        assert_eq!(ccr_preflight(Some(&relay), &strict, &ready), Ok(None));
+        let err = ccr_preflight(None, &strict, &ready).expect_err("no relay");
+        assert!(err.contains("no model relay is configured"), "{err}");
+
+        let warn = env_with("warn", "ccr");
+        let warning = ccr_preflight(Some(&relay), &warn, &not_ready)
+            .expect("warn starts")
+            .expect("a warning");
+        assert!(warning.contains("serves no CCR route"), "{warning}");
+        assert!(!warning.contains("Pass99"), "{warning}");
+        assert!(
+            ccr_preflight(None, &warn, &ready)
+                .expect("warn starts")
+                .is_some_and(|w| w.contains("no model relay is configured"))
+        );
+        assert_eq!(ccr_preflight(Some(&relay), &warn, &ready), Ok(None));
+
+        asked.borrow_mut().clear();
+        for env in [
+            env_with("off", "claude,ccr"),
+            env_with("strict", "claude,agy"),
+        ] {
+            assert_eq!(ccr_preflight(Some(&relay), &env, &not_ready), Ok(None));
+        }
+        assert!(
+            asked.borrow().is_empty(),
+            "never asked without ccr or when off"
+        );
     }
 
     /// With `ccr` enabled an unreachable relay is kept at startup (warned),

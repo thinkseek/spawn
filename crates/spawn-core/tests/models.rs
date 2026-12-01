@@ -57,6 +57,35 @@ fn listening() -> (TcpListener, String) {
     (listener, url)
 }
 
+/// The answer of a relay whose `/healthz` says it serves CCR.
+const CCR_UP: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                      {\"ok\":true,\"ccr_ready\":true}";
+
+/// The answer of a relay that is up without a CCR route.
+const CCR_UNSET: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                         {\"ok\":true,\"ccr_ready\":false}";
+
+/// A relay address that answers every request with `answer` (after its
+/// head, or a second without one) for the rest of the test run.
+fn answering(answer: &'static str) -> String {
+    use std::io::{Read as _, Write as _};
+    let (listener, url) = listening();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(answer.as_bytes());
+            });
+        }
+    });
+    url
+}
+
 /// A relay address nothing listens on.
 fn closed() -> String {
     let (listener, url) = listening();
@@ -1101,7 +1130,7 @@ fn start_ccr(fleet: &mut Fleet, model_label: Option<&str>) -> TickReport {
 /// the relay and the label, which a resume runs again.
 #[test]
 fn a_ccr_worker_runs_claude_code_on_its_seed_label_through_the_relay() {
-    let (_listener, up) = listening();
+    let up = answering(CCR_UP);
     let mut fleet = ccr_fleet(Some(configured_relay(&up)), None);
     start_ccr(&mut fleet, Some(SEED));
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
@@ -1154,7 +1183,7 @@ fn a_ccr_worker_runs_claude_code_on_its_seed_label_through_the_relay() {
 /// The host's label (`SPAWN_CCR_MODEL`) runs a start that names none.
 #[test]
 fn a_ccr_start_without_a_label_runs_the_hosts() {
-    let (_listener, up) = listening();
+    let up = answering(CCR_UP);
     let mut fleet = ccr_fleet(Some(relay(&up)), Some("ark/doubao-seed-host"));
     start_ccr(&mut fleet, None);
     assert!(fleet.failure().is_none(), "{:?}", fleet.failure());
@@ -1165,11 +1194,11 @@ fn a_ccr_start_without_a_label_runs_the_hosts() {
 }
 
 /// No start is made without a label, without the engine enabled, or
-/// without a relay that accepts connections: the label would otherwise
-/// reach Claude Code's own gateway.
+/// without a relay that accepts connections and serves CCR: the label would
+/// otherwise reach Claude Code's own gateway.
 #[test]
 fn a_ccr_start_without_its_label_engine_or_relay_fails_and_starts_nothing() {
-    let (_listener, up) = listening();
+    let up = answering(CCR_UP);
     let mut fleet = ccr_fleet(Some(relay(&up)), None);
     start_ccr(&mut fleet, None);
     let failure = fleet.failure().expect("refused");
@@ -1206,5 +1235,102 @@ fn a_ccr_start_without_its_label_engine_or_relay_fails_and_starts_nothing() {
         assert!(failure.contains(said), "{failure}");
         assert!(fleet.started().is_empty());
         assert!(fleet.store.launches().is_empty());
+    }
+}
+
+/// A relay that answers but serves no CCR route (`/healthz` says
+/// `"ccr_ready": false`), or answers an invalid status, refuses a `ccr`
+/// start, saying why without echoing the answer.
+#[test]
+fn a_ccr_start_through_a_relay_not_ready_for_ccr_fails_and_starts_nothing() {
+    for (answer, said) in [
+        (CCR_UNSET, "serves no CCR route"),
+        (
+            "HTTP/1.1 2x0 Bad\r\n\r\n{\"ok\":true,\"ccr_ready\":true}",
+            "invalid status",
+        ),
+    ] {
+        let mut fleet = ccr_fleet(Some(relay(&answering(answer))), Some(SEED));
+        start_ccr(&mut fleet, Some(SEED));
+        let failure = fleet.failure().expect("refused");
+        assert!(failure.contains("is not ready"), "{failure}");
+        assert!(failure.contains(said), "{failure}");
+        assert!(!failure.contains("2x0"), "{failure}");
+        assert!(fleet.started().is_empty());
+        assert!(fleet.store.launches().is_empty());
+    }
+}
+
+/// [`ModelRelay::ccr_ready`] over a socket: ready only on `200` with
+/// `"ok"` and `"ccr_ready"` true; why not names no address, credential or
+/// answer text.
+#[test]
+fn ccr_ready_asks_the_relays_healthz() {
+    assert_eq!(relay(&answering(CCR_UP)).ccr_ready(), Ok(()));
+    let with_userinfo = answering(CCR_UP).replace("http://", "http://user:Secret77@");
+    assert_eq!(
+        relay(&format!("{with_userinfo}/v1?t=Tok")).ccr_ready(),
+        Ok(())
+    );
+    let not_ready = relay(&answering(CCR_UNSET)).ccr_ready();
+    assert_eq!(
+        not_ready,
+        Err(spawn_core::bridge::CCR_NOT_READY.to_string())
+    );
+    let invalid = relay(&answering("HTTP/1.1 2x0 Secret77\r\n\r\n{}"))
+        .ccr_ready()
+        .expect_err("invalid status");
+    assert_eq!(invalid, "its health check answered an invalid status");
+    let refused = relay(&closed()).ccr_ready().expect_err("closed");
+    assert_eq!(refused, "it refuses connections");
+    let https = relay("https://127.0.0.1:1").ccr_ready().expect_err("https");
+    assert_eq!(https, "its URL is not http://");
+}
+
+/// [`spawn_core::bridge::ccr_health_answer`]: the status must be three
+/// ASCII digits and `200`, the body JSON with `"ok"` and `"ccr_ready"`
+/// both `true`; any other status text is never echoed.
+#[test]
+fn ccr_health_answer_reads_status_and_body() {
+    use spawn_core::bridge::{CCR_NOT_READY, ccr_health_answer};
+    assert_eq!(ccr_health_answer(CCR_UP.as_bytes()), Ok(()));
+    let cases: [(&[u8], &str); 9] = [
+        (CCR_UNSET.as_bytes(), CCR_NOT_READY),
+        (
+            b"HTTP/1.1 503 Busy\r\n\r\n{}",
+            "its health check answered HTTP 503",
+        ),
+        (
+            b"HTTP/1.1 2x0 Leak\r\n\r\n{}",
+            "its health check answered an invalid status",
+        ),
+        (
+            b"HTTP/1.1 2000 Leak\r\n\r\n{}",
+            "its health check answered an invalid status",
+        ),
+        (
+            "HTTP/1.1 ２００ OK\r\n\r\n{}".as_bytes(),
+            "its health check answered an invalid status",
+        ),
+        (
+            b"HTTP/1.1\r\n\r\n{}",
+            "its health check answered an invalid status",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\n{\"ok\":true}",
+            "its health check answer is not HTTP",
+        ),
+        (b"HTTP/1.1 200 OK\r\n\r\nnot json", CCR_NOT_READY),
+        (
+            b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"ccr_ready\":\"true\"}",
+            CCR_NOT_READY,
+        ),
+    ];
+    for (answer, said) in cases {
+        let why = ccr_health_answer(answer).expect_err("not ready");
+        assert_eq!(why, said, "{}", String::from_utf8_lossy(answer));
+        for leaked in ["Leak", "2x0", "2000", "Busy"] {
+            assert!(!why.contains(leaked), "{why}");
+        }
     }
 }
