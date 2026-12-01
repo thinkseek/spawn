@@ -1859,3 +1859,109 @@ fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
         "and then nothing changed"
     );
 }
+
+/// Review round 7 of #391: a message whose four counts add past a bigint
+/// (`[i64::MAX, 1, 0, 0]`, a model with no price) folds, and every read of
+/// the record (the window, its summary, its trend, the token trend) sums
+/// it without an overflow. A time at a bigint's ends counts; one past them
+/// is no usage: skipped by the pre-check and the fold alike, with no error.
+#[test]
+fn counts_past_a_bigint_together_and_times_at_its_ends_read_cleanly() {
+    let (store, schema) = store("cost_bigint_ends");
+    let (_mission, _task, worker) = one_task(&store);
+    let now = store.database_now_ms().expect("now");
+    started(&store, &worker, 1);
+    let largest = u64::try_from(i64::MAX).expect("i64::MAX");
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_huge", "model-unpriced", now),
+        [largest, 1, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let combined = "9223372036854775808";
+    let window = store
+        .cost_window(now - DAY_MS, now + 1000)
+        .expect("the window");
+    assert!(window.to_string().contains(combined), "{window}");
+    let summary = store
+        .cost_summary(now - DAY_MS, now + 1000)
+        .expect("the summary");
+    assert!(summary.to_string().contains(combined), "{summary}");
+    let trend = store
+        .cost_trend(now - DAY_MS, now + 1000, 3_600_000)
+        .expect("the trend");
+    assert!(trend.to_string().contains(combined), "{trend}");
+    let tokens = store
+        .token_trend(now - DAY_MS, now + 1000, 3_600_000)
+        .expect("the token trend");
+    assert!(tokens.to_string().contains(combined), "{tokens}");
+
+    // Times at a bigint's ends, and one past each.
+    let mut writer = admin(&schema);
+    let execution: String = writer
+        .query_one(
+            "select execution_id from spawn_events
+              where session_id = $1 and event_name = 'execution.started'",
+            &[&worker.session],
+        )
+        .expect("the execution")
+        .get(0);
+    for (id, at) in [
+        ("msg_min", "-9223372036854775808"),
+        ("msg_max", "9223372036854775807"),
+        ("msg_under", "-9223372036854775809"),
+        ("msg_over", "9223372036854775808"),
+    ] {
+        // As text, so the number reaches the store exactly.
+        let detail = format!(
+            r#"{{"message_id": "{id}", "model": "model-x", "at_ms": {at},
+                "input_tokens": 1, "output_tokens": 0, "cache_write_tokens": 0,
+                "cache_read_tokens": 0}}"#
+        );
+        writer
+            .execute(
+                "select spawn_append_trusted($1, $2, $3, 'claude', $4,
+                                             jsonb_build_object('name', 'model.usage',
+                                                                'detail', $5::text::jsonb))",
+                &[&worker.agent, &worker.session, &execution, &id, &detail],
+            )
+            .expect("append");
+    }
+    assert_eq!(
+        store.cost_record(&prices(3.0)).expect("no error"),
+        2,
+        "the two at the ends, not the two past them"
+    );
+    let ends: Vec<(String, i64)> = writer
+        .query(
+            "select message_id, at_ms from spawn_cost_messages
+              where message_id in ('msg_min', 'msg_max', 'msg_under', 'msg_over')
+              order by message_id",
+            &[],
+        )
+        .expect("held")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        ends,
+        vec![
+            ("msg_max".to_string(), i64::MAX),
+            ("msg_min".to_string(), i64::MIN),
+        ]
+    );
+    // Again: the two past the ends are still no change, before the lock.
+    let mut open = writer.transaction().expect("begin");
+    let again: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("no error")
+        .get(0);
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    open.commit().expect("commit");
+    assert_eq!((again, xid), (0, None));
+}

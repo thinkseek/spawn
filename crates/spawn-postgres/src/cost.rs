@@ -30,8 +30,8 @@ use crate::PostgresStore;
 /// its tasks and its dollars.
 const WINDOW: &str = r"
 with m as materialized (
-  select c.*, c.input_tokens + c.output_tokens + c.cache_write_tokens
-              + c.cache_read_tokens as total
+  select c.*, c.input_tokens::numeric + c.output_tokens::numeric
+              + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total
     from spawn_cost_messages c
    where c.at_ms >= $1 and c.at_ms < $2
 ), landings as materialized (
@@ -142,8 +142,8 @@ select jsonb_build_object(
 const SUMMARY: &str = r"
 with m as materialized (
   select c.usd, c.input_tokens, c.output_tokens, c.cache_write_tokens, c.cache_read_tokens,
-         c.input_tokens + c.output_tokens + c.cache_write_tokens
-              + c.cache_read_tokens as total
+         c.input_tokens::numeric + c.output_tokens::numeric
+              + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total
     from spawn_cost_messages c
    where c.at_ms >= $1 and c.at_ms < $2
 ), landings as materialized (
@@ -182,8 +182,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
   from generate_series(0::bigint, ($2::bigint - $1::bigint - 1) / $3::bigint) as s(i)
   left join (select (c.at_ms - $1::bigint) / $3::bigint as i,
                     coalesce(sum(c.usd), 0) as usd,
-                    coalesce(sum(c.input_tokens + c.output_tokens + c.cache_write_tokens
-                                 + c.cache_read_tokens) filter (where c.usd is null), 0)
+                    coalesce(sum(c.input_tokens::numeric + c.output_tokens::numeric
+                                 + c.cache_write_tokens::numeric
+                                 + c.cache_read_tokens::numeric) filter (where c.usd is null), 0)
                       as unpriced_tokens
                from spawn_cost_messages c
               where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
@@ -207,8 +208,9 @@ select coalesce(jsonb_agg(jsonb_build_object(
                     coalesce(sum(c.output_tokens), 0) as output_tokens,
                     coalesce(sum(c.cache_write_tokens), 0) as cache_write_tokens,
                     coalesce(sum(c.cache_read_tokens), 0) as cache_read_tokens,
-                    coalesce(sum(c.input_tokens + c.output_tokens + c.cache_write_tokens
-                                 + c.cache_read_tokens), 0) as tokens,
+                    coalesce(sum(c.input_tokens::numeric + c.output_tokens::numeric
+                                 + c.cache_write_tokens::numeric
+                                 + c.cache_read_tokens::numeric), 0) as tokens,
                     coalesce(sum(c.usd), 0) as usd
                from spawn_cost_messages c
               where c.at_ms >= $1::bigint and c.at_ms < $2::bigint
@@ -224,7 +226,8 @@ const SESSIONS: &str = r"
 with m as materialized (
   select c.project, c.usd, c.input_tokens, c.output_tokens, c.cache_write_tokens,
          c.cache_read_tokens,
-         c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens as total
+         c.input_tokens::numeric + c.output_tokens::numeric
+           + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric as total
     from spawn_cost_session_messages c
    where c.at_ms >= $1 and c.at_ms < $2
 )

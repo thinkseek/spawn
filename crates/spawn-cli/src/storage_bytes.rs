@@ -375,6 +375,14 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Option<std::thread::JoinHa
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called as [`gathered`] begins (the script has ended and is reaped),
+    /// on the thread that runs the script: a test's hook into that moment.
+    pub(crate) static GATHERING: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a reader of the script's output gathered, waited for until `stop`
 /// is set or `limit` (since `begun`) is reached: an error then, and the
 /// reader left running (a process the script left behind holds the pipe).
@@ -384,6 +392,12 @@ fn gathered(
     begun: Instant,
     limit: Duration,
 ) -> Result<String, String> {
+    #[cfg(test)]
+    GATHERING.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
     let Some(handle) = handle else {
         return Ok(String::new());
     };
@@ -665,13 +679,18 @@ impl Cancel {
             .cancelled
     }
 
-    /// A reading started with `stop`: stopped at once when cancelled.
-    fn flying(&self, stop: &Arc<AtomicBool>) {
+    /// Start a reading by `start` unless cancelled (`None` then: nothing
+    /// starts). The check, the start and the record of its stop flag are one
+    /// step under the lock: a cancel waits for a start it raced (a thread
+    /// spawned, quickly) and then stops it, and none starts after a cancel.
+    fn launch(&self, start: impl FnOnce() -> Flight) -> Option<Flight> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.cancelled {
-            stop.store(true, Ordering::SeqCst);
+            return None;
         }
-        state.flight = Some(Arc::clone(stop));
+        let flight = start();
+        state.flight = Some(Arc::clone(&flight.stop));
+        Some(flight)
     }
 }
 
@@ -790,8 +809,11 @@ impl Sampler {
                 ));
             }
         }
-        let flight = world.start(&settings);
-        self.cancel.flying(&flight.stop);
+        // The loop may have stopped while the gate was read: then nothing
+        // starts.
+        let Some(flight) = self.cancel.launch(|| world.start(&settings)) else {
+            return Ok(None);
+        };
         self.reading = Some(InFlight {
             flight,
             started_ms: now_ms,
