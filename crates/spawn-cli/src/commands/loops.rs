@@ -843,14 +843,14 @@ impl Fleet {
             warnings.extend(report.warnings);
             notes.extend(report.notes);
             let lease = match open.next_lease_ms() {
-                Ok(due) => Some(due),
+                Ok(due) => Lease::Read(due),
                 Err(error) => {
                     Fleet::fail(errors, "bridge", &error.to_string());
-                    None
+                    Lease::Unread
                 }
             };
             let at = now_ms();
-            let due_now = lease.flatten().is_some_and(|due_ms| due_ms <= at);
+            let due_now = matches!(lease, Lease::Read(Some(due_ms)) if due_ms <= at);
             final_due = bridge_due(
                 Worked {
                     now,
@@ -1095,30 +1095,38 @@ struct Worked {
     commands: usize,
 }
 
-/// When the Bridge's step is next due after a round: `lease` is the queue's
-/// earliest lease (`None`: it could not be read; `Some(None)`: no command
-/// unfinished). A round that claimed something and may claim more runs
+/// The queue's earliest lease, as a round of the Bridge's work read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lease {
+    /// It could not be read.
+    Unread,
+    /// Read: the earliest lease's time (`None`: no command unfinished).
+    Read(Option<i64>),
+}
+
+/// When the Bridge's step is next due after a round, by the queue's earliest
+/// `lease`. A round that claimed something and may claim more runs
 /// again at once; a lease still to come is waited for. A lease already due
 /// that the round claimed nothing of (a command waiting behind one in
 /// flight, or another shard's: `0`) is looked at again a pass interval
 /// later, never at once: the loop must not spin on a command it cannot
 /// claim (the append that frees it moves the watermark anyway).
-fn bridge_due(round: Worked, lease: Option<Option<i64>>, interval: Duration) -> Option<i64> {
+fn bridge_due(round: Worked, lease: Lease, interval: Duration) -> Option<i64> {
     let later = round
         .at
         .saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
     match lease {
-        None if round.more && round.commands > 0 => Some(round.now),
-        None if round.more => Some(later),
-        None => None,
-        Some(Some(due)) if due <= round.at => {
+        Lease::Unread if round.more && round.commands > 0 => Some(round.now),
+        Lease::Unread if round.more => Some(later),
+        Lease::Unread => None,
+        Lease::Read(Some(due)) if due <= round.at => {
             if round.commands > 0 {
                 Some(round.now)
             } else {
                 Some(later)
             }
         }
-        Some(due) => due,
+        Lease::Read(due) => due,
     }
 }
 
@@ -1145,7 +1153,7 @@ const SLOW_PASS: Duration = Duration::from_secs(5);
 struct Laps {
     started: std::time::Instant,
     last: std::time::Instant,
-    laps: Vec<(&'static str, Duration)>,
+    phases: Vec<(&'static str, Duration)>,
 }
 
 impl Laps {
@@ -1154,14 +1162,14 @@ impl Laps {
         Self {
             started: now,
             last: now,
-            laps: Vec::new(),
+            phases: Vec::new(),
         }
     }
 
     /// The phase `name` ended now: it took the time since the last one.
     fn lap(&mut self, name: &'static str) {
         let now = std::time::Instant::now();
-        self.laps
+        self.phases
             .push((name, now.saturating_duration_since(self.last)));
         self.last = now;
     }
@@ -1169,7 +1177,7 @@ impl Laps {
     /// The pass's line for the log when it took `at_least` or longer: its
     /// total and each phase's share, slowest first.
     fn slow(&self, at_least: Duration) -> Option<String> {
-        said(self.started.elapsed(), &self.laps, at_least)
+        said(self.started.elapsed(), &self.phases, at_least)
     }
 }
 
@@ -1179,7 +1187,7 @@ fn said(total: Duration, laps: &[(&str, Duration)], at_least: Duration) -> Optio
         return None;
     }
     let mut slowest: Vec<&(&str, Duration)> = laps.iter().collect();
-    slowest.sort_by(|left, right| right.1.cmp(&left.1));
+    slowest.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     let phases: Vec<String> = slowest
         .iter()
         .map(|(name, took)| format!("{name} {} ms", took.as_millis()))
@@ -1520,9 +1528,9 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        Beside, COST_RETRY_MS, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule, Step,
-        WATERMARK_HELD_WAIT, Waited, Worked, backoff, beside, bridge_due, cost_step, held_wait,
-        pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
+        Beside, COST_RETRY_MS, Lease, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule,
+        Step, WATERMARK_HELD_WAIT, Waited, Worked, backoff, beside, bridge_due, cost_step,
+        held_wait, pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1619,13 +1627,13 @@ mod tests {
     fn a_slow_pass_says_where_its_time_went() {
         let laps = [
             ("bridge.work", Duration::from_millis(1_200)),
-            ("dispatch", Duration::from_millis(58_000)),
+            ("dispatch", Duration::from_secs(58)),
             ("observer", Duration::from_millis(300)),
         ];
         let bound = Duration::from_secs(5);
         assert_eq!(said(Duration::from_millis(4_999), &laps, bound), None);
         assert_eq!(
-            said(Duration::from_millis(60_000), &laps, bound).as_deref(),
+            said(Duration::from_mins(1), &laps, bound).as_deref(),
             Some(
                 "loop: slow pass 60000 ms: dispatch 58000 ms, bridge.work 1200 ms, observer 300 ms"
             )
@@ -1877,28 +1885,37 @@ mod tests {
             commands,
         };
         assert_eq!(
-            bridge_due(round(false, 0), Some(Some(0)), interval),
+            bridge_due(round(false, 0), Lease::Read(Some(0)), interval),
             Some(2_010),
             "lease 0, nothing claimed: a pass interval later"
         );
         assert_eq!(
-            bridge_due(round(true, 0), Some(Some(0)), interval),
+            bridge_due(round(true, 0), Lease::Read(Some(0)), interval),
             Some(2_010)
         );
         assert_eq!(
-            bridge_due(round(true, 2), Some(Some(0)), interval),
+            bridge_due(round(true, 2), Lease::Read(Some(0)), interval),
             Some(1_000),
             "claimed, more to claim: at once"
         );
         assert_eq!(
-            bridge_due(round(false, 0), Some(Some(5_000)), interval),
+            bridge_due(round(false, 0), Lease::Read(Some(5_000)), interval),
             Some(5_000),
             "a lease to come, exactly"
         );
-        assert_eq!(bridge_due(round(false, 0), Some(None), interval), None);
-        assert_eq!(bridge_due(round(true, 1), None, interval), Some(1_000));
-        assert_eq!(bridge_due(round(true, 0), None, interval), Some(2_010));
-        assert_eq!(bridge_due(round(false, 0), None, interval), None);
+        assert_eq!(
+            bridge_due(round(false, 0), Lease::Read(None), interval),
+            None
+        );
+        assert_eq!(
+            bridge_due(round(true, 1), Lease::Unread, interval),
+            Some(1_000)
+        );
+        assert_eq!(
+            bridge_due(round(true, 0), Lease::Unread, interval),
+            Some(2_010)
+        );
+        assert_eq!(bridge_due(round(false, 0), Lease::Unread, interval), None);
     }
 
     /// A step's answer that could not reach the database loses the
@@ -2524,6 +2541,7 @@ mod tests {
     /// wait after it is short, and once the fold commits the command
     /// submitted meanwhile is read and claimed by `Bridge::work`.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_command_is_claimed_soon_after_a_cost_fold_commits() {
         use spawn_core::command::{CommandAction, Submission};
         use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
