@@ -26,6 +26,13 @@ pub const MAX_NODE_AGENT_EVENTS_BATCH: usize = 200;
 /// Maximum UTF-8 byte length for `latest_key` and `source_event_id`.
 pub const MAX_EVENT_KEY_BYTES: usize = 256;
 
+/// What a usage entry's key adds to its event's (`<source_event_id>:usage`).
+pub const USAGE_KEY_SUFFIX: &str = ":usage";
+
+/// Maximum `source_event_id` of an entry that carries usage: its usage
+/// key must fit [`MAX_EVENT_KEY_BYTES`].
+pub const MAX_USAGE_EVENT_KEY_BYTES: usize = MAX_EVENT_KEY_BYTES - USAGE_KEY_SUFFIX.len();
+
 /// One signed `agent.observed` entry pushed by a `spawn-node` host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeAgentEventEntry {
@@ -135,34 +142,60 @@ impl NodeAgentEventsPush {
         {
             return Err(Error::Body("latest_key"));
         }
-        if self.events.len() > MAX_NODE_AGENT_EVENTS_BATCH {
-            return Err(Error::Body("events"));
+        validate_entries(&self.events)
+    }
+}
+
+/// A batch's entries: at most [`MAX_NODE_AGENT_EVENTS_BATCH`], each keyed
+/// within [`MAX_EVENT_KEY_BYTES`] (no control character) and an
+/// `agent.observed` event.
+fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
+    if events.len() > MAX_NODE_AGENT_EVENTS_BATCH {
+        return Err(Error::Body("events"));
+    }
+    for entry in events {
+        if !valid_bounded_key(&entry.source_event_id) {
+            return Err(Error::Body("source_event_id"));
         }
-        for entry in &self.events {
-            if !valid_bounded_key(&entry.source_event_id) {
+        if !matches!(entry.kind, EventKind::AgentObserved { .. }) {
+            return Err(Error::Body("kind"));
+        }
+    }
+    Ok(())
+}
+
+/// The payload `spawn_node_gw_agent_events` records, the one copy the
+/// gateway and the IPC route share: `{events, usage}`. `events` are the
+/// entries, secret-redacted. `usage` holds, for every entry of event kind
+/// `model_usage`, the [`EventKind::ModelUsage`] it stands for
+/// ([`super::agent::model_usage`], at its `observed_at_ms`), keyed
+/// `<source_event_id>:usage`; the ledger records them under the job's
+/// execution, where the cost fold reads them. Refused whole: an entry
+/// [`NodeAgentEventsPush::validate`] refuses, a malformed usage entry, or
+/// a usage entry keyed over [`MAX_USAGE_EVENT_KEY_BYTES`].
+pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
+    validate_entries(events)?;
+    let mut items = Vec::with_capacity(events.len());
+    let mut usage = Vec::new();
+    for entry in events {
+        if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
+            if entry.source_event_id.len() > MAX_USAGE_EVENT_KEY_BYTES {
                 return Err(Error::Body("source_event_id"));
             }
-            if !matches!(entry.kind, EventKind::AgentObserved { .. }) {
-                return Err(Error::Body("kind"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Serializes a secret-redacted JSON payload `{ "events": [...] }` for `spawn_node_gw_agent_events`.
-    #[must_use]
-    pub fn sanitized_ledger_payload(&self) -> Value {
-        let mut items = Vec::with_capacity(self.events.len());
-        for entry in &self.events {
-            let mut kind = entry.kind.clone();
-            redact_event(&mut kind);
-            items.push(json!({
-                "source_event_id": entry.source_event_id,
-                "kind": kind,
+            redact_event(&mut model_usage);
+            usage.push(json!({
+                "source_event_id": format!("{}{USAGE_KEY_SUFFIX}", entry.source_event_id),
+                "kind": model_usage,
             }));
         }
-        json!({ "events": items })
+        let mut kind = entry.kind.clone();
+        redact_event(&mut kind);
+        items.push(json!({
+            "source_event_id": entry.source_event_id,
+            "kind": kind,
+        }));
     }
+    Ok(json!({ "events": items, "usage": usage }))
 }
 
 #[cfg(test)]
@@ -201,10 +234,11 @@ mod tests {
         let bytes = proto_json::to_vec(&push);
         let parsed = NodeAgentEventsPush::parse(&bytes).expect("parse valid push");
         assert_eq!(parsed.terminal, "t7");
-        let ledger = parsed.sanitized_ledger_payload();
+        let ledger = ledger_payload(&parsed.events).expect("a ledger payload");
         let serialized = ledger.to_string();
         assert!(!serialized.contains("ghp_012345"));
         assert!(serialized.contains(REDACTED));
+        assert_eq!(ledger["usage"], json!([]), "a tool call carries no usage");
 
         let too_long_term = "a".repeat(129);
         for bad_term in [
@@ -243,5 +277,66 @@ mod tests {
             MAX_NODE_AGENT_EVENTS_BATCH + 1
         ];
         assert!(NodeAgentEventsPush::parse(&proto_json::to_vec(&too_many)).is_err());
+    }
+
+    /// A `model_usage` entry becomes one `model.usage` usage entry keyed
+    /// `<key>:usage`, beside the entry itself; a malformed one, or one whose
+    /// usage key would pass 256 bytes, refuses the whole payload.
+    #[test]
+    fn the_ledger_payload_carries_each_model_calls_usage_once() {
+        let usage_entry = |key: &str, metadata: Value| NodeAgentEventEntry {
+            source_event_id: key.to_string(),
+            kind: EventKind::AgentObserved {
+                terminal_address: "t7".to_string(),
+                managed_session_id: None,
+                engine: Some("claude".to_string()),
+                native_session_id: Some("nat-1".to_string()),
+                fidelity: "session_enriched".to_string(),
+                origins: vec!["native_session".to_string()],
+                event_kind: super::super::agent::MODEL_USAGE.to_string(),
+                summary: None,
+                observed_at_ms: Some(1_764_400_000_000),
+                metadata,
+            },
+        };
+        let usage = json!({"message_id": "msg_01", "model": "claude-opus-5-5",
+                           "input_tokens": 1200, "output_tokens": 340,
+                           "cache_write_tokens": 5000, "cache_read_tokens": 80000});
+        let events = [
+            NodeAgentEventEntry {
+                source_event_id: "n:t7:k-1".to_string(),
+                kind: sample_observed("Bash: cargo test"),
+            },
+            usage_entry("n:t7:k-2", usage.clone()),
+        ];
+        let payload = ledger_payload(&events).expect("a ledger payload");
+        assert_eq!(payload["events"].as_array().map(Vec::len), Some(2));
+        assert_eq!(
+            payload["usage"],
+            json!([{"source_event_id": "n:t7:k-2:usage",
+                    "kind": {"name": "model.usage", "detail": {
+                        "message_id": "msg_01", "model": "claude-opus-5-5",
+                        "at_ms": 1_764_400_000_000_u64, "input_tokens": 1200,
+                        "output_tokens": 340, "cache_write_tokens": 5000,
+                        "cache_read_tokens": 80000}}}])
+        );
+
+        let longest = "k".repeat(MAX_USAGE_EVENT_KEY_BYTES);
+        let payload = ledger_payload(&[usage_entry(&longest, usage.clone())]).unwrap();
+        assert_eq!(
+            payload["usage"][0]["source_event_id"]
+                .as_str()
+                .map(str::len),
+            Some(MAX_EVENT_KEY_BYTES)
+        );
+        let over = "k".repeat(MAX_USAGE_EVENT_KEY_BYTES + 1);
+        assert_eq!(
+            ledger_payload(&[usage_entry(&over, usage.clone())]),
+            Err(Error::Body("source_event_id"))
+        );
+        let mut extra = usage;
+        extra["usd"] = json!(3);
+        assert!(ledger_payload(&[usage_entry("n:t7:k-3", extra)]).is_err());
+        assert!(ledger_payload(&[usage_entry("n:t7:k-4", json!({}))]).is_err());
     }
 }

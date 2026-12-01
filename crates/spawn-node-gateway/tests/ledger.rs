@@ -110,6 +110,7 @@ fn job(id: &str) -> RemoteJobSpec {
         base_commit: None,
         max_attempts: None,
         queue_wait_ms: None,
+        attended_on: None,
     }
 }
 
@@ -131,6 +132,7 @@ fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
         inputs: None,
         env: None,
         wrapper_error: None,
+        agent_return: None,
     };
     let line = meta.to_bytes();
     let body = spawn_node_proto::result::build_body(&line, log);

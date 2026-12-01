@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spawn_node_proto::agent_events::{NodeAgentEventsAnswer, NodeAgentEventsPush};
+use spawn_node_proto::agent_events::{NodeAgentEventsAnswer, NodeAgentEventsPush, ledger_payload};
 use spawn_node_proto::codec::{parse_decimal, sha256, sha256_hex};
 use spawn_node_proto::enroll::{EnrollAnswer, EnrollRequest};
 use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_prefix};
@@ -718,7 +718,8 @@ impl Gateway {
             return Err(BAD);
         }
         self.verify_cached(checked)?;
-        let payload = push.sanitized_ledger_payload();
+        let payload =
+            ledger_payload(&push.events).map_err(|error| Answer::Refuse(error.refusal()))?;
         let envelope = &checked.envelope;
         let mut verified = None;
         let called = self.ledger(store, |ledger| {
@@ -742,6 +743,20 @@ impl Gateway {
             return Err(Refusal::Unavailable.into());
         };
         self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        // The node's answer stays as it was; the usage only goes to the log.
+        if called.answer["usage_inserted"].as_u64().unwrap_or(0) > 0
+            || called.answer["usage_dropped"].as_u64().unwrap_or(0) > 0
+        {
+            eprintln!(
+                "spawn-node-gateway: agent-events {}: execution {}, usage inserted {}, dropped {}",
+                called.answer["terminal_address"]
+                    .as_str()
+                    .unwrap_or_default(),
+                called.answer["execution_id"].as_str().unwrap_or("none"),
+                called.answer["usage_inserted"],
+                called.answer["usage_dropped"],
+            );
+        }
         let answer = NodeAgentEventsAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -757,8 +772,9 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
 
-    /// `POST /node/v1/jobs/<job_id>/result`: the log streamed to disk and
-    /// checked, the files in place, then the fenced completion.
+    /// `POST /node/v1/jobs/<job_id>/result`: the log (and an agent's
+    /// bundle) streamed to disk and checked, the files in place, then the
+    /// fenced completion.
     fn result(
         &self,
         store: &mut Option<PostgresStore>,
@@ -774,24 +790,50 @@ impl Gateway {
         if meta.job_id != job_id {
             return Err(BAD);
         }
-        let log_len = len - meta_line.len() as u64 - 1;
-        if log_len > Limit::ResultLog.bytes() as u64 {
+        let rest = len - meta_line.len() as u64 - 1;
+        let bundle_bytes = meta.bundle_bytes();
+        if meta.log_bytes > Limit::ResultLog.bytes() as u64
+            || bundle_bytes > Limit::ResultBundle.bytes() as u64
+        {
             return Err(Refusal::TooLarge.into());
         }
-        if log_len != meta.log_bytes {
+        if rest != meta.log_bytes + bundle_bytes {
             return Err(BAD);
         }
+        let bundle = meta
+            .agent_return
+            .as_ref()
+            .filter(|agent_return| agent_return.bundle_bytes > 0)
+            .map(|agent_return| {
+                (
+                    agent_return.bundle_bytes,
+                    agent_return.bundle_sha256.as_str(),
+                )
+            });
         let epoch = i64::try_from(meta.lease_epoch).map_err(|_| BAD)?;
         let dir = results::result_dir(&self.results, job_id, meta.lease_epoch);
         let _claim = self
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
             .ok_or(Answer::Refuse(Refusal::RateLimited))?;
+        // The spool's cap (4 GiB): past it, `503 busy`, and the node sends
+        // the result again later.
+        let spool = results::spool_bytes(&self.results).map_err(|error| {
+            eprintln!("spawn-node-gateway: results spool: {error}");
+            Answer::Refuse(Refusal::Unavailable)
+        })?;
+        if spool.saturating_add(rest) > results::SPOOL_CAP_BYTES {
+            eprintln!(
+                "spawn-node-gateway: result {job_id}: the results spool is full ({spool} bytes)"
+            );
+            return Err(Refusal::Unavailable.into());
+        }
         let stored = results::store(
             &dir,
             meta_line,
             meta.log_bytes,
             &meta.log_sha256,
+            bundle,
             request.body(),
         )
         .map_err(|error| match error {
@@ -874,6 +916,8 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         "gate" | "gate_shadow" => JobKind::Gate,
         "build" => JobKind::Build,
         "de_batch" => JobKind::DeBatch,
+        // Its inputs and env are checked below (`Grant::validate`).
+        "agent" => JobKind::Agent,
         other => return Err(format!("{}: kind {other}", ledger.job_id)),
     };
     let mut artifact_urls = job.artifact_urls;
@@ -1087,12 +1131,53 @@ mod tests {
         assert_eq!(grant.node_id, node);
     }
 
+    /// The unattended agent grant of agent runtime 2: spawn-node's
+    /// `testdata/ar5c/agent_grant_v2.json` (pinned in `spawn-cli`'s
+    /// `remote_agent.rs`), less its empty `requires` and `artifact_urls`.
+    const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
+
+    /// An agent lease as `spawn_node_gw_beat` returns it.
+    fn agent_lease() -> Value {
+        let job = "agent-0123456789abcdef";
+        json!({
+            "job_id": job, "lease_epoch": 1, "kind": "agent", "attempt": 1,
+            "cost": {"tmpfs_mb": 32768, "agent_claude": 1},
+            "needs_baseline": true,
+            "spec": {"timeout_s": 14400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn",
+                                              "base": "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},
+                                "prompt_mode": "oneshot",
+                                "initial_prompt": "Fix the flaky test.\n\nCommit your work; write .spawn/report.md.",
+                                "model": "claude-opus-5-5"},
+                     "env": {"SPAWN_TASK_ID": "42", "SPAWN_MISSION_ID": "7",
+                             "SPAWN_EXECUTION_ID": job}}
+        })
+    }
+
+    #[test]
+    fn an_agent_lease_makes_the_v2_agent_grant() {
+        let node = "3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
+        let bytes = build_grant(&agent_lease(), node, 1_793_771_200_000).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), AGENT_GRANT_V2);
+        // Its env names only agent variables; its inputs are an agent's.
+        let mut forbidden = agent_lease();
+        forbidden["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
+        assert!(build_grant(&forbidden, node, 9).is_err());
+        let mut gate_shaped = lease(None);
+        gate_shaped["kind"] = "agent".into();
+        assert!(build_grant(&gate_shaped, node, 9).is_err());
+        let mut no_inputs = agent_lease();
+        no_inputs["spec"].as_object_mut().unwrap().remove("inputs");
+        assert!(build_grant(&no_inputs, node, 9).is_err());
+    }
+
     #[test]
     fn a_lease_that_makes_no_valid_grant_is_refused() {
         let node = "0".repeat(64);
         let mut forbidden = lease(None);
         forbidden["spec"]["env"] = json!({"PATH": "/tmp"});
-        assert!(build_grant(&forbidden, &node, 9).is_err());
+        assert!(build_grant(&forbidden, node, 9).is_err());
         let mut odd = lease(None);
         odd["kind"] = "mystery".into();
         assert!(build_grant(&odd, &node, 9).is_err());

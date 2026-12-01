@@ -2032,6 +2032,7 @@ impl GateJob {
             base_commit: self.inputs["base"].as_str().map(str::to_string),
             max_attempts: None,
             queue_wait_ms: None,
+            attended_on: None,
         }
     }
 }
@@ -3797,6 +3798,7 @@ pub(super) mod tests {
                 ("tier".to_string(), "tmpfs-bwrap".to_string()),
             ])),
             wrapper_error: None,
+            agent_return: None,
         };
         (meta, log)
     }

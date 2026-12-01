@@ -102,22 +102,52 @@ pub enum PromptMode {
     Resume,
 }
 
-/// The inputs of an agent job (Go `proto.AgentGrantInputs` at
-/// `94e5bc16`, field for field). Every field but `engine` is written only
+/// The repository and commit an agent session works on (AR-5C, decision
+/// D3): the node clones `base` from its mirror of `repo` (`git clone
+/// --shared`) into the job's own tmpfs, and returns its commits on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorkspace {
+    /// Repository slug, as a gate's `inputs.repo` names it.
+    pub repo: String,
+    /// The commit to start from (40 lowercase hex).
+    pub base: String,
+}
+
+impl AgentWorkspace {
+    /// A slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and a full commit id.
+    pub fn validate(&self) -> Result<(), Error> {
+        let repo = self.repo.as_bytes();
+        if repo.is_empty()
+            || repo.len() > 64
+            || !repo[0].is_ascii_alphanumeric()
+            || !repo
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::Grant("agent workspace repo"));
+        }
+        if !is_lower_hex(&self.base, 40) {
+            return Err(Error::Grant("agent workspace base"));
+        }
+        Ok(())
+    }
+}
+
+/// The inputs of an agent job (Go `proto.AgentGrantInputs`, field for
+/// field; agent runtime 2, AR-5C). Every field but `engine` is written only
 /// when set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInputs {
     /// Engine name, `^[a-z0-9][a-z0-9_-]{0,31}$` (`claude`, `codex`, ...).
     pub engine: String,
-    /// Node-local terminal name; the node picks one from the job id when absent.
+    /// Node-local terminal name; the node picks one from the job id when
+    /// absent. The control plane sends the job id: the ledger ties the
+    /// terminal's events to the job's execution by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
-    /// The workspace the session works in, as the node names it.
+    /// The repository and commit the session works on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_ref: Option<String>,
-    /// The workspace snapshot the session starts from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_digest: Option<String>,
+    pub workspace: Option<AgentWorkspace>,
     /// Working directory under the node's agent work root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
@@ -165,6 +195,9 @@ impl AgentInputs {
         if let Some(terminal) = self.terminal.as_deref() {
             super::agent_events::validate_node_local_terminal(terminal)
                 .map_err(|_| Error::Grant("agent terminal"))?;
+        }
+        if let Some(workspace) = &self.workspace {
+            workspace.validate()?;
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
         match (resumes, self.resume_native_session_id.as_deref()) {

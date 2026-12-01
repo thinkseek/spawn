@@ -1,10 +1,13 @@
 //! A result's files (section 3.5): the log streams from the socket to
 //! `SPAWN_NODE_RESULTS/<job>.<epoch>/log.part`, hashed and counted as it
 //! goes (never held in memory), and is checked against `log_bytes` and
-//! `log_sha256`; then it is synced and renamed to `log`, and the metadata
-//! line is written to `meta.json` (synced, renamed) — all before the
-//! ledger is told. When the ledger says the lease moved, the files this
-//! request wrote are removed again.
+//! `log_sha256`; then it is synced and renamed to `log`. An agent's bundle
+//! follows the log the same way (`bundle.part`, at most 64 MiB, checked
+//! against `agent_return`'s length and SHA-256, renamed to `bundle`). Last
+//! the metadata line is written to `meta.json` (synced, renamed), so
+//! `meta.json` is the commit point — all before the ledger is told. When
+//! the ledger says the lease moved, the files this request wrote are
+//! removed again. The spool holds at most [`SPOOL_CAP_BYTES`].
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -20,9 +23,17 @@ use spawn_node_proto::codec::hex;
 pub const LOG: &str = "log";
 /// The log while it streams.
 pub const LOG_PART: &str = "log.part";
+/// An agent's git bundle once whole.
+pub const BUNDLE: &str = "bundle";
+/// The bundle while it streams.
+pub const BUNDLE_PART: &str = "bundle.part";
 /// The metadata line, as received.
 pub const META: &str = "meta.json";
 const META_PART: &str = "meta.json.part";
+
+/// The most the results spool holds (§1.5): past it a result is answered
+/// `503 busy` and the node sends it again later.
+pub const SPOOL_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// What storing did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +47,10 @@ pub enum Stored {
 /// Why a result was not stored.
 #[derive(Debug)]
 pub enum Refused {
-    /// The log is not `log_bytes` long or does not hash to `log_sha256`.
+    /// The log is not `log_bytes` long or does not hash to `log_sha256`,
+    /// or the bundle is not as `agent_return` says.
     Mismatch,
-    /// More than 32 MiB of log.
+    /// More than 32 MiB of log, or more than 64 MiB of bundle.
     TooLarge,
     /// Another result for this job and epoch is stored already.
     Conflict,
@@ -58,25 +70,36 @@ pub fn result_dir(root: &Path, job_id: &str, lease_epoch: u64) -> PathBuf {
     root.join(format!("{job_id}.{lease_epoch}"))
 }
 
-/// Streams `log_bytes` bytes of `body` into `dir` and stores the result
+/// Streams `log_bytes` bytes of `body` into `dir`, then, for an agent's
+/// result, the `bundle` (its length and SHA-256), and stores the result
 /// (see the module). `meta_line` is the metadata line without its newline.
 pub fn store(
     dir: &Path,
     meta_line: &[u8],
     log_bytes: u64,
     log_sha256: &str,
+    bundle: Option<(u64, &str)>,
     body: &mut impl Read,
 ) -> Result<Stored, Refused> {
     std::fs::create_dir_all(dir)?;
     let part = dir.join(LOG_PART);
-    let streamed = stream(&part, log_bytes, log_sha256, body);
+    let bundle_part = dir.join(BUNDLE_PART);
+    let streamed = stream(&part, Limit::ResultLog, log_bytes, log_sha256, body).and_then(|()| {
+        bundle.map_or(Ok(()), |(bytes, sha256)| {
+            stream(&bundle_part, Limit::ResultBundle, bytes, sha256, body)
+        })
+    });
     if let Err(error) = streamed {
         let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&bundle_part);
         return Err(error);
     }
     match std::fs::read(dir.join(META)) {
         Ok(stored) => {
             std::fs::remove_file(&part)?;
+            if bundle.is_some() {
+                std::fs::remove_file(&bundle_part)?;
+            }
             return if stored == meta_line {
                 Ok(Stored::Same)
             } else {
@@ -87,6 +110,9 @@ pub fn store(
         Err(error) => return Err(error.into()),
     }
     std::fs::rename(&part, dir.join(LOG))?;
+    if bundle.is_some() {
+        std::fs::rename(&bundle_part, dir.join(BUNDLE))?;
+    }
     let meta_part = dir.join(META_PART);
     let mut file = File::create(&meta_part)?;
     file.write_all(meta_line)?;
@@ -97,15 +123,17 @@ pub fn store(
     Ok(Stored::Written)
 }
 
-/// The log into `part`: at most 32 MiB + 1 bytes read, hashed as written.
+/// `bytes` bytes of `body` into `part`: at most `limit` + 1 bytes read,
+/// hashed as written, checked against `bytes` and `sha256`.
 fn stream(
     part: &Path,
-    log_bytes: u64,
-    log_sha256: &str,
+    limit: Limit,
+    bytes: u64,
+    sha256: &str,
     body: &mut impl Read,
 ) -> Result<(), Refused> {
-    let cap = Limit::ResultLog.bytes() as u64;
-    if log_bytes > cap {
+    let cap = limit.bytes() as u64;
+    if bytes > cap {
         return Err(Refused::TooLarge);
     }
     let mut file = OpenOptions::new()
@@ -114,7 +142,7 @@ fn stream(
         .truncate(true)
         .open(part)?;
     let mut hasher = Sha256::new();
-    let mut limited = body.take(log_bytes.min(cap + 1));
+    let mut limited = body.take(bytes.min(cap + 1));
     let mut buffer = vec![0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
@@ -131,7 +159,7 @@ fn stream(
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])?;
     }
-    if total != log_bytes || hex(&hasher.finalize()) != log_sha256 {
+    if total != bytes || hex(&hasher.finalize()) != sha256 {
         return Err(Refused::Mismatch);
     }
     file.sync_all()?;
@@ -140,10 +168,34 @@ fn stream(
 
 /// Removes what [`store`] wrote (the ledger refused the result).
 pub fn remove(dir: &Path) {
-    for name in [LOG_PART, LOG, META_PART, META] {
+    for name in [LOG_PART, LOG, BUNDLE_PART, BUNDLE, META_PART, META] {
         let _ = std::fs::remove_file(dir.join(name));
     }
     let _ = std::fs::remove_dir(dir);
+}
+
+/// The bytes the spool's results hold now: every file of every
+/// `<job>.<epoch>/` under `root` (none when it does not exist yet).
+pub fn spool_bytes(root: &Path) -> io::Result<u64> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0_u64;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(entry.path())? {
+            let metadata = file?.metadata()?;
+            if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The `<job>.<epoch>` results being stored right now: one upload at a
@@ -204,30 +256,95 @@ mod tests {
         let dir = result_dir(&root, "gate-1", 3);
         let log = b"hello log";
         let sha = sha256_hex(log);
-        let stored = store(&dir, b"{\"m\":1}", 9, &sha, &mut &log[..]).unwrap();
+        let stored = store(&dir, b"{\"m\":1}", 9, &sha, None, &mut &log[..]).unwrap();
         assert_eq!(stored, Stored::Written);
         assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), log);
         assert_eq!(std::fs::read(dir.join(META)).unwrap(), b"{\"m\":1}");
         assert!(!dir.join(LOG_PART).exists());
 
-        let same = store(&dir, b"{\"m\":1}", 9, &sha, &mut &log[..]).unwrap();
+        let same = store(&dir, b"{\"m\":1}", 9, &sha, None, &mut &log[..]).unwrap();
         assert_eq!(same, Stored::Same);
         assert!(matches!(
-            store(&dir, b"{\"m\":2}", 9, &sha, &mut &log[..]),
+            store(&dir, b"{\"m\":2}", 9, &sha, None, &mut &log[..]),
             Err(Refused::Conflict)
         ));
         assert_eq!(std::fs::read(dir.join(META)).unwrap(), b"{\"m\":1}");
 
         let other = result_dir(&root, "gate-2", 1);
         assert!(matches!(
-            store(&other, b"{}", 9, &"0".repeat(64), &mut &log[..]),
+            store(&other, b"{}", 9, &"0".repeat(64), None, &mut &log[..]),
             Err(Refused::Mismatch)
         ));
         assert!(matches!(
-            store(&other, b"{}", 10, &sha, &mut &log[..]),
+            store(&other, b"{}", 10, &sha, None, &mut &log[..]),
             Err(Refused::Mismatch)
         ));
         assert!(!other.join(LOG_PART).exists() && !other.join(LOG).exists());
+        remove(&dir);
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An agent's bundle follows its log: checked against its length and
+    /// SHA-256, renamed to `bundle` before `meta.json`; a bad bundle
+    /// leaves no file of the result, and the spool counts what it holds.
+    #[test]
+    fn an_agents_bundle_is_checked_and_stored_before_its_meta() {
+        let root = scratch("bundle");
+        assert_eq!(spool_bytes(&root).unwrap(), 0);
+        let dir = result_dir(&root, "agent-1", 2);
+        let (log, bundle) = (b"agent log".as_slice(), b"PACK bundle bytes".as_slice());
+        let body = [log, bundle].concat();
+        let (log_sha, bundle_sha) = (sha256_hex(log), sha256_hex(bundle));
+        let stored = store(
+            &dir,
+            b"{\"m\":1}",
+            log.len() as u64,
+            &log_sha,
+            Some((bundle.len() as u64, &bundle_sha)),
+            &mut &body[..],
+        )
+        .unwrap();
+        assert_eq!(stored, Stored::Written);
+        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), log);
+        assert_eq!(std::fs::read(dir.join(BUNDLE)).unwrap(), bundle);
+        assert!(!dir.join(BUNDLE_PART).exists());
+        assert_eq!(
+            spool_bytes(&root).unwrap(),
+            (log.len() + bundle.len() + 7) as u64
+        );
+
+        let other = result_dir(&root, "agent-2", 1);
+        for (bytes, sha) in [
+            (bundle.len() as u64, "0".repeat(64)),
+            (bundle.len() as u64 + 1, bundle_sha.clone()),
+            (bundle.len() as u64 - 1, bundle_sha.clone()),
+        ] {
+            assert!(matches!(
+                store(
+                    &other,
+                    b"{}",
+                    log.len() as u64,
+                    &log_sha,
+                    Some((bytes, &sha)),
+                    &mut &body[..]
+                ),
+                Err(Refused::Mismatch)
+            ));
+            assert!(!other.join(BUNDLE_PART).exists() && !other.join(BUNDLE).exists());
+            assert!(!other.join(LOG_PART).exists() && !other.join(META).exists());
+        }
+        assert!(matches!(
+            store(
+                &other,
+                b"{}",
+                log.len() as u64,
+                &log_sha,
+                Some((Limit::ResultBundle.bytes() as u64 + 1, &bundle_sha)),
+                &mut &body[..]
+            ),
+            Err(Refused::TooLarge)
+        ));
         remove(&dir);
         assert!(!dir.exists());
         std::fs::remove_dir_all(&root).unwrap();

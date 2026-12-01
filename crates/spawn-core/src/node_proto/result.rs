@@ -1,10 +1,12 @@
 //! `POST /node/v1/jobs/<job_id>/result` (section 3.5): one line of metadata
-//! JSON, one `\n`, then the raw log bytes. The signed body is the metadata
-//! line without its newline; the log is bound by `log_sha256` inside it.
+//! JSON, one `\n`, then the raw log bytes, then (an agent job's only, AR-5C)
+//! its git bundle. The signed body is the metadata line without its
+//! newline; the log is bound by `log_sha256` inside it, the bundle by
+//! `agent_return.bundle_sha256`.
 
 use serde::{Deserialize, Serialize};
 
-use super::codec::{is_lower_hex, sha256_hex};
+use super::codec::{EMPTY_SHA256, is_lower_hex, sha256_hex};
 use super::json::{self, OrderedMap};
 use super::target::is_job_id;
 use super::{Error, Limit, VERSION};
@@ -58,9 +60,6 @@ pub struct AgentHandoff {
     /// The engine's native session, to resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
-    /// The workspace snapshot the session left.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_snapshot_digest: Option<String>,
     /// The last `agent-events` cursor the node pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_key: Option<String>,
@@ -79,6 +78,69 @@ impl AgentHandoff {
         }
         ResultMeta::parse(line)?;
         Ok(json::parse::<Carrier>(line)?.agent_handoff)
+    }
+}
+
+/// The largest report an agent returns: 64 KiB.
+pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
+
+/// What an agent job gives back (AR-5C, Go `result.AgentReturn`): the
+/// commits it made on `base`, as a git bundle of `base..head` that follows
+/// the log in the result's body (`bundle_bytes` long, hashing to
+/// `bundle_sha256`; none when `head == base`), and its report
+/// (`.spawn/report.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentReturn {
+    /// The commit the session started from (40 lowercase hex).
+    pub base: String,
+    /// The commit its work ends at (40 lowercase hex).
+    pub head: String,
+    /// The bundle's length: at most [`Limit::ResultBundle`], 0 exactly
+    /// when `head == base`.
+    pub bundle_bytes: u64,
+    /// The bundle's SHA-256 (64 lowercase hex; [`EMPTY_SHA256`] for none).
+    pub bundle_sha256: String,
+    /// The agent's report, at most [`MAX_AGENT_REPORT_BYTES`].
+    pub report: String,
+}
+
+impl AgentReturn {
+    /// The commits, the bundle's bounds and digest, the report's size.
+    pub fn validate(&self) -> Result<(), Error> {
+        if !is_lower_hex(&self.base, 40) {
+            return Err(Error::Body("agent_return.base"));
+        }
+        if !is_lower_hex(&self.head, 40) {
+            return Err(Error::Body("agent_return.head"));
+        }
+        if self.bundle_bytes > Limit::ResultBundle.bytes() as u64 {
+            return Err(Error::TooLarge {
+                limit: Limit::ResultBundle,
+                size: usize::try_from(self.bundle_bytes).unwrap_or(usize::MAX),
+            });
+        }
+        if (self.head == self.base) != (self.bundle_bytes == 0) {
+            return Err(Error::Body("agent_return.bundle_bytes"));
+        }
+        if !is_lower_hex(&self.bundle_sha256, 64)
+            || (self.bundle_bytes == 0 && self.bundle_sha256 != EMPTY_SHA256)
+        {
+            return Err(Error::Body("agent_return.bundle_sha256"));
+        }
+        if self.report.len() > MAX_AGENT_REPORT_BYTES {
+            return Err(Error::Body("agent_return.report"));
+        }
+        Ok(())
+    }
+
+    /// Checks the received bundle against `bundle_bytes` and `bundle_sha256`.
+    pub fn check_bundle(&self, bundle: &[u8]) -> Result<(), Error> {
+        if bundle.len() as u64 == self.bundle_bytes && sha256_hex(bundle) == self.bundle_sha256 {
+            Ok(())
+        } else {
+            Err(Error::DigestMismatch)
+        }
     }
 }
 
@@ -124,6 +186,9 @@ pub struct ResultMeta {
     /// of its own (its watchdog): a node fault by definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapper_error: Option<String>,
+    /// An agent job's work and report (AR-5C); its bundle follows the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_return: Option<AgentReturn>,
 }
 
 /// How a job ended, read from a [`ResultMeta`] in the order of section 6.2
@@ -200,7 +265,18 @@ impl ResultMeta {
                 size: self.verdict_raw.as_ref().map_or(0, String::len),
             });
         }
+        if let Some(agent_return) = &self.agent_return {
+            agent_return.validate()?;
+        }
         self.outcome().map(|_| ())
+    }
+
+    /// The length of the bundle that follows the log: an agent's return's,
+    /// or 0.
+    pub fn bundle_bytes(&self) -> u64 {
+        self.agent_return
+            .as_ref()
+            .map_or(0, |agent_return| agent_return.bundle_bytes)
     }
 
     /// How the job ended ([`RunOutcome`]). Refuses a line whose ending
@@ -275,9 +351,17 @@ pub fn build_body(meta_line: &[u8], log: &[u8]) -> Vec<u8> {
     body
 }
 
+/// An agent's result body: the metadata line, `\n`, the log, the bundle.
+pub fn build_agent_body(meta_line: &[u8], log: &[u8], bundle: &[u8]) -> Vec<u8> {
+    let mut body = build_body(meta_line, log);
+    body.extend_from_slice(bundle);
+    body
+}
+
 /// Splits a result body into its metadata line (without the newline) and
-/// its log, refusing a metadata line over 256 KiB or a log over 32 MiB
-/// (`413`), and a body with no newline (`400`).
+/// the rest (the log, then an agent's bundle), refusing a metadata line
+/// over 256 KiB or a rest over 32 MiB + 64 MiB (`413`), and a body with no
+/// newline (`400`). [`ResultMeta::log_bytes`] says where the log ends.
 pub fn split_body(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let meta_cap = Limit::ResultMeta.bytes();
     let window = &body[..body.len().min(meta_cap + 1)];
@@ -292,7 +376,7 @@ pub fn split_body(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         });
     };
     let (meta, log) = (&body[..newline], &body[newline + 1..]);
-    if log.len() > Limit::ResultLog.bytes() {
+    if log.len() > Limit::ResultLog.bytes() + Limit::ResultBundle.bytes() {
         return Err(Error::TooLarge {
             limit: Limit::ResultLog,
             size: log.len(),
@@ -323,7 +407,10 @@ mod tests {
         split_body(&at_cap).unwrap();
 
         let mut big_log = b"{}\n".to_vec();
-        big_log.resize(3 + Limit::ResultLog.bytes() + 1, b'x');
+        big_log.resize(
+            3 + Limit::ResultLog.bytes() + Limit::ResultBundle.bytes() + 1,
+            b'x',
+        );
         let err = split_body(&big_log).unwrap_err();
         assert!(matches!(
             err,
