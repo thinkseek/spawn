@@ -114,7 +114,8 @@ pub struct AgentWorkspace {
 }
 
 impl AgentWorkspace {
-    /// A slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and a full commit id.
+    /// A slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` with no `..` (as Go's
+    /// `workspaceRepoRE` and its `..` check) and a full commit id.
     pub fn validate(&self) -> Result<(), Error> {
         let repo = self.repo.as_bytes();
         if repo.is_empty()
@@ -123,6 +124,7 @@ impl AgentWorkspace {
             || !repo
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || repo.windows(2).any(|pair| pair == b"..")
         {
             return Err(Error::Grant("agent workspace repo"));
         }

@@ -179,6 +179,8 @@ mod tests {
         // A workspace that is not a repo slug and a full commit is refused.
         for (from, to) in [
             (r#""repo":"spawn""#, r#""repo":"../spawn""#),
+            (r#""repo":"spawn""#, r#""repo":"spawn..git""#),
+            (r#""repo":"spawn""#, r#""repo":"spawn..""#),
             (
                 format!(r#""base":"{BASE}""#).as_str(),
                 r#""base":"5f0c2a9""#,
