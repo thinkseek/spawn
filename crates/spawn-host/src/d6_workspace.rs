@@ -424,6 +424,15 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
         (**self).get_snapshot_by_oid(git_oid)
     }
 
+    // The inner ledger's batched lookup, never the trait's per-commit
+    // default: the live workspace reaches PostgreSQL through this `Arc`.
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        (**self).recorded_snapshots(git_oids)
+    }
+
     fn cas_ref(
         &self,
         project: &str,

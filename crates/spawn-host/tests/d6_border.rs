@@ -1358,6 +1358,35 @@ fn a_second_import_asks_the_ledger_once_for_the_whole_history() {
     );
 }
 
+/// The live D6 workspace reaches its ledger through an `Arc`. The `Arc`
+/// forwards the batched lookup too: without it the import fell back to the
+/// trait's per-commit default, and the 2026-12-01 redeploy's first import
+/// asked the remote ledger once per commit (7,798 commits at ~180 ms each)
+/// inside the Bridge's loop, which handled no command meanwhile.
+#[test]
+fn an_import_through_an_arc_ledger_asks_it_once_for_the_whole_history() {
+    let scratch = Scratch::new("batched_arc");
+    let bare = chain_repo(&scratch, 3);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = std::sync::Arc::new(CountingLedger::default());
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-arc", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 3);
+    assert_eq!(
+        ledger.batched.load(Ordering::Relaxed),
+        1,
+        "one batched lookup, through the Arc"
+    );
+    assert_eq!(
+        ledger.by_oid.load(Ordering::Relaxed),
+        0,
+        "never one lookup per commit"
+    );
+}
+
 /// Two D6 projects that import the same history share its rows, because a
 /// row is content-addressed storage; `project` says which project recorded
 /// it. Sharing the row is not cross-project access: each project may name
