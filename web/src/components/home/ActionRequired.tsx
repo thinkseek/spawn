@@ -84,9 +84,10 @@ function useProbes(targets: readonly string[]): Map<string, Probe> {
 
 type Outcome = { state: "sending" } | { state: "done"; text: string } | { state: "failed"; error: string };
 
-/** How long an answered item stays hidden while the queue still lists it
- * (the server's next reading may not have the pane's change yet); past
- * it, it shows again, marked sent but still showing. */
+/** How long an answered item shows as one "sent" line (its answers and
+ * reply box gone) while the queue still lists it (the server's next reading
+ * may not have the pane's change yet); past it, it shows again, marked sent
+ * but still showing. */
 const HIDE_MS = 12_000;
 
 function NeedDetail({ item }: { item: NeedItem }) {
@@ -293,8 +294,8 @@ function OutcomeLine({ outcome }: { outcome: Outcome | undefined }) {
  * (approvals.ts `mergeActions`); the sidebar badge counts the same fold.
  * An answer is `POST /api/approvals/<session_id>/act` with the item's
  * `approval_id` and an idempotency key, sent once more with the same key
- * when the server was not reached. An answered item hides for at most 12 s.
- * Nothing renders while nothing waits.
+ * when the server was not reached. An answered item is one line saying it
+ * was sent for at most 12 s. Nothing renders while nothing waits.
  */
 export function ActionRequired({
   needs,
@@ -319,6 +320,16 @@ export function ActionRequired({
       (data?.items ?? []).filter((item) => {
         const at = answered.get(item.id);
         return at === undefined || clock - at >= HIDE_MS;
+      }),
+    [data, answered, clock],
+  );
+  // Answered moments ago: no longer to act on, but the card keeps one line
+  // for each, saying it was sent, so a reply never just vanishes.
+  const sent = useMemo(
+    () =>
+      (data?.items ?? []).filter((item) => {
+        const at = answered.get(item.id);
+        return at !== undefined && clock - at < HIDE_MS;
       }),
     [data, answered, clock],
   );
@@ -351,7 +362,7 @@ export function ActionRequired({
   }, [data]);
 
   const total = merged.approvals.length + merged.needs.length;
-  if (!error && total === 0) return null;
+  if (!error && total === 0 && sent.length === 0) return null;
 
   const setOutcome = (id: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(id, outcome));
 
@@ -445,7 +456,7 @@ export function ActionRequired({
             : tr(locale, `无法读取待回答列表：${error}`, `Could not read approvals: ${error}`)}
         </p>
       )}
-      {total > 0 && (
+      {(total > 0 || sent.length > 0) && (
         <ul className="divide-y divide-surface-border">
           {merged.approvals.map((item) => {
             const target = item.resume ? `mission:${item.resume.mission}` : item.session_id;
@@ -570,6 +581,17 @@ export function ActionRequired({
               />
             );
           })}
+          {sent.map((item) => (
+            <li key={`sent:${item.id}`} data-action-sent="true" className="flex min-w-0 items-start gap-3 py-2.5 first:pt-0 last:pb-0">
+              <CircleCheck size={13} className="mt-0.5 shrink-0 text-success" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <span className="block min-w-0 truncate text-label font-medium text-foreground">
+                  {item.agent_id ?? item.session_id ?? item.label}
+                </span>
+                <OutcomeLine outcome={outcomes.get(item.id)} />
+              </div>
+            </li>
+          ))}
         </ul>
       )}
     </HomeCard>
