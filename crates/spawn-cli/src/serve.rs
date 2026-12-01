@@ -1,4 +1,4 @@
-//! HTTP API and static files for the observer UI: 33 GET route patterns
+//! HTTP API and static files for the observer UI: 34 GET route patterns
 //! (`GET /api/stream` among them) and nine POST routes. Seven are a
 //! person's writes: an input to a session, a key, a restart or a reassign
 //! of a stalled worker, the resume of a halted mission, a message to the
@@ -172,6 +172,7 @@ mod drain;
 pub(crate) mod feature_map;
 mod gzip;
 mod hardware;
+mod home;
 mod ipc;
 mod labels;
 mod prov;
@@ -1755,6 +1756,7 @@ fn access(
 /// docs/api.md's tables equal to this one. No two patterns fit one path.
 pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/overview"),
+    ("GET", "/api/home"),
     ("GET", "/api/fleet"),
     ("GET", "/api/attention"),
     ("GET", "/api/missions"),
@@ -2889,6 +2891,7 @@ pub(super) fn reader<'a>(path: &'a str, query: &'a str) -> Option<Read<'a>> {
             let rest = path.strip_prefix("/api/objectives/").unwrap_or_default();
             Box::new(move || rsi_objective(rest))
         }
+        "/api/home" => Box::new(home::home),
         "/api/fleet" => Box::new(fleet),
         "/api/attention" => Box::new(attention::attention),
         "/api/missions" => Box::new(move || missions(query)),
@@ -4557,6 +4560,13 @@ fn node_v1_lost_after_ms(store: &spawn_postgres::PostgresStore) -> Result<i64, S
 /// its `state` and the owner's drain as they are.
 fn nodes() -> Result<Value, String> {
     let store = open_store()?;
+    Ok(json!({ "nodes": merged_nodes(&store)? }))
+}
+
+/// Every node `/api/nodes` lists (legacy P1 joins, then enrolled
+/// `spawn-node` v1 nodes), as the web reads them ([`public_nodes`]): the
+/// one list `/api/nodes`, `/api/fleet` and `/api/home` answer with.
+fn merged_nodes(store: &spawn_postgres::PostgresStore) -> Result<Value, String> {
     let p1 = store.nodes().map_err(|error| error.to_string())?;
     let v1 = match store.nodes_v1() {
         Ok(nodes) => nodes,
@@ -4572,16 +4582,15 @@ fn nodes() -> Result<Value, String> {
     let lost_ms = if v1.is_empty() {
         spawn_postgres::DEFAULT_NODE_LOST_MS
     } else {
-        node_v1_lost_after_ms(&store)?
+        node_v1_lost_after_ms(store)?
     };
-    let merged = merge_nodes_with_v1(
+    Ok(merge_nodes_with_v1(
         p1,
         &v1,
         now_ms(),
         crate::nodes::power::low_battery_from_env(),
         lost_ms,
-    );
-    Ok(json!({ "nodes": merged }))
+    ))
 }
 
 /// The store's nodes as the web reads them: without where each is reached
@@ -6225,7 +6234,8 @@ fn rsi_pane(query: &str) -> Result<Value, String> {
 /// `memory` (`/proc/meminfo`, [`crate::memory::report`]) and `storage`
 /// (what uses the disk, [`storage::report`]: its sizes kept for ten minutes).
 /// Its `backups` are the newest database copy and bundle (objective 82,
-/// [`backups`]).
+/// [`backups`]). Its `nodes` are `/api/nodes`' ([`merged_nodes`]): every
+/// enrolled node, so a page that reads the board knows the cluster too.
 fn fleet() -> Result<Value, String> {
     let store = open_store()?;
     let mut health = store.fleet_health().map_err(err)?;
@@ -6250,6 +6260,7 @@ fn fleet() -> Result<Value, String> {
         "generated_at_ms": until,
         "agents": agents,
         "health": health,
+        "nodes": merged_nodes(&store)?,
     }))
 }
 
@@ -11534,7 +11545,7 @@ mod tests {
         );
         let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
         let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-        assert_eq!((gets, posts), (33, 9));
+        assert_eq!((gets, posts), (34, 9));
         assert!(
             doc.contains(&format!(
                 "serves {gets} GET route patterns and {posts} POST routes"
@@ -12034,7 +12045,7 @@ mod tests {
                 "duplicate route in routes.json: {method} {pattern}"
             );
         }
-        assert_eq!(super::ROUTES.len(), 42);
+        assert_eq!(super::ROUTES.len(), 43);
         for &(method, pattern) in super::ROUTES {
             let entry = by_key.get(&(method, pattern)).unwrap_or_else(|| {
                 panic!("missing canonical route in routes.json: {method} {pattern}")
@@ -12339,6 +12350,71 @@ mod tests {
             tmpfs_total_mb: None,
             capacities: None,
         }
+    }
+
+    /// Through the real store: `/api/fleet` carries `/api/nodes`' list (a
+    /// P1 join and a `spawn-node` v1 enrolment alike), and `/api/home`
+    /// counts the cluster from that same list: single host before any node,
+    /// a cluster of the control plane and every enrolled worker after.
+    #[test]
+    fn the_fleet_and_home_carry_the_enrolled_nodes() {
+        in_test_schema(|owner, store| {
+            super::with_reader_url(owner, || {
+                let home = super::home::home().expect("/api/home before any node");
+                assert_eq!(home["cluster"]["topology"], json!({"kind": "single_host"}));
+                assert_eq!(super::fleet().expect("/api/fleet")["nodes"], json!([]));
+            });
+            store
+                .node_record(&json!({"type": "node.joined", "name": "p1-runner",
+                    "ssh": "owner@runner.example", "arch": "x86_64", "os": "linux",
+                    "kernel": "6", "cores": 4, "mem_total": 1, "disk_free": 1,
+                    "cpu_max": null, "mem_max": null, "gpu": null, "exit_country": null}))
+                .expect("a P1 join");
+            store
+                .node_enroll_token("v1-runner", None, &[7; 32], 600_000)
+                .expect("a v1 enrolment");
+            super::with_reader_url(owner, || {
+                let listed = super::nodes().expect("/api/nodes")["nodes"].clone();
+                let names: Vec<&str> = listed
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .filter_map(|node| node["name"].as_str())
+                    .collect();
+                assert!(names.contains(&"p1-runner"), "{listed}");
+                assert_eq!(
+                    super::fleet().expect("/api/fleet")["nodes"],
+                    listed,
+                    "the fleet's nodes are /api/nodes' list"
+                );
+                let home = super::home::home().expect("/api/home with nodes");
+                let topology = &home["cluster"]["topology"];
+                assert_eq!(topology["kind"], "cluster", "{home:#}");
+                assert_eq!(
+                    topology["total_nodes"].as_u64(),
+                    Some(1 + names.len() as u64),
+                    "the control plane and every enrolled worker: {home:#}"
+                );
+                let workers: Vec<&str> = home["cluster"]["nodes"]
+                    .as_array()
+                    .expect("nodes")
+                    .iter()
+                    .filter(|node| node["kind"] == "worker")
+                    .filter_map(|node| node["name"].as_str())
+                    .collect();
+                assert!(workers.contains(&"p1-runner"), "{home:#}");
+                assert_eq!(home["cluster"]["nodes"][0]["kind"], "control_plane");
+                let agents = &home["agents"];
+                assert_eq!(
+                    agents["running"].as_u64().unwrap()
+                        + agents["idle"].as_u64().unwrap()
+                        + agents["waiting_human"].as_u64().unwrap()
+                        + agents["unreachable"].as_u64().unwrap(),
+                    agents["total"].as_u64().unwrap()
+                );
+                assert!(home["supervisor"]["state"]["kind"].is_string(), "{home:#}");
+            });
+        });
     }
 
     #[test]

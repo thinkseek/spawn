@@ -68,6 +68,8 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
     /** Whether the live stream says `ready`: without it no poll stretches
      * (stream.ts), so a journey sees each view's own polling interval. */
     streamReady: true,
+    /** n199 silent for an hour: Home's answer is the degraded one. */
+    n199Lost: false,
   };
   /** Every request, in order: {at, method, path, search, headers, body}. */
   const requests = [];
@@ -210,6 +212,7 @@ export async function startFixtureServer({ dist, scenario = "remote-operator", p
       state.blocker = true;
       state.latencyMs = 0;
       state.streamReady = true;
+      state.n199Lost = false;
       this.clear();
     },
     /** Forget the recorded requests (and the keys already used). */

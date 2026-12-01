@@ -1,31 +1,16 @@
 import { Suspense, useCallback, useMemo } from "react";
 
 import type { PollResult } from "../../api";
-import type { Approvals } from "../../approvals";
-import { freshAt } from "../../validated";
-import type { Attention } from "../../attention";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
-import type { NeedItem, SystemLivenessInput } from "../../home";
-import {
-  agentNames,
-  agentsNow,
-  allNotes,
-  buildSystemStatusModel,
-  countOutageAlerts,
-  latestNotes,
-  missionProgressSummary,
-  nameTask,
-} from "../../home";
+import { agentNames, nameTask } from "../../home";
+import type { Home } from "../../homeModel";
+import { copyFreshness } from "../../homeModel";
 import { tr } from "../../i18n";
-import type { Missions } from "../../missions";
 import type { FleetContext } from "../../ordering";
-import { effectiveSnapshotFreshness, groupAgents, missingAlwaysOn } from "../../ordering";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import { LiveStatus, PageHeader, useLocale, useNow } from "../ui";
 import { HomeView } from "../home/HomeView";
-import { ActionRequired } from "../home/ActionRequired";
-import { SupervisorNotes } from "../home/Home";
 
 const loadAgentDetail = () =>
   import("./AgentDetail").then((mod) => ({ default: mod.AgentDetail }));
@@ -37,87 +22,57 @@ export function prefetchAgentDetail(): void {
 }
 
 interface FleetViewProps {
-  /** Its agents marked by what is escalated (App, attention.ts). */
+  /** `GET /api/home` (App polls it): everything Home shows. */
+  home: PollResult<Home>;
+  /** The fleet board, for the agent drawer alone (App polls it). */
   fleet: PollResult<Fleet>;
-  /** The dispatcher's view, `/api/attention` (App polls it): the supervisor's lines. */
-  attention: PollResult<Attention>;
-  /** Residents and held tasks, from /api/missions (App polls it). */
+  /** Residents and held tasks, from /api/missions: the drawer's names. */
   context: FleetContext;
-  /** The missions themselves, for completion progress rows. */
-  missions: Missions | null;
-  /** App's actionable "Needs you" items: the same list the sidebar badge counts. */
-  actionableNeeds: NeedItem[];
-  /** `/api/approvals` (App polls it): folded into Action Required. */
-  approvals: PollResult<Approvals>;
   onShowMissions: () => void;
   onShowAgents: () => void;
+  onOpenMaster: () => void;
   selectedId: string | null;
   onSelect: (sessionId: string | null) => void;
   onOpenTimeline: (sessionId: string) => void;
 }
 
 /**
- * Overview (`#fleet`): system status, the one "Action Required" card, the
- * supervisor's fresh lines, mission progress and who works now. Engineering
- * detail lives on its own pages (Hardware, Agents, Scorecard).
+ * Overview (`#fleet`): Home's one read model, drawn (`GET /api/home`):
+ * system status and its reasons, the one "Action Required" card, the
+ * supervisor, mission progress and who works now. Engineering detail lives
+ * on its own pages (Hardware, Agents, Scorecard).
  */
 export function FleetView({
+  home,
   fleet,
-  attention,
   context,
-  missions,
-  actionableNeeds,
-  approvals,
   selectedId,
   onSelect,
   onOpenTimeline,
   onShowMissions,
   onShowAgents,
+  onOpenMaster,
 }: FleetViewProps) {
   const { locale } = useLocale();
   const now = useNow(15_000);
-  const data = fleet.data;
-  const selected =
-    data?.agents.find((agent) => agent.session_id === selectedId) ?? null;
-  const updated = data?.health.generated_at_ms ?? null;
-  const agents = data?.agents;
+  const data = home.data;
+  const agents = fleet.data?.agents;
+  const selected = agents?.find((agent) => agent.session_id === selectedId) ?? null;
   const names = useMemo(() => agentNames(agents ?? [], context), [agents, context]);
-  const liveness = useMemo<SystemLivenessInput>(() => {
-    const alwaysOn = groupAgents(agents ?? [], context)[0].agents;
-    return {
-      total: alwaysOn.length + missingAlwaysOn(agents ?? [], context).length,
-      up: alwaysOn.filter((agent) => agent.watched).length,
-    };
-  }, [agents, context]);
-
-  const latestNodeBeatMs = useMemo(() => {
-    if (!data?.nodes.length) return null;
-    let max: number | null = null;
-    for (const node of data.nodes) {
-      if (node.sampled_ms !== null && (max === null || node.sampled_ms > max)) {
-        max = node.sampled_ms;
-      }
-    }
-    return max;
-  }, [data?.nodes]);
-  const rawSnapshotAt = data?.generated_at_ms ?? updated;
-  const snapshotAt = rawSnapshotAt !== null ? freshAt(rawSnapshotAt, fleet.checkedAt) : null;
-  const displayUpdated = updated !== null ? freshAt(updated, fleet.checkedAt) : null;
-  const freshness = effectiveSnapshotFreshness(
-    rawSnapshotAt,
-    snapshotAt,
-    now,
-    fleet.checkedAt,
-    fleet.error,
-    latestNodeBeatMs,
-    locale,
-  );
+  // How old this page's copy is, by the server's thresholds; a copy shown
+  // from the last visit before its first read counts as fresh.
+  const freshness =
+    data === null
+      ? null
+      : home.checkedAt == null && home.error === null
+        ? { level: "fresh" as const, ageMs: 0 }
+        : copyFreshness(data.freshness, home.checkedAt ?? null, now);
   const freshnessLabel = data
-    ? freshness.level === "fresh"
-      ? displayUpdated
-        ? tr(locale, `更新于 ${relativeTime(displayUpdated, locale)}`, `Updated ${relativeTime(displayUpdated, locale)}`)
-        : tr(locale, "实时", "Live")
-      : `${freshness.label} · ${displayUpdated ? relativeTime(displayUpdated, locale) : tr(locale, "实时", "live")}`
+    ? freshness?.level === "fresh"
+      ? tr(locale, `更新于 ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`, `Updated ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`)
+      : freshness?.level === "aging"
+        ? tr(locale, `快照偏旧 · ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`, `Stale snapshot · ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`)
+        : tr(locale, `快照冻结 · ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`, `Frozen snapshot · ${relativeTime(home.checkedAt ?? data.generated_at_ms, locale)}`)
     : tr(locale, "连接中", "Connecting");
 
   const openAgent = useCallback(
@@ -126,30 +81,6 @@ export function FleetView({
       onSelect(session);
     },
     [onSelect],
-  );
-  const agentsNowModel = useMemo(
-    () => agentsNow(agents ?? null, context, locale),
-    [agents, context, locale],
-  );
-  const missionProgress = useMemo(
-    () => missionProgressSummary(missions, now),
-    [missions, now],
-  );
-  const notes = useMemo(() => latestNotes(attention.data, now), [attention.data, now]);
-  const noteRows = useMemo(() => allNotes(attention.data), [attention.data]);
-  const systemStatus = useMemo(
-    () =>
-      buildSystemStatusModel({
-        health: data?.health ?? null,
-        liveness,
-        agents: agents ?? null,
-        nodes: data?.nodes ?? [],
-        missionProgress,
-        actionCount: actionableNeeds.filter((item) => item.tone === "act").length,
-        criticalOutageCount: countOutageAlerts(actionableNeeds),
-        freshnessLevel: freshness.level,
-      }),
-    [data?.health, data?.nodes, liveness, agents, missionProgress, actionableNeeds, freshness.level],
   );
 
   return (
@@ -162,57 +93,38 @@ export function FleetView({
           </h1>
         }
       >
-        <LiveStatus
-          error={fleet.error}
-          freshness={freshness.level}
-          label={freshnessLabel}
-        />
+        <LiveStatus error={home.error} freshness={freshness?.level ?? "fresh"} label={freshnessLabel} />
       </PageHeader>
 
       {!data ? (
         <div className="grid flex-1 place-items-center">
           <p className="text-caption text-faint-foreground">
-            {fleet.error
-              ? tr(locale, `无法获取控制面状态：${fleet.error}`, `Could not reach the fleet API: ${fleet.error}`)
+            {home.error
+              ? tr(locale, `无法获取控制面状态：${home.error}`, `Could not read Home: ${home.error}`)
               : tr(locale, "正在加载系统状态与任务进度…", "Loading system status and missions…")}
           </p>
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto flex max-w-[1200px] flex-col gap-3 p-3 sm:p-4">
-            {freshness.level === "frozen" && (
+            {freshness?.level === "frozen" && (
               <div
                 role="status"
                 className="rounded-lg border border-destructive/30 bg-fail-tint px-3 py-2 text-caption text-destructive"
               >
-                {freshness.label}
-                {tr(locale, "：控制面快照未及时更新", ": the control-plane snapshot has stalled")}
-                {freshness.driftMs !== null && freshness.driftMs > 0
-                  ? tr(
-                      locale,
-                      `（节点心跳仍领先 ${Math.floor(freshness.driftMs / 60_000)}m）`,
-                      ` (node heartbeats lead by ${Math.floor(freshness.driftMs / 60_000)}m)`,
-                    )
-                  : freshness.ageMs !== null
-                    ? tr(
-                        locale,
-                        `（已滞后 ${Math.floor(freshness.ageMs / 60_000)}m）`,
-                        ` (${Math.floor(freshness.ageMs / 60_000)}m behind)`,
-                      )
-                    : ""}
-                {tr(locale, "，请先核实节点健康后再派单。", ". Verify node health before dispatching.")}
+                {tr(
+                  locale,
+                  `快照冻结：控制面状态已 ${Math.floor(freshness.ageMs / 60_000)} 分钟未更新，请先核实节点健康后再派单。`,
+                  `Frozen snapshot: the control plane's state is ${Math.floor(freshness.ageMs / 60_000)}m old. Verify node health before dispatching.`,
+                )}
               </div>
             )}
 
             <HomeView
-              systemStatus={systemStatus}
-              missionProgress={missionProgress}
-              actionRequired={
-                <ActionRequired needs={actionableNeeds} approvals={approvals} onOpenAgent={openAgent} />
-              }
-              notes={<SupervisorNotes model={notes} all={noteRows} />}
-              agents={agentsNowModel}
+              home={data}
+              error={home.error}
               onOpenAgent={openAgent}
+              onOpenMaster={onOpenMaster}
               onShowMissions={onShowMissions}
               onShowAgents={onShowAgents}
             />

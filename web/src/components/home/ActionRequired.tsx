@@ -2,28 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CircleAlert, CircleCheck, Flag, Info, SendHorizontal, ShieldQuestion } from "lucide-react";
 
 import { postApprovalAct, postResume } from "../../api";
-import type { PollResult } from "../../api";
-import type { Approval, ApprovalOption, Approvals } from "../../approvals";
-import {
-  actBody,
-  actVerdict,
-  actionCount,
-  attentionText,
-  kindText,
-  mergeActions,
-  probeWritable,
-  resumeVerdict,
-  textActBody,
-} from "../../approvals";
+import type { ApprovalKind } from "../../approvals";
+import { actVerdict, kindText, probeWritable, textActBody } from "../../approvals";
+import type { ChoiceOption, HomeActionItem } from "../../homeModel";
+import { subjectWords } from "../../homeModel";
 import { requestReplyFocus } from "../../replyFocus";
-import { relativeTime } from "../../format";
-import type { NeedItem } from "../../home";
 import { newKey } from "../../input";
 import { HomeCard } from "../aui/HomeCard";
 import { Button } from "../aui/kit";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { CopyCommand, ResumeButton } from "../missions/MissionActions";
-import { FOCUS_RING, cx, sinceText, tr, useLocale } from "../ui";
+import { FOCUS_RING, cx, sinceText, tr, useLocale, useNow } from "../ui";
 
 type Probe = { state: "checking" } | { state: "yes" } | { state: "no"; reason: string };
 
@@ -85,19 +74,19 @@ function useProbes(targets: readonly string[]): Map<string, Probe> {
 type Outcome = { state: "sending" } | { state: "done"; text: string } | { state: "failed"; error: string };
 
 /** How long an answered item shows as one "sent" line (its answers and
- * reply box gone) while the queue still lists it (the server's next reading
- * may not have the pane's change yet); past it, it shows again, marked sent
- * but still showing. */
+ * reply box gone) while the queue still lists it
+ * (the server's next reading may not have the pane's change yet); past
+ * it, it shows again, marked sent but still showing. */
 const HIDE_MS = 12_000;
 
-function NeedDetail({ item }: { item: NeedItem }) {
+function Detail({ detail, full }: { detail: string | null; full: string | null }) {
   const { locale } = useLocale();
   const [open, setOpen] = useState(false);
-  if (!item.detail) return null;
+  if (!detail) return null;
   return (
     <p className={cx("mt-0.5 text-caption text-muted-foreground", !open && "flex min-w-0 items-baseline")}>
-      <span className={cx(!open && "min-w-0 truncate")}>{open && item.full ? item.full : item.detail}</span>
-      {item.full && (
+      <span className={cx(!open && "min-w-0 truncate")}>{open && full ? full : detail}</span>
+      {full && (
         <button
           type="button"
           onClick={() => setOpen((value) => !value)}
@@ -211,52 +200,6 @@ function QuickReply({
   );
 }
 
-function NeedRow({
-  item,
-  onOpenAgent,
-  reply,
-}: {
-  item: NeedItem;
-  onOpenAgent: (session: string) => void;
-  /** A need that asks the owner to act on a session: answered in place. */
-  reply: { probe: Probe; busy: boolean; outcome: Outcome | undefined; onSend: (text: string) => Promise<boolean> } | null;
-}) {
-  const { locale } = useLocale();
-  return (
-    <li className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 py-2.5 first:pt-0 last:pb-0">
-      {item.tone === "act" ? (
-        <Flag size={13} className="mt-0.5 shrink-0 text-destructive" aria-label={tr(locale, "待处理", "To act on")} />
-      ) : (
-        <Info size={13} className="mt-0.5 shrink-0 text-faint-foreground" aria-label={tr(locale, "仅知悉", "To know")} />
-      )}
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span className="min-w-0 truncate text-label font-medium text-foreground">{item.title}</span>
-          {item.since_ms !== null && (
-            <span className="tnum shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
-          )}
-        </div>
-        <NeedDetail item={item} />
-      </div>
-      <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-2 self-center">
-        {/* A one-click web action replaces its CLI twin. */}
-        {item.resume ? (
-          <ResumeButton key={`${item.resume.mission}:${item.resume.halt}`} resume={item.resume} />
-        ) : (
-          item.command && <CopyCommand command={item.command} />
-        )}
-        {item.session && <OpenAgent session={item.session} onOpenAgent={onOpenAgent} reply={reply !== null} />}
-      </div>
-      {reply && (
-        <div className="w-full min-w-0 pl-[25px]">
-          <QuickReply to={item.title} probe={reply.probe} busy={reply.busy} onSend={reply.onSend} />
-          <OutcomeLine outcome={reply.outcome} />
-        </div>
-      )}
-    </li>
-  );
-}
-
 /** What became of an answer or a reply sent from the card. */
 function OutcomeLine({ outcome }: { outcome: Outcome | undefined }) {
   const { locale } = useLocale();
@@ -287,54 +230,72 @@ function OutcomeLine({ outcome }: { outcome: Outcome | undefined }) {
   );
 }
 
+const APPROVAL_KINDS: readonly ApprovalKind[] = ["choice", "permission", "yes_no", "confirm", "attention", "mission_halted"];
+
+/** The target a probe asks about for an item: the session it types to or
+ * answers on, or the mission it resumes; none for nothing to press. */
+function target(item: HomeActionItem): string | null {
+  switch (item.capability.kind) {
+    case "choices":
+    case "inline_text":
+      return item.capability.session_id;
+    case "resume_mission":
+      return `mission:${item.capability.mission}`;
+    case "read_only":
+    case "info_only":
+      return null;
+  }
+}
+
 /**
- * Home's one "Action Required" card: the owner's "Needs you" items and the
- * approvals queue (`GET /api/approvals`: prompts to answer on a live pane,
- * one button per answer), both read by App, folded so each thing shows once
- * (approvals.ts `mergeActions`); the sidebar badge counts the same fold.
- * An answer is `POST /api/approvals/<session_id>/act` with the item's
- * `approval_id` and an idempotency key, sent once more with the same key
- * when the server was not reached. An answered item is one line saying it
- * was sent for at most 12 s. Nothing renders while nothing waits.
+ * Home's one "Action Required" card: the server's folded queue
+ * (`GET /api/home` `action_required`, each thing once, each with the one
+ * way it is acted on: `capability`). Prompts are answered here (`POST
+ * /api/approvals/<session_id>/act` with the item's `approval_id` and an
+ * idempotency key, sent once more with the same key when the server was
+ * not reached), waiting agents replied to, halted missions resumed, and the
+ * rest's command shown to copy. An answered item is one line saying it
+ * was sent for at most 12 s.
+ * The owner's to-know items fold under one line. Nothing renders while
+ * nothing waits. The sidebar's badge is the same `act_count`.
  */
 export function ActionRequired({
-  needs,
-  approvals,
+  items,
+  actCount,
+  error,
   onOpenAgent,
 }: {
-  needs: NeedItem[];
-  approvals: PollResult<Approvals>;
+  items: readonly HomeActionItem[];
+  actCount: number;
+  /** Home's read failed (the list is the last one read, or none). */
+  error: string | null;
   onOpenAgent: (session: string) => void;
 }) {
   const { locale } = useLocale();
-  const { data, error } = approvals;
-  // Each answered item and when its answer was taken.
+  const now = useNow(60_000);
   const [answered, setAnswered] = useState<Map<string, number>>(() => new Map());
   const [clock, setClock] = useState(() => Date.now());
   const [outcomes, setOutcomes] = useState<Map<string, Outcome>>(() => new Map());
-  // One key per item and answer: a click again (after no answer) sends the
-  // same key, so the server presses it once.
+  const [knowOpen, setKnowOpen] = useState(false);
   const keys = useRef(new Map<string, string>());
-  const queue = useMemo(
+  const shown = useMemo(
     () =>
-      (data?.items ?? []).filter((item) => {
-        const at = answered.get(item.id);
+      items.filter((item) => {
+        const at = answered.get(item.key);
         return at === undefined || clock - at >= HIDE_MS;
       }),
-    [data, answered, clock],
+    [items, answered, clock],
   );
   // Answered moments ago: no longer to act on, but the card keeps one line
   // for each, saying it was sent, so a reply never just vanishes.
   const sent = useMemo(
     () =>
-      (data?.items ?? []).filter((item) => {
-        const at = answered.get(item.id);
+      items.filter((item) => {
+        const at = answered.get(item.key);
         return at !== undefined && clock - at < HIDE_MS;
       }),
-    [data, answered, clock],
+    [items, answered, clock],
   );
-  const merged = useMemo(() => mergeActions(needs, queue), [needs, queue]);
-  // Show a hidden item again when its time is up.
   useEffect(() => {
     if (answered.size === 0) return;
     const next = Math.min(...[...answered.values()].map((at) => at + HIDE_MS));
@@ -342,257 +303,213 @@ export function ActionRequired({
     const timer = window.setTimeout(() => setClock(Date.now()), next - Date.now() + 50);
     return () => window.clearTimeout(timer);
   }, [answered, clock]);
-  // Each target a button or a reply acts on: a session (its prompts and
-  // replies) or a halted mission (its resume).
   const targets = useMemo(
-    () => [
-      ...merged.approvals.flatMap((item) =>
-        item.resume ? [`mission:${item.resume.mission}`] : item.session_id ? [item.session_id] : [],
-      ),
-      ...merged.needs.flatMap((need) => (need.tone === "act" && need.session ? [need.session] : [])),
-    ],
-    [merged],
+    () => shown.flatMap((item) => (item.tone === "act" ? [target(item)].filter((t): t is string => t !== null) : [])),
+    [shown],
   );
   const probes = useProbes(targets);
-  // A new reading of the queue is the truth: forget what it no longer lists.
+  // A new reading is the truth: forget what it no longer lists.
   useEffect(() => {
-    if (!data) return;
-    const listed = new Set(data.items.map((item) => item.id));
-    setAnswered((map) => new Map([...map].filter(([id]) => listed.has(id))));
-  }, [data]);
+    const listed = new Set(items.map((item) => item.key));
+    setAnswered((map) => new Map([...map].filter(([key]) => listed.has(key))));
+  }, [items]);
 
-  const total = merged.approvals.length + merged.needs.length;
-  if (!error && total === 0 && sent.length === 0) return null;
+  const acts = shown.filter((item) => item.tone === "act");
+  const knows = shown.filter((item) => item.tone === "know");
+  if (!error && shown.length === 0 && sent.length === 0) return null;
 
-  const setOutcome = (id: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(id, outcome));
+  const setOutcome = (key: string, outcome: Outcome) => setOutcomes((map) => new Map(map).set(key, outcome));
+  const done = (key: string, text: string) => {
+    setOutcome(key, { state: "done", text });
+    const at = Date.now();
+    setAnswered((map) => new Map(map).set(key, at));
+    setClock(at);
+  };
 
-  const answer = async (item: Approval, choice: ApprovalOption) => {
-    if (choice.danger && !window.confirm(`${choice.label}?\n\n${item.summary ?? item.label}`)) return;
-    const slot = `${item.id}\n${choice.id}`;
+  const answer = async (item: HomeActionItem, sessionId: string, approvalId: string, choice: ChoiceOption) => {
+    const words = subjectWords(item, locale, now);
+    if (choice.danger && !window.confirm(`${choice.label}?\n\n${words.detail ?? words.title}`)) return;
+    const slot = `${item.key}\n${choice.id}`;
     const key = keys.current.get(slot) ?? newKey();
     keys.current.set(slot, key);
-    setOutcome(item.id, { state: "sending" });
-    const send = async () => {
-      if (item.resume) {
-        return postResume(item.resume.mission, { halt: item.resume.halt, key });
-      }
-      const body = actBody(item, choice, key);
-      if (!body || item.session_id === null) {
-        return { status: 400, body: { error: tr(locale, "此处无法发送这个回答", "This answer cannot be sent from here") } };
-      }
-      return postApprovalAct(item.session_id, body);
-    };
-    let reply = await send();
+    if (choice.action === "keys" && choice.keys.length === 0) return;
+    const body: Record<string, unknown> = { action: choice.action, approval_id: approvalId, choice_id: choice.id, key };
+    if (choice.action === "keys") body.keys = choice.keys;
+    setOutcome(item.key, { state: "sending" });
+    let reply = await postApprovalAct(sessionId, body);
     if (reply.status === null) {
       await new Promise((resolve) => window.setTimeout(resolve, 1_000));
-      reply = await send();
+      reply = await postApprovalAct(sessionId, body);
     }
-    const verdict = item.resume ? resumeVerdict(reply.status, reply.body) : actVerdict(reply.status, reply.body);
+    const verdict = actVerdict(reply.status, reply.body);
     if (verdict.ok) {
       keys.current.delete(slot);
-      setOutcome(item.id, { state: "done", text: tr(locale, `已发送：${choice.label}`, `Sent: ${choice.label}`) });
-      const at = Date.now();
-      setAnswered((map) => new Map(map).set(item.id, at));
-      setClock(at);
+      done(item.key, tr(locale, `已发送：${choice.label}`, `Sent: ${choice.label}`));
     } else {
-      // A key the server holds for another request is not used again.
       if (!verdict.retry) keys.current.delete(slot);
-      setOutcome(item.id, {
+      setOutcome(item.key, {
         state: "failed",
         error: verdict.stale ? tr(locale, "提示已变化，列表会自动刷新", "The prompt changed; the list will refresh") : verdict.error,
       });
     }
   };
 
-  // A typed reply to a session that waits on its owner (an item `id` of
-  // the card): one key per item and text, so a retried send types once.
-  const reply = async (id: string, session: string, text: string): Promise<boolean> => {
-    const slot = `${id}\ntext\n${text}`;
+  // A typed reply to a session that waits on its owner: one key per item
+  // and text, so a retried send types once.
+  const reply = async (itemKey: string, session: string, text: string): Promise<boolean> => {
+    const slot = `${itemKey}\ntext\n${text}`;
     const key = keys.current.get(slot) ?? newKey();
     keys.current.set(slot, key);
     const body = textActBody(session, text, key);
     if (!body) return false;
-    setOutcome(id, { state: "sending" });
-    const send = () => postApprovalAct(session, body);
-    let answer = await send();
-    if (answer.status === null) {
+    setOutcome(itemKey, { state: "sending" });
+    let result = await postApprovalAct(session, body);
+    if (result.status === null) {
       await new Promise((resolve) => window.setTimeout(resolve, 1_000));
-      answer = await send();
+      result = await postApprovalAct(session, body);
     }
-    const verdict = actVerdict(answer.status, answer.body);
+    const verdict = actVerdict(result.status, result.body);
     if (verdict.ok) {
       keys.current.delete(slot);
-      setOutcome(id, { state: "done", text: tr(locale, "已发送，等待 Agent 读到", "Sent; waiting for the agent to read it") });
-      const at = Date.now();
-      setAnswered((map) => new Map(map).set(id, at));
-      setClock(at);
+      done(itemKey, tr(locale, "已发送，等待 Agent 读到", "Sent; waiting for the agent to read it"));
       return true;
     }
     if (!verdict.retry) keys.current.delete(slot);
-    setOutcome(id, { state: "failed", error: verdict.error });
+    setOutcome(itemKey, { state: "failed", error: verdict.error });
     return false;
   };
 
-  // The same count as the sidebar badge (approvals.ts actionCount).
-  const act = actionCount(merged);
-  const know = total - act;
+  const row = (item: HomeActionItem) => {
+    const words = subjectWords(item, locale, now);
+    const at = target(item);
+    const probe: Probe = at ? (probes.get(at) ?? { state: "checking" }) : { state: "no", reason: "" };
+    const answeredAt = answered.get(item.key);
+    const lingering = answeredAt !== undefined && clock - answeredAt >= HIDE_MS;
+    const outcome: Outcome | undefined = lingering
+      ? { state: "done", text: tr(locale, "已发送，等待 Agent 响应", "Sent, waiting for the agent") }
+      : outcomes.get(item.key);
+    const busy = outcome?.state === "sending";
+    const capability = item.capability;
+    const subject = item.subject;
+    const prompt = subject.kind === "prompt" ? subject : null;
+    const icon =
+      capability.kind === "choices" ? (
+        <ShieldQuestion size={13} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+      ) : item.tone === "act" ? (
+        <Flag size={13} className="mt-0.5 shrink-0 text-destructive" aria-label={tr(locale, "待处理", "To act on")} />
+      ) : (
+        <Info size={13} className="mt-0.5 shrink-0 text-faint-foreground" aria-label={tr(locale, "仅知悉", "To know")} />
+      );
+    return (
+      <li key={item.key} data-action-key={item.key} className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-2 py-2.5 first:pt-0 last:pb-0">
+        {icon}
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+            <span className="min-w-0 truncate text-label font-medium text-foreground">{words.title}</span>
+            {prompt && APPROVAL_KINDS.includes(prompt.approval_kind as ApprovalKind) && (
+              <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px text-micro font-medium text-muted-foreground">
+                {kindText(prompt.approval_kind as ApprovalKind, locale)}
+              </span>
+            )}
+            {item.since_ms !== null && (
+              <span className="tnum ml-auto shrink-0 text-caption text-faint-foreground">{sinceText(item.since_ms, locale)}</span>
+            )}
+          </div>
+          <Detail detail={words.detail} full={words.full} />
+          {prompt?.excerpt && (
+            <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-control bg-inset px-2.5 py-2 font-mono text-micro text-muted-foreground shadow-hairline">
+              {prompt.excerpt}
+            </pre>
+          )}
+          <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
+            {capability.kind === "choices" &&
+              capability.options.map((choice) => (
+                <button
+                  key={choice.id}
+                  type="button"
+                  disabled={probe.state !== "yes" || busy}
+                  onClick={() => void answer(item, capability.session_id, capability.approval_id, choice)}
+                  className={cx(
+                    "inline-flex h-7 items-center rounded-control px-2.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
+                    choice.danger || choice.action === "deny"
+                      ? "bg-fail-tint text-destructive shadow-hairline ring-1 ring-destructive/30 ring-inset hover:bg-surface-hover"
+                      : "bg-surface text-foreground shadow-btn hover:bg-surface-hover",
+                  )}
+                >
+                  {choice.label}
+                </button>
+              ))}
+            {capability.kind === "inline_text" && item.tone === "act" && (
+              <QuickReply to={words.title} probe={probe} busy={busy} onSend={(text) => reply(item.key, capability.session_id, text)} />
+            )}
+            {capability.kind === "resume_mission" && (
+              <ResumeButton key={`${capability.mission}:${capability.halt}`} resume={{ mission: capability.mission, halt: capability.halt }} />
+            )}
+            {capability.kind === "read_only" && <CopyCommand command={capability.command} />}
+            {capability.kind === "inline_text" && capability.command && <CopyCommand command={capability.command} />}
+            {item.session_id && (
+              <OpenAgent session={item.session_id} onOpenAgent={onOpenAgent} reply={capability.kind === "inline_text"} />
+            )}
+          </div>
+          {capability.kind === "choices" && probe.state === "no" && probe.reason && (
+            <p className="mt-1.5 text-caption text-muted-foreground">
+              {tr(locale, `此处只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
+            </p>
+          )}
+          <OutcomeLine outcome={outcome} />
+        </div>
+      </li>
+    );
+  };
+
   const summary = [
-    act > 0 ? tr(locale, `${act} 项待处理`, `${act} to act on`) : null,
-    know > 0 ? tr(locale, `${know} 项仅知悉`, `${know} to know`) : null,
+    actCount > 0 ? tr(locale, `${actCount} 项待处理`, `${actCount} to act on`) : null,
+    knows.length > 0 ? tr(locale, `${knows.length} 项仅知悉`, `${knows.length} to know`) : null,
   ]
     .filter(Boolean)
     .join(" · ");
 
   return (
     <HomeCard
-      icon={<CircleAlert size={14} className={act ? "text-destructive" : undefined} />}
+      icon={<CircleAlert size={14} className={actCount ? "text-destructive" : undefined} />}
       title={tr(locale, "待你处理", "Action Required")}
       meta={<span className="tnum text-caption text-muted-foreground">{summary}</span>}
     >
       {error && (
         <p role="status" className="mb-2 text-caption text-destructive">
-          {data
-            ? tr(locale, `待回答列表未更新：${error}`, `Approvals not updated: ${error}`)
-            : tr(locale, `无法读取待回答列表：${error}`, `Could not read approvals: ${error}`)}
+          {tr(locale, `待处理列表未更新：${error}`, `Not updated: ${error}`)}
         </p>
       )}
-      {(total > 0 || sent.length > 0) && (
+      {(acts.length > 0 || sent.length > 0) && (
         <ul className="divide-y divide-surface-border">
-          {merged.approvals.map((item) => {
-            const target = item.resume ? `mission:${item.resume.mission}` : item.session_id;
-            const probe: Probe = target ? (probes.get(target) ?? { state: "checking" }) : { state: "no", reason: "" };
-            const answeredAt = answered.get(item.id);
-            const lingering = answeredAt !== undefined && clock - answeredAt >= HIDE_MS;
-            const outcome: Outcome | undefined = lingering
-              ? { state: "done", text: tr(locale, "已发送，等待 Agent 响应", "Sent, waiting for the agent") }
-              : outcomes.get(item.id);
-            const busy = outcome?.state === "sending";
-            return (
-              <li key={item.id} className="flex min-w-0 items-start gap-3 py-2.5 first:pt-0 last:pb-0">
-                <ShieldQuestion size={13} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
-                    <span className="min-w-0 truncate text-label font-medium text-foreground">
-                      {item.agent_id ?? item.session_id ?? item.label}
-                    </span>
-                    <span className="shrink-0 rounded-chip bg-inset px-1.5 py-px text-micro font-medium text-muted-foreground">
-                      {kindText(item.kind, locale)}
-                    </span>
-                    {item.detected_at_ms !== null && (
-                      <span className="tnum ml-auto shrink-0 text-caption text-faint-foreground">
-                        {relativeTime(item.detected_at_ms, locale)}
-                      </span>
-                    )}
-                  </div>
-                  {item.kind === "attention" ? (
-                    <p className="mt-0.5 break-words text-caption text-foreground">{attentionText(item, locale)}</p>
-                  ) : (
-                    (item.agent_id ?? item.session_id) &&
-                    item.label && <p className="mt-0.5 break-words text-caption text-muted-foreground">{item.label}</p>
-                  )}
-                  {item.kind !== "attention" && item.summary && item.summary !== item.label && (
-                    <p className="mt-1 break-words text-caption text-foreground">{item.summary}</p>
-                  )}
-                  {item.excerpt && item.kind !== "mission_halted" && (
-                    <pre className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-control bg-inset px-2.5 py-2 font-mono text-micro text-muted-foreground shadow-hairline">
-                      {item.excerpt}
-                    </pre>
-                  )}
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {item.options.map((choice) => (
-                      <button
-                        key={choice.id}
-                        type="button"
-                        disabled={probe.state !== "yes" || busy}
-                        onClick={() => void answer(item, choice)}
-                        className={cx(
-                          "inline-flex h-7 items-center rounded-control px-2.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
-                          choice.danger || choice.action === "deny"
-                            ? "bg-fail-tint text-destructive shadow-hairline ring-1 ring-destructive/30 ring-inset hover:bg-surface-hover"
-                            : "bg-surface text-foreground shadow-btn hover:bg-surface-hover",
-                        )}
-                      >
-                        {choice.label}
-                      </button>
-                    ))}
-                    {item.kind === "attention" && item.session_id && (
-                      <QuickReply
-                        to={item.agent_id ?? item.session_id}
-                        probe={probe}
-                        busy={busy}
-                        onSend={(text) => reply(item.id, item.session_id as string, text)}
-                      />
-                    )}
-                    {item.session_id && (
-                      <OpenAgent session={item.session_id} onOpenAgent={onOpenAgent} reply={item.kind === "attention"} />
-                    )}
-                  </div>
-                  {item.kind !== "attention" && probe.state === "no" && probe.reason && (
-                    <p className="mt-1.5 text-caption text-muted-foreground">
-                      {tr(locale, `此处只读：${probe.reason}`, `Read-only here: ${probe.reason}`)}
-                    </p>
-                  )}
-                  {outcome && (
-                    <p
-                      role="status"
-                      className={cx(
-                        "mt-1.5 flex items-center gap-1.5 text-caption",
-                        outcome.state === "failed" ? "text-destructive" : "text-muted-foreground",
-                      )}
-                    >
-                      {outcome.state === "sending" ? (
-                        <PixelGridLoader tone="accent" size="xs" />
-                      ) : outcome.state === "done" ? (
-                        <CircleCheck size={12} className="text-success" />
-                      ) : (
-                        <CircleAlert size={12} />
-                      )}
-                      {outcome.state === "sending" ? (
-                        <ShimmerLabel>{tr(locale, "发送中…", "Sending…")}</ShimmerLabel>
-                      ) : outcome.state === "done" ? (
-                        outcome.text
-                      ) : (
-                        outcome.error
-                      )}
-                    </p>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-          {merged.needs.map((item) => {
-            const session = item.tone === "act" ? item.session : null;
-            const outcome = outcomes.get(item.key);
-            return (
-              <NeedRow
-                key={item.key}
-                item={item}
-                onOpenAgent={onOpenAgent}
-                reply={
-                  session
-                    ? {
-                        probe: probes.get(session) ?? { state: "checking" },
-                        busy: outcome?.state === "sending",
-                        outcome,
-                        onSend: (text) => reply(item.key, session, text),
-                      }
-                    : null
-                }
-              />
-            );
-          })}
+          {acts.map(row)}
           {sent.map((item) => (
-            <li key={`sent:${item.id}`} data-action-sent="true" className="flex min-w-0 items-start gap-3 py-2.5 first:pt-0 last:pb-0">
+            <li key={`sent:${item.key}`} data-action-sent="true" className="flex min-w-0 items-start gap-3 py-2.5 first:pt-0 last:pb-0">
               <CircleCheck size={13} className="mt-0.5 shrink-0 text-success" aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <span className="block min-w-0 truncate text-label font-medium text-foreground">
-                  {item.agent_id ?? item.session_id ?? item.label}
+                  {subjectWords(item, locale, now).title}
                 </span>
-                <OutcomeLine outcome={outcomes.get(item.id)} />
+                <OutcomeLine outcome={outcomes.get(item.key)} />
               </div>
             </li>
           ))}
         </ul>
+      )}
+      {knows.length > 0 && (
+        <div className={cx(acts.length > 0 && "mt-2 border-t border-surface-border pt-2")}>
+          <button
+            type="button"
+            onClick={() => setKnowOpen((value) => !value)}
+            aria-expanded={knowOpen}
+            className={cx("rounded-chip text-caption text-faint-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+          >
+            {knowOpen
+              ? tr(locale, "收起仅知悉项", "Hide to-know items")
+              : tr(locale, `${knows.length} 项已交给主控，仅知悉`, `${knows.length} handed to the supervisor, to know`)}
+          </button>
+          {knowOpen && <ul className="mt-2 divide-y divide-surface-border">{knows.map(row)}</ul>}
+        </div>
       )}
     </HomeCard>
   );

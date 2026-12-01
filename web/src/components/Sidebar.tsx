@@ -42,7 +42,7 @@ import { FOCUS_RING_INSET, cx, useLocale } from "./ui";
 
 export interface HumanCount {
   count: number | null;
-  /** Why /api/attention could not be read, when it could not. */
+  /** Why /api/home could not be read, when it could not. */
   error: string | null;
 }
 
@@ -201,7 +201,7 @@ function compactHomeLabel(attention: HumanCount, locale: Locale): string {
   if (attention.count !== null && attention.count > 0) {
     return tr(locale, `${base}（${attention.count} 项待处理）`, `${base} (${attention.count} pending)`);
   }
-  if (attention.count === null && attention.error) return `${base} (/api/attention: ${attention.error})`;
+  if (attention.count === null && attention.error) return `${base} (/api/home: ${attention.error})`;
   return base;
 }
 
@@ -439,7 +439,7 @@ function AttentionCount({
     if (!error) return null;
     return (
       <span
-        title={`/api/attention: ${error}`}
+        title={`/api/home: ${error}`}
         className={cx(
           "tnum font-medium text-faint-foreground",
           badgeOnly
@@ -454,6 +454,7 @@ function AttentionCount({
   if (count <= 0) return null;
   return (
     <span
+      data-testid="home-act-count"
       title={tr(
         locale,
         `${count} 项待处理`,

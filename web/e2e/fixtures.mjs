@@ -14,7 +14,16 @@
 // - `local-operator`: the owner's own host: panes are live, and a worker
 //   shows a permission prompt with `Allow once` / `Deny`.
 //
+// `GET /api/home` and `/api/fleet`'s `nodes` are not written by hand: they
+// are what crates/spawn-cli/src/serve/home.rs's `build()` and serve.rs's
+// `merge_nodes_with_v1()` answered over this file's own reads (agents,
+// attention, missions, alerts, approvals) with n252 and n199 enrolled
+// (`home-answers.json`; `n199Lost` is the same plane with n199 silent for an
+// hour), their times moved to now on every read.
+//
 // Nothing here is a secret: ids, hosts and texts are made up.
+
+import { readFileSync } from "node:fs";
 
 export const SCENARIOS = ["remote-operator", "remote-readonly", "local-operator"];
 
@@ -28,6 +37,33 @@ export const PROMPTED = "session_worker_local";
 
 /** The server's 403 for a viewer token (serve/auth_token.rs). */
 export const READONLY_ERROR = "read-only viewer token cannot mutate state";
+
+/** The server's answers (see the header), read once. */
+const HOME = JSON.parse(readFileSync(new URL("./home-answers.json", import.meta.url), "utf8"));
+
+/** `value` with every time (a `*_ms` field holding an epoch) moved by
+ * `now - HOME.generated_at_ms`; a duration (`stale_after_ms`) stays. */
+function rebased(value, now) {
+  const shift = now - HOME.generated_at_ms;
+  const walk = (node, key) => {
+    if (Array.isArray(node)) return node.map((entry) => walk(entry, null));
+    if (node !== null && typeof node === "object") {
+      return Object.fromEntries(Object.entries(node).map(([name, entry]) => [name, walk(entry, name)]));
+    }
+    return typeof node === "number" && key?.endsWith("_ms") && node > 1e12 ? node + shift : node;
+  };
+  return walk(value, null);
+}
+
+/** Which of the server's answers a scenario reads. */
+function homeVariant(scenario, state) {
+  return scenario !== "local-operator" && state?.n199Lost ? `${scenario}-n199-lost` : scenario;
+}
+
+/** `GET /api/home`, as the server built it over this scenario. */
+function home(now, scenario, state) {
+  return rebased(HOME.answers[homeVariant(scenario, state)], now);
+}
 
 function judgement(now, { state, reason, screen = null, needsHuman = null, attention = false, attentionReason = null }) {
   return {
@@ -154,7 +190,7 @@ function agents(now, scenario) {
   return list;
 }
 
-function fleet(now, scenario) {
+function fleet(now, scenario, state) {
   const list = agents(now, scenario);
   return {
     generated_at_ms: now,
@@ -188,7 +224,7 @@ function fleet(now, scenario) {
       ],
       workspace_backend: "d6",
     },
-    nodes: [],
+    nodes: rebased(HOME.nodes[homeVariant(scenario, state)], now),
   };
 }
 
@@ -786,8 +822,10 @@ export function answer(scenario, url, state) {
       return devices(now);
     case "/api/overview":
       return overview(now, scenario);
+    case "/api/home":
+      return home(now, scenario, state);
     case "/api/fleet":
-      return fleet(now, scenario);
+      return fleet(now, scenario, state);
     case "/api/attention":
       return attention(now, scenario);
     case "/api/alerts":
