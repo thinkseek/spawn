@@ -797,9 +797,9 @@ impl PostgresStore {
                 // them (nodes.rs).
                 result => {
                     return result
+                        .map_err(|error| backend(&error))
                         .and_then(|()| self.node_index())
-                        .and_then(|()| self.remote_execution_index())
-                        .map_err(|error| backend(&error));
+                        .and_then(|()| self.remote_execution_index());
                 }
             }
         }
