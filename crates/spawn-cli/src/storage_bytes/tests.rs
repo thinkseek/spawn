@@ -1,6 +1,6 @@
 use super::{
-    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, RETRY_MS, Sampler, Source, WHY_MAX_CHARS, World,
-    build_cache_roots, live_database, quiet_hold, run_script, script_input, script_sources,
+    BOUND_SECS, Cancel, DAY_MS, Flight, GATHERING, Plan, RETRY_MS, Sampler, Source, WHY_MAX_CHARS,
+    World, build_cache_roots, live_database, quiet_hold, run_script, script_input, script_sources,
     session_backups, source_hold, sources, test_databases,
 };
 use crate::core_lines_sample::Reading;
@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 const MIB: u64 = 1_048_576;
@@ -71,6 +71,10 @@ struct Fake {
     written: Vec<Value>,
     /// Cancelled as the holds are read (the loop stops during the gate).
     cancel_on_holds: Option<Cancel>,
+    /// Cancelled from another thread while the plan is made (the loop stops
+    /// while the disk is read).
+    cancel_on_prepare: Option<Cancel>,
+    prepared: usize,
 }
 
 impl Fake {
@@ -88,6 +92,8 @@ impl Fake {
             stops: Vec::new(),
             written: Vec::new(),
             cancel_on_holds: None,
+            cancel_on_prepare: None,
+            prepared: 0,
         }
     }
 }
@@ -114,7 +120,30 @@ impl World for Fake {
         Ok(self.settings.clone())
     }
 
-    fn start(&mut self, _settings: &StorageBytesSettings) -> Flight {
+    fn prepare(&mut self, _settings: &StorageBytesSettings) -> Plan {
+        self.prepared += 1;
+        if let Some(cancel) = self.cancel_on_prepare.take() {
+            // The cancel must not wait on the plan: it comes from another
+            // thread and is answered while the plan is still being made.
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                cancel.cancel();
+                let _ = done.send(());
+            });
+            assert!(
+                finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "a cancel waited on a plan being made"
+            );
+        }
+        Plan {
+            sources: Vec::new(),
+            session_status: None,
+            test_databases: Vec::new(),
+            script: PathBuf::new(),
+        }
+    }
+
+    fn start(&mut self, _plan: Plan) -> Flight {
         self.started += 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stops.push(Arc::clone(&stop));
@@ -676,6 +705,21 @@ fn a_stop_during_the_gate_starts_no_reading() {
     world.cancel_on_holds = Some(sampler.canceller());
     assert_eq!(sampler.check_with(0, &mut world), Ok(None));
     assert_eq!(world.holds_read, 1, "the gate was read");
+    assert_eq!(world.started, 0, "no reading started after the stop");
+    assert_eq!(sampler.check_with(RETRY_MS, &mut world), Ok(None));
+    assert_eq!(world.started, 0, "nor later");
+}
+
+/// Review round 8 of PR #391: the plan reads the disk outside the cancel's
+/// lock, so a stop while it is made is answered at once (not after the
+/// disk), and the reading it was made for never starts.
+#[test]
+fn a_stop_while_the_plan_is_made_waits_on_no_disk_and_starts_no_reading() {
+    let mut world = Fake::new(None, 10 * DAY_MS);
+    let mut sampler = Sampler::default();
+    world.cancel_on_prepare = Some(sampler.canceller());
+    assert_eq!(sampler.check_with(0, &mut world), Ok(None));
+    assert_eq!(world.prepared, 1, "the plan was made");
     assert_eq!(world.started, 0, "no reading started after the stop");
     assert_eq!(sampler.check_with(RETRY_MS, &mut world), Ok(None));
     assert_eq!(world.started, 0, "nor later");
