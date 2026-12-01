@@ -860,24 +860,29 @@ mod tests {
             model: "model-x".to_string(),
             usage,
         };
-        let messages = |last: [u64; 4]| {
+        let messages = || {
             let mut all: std::collections::BTreeMap<String, Folded> = (0..BATCH)
                 .map(|n| (format!("m{n:04}"), folded([10, 1, 0, 0])))
                 .collect();
             // Sorted last by its id: alone in the second batch.
-            all.insert("z-last".to_string(), folded(last));
+            all.insert("z-last".to_string(), folded([10, 1, 0, 0]));
             all
         };
-        // The second batch fails (its message's counts overflow a bigint
-        // in the store): the first batch's messages stay, the mark does not.
+        // The second batch fails: the mark goes with it only, and a negative
+        // offset breaks the marks' check in the store, so that call rolls
+        // back whole (z-last and the mark). The first batch's messages stay.
+        let bad_mark = spawn_postgres::SessionFile {
+            offset_bytes: -1,
+            ..mark.clone()
+        };
         let mut done = super::Pass::default();
         let failed = record(
             &store,
             &prices(),
             "p",
             "s",
-            messages([u64::MAX, 1, 0, 0]),
-            &mark,
+            messages(),
+            &bad_mark,
             &mut done,
         );
         assert!(failed.is_err(), "{failed:?}");
@@ -890,17 +895,10 @@ mod tests {
             Vec::<String>::new(),
             "no mark before the last batch"
         );
-        // Again, every batch whole: two calls, and the mark.
+        // Again with a good mark: two calls, z-last the one new message, and
+        // the mark.
         let mut done = super::Pass::default();
-        let whole = record(
-            &store,
-            &prices(),
-            "p",
-            "s",
-            messages([10, 1, 0, 0]),
-            &mark,
-            &mut done,
-        );
+        let whole = record(&store, &prices(), "p", "s", messages(), &mark, &mut done);
         assert_eq!(whole, Ok(()));
         assert_eq!((done.calls, done.counted), (2, 1), "{done:?}");
         assert_eq!(marks(&store), vec!["p/s.jsonl".to_string()]);

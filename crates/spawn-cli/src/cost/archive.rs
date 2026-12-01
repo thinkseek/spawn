@@ -137,23 +137,8 @@ fn count_with(
             return lines;
         }
     };
-    let mut total = ArchiveCounted::default();
-    let mut unplaced_agents = 0_usize;
-    let mut longest = None;
+    let mut tally = Tally::default();
     let mut skipped: Vec<Skipped> = Vec::new();
-    let mut add =
-        |counted: Result<ArchiveCounted, String>, agent: &str, lines: &mut Vec<String>| {
-            match counted {
-                Ok(counted) => {
-                    total.counted += counted.counted;
-                    total.unplaced += counted.unplaced;
-                    if counted.unplaced > 0 {
-                        unplaced_agents += 1;
-                    }
-                }
-                Err(error) => lines.push(format!("cost: archive of {agent}: {error}")),
-            }
-        };
     for (agent, directory) in agents {
         let marked = state.marks.get(&agent).map_or(&[][..], Vec::as_slice);
         let counted = files(&directory).and_then(|now| match plan(&now, marked, &state, &agent) {
@@ -175,9 +160,11 @@ fn count_with(
                 }
                 Ok(ArchiveCounted::default())
             }
-            Plan::Record => record_agent(store, &agent, &directory, now, prices, &mut longest),
+            Plan::Record => {
+                record_agent(store, &agent, &directory, now, prices, &mut tally.longest)
+            }
         });
-        add(counted, &agent, &mut lines);
+        tally.add(counted, &agent, &mut lines);
     }
     // The skipped agents, asked about again until a round finds none with
     // an execution now (at most RECHECKS rounds, one call each): each that
@@ -203,13 +190,20 @@ fn count_with(
         }
         for one in placed {
             let counted = files(&one.directory).and_then(|now| {
-                record_agent(store, &one.agent, &one.directory, now, prices, &mut longest)
+                record_agent(
+                    store,
+                    &one.agent,
+                    &one.directory,
+                    now,
+                    prices,
+                    &mut tally.longest,
+                )
             });
-            add(counted, &one.agent, &mut lines);
+            tally.add(counted, &one.agent, &mut lines);
         }
     }
     for one in skipped {
-        add(
+        tally.add(
             Ok(ArchiveCounted {
                 counted: 0,
                 unplaced: one.messages,
@@ -218,28 +212,65 @@ fn count_with(
             &mut lines,
         );
     }
-    if total.counted > 0 {
-        lines.push(format!(
-            "cost: counted {} archived model call{}",
-            total.counted,
-            plural(total.counted)
-        ));
-    }
-    if total.unplaced > 0 {
-        lines.push(format!(
-            "cost: skipped {} archived model call{} of {unplaced_agents} agent{} with no recorded execution",
-            total.unplaced,
-            plural(total.unplaced),
-            if unplaced_agents == 1 { "" } else { "s" }
-        ));
-    }
-    if let Some(longest) = longest {
-        lines.push(format!(
-            "cost: archive: the longest call to the store took {} ms",
-            longest.as_millis()
-        ));
-    }
+    tally.say(&mut lines);
     lines
+}
+
+/// What a count has done so far: its totals, the agents with messages it
+/// skipped, and its longest call to the store.
+#[derive(Default)]
+struct Tally {
+    total: ArchiveCounted,
+    unplaced_agents: usize,
+    longest: Option<Duration>,
+}
+
+impl Tally {
+    /// Add one agent's count, or say why it failed.
+    fn add(
+        &mut self,
+        counted: Result<ArchiveCounted, String>,
+        agent: &str,
+        lines: &mut Vec<String>,
+    ) {
+        match counted {
+            Ok(counted) => {
+                self.total.counted += counted.counted;
+                self.total.unplaced += counted.unplaced;
+                if counted.unplaced > 0 {
+                    self.unplaced_agents += 1;
+                }
+            }
+            Err(error) => lines.push(format!("cost: archive of {agent}: {error}")),
+        }
+    }
+
+    /// The count's closing lines.
+    fn say(&self, lines: &mut Vec<String>) {
+        let total = &self.total;
+        let unplaced_agents = self.unplaced_agents;
+        if total.counted > 0 {
+            lines.push(format!(
+                "cost: counted {} archived model call{}",
+                total.counted,
+                plural(total.counted)
+            ));
+        }
+        if total.unplaced > 0 {
+            lines.push(format!(
+                "cost: skipped {} archived model call{} of {unplaced_agents} agent{} with no recorded execution",
+                total.unplaced,
+                plural(total.unplaced),
+                if unplaced_agents == 1 { "" } else { "s" }
+            ));
+        }
+        if let Some(longest) = self.longest {
+            lines.push(format!(
+                "cost: archive: the longest call to the store took {} ms",
+                longest.as_millis()
+            ));
+        }
+    }
 }
 
 /// What the count does with one agent.

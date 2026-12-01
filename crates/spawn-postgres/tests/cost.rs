@@ -1723,6 +1723,7 @@ fn a_fold_with_nothing_changed_takes_no_lock_and_no_id() {
 /// lock, then folds to it; then nothing again. A 19-digit count folds
 /// exactly.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
     let (store, schema) = store("cost_fold_same_lines");
     let (_mission, _task, worker) = one_task(&store);
@@ -1866,6 +1867,7 @@ fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
 /// it without an overflow. A time at a bigint's ends counts; one past them
 /// is no usage: skipped by the pre-check and the fold alike, with no error.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn counts_past_a_bigint_together_and_times_at_its_ends_read_cleanly() {
     let (store, schema) = store("cost_bigint_ends");
     let (_mission, _task, worker) = one_task(&store);
