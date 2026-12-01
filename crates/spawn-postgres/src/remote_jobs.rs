@@ -651,6 +651,10 @@ pub struct NodeV1 {
     /// Available capacity pools map (`beat.capacities`), if reported.
     #[serde(default)]
     pub capacities: Option<Value>,
+    /// The last beat's `state` (`idle`, `draining`, ...; `unknown` when the
+    /// beat names none); `None` when the node has no beat object at all.
+    #[serde(default)]
+    pub beat_state: Option<String>,
     /// Why the node takes no new grant (`beat.unready_reasons`), sorted
     /// and distinct; empty while it is ready. Only snake-case words of at
     /// most 32 bytes are read.
@@ -705,6 +709,8 @@ struct RawNodeV1 {
     #[serde(default)]
     capacities: Option<Value>,
     #[serde(default)]
+    beat_state: Option<String>,
+    #[serde(default)]
     unready_reasons: Vec<String>,
     #[serde(default)]
     root_disk_misuse: bool,
@@ -755,6 +761,7 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             tmpfs_free_mb: raw.tmpfs_free_mb,
             tmpfs_total_mb: raw.tmpfs_total_mb,
             capacities: raw.capacities,
+            beat_state: raw.beat_state,
             unready_reasons: raw.unready_reasons,
             root_disk_misuse: raw.root_disk_misuse,
             scratch_free_mb: raw.scratch_free_mb,
@@ -769,9 +776,12 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// printable ASCII characters, non-negative integer telemetry fields
 /// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
 /// `tmpfs_free_mb`, `tmpfs_total_mb`, `scratch_free_mb`, `scratch_total_mb`),
-/// and `capacities` object; `unready_reasons` is always an array (its
-/// snake-case words, sorted and distinct, empty unless an array) and
-/// `root_disk_misuse` always a boolean (whether the beat holds the object). The gateway refuses a beat with a malformed
+/// and `capacities` object; `beat_state` the beat's `state` (a snake-case
+/// word, `unknown` when the beat holds none) and null only when there is
+/// no beat object at all; `unready_reasons` always an array (its JSON
+/// string elements that are snake-case words, sorted and distinct; empty
+/// unless an array) and `root_disk_misuse` always a boolean (whether the
+/// beat holds the object). The gateway refuses a beat with a malformed
 /// one; the checks here keep a row written another way from reaching the
 /// readers.
 const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
@@ -821,12 +831,20 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
         case when jsonb_typeof(n.beat #> '{scratch_budget_mb,total}') = 'number'
                   and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
              then n.beat #> '{scratch_budget_mb,total}' end,
+        'beat_state',
+        case when jsonb_typeof(n.beat) = 'object'
+             then case when jsonb_typeof(n.beat -> 'state') = 'string'
+                            and n.beat ->> 'state' ~ '^[a-z][a-z0-9_]{0,31}$'
+                       then n.beat -> 'state'
+                       else to_jsonb('unknown'::text) end end,
         'unready_reasons',
         case when jsonb_typeof(n.beat -> 'unready_reasons') = 'array'
              then coalesce(
-                    (select jsonb_agg(distinct e.reason order by e.reason)
-                       from jsonb_array_elements_text(n.beat -> 'unready_reasons') as e(reason)
-                      where e.reason ~ '^[a-z][a-z0-9_]{0,31}$'),
+                    (select jsonb_agg(r.reason order by r.reason)
+                       from (select distinct e.elem #>> '{}' as reason
+                               from jsonb_array_elements(n.beat -> 'unready_reasons') as e(elem)
+                              where jsonb_typeof(e.elem) = 'string'
+                                and (e.elem #>> '{}') ~ '^[a-z][a-z0-9_]{0,31}$') as r),
                     '[]'::jsonb)
              else '[]'::jsonb end,
         'root_disk_misuse',
@@ -1549,18 +1567,21 @@ mod tests {
         );
         // Readiness fields default when a row predates them.
         assert!(parsed.unready_reasons.is_empty());
+        assert_eq!(parsed.beat_state, None);
         assert!(!parsed.root_disk_misuse);
         assert_eq!(
             (parsed.scratch_free_mb, parsed.scratch_total_mb),
             (None, None)
         );
         let mut with_readiness = base_node_json();
+        with_readiness["beat_state"] = json!("draining");
         with_readiness["unready_reasons"] = json!(["disk_low_root", "mem_low"]);
         with_readiness["root_disk_misuse"] = json!(true);
         with_readiness["scratch_free_mb"] = json!(7);
         with_readiness["scratch_total_mb"] = json!(9);
         let parsed: NodeV1 = serde_json::from_value(with_readiness).unwrap();
         assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
+        assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
         assert!(parsed.root_disk_misuse);
         assert_eq!(
             (parsed.scratch_free_mb, parsed.scratch_total_mb),

@@ -294,7 +294,12 @@ impl One<'_> {
             self.submit(
                 &key,
                 CommandAction::Resume {
-                    prompt: Some(self.resume_text(last)),
+                    prompt: Some(resume_prompt(
+                        &self.row.session_id,
+                        &self.execution.id,
+                        last,
+                        || supervise::cluster_capacity(self.store),
+                    )),
                     model: None,
                 },
                 "resuming its native session",
@@ -306,6 +311,8 @@ impl One<'_> {
     /// under a key of its own.
     fn retry(&mut self, last: &Interrupted, key: &str) -> Result<(), String> {
         let execution_id = &self.execution.id;
+        let session = self.row.session_id.as_str();
+        let store = self.store;
         let live = self.live();
         let plan = plan_retry_action(&self.row.commands, self.config, self.now_ms, key, || {
             if live {
@@ -315,7 +322,9 @@ impl One<'_> {
                 }
             } else {
                 CommandAction::Resume {
-                    prompt: Some(resume_text_for(execution_id, last)),
+                    prompt: Some(resume_prompt(session, execution_id, last, || {
+                        supervise::cluster_capacity(store)
+                    })),
                     model: None,
                 }
             }
@@ -385,4 +394,17 @@ impl One<'_> {
             .push(format!("recover: {} {key}: {note}", self.row.session_id));
         Ok(())
     }
+}
+
+/// The prompt of a resume of `session`'s execution `execution_id` after
+/// `last`: the interruption and that the work is where it was left; the
+/// supervisor's also ends with the cluster's capacity (`capacity`, read
+/// only, never part of its charter), as its handoff does.
+pub(super) fn resume_prompt(
+    session: &str,
+    execution_id: &str,
+    last: &Interrupted,
+    capacity: impl FnOnce() -> String,
+) -> String {
+    supervise::resume_with_capacity(session, resume_text_for(execution_id, last), capacity)
 }
