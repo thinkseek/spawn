@@ -34,9 +34,9 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -588,6 +588,47 @@ struct InFlight {
     settings: StorageBytesSettings,
 }
 
+/// Stops a [`Sampler`]'s readings from another thread (the loop's stop):
+/// the reading in flight is stopped (its script killed), and no other
+/// starts. A clone stops the same sampler.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Cancel(Arc<Mutex<Cancelled>>);
+
+#[derive(Debug, Default)]
+struct Cancelled {
+    cancelled: bool,
+    /// The stop flag of the reading last started.
+    flight: Option<Arc<AtomicBool>>,
+}
+
+impl Cancel {
+    /// Stop the reading in flight, and every later one.
+    pub(crate) fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cancelled = true;
+        if let Some(flight) = &state.flight {
+            flight.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether [`Self::cancel`] was called.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
+    }
+
+    /// A reading started with `stop`: stopped at once when cancelled.
+    fn flying(&self, stop: &Arc<AtomicBool>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            stop.store(true, Ordering::SeqCst);
+        }
+        state.flight = Some(Arc::clone(stop));
+    }
+}
+
 /// The loop's daily `host.storage_bytes` readings.
 #[derive(Default)]
 pub(crate) struct Sampler {
@@ -598,9 +639,35 @@ pub(crate) struct Sampler {
     /// A reading stopped or given up whose thread may still run: no other
     /// starts before it ends.
     abandoned: Option<Reading<Map<String, Value>>>,
+    /// The loop's stop ([`Cancel`]).
+    cancel: Cancel,
 }
 
 impl Sampler {
+    /// What stops this sampler's readings from another thread.
+    pub(crate) fn canceller(&self) -> Cancel {
+        self.cancel.clone()
+    }
+
+    /// Stop the reading in flight (its script killed) and wait, at most
+    /// `bound`, for its thread to end: the loop's stop leaves no script
+    /// running. True when none runs.
+    pub(crate) fn settle(&mut self, bound: Duration) -> bool {
+        self.cancel.cancel();
+        if let Some(stopped) = self.reading.take() {
+            stopped.flight.stop.store(true, Ordering::SeqCst);
+            self.abandoned = Some(stopped.flight.reading);
+        }
+        let until = Instant::now() + bound;
+        while self.abandoned.as_ref().is_some_and(Reading::running) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
     /// Looked at again [`RETRY_MS`] after `now_ms`.
     fn retry(&mut self, now_ms: i64) {
         self.next_ms = now_ms.saturating_add(RETRY_MS);
@@ -617,6 +684,14 @@ impl Sampler {
     ) -> Result<Option<String>, String> {
         if self.abandoned.as_ref().is_some_and(|old| !old.running()) {
             self.abandoned = None;
+        }
+        if self.cancel.cancelled() {
+            // The loop stops: no reading starts, and the one in flight ends.
+            if let Some(stopped) = self.reading.take() {
+                stopped.flight.stop.store(true, Ordering::SeqCst);
+                self.abandoned = Some(stopped.flight.reading);
+            }
+            return Ok(None);
         }
         if self.reading.is_some() {
             return self.in_flight(now_ms, world);
@@ -670,6 +745,7 @@ impl Sampler {
             }
         }
         let flight = world.start(&settings);
+        self.cancel.flying(&flight.stop);
         self.reading = Some(InFlight {
             flight,
             started_ms: now_ms,

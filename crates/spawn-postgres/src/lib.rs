@@ -326,7 +326,7 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
-pub use wake::{CommittedWatermark, Listener};
+pub use wake::{CommittedWatermark, Frontier, Listener};
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");

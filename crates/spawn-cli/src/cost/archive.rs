@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use spawn_core::event::EventKind;
+use spawn_core::port::StoreError;
 use spawn_postgres::{ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, PostgresStore};
 
 use super::{Prices, plural};
@@ -97,11 +98,36 @@ pub(crate) fn start(root: Option<&Path>, prices: &Prices) {
 /// counted here, without a call: the store would place none of its
 /// messages, so they are skipped as it would skip them (and, as then, its
 /// files stay unmarked, so a later start counts it again once it has one).
+/// Before the count ends, the agents it skipped are asked about once more,
+/// in one call: one whose first execution started meanwhile is counted
+/// now. An agent with no execution whose files hold no message is marked,
+/// as any agent whose files held none.
 pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> Vec<String> {
+    count_with(store, archive, prices, |names| {
+        store.cost_archive_state(names)
+    })
+}
+
+/// An agent with no execution, skipped: its directory, its files and how
+/// many messages they hold.
+struct Skipped {
+    agent: String,
+    directory: PathBuf,
+    files: Vec<ArchiveFile>,
+    messages: i64,
+}
+
+/// [`count`], with what the store knows of the agents read by `state_of`.
+fn count_with(
+    store: &PostgresStore,
+    archive: &Path,
+    prices: &Prices,
+    mut state_of: impl FnMut(&[String]) -> Result<ArchiveState, StoreError>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let agents = agents(archive);
     let names: Vec<String> = agents.iter().map(|(agent, _)| agent.clone()).collect();
-    let state = match store.cost_archive_state(&names) {
+    let state = match state_of(&names) {
         Ok(state) => state,
         Err(error) => {
             lines.push(format!("cost: archive: reading its marks: {error}"));
@@ -111,25 +137,69 @@ pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> V
     let mut total = ArchiveCounted::default();
     let mut unplaced_agents = 0_usize;
     let mut longest = None;
+    let mut skipped: Vec<Skipped> = Vec::new();
+    let mut add =
+        |counted: Result<ArchiveCounted, String>, agent: &str, lines: &mut Vec<String>| {
+            match counted {
+                Ok(counted) => {
+                    total.counted += counted.counted;
+                    total.unplaced += counted.unplaced;
+                    if counted.unplaced > 0 {
+                        unplaced_agents += 1;
+                    }
+                }
+                Err(error) => lines.push(format!("cost: archive of {agent}: {error}")),
+            }
+        };
     for (agent, directory) in agents {
         let marked = state.marks.get(&agent).map_or(&[][..], Vec::as_slice);
         let counted = files(&directory).and_then(|now| match plan(&now, marked, &state, &agent) {
             Plan::Unchanged => Ok(ArchiveCounted::default()),
-            Plan::NoExecution => Ok(ArchiveCounted {
-                counted: 0,
-                unplaced: unplaced(&directory, &now),
-            }),
+            Plan::NoExecution => {
+                let (messages, read) = unplaced(&directory, &now);
+                if messages == 0 {
+                    // Nothing to count, now or later: marked, so its files
+                    // are not read again until they change.
+                    store
+                        .cost_archive_mark(&agent, &read)
+                        .map_err(|error| format!("marking its files: {error}"))?;
+                } else {
+                    skipped.push(Skipped {
+                        agent: agent.clone(),
+                        directory: directory.clone(),
+                        files: now,
+                        messages,
+                    });
+                }
+                Ok(ArchiveCounted::default())
+            }
             Plan::Record => record_agent(store, &agent, &directory, now, prices, &mut longest),
         });
-        match counted {
-            Ok(counted) => {
-                total.counted += counted.counted;
-                total.unplaced += counted.unplaced;
-                if counted.unplaced > 0 {
-                    unplaced_agents += 1;
-                }
-            }
-            Err(error) => lines.push(format!("cost: archive of {agent}: {error}")),
+        add(counted, &agent, &mut lines);
+    }
+    if !skipped.is_empty() {
+        let names: Vec<String> = skipped.iter().map(|one| one.agent.clone()).collect();
+        let again = state_of(&names).unwrap_or_else(|error| {
+            lines.push(format!("cost: archive: reading its marks again: {error}"));
+            ArchiveState::default()
+        });
+        for one in skipped {
+            let counted = if again.executed.contains(&one.agent) {
+                record_agent(
+                    store,
+                    &one.agent,
+                    &one.directory,
+                    one.files,
+                    prices,
+                    &mut longest,
+                )
+            } else {
+                Ok(ArchiveCounted {
+                    counted: 0,
+                    unplaced: one.messages,
+                })
+            };
+            add(counted, &one.agent, &mut lines);
         }
     }
     if total.counted > 0 {
@@ -180,17 +250,21 @@ fn plan(now: &[ArchiveFile], marked: &[ArchiveFile], state: &ArchiveState, agent
 
 /// The messages of an agent's `files` the store would count (an id and a
 /// model; a line gives a time), for an agent with no execution: what it
-/// would answer as `unplaced`. A file that cannot be read is skipped.
-fn unplaced(directory: &Path, files: &[ArchiveFile]) -> i64 {
+/// would answer as `unplaced`; and the files read (one that cannot be read
+/// is skipped, and not marked).
+fn unplaced(directory: &Path, files: &[ArchiveFile]) -> (i64, Vec<ArchiveFile>) {
     let mut messages = BTreeMap::new();
+    let mut read = Vec::with_capacity(files.len());
     for file in files {
-        let _ = fold_file(&directory.join(&file.file), &mut messages);
+        if fold_file(&directory.join(&file.file), &mut messages).is_ok() {
+            read.push(file.clone());
+        }
     }
     let valid = messages
         .iter()
         .filter(|(id, folded)| !id.is_empty() && !folded.model.is_empty())
         .count();
-    i64::try_from(valid).unwrap_or(i64::MAX)
+    (i64::try_from(valid).unwrap_or(i64::MAX), read)
 }
 
 /// Count one agent with an execution whose files are not as last marked:
@@ -418,7 +492,7 @@ mod tests {
 
     use spawn_postgres::{ArchiveFile, ArchiveState};
 
-    use super::{Folded, Plan, copy_file, count, fold_file, plan, unplaced};
+    use super::{Folded, Plan, copy_file, count, count_with, fold_file, plan, unplaced};
     use crate::cost::Prices;
 
     fn line(id: &str, model: &str, at: &str, usage: [u64; 4]) -> String {
@@ -564,11 +638,16 @@ mod tests {
             marked("n.1.jsonl", 1),
             marked("n.jsonl", 1),
         ];
-        let said = unplaced(&root, &files);
+        let (said, read) = unplaced(&root, &files);
         let none = unplaced(&root, &[]);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(said, 3, "m1 once, m2, m3; zero usage counts nothing");
-        assert_eq!(none, 0);
+        assert_eq!(
+            read,
+            vec![files[1].clone(), files[2].clone()],
+            "a file that cannot be read is not marked"
+        );
+        assert_eq!(none, (0, Vec::new()));
     }
 
     /// Owner SQL in the case's schema.
@@ -787,6 +866,73 @@ mod tests {
             assert_eq!(after[0], first[0], "a held message keeps what it holds");
 
             unchanged_files_are_not_read_again(&store, &mut client, &root, &prices);
+        }));
+        let _ = std::fs::remove_dir_all(&root);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Review M4 and L6 of PR #391: an agent skipped for want of an
+    /// execution whose first execution starts while the count runs, its
+    /// files unchanged, is counted before the count ends; an agent with no
+    /// execution whose files hold no message is marked, and not read again.
+    #[test]
+    fn an_execution_started_during_the_count_is_counted_before_it_ends() {
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("cost_archive_recheck");
+        let store = PostgresStore::connect_in_schema_with_options(
+            &url,
+            &schema,
+            &spawn_postgres::testing::test_connect_options(),
+        )
+        .expect("connect and migrate");
+        let root = scratch("recheck");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut client = owner(&url, &schema);
+            let prices =
+                Prices::parse(r#"{"x":{"input":1,"output":1,"cache_write":1,"cache_read":1}}"#)
+                    .expect("prices");
+            let ten = 1_794_304_800_000_i64;
+            started(&mut client, "agent_w_1", "exec_a", ten);
+            let _worker = archive_of_two(&root);
+            let empty = root.join("agent_empty_3");
+            std::fs::create_dir_all(&empty).expect("dir");
+            write(&empty.join("e.jsonl"), "not json\n");
+
+            let mut reads = 0_usize;
+            let lines = count_with(&store, &root, &prices, |names| {
+                reads += 1;
+                let state = store.cost_archive_state(names);
+                if reads == 1 {
+                    // Its first execution starts after the first read.
+                    started(&mut client, "agent_none_2", "exec_x", ten);
+                } else {
+                    assert_eq!(names, ["agent_none_2".to_string()], "the skipped alone");
+                }
+                state
+            });
+            assert_eq!(reads, 2, "read once more for the skipped agent");
+            assert_eq!(
+                timed(lines).0,
+                vec!["cost: counted 4 archived model calls".to_string()],
+                "nothing left skipped"
+            );
+            let marked: Vec<(String, i64)> = store
+                .cost_archive_files("agent_empty_3")
+                .expect("marks")
+                .into_iter()
+                .map(|mark| (mark.file, mark.length))
+                .collect();
+            assert_eq!(
+                marked,
+                vec![("e.jsonl".to_string(), 9)],
+                "an agent with no message is marked"
+            );
+            // Again: every agent is as marked, nothing is read or said.
+            assert_eq!(timed(count(&store, &root, &prices)), (Vec::new(), false));
         }));
         let _ = std::fs::remove_dir_all(&root);
         if let Err(panic) = result {

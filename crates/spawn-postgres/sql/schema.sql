@@ -3116,11 +3116,12 @@ begin
     -- the lock, which only the writes below need.
     with given as (
         select distinct on (x.message_id) x.agent_id
-          from jsonb_to_recordset(p_messages)
-               as x(agent_id text, message_id text, model text, at_ms bigint)
+          from rows from (jsonb_to_recordset(p_messages)
+                          as (agent_id text, message_id text, model text, at_ms bigint))
+               with ordinality as x(agent_id, message_id, model, at_ms, ord)
          where nullif(x.message_id, '') is not null and nullif(x.agent_id, '') is not null
            and nullif(x.model, '') is not null and x.at_ms is not null
-         order by x.message_id, x.at_ms
+         order by x.message_id, x.at_ms, x.ord
     )
     select count(*),
            count(*) filter (where exists (
@@ -3137,13 +3138,18 @@ begin
     -- message is never taken by both sides at once.
     perform pg_advisory_xact_lock(1399957341);
     with given as (
+        -- A message given twice: its earliest, then its first in the array
+        -- (the same tie-breaker as the count before the lock).
         select distinct on (x.message_id) x.*
-          from jsonb_to_recordset(p_messages)
-               as x(agent_id text, message_id text, model text, at_ms bigint,
-                    input bigint, output bigint, cache_write bigint, cache_read bigint)
+          from rows from (jsonb_to_recordset(p_messages)
+                          as (agent_id text, message_id text, model text, at_ms bigint,
+                              input bigint, output bigint, cache_write bigint,
+                              cache_read bigint))
+               with ordinality as x(agent_id, message_id, model, at_ms, input, output,
+                                    cache_write, cache_read, ord)
          where nullif(x.message_id, '') is not null and nullif(x.agent_id, '') is not null
            and nullif(x.model, '') is not null and x.at_ms is not null
-         order by x.message_id, x.at_ms
+         order by x.message_id, x.at_ms, x.ord
     ), placed as (
         select g.*, e.execution_id, e.session_id, e.started_at_ms
           from given g
