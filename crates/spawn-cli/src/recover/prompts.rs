@@ -45,13 +45,6 @@ pub(super) fn resume_text_for(execution_id: &str, last: &Interrupted) -> String 
 }
 
 impl One<'_> {
-    /// What the agent is told when its engine is resumed or nudged: the
-    /// interruption, by its cause and evidence, and that its work is where
-    /// it left it.
-    pub(super) fn resume_text(&self, last: &Interrupted) -> String {
-        resume_text_for(&self.execution.id, last)
-    }
-
     pub(super) fn input_text(last: &Interrupted) -> String {
         if last.is_cancelled_stop() {
             return CANCELLED_REVIVAL.to_string();

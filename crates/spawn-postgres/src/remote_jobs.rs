@@ -587,6 +587,9 @@ impl TryFrom<RawRemoteJob> for RemoteJob {
 /// A v1 node as the ledger holds it (its key and token digest left out).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "RawNodeV1")]
+// Each flag is its own ledger column or beat fact, set and read apart
+// (no two of them make one state), so they stay plain booleans.
+#[allow(clippy::struct_excessive_bools)]
 pub struct NodeV1 {
     /// Human-readable unique node name.
     pub name: String,
@@ -651,9 +654,34 @@ pub struct NodeV1 {
     /// Available capacity pools map (`beat.capacities`), if reported.
     #[serde(default)]
     pub capacities: Option<Value>,
+    /// Whether the last beat's `spec_sha256` is the ledger's: false while
+    /// the node owes a new spec, when it is granted nothing.
+    #[serde(default)]
+    pub spec_matched: bool,
+    /// The last beat's `state` (`idle`, `draining`, ...; `unknown` when the
+    /// beat names none); `None` when the node has no beat object at all.
+    #[serde(default)]
+    pub beat_state: Option<String>,
+    /// Why the node takes no new grant (`beat.unready_reasons`), sorted
+    /// and distinct; empty while it is ready. Only snake-case words of at
+    /// most 32 bytes are read.
+    #[serde(default)]
+    pub unready_reasons: Vec<String>,
+    /// Whether its last beat carried a root-disk placement advisory
+    /// (`beat.root_disk_misuse`, an object).
+    #[serde(default)]
+    pub root_disk_misuse: bool,
+    /// Free agent scratch budget in MiB (`beat.scratch_budget_mb.free`), if reported.
+    #[serde(default)]
+    pub scratch_free_mb: Option<u64>,
+    /// Total agent scratch budget in MiB (`beat.scratch_budget_mb.total`), if reported.
+    #[serde(default)]
+    pub scratch_total_mb: Option<u64>,
 }
 
 #[derive(Deserialize)]
+// The row as stored: the same independent flags as `NodeV1`.
+#[allow(clippy::struct_excessive_bools)]
 struct RawNodeV1 {
     name: String,
     node_id: Option<String>,
@@ -689,6 +717,18 @@ struct RawNodeV1 {
     tmpfs_total_mb: Option<u64>,
     #[serde(default)]
     capacities: Option<Value>,
+    #[serde(default)]
+    spec_matched: bool,
+    #[serde(default)]
+    beat_state: Option<String>,
+    #[serde(default)]
+    unready_reasons: Vec<String>,
+    #[serde(default)]
+    root_disk_misuse: bool,
+    #[serde(default)]
+    scratch_free_mb: Option<u64>,
+    #[serde(default)]
+    scratch_total_mb: Option<u64>,
 }
 
 impl TryFrom<RawNodeV1> for NodeV1 {
@@ -732,6 +772,12 @@ impl TryFrom<RawNodeV1> for NodeV1 {
             tmpfs_free_mb: raw.tmpfs_free_mb,
             tmpfs_total_mb: raw.tmpfs_total_mb,
             capacities: raw.capacities,
+            spec_matched: raw.spec_matched,
+            beat_state: raw.beat_state,
+            unready_reasons: raw.unready_reasons,
+            root_disk_misuse: raw.root_disk_misuse,
+            scratch_free_mb: raw.scratch_free_mb,
+            scratch_total_mb: raw.scratch_total_mb,
         })
     }
 }
@@ -741,8 +787,17 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// object, `build_sha` 7 to 64 lowercase hex, `node_version` 1 to 64
 /// printable ASCII characters, non-negative integer telemetry fields
 /// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
-/// `tmpfs_free_mb`, `tmpfs_total_mb`),
-/// and `capacities` object. The gateway refuses a beat with a malformed
+/// `tmpfs_free_mb`, `tmpfs_total_mb`, `scratch_free_mb`, `scratch_total_mb`),
+/// and `capacities` object; `spec_matched` whether there is a beat object
+/// and it names the spec the ledger holds (the grant's own `v_need_spec`
+/// test, negated; never true for a node that never beat, whose spec and
+/// beat are both null);
+/// `beat_state` the beat's `state` (a snake-case
+/// word, `unknown` when the beat holds none) and null only when there is
+/// no beat object at all; `unready_reasons` always an array (its JSON
+/// string elements that are snake-case words, sorted and distinct; empty
+/// unless an array) and `root_disk_misuse` always a boolean (whether the
+/// beat holds the object). The gateway refuses a beat with a malformed
 /// one; the checks here keep a row written another way from reaching the
 /// readers.
 const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
@@ -782,7 +837,38 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
              then n.beat #> '{tmpfs_budget_mb,total}' end,
         'capacities',
         case when jsonb_typeof(n.beat -> 'capacities') = 'object'
-             then n.beat -> 'capacities' end)";
+             then n.beat -> 'capacities' end)
+     || jsonb_build_object(
+        'scratch_free_mb',
+        case when jsonb_typeof(n.beat #> '{scratch_budget_mb,free}') = 'number'
+                  and (n.beat #>> '{scratch_budget_mb,free}') ~ '^[0-9]{1,18}$'
+             then n.beat #> '{scratch_budget_mb,free}' end,
+        'scratch_total_mb',
+        case when jsonb_typeof(n.beat #> '{scratch_budget_mb,total}') = 'number'
+                  and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
+             then n.beat #> '{scratch_budget_mb,total}' end,
+        'spec_matched',
+        coalesce(jsonb_typeof(n.beat) = 'object'
+                 and n.spec_sha256 is not distinct from (n.beat ->> 'spec_sha256'),
+                 false),
+        'beat_state',
+        case when jsonb_typeof(n.beat) = 'object'
+             then case when jsonb_typeof(n.beat -> 'state') = 'string'
+                            and n.beat ->> 'state' ~ '^[a-z][a-z0-9_]{0,31}$'
+                       then n.beat -> 'state'
+                       else to_jsonb('unknown'::text) end end,
+        'unready_reasons',
+        case when jsonb_typeof(n.beat -> 'unready_reasons') = 'array'
+             then coalesce(
+                    (select jsonb_agg(r.reason order by r.reason)
+                       from (select distinct e.elem #>> '{}' as reason
+                               from jsonb_array_elements(n.beat -> 'unready_reasons') as e(elem)
+                              where jsonb_typeof(e.elem) = 'string'
+                                and (e.elem #>> '{}') ~ '^[a-z][a-z0-9_]{0,31}$') as r),
+                    '[]'::jsonb)
+             else '[]'::jsonb end,
+        'root_disk_misuse',
+        coalesce(jsonb_typeof(n.beat -> 'root_disk_misuse') = 'object', false))";
 
 /// `POST /node/v1/enroll`'s call: the token's digest, the node's new key,
 /// its boot id and its spec (hashed by the gateway).
@@ -1498,6 +1584,31 @@ mod tests {
         assert_eq!(
             parsed.capacities,
             Some(json!({"gate_sandbox": {"free": 3, "total": 4}}))
+        );
+        // Readiness fields default when a row predates them.
+        assert!(parsed.unready_reasons.is_empty());
+        assert_eq!(parsed.beat_state, None);
+        assert!(!parsed.spec_matched);
+        assert!(!parsed.root_disk_misuse);
+        assert_eq!(
+            (parsed.scratch_free_mb, parsed.scratch_total_mb),
+            (None, None)
+        );
+        let mut with_readiness = base_node_json();
+        with_readiness["beat_state"] = json!("draining");
+        with_readiness["spec_matched"] = json!(true);
+        with_readiness["unready_reasons"] = json!(["disk_low_root", "mem_low"]);
+        with_readiness["root_disk_misuse"] = json!(true);
+        with_readiness["scratch_free_mb"] = json!(7);
+        with_readiness["scratch_total_mb"] = json!(9);
+        let parsed: NodeV1 = serde_json::from_value(with_readiness).unwrap();
+        assert_eq!(parsed.unready_reasons, ["disk_low_root", "mem_low"]);
+        assert_eq!(parsed.beat_state.as_deref(), Some("draining"));
+        assert!(parsed.spec_matched);
+        assert!(parsed.root_disk_misuse);
+        assert_eq!(
+            (parsed.scratch_free_mb, parsed.scratch_total_mb),
+            (Some(7), Some(9))
         );
 
         let mut pending_json = base_node_json();

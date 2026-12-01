@@ -1504,6 +1504,171 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // every beat shape, read through both readers
+fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
+    let (store, schema) = store("rj_beat_readiness");
+    let n1 = enroll(&store, "nrdy1", 81, &json!({}));
+    let b1 = boot(1);
+    let readiness = |row: &spawn_postgres::NodeV1| {
+        (
+            row.unready_reasons.clone(),
+            row.root_disk_misuse,
+            row.scratch_free_mb,
+            row.scratch_total_mb,
+        )
+    };
+
+    // Before any beat, and after a beat without them: ready, no advisory.
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+    assert_eq!(
+        beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
+        true
+    );
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+
+    // Stored beats (written around the gateway) with every shape: only
+    // snake-case reasons, sorted and distinct; the advisory only as an
+    // object; scratch only as non-negative integers.
+    let mut client = admin(&schema);
+    for (reasons, misuse, scratch, want) in [
+        (
+            json!(["mem_low", "disk_low_root", "mem_low"]),
+            json!({"mount": "/", "bytes": 1}),
+            json!({"free": 7, "total": 9}),
+            (
+                vec!["disk_low_root".to_string(), "mem_low".to_string()],
+                true,
+                Some(7),
+                Some(9),
+            ),
+        ),
+        (
+            json!([
+                "Mem Low",
+                5,
+                1.5,
+                null,
+                true,
+                false,
+                {"a": 1},
+                ["mem_low"],
+                "x".repeat(40),
+                "executor_missing"
+            ]),
+            json!(true),
+            json!({"free": -1, "total": 1.5}),
+            (vec!["executor_missing".to_string()], false, None, None),
+        ),
+        (
+            json!("mem_low"),
+            json!(["/"]),
+            json!("7"),
+            (Vec::new(), false, None, None),
+        ),
+        (
+            json!([]),
+            Value::Null,
+            json!({"free": 0, "total": 0}),
+            (Vec::new(), false, Some(0), Some(0)),
+        ),
+    ] {
+        client
+            .execute(
+                "update spawn_node_state
+                    set beat = beat || jsonb_build_object('unready_reasons', $1::jsonb,
+                                                          'root_disk_misuse', $2::jsonb,
+                                                          'scratch_budget_mb', $3::jsonb)
+                  where name = 'nrdy1'",
+                &[&reasons, &misuse, &scratch],
+            )
+            .expect("write a beat");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(readiness(&row), want, "{reasons} {misuse} {scratch}");
+        let listed = store.nodes_v1().expect("nodes_v1");
+        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+        assert_eq!(readiness(one), want, "{reasons} {misuse} {scratch}");
+    }
+
+    // The beat's state, as the node said it; `unknown` when it said none.
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(row.beat_state.as_deref(), Some("idle"));
+    assert!(row.spec_matched, "the beat names the ledger's spec");
+    // A beat naming another spec (the grant's `v_need_spec`): not matched,
+    // in node_v1 and nodes_v1 alike.
+    let mut other_spec = beat(&[], &[], 2, 1024);
+    other_spec["spec_sha256"] = json!("c".repeat(64));
+    beat_once(&store, &n1, &b1, 2, &other_spec);
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert!(!row.spec_matched);
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+    assert!(!one.spec_matched);
+    let mut draining = beat(&[], &[], 2, 1024);
+    draining["state"] = json!("draining");
+    assert_eq!(beat_once(&store, &n1, &b1, 3, &draining)["ok"], true);
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(row.beat_state.as_deref(), Some("draining"));
+    assert!(row.spec_matched, "the spec is the ledger's again");
+    assert!(row.unready_reasons.is_empty(), "self-draining, no reason");
+    for bad in [json!(7), json!("Draining Now"), Value::Null] {
+        client
+            .execute(
+                "update spawn_node_state set beat = beat || jsonb_build_object('state', $1::jsonb)
+                  where name = 'nrdy1'",
+                &[&bad],
+            )
+            .expect("write a beat state");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(row.beat_state.as_deref(), Some("unknown"), "{bad}");
+    }
+
+    // No beat object at all (null, or not an object): no beat state, ready,
+    // no advisory.
+    for (sql, what) in [
+        (
+            "update spawn_node_state set beat = null where name = 'nrdy1'",
+            "null",
+        ),
+        (
+            "update spawn_node_state set beat = '[1]'::jsonb where name = 'nrdy1'",
+            "array",
+        ),
+    ] {
+        client.execute(sql, &[]).expect("clear the beat");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(row.beat_state, None, "{what}");
+        assert!(!row.spec_matched, "no beat names no spec: {what}");
+        assert_eq!(readiness(&row), (Vec::new(), false, None, None), "{what}");
+        let listed = store.nodes_v1().expect("nodes_v1");
+        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+        assert_eq!(one.beat_state, None, "{what}");
+    }
+}
+
+/// A node with only an enrollment token (`pending`: no spec and no beat,
+/// both null) has not matched any spec, through either reader.
+#[test]
+fn a_pending_node_never_beat_has_no_matched_spec() {
+    let (store, _schema) = store("rj_pending_spec");
+    store
+        .node_enroll_token("npend1", None, &[91; 32], 600_000)
+        .expect("a token");
+    let row = store.node_v1("npend1").expect("node_v1").expect("row");
+    assert_eq!(row.status, NodeStatus::Pending);
+    assert_eq!(
+        (row.spec_sha256.as_deref(), row.beat_state.as_deref()),
+        (None, None)
+    );
+    assert!(!row.spec_matched, "node_v1");
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "npend1").expect("npend1");
+    assert!(!one.spec_matched, "nodes_v1");
+    assert_eq!(one.beat_state, None);
+}
+
+#[test]
 fn spawn_reader_reads_nodes_v1_with_build_sha_and_node_version_without_secrets() {
     let (store, schema) = store("rj_reader_nodes_v1");
     let n1 = enroll(&store, "n252", 61, &json!({}));

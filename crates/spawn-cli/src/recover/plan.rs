@@ -7,7 +7,6 @@ use spawn_core::event::ENGINE;
 use super::Path;
 use super::config::Config;
 use super::one::One;
-use super::prompts::resume_text_for;
 use super::records::{Interrupted, RecoverySchedule, Sent, SentOutcome};
 use super::schedule::{auth_retry_due, bounded, key, resume_due};
 
@@ -166,12 +165,16 @@ pub(super) fn plan_handoff(
     }))
 }
 
-/// Plan one periodic retry of an expired login while the credentials file holds.
+/// Plan one periodic retry of an expired login while the credentials file
+/// holds. `resume_prompt` words a resume (the supervisor's ends with the
+/// cluster's capacity, `revive::resume_prompt`), `handoff_prompt` a
+/// handoff; each is called only for its own way back.
 pub(super) fn plan_auth_retry(
     env: &RevivalEnv<'_>,
     last: &Interrupted,
     native_bound: bool,
     failed_resumes: u32,
+    resume_prompt: impl FnOnce() -> String,
     handoff_prompt: impl FnOnce() -> (String, Option<String>),
 ) -> RevivalPlan {
     let prefix = key(env.execution_id, last.attempt);
@@ -204,7 +207,7 @@ pub(super) fn plan_auth_retry(
         AuthRetry::Resume => RevivalPlan::Submit(Box::new(PlannedCommand {
             key: retry_key,
             action: CommandAction::Resume {
-                prompt: Some(resume_text_for(env.execution_id, last)),
+                prompt: Some(resume_prompt()),
                 model: None,
             },
             note: "resuming its native session to retry the expired login",

@@ -37,13 +37,22 @@
 //! is not the charter this build writes, the dispatcher types the new one
 //! in at the supervisor's next idle prompt, once
 //! ([`crate::dispatch`]'s `charter`).
+//!
+//! A new native session's handoff and a resume prompt also carry the
+//! cluster's compute capacity as the nodes' last beats state it
+//! ([`cluster_capacity`]): read only, bounded to [`CAPACITY_MAX_BYTES`],
+//! never part of the charter (its hash names the build's text, not the
+//! fleet's weather).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use spawn_core::command::{CommandAction, Submission};
 use spawn_core::event::ENGINE;
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::mission::TaskState;
 use spawn_core::port::CommandQueue;
-use spawn_postgres::{LivenessFacts, PostgresStore};
+use spawn_postgres::{DEFAULT_NODE_LOST_MS, LivenessFacts, NodeStatus, NodeV1, PostgresStore};
 
 use crate::config::spawn_program;
 use crate::deliver::{REPORT, Work, resident_role, task_prompt_with};
@@ -277,7 +286,380 @@ ephemeral workers should not exist.
 /// records), never unbounded dumps. The recovery's handoff gives the
 /// supervisor this and its charter ([`crate::recover`]).
 pub(crate) fn handoff(store: &PostgresStore) -> String {
-    handoff_text(crate::coord_view::CoordinatorView::read(store))
+    let mut text = handoff_text(crate::coord_view::CoordinatorView::read(store));
+    text.push_str(&cluster_capacity(store));
+    text
+}
+
+/// A resume prompt of `session`: the supervisor's ends with the cluster's
+/// capacity (`capacity`, called only then); any other session's is
+/// `prompt` as it is. The recovery's resumes (`crate::recover`, first
+/// attempt and retry) word it so; the liveness rule's resume, the
+/// supervisor's only, adds [`cluster_capacity`] itself.
+pub(crate) fn resume_with_capacity(
+    session: &str,
+    mut prompt: String,
+    capacity: impl FnOnce() -> String,
+) -> String {
+    if session == SUPERVISOR_SESSION {
+        prompt.push_str(&capacity());
+    }
+    prompt
+}
+
+/// Most bytes the cluster capacity section adds to a supervisor prompt,
+/// whatever the number of nodes.
+pub(crate) const CAPACITY_MAX_BYTES: usize = 1024;
+
+/// Most entries of one list in the section (pools, reasons, build shas);
+/// the rest are counted.
+const CAPACITY_MAX_ITEMS: usize = 6;
+
+/// Fewest hex digits a build sha the section counts has.
+const MIN_SHA: usize = 7;
+
+/// The cluster's compute capacity for a supervisor prompt, from the v1
+/// nodes' ledger: read only (two `select`s, no change to any node), the
+/// same text for the same rows and clock, at most [`CAPACITY_MAX_BYTES`],
+/// with no key, token, address or error text in it. A ledger that cannot
+/// be read is one line, never a failed turn.
+pub(crate) fn cluster_capacity(store: &PostgresStore) -> String {
+    let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
+    let lost_after_ms = store
+        .node_failover_policy()
+        .map_or(DEFAULT_NODE_LOST_MS, |policy| policy.lost_ms);
+    capacity_text(store.nodes_v1().ok().as_deref(), now, lost_after_ms)
+}
+
+/// Where one node stands for the supervisor: exactly one of four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeHealth {
+    /// Enrolled, beating within the lost threshold, taking grants.
+    Active,
+    /// Beating, but taking no grant: drained, degraded, unready, owing a
+    /// new spec, or the node's own beat says `draining`.
+    Draining,
+    /// Enrolled, but its last beat is older than the lost threshold, or
+    /// there is no beat to read (never beat, or no beat object).
+    Stale,
+    /// Not enrolled (`pending`) or `revoked`.
+    Offline,
+}
+
+impl NodeHealth {
+    fn of(node: &NodeV1, now_ms: i64, lost_after_ms: i64) -> Self {
+        if node.status != NodeStatus::Active {
+            Self::Offline
+        } else if node.beat_state.is_none()
+            || node
+                .last_beat_ms
+                .is_none_or(|beat| now_ms.saturating_sub(beat) > lost_after_ms)
+        {
+            Self::Stale
+        } else if node.drained
+            || node.degraded
+            || !unready(node).is_empty()
+            || self_draining(node)
+            || !node.spec_matched
+        {
+            Self::Draining
+        } else {
+            Self::Active
+        }
+    }
+}
+
+/// The readiness reasons a node may give (spawn-node's closed
+/// `proto.UnreadyReason`); any other reads as [`OTHER_REASON`].
+const UNREADY_REASONS: [&str; 4] = [
+    "disk_low_root",
+    "disk_low_workdir",
+    "executor_missing",
+    "mem_low",
+];
+
+/// What the section says for a reason it does not know: never the
+/// node's own text.
+const OTHER_REASON: &str = "other";
+
+/// The pool every `agent_*` pool no registered driver names is summed
+/// into: never the node's own key.
+const AGENT_OTHER: &str = "agent_other";
+
+/// A node's unready reasons as the section names them, sorted and
+/// distinct: known codes, the rest as [`OTHER_REASON`].
+fn unready(node: &NodeV1) -> BTreeSet<&'static str> {
+    node.unready_reasons
+        .iter()
+        .map(|reason| {
+            UNREADY_REASONS
+                .iter()
+                .copied()
+                .find(|known| reason.as_str() == *known)
+                .unwrap_or(OTHER_REASON)
+        })
+        .collect()
+}
+
+/// Whether the node's own beat says it takes no grant.
+fn self_draining(node: &NodeV1) -> bool {
+    node.beat_state.as_deref() == Some("draining")
+}
+
+/// The name the section sums pool `key` under: `gate_sandbox`, an agent
+/// pool a registered driver (or the `ccr` route) names, [`AGENT_OTHER`]
+/// for any other `agent_*`, and nothing for the rest.
+fn pool_name(key: &str) -> Option<String> {
+    if key == "gate_sandbox" {
+        return Some(key.to_string());
+    }
+    let engine = key.strip_prefix("agent_")?;
+    if engine == "ccr" {
+        return Some("agent_ccr".to_string());
+    }
+    // The registry's id, never the node's text.
+    Some(spawn_core::driver::driver(engine).map_or_else(
+        || AGENT_OTHER.to_string(),
+        |driver| format!("agent_{}", driver.id()),
+    ))
+}
+
+/// `items` joined by `, `, at most [`CAPACITY_MAX_ITEMS`] of them, then
+/// how many more.
+fn bounded_list(items: impl IntoIterator<Item = String>) -> String {
+    let items: Vec<String> = items.into_iter().collect();
+    let mut text = items
+        .iter()
+        .take(CAPACITY_MAX_ITEMS)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > CAPACITY_MAX_ITEMS {
+        // Writing to a String never fails.
+        let _ = write!(text, ", +{} more", items.len() - CAPACITY_MAX_ITEMS);
+    }
+    text
+}
+
+/// Free and total, summed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FreeTotal {
+    free: u64,
+    total: u64,
+}
+
+impl FreeTotal {
+    fn add(&mut self, free: u64, total: u64) {
+        self.free = self.free.saturating_add(free);
+        self.total = self.total.saturating_add(total);
+    }
+}
+
+/// The section's text for `nodes` (`None`: the ledger could not be read),
+/// as of `now_ms`: [`cluster_capacity`] without the store.
+fn capacity_text(nodes: Option<&[NodeV1]>, now_ms: i64, lost_after_ms: i64) -> String {
+    let Some(nodes) = nodes else {
+        return "\n\nCLUSTER CAPACITY: unavailable (the node ledger could not be read); \
+`spawn node list` shows it.\n"
+            .to_string();
+    };
+    if nodes.is_empty() {
+        return "\n\nCLUSTER CAPACITY: no remote nodes registered.\n".to_string();
+    }
+    let health: Vec<(NodeHealth, &NodeV1)> = nodes
+        .iter()
+        .map(|node| (NodeHealth::of(node, now_ms, lost_after_ms), node))
+        .collect();
+    let count = |want: NodeHealth| health.iter().filter(|(h, _)| *h == want).count();
+    let mut lines = vec![format!(
+        "nodes {}: active {}, draining {}, stale {}, offline {}",
+        nodes.len(),
+        count(NodeHealth::Active),
+        count(NodeHealth::Draining),
+        count(NodeHealth::Stale),
+        count(NodeHealth::Offline)
+    )];
+    let active: Vec<&NodeV1> = in_health(&health, &[NodeHealth::Active]);
+    lines.push(free_total_line(&active));
+    // Stale beats are old news: readiness, placement and builds are read
+    // from beating nodes only.
+    let beating = in_health(&health, &[NodeHealth::Active, NodeHealth::Draining]);
+    let degraded = health
+        .iter()
+        .filter(|(h, node)| *h != NodeHealth::Offline && node.degraded)
+        .count();
+    lines.extend(alerts_line(degraded, &beating));
+    lines.extend(not_taking_grants_line(&health));
+    lines.push("(read only; `spawn node list` for detail)".to_string());
+    bounded_section(&lines)
+}
+
+/// The nodes whose health is one of `wanted`, in ledger order.
+fn in_health<'a>(health: &[(NodeHealth, &'a NodeV1)], wanted: &[NodeHealth]) -> Vec<&'a NodeV1> {
+    health
+        .iter()
+        .filter(|(h, _)| wanted.contains(h))
+        .map(|(_, node)| *node)
+        .collect()
+}
+
+/// Free and total summed over the nodes that take grants: `gate_sandbox`,
+/// then the `agent_*` pools by name, then tmpfs and scratch MiB.
+fn free_total_line(active: &[&NodeV1]) -> String {
+    if active.is_empty() {
+        return "free/total: none (no node takes grants)".to_string();
+    }
+    let mut pools: BTreeMap<String, FreeTotal> = BTreeMap::new();
+    let mut tmpfs: Option<FreeTotal> = None;
+    let mut scratch: Option<FreeTotal> = None;
+    for node in active {
+        if let Some(map) = node.capacities.as_ref().and_then(|c| c.as_object()) {
+            for (key, pool) in map {
+                let Some(name) = pool_name(key) else {
+                    continue;
+                };
+                let (Some(free), Some(total)) = (
+                    pool.get("free").and_then(serde_json::Value::as_u64),
+                    pool.get("total").and_then(serde_json::Value::as_u64),
+                ) else {
+                    continue;
+                };
+                pools.entry(name).or_default().add(free, total);
+            }
+        }
+        if let (Some(free), Some(total)) = (node.tmpfs_free_mb, node.tmpfs_total_mb) {
+            tmpfs.get_or_insert_default().add(free, total);
+        }
+        if let (Some(free), Some(total)) = (node.scratch_free_mb, node.scratch_total_mb) {
+            scratch.get_or_insert_default().add(free, total);
+        }
+    }
+    let mut parts: Vec<String> = pools
+        .get("gate_sandbox")
+        .map(|p| format!("gate_sandbox {}/{}", p.free, p.total))
+        .into_iter()
+        .collect();
+    parts.push(bounded_list(
+        pools
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "gate_sandbox" | AGENT_OTHER))
+            .chain(pools.get_key_value(AGENT_OTHER))
+            .map(|(name, p)| format!("{name} {}/{}", p.free, p.total)),
+    ));
+    parts.retain(|part| !part.is_empty());
+    if let Some(p) = tmpfs {
+        parts.push(format!("tmpfs_mb {}/{}", p.free, p.total));
+    }
+    if let Some(p) = scratch {
+        parts.push(format!("scratch_mb {}/{}", p.free, p.total));
+    }
+    if parts.is_empty() {
+        "free/total on active nodes: not reported".to_string()
+    } else {
+        format!("free/total on active nodes: {}", parts.join(", "))
+    }
+}
+
+/// The alerts, each only when it is not zero; none at all, no line.
+fn alerts_line(degraded: usize, beating: &[&NodeV1]) -> Option<String> {
+    let mut alerts = Vec::new();
+    if degraded > 0 {
+        alerts.push(format!("degraded {degraded}"));
+    }
+    let unready_nodes = beating.iter().filter(|n| !unready(n).is_empty()).count();
+    if unready_nodes > 0 {
+        let mut reasons: BTreeSet<&'static str> = BTreeSet::new();
+        for node in beating {
+            reasons.extend(unready(node));
+        }
+        alerts.push(format!(
+            "unready {unready_nodes} ({})",
+            bounded_list(reasons.into_iter().map(str::to_string))
+        ));
+    }
+    let misuse = beating.iter().filter(|n| n.root_disk_misuse).count();
+    if misuse > 0 {
+        alerts.push(format!("root_disk_misuse {misuse}"));
+    }
+    // Builds are told apart by their full sha, and only counted: no
+    // node's sha text reaches the prompt.
+    let mut builds: BTreeMap<&str, usize> = BTreeMap::new();
+    for node in beating {
+        if let Some(sha) = node.build_sha.as_deref().filter(|sha| {
+            (MIN_SHA..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            *builds.entry(sha).or_default() += 1;
+        }
+    }
+    if builds.len() > 1 {
+        let mut counts: Vec<usize> = builds.into_values().collect();
+        counts.sort_unstable();
+        counts.reverse();
+        alerts.push(format!(
+            "build_skew {} distinct builds (counts: {})",
+            counts.len(),
+            bounded_list(counts.iter().map(ToString::to_string))
+        ));
+    }
+    (!alerts.is_empty()).then(|| format!("alerts: {}", alerts.join("; ")))
+}
+
+/// How many nodes take no grant, and why, as counts only (never a node's
+/// name); none, no line. A draining node may count under several causes.
+fn not_taking_grants_line(health: &[(NodeHealth, &NodeV1)]) -> Option<String> {
+    let idle = health
+        .iter()
+        .filter(|(h, _)| *h != NodeHealth::Active)
+        .count();
+    if idle == 0 {
+        return None;
+    }
+    let draining = in_health(health, &[NodeHealth::Draining]);
+    let causes = [
+        ("drained", draining.iter().filter(|n| n.drained).count()),
+        ("degraded", draining.iter().filter(|n| n.degraded).count()),
+        (
+            "unready",
+            draining.iter().filter(|n| !unready(n).is_empty()).count(),
+        ),
+        (
+            "self_draining",
+            draining.iter().filter(|n| self_draining(n)).count(),
+        ),
+        (
+            "spec_pending",
+            draining.iter().filter(|n| !n.spec_matched).count(),
+        ),
+    ];
+    let named: Vec<String> = causes
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(cause, count)| format!("{cause} {count}"))
+        .collect();
+    Some(if named.is_empty() {
+        format!("not_taking_grants={idle}")
+    } else {
+        format!("not_taking_grants={idle} (draining: {})", named.join(", "))
+    })
+}
+
+/// The section's heading and `lines`, cut at whole lines to
+/// [`CAPACITY_MAX_BYTES`] with a marker when any is left out.
+fn bounded_section(lines: &[String]) -> String {
+    const HEAD: &str = "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n";
+    const CUT: &str = "[cluster capacity truncated]\n";
+    let mut text = HEAD.to_string();
+    for (index, line) in lines.iter().enumerate() {
+        let last = index + 1 == lines.len();
+        let room = CAPACITY_MAX_BYTES - (if last { 0 } else { CUT.len() });
+        if text.len() + line.len() + 1 > room {
+            text.push_str(CUT);
+            return text;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
 }
 
 /// The handoff's text around `view`, or what to run when it could not be
@@ -393,9 +775,10 @@ pub(crate) fn keep_alive(store: &PostgresStore) -> Result<(Option<String>, Optio
         |facts| {
             format!(
                 "Spawn restarted your engine (the previous execution {} ended: {}). Run `{spawn} \
-fleet` and continue supervising per your charter.",
+fleet` and continue supervising per your charter.{}",
                 facts.execution_id.as_deref().unwrap_or("none"),
-                facts.cause.as_deref().unwrap_or("unknown")
+                facts.cause.as_deref().unwrap_or("unknown"),
+                cluster_capacity(store)
             )
         },
         |with_handoff| {
@@ -473,8 +856,12 @@ task; when it is finished, {finish}.",
 
 #[cfg(test)]
 mod tests {
-    use super::{Charter, Revive, charter, decide, next_due};
-    use spawn_postgres::LivenessFacts;
+    use super::{
+        CAPACITY_MAX_BYTES, Charter, Revive, SUPERVISOR_SESSION, capacity_text, charter,
+        cluster_capacity, decide, next_due, resume_with_capacity,
+    };
+    use serde_json::json;
+    use spawn_postgres::{LivenessFacts, NodeStatus, NodeV1};
 
     /// The hash a start records names the text it gave: the same text, the
     /// same hash, on any host and build; any change to it (the program it
@@ -802,5 +1189,583 @@ work.",
             ..failed(0)
         };
         assert_eq!(next_due(&fresh, 0), None, "it starts at the next pass");
+    }
+
+    const NOW: i64 = 10_000_000;
+    const LOST: i64 = 30_000;
+
+    /// An active, idle node that beat a second ago with `free` of 4 gate
+    /// sandboxes, one `agent_claude` slot of 2, and 1024 of 2048 tmpfs MiB.
+    fn node(name: &str, free: u64) -> NodeV1 {
+        NodeV1 {
+            name: name.to_string(),
+            node_id: Some("a".repeat(64)),
+            cell_id: "c0".to_string(),
+            status: NodeStatus::Active,
+            drained: false,
+            degraded: false,
+            lost_recorded: false,
+            host_fault_strikes: 0,
+            boot_id: Some("0".repeat(32)),
+            beat_seq: 1,
+            last_beat_ms: Some(NOW - 1_000),
+            spec_sha256: Some("b".repeat(64)),
+            spec: None,
+            warm_bases: Vec::new(),
+            power: None,
+            build_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            node_version: Some("0.1.0".to_string()),
+            load1_milli: None,
+            mem_available_mb: None,
+            mem_total_bytes: None,
+            mem_avail_bytes: None,
+            tmpfs_free_mb: Some(1024),
+            tmpfs_total_mb: Some(2048),
+            capacities: Some(json!({
+                "gate_sandbox": {"free": free, "total": 4},
+                "agent_claude": {"free": 1, "total": 2}
+            })),
+            spec_matched: true,
+            beat_state: Some("idle".to_string()),
+            unready_reasons: Vec::new(),
+            root_disk_misuse: false,
+            scratch_free_mb: None,
+            scratch_total_mb: None,
+        }
+    }
+
+    fn text(nodes: &[NodeV1]) -> String {
+        capacity_text(Some(nodes), NOW, LOST)
+    }
+
+    /// No node, or a ledger that cannot be read: one line, never an error.
+    #[test]
+    fn an_empty_or_unreadable_cluster_is_one_line() {
+        let empty = text(&[]);
+        assert_eq!(empty, "\n\nCLUSTER CAPACITY: no remote nodes registered.\n");
+        // Only the absence: where gates run is the gate mode's to say
+        // (`node-required` refuses to judge on the primary).
+        assert!(!empty.contains("primary"), "{empty}");
+        let unavailable = capacity_text(None, NOW, LOST);
+        assert!(
+            unavailable.contains("CLUSTER CAPACITY: unavailable"),
+            "{unavailable}"
+        );
+        assert_eq!(unavailable.trim().lines().count(), 1, "{unavailable}");
+    }
+
+    /// Healthy and busy nodes: counts, and free/total summed over the nodes
+    /// that take grants; no alert line when nothing is wrong.
+    #[test]
+    fn healthy_and_busy_nodes_sum_their_free_capacity() {
+        let nodes = || {
+            let mut busy = node("n199", 0);
+            busy.scratch_free_mb = Some(10);
+            busy.scratch_total_mb = Some(40);
+            vec![node("n252", 3), busy]
+        };
+        let shown = text(&nodes());
+        assert_eq!(
+            shown,
+            "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
+nodes 2: active 2, draining 0, stale 0, offline 0\n\
+free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/4096, \
+scratch_mb 10/40\n\
+(read only; `spawn node list` for detail)\n"
+        );
+        assert_eq!(shown, text(&nodes()), "the same rows, the same bytes");
+    }
+
+    /// A node whose own beat says `draining` (no reason given) and a node
+    /// with no beat to read (a recent timestamp, but no beat object) take
+    /// no grant: neither adds its slots to the active capacity.
+    #[test]
+    fn a_self_draining_or_unreported_node_adds_no_capacity() {
+        let mut self_draining = node("n-self", 4);
+        self_draining.beat_state = Some("draining".to_string());
+        let mut unreported = node("n-null", 4);
+        unreported.beat_state = None;
+        let shown = text(&[node("n252", 1), self_draining, unreported]);
+        let lines: Vec<&str> = shown.trim().lines().collect();
+        assert_eq!(
+            lines[1], "nodes 3: active 1, draining 1, stale 1, offline 0",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[2],
+            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[3], "not_taking_grants=2 (draining: self_draining 1)",
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("alerts:"),
+            "no reason, no unready alert: {shown}"
+        );
+        // Alone, they leave the cluster with nothing to grant.
+        let mut alone = node("n-self", 4);
+        alone.beat_state = Some("draining".to_string());
+        let shown = text(&[alone]);
+        assert!(
+            shown.contains("free/total: none (no node takes grants)"),
+            "{shown}"
+        );
+        let mut alone = node("n-null", 4);
+        alone.beat_state = None;
+        let shown = text(&[alone]);
+        assert!(shown.contains("active 0, draining 0, stale 1"), "{shown}");
+        assert!(
+            shown.contains("free/total: none (no node takes grants)"),
+            "{shown}"
+        );
+    }
+
+    /// Stale, offline, drained, degraded and unready nodes are counted
+    /// apart, give no capacity, and raise bounded alerts; a fleet on two
+    /// builds is a skew.
+    #[test]
+    fn unready_degraded_and_skewed_nodes_raise_alerts() {
+        let mut stale = node("n-stale", 4);
+        stale.last_beat_ms = Some(NOW - LOST - 1);
+        stale.unready_reasons = vec!["mem_low".to_string()];
+        let mut never = node("n-never", 4);
+        never.last_beat_ms = None;
+        let mut pending = node("n-pending", 4);
+        pending.status = NodeStatus::Pending;
+        pending.node_id = None;
+        let mut unready = node("n-unready", 4);
+        unready.unready_reasons = vec![
+            "disk_low_root".to_string(),
+            "mem_low".to_string(),
+            "bad_reason_rm_rf".to_string(),
+        ];
+        unready.root_disk_misuse = true;
+        let mut degraded = node("n-degraded", 4);
+        degraded.degraded = true;
+        degraded.drained = true;
+        let mut other_build = node("n-new", 1);
+        other_build.build_sha = Some("fedcba9876543210".to_string());
+        other_build.root_disk_misuse = true;
+        let shown = text(&[
+            node("n-ok", 2),
+            other_build,
+            stale,
+            never,
+            pending,
+            unready,
+            degraded,
+        ]);
+        let lines: Vec<&str> = shown.trim().lines().collect();
+        assert_eq!(
+            lines[1], "nodes 7: active 2, draining 2, stale 2, offline 1",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[2],
+            "free/total on active nodes: gate_sandbox 3/8, agent_claude 2/4, tmpfs_mb 2048/4096",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[3],
+            "alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 2; \
+build_skew 2 distinct builds (counts: 3, 1)",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[4], "not_taking_grants=5 (draining: drained 1, degraded 1, unready 1)",
+            "{shown}"
+        );
+        assert!(!shown.contains("bad_reason"), "{shown}");
+        // A drained-only fleet takes no grant.
+        let mut drained = node("n252", 4);
+        drained.drained = true;
+        let shown = text(&[drained]);
+        assert!(
+            shown.contains("free/total: none (no node takes grants)"),
+            "{shown}"
+        );
+        assert!(!shown.contains("alerts:"), "{shown}");
+    }
+
+    /// Two builds whose shas share their first 7 digits are still two
+    /// builds; the section counts them and never repeats a sha's text.
+    #[test]
+    fn a_build_skew_is_found_on_full_shas_and_shown_as_counts() {
+        let build = |name: &str, sha: String| {
+            let mut one = node(name, 4);
+            one.build_sha = Some(sha);
+            one
+        };
+        let a = format!("0123456a{}", "0".repeat(32));
+        let b = format!("0123456b{}", "0".repeat(32));
+        let shown = text(&[
+            build("n1", a.clone()),
+            build("n2", b.clone()),
+            build("n3", b.clone()),
+            node("n4", 4),
+        ]);
+        assert!(
+            shown.contains("alerts: build_skew 3 distinct builds (counts: 2, 1, 1)"),
+            "{shown}"
+        );
+        let shown = text(&[build("n1", a.clone()), build("n2", b.clone())]);
+        assert!(
+            shown.contains("alerts: build_skew 2 distinct builds (counts: 1, 1)"),
+            "{shown}"
+        );
+        for sha in [a.as_str(), b.as_str(), "0123456789abcdef"] {
+            for len in [7, 8, 12] {
+                assert!(
+                    !shown.contains(&sha[..len]),
+                    "{} leaked: {shown}",
+                    &sha[..len]
+                );
+            }
+        }
+        // A section's only digits are counts: no run of 7 hex digits at all.
+        let longest_hex_run = shown
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        assert!(longest_hex_run < 7, "{shown}");
+        // One build on every node is no skew.
+        let shown = text(&[build("n1", a.clone()), build("n2", a)]);
+        assert!(!shown.contains("build_skew"), "{shown}");
+    }
+
+    /// A node that beats a spec other than the ledger's is granted
+    /// nothing until it sends the new one: no capacity, counted apart.
+    #[test]
+    fn a_node_owing_a_new_spec_adds_no_capacity() {
+        let mut owing = node("n-spec", 4);
+        owing.spec_matched = false;
+        let shown = text(&[node("n252", 1), owing]);
+        let lines: Vec<&str> = shown.trim().lines().collect();
+        assert_eq!(
+            lines[1], "nodes 2: active 1, draining 1, stale 0, offline 0",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[2],
+            "free/total on active nodes: gate_sandbox 1/4, agent_claude 1/2, tmpfs_mb 1024/2048",
+            "{shown}"
+        );
+        assert_eq!(
+            lines[3], "not_taking_grants=1 (draining: spec_pending 1)",
+            "{shown}"
+        );
+        assert!(!shown.contains("n-spec"), "{shown}");
+    }
+
+    /// Many nodes, many pools, long reasons: the section stays within its
+    /// budget, every list bounded, the same bytes every time.
+    #[test]
+    fn the_section_never_passes_its_byte_budget() {
+        let mut nodes = Vec::new();
+        for index in 0..500_u32 {
+            let mut one = node(&format!("node-with-a-rather-long-name-{index:04}"), 1);
+            let mut pools = serde_json::Map::new();
+            pools.insert(
+                format!("agent_engine_{:010}", index % 40),
+                json!({"free": 1, "total": 2}),
+            );
+            pools.insert("agent_codex".to_string(), json!({"free": 0, "total": 1}));
+            pools.insert("gate_sandbox".to_string(), json!({"free": 1, "total": 4}));
+            one.capacities = Some(serde_json::Value::Object(pools));
+            if index % 7 == 0 {
+                one.unready_reasons = (0..8)
+                    .map(|r| format!("reason_{:024}", (index + r) % 50))
+                    .collect();
+            }
+            one.build_sha = Some(format!("{index:07x}{}", "0".repeat(33)));
+            one.degraded = index % 11 == 0;
+            one.root_disk_misuse = index % 13 == 0;
+            one.beat_state = Some(if index % 17 == 0 { "draining" } else { "idle" }.to_string());
+            one.last_beat_ms = Some(NOW - (if index % 5 == 0 { LOST * 2 } else { 0 }));
+            nodes.push(one);
+        }
+        let shown = text(&nodes);
+        assert!(shown.len() <= CAPACITY_MAX_BYTES, "{} bytes", shown.len());
+        assert!(shown.starts_with("\n\nCLUSTER CAPACITY"), "{shown}");
+        assert!(shown.ends_with('\n'), "{shown}");
+        assert!(shown.is_ascii(), "{shown}");
+        assert!(shown.contains("nodes 500:"), "{shown}");
+        assert_eq!(shown, text(&nodes), "deterministic");
+        // Unknown agent pools fold into one bucket, never named.
+        let pools_line = shown
+            .lines()
+            .find(|line| line.starts_with("free/total"))
+            .expect("pools");
+        assert!(pools_line.contains("gate_sandbox "), "{pools_line}");
+        assert!(pools_line.contains("agent_codex 0/"), "{pools_line}");
+        assert!(pools_line.contains("agent_other "), "{pools_line}");
+        assert!(!shown.contains("agent_engine_"), "{shown}");
+        assert!(!shown.contains("reason_"), "{shown}");
+        assert!(!shown.contains("node-with"), "{shown}");
+    }
+
+    /// Lines past the budget are cut whole, with a marker, never mid-line.
+    #[test]
+    fn a_section_over_budget_is_cut_at_a_whole_line() {
+        let lines: Vec<String> = (0..40)
+            .map(|i| format!("{i:02} {}", "x".repeat(60)))
+            .collect();
+        let shown = super::bounded_section(&lines);
+        assert!(shown.len() <= CAPACITY_MAX_BYTES, "{} bytes", shown.len());
+        assert!(shown.ends_with("[cluster capacity truncated]\n"), "{shown}");
+        for line in shown.lines().skip(3) {
+            assert!(
+                line == "[cluster capacity truncated]" || line.len() == 63,
+                "a whole line: {line:?}"
+            );
+        }
+        let few: Vec<String> = lines.into_iter().take(3).collect();
+        let shown = super::bounded_section(&few);
+        assert!(!shown.contains("truncated"), "{shown}");
+        assert_eq!(shown.lines().count(), 6, "{shown}");
+    }
+
+    /// Nothing a node chose reaches the text: no name (an address, a
+    /// digest-like or key-like one included), no pool key a registered
+    /// driver does not name, no reason outside the closed vocabulary, no
+    /// key, token or digest.
+    #[test]
+    fn the_section_holds_no_node_supplied_text() {
+        let key_like = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
+        let mut by_ip = node("edge-192.0.2.4", 4);
+        by_ip.drained = true;
+        let mut keyed = node(key_like, 4);
+        keyed.beat_state = Some("draining".to_string());
+        let mut odd = node("n252", 4);
+        odd.capacities = Some(json!({
+            "gate_sandbox": {"free": 1, "total": 1},
+            "agent_secret_token_xyz": {"free": 2, "total": 3},
+            "agent_claude": {"free": 1, "total": 1},
+            "agent_ccr": {"free": 1, "total": 1},
+            "agent_agy": {"free": 1, "total": 1},
+            "ssh_tunnel_10_0_0_5": {"free": 9, "total": 9}
+        }));
+        let mut why = node("n-why", 4);
+        why.unready_reasons = vec!["leaked_password_hunter2".to_string()];
+        let shown = text(&[by_ip, keyed, odd, why, node("n199", 4)]);
+        for leak in [
+            "edge-192.0.2.4",
+            "192.0.2.4",
+            key_like,
+            "n252",
+            "n199",
+            "n-why",
+            "secret_token",
+            "ssh_tunnel",
+            "10_0_0_5",
+            "hunter2",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            "0123456789abcdef0123",
+        ] {
+            assert!(!shown.contains(leak), "{leak} leaked: {shown}");
+        }
+        assert!(shown.contains("agent_agy 1/1"), "{shown}");
+        assert!(shown.contains("agent_ccr 1/1"), "{shown}");
+        assert!(shown.contains("agent_other 2/3"), "{shown}");
+        assert!(shown.contains("unready 1 (other)"), "{shown}");
+        assert!(
+            shown.contains("not_taking_grants=3 (draining: drained 1, unready 1, self_draining 1)"),
+            "{shown}"
+        );
+    }
+
+    /// The supervisor's resume carries the section, read only when it is
+    /// the supervisor's; any other session's prompt is left as it is.
+    #[test]
+    fn only_the_supervisors_resume_carries_the_section() {
+        let section = capacity_text(Some(&[node("n252", 1)]), NOW, LOST);
+        let prompt = resume_with_capacity(SUPERVISOR_SESSION, "Continue.".to_string(), || {
+            section.clone()
+        });
+        assert_eq!(prompt, format!("Continue.{section}"));
+        let worker = resume_with_capacity("session_worker_7", "Continue.".to_string(), || {
+            panic!("a worker's resume never reads the ledger")
+        });
+        assert_eq!(worker, "Continue.");
+    }
+
+    /// The section is never part of the charter: the charter's hash names
+    /// the build's text, whatever the fleet's state.
+    #[test]
+    fn the_charter_carries_no_cluster_capacity() {
+        assert!(!charter("spawn", "mission.md").contains("CLUSTER CAPACITY"));
+    }
+
+    /// A node row the PG16 test writes: name, key seed, beat age (ms),
+    /// drained, degraded, and its beat (none: SQL null).
+    type LedgerRow = (&'static str, u8, i64, bool, bool, Option<serde_json::Value>);
+
+    /// PG16: the section reads the ledger as it is, beats included, and
+    /// changes nothing in it.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one ledger, every kind of node, one exact section
+    fn the_section_reads_the_node_ledger_and_changes_nothing() {
+        let schema = spawn_postgres::testing::TestSchema::new("supervise_capacity");
+        let store = schema.store();
+        assert_eq!(
+            cluster_capacity(&store),
+            "\n\nCLUSTER CAPACITY: no remote nodes registered.\n",
+            "an empty ledger"
+        );
+        let mut admin =
+            postgres::Client::connect(schema.url(), postgres::NoTls).expect("an admin connection");
+        admin
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("search path");
+        let insert = "insert into spawn_node_state
+                (node_id, name, cell_id, pubkey, boot_id, enrolled_at_ms, last_beat_ms,
+                 status, drained, degraded, spec, spec_sha256, beat)
+             values ($1, $2, 'c0', $3, $4, spawn_now_ms(), spawn_now_ms() - $5,
+                     'active', $6, $7, '{}'::jsonb, $8, $9)";
+        let beat = |free: i64, extra: serde_json::Value| {
+            let mut beat = json!({
+                "v": 1, "cell_id": "c0", "state": "idle",
+                "capacities": {"gate_sandbox": {"free": free, "total": 4},
+                               "agent_claude": {"free": 1, "total": 2}},
+                "tmpfs_budget_mb": {"free": 512, "total": 1024},
+                "build_sha": "abcdef0123456789",
+                "spec_sha256": "b".repeat(64)
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                beat[key] = value.clone();
+            }
+            Some(beat)
+        };
+        let rows: [LedgerRow; 7] = [
+            ("n252", 1, 1_000, false, false, beat(3, json!({}))),
+            (
+                "n199",
+                2,
+                1_000,
+                false,
+                false,
+                beat(
+                    1,
+                    json!({"build_sha": "1234567abcdef",
+                           "scratch_budget_mb": {"free": 7, "total": 9}}),
+                ),
+            ),
+            (
+                "n-unready",
+                3,
+                1_000,
+                false,
+                false,
+                beat(
+                    4,
+                    json!({"state": "draining",
+                           "unready_reasons": ["mem_low", "disk_low_root", "mem_low", 5,
+                                               true, false, null, "X Y", "edge_10_0_0_5"],
+                           "root_disk_misuse": {"mount": "/"}}),
+                ),
+            ),
+            (
+                "n-self",
+                5,
+                1_000,
+                false,
+                false,
+                beat(4, json!({"state": "draining"})),
+            ),
+            ("n-null", 6, 1_000, false, false, None),
+            (
+                "n-spec",
+                7,
+                1_000,
+                false,
+                false,
+                beat(4, json!({"spec_sha256": "c".repeat(64)})),
+            ),
+            ("n-stale", 4, 600_000, false, true, beat(4, json!({}))),
+        ];
+        for (name, seed, ago, drained, degraded, beat) in &rows {
+            admin
+                .execute(
+                    insert,
+                    &[
+                        &format!("{seed:064x}"),
+                        name,
+                        &vec![*seed; 32],
+                        &"c".repeat(32),
+                        ago,
+                        drained,
+                        degraded,
+                        &"b".repeat(64),
+                        beat,
+                    ],
+                )
+                .expect("insert a node");
+        }
+        let snapshot = |admin: &mut postgres::Client| -> String {
+            admin
+                .query_one(
+                    "select coalesce(string_agg(to_jsonb(n)::text, '|' order by name), '')
+                       from spawn_node_state n",
+                    &[],
+                )
+                .expect("snapshot")
+                .get(0)
+        };
+        let before = snapshot(&mut admin);
+        let shown = cluster_capacity(&store);
+        assert_eq!(snapshot(&mut admin), before, "read only");
+        let nodes = store.nodes_v1().expect("nodes_v1");
+        let unready = nodes.iter().find(|n| n.name == "n-unready").expect("row");
+        assert_eq!(
+            unready.unready_reasons,
+            ["disk_low_root", "edge_10_0_0_5", "mem_low"],
+            "strings only, never a boolean read as text"
+        );
+        assert!(unready.root_disk_misuse);
+        let null = nodes.iter().find(|n| n.name == "n-null").expect("row");
+        assert_eq!(null.beat_state, None);
+        assert!(null.last_beat_ms.is_some(), "a recent timestamp");
+        let spec = |name: &str| {
+            nodes
+                .iter()
+                .find(|n| n.name == name)
+                .expect("row")
+                .spec_matched
+        };
+        assert!(spec("n252"), "the beat names the ledger's spec");
+        assert!(!spec("n-spec"), "the beat names another spec");
+        assert!(!spec("n-null"), "no beat names no spec");
+        assert_eq!(
+            shown,
+            "\n\nCLUSTER CAPACITY (from the nodes' last beats):\n\
+nodes 7: active 2, draining 3, stale 2, offline 0\n\
+free/total on active nodes: gate_sandbox 4/8, agent_claude 2/4, tmpfs_mb 1024/2048, \
+scratch_mb 7/9\n\
+alerts: degraded 1; unready 1 (disk_low_root, mem_low, other); root_disk_misuse 1; \
+build_skew 2 distinct builds (counts: 4, 1)\n\
+not_taking_grants=5 (draining: unready 1, self_draining 2, spec_pending 1)\n\
+(read only; `spawn node list` for detail)\n"
+        );
+        assert!(shown.len() <= CAPACITY_MAX_BYTES);
+        for name in [
+            "n252",
+            "n199",
+            "n-unready",
+            "n-self",
+            "n-null",
+            "n-spec",
+            "n-stale",
+            "edge_10",
+            "abcdef0",
+            "1234567",
+            "bbbbbbb",
+            "ccccccc",
+        ] {
+            assert!(!shown.contains(name), "{name}: {shown}");
+        }
     }
 }
