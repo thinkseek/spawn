@@ -593,9 +593,10 @@ fn alive(pid: i32) -> bool {
     )
 }
 
-/// Review round 5 of #391: a script that ends at once but leaves a process
-/// holding its output open is answered within its stop and its limit, not
-/// when that process lets the pipe go.
+/// Review rounds 5 and 6 of #391: a script that ends at once but leaves a
+/// process holding its output open is answered within its stop and its
+/// limit, not when that process lets the pipe go; the answer says it was
+/// the output, after the script ended, that the stop or the limit cut.
 #[test]
 fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
     let dir = Scratch(scratch("fake-extents-leftover"));
@@ -622,13 +623,14 @@ fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
     };
-    // Its limit: answered at it.
+    // Its limit: the script ends well before it, its output does not; the
+    // wait for that output ends at the limit.
     let go = AtomicBool::new(false);
     let begun = std::time::Instant::now();
-    let over = run_script(&leaves, &input, Duration::from_millis(1_500), &go);
-    assert!(
-        over.as_ref().is_err_and(|why| why.contains("limit")),
-        "{over:?}"
+    let over = run_script(&leaves, &input, Duration::from_secs(5), &go);
+    assert_eq!(
+        over,
+        Err("output stayed open past its limit of 5 s".to_string())
     );
     assert!(
         begun.elapsed() < Duration::from_secs(10),
@@ -639,14 +641,26 @@ fn a_script_whose_leftover_holds_its_output_is_answered_within_its_bounds() {
     // A stop: answered at once.
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
+    std::fs::remove_file(&pid_file).expect("the last run's id");
+    let written = pid_file.clone();
     let setter = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
+        // Once the script has written its child's id, printed its answer
+        // and ended (it ends right after), and been reaped.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !written.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
         flag.store(true, Ordering::SeqCst);
     });
     let begun = std::time::Instant::now();
     let stopped = run_script(&leaves, &input, Duration::from_mins(1), &stop);
     let _ = setter.join();
-    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert_eq!(
+        stopped,
+        Err("output stayed open after stop".to_string()),
+        "the wait for its output was what the stop ended"
+    );
     assert!(
         begun.elapsed() < Duration::from_secs(10),
         "{:?}",
