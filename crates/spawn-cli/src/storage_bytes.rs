@@ -384,36 +384,39 @@ pub(crate) fn run_script(
     limit: Duration,
     stop: &AtomicBool,
 ) -> Result<Value, String> {
+    use std::os::unix::process::CommandExt as _;
+    // In a process group of its own: stopped, it is killed with every
+    // process it started.
     let mut child = Command::new("nice")
         .args(["-n", "19", "python3", "-I", "-B"])
         .arg(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|error| format!("could not start it: {error}"))?;
+    let group = rustix::process::Pid::from_child(&child);
     // Its input is written on a thread of its own (and the pipe closed
-    // there), so a script that never reads it cannot hold up the watch of
-    // its stop and its limit below: killed, its writer ends on the broken
-    // pipe.
+    // there), never waited for: a script that does not read it, or a
+    // process it started that holds the pipe, cannot hold up the watch of
+    // its stop and its limit below, nor the answer. Once the group is
+    // killed, the writer ends on the broken pipe.
     let input = input.to_string().into_bytes();
-    let feeder = child.stdin.take().map(|mut stdin| {
+    if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input);
-        })
-    });
-    let fed = move || {
-        if let Some(feeder) = feeder {
-            let _ = feeder.join();
-        }
-    };
+        });
+    }
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let begun = Instant::now();
-    let stopped = |child: &mut std::process::Child, why: String| {
+    // The whole group killed (what the script started too), then the
+    // script itself reaped.
+    let ended = |child: &mut std::process::Child| {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.kill();
         let _ = child.wait();
-        Err(why)
     };
     let status = loop {
         let why = match child.try_wait() {
@@ -428,11 +431,11 @@ pub(crate) fn run_script(
             }
             Err(error) => format!("could not wait for it: {error}"),
         };
-        let failed = stopped(&mut child, why);
-        fed();
-        return failed;
+        ended(&mut child);
+        return Err(why);
     };
-    fed();
+    // Done: what it left running goes too, so its output pipes close.
+    ended(&mut child);
     let joined = |handle: Option<std::thread::JoinHandle<String>>| {
         handle
             .and_then(|handle| handle.join().ok())

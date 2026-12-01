@@ -6,10 +6,6 @@
 --   L0 (migration): NS_SCHEMA_MIGRATE (1399957400, bijective schema ns_key: init-db exclusive / writers shared)
 --   L2 (control):   NS_MISSION (1399957402, key = spawn_mission_lock_key(id) > 0, or 0 global)
 --   L3 (session):   NS_SESSION (1399957401, key = hashtext(session_id))
--- Beside the hierarchy (never waited on: only ever taken shared):
---   NS_NON_EVENT_TX (1399957403, schema ns_key): marks a transaction that
---   writes no event (`spawn_mark_non_event_tx`), so the commit watermark
---   does not wait for it.
 -- Every newly inserted event records `commit_xid = pg_current_xact_id()`, and
 -- global readers advance across `(commit_xid, id)` below a fail-closed
 -- schema-scoped `xid8` commit watermark, eliminating the global write lock
@@ -61,45 +57,6 @@ begin
         current_schema()
     );
     execute 'revoke execute on function spawn_lock_migrate_shared() from public';
-end
-$$;
-
--- A transaction that writes no event (a cost fold), marked so the commit
--- watermark does not wait for it (`commit_watermark_cte!()` in crate
--- spawn-postgres): it takes NS_NON_EVENT_TX (1399957403) shared on this
--- schema and tags this transaction's id in `spawn.non_event_xid`, which
--- `spawn_append_trusted` refuses to write under. The watermark checks the
--- invariant itself as well: a marked transaction that holds a write lock on
--- `spawn_events` (an event written before the mark, or by any path) or the
--- exclusive migration lock is held back as any other. A transaction that
--- already wrote an event is left unmarked. Call it only right before a
--- write (it gives the transaction an id), never on a path that writes
--- nothing.
-create or replace function spawn_mark_non_event_tx() returns void
-language plpgsql volatile as $$
-declare
-    v_xid    text;
-    v_ns_oid bigint;
-    v_ns_key integer;
-begin
-    perform spawn_lock_migrate_shared();
-    v_xid := pg_current_xact_id()::text;
-    if current_setting('spawn.wrote_events_xid', true) = v_xid then
-        return;
-    end if;
-    v_ns_oid := (select relnamespace from pg_class where oid = 'spawn_events'::regclass)::bigint;
-    v_ns_key := (v_ns_oid - case when v_ns_oid >= 2147483648 then 4294967296 else 0 end)::integer;
-    perform set_config('spawn.non_event_xid', v_xid, false);
-    perform pg_advisory_xact_lock_shared(1399957403, v_ns_key);
-end $$;
-
-do $$
-begin
-    execute format(
-        'alter function spawn_mark_non_event_tx() set search_path = %I, pg_temp',
-        current_schema()
-    );
-    execute 'revoke all on function spawn_mark_non_event_tx() from public';
 end
 $$;
 
@@ -376,14 +333,6 @@ declare
     v_obs constant boolean := p_kind ->> 'name' = 'observation.recorded' and p_source = 'observer';
 begin
     perform spawn_lock_migrate_shared();
-    -- A transaction marked as writing no event (`spawn_mark_non_event_tx`)
-    -- writes none: the commit watermark does not wait for it. (Read without
-    -- giving this transaction an id: a marked one has one already.)
-    if current_setting('spawn.non_event_xid', true)
-       = pg_current_xact_id_if_assigned()::text then
-        raise exception 'spawn_append_trusted forbidden in non-event transaction'
-            using errcode = '55000';
-    end if;
     -- Keep the uncontended path free of an extra index read. Only a caller
     -- that would otherwise wait looks for a committed duplicate, which
     -- allocates no id and changes no state. A racing first write is not yet
@@ -464,9 +413,6 @@ begin
 
     v_at := spawn_now_ms();
 
-    -- This transaction wrote an event: `spawn_mark_non_event_tx` leaves it
-    -- unmarked.
-    perform set_config('spawn.wrote_events_xid', pg_current_xact_id()::text, false);
     insert into spawn_events
         (agent_id, session_id, execution_id, source, source_event_id, kind, session_seq, recorded_at_ms, commit_xid)
     values
@@ -3006,15 +2952,14 @@ begin
     end if;
     perform spawn_lock_migrate_shared();
     -- No usage event in the window the fold reads: nothing to write, no
-    -- lock, no transaction id.
+    -- lock, no transaction id (an idle pass holds the commit watermark back
+    -- for no one).
     select coalesce(max(event_at_ms), 0) - 600000 into v_since from spawn_cost_messages;
     if not exists (select 1 from spawn_events e
                     where e.event_name = 'model.usage' and e.recorded_at_ms >= v_since
                       and e.execution_id is not null) then
         return 0;
     end if;
-    -- It writes no event: the commit watermark does not wait for it.
-    perform spawn_mark_non_event_tx();
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
     -- message is never taken by both sides at once.
@@ -3197,8 +3142,6 @@ begin
     if v_placeable = 0 then
         return jsonb_build_object('counted', 0, 'unplaced', v_given);
     end if;
-    -- It writes no event: the commit watermark does not wait for it.
-    perform spawn_mark_non_event_tx();
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
     -- message is never taken by both sides at once.
@@ -3355,15 +3298,12 @@ begin
     if jsonb_array_length(p_messages) = 0 and jsonb_array_length(p_files) = 0 then
         return jsonb_build_object('counted', 0, 'changed', 0, 'engine', 0, 'invalid', 0);
     end if;
-    -- It writes no event: the commit watermark does not wait for it.
-    perform spawn_mark_non_event_tx();
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
-    -- message is never taken by both sides at once. A call with no message
-    -- (a file's mark alone) touches neither record, and takes no lock.
-    if jsonb_array_length(p_messages) > 0 then
-        perform pg_advisory_xact_lock(1399957341);
-    end if;
+    -- message is never taken by both sides at once. A call with a file's
+    -- mark alone takes it too, before it touches a file's row: the order
+    -- of the two locks is the same on every call.
+    perform pg_advisory_xact_lock(1399957341);
     with lines as (
         select x.project, x.session_id, x.message_id, x.model, x.at_ms,
                coalesce(x.input, 0) as input, coalesce(x.output, 0) as output,
