@@ -50,6 +50,26 @@ fn manifest_bytes(pack: &spawn_cas::Digest, size: usize) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A validly signed node request's headers (for `POST /node/v1/spec`,
+/// which the node signer accepts), and its body.
+fn signed_spec(seq: u64) -> (Vec<(String, String)>, Vec<u8>) {
+    let body = read("spec.json");
+    let envelope = signer()
+        .sign(Method::Post, "/node/v1/spec", seq, now_ms(), &body)
+        .unwrap();
+    let headers = envelope
+        .to_headers()
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+    (headers, body)
+}
+
+/// The nodes' listener never serves an admin route, whatever the spelling,
+/// the method, the public prefix or a valid node signature (and a bearer
+/// token besides): exact `/internal/` targets are a signed `404`, the near
+/// misses a signed refusal; nothing reaches the ledger, nothing is read,
+/// written or removed.
 #[test]
 fn the_nodes_listener_never_serves_internal_routes() {
     for prefix in ["", "/gw"] {
@@ -64,22 +84,59 @@ fn the_nodes_listener_never_serves_internal_routes() {
         let dir = harness.artifacts.join("sha256").join(digest.shard());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(digest.hex()), content).unwrap();
-        for target in [
+        let result = harness.results.join("gate-1.1");
+        std::fs::create_dir_all(&result).unwrap();
+        std::fs::write(result.join("log"), b"a stored log").unwrap();
+
+        let exact = [
             format!("{prefix}/internal/v1/artifacts/{digest}"),
             format!("{prefix}/internal/v1/registry-manifest"),
             format!("{prefix}/internal/v1/results/gate-1.1/log"),
+            format!("{prefix}/internal/v1/results/gate-1.1"),
             format!("{prefix}/internal"),
-        ] {
-            for method in ["GET", "HEAD", "PUT", "DELETE"] {
-                let body: Option<&[u8]> = (method == "PUT").then_some(&content[..]);
-                let reply = harness.send(method, &target, &bearer(TOKEN), body);
-                assert_eq!(reply.status, 404, "{method} {target}");
-                assert_eq!(reply.json()["error"], "not_found", "{method} {target}");
+            "/internal/v1/results/gate-1.1".to_string(),
+        ];
+        let near = [
+            format!("{prefix}//internal/v1/results/gate-1.1/log"),
+            format!("{prefix}/./internal/v1/results/gate-1.1/log"),
+            format!("{prefix}/%69nternal/v1/results/gate-1.1/log"),
+            format!("{prefix}/INTERNAL/v1/results/gate-1.1/log"),
+            format!("{prefix}/internal%2fv1/results/gate-1.1"),
+        ];
+        let mut seq = 1;
+        for (targets, exact) in [(&exact[..], true), (&near[..], false)] {
+            for target in targets {
+                for method in ["POST", "GET", "HEAD", "PUT", "DELETE"] {
+                    let (mut headers, body) = signed_spec(seq);
+                    seq += 1;
+                    headers.extend(bearer(TOKEN));
+                    let body = matches!(method, "POST" | "PUT").then_some(body.as_slice());
+                    let reply = send_to(harness.addr, method, target, &headers, body);
+                    assert!(
+                        reply.header("Spawn-Primary-Sig").is_some(),
+                        "{method} {target}: the nodes' own signed refusal"
+                    );
+                    if exact {
+                        assert_eq!(reply.status, 404, "{method} {target}");
+                    } else {
+                        assert!(
+                            matches!(reply.status, 400 | 404),
+                            "{method} {target}: {}",
+                            reply.status
+                        );
+                    }
+                    if method != "HEAD" {
+                        assert!(
+                            !String::from_utf8_lossy(&reply.body).contains("a stored log"),
+                            "{method} {target}: nothing read"
+                        );
+                    }
+                }
             }
-            // Signed by the node, on a cache hit: still nothing.
-            let signed = harness.get(&signer(), &target, 1, &[]);
-            assert_eq!(signed.status, 404, "signed GET {target}");
         }
+        assert_eq!(std::fs::read(result.join("log")).unwrap(), b"a stored log");
+        assert_eq!(std::fs::read(dir.join(digest.hex())).unwrap(), content);
+        assert!(!harness.artifacts.join("registry-manifest.json").exists());
         assert_eq!(harness.gateway.db_calls(), 0);
     }
 }
@@ -231,6 +288,268 @@ fn uploads_must_hash_to_their_address_and_name_no_path() {
     assert_eq!(bad.status, 400);
     assert_eq!(bad.json()["error"], "bad_manifest");
     assert!(!harness.artifacts.join("registry-manifest.json").exists());
+}
+
+/// One raw exchange: `head` written, then what the bridge sends until it
+/// closes.
+fn exchange(addr: SocketAddr, head: &str) -> String {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// A `PUT` head with `Expect: 100-continue` and no body sent.
+fn expecting(target: &str, token: &str, len: u64) -> String {
+    format!(
+        "PUT {target} HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {len}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+    )
+}
+
+/// `Expect: 100-continue`: a refusal its head allows (the token, the size,
+/// the address, a scratch file) comes at once, never after a `100
+/// Continue`, and no body is waited for; an upload that passes them is told
+/// to continue and then stored.
+#[test]
+fn a_put_expecting_100_continue_is_refused_at_once_or_told_to_continue() {
+    let harness = Harness::start("admin_expect", no_database());
+    let addr = harness.admin(TOKEN);
+    let content = b"bytes sent only after 100 Continue".to_vec();
+    let digest = spawn_cas::sha256_of(&content);
+    let target = artifact_target(&digest);
+    let big = spawn_node_gateway::admin::MAX_ARTIFACT;
+    for (head, status) in [
+        (
+            expecting(&target, "a-wrong-token-of-enough-length", 1 << 30),
+            401,
+        ),
+        (
+            expecting("/internal/v1/artifacts/sha256:../../x", TOKEN, 1 << 30),
+            400,
+        ),
+        (expecting(&target, TOKEN, big + 1), 413),
+        (
+            expecting("/internal/v1/registry-manifest", TOKEN, 2 * 1024 * 1024),
+            413,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let answer = exchange(addr, &head);
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{status}: {answer:?}"
+        );
+        assert!(!answer.contains("100 Continue"), "{answer:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "answered at once, no body waited for"
+        );
+    }
+
+    // A scratch file that cannot be made: 503 before any 100 Continue.
+    let broken = Harness::start("admin_expect_503", no_database());
+    std::fs::write(broken.artifacts.join(".tmp"), b"not a directory").unwrap();
+    let answer = exchange(broken.admin(TOKEN), &expecting(&target, TOKEN, 1 << 20));
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer:?}");
+    assert!(!answer.contains("100 Continue"), "{answer:?}");
+
+    // Accepted: 100 Continue first, then the body, then 200.
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(expecting(&target, TOKEN, content.len() as u64).as_bytes())
+        .unwrap();
+    let mut interim = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !interim.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        interim.push(byte[0]);
+    }
+    assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    stream.write_all(&content).unwrap();
+    let mut rest = String::new();
+    let _ = stream.read_to_string(&mut rest);
+    assert!(rest.starts_with("HTTP/1.1 200 "), "{rest:?}");
+    assert_eq!(
+        std::fs::read(
+            harness
+                .artifacts
+                .join("sha256")
+                .join(digest.shard())
+                .join(digest.hex())
+        )
+        .unwrap(),
+        content
+    );
+}
+
+/// Framing is checked on every route before anything is done: a body on a
+/// route that takes none, a repeated `Content-Length`, a
+/// `Transfer-Encoding`; a `HEAD` refusal carries no body.
+#[test]
+fn every_route_is_framed_unambiguously_before_it_acts() {
+    let harness = Harness::start("admin_framing", no_database());
+    let addr = harness.admin(TOKEN);
+    let result = harness.results.join("gate-1.1");
+    std::fs::create_dir_all(&result).unwrap();
+    std::fs::write(result.join("log"), b"kept").unwrap();
+    let with = |extra: &[(&str, &str)]| {
+        let mut headers = bearer(TOKEN);
+        headers.extend(
+            extra
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        );
+        headers
+    };
+    let deleted = send_to(
+        addr,
+        "DELETE",
+        "/internal/v1/results/gate-1.1",
+        &bearer(TOKEN),
+        Some(&b"x"[..]),
+    );
+    assert_eq!(deleted.status, 400);
+    assert_eq!(deleted.json()["error"], "unexpected_body");
+    let twice = send_to(
+        addr,
+        "DELETE",
+        "/internal/v1/results/gate-1.1",
+        &with(&[("Content-Length", "0"), ("Content-Length", "0")]),
+        None,
+    );
+    assert_eq!(twice.status, 400);
+    let chunked = send_to(
+        addr,
+        "DELETE",
+        "/internal/v1/results/gate-1.1",
+        &with(&[("Transfer-Encoding", "chunked")]),
+        None,
+    );
+    assert_eq!(chunked.status, 400);
+    assert!(result.join("log").exists(), "nothing removed");
+
+    let digest = spawn_cas::sha256_of(b"absent");
+    let raw = exchange(
+        addr,
+        &format!(
+            "HEAD {} HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Connection: close\r\n\r\n",
+            artifact_target(&digest)
+        ),
+    );
+    assert!(raw.starts_with("HTTP/1.1 404 "), "{raw:?}");
+    assert!(raw.ends_with("\r\n\r\n"), "no body after the head: {raw:?}");
+}
+
+/// A drain (SIGTERM) cuts off an upload still streaming before its
+/// deadline: the scratch file goes, every worker ends within the grace.
+#[test]
+fn a_drain_cuts_off_an_upload_in_flight_and_leaves_no_scratch_file() {
+    use std::io::Write as _;
+    let harness = Harness::start("admin_drain", no_database());
+    let server = harness.admin_server(TOKEN);
+    let digest = spawn_cas::sha256_of(b"never whole");
+    let mut stream = std::net::TcpStream::connect(server.addr()).unwrap();
+    stream
+        .write_all(
+            format!(
+                "PUT {} HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {TOKEN}\r\n\
+                 Content-Length: {}\r\n\r\n",
+                artifact_target(&digest),
+                64 * 1024 * 1024
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    stream.write_all(&vec![7_u8; 1024 * 1024]).unwrap();
+    let scratch = harness.artifacts.join(".tmp");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&scratch).map_or(0, Iterator::count) == 0 {
+        assert!(std::time::Instant::now() < deadline, "the upload began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let started = std::time::Instant::now();
+    let drained = std::thread::spawn(move || server.drain(Duration::from_secs(4)));
+    assert!(
+        drained.join().unwrap(),
+        "every worker ended within the grace"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let left: Vec<_> = std::fs::read_dir(&scratch).unwrap().collect();
+    assert!(left.is_empty(), "the scratch file is removed: {left:?}");
+    drop(stream);
+}
+
+/// A result is removed only when no node is uploading it (`409`
+/// otherwise); a symlink in the spool is never followed; a job id of the
+/// full 128 bytes is served.
+#[test]
+fn results_are_removed_only_when_no_upload_holds_them_and_never_through_a_link() {
+    let harness = Harness::start("admin_results_guard", no_database());
+    let addr = harness.admin(TOKEN);
+    let dir = harness.results.join("gate-1.1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("log"), b"log").unwrap();
+    let in_flight = harness.gateway.in_flight();
+    let held = in_flight.claim("gate-1.1").unwrap();
+    let busy = admin(addr, "DELETE", "/internal/v1/results/gate-1.1", None);
+    assert_eq!(busy.status, 409);
+    assert_eq!(busy.json()["error"], "upload_in_flight");
+    assert!(dir.exists());
+    drop(held);
+    assert_eq!(
+        admin(addr, "DELETE", "/internal/v1/results/gate-1.1", None).status,
+        200
+    );
+    assert!(!dir.exists());
+
+    // A link where a result's directory would be: not read through, and a
+    // delete takes the link alone.
+    let outside = harness.artifacts.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("log"), b"elsewhere").unwrap();
+    std::os::unix::fs::symlink(&outside, harness.results.join("gate-2.1")).unwrap();
+    assert_eq!(
+        admin(addr, "GET", "/internal/v1/results/gate-2.1/log", None).status,
+        404
+    );
+    // A linked file inside a real result directory, too.
+    let real = harness.results.join("gate-3.1");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(outside.join("log"), real.join("log")).unwrap();
+    assert_eq!(
+        admin(addr, "GET", "/internal/v1/results/gate-3.1/log", None).status,
+        404
+    );
+    assert_eq!(
+        admin(addr, "DELETE", "/internal/v1/results/gate-2.1", None).status,
+        200
+    );
+    assert!(!harness.results.join("gate-2.1").exists());
+    assert_eq!(std::fs::read(outside.join("log")).unwrap(), b"elsewhere");
+
+    let longest = "j".repeat(128);
+    let name = format!("{longest}.7");
+    std::fs::create_dir_all(harness.results.join(&name)).unwrap();
+    std::fs::write(harness.results.join(&name).join("meta.json"), b"{}").unwrap();
+    let got = admin(
+        addr,
+        "GET",
+        &format!("/internal/v1/results/{name}/meta.json"),
+        None,
+    );
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, b"{}");
 }
 
 /// An artifact and the manifest put through the bridge, then fetched by a

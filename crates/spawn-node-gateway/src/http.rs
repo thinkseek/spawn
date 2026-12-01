@@ -57,6 +57,13 @@ const MIN_BACKLOG: usize = 1024;
 /// How long the accept loop waits for a connection before it looks at its
 /// stop flag again: a drain is seen within this.
 const ACCEPT_LOOK: Duration = Duration::from_millis(250);
+/// How long one wait of a read lasts before its deadlines (and a drain's
+/// cut-off) are looked at again.
+const READ_LOOK: Duration = Duration::from_millis(250);
+/// At most this much of a drain's grace is kept back from reading: a body
+/// still streaming is cut off this long before the deadline, so its handler
+/// cleans up (a scratch file removed) and answers before the process exits.
+const DRAIN_HEADROOM: Duration = Duration::from_secs(1);
 /// How long one wait for a kept-alive connection's next request lasts
 /// before the stop flag is looked at again: a drain closes an idle
 /// connection within this.
@@ -104,11 +111,13 @@ impl Timeouts {
 }
 
 /// The socket's read side under a deadline: each read waits at most until
-/// the deadline (and at most [`READ_TIMEOUT`]); past it, reads fail with
+/// the deadline, at most [`READ_TIMEOUT`] without a byte, and never past a
+/// drain's cut-off ([`Stop::cut`]); past any of them, reads fail with
 /// `TimedOut`.
 pub struct TimedStream {
     stream: TcpStream,
     deadline: Cell<Option<Instant>>,
+    stop: Arc<Stop>,
 }
 
 impl TimedStream {
@@ -119,18 +128,30 @@ impl TimedStream {
 
 impl Read for TimedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let wait = match self.deadline.get() {
-            Some(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
-                }
-                left.min(READ_TIMEOUT)
+        let stalled = Instant::now() + READ_TIMEOUT;
+        loop {
+            let mut until = stalled;
+            if let Some(deadline) = self.deadline.get() {
+                until = until.min(deadline);
             }
-            None => READ_TIMEOUT,
-        };
-        self.stream.set_read_timeout(Some(wait))?;
-        self.stream.read(buf)
+            if let Some(cut) = self.stop.cut() {
+                until = until.min(cut);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
+            }
+            // Short looks, so a drain asked meanwhile is seen.
+            self.stream.set_read_timeout(Some(left.min(READ_LOOK)))?;
+            match self.stream.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                other => return other,
+            }
+        }
     }
 }
 
@@ -287,13 +308,27 @@ pub trait Handler: Send {
 struct Stop {
     asked: AtomicBool,
     until: OnceLock<Instant>,
+    cut: OnceLock<Instant>,
 }
 
 impl Stop {
-    /// Ask the drain, the connections taken served until `until`.
+    /// Ask the drain, the connections taken served until `until`; reads
+    /// stop a little before it ([`DRAIN_HEADROOM`], at most a quarter of
+    /// the grace).
     fn ask(&self, until: Instant) {
+        let headroom = DRAIN_HEADROOM.min(until.saturating_duration_since(Instant::now()) / 4);
         let _ = self.until.set(until);
+        let _ = self.cut.set(until.checked_sub(headroom).unwrap_or(until));
         self.asked.store(true, Ordering::Release);
+    }
+
+    /// When reads stop during a drain (none before one).
+    fn cut(&self) -> Option<Instant> {
+        if self.asked() {
+            self.cut.get().copied()
+        } else {
+            None
+        }
     }
 
     fn asked(&self) -> bool {
@@ -473,7 +508,7 @@ fn worker<H: Handler>(
     receiver: &Mutex<Receiver<TcpStream>>,
     mut handler: H,
     timeouts: Timeouts,
-    stop: &Stop,
+    stop: &Arc<Stop>,
 ) {
     loop {
         let stream = {
@@ -516,7 +551,7 @@ fn connection<H: Handler>(
     stream: TcpStream,
     handler: &mut H,
     timeouts: Timeouts,
-    stop: &Stop,
+    stop: &Arc<Stop>,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
@@ -525,6 +560,7 @@ fn connection<H: Handler>(
     let mut reader = BufReader::new(TimedStream {
         stream,
         deadline: Cell::new(None),
+        stop: Arc::clone(stop),
     });
     for served in 0..MAX_REQUESTS_PER_CONNECTION {
         // Idle until a request's first byte (a drain ends the wait, but
@@ -551,7 +587,7 @@ fn connection<H: Handler>(
             Head::Closed => return Ok(()),
             Head::Malformed => {
                 let response = handler.malformed(peer);
-                return write_response(&mut writer, response, true);
+                return write_response(&mut writer, response, true, false);
             }
         };
         let framed = framed_length(&headers);
@@ -568,6 +604,8 @@ fn connection<H: Handler>(
         reader
             .get_ref()
             .set_deadline(timeouts.body(framed.unwrap_or(0)));
+        // A `HEAD` answer says its length but carries no body.
+        let head_only = method == "HEAD";
         let mut request = Request {
             method,
             target,
@@ -588,7 +626,7 @@ fn connection<H: Handler>(
         // Draining: this answer is the connection's last.
         let close = wants_close || unread || stop.asked();
         drop(request);
-        write_response(&mut writer, response, close)?;
+        write_response(&mut writer, response, close, head_only)?;
         if close {
             if body_coming {
                 drain(&mut reader, timeouts);
@@ -786,7 +824,12 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-fn write_response(stream: &mut TcpStream, response: Response, close: bool) -> io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    response: Response,
+    close: bool,
+    head_only: bool,
+) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\n",
         response.status,
@@ -811,6 +854,7 @@ fn write_response(stream: &mut TcpStream, response: Response, close: bool) -> io
     let mut out = io::BufWriter::with_capacity(64 * 1024, &mut *stream);
     out.write_all(head.as_bytes())?;
     match response.body {
+        _ if head_only => {}
         Body::Bytes(bytes) => out.write_all(&bytes)?,
         Body::File {
             mut file,

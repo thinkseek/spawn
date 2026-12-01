@@ -981,6 +981,7 @@ dependencies = [
  "listenfd",
  "postgres",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
