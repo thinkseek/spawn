@@ -121,6 +121,8 @@ export function FeatureMindMap({
   // The click that ends a drag is not a click on what the drag began on: the
   // pointer whose release ended the drag, until that pointer presses again.
   const swallowPointerRef = useRef<number | null>(null);
+  // What a press captured its pointer on.
+  const pressTargetRef = useRef<Element | null>(null);
 
   const setViewport = useCallback((next: MindMapViewport) => {
     transformRef.current = next;
@@ -352,13 +354,19 @@ export function FeatureMindMap({
     (event: React.PointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return;
       if (swallowPointerRef.current === event.pointerId) swallowPointerRef.current = null;
+      // A press whose element no longer holds its pointer is over: it was
+      // released where the canvas never heard of it, or the element left the
+      // page. It must not keep another device out.
+      const current = gestureRef.current;
+      const live = current.kind !== "press" || pressTargetRef.current?.hasPointerCapture(current.pointer.id) === true;
       const pointer = canvasPointer(event);
-      const next = gesturePointerDown(gestureRef.current, pointer, event.isPrimary, transformRef.current);
+      const next = gesturePointerDown(live ? current : { kind: "idle" }, pointer, event.isPrimary, transformRef.current);
       // A new press keeps its pointer on what it pressed, as a finger is kept
-      // by itself: a move off the canvas still arrives here, and a click
-      // still lands on the card or button pressed.
+      // by itself: a move off the canvas still arrives here, the release is
+      // seen, and a click still lands on the card or button pressed.
       if (next.kind === "press" && next.pointer === pointer && event.target instanceof Element) {
         event.target.setPointerCapture(event.pointerId);
+        pressTargetRef.current = event.target;
       }
       follow(event.currentTarget, next);
     },

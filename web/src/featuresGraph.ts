@@ -1299,10 +1299,11 @@ function press(pointer: CanvasPointer): CanvasGesture {
   return { kind: "press", pointer, from: { x: pointer.x, y: pointer.y } };
 }
 
-/** A pointer went down on the canvas. A second pointer of the device that is
- * pressing or moving starts or joins a pinch, from where both pointers are. A
- * pointer of another device leaves a moving gesture alone. Anything else is
- * a new press, which also drops a press whose release the canvas never saw. */
+/** A pointer went down on the canvas. A gesture belongs to the device that
+ * began it: a pointer of another device leaves it alone (and clicks what it
+ * clicks). A second pointer of the same device starts or joins a pinch, from
+ * where both pointers are. A primary pointer of the same device is a new
+ * press: the old gesture's release was never seen. */
 export function gesturePointerDown(
   gesture: CanvasGesture,
   pointer: CanvasPointer,
@@ -1310,15 +1311,16 @@ export function gesturePointerDown(
   viewport: MindMapViewport,
 ): CanvasGesture {
   switch (gesture.kind) {
+    case "idle":
+      return press(pointer);
+    case "press":
+      if (pointer.device !== gesture.pointer.device) return gesture;
+      return primary
+        ? press(pointer)
+        : { kind: "move", device: pointer.device, pointers: [gesture.pointer, pointer], zoom: viewport.scale };
     case "move":
       if (pointer.device !== gesture.device) return gesture;
       return primary ? press(pointer) : { ...gesture, pointers: [...gesture.pointers, pointer] };
-    case "press":
-      return !primary && pointer.device === gesture.pointer.device
-        ? { kind: "move", device: pointer.device, pointers: [gesture.pointer, pointer], zoom: viewport.scale }
-        : press(pointer);
-    case "idle":
-      return press(pointer);
   }
 }
 
