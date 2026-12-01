@@ -246,6 +246,25 @@ pub struct LedgerSnapshot {
     pub created_at_ms: i64,
 }
 
+/// One snapshot row for [`RefLedger::record_snapshots`]: the fields
+/// [`RefLedger::record_snapshot`] takes, grouped so a whole import can be
+/// recorded in one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRecord {
+    /// Canonical `sha256:<64 hex>` snapshot digest.
+    pub id: Digest,
+    /// Deterministic 40-hex projected Git commit OID.
+    pub git_oid: GitOid,
+    /// Canonical `spawn-tree-v1` root digest.
+    pub tree: Digest,
+    /// Parent snapshot digests in Git first-parent order.
+    pub parents: Vec<Digest>,
+    /// The project whose import records the row.
+    pub project: String,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
 /// Recorded ref row in [`RefLedger`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerRef {
@@ -283,6 +302,29 @@ pub trait RefLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError>;
+
+    /// Idempotently record `rows`, returning the canonical id of each row in
+    /// the input order.
+    ///
+    /// An id may differ from the row's when a concurrent writer already
+    /// recorded the same Git commit under another digest, exactly as
+    /// [`RefLedger::record_snapshot`] answers; callers check each returned id
+    /// against the row they asked for. A ledger with a batched write overrides
+    /// this, so recording a whole import never costs a round trip per commit.
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        rows.iter()
+            .map(|row| {
+                self.record_snapshot(
+                    &row.id,
+                    &row.git_oid,
+                    &row.tree,
+                    &row.parents,
+                    &row.project,
+                    row.created_at_ms,
+                )
+            })
+            .collect()
+    }
 
     /// Look up snapshot metadata by its canonical `sha256:` digest.
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError>;

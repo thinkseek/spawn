@@ -3818,6 +3818,15 @@ impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
         ))
     }
 
+    fn record_snapshots(
+        &self,
+        _rows: &[spawn_host::SnapshotRecord],
+    ) -> Result<Vec<spawn_cas::Digest>, spawn_host::D6StoreError> {
+        Err(spawn_host::D6StoreError::Ledger(
+            "backup export ledger is read-only".to_string(),
+        ))
+    }
+
     fn get_snapshot(
         &self,
         id: &spawn_cas::Digest,
@@ -3838,6 +3847,25 @@ impl spawn_host::RefLedger for BorrowedPgRefLedger<'_> {
             .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
             .map(pg_snapshot_to_ledger)
             .transpose()
+    }
+
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[spawn_cas::GitOid],
+    ) -> Result<
+        std::collections::HashMap<spawn_cas::GitOid, spawn_host::LedgerSnapshot>,
+        spawn_host::D6StoreError,
+    > {
+        let oids: Vec<String> = git_oids.iter().map(spawn_cas::GitOid::to_hex).collect();
+        self.0
+            .snapshots_by_oids(&oids)
+            .map_err(|error| spawn_host::D6StoreError::Ledger(error.to_string()))?
+            .into_iter()
+            .map(|row| {
+                let oid = spawn_cas::GitOid::parse_hex(&row.git_oid)?;
+                Ok((oid, pg_snapshot_to_ledger(row)?))
+            })
+            .collect()
     }
 
     fn cas_ref(

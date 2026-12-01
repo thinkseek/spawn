@@ -170,6 +170,27 @@ pub struct DbIdentity {
 
 const SNAPSHOT_COLUMNS: &str = "id, git_oid, tree, parents, project, state, created_at_ms";
 
+/// Rows per statement in [`PostgresStore::record_snapshots`]: one round trip
+/// carries a thousand rows, and an import of any size costs one per thousand.
+const SNAPSHOT_RECORD_CHUNK: usize = 1_000;
+
+/// One row of [`PostgresStore::record_snapshots`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRecordRow {
+    /// Canonical `sha256:<64 hex>` snapshot digest.
+    pub id: String,
+    /// Deterministic 40-hex projected Git commit OID.
+    pub git_oid: String,
+    /// Canonical `spawn-tree-v1` root digest.
+    pub tree: String,
+    /// Parent snapshot digests in Git first-parent order.
+    pub parents: Vec<String>,
+    /// The project whose import records the row.
+    pub project: String,
+    /// Creation timestamp in Unix epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
 fn snapshot_row(row: &Row) -> Result<SnapshotRow, StoreError> {
     Ok(SnapshotRow {
         id: row.get(0),
@@ -265,6 +286,39 @@ impl PostgresStore {
         .iter()
         .map(snapshot_row)
         .collect()
+    }
+
+    /// Idempotently record up to [`SNAPSHOT_RECORD_CHUNK`] rows per statement
+    /// (`spawn_snapshot_record`, owner only), returning each row's canonical
+    /// id in the input order.
+    ///
+    /// Exactly the single [`PostgresStore::record_snapshot`] semantics, with
+    /// the same `23505` refusal for a row whose content conflicts: one
+    /// statement records a whole chunk, so an import never pays a round trip
+    /// per commit.
+    pub fn record_snapshots(&self, rows: &[SnapshotRecordRow]) -> Result<Vec<String>, StoreError> {
+        let mut ids = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(SNAPSHOT_RECORD_CHUNK) {
+            let payload = serde_json::to_value(chunk)
+                .map_err(|error| StoreError::Rejected(format!("snapshot rows: {error}")))?;
+            let recorded = self.query(
+                "select spawn_snapshot_record(
+                            item.value ->> 'id',
+                            item.value ->> 'git_oid',
+                            item.value ->> 'tree',
+                            coalesce((select array_agg(parent)
+                                        from jsonb_array_elements_text(
+                                                 item.value -> 'parents') as parent),
+                                     '{}'::text[]),
+                            item.value ->> 'project',
+                            (item.value ->> 'created_at_ms')::bigint)
+                   from jsonb_array_elements($1::jsonb) with ordinality as item(value, ord)
+                  order by item.ord",
+                &[&payload],
+            )?;
+            ids.extend(recorded.iter().map(|row| row.get::<_, String>(0)));
+        }
+        Ok(ids)
     }
 
     /// Atomically compare-and-swap a non-main ref (`branch`, `wip`, `tag`) and
