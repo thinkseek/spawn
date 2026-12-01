@@ -1504,6 +1504,93 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
 }
 
 #[test]
+fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
+    let (store, schema) = store("rj_beat_readiness");
+    let n1 = enroll(&store, "nrdy1", 81, &json!({}));
+    let b1 = boot(1);
+    let readiness = |row: &spawn_postgres::NodeV1| {
+        (
+            row.unready_reasons.clone(),
+            row.root_disk_misuse,
+            row.scratch_free_mb,
+            row.scratch_total_mb,
+        )
+    };
+
+    // Before any beat, and after a beat without them: ready, no advisory.
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+    assert_eq!(
+        beat_once(&store, &n1, &b1, 1, &beat(&[], &[], 2, 1024))["ok"],
+        true
+    );
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+
+    // Stored beats (written around the gateway) with every shape: only
+    // snake-case reasons, sorted and distinct; the advisory only as an
+    // object; scratch only as non-negative integers.
+    let mut client = admin(&schema);
+    for (reasons, misuse, scratch, want) in [
+        (
+            json!(["mem_low", "disk_low_root", "mem_low"]),
+            json!({"mount": "/", "bytes": 1}),
+            json!({"free": 7, "total": 9}),
+            (
+                vec!["disk_low_root".to_string(), "mem_low".to_string()],
+                true,
+                Some(7),
+                Some(9),
+            ),
+        ),
+        (
+            json!(["Mem Low", 5, null, {"a": 1}, "x".repeat(40), "executor_missing"]),
+            json!(true),
+            json!({"free": -1, "total": 1.5}),
+            (vec!["executor_missing".to_string()], false, None, None),
+        ),
+        (
+            json!("mem_low"),
+            json!(["/"]),
+            json!("7"),
+            (Vec::new(), false, None, None),
+        ),
+        (
+            json!([]),
+            Value::Null,
+            json!({"free": 0, "total": 0}),
+            (Vec::new(), false, Some(0), Some(0)),
+        ),
+    ] {
+        client
+            .execute(
+                "update spawn_node_state
+                    set beat = beat || jsonb_build_object('unready_reasons', $1::jsonb,
+                                                          'root_disk_misuse', $2::jsonb,
+                                                          'scratch_budget_mb', $3::jsonb)
+                  where name = 'nrdy1'",
+                &[&reasons, &misuse, &scratch],
+            )
+            .expect("write a beat");
+        let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+        assert_eq!(readiness(&row), want, "{reasons} {misuse} {scratch}");
+        let listed = store.nodes_v1().expect("nodes_v1");
+        let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
+        assert_eq!(readiness(one), want, "{reasons} {misuse} {scratch}");
+    }
+
+    // A null beat reads as ready, with no advisory.
+    client
+        .execute(
+            "update spawn_node_state set beat = null where name = 'nrdy1'",
+            &[],
+        )
+        .expect("clear the beat");
+    let row = store.node_v1("nrdy1").expect("node_v1").expect("row");
+    assert_eq!(readiness(&row), (Vec::new(), false, None, None));
+}
+
+#[test]
 fn spawn_reader_reads_nodes_v1_with_build_sha_and_node_version_without_secrets() {
     let (store, schema) = store("rj_reader_nodes_v1");
     let n1 = enroll(&store, "n252", 61, &json!({}));

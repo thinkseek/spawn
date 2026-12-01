@@ -535,6 +535,10 @@ mod tests {
             tmpfs_free_mb: None,
             tmpfs_total_mb: None,
             capacities: None,
+            unready_reasons: Vec::new(),
+            root_disk_misuse: false,
+            scratch_free_mb: None,
+            scratch_total_mb: None,
         }
     }
 
