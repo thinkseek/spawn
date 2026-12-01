@@ -898,6 +898,62 @@ fn a_fallback_migration_waits_for_a_normal_migrations_index_build() {
     drop(first);
 }
 
+/// A normal migration (holding the server's lock) also holds the target
+/// database's lock across its index builds: while it is paused at the
+/// remote execution index's build lock, a fallback migration waits on
+/// `pg_try_advisory_lock($1)` without touching `spawn_events`, and both
+/// finish once the build lock is released.
+#[test]
+fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
+    use spawn_postgres::testing::migrate_with_maintenance_db;
+    let (made, schema) = store("nodes_normal_blocks_fallback");
+    let mut client = admin(&schema);
+    let normal_name = session_name();
+    let fallback_name = format!("{normal_name}_fb");
+    let first = named_store(&schema, &normal_name);
+    let second = named_store(&schema, &fallback_name);
+
+    std::thread::scope(|scope| {
+        let build_lock = HeldLock::build(&schema);
+        let normal = scope.spawn(|| first.migrate());
+        let at_index = seen_trying(
+            &mut client,
+            &normal_name,
+            "select pg_try_advisory_lock($1, hashtext($2))",
+        );
+        let fallback = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
+        let waiting = seen_trying(
+            &mut client,
+            &fallback_name,
+            "select pg_try_advisory_lock($1)",
+        );
+        let touching = locks_events(&mut client, &schema, &fallback_name);
+        let held_back = !fallback.is_finished();
+        drop(build_lock);
+        let normal_res = normal.join().expect("no panic");
+        let fallback_res = fallback.join().expect("no panic");
+        assert!(at_index, "the normal migration reached its index build");
+        assert!(waiting, "the fallback migration waits on the database lock");
+        assert!(
+            !touching,
+            "the fallback migration takes no lock on the events"
+        );
+        assert!(
+            held_back,
+            "the fallback migration waits until normal finishes"
+        );
+        normal_res.expect("the normal migration finished");
+        fallback_res.expect("the fallback migration finished");
+    });
+    assert!(
+        execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
+        "valid"
+    );
+    drop(second);
+    drop(first);
+    drop(made);
+}
+
 /// A store whose search path goes on past its schema to another that has
 /// the remote execution index builds its own in its schema: the other's
 /// is neither taken for it nor touched.
