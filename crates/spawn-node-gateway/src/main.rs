@@ -120,6 +120,7 @@ fn run() -> Result<(), ConfigError> {
             public_prefix: config.public_prefix.clone(),
             artifacts: config.artifacts.clone(),
             results: config.results.clone(),
+            cas_dir: config.cas_dir.clone(),
             clock: system_clock(),
             connector: Arc::new(move || {
                 PostgresStore::connect_with_options(

@@ -9937,6 +9937,35 @@ end $$;
 -- after a fence or a W3 requeue took the job from it (AR-5C).
 alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
 
+create table if not exists spawn_remote_checkpoints (
+    job_id                 text not null references spawn_remote_jobs(job_id) on delete cascade,
+    lease_epoch            bigint not null check (lease_epoch >= 1),
+    turn_seq               bigint not null check (turn_seq >= 1),
+    node_id                text not null,
+    snapshot_digest        text not null check (snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    tree_digest            text not null check (tree_digest ~ '^sha256:[0-9a-f]{64}$'),
+    parent_snapshot_digest text check (parent_snapshot_digest is null
+                                       or parent_snapshot_digest ~ '^sha256:[0-9a-f]{64}$'),
+    context_bundle_digest  text check (context_bundle_digest is null
+                                       or context_bundle_digest ~ '^sha256:[0-9a-f]{64}$'),
+    transcript_tail_digest text check (transcript_tail_digest is null
+                                       or transcript_tail_digest ~ '^sha256:[0-9a-f]{64}$'),
+    native_session_id      text,
+    source_event_id        text not null,
+    idempotency_key        text not null,
+    reason                 text not null default 'turn_end'
+                           check (reason in ('periodic', 'pre_drain', 'preempt', 'turn_end',
+                                             'final', 'manual')),
+    summary                text,
+    delta_bytes            bigint check (delta_bytes is null or delta_bytes >= 0),
+    recorded_at_ms         bigint not null,
+    primary key (job_id, lease_epoch, turn_seq),
+    unique (job_id, idempotency_key)
+);
+
+create index if not exists spawn_remote_checkpoints_latest_idx
+    on spawn_remote_checkpoints (job_id, recorded_at_ms desc, lease_epoch desc, turn_seq desc);
+
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
 create or replace function spawn_node_event(p_name text, p_type text, p_fields jsonb, p_key text)
@@ -10998,6 +11027,204 @@ begin
     );
 end $$;
 
+-- 6 of 7. CAS sync authorization (`POST /node/v1/cas/have`, `GET|PUT /node/v1/cas/objects/...`):
+-- verifies enrolled active boot_id and that `(p_node_id, p_lease_epoch)` currently owns `p_job_id`.
+-- `p_write` distinguishes write vs read intent while both currently enforce active lease ownership.
+create or replace function spawn_node_gw_cas_auth(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_write boolean
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_pub text;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0
+       or p_write is null then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    return jsonb_build_object('ok', true, 'pubkey', v_pub, 'server_time_ms', v_now);
+end $$;
+
+-- 7 of 7. POST /node/v1/jobs/<job_id>/checkpoint: verify-then-commit durable workspace checkpoint
+-- fenced by `(p_node_id, p_lease_epoch)`, idempotent on `idempotency_key` and monotone in `turn_seq`.
+create or replace function spawn_node_gw_checkpoint(
+    p_node_id text, p_boot_id text, p_job_id text, p_lease_epoch bigint, p_checkpoint jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_n spawn_node_state;
+    v_j spawn_remote_jobs;
+    v_existing spawn_remote_checkpoints;
+    v_pub text;
+    v_turn_seq bigint;
+    v_max_seq bigint;
+    v_snapshot text;
+    v_tree text;
+    v_parent text;
+    v_bundle text;
+    v_tail text;
+    v_native text;
+    v_src_ev text;
+    v_idem text;
+    v_reason text;
+    v_summary text;
+    v_delta bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    select * into v_n from spawn_node_state where node_id = p_node_id for share;
+    if not found or v_n.status = 'pending' then
+        return jsonb_build_object('ok', false, 'error', 'unknown_node', 'server_time_ms', v_now);
+    end if;
+    v_pub := encode(v_n.pubkey, 'base64');
+    if v_n.status = 'revoked' then
+        return jsonb_build_object('ok', false, 'error', 'revoked', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if coalesce(p_boot_id, '') !~ '^[0-9a-f]{32}$'
+       or coalesce(p_job_id, '') = ''
+       or p_lease_epoch is null or p_lease_epoch <= 0 then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if v_n.boot_id is null then
+        return jsonb_build_object('ok', false, 'error', 'beat_first', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_boot_id <> v_n.boot_id then
+        return jsonb_build_object('ok', false, 'error', 'stale_boot', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_checkpoint is null or jsonb_typeof(p_checkpoint) is distinct from 'object'
+       or coalesce(p_checkpoint ->> 'turn_seq', '') !~ '^[0-9]{1,16}$' then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    v_turn_seq := (p_checkpoint ->> 'turn_seq')::bigint;
+    v_snapshot := p_checkpoint ->> 'snapshot_digest';
+    v_tree := p_checkpoint ->> 'tree_digest';
+    v_parent := p_checkpoint ->> 'parent_snapshot_digest';
+    v_bundle := p_checkpoint ->> 'context_bundle_digest';
+    v_tail := p_checkpoint ->> 'transcript_tail_digest';
+    v_native := p_checkpoint ->> 'native_session_id';
+    v_src_ev := p_checkpoint ->> 'source_event_id';
+    v_idem := p_checkpoint ->> 'idempotency_key';
+    v_reason := coalesce(p_checkpoint ->> 'reason', 'turn_end');
+    v_summary := p_checkpoint ->> 'summary';
+    if v_turn_seq < 1
+       or coalesce(v_snapshot, '') !~ '^sha256:[0-9a-f]{64}$'
+       or coalesce(v_tree, '') !~ '^sha256:[0-9a-f]{64}$'
+       or (v_parent is not null and v_parent !~ '^sha256:[0-9a-f]{64}$')
+       or (v_bundle is not null and v_bundle !~ '^sha256:[0-9a-f]{64}$')
+       or (v_tail is not null and v_tail !~ '^sha256:[0-9a-f]{64}$')
+       or coalesce(v_src_ev, '') = '' or octet_length(v_src_ev) > 256
+       or coalesce(v_idem, '') = '' or octet_length(v_idem) > 256
+       or v_reason not in ('periodic', 'pre_drain', 'preempt', 'turn_end', 'final', 'manual') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+    if p_checkpoint ? 'delta_bytes' and (p_checkpoint -> 'delta_bytes') <> 'null'::jsonb then
+        if coalesce(p_checkpoint ->> 'delta_bytes', '') !~ '^[0-9]{1,16}$' then
+            return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                      'server_time_ms', v_now);
+        end if;
+        v_delta := (p_checkpoint ->> 'delta_bytes')::bigint;
+    end if;
+
+    select j.* into v_j from spawn_remote_jobs j where j.job_id = p_job_id for update;
+    if not found
+       or v_j.node_id is distinct from p_node_id
+       or v_j.lease_epoch is distinct from p_lease_epoch
+       or v_j.state not in ('leased', 'result_pending') then
+        return jsonb_build_object('ok', false, 'error', 'lease_fenced', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    select c.* into v_existing
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.idempotency_key = v_idem;
+    if found then
+        if v_existing.lease_epoch = p_lease_epoch
+           and v_existing.turn_seq = v_turn_seq
+           and v_existing.snapshot_digest = v_snapshot
+           and v_existing.tree_digest = v_tree
+           and v_existing.source_event_id = v_src_ev then
+            return jsonb_build_object(
+                'ok', true, 'dedup', true,
+                'recorded_at_ms', v_existing.recorded_at_ms,
+                'pubkey', v_pub, 'server_time_ms', v_now
+            );
+        end if;
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    select coalesce(max(c.turn_seq), 0) into v_max_seq
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id and c.lease_epoch = p_lease_epoch;
+    if v_turn_seq <= v_max_seq then
+        return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
+                                  'server_time_ms', v_now);
+    end if;
+
+    insert into spawn_remote_checkpoints (
+        job_id, lease_epoch, turn_seq, node_id, snapshot_digest, tree_digest,
+        parent_snapshot_digest, context_bundle_digest, transcript_tail_digest,
+        native_session_id, source_event_id, idempotency_key, reason, summary,
+        delta_bytes, recorded_at_ms
+    ) values (
+        p_job_id, p_lease_epoch, v_turn_seq, p_node_id, v_snapshot, v_tree,
+        v_parent, v_bundle, v_tail,
+        v_native, v_src_ev, v_idem, v_reason, v_summary,
+        v_delta, v_now
+    );
+
+    perform spawn_node_events(jsonb_build_array(jsonb_build_object(
+        'name', v_n.name,
+        'type', 'remote_job.checkpointed',
+        'fields', jsonb_build_object(
+            'job_id', p_job_id, 'lease_epoch', p_lease_epoch, 'turn_seq', v_turn_seq,
+            'snapshot_digest', v_snapshot, 'tree_digest', v_tree, 'reason', v_reason
+        ),
+        'key', 'remote_job:' || p_job_id || ':' || p_lease_epoch || ':ckpt:' || v_turn_seq
+    )));
+
+    return jsonb_build_object(
+        'ok', true, 'dedup', false,
+        'recorded_at_ms', v_now,
+        'pubkey', v_pub, 'server_time_ms', v_now
+    );
+end $$;
+
 -- Owner side (never granted to the gateway). The level-triggered sweep, run
 -- from the integrator's pass: a lease past its time waits `result_pending`
 -- for the configured grace window (default 30 s), then is fenced; a node
@@ -11679,6 +11906,8 @@ begin
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)',
@@ -11699,11 +11928,13 @@ begin
         'spawn_node_gw_spec(text, text, text, jsonb)',
         'spawn_node_gw_result(text, text, bigint, jsonb)',
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
-        'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
+        'spawn_node_gw_agent_events(text, text, text, jsonb)',
+        'spawn_node_gw_cas_auth(text, text, text, bigint, boolean)',
+        'spawn_node_gw_checkpoint(text, text, text, bigint, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from %I', v_role);
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_remote_checkpoints, spawn_node_failover_policy from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
 end
 $$;

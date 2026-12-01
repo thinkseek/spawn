@@ -48,6 +48,7 @@ use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
+use crate::cas_sync::StagingBudget;
 use crate::http::{self, Request, Response};
 use crate::limits::{Class, Limiter, Rates};
 use crate::results::{self, InFlight, Stored};
@@ -81,6 +82,8 @@ pub struct Settings {
     pub artifacts: PathBuf,
     /// Directory where job logs and metadata are persisted.
     pub results: PathBuf,
+    /// Optional D6 CAS root directory for cross-host sync (`SPAWN_NODE_GATEWAY_CAS_DIR`).
+    pub cas_dir: Option<PathBuf>,
     /// Monotonic/wall clock source used for timestamps and signatures.
     pub clock: Clock,
     /// Factory opening a synchronous PostgreSQL store connection per worker.
@@ -94,9 +97,11 @@ pub struct Gateway {
     public_prefix: String,
     artifacts: PathBuf,
     results: PathBuf,
+    pub(crate) cas: Option<Arc<spawn_cas::Store>>,
+    pub(crate) cas_staging: Arc<StagingBudget>,
     clock: Clock,
     connector: Connector,
-    keys: KeyCache,
+    pub(crate) keys: KeyCache,
     limiter: Limiter,
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
@@ -148,7 +153,7 @@ impl Rid {
 
 /// Why a request gets no success answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
+pub(crate) enum Answer {
     Refuse(Refusal),
     /// No such artifact: a signed `404 not_found`.
     NotFound,
@@ -160,7 +165,7 @@ impl From<Refusal> for Answer {
     }
 }
 
-type Flow = Result<Response, Answer>;
+pub(crate) type Flow = Result<Response, Answer>;
 
 /// A checked request, the time it is answered at and what the answer binds.
 #[derive(Clone, Copy)]
@@ -170,7 +175,7 @@ struct Call<'c, 'a> {
     rid: &'c Rid,
 }
 
-const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
+pub(crate) const BAD: Answer = Answer::Refuse(Refusal::BadRequest);
 
 /// `POST /node/v1/spec`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,12 +244,18 @@ impl Gateway {
         // No upload of this process runs yet: under the spool's lock, the
         // spool sweeps what an earlier process left.
         let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES)?;
+        let cas = settings.cas_dir.and_then(|dir| {
+            std::fs::create_dir_all(&dir).ok()?;
+            spawn_cas::Store::open(dir).ok().map(Arc::new)
+        });
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
             public_prefix: settings.public_prefix,
             artifacts: settings.artifacts,
             results: settings.results,
+            cas,
+            cas_staging: Arc::new(StagingBudget::default()),
             clock: settings.clock,
             connector: settings.connector,
             keys: KeyCache::default(),
@@ -366,14 +377,18 @@ impl Gateway {
         let len = content_length(request, method)?;
         if len > verb.body_cap() as u64 {
             return Err(match verb {
-                Verb::Result { .. } => Refusal::TooLarge.into(),
+                Verb::Result { .. } | Verb::CasObjectPut { .. } => Refusal::TooLarge.into(),
                 _ => BAD,
             });
         }
 
         // 2. Pacing.
         let class = match verb {
-            Verb::Artifact(_) | Verb::RegistryManifest => Class::Artifact,
+            Verb::Artifact(_)
+            | Verb::RegistryManifest
+            | Verb::CasHave
+            | Verb::CasObjectGet { .. }
+            | Verb::CasObjectPut { .. } => Class::Artifact,
             _ => Class::Api,
         };
         if !self
@@ -408,12 +423,22 @@ impl Gateway {
             }
             Verb::Artifact(_) => self.artifact(request, &checked),
             Verb::RegistryManifest => self.manifest(&checked, now, rid),
+            Verb::CasHave => self.handle_cas_have(store, &checked, now, rid),
+            Verb::CasObjectGet { digest, query } => {
+                self.handle_cas_object_get(store, &checked, digest, query)
+            }
+            Verb::CasObjectPut { digest, query } => {
+                self.handle_cas_object_put(store, &checked, digest, query, now, rid)
+            }
+            Verb::Checkpoint { job_id } => {
+                self.handle_checkpoint(store, &checked, job_id, now, rid)
+            }
         }
     }
 
     /// Step 5: a cache hit verifies now; a miss is verified against the
     /// ledger's key (verify-then-commit).
-    fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
+    pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<(), Answer> {
         match self.keys.get(&checked.envelope.node_id) {
             Some(cached) => checked
                 .verify(&cached.key)
@@ -441,7 +466,7 @@ impl Gateway {
 
     /// One ledger call on the worker's connection (made when absent); an
     /// error drops the connection and is `503 busy`.
-    fn ledger<T, E: std::fmt::Display>(
+    pub(crate) fn ledger<T, E: std::fmt::Display>(
         &self,
         store: &mut Option<PostgresStore>,
         call: impl FnOnce(&PostgresStore) -> Result<T, E>,
@@ -469,7 +494,12 @@ impl Gateway {
 
     /// The refusal a ledger answer means. `verified`: the request's
     /// signature verified against the key the answer returned.
-    fn refused(&self, answer: &Value, verified: bool, node_id: &str) -> Result<(), Answer> {
+    pub(crate) fn refused(
+        &self,
+        answer: &Value,
+        verified: bool,
+        node_id: &str,
+    ) -> Result<(), Answer> {
         if answer["ok"] == true {
             return if verified {
                 Ok(())
@@ -494,6 +524,7 @@ impl Gateway {
             "stale_boot" => Refusal::StaleBoot,
             "replay" => Refusal::Replay,
             "beat_first" => Refusal::BeatFirst,
+            "lease_fenced" => Refusal::LeaseFenced,
             "bad_request" => Refusal::BadRequest,
             _ => Refusal::Unavailable,
         };
@@ -1026,7 +1057,7 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
 
 /// The node's key in a ledger answer (standard base64, PostgreSQL's
 /// `encode(…, 'base64')`).
-fn ledger_key(answer: &Value) -> Option<PublicKey> {
+pub(crate) fn ledger_key(answer: &Value) -> Option<PublicKey> {
     let text: String = answer["pubkey"]
         .as_str()?
         .chars()

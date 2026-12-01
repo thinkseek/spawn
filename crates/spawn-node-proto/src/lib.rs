@@ -21,8 +21,8 @@ pub mod response;
 
 pub use spawn_cas::Digest;
 pub use spawn_core::node_proto::{
-    Error, Limit, Reaction, Refusal, VERSION, agent_events, artifact_path, check_target, is_job_id,
-    json, refusal, result, spec, strip_public_prefix,
+    Error, Limit, Reaction, Refusal, VERSION, agent, agent_events, artifact_path, cas_sync,
+    check_target, is_job_id, json, refusal, result, spec, strip_public_prefix,
 };
 
 pub use envelope::{Checked, Envelope, Method, NodeSigner, Verb, check_request};

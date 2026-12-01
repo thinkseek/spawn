@@ -987,6 +987,8 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "spawn_mission_caller()",
             "spawn_node_gw_agent_events(text,text,text,jsonb)",
             "spawn_node_gw_beat(text,text,bigint,jsonb)",
+            "spawn_node_gw_cas_auth(text,text,text,bigint,boolean)",
+            "spawn_node_gw_checkpoint(text,text,text,bigint,jsonb)",
             "spawn_node_gw_enroll(bytea,bytea,text,text,jsonb)",
             "spawn_node_gw_result(text,text,bigint,jsonb)",
             "spawn_node_gw_result_preflight(text,text,bigint,text)",
@@ -5837,4 +5839,156 @@ fn an_agent_job_naming_a_gates_inputs_is_never_queued() {
     store
         .remote_job_enqueue(&full)
         .expect("an agent's members only");
+}
+
+#[test]
+fn gateway_cas_auth_and_checkpoint_enforce_lease_monotonicity_and_idempotency() {
+    let (owner, schema) = store("rj_gw_cas_ckpt");
+    let node_a = enroll(&owner, "n_cas_a", 26, &json!({}));
+    let node_b = enroll(&owner, "n_cas_b", 27, &json!({}));
+    beat_and_ensure_spec(&owner, &node_a, 1);
+    beat_and_ensure_spec(&owner, &node_b, 1);
+
+    owner
+        .remote_job_enqueue(&mttr_job("job-ckpt-0001"))
+        .expect("enqueue");
+    let granted = beat_once(&owner, &node_a, &boot(1), 2, &beat(&[], &[], 1, 1000));
+    let epoch = grants(&granted)[0].1;
+
+    let auth_ok = owner
+        .node_gw_cas_auth(&node_a, &boot(1), "job-ckpt-0001", epoch, true, |v| {
+            v["ok"] == true
+        })
+        .expect("auth node a");
+    assert!(auth_ok.committed);
+
+    let wrong_node = owner
+        .node_gw_cas_auth(&node_b, &boot(1), "job-ckpt-0001", epoch, true, |v| {
+            v["ok"] == true
+        })
+        .expect("auth node b");
+    assert!(!wrong_node.committed);
+    assert_eq!(wrong_node.answer["error"], "lease_fenced");
+
+    let snap1 = format!("sha256:{}", "11".repeat(32));
+    let tree1 = format!("sha256:{}", "22".repeat(32));
+    let payload1 = json!({
+        "turn_seq": 1,
+        "snapshot_digest": snap1,
+        "tree_digest": tree1,
+        "source_event_id": "evt-001",
+        "idempotency_key": "idem-001",
+        "reason": "periodic",
+        "delta_bytes": 512,
+    });
+    let c1 = owner
+        .node_gw_checkpoint(&node_a, &boot(1), "job-ckpt-0001", epoch, &payload1, |v| {
+            v["ok"] == true
+        })
+        .expect("ckpt 1");
+    assert!(c1.committed);
+    assert_eq!(c1.answer["dedup"], false);
+    let recorded_ms = c1.answer["recorded_at_ms"]
+        .as_i64()
+        .expect("recorded_at_ms");
+
+    // Identical retry deduplicates cleanly.
+    let c1_retry = owner
+        .node_gw_checkpoint(&node_a, &boot(1), "job-ckpt-0001", epoch, &payload1, |v| {
+            v["ok"] == true
+        })
+        .expect("ckpt 1 retry");
+    assert!(c1_retry.committed);
+    assert_eq!(c1_retry.answer["dedup"], true);
+    assert_eq!(c1_retry.answer["recorded_at_ms"], recorded_ms);
+
+    // Same idempotency_key with different snapshot is rejected (`bad_request`).
+    let mut conflicting = payload1.clone();
+    conflicting["snapshot_digest"] = json!(format!("sha256:{}", "33".repeat(32)));
+    let c1_conflict = owner
+        .node_gw_checkpoint(
+            &node_a,
+            &boot(1),
+            "job-ckpt-0001",
+            epoch,
+            &conflicting,
+            |v| v["ok"] == true,
+        )
+        .expect("ckpt conflict");
+    assert!(!c1_conflict.committed);
+    assert_eq!(c1_conflict.answer["error"], "bad_request");
+
+    // Non-monotonic turn_seq <= 1 is rejected (`bad_request`).
+    let stale_turn = json!({
+        "turn_seq": 1,
+        "snapshot_digest": format!("sha256:{}", "44".repeat(32)),
+        "tree_digest": tree1,
+        "source_event_id": "evt-002",
+        "idempotency_key": "idem-002",
+    });
+    let non_mono = owner
+        .node_gw_checkpoint(
+            &node_a,
+            &boot(1),
+            "job-ckpt-0001",
+            epoch,
+            &stale_turn,
+            |v| v["ok"] == true,
+        )
+        .expect("non-monotonic");
+    assert!(!non_mono.committed);
+    assert_eq!(non_mono.answer["error"], "bad_request");
+
+    // Force lease expiration & sweep -> epoch moves, old epoch gets `lease_fenced`.
+    assert_fenced_cas_and_checkpoint(&owner, &schema, &node_a, "job-ckpt-0001", epoch);
+}
+
+fn assert_fenced_cas_and_checkpoint(
+    owner: &PostgresStore,
+    schema: &common::Schema,
+    node_a: &str,
+    job_id: &str,
+    epoch: i64,
+) {
+    let mut client = admin(schema);
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set lease_expires_ms = spawn_now_ms() - 1000, \
+                    grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .expect("expire lease");
+    let _ = owner
+        .node_sweep()
+        .expect("sweep #1 (leased -> result_pending)");
+    client
+        .batch_execute(&format!(
+            "update spawn_remote_jobs \
+                set grace_until_ms = spawn_now_ms() - 1000 \
+              where job_id = '{job_id}'"
+        ))
+        .expect("expire grace");
+    assert_eq!(owner.node_sweep().expect("sweep #2").fenced, 1);
+
+    let fenced_turn = json!({
+        "turn_seq": 2,
+        "snapshot_digest": format!("sha256:{}", "55".repeat(32)),
+        "tree_digest": format!("sha256:{}", "22".repeat(32)),
+        "source_event_id": "evt-003",
+        "idempotency_key": "idem-003",
+    });
+    let fenced_res = owner
+        .node_gw_checkpoint(node_a, &boot(1), job_id, epoch, &fenced_turn, |v| {
+            v["ok"] == true
+        })
+        .expect("fenced ckpt");
+    assert!(!fenced_res.committed);
+    assert_eq!(fenced_res.answer["error"], "lease_fenced");
+
+    let fenced_auth = owner
+        .node_gw_cas_auth(node_a, &boot(1), job_id, epoch, false, |v| v["ok"] == true)
+        .expect("fenced auth");
+    assert!(!fenced_auth.committed);
+    assert_eq!(fenced_auth.answer["error"], "lease_fenced");
 }
