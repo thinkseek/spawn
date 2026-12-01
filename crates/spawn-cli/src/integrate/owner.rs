@@ -1452,7 +1452,7 @@ impl super::Judge {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn judge_owner_candidate(
+    pub(super) fn judge_owner_candidate(
         &self,
         store: &PostgresStore,
         mirror: &std::path::Path,
@@ -1464,6 +1464,9 @@ impl super::Judge {
         work: &std::path::Path,
     ) -> Result<Judged, Result<serde_json::Value, String>> {
         use crate::gate::RoomFailure;
+        if let Some(refused) = self.remote.refusal("the owner's landing gate") {
+            return Ok(self.no_verdict_kept(store, request, no_verdict(refused), None, false));
+        }
         let mirror_path = mirror.to_string_lossy().to_string();
         // A candidate without the mission's scenarios directory cannot be
         // judged by it: refused, the owner's to fix. Writing its tree out is
@@ -1520,11 +1523,33 @@ impl super::Judge {
             &self.host_load_env,
         );
         let ended = super::now_ms();
+        self.classify_owner_verdict(
+            store,
+            request,
+            mission.id,
+            test_database,
+            started,
+            ended,
+            judged,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_owner_verdict(
+        &self,
+        store: &PostgresStore,
+        request: &Request,
+        mission_id: i64,
+        test_database: bool,
+        started: i64,
+        ended: i64,
+        judged: Result<crate::gate::Verdict, crate::gate::GateFailure>,
+    ) -> Result<Judged, Result<serde_json::Value, String>> {
         // The gate's wall clock, and the mission whose gate judged it, on
         // the judging's record when the gate gave a verdict: the
         // scorecard's gate time counts the run (objective 061).
         let run = GateRun {
-            mission: mission.id,
+            mission: mission_id,
             gate_ms: ended.saturating_sub(started),
         };
         let refuse = |verdict: &str, reason: String, log: &str| {

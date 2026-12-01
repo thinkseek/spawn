@@ -3369,6 +3369,9 @@ impl Integrator {
     /// first ([`warm::Warms::take_over`]), and the warm it cut off is warmed
     /// again for its source's main at the first passes ([`Self::poll_warm`]).
     fn with_warm(self, dir: PathBuf) -> Self {
+        if self.judge.remote.refusal("the base warm").is_some() {
+            return self;
+        }
         let mut warms = warm::Warms::new(self.judge.gate.clone(), self.judge.gate_env.clone(), dir);
         warms.take_over();
         *self.warms.borrow_mut() = Some(warms);
@@ -3413,15 +3416,18 @@ impl Integrator {
             }
             Ok(None) => self,
             Err(error) => {
-                if let Ok(Some(remote::Fallback::RemoteRequired)) = remote::gate_remote(&lookup) {
-                    eprintln!(
-                        "integrate: {error}; {}=node-required: no gate is judged on this host, \
-                         every judging is refused",
-                        remote::GATE_REMOTE_ENV
-                    );
-                    self.judge.remote = remote::Route::Refused(error);
-                } else {
-                    eprintln!("integrate: {error}; every gate is judged on this host");
+                match remote::gate_remote(&lookup) {
+                    Ok(Some(remote::Fallback::RemoteRequired)) | Err(_) => {
+                        eprintln!(
+                            "integrate: {error}; no gate is judged on this host, \
+                             every judging is refused"
+                        );
+                        self.judge.remote = remote::Route::Refused(error);
+                        *self.warms.borrow_mut() = None;
+                    }
+                    _ => {
+                        eprintln!("integrate: {error}; every gate is judged on this host");
+                    }
                 }
                 self
             }
@@ -3432,6 +3438,9 @@ impl Integrator {
     /// ([`remote::Primary`]), its snapshots in `work`.
     fn with_remote_primary(mut self, settings: remote::PrimarySettings, work: PathBuf) -> Self {
         remote::remove_tree(&work);
+        if settings.fallback == remote::Fallback::RemoteRequired {
+            *self.warms.borrow_mut() = None;
+        }
         self.judge.remote = remote::Route::Nodes(Arc::new(remote::Primary::new(settings, work)));
         self
     }
@@ -3483,8 +3492,9 @@ impl Integrator {
             .map(|mut landed| landed.drain(..).collect())
             .unwrap_or_default();
         // A drain starts no warm: the next integrator's gates warm their
-        // base themselves.
-        if self.draining() {
+        // base themselves. Under RemoteRequired / Refused, the thin control
+        // plane runs no local gate warm either.
+        if self.draining() || self.judge.remote.refusal("the base warm").is_some() {
             return;
         }
         let mut warms = self.warms.borrow_mut();
@@ -5486,17 +5496,6 @@ impl Judge {
             .cloned()
             .collect();
         let run_gate = |base: &str, judged: &str| {
-            // SPAWN_GATE_REMOTE=node-required: the head alone is not
-            // judged here either; its re-judging ends refused (an abort
-            // naming remote_required), never a gate on this host.
-            if let Some(refused) = self.remote.refusal("the head's re-judging") {
-                println!(
-                    "integrate: task {}: the head {} alone not judged (remote_required)",
-                    task.id,
-                    judged.get(..12).unwrap_or(judged)
-                );
-                return Err(refused);
-            }
             // The head's run is bound as the candidate's is: read just
             // before its gate starts.
             head_inputs.replace(Some(inputs::read(
@@ -5505,17 +5504,73 @@ impl Judge {
                 scenarios,
                 scenario.as_deref(),
             )));
-            gate::judge(
-                &gate_path,
-                mirror,
-                base,
-                judged,
-                scenarios,
-                scenario.as_deref(),
-                &head_env,
-                gate_wall_clock(),
-                &self.host_load_env,
-            )
+            match &self.remote {
+                remote::Route::Refused(why) => {
+                    println!(
+                        "integrate: task {}: the head {} alone not judged (remote_required)",
+                        task.id,
+                        judged.get(..12).unwrap_or(judged)
+                    );
+                    Err(remote::remote_required(why))
+                }
+                remote::Route::Nodes(primary)
+                    if primary.settings.fallback == remote::Fallback::RemoteRequired =>
+                {
+                    let _ = materialize_candidate(store, &self.root, mirror, judged);
+                    let d6 = repo.d6_workspace();
+                    let d6_head_border = match Self::lookup_d6_snapshot(d6, base) {
+                        Ok(D6SnapshotLookup::Found(_)) => {
+                            Some((Arc::clone(d6.store()), Arc::clone(&**d6.ledger())))
+                        }
+                        Ok(D6SnapshotLookup::NotInD6) | Err(_) => None,
+                    };
+                    let request = remote::PrimaryRequest {
+                        task: task.id,
+                        judging_id: judging::current_id(),
+                        repo: mirror,
+                        base,
+                        candidate: judged,
+                        scenarios,
+                        scenario: scenario.as_deref(),
+                        gate_env: &head_env,
+                        test_database: needs_test_database(scenarios),
+                        d6_border: d6_head_border,
+                    };
+                    let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());
+                    match primary.judge(store, &request, &stopped) {
+                        remote::PrimaryOutcome::Believed(believed) => {
+                            let test_db = needs_test_database(scenarios);
+                            if remote::names_no_work_failure(&believed.verdict, test_db) {
+                                Err(remote::remote_required(&format!(
+                                    "the head's re-judging on {}: node named no failure of the work's",
+                                    believed.job_id
+                                )))
+                            } else {
+                                Ok(believed.verdict)
+                            }
+                        }
+                        remote::PrimaryOutcome::Refused { why }
+                        | remote::PrimaryOutcome::Local { why } => Err(remote::remote_required(
+                            &format!("the head's re-judging: {why}"),
+                        )),
+                        remote::PrimaryOutcome::Stopped => Err(GateFailure::Aborted {
+                            reason: gate::STOPPED.to_string(),
+                            log: String::new(),
+                        }),
+                    }
+                }
+                remote::Route::Here | remote::Route::Nodes(_) => gate::judge(
+                    &gate_path,
+                    mirror,
+                    base,
+                    judged,
+                    scenarios,
+                    scenario.as_deref(),
+                    &head_env,
+                    gate_wall_clock(),
+                    &self.host_load_env,
+                ),
+            }
         };
         // Only a gate that runs on the test database can fail because it
         // did: a mission whose gate needs none ([`NO_TEST_DATABASE`]) has no
@@ -5937,6 +5992,19 @@ impl Judge {
             .iter()
             .find(|(name, _)| name == "SPAWN_GATE_BASE_CHECK")
         {
+            if primary.settings.fallback == remote::Fallback::RemoteRequired {
+                println!(
+                    "integrate: task {}: not judged (remote_required): main is red on {check}",
+                    task.id
+                );
+                return Some(RemoteJudged {
+                    judged: Err(remote::remote_required(&format!(
+                        "main is red on {check}; base check is not run on a thin control plane"
+                    ))),
+                    given: inputs::known(Some(main), Some(candidate)),
+                    env: Value::Null,
+                });
+            }
             println!(
                 "integrate: task {}: judged on this host (fallback_local): main is red on \
                  {check}; the base check runs here",
@@ -5957,7 +6025,26 @@ impl Judge {
             d6_border,
         };
         let stopped = || self.stop.as_ref().is_some_and(|stop| stop.by().is_some());
-        match primary.judge(store, &request, &stopped) {
+        let outcome = primary.judge(store, &request, &stopped);
+        Self::interpret_remote_outcome(
+            task.id,
+            main,
+            candidate,
+            test_database,
+            primary.settings.fallback,
+            outcome,
+        )
+    }
+
+    fn interpret_remote_outcome(
+        task_id: i64,
+        main: &str,
+        candidate: &str,
+        test_database: bool,
+        fallback: remote::Fallback,
+        outcome: remote::PrimaryOutcome,
+    ) -> Option<RemoteJudged> {
+        match outcome {
             remote::PrimaryOutcome::Believed(believed) => {
                 let remote::Believed {
                     verdict,
@@ -5966,14 +6053,19 @@ impl Judge {
                     job_id,
                     belief,
                 } = *believed;
-                // A rejection with no failure of the work's (connection or
-                // database errors only) is judged here
-                // ([`remote::names_no_work_failure`]).
                 if remote::names_no_work_failure(&verdict, test_database) {
+                    if fallback == remote::Fallback::RemoteRequired {
+                        return Some(RemoteJudged {
+                            judged: Err(remote::remote_required(&format!(
+                                "node rejection on {job_id} names no failure of the work's"
+                            ))),
+                            given: inputs::known(Some(main), Some(candidate)),
+                            env: Value::Null,
+                        });
+                    }
                     println!(
-                        "integrate: task {}: the node's rejection on {job_id} names no failure \
-                         of the work's ({belief} not applied): judged on this host",
-                        task.id
+                        "integrate: task {task_id}: the node's rejection on {job_id} names no \
+                         failure of the work's ({belief} not applied): judged on this host"
                     );
                     return None;
                 }
@@ -5984,19 +6076,11 @@ impl Judge {
                 })
             }
             remote::PrimaryOutcome::Local { why } => {
-                println!(
-                    "integrate: task {}: judged on this host (fallback_local): {why}",
-                    task.id
-                );
+                println!("integrate: task {task_id}: judged on this host (fallback_local): {why}");
                 None
             }
-            // SPAWN_GATE_REMOTE=node-required: this host compiles nothing,
-            // so a gate no node judged ends without a verdict (fail closed).
             remote::PrimaryOutcome::Refused { why } => {
-                println!(
-                    "integrate: task {}: not judged (remote_required): {why}",
-                    task.id
-                );
+                println!("integrate: task {task_id}: not judged (remote_required): {why}");
                 Some(RemoteJudged {
                     judged: Err(remote::remote_required(&why)),
                     given: inputs::known(Some(main), Some(candidate)),

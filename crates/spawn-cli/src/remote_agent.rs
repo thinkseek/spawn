@@ -24,6 +24,98 @@
 //! - `bridge.rs`: untouched. A remote session's transcript never reaches
 //!   this host; its events arrive already fused through `agent-events`.
 
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use spawn_core::node_proto::agent::{Attendance, agent_grant};
+use spawn_core::node_proto::grant::AgentInputs;
+use spawn_core::node_proto::is_job_id;
+use spawn_core::node_proto::json::OrderedMap;
+use spawn_postgres::{PostgresStore, RemoteJobKind, RemoteJobSpec};
+
+/// Input specification for enqueueing a remote agent job (`kind = 'agent'`).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteAgentJobSpec {
+    pub(crate) job_id: String,
+    pub(crate) cell_id: Option<String>,
+    pub(crate) priority: Option<i32>,
+    pub(crate) mission_id: Option<i64>,
+    pub(crate) task_id: Option<i64>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) attendance: Attendance,
+    pub(crate) timeout_s: u64,
+    pub(crate) inputs: AgentInputs,
+    pub(crate) env: OrderedMap<String>,
+    pub(crate) requires: BTreeMap<String, String>,
+    pub(crate) max_attempts: Option<i32>,
+    pub(crate) queue_wait_ms: Option<i64>,
+}
+
+/// Validates and enqueues a `kind = 'agent'` job into `spawn_remote_jobs`.
+#[allow(dead_code)]
+pub(crate) fn enqueue_remote_agent_job(
+    store: &PostgresStore,
+    spec: &RemoteAgentJobSpec,
+) -> Result<String, String> {
+    if !is_job_id(&spec.job_id) {
+        return Err(format!("invalid remote job id {:?}", spec.job_id));
+    }
+    if spec.timeout_s == 0 {
+        return Err("invalid remote agent timeout_s 0".to_string());
+    }
+    // Validate grant contract (inputs, AGENT_GRANT_ENV, JSON integer safety, 8 KiB wire cap)
+    // before writing anything to PostgreSQL.
+    let probe = spawn_core::node_proto::agent::AgentLease {
+        job_id: &spec.job_id,
+        lease_epoch: 1,
+        attempt: 1,
+        node_id: "0000000000000000000000000000000000000000000000000000000000000000",
+        expires_ms: 1_800_000_000_000,
+    };
+    agent_grant(probe, spec.inputs.clone(), spec.env.clone(), spec.timeout_s)
+        .map_err(|error| error.to_string())?;
+
+    let attendance = match spec.attendance {
+        Attendance::Unattended => "unattended",
+        Attendance::Attended => "attended",
+    };
+    let mut payload = json!({
+        "timeout_s": spec.timeout_s,
+        "attendance": attendance,
+        "inputs": spec.inputs,
+        "env": spec.env,
+        "requires": spec.requires,
+    });
+    if let (Some(agent_id), Some(session_id)) = (&spec.agent_id, &spec.session_id)
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("agent_id".to_string(), json!(agent_id));
+        obj.insert("session_id".to_string(), json!(session_id));
+    }
+
+    let cost = BTreeMap::from([(format!("agent_{}", spec.inputs.engine), 1_i64)]);
+    let remote_spec = RemoteJobSpec {
+        job_id: spec.job_id.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: spec.cell_id.clone(),
+        priority: spec.priority,
+        judging_id: None,
+        mission_id: spec.mission_id,
+        task_id: spec.task_id,
+        spec: payload,
+        requires: spec.requires.clone(),
+        cost,
+        base_commit: None,
+        max_attempts: spec.max_attempts,
+        queue_wait_ms: spec.queue_wait_ms,
+    };
+    store
+        .remote_job_enqueue(&remote_spec)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -204,5 +296,208 @@ mod tests {
             .expect("answered");
         assert_eq!(stale.answer["error"], "stale_boot");
         assert_eq!(ledger.observed(&session).len(), 2);
+    }
+
+    fn enroll_agent_node(
+        ledger: &Ledger,
+        name: &str,
+        seed_byte: u8,
+        node_spec: &Value,
+        free_sandbox: u64,
+    ) -> (String, Value) {
+        let token = [seed_byte; 32];
+        let pubkey = [seed_byte.wrapping_add(100); 32];
+        let spec_bytes = serde_json::to_vec(node_spec).unwrap();
+        let sha = spawn_core::node_proto::codec::sha256_hex(&spec_bytes);
+        ledger
+            .store
+            .node_enroll_token(name, None, &token, 600_000)
+            .expect("enroll token");
+        let enrolled = ledger
+            .store
+            .node_gw_enroll(
+                &NodeEnroll {
+                    token_sha256: &token,
+                    pubkey: &pubkey,
+                    boot_id: BOOT,
+                    spec_sha256: &sha,
+                    spec: node_spec,
+                },
+                |a| a["ok"] == true,
+            )
+            .expect("enroll");
+        assert!(enrolled.committed, "{}", enrolled.answer);
+        let node_id = enrolled.answer["node_id"].as_str().unwrap().to_string();
+        let beat_body = json!({
+            "v": 1, "cell_id": "c0", "state": "idle", "spec_sha256": sha,
+            "capacities": {
+                spawn_core::node_proto::agent::SANDBOX_POOL: {"free": free_sandbox, "total": free_sandbox},
+                "agent_claude": {"free": 2, "total": 2}
+            },
+            "tmpfs_budget_mb": {"free": 65536, "total": 262_144},
+            "leases": [], "lease_results_pending": [], "warm_bases": [], "edge": "timer"
+        });
+        let beaten = ledger
+            .store
+            .node_gw_beat(&node_id, BOOT, 1, &beat_body, |a| a["ok"] == true)
+            .expect("beat");
+        assert!(beaten.committed, "{}", beaten.answer);
+        (node_id, beaten.answer)
+    }
+
+    fn sample_agent_spec(job_id: &str) -> super::RemoteAgentJobSpec {
+        use std::collections::BTreeMap;
+
+        use spawn_core::node_proto::agent::Attendance;
+        use spawn_core::node_proto::grant::{AgentInputs, PromptMode};
+
+        super::RemoteAgentJobSpec {
+            job_id: job_id.to_string(),
+            cell_id: None,
+            priority: None,
+            mission_id: None,
+            task_id: None,
+            agent_id: None,
+            session_id: None,
+            attendance: Attendance::Unattended,
+            timeout_s: 3600,
+            inputs: AgentInputs {
+                engine: "claude".into(),
+                terminal: Some("t7".into()),
+                working_dir: Some("spawn".into()),
+                prompt_mode: Some(PromptMode::Oneshot),
+                initial_prompt: Some("Solve issue #344".into()),
+                resume_native_session_id: None,
+                model: Some("claude-opus-5-5".into()),
+                turn_timeout_s: Some(900),
+                herdr_session: None,
+                snapshot_digest: None,
+                workspace_ref: None,
+            },
+            env: [("LANG".to_string(), "C.UTF-8".to_string())]
+                .into_iter()
+                .collect(),
+            requires: BTreeMap::new(),
+            max_attempts: None,
+            queue_wait_ms: None,
+        }
+    }
+
+    fn verify_grant_and_cost(ledger: &Ledger, node: &str, beat_ans: &Value, job_id: &str) {
+        use spawn_core::node_proto::agent::{agent_grant, read_grant};
+        use spawn_core::node_proto::grant::{AgentInputs, JobKind};
+        use spawn_core::node_proto::json::OrderedMap;
+
+        let g = &beat_ans["grants"].as_array().expect("grants")[0];
+        let bytes = agent_grant(
+            spawn_core::node_proto::agent::AgentLease {
+                job_id: g["job_id"].as_str().unwrap(),
+                lease_epoch: g["lease_epoch"].as_u64().unwrap(),
+                attempt: g["attempt"].as_u64().unwrap(),
+                node_id: node,
+                expires_ms: 1_800_000_000_000,
+            },
+            serde_json::from_value::<AgentInputs>(g["spec"]["inputs"].clone()).unwrap(),
+            serde_json::from_value::<OrderedMap<String>>(g["spec"]["env"].clone()).unwrap(),
+            g["spec"]["timeout_s"].as_u64().unwrap(),
+        )
+        .unwrap()
+        .to_bytes();
+        assert_eq!(read_grant(&bytes).expect("read_grant").kind, JobKind::Agent);
+
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let mut push_val: Value = serde_json::from_str(GO_PUSH).unwrap();
+        push_val["events"][0]["kind"]["detail"]["observed_at_ms"] = json!(now);
+        push_val["events"][1]["kind"]["detail"]["observed_at_ms"] = json!(now);
+        let push = NodeAgentEventsPush::parse(&serde_json::to_vec(&push_val).unwrap()).unwrap();
+        let pushed = ledger
+            .store
+            .node_gw_agent_events(node, BOOT, "t7", &push.sanitized_ledger_payload(), |a| {
+                a["ok"] == true
+            })
+            .expect("events");
+        assert!(
+            pushed.committed
+                && pushed.answer["execution_id"] == format!("exec_{}_e1", job_id.replace('.', "_"))
+        );
+
+        let _ = crate::cost::record(&ledger.store, &crate::cost::Prices::built_in())
+            .expect("cost record");
+        let window = crate::cost::window(&ledger.store, "24h", 86_400_000).expect("cost window");
+        assert!(
+            window["total"]["usd"].as_f64().unwrap_or(0.0) > 0.0,
+            "{window}"
+        );
+    }
+
+    #[test]
+    fn golden_demo_4_remote_agent_eligibility_usage_and_cost_window() {
+        use spawn_core::node_proto::agent::{HERDR_VERSION, SANDBOX_LABEL, SANDBOX_POOL};
+
+        let ledger = Ledger::new("golden_demo_4");
+        let job_id = "agent-0123456789ab-demo0004";
+        assert_eq!(
+            super::enqueue_remote_agent_job(&ledger.store, &sample_agent_spec(job_id))
+                .expect("enqueue"),
+            job_id
+        );
+
+        for (name, seed, sandbox, bad_spec) in [
+            (
+                "old-no-hc",
+                11_u8,
+                4_u64,
+                json!({
+                    "v": 1, "name": "old-no-hc", "cell_id": "c0", "labels": [SANDBOX_LABEL],
+                    "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2}, "holds": {}
+                }),
+            ),
+            (
+                "unisolated-mac",
+                12,
+                0,
+                json!({
+                    "v": 1, "name": "unisolated-mac", "cell_id": "c0", "labels": ["darwin"],
+                    "capacities_total": {SANDBOX_POOL: 0, "agent_claude": 2},
+                    "versions": {HERDR_VERSION: "0.4.1"}, "holds": {}
+                }),
+            ),
+            (
+                "zero-engine",
+                13,
+                4,
+                json!({
+                    "v": 1, "name": "zero-engine", "cell_id": "c0", "labels": [SANDBOX_LABEL],
+                    "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 0},
+                    "versions": {HERDR_VERSION: "0.4.1"}, "holds": {}
+                }),
+            ),
+        ] {
+            let (_, ans) = enroll_agent_node(&ledger, name, seed, &bad_spec, sandbox);
+            assert_eq!(
+                ans["grants"].as_array().map_or(0, Vec::len),
+                0,
+                "{name}: {ans}"
+            );
+        }
+
+        let ok_spec = json!({
+            "v": 1, "name": "n252-ok", "cell_id": "c0", "labels": ["linux", SANDBOX_LABEL],
+            "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2},
+            "versions": {HERDR_VERSION: "0.4.1"}, "holds": {}
+        });
+        let (node, beat_ans) = enroll_agent_node(&ledger, "n252-ok", 99, &ok_spec, 4);
+        assert_eq!(
+            beat_ans["grants"].as_array().map_or(0, Vec::len),
+            1,
+            "{beat_ans}"
+        );
+        verify_grant_and_cost(&ledger, &node, &beat_ans, job_id);
     }
 }
