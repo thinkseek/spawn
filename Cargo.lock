@@ -891,6 +891,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "spawn-check"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "serde",
+ "serde_json",
+ "syn",
+ "thiserror",
+]
+
+[[package]]
 name = "spawn-cli"
 version = "0.1.0"
 dependencies = [
@@ -932,6 +943,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "spawn-core",
+ "thiserror",
+]
+
+[[package]]
+name = "spawn-gate"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "spawn-check",
+ "spawn-sandbox",
  "thiserror",
 ]
 
@@ -1020,6 +1043,15 @@ dependencies = [
  "spawn-kdf",
  "spawn-postgres",
  "whoami",
+]
+
+[[package]]
+name = "spawn-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
