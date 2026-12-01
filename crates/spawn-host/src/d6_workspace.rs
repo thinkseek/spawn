@@ -52,7 +52,7 @@ use crate::cas_merkle::format_commit_body;
 use crate::cas_merkle::{
     BUILD_OUTPUT as D6_BUILD_OUTPUT, CasMerkleStore, D6RefKind, D6StoreError, LedgerRef,
     LedgerSnapshot, PublishCommitV2Request, PublishRequest, PublishedSnapshot, RefLedger,
-    RefsJournalLock, ScannedEntry, ScannedKind, TrackedSetPolicy,
+    RefsJournalLock, ScannedEntry, ScannedKind, SnapshotRecord, TrackedSetPolicy,
 };
 use crate::d6_layer0::{
     ExistingDestPolicy, Layer0MaterializeReport, Layer0Options, materialize_layer0,
@@ -411,6 +411,12 @@ impl<T: RefLedger + ?Sized> RefLedger for Arc<T> {
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError> {
         (**self).record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    // The inner ledger's batched write, never the trait's per-commit
+    // default: the live workspace reaches PostgreSQL through this `Arc`.
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        (**self).record_snapshots(rows)
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
