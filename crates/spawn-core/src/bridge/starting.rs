@@ -63,6 +63,7 @@ impl Bridge {
             Ok(length) => length.flatten(),
             Err(why) => return finished(self.give_up_mount(claimed, &workspace, why)),
         };
+        let (native, transcript_from) = resumable(claimed, driver, native, transcript_from, report);
         self.link_parent_session(claimed, parent, &workspace)?;
         // The host's preparation of the mounted workspace (a contracted
         // task's context) comes before anything is launched in it.
@@ -336,5 +337,36 @@ impl Bridge {
         };
         self.prepared.insert(claimed.command_id, prepared.clone());
         Ok(Ok(prepared))
+    }
+}
+
+/// What a resume resumes: `native` and its transcript's length, or nothing
+/// when the Bridge named that session for an engine that never wrote its
+/// transcript (one stopped at a first-run screen before its first prompt,
+/// say). A resume of such a session exits at once, and so would every retry:
+/// its engine starts afresh under a native session of its own, as a start's
+/// does, and the prompt is typed all the same. An engine that names its own
+/// sessions ([`SessionBinding::Reported`]) used the one it reported, which
+/// is resumed whatever the Bridge finds on disk.
+fn resumable<'a>(
+    claimed: &Claimed,
+    driver: &dyn AgentDriver,
+    native: Option<&'a str>,
+    transcript_from: Option<u64>,
+    report: &mut TickReport,
+) -> (Option<&'a str>, Option<u64>) {
+    match native {
+        Some(id)
+            if driver.session_binding().binding() == SessionBinding::Assigned
+                && transcript_from.unwrap_or(0) == 0 =>
+        {
+            report.warnings.push(format!(
+                "{}: native session {id} wrote no transcript, so there is nothing to resume; \
+                 its engine starts afresh",
+                claimed.session_id
+            ));
+            (None, None)
+        }
+        native => (native, transcript_from),
     }
 }
