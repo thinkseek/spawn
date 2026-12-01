@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { FeatureLocale, FeatureMission, RelationKind } from "../../features";
 import {
@@ -28,23 +28,38 @@ import {
   stateLabel,
 } from "../../features";
 import type {
+  CanvasGestures,
+  CanvasPoint,
+  CanvasPointer,
+  CanvasView,
   FeatureMindMapTree,
   GraphGroupingMode,
+  MindMapLayout,
   MindMapRelationEdge,
+  MindMapViewport,
+  PointerDevice,
   PositionedMindMapNode,
   RelationIndex,
 } from "../../featuresGraph";
 import {
+  MIND_MAP_MIN_ZOOM,
+  NO_GESTURES,
   RELATION_META,
   allBranchIds,
   ancestorsOf,
   defaultExpandedIds,
+  gestureEnd,
+  gesturePointerDown,
+  gesturePointerMove,
+  gesturePointerUp,
   layoutMindMap,
   mindMapGraphIdentity,
   mindMapNodeTitle,
+  moveViewport,
   reconcileExpandedIds,
   shouldAutoFitOnInspectorToggle,
   shouldAutoFitOnRefresh,
+  wheelZoomFactor,
 } from "../../featuresGraph";
 import { FOCUS_RING, chip, cx, tr, useLocale } from "../ui";
 
@@ -66,10 +81,26 @@ export interface FeatureMindMapProps {
   canvasOverlay?: ReactNode;
 }
 
-const MIN_ZOOM = 0.28;
-const MAX_ZOOM = 1.9;
+function canvasPoint(canvas: HTMLElement, event: { clientX: number; clientY: number }): CanvasPoint {
+  const rect = canvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
 
-/** Interactive Mind-Map canvas with drag pan, wheel/button zoom, expand/collapse
+function canvasPointer(event: Pick<PointerEvent, "pointerId" | "pointerType" | "clientX" | "clientY">): CanvasPointer {
+  const device = event.pointerType === "mouse" || event.pointerType === "pen" ? event.pointerType : "touch";
+  return { id: event.pointerId, device, x: event.clientX, y: event.clientY };
+}
+
+function canvasView(canvas: HTMLElement, viewport: MindMapViewport): CanvasView {
+  const rect = canvas.getBoundingClientRect();
+  return { viewport, corner: { x: rect.left, y: rect.top } };
+}
+
+// What a press on the map can click: a card or one of its buttons.
+const CONTROLS = "button, input, a, [data-mindmap-node='true']";
+
+/** Interactive Mind-Map canvas: drag (from anywhere, cards included) or
+ * pinch with mouse, touch or pen, wheel/button zoom, expand/collapse
  * branches, live search with ancestor auto-expansion, and curved directed
  * typed-relation overlay edges. */
 export function FeatureMindMap({
@@ -93,18 +124,22 @@ export function FeatureMindMap({
     () => new Set<RelationKind>(RELATION_KINDS),
   );
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [transform, setTransform] = useState<{ x: number; y: number; scale: number }>({
-    x: 24,
-    y: 24,
-    scale: 1,
-  });
+  // The viewport renders from state; event handlers compute from the ref,
+  // which `setViewport` keeps equal to the latest value set.
+  const [transform, setTransform] = useState<MindMapViewport>({ x: 24, y: 24, scale: 1 });
+  const transformRef = useRef<MindMapViewport>(transform);
   const [dragging, setDragging] = useState(false);
-  const dragOriginRef = useRef<{
-    clientX: number;
-    clientY: number;
-    startX: number;
-    startY: number;
-  } | null>(null);
+  const gesturesRef = useRef<CanvasGestures>(NO_GESTURES);
+  // What each pointer that is down pressed: a control, or the canvas.
+  const pressTargetsRef = useRef(new Map<number, Element>());
+  // The click that ends a drag is not a click on what the drag began on: each
+  // pointer whose drag ended, until that pointer presses again.
+  const swallowPointersRef = useRef(new Set<number>());
+
+  const setViewport = useCallback((next: MindMapViewport) => {
+    transformRef.current = next;
+    setTransform(next);
+  }, []);
 
   const graphIdentity = mindMapGraphIdentity(mission, tree);
   const prevGraphIdentityRef = useRef<string | null>(graphIdentity);
@@ -169,11 +204,11 @@ export function FeatureMindMap({
     const pad = 28;
     const scaleX = (rect.width - pad * 2) / Math.max(width, 1);
     const scaleY = (rect.height - pad * 2) / Math.max(height, 1);
-    const scale = Math.min(1, Math.max(MIN_ZOOM, Math.min(scaleX, scaleY)));
+    const scale = Math.min(1, Math.max(MIND_MAP_MIN_ZOOM, Math.min(scaleX, scaleY)));
     const x = Math.max(pad, (rect.width - width * scale) / 2);
     const y = Math.max(pad, (rect.height - height * scale) / 2);
-    setTransform({ x, y, scale });
-  }, []);
+    setViewport({ x, y, scale });
+  }, [setViewport]);
 
   const handleFitClick = useCallback(() => {
     userTransformedRef.current = false;
@@ -229,17 +264,15 @@ export function FeatureMindMap({
     const el = viewportRef.current;
     if (!pos || !el) return;
     const rect = el.getBoundingClientRect();
-    setTransform((prev) => {
-      const scale = Math.max(prev.scale, 0.85);
-      const centerX = pos.x + pos.width / 2;
-      const centerY = pos.y + pos.height / 2;
-      return {
-        scale,
-        x: rect.width / 2 - centerX * scale,
-        y: rect.height / 2 - centerY * scale,
-      };
+    const scale = Math.max(transformRef.current.scale, 0.85);
+    const centerX = pos.x + pos.width / 2;
+    const centerY = pos.y + pos.height / 2;
+    setViewport({
+      scale,
+      x: rect.width / 2 - centerX * scale,
+      y: rect.height / 2 - centerY * scale,
     });
-  }, [focusTrigger, selectedNodeId, layout.nodeMap]);
+  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport]);
 
   const activeFocusId = hoveredNodeId ?? selectedNodeId;
 
@@ -282,23 +315,18 @@ export function FeatureMindMap({
     setFitRequest((n) => n + 1);
   }, [branchIds, fullyExpanded, tree.rootId]);
 
-  const zoomBy = useCallback((factor: number) => {
-    userTransformedRef.current = true;
-    const el = viewportRef.current;
-    setTransform((prev) => {
-      const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
-      if (!el) return { ...prev, scale: nextScale };
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const el = viewportRef.current;
+      if (!el) return;
+      userTransformedRef.current = true;
       const rect = el.getBoundingClientRect();
-      const cx = rect.width / 2;
-      const cy = rect.height / 2;
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        x: cx - (cx - prev.x) * ratio,
-        y: cy - (cy - prev.y) * ratio,
-      };
-    });
-  }, []);
+      const center = { x: rect.width / 2, y: rect.height / 2 };
+      const prev = transformRef.current;
+      setViewport(moveViewport(prev, center, center, prev.scale * factor));
+    },
+    [setViewport],
+  );
 
   // Attach a non-passive wheel listener so preventDefault reliably suppresses
   // parent scrolling while zooming the mind map.
@@ -308,64 +336,137 @@ export function FeatureMindMap({
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       userTransformedRef.current = true;
-      const rect = el.getBoundingClientRect();
-      const pointerX = event.clientX - rect.left;
-      const pointerY = event.clientY - rect.top;
-      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-      setTransform((prev) => {
-        const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
-        const ratio = nextScale / prev.scale;
-        return {
-          scale: nextScale,
-          x: pointerX - (pointerX - prev.x) * ratio,
-          y: pointerY - (pointerY - prev.y) * ratio,
-        };
-      });
+      const at = canvasPoint(el, event);
+      const prev = transformRef.current;
+      const factor = wheelZoomFactor(event.deltaY, event.deltaMode, event.ctrlKey);
+      setViewport(moveViewport(prev, at, at, prev.scale * factor));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, []);
+  }, [setViewport]);
 
-  const handlePointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      const target = event.target as HTMLElement;
-      if (target.closest("button, input, a, [data-mindmap-node='true']")) return;
-      event.currentTarget.setPointerCapture(event.pointerId);
-      setDragging(true);
-      dragOriginRef.current = {
-        clientX: event.clientX,
-        clientY: event.clientY,
-        startX: transform.x,
-        startY: transform.y,
-      };
-    },
-    [transform.x, transform.y],
-  );
-
-  const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    const origin = dragOriginRef.current;
-    if (!origin) return;
-    const dx = event.clientX - origin.clientX;
-    const dy = event.clientY - origin.clientY;
-    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-      userTransformedRef.current = true;
-    }
-    setTransform((prev) => ({
-      ...prev,
-      x: origin.startX + dx,
-      y: origin.startY + dy,
-    }));
-  }, []);
-
-  const handlePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
-    if (dragOriginRef.current) {
-      dragOriginRef.current = null;
-      setDragging(false);
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
+  // Drag and pinch. The canvas is `touch-action: none`, so a finger reaches
+  // it instead of scrolling the page. The page reports every pointer
+  // (window listeners, capture phase), so a pointer that leaves the canvas,
+  // or whose card leaves the page, is still followed, and a release or a new
+  // press elsewhere is seen. What the pointers do is `CanvasGestures`
+  // (featuresGraph.ts); here it meets the DOM: capture, clicks, the dragging
+  // state, and the viewport.
+  const follow = useCallback((canvas: HTMLElement, next: CanvasGestures, pointer?: CanvasPointer) => {
+    const before = gesturesRef.current;
+    gesturesRef.current = next;
+    for (const device of Object.keys(next) as PointerDevice[]) {
+      const was = before[device];
+      // A drag that ended, released or taken over: its pointers' next clicks
+      // are the drag's own.
+      if (was.kind === "move" && next[device].kind === "idle") {
+        for (const held of was.pointers) swallowPointersRef.current.add(held.id);
       }
     }
+    // A pointer that moves the map is captured by the canvas: its release and
+    // its click land on the canvas, not on the card it began on, and the
+    // cards it passes over do not light up.
+    if (pointer) {
+      const gesture = next[pointer.device];
+      const moving = gesture.kind === "move" && gesture.pointers.some((held) => held.id === pointer.id);
+      if (moving && !canvas.hasPointerCapture(pointer.id)) canvas.setPointerCapture(pointer.id);
+    }
+    setDragging(Object.values(next).some((each) => each.kind === "move"));
+  }, []);
+
+  useEffect(() => {
+    // The gestures as `device` finds them: a press, or still pointers, one
+    // of whose cards or buttons has left the page, is over before a pointer
+    // moves or another joins. A gesture that moves the map holds the map.
+    const current = (device: PointerDevice) => {
+      const gestures = gesturesRef.current;
+      const gesture = gestures[device];
+      const pressing = gesture.kind === "press" ? [gesture.pointer] : gesture.kind === "still" ? gesture.pointers : [];
+      const gone = pressing.some((held) => !pressTargetsRef.current.get(held.id)?.isConnected);
+      return gone ? gestureEnd(gestures, device) : gestures;
+    };
+    const down = (event: PointerEvent) => {
+      const canvas = viewportRef.current;
+      if (!canvas) return;
+      const pointer = canvasPointer(event);
+      const gestures = current(pointer.device);
+      const target = event.target instanceof Element && canvas.contains(event.target) ? event.target : null;
+      let next: CanvasGestures;
+      if (target && event.button === 0) {
+        next = gesturePointerDown(gestures, pointer, event.isPrimary, canvasView(canvas, transformRef.current));
+        const control = target.closest(CONTROLS);
+        pressTargetsRef.current.set(pointer.id, control ?? canvas);
+        const pressed = next[pointer.device];
+        // A press on the map itself is held by the canvas, as on main, so its
+        // moves arrive even past the window's edge. A press on a card or a
+        // button keeps its own click.
+        if (pressed.kind === "press" && pressed.pointer === pointer && !control) canvas.setPointerCapture(pointer.id);
+      } else {
+        // A primary pointer goes down only when its device's earlier
+        // pointers are up: a gesture still going missed its release.
+        next = event.isPrimary ? gestureEnd(gestures, pointer.device) : gestures;
+      }
+      follow(canvas, next, pointer);
+      swallowPointersRef.current.delete(pointer.id);
+    };
+    const end = (event: PointerEvent) => {
+      const canvas = viewportRef.current;
+      const pointer = canvasPointer(event);
+      pressTargetsRef.current.delete(pointer.id);
+      if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
+      follow(canvas, gesturePointerUp(gesturesRef.current, pointer, canvasView(canvas, transformRef.current)), pointer);
+    };
+    const move = (event: PointerEvent) => {
+      const canvas = viewportRef.current;
+      const pointer = canvasPointer(event);
+      if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
+      // Released where no release reached the page.
+      if (event.buttons === 0) return end(event);
+      const moved = gesturePointerMove(current(pointer.device), pointer, canvasView(canvas, transformRef.current));
+      follow(canvas, moved.gestures, pointer);
+      if (moved.viewport) {
+        userTransformedRef.current = true;
+        setViewport(moved.viewport);
+      }
+    };
+    // While another tab or window has focus, the page sees no pointer, and a
+    // release there never reaches it. Every gesture ends, and the canvas lets
+    // go of the pointers it holds, so the next press goes where it lands.
+    const blur = () => {
+      const canvas = viewportRef.current;
+      if (!canvas) return;
+      // The pointers the canvas may hold: every gesture's, and those of a move
+      // another device took over, which keep their capture until released.
+      const held = new Set(swallowPointersRef.current);
+      for (const gesture of Object.values(gesturesRef.current)) {
+        if (gesture.kind === "press") held.add(gesture.pointer.id);
+        if (gesture.kind === "still" || gesture.kind === "move") for (const { id } of gesture.pointers) held.add(id);
+      }
+      for (const id of held) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+      pressTargetsRef.current.clear();
+      follow(canvas, NO_GESTURES);
+    };
+    // Capture phase: nothing on the page can stop these from arriving.
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
+      window.removeEventListener("blur", blur);
+    };
+  }, [follow, setViewport]);
+
+  const handleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    // A click names the pointer that made it; a keyboard click names none.
+    const { pointerId } = event.nativeEvent as Partial<PointerEvent>;
+    if (pointerId === undefined || !swallowPointersRef.current.delete(pointerId)) return;
+    event.stopPropagation();
+    event.preventDefault();
   }, []);
 
   const toggleRelationKind = useCallback((kind: RelationKind) => {
@@ -601,103 +702,45 @@ export function FeatureMindMap({
       <div
         ref={viewportRef}
         data-mindmap-canvas="true"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onClickCapture={handleClickCapture}
         className={cx(
-          "relative min-w-0 flex-1 overflow-hidden select-none bg-page-canvas",
+          "relative min-w-0 flex-1 touch-none overflow-hidden select-none bg-page-canvas",
           dragging ? "cursor-grabbing" : "cursor-grab",
         )}
-        style={{
-          backgroundImage:
-            "radial-gradient(circle, var(--line) 1px, transparent 1px)",
-          backgroundSize: "20px 20px",
-          backgroundPosition: `${transform.x % 20}px ${transform.y % 20}px`,
-        }}
       >
+        {/* The dot grid and the map each get their own compositor layer while
+            a gesture runs: the GPU moves what is drawn instead of repainting
+            it every frame. Dropped after, so text is drawn sharp again at the
+            new zoom. The grid overhangs by one cell to shift within it. */}
         <div
-          className="absolute top-0 left-0 origin-top-left"
+          aria-hidden="true"
+          className={cx("pointer-events-none absolute -inset-[20px]", dragging && "will-change-transform")}
+          style={{
+            backgroundImage: "radial-gradient(circle, var(--line) 1px, transparent 1px)",
+            backgroundSize: "20px 20px",
+            transform: `translate(${transform.x % 20}px, ${transform.y % 20}px)`,
+          }}
+        />
+        <div
+          className={cx("absolute top-0 left-0 origin-top-left", dragging && "will-change-transform")}
           style={{
             width: layout.width,
             height: layout.height,
             transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`,
           }}
         >
-          {/* SVG Layer: Hierarchy curves + Typed relation arcs */}
-          <svg
-            width={layout.width}
-            height={layout.height}
-            className="pointer-events-none absolute inset-0 overflow-visible"
-            aria-hidden="true"
-          >
-            <defs>
-              {RELATION_KINDS.map((kind) => (
-                <marker
-                  key={kind}
-                  id={`arrow-${kind}`}
-                  viewBox="0 0 10 10"
-                  refX="8.5"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill={RELATION_META[kind].strokeVar} />
-                </marker>
-              ))}
-            </defs>
-
-            {/* Hierarchy Bezier edges */}
-            <g>
-              {layout.hierarchyEdges.map((edge) => {
-                const highlighted =
-                  activeFocusId !== null &&
-                  (edge.sourceId === activeFocusId || edge.targetId === activeFocusId);
-                return (
-                  <path
-                    key={edge.id}
-                    d={edge.path}
-                    fill="none"
-                    stroke={highlighted ? "var(--accent-ink)" : "var(--line-strong)"}
-                    strokeWidth={highlighted ? 2.25 : 1.5}
-                    opacity={activeFocusId && !highlighted ? 0.45 : 0.9}
-                  />
-                );
-              })}
-            </g>
-
-            {/* Cross-cutting typed relation edges */}
-            <g>
-              {layout.relationEdges.map((edge) => (
-                <RelationArc
-                  key={edge.id}
-                  edge={edge}
-                  activeFocusId={activeFocusId}
-                  locale={locale}
-                />
-              ))}
-            </g>
-          </svg>
-
-          {/* HTML Node Layer */}
-          {layout.nodes.map((positioned) => (
-            <MindMapNodeCard
-              key={positioned.id}
-              positioned={positioned}
-              selected={selectedNodeId === positioned.id}
-              connected={activeFocusId !== null && connectedNodeIds.has(positioned.id)}
-              hasFocus={activeFocusId !== null}
-              relationIndex={relationIndex}
-              locale={locale}
-              missionHeading={missionText(mission, locale)}
-              onSelect={() => onSelectNode(positioned.id)}
-              onToggleExpand={() => toggleExpand(positioned.id)}
-              onHoverChange={(hovering) =>
-                setHoveredNodeId(hovering ? positioned.id : null)
-              }
-            />
-          ))}
+          <MindMapScene
+            layout={layout}
+            selectedNodeId={selectedNodeId}
+            activeFocusId={activeFocusId}
+            connectedNodeIds={connectedNodeIds}
+            relationIndex={relationIndex}
+            locale={locale}
+            missionHeading={missionText(mission, locale)}
+            onSelectNode={onSelectNode}
+            onToggleExpand={toggleExpand}
+            onHoverNode={setHoveredNodeId}
+          />
         </div>
 
         {narrowed && (
@@ -766,6 +809,110 @@ export function FeatureMindMap({
     </div>
   );
 }
+
+/** The map's content: hierarchy curves, typed relation arcs, and cards.
+ * Memoized: a pan or zoom changes only the transform around it, so it
+ * renders none of this again. */
+const MindMapScene = memo(function MindMapScene({
+  layout,
+  selectedNodeId,
+  activeFocusId,
+  connectedNodeIds,
+  relationIndex,
+  locale,
+  missionHeading,
+  onSelectNode,
+  onToggleExpand,
+  onHoverNode,
+}: {
+  layout: MindMapLayout;
+  selectedNodeId: string | null;
+  activeFocusId: string | null;
+  connectedNodeIds: ReadonlySet<string>;
+  relationIndex: RelationIndex;
+  locale: FeatureLocale;
+  missionHeading: string;
+  onSelectNode: (nodeId: string) => void;
+  onToggleExpand: (nodeId: string) => void;
+  onHoverNode: (nodeId: string | null) => void;
+}) {
+  return (
+    <>
+      {/* SVG Layer: Hierarchy curves + Typed relation arcs */}
+      <svg
+        width={layout.width}
+        height={layout.height}
+        className="pointer-events-none absolute inset-0 overflow-visible"
+        aria-hidden="true"
+      >
+        <defs>
+          {RELATION_KINDS.map((kind) => (
+            <marker
+              key={kind}
+              id={`arrow-${kind}`}
+              viewBox="0 0 10 10"
+              refX="8.5"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill={RELATION_META[kind].strokeVar} />
+            </marker>
+          ))}
+        </defs>
+
+        {/* Hierarchy Bezier edges */}
+        <g>
+          {layout.hierarchyEdges.map((edge) => {
+            const highlighted =
+              activeFocusId !== null &&
+              (edge.sourceId === activeFocusId || edge.targetId === activeFocusId);
+            return (
+              <path
+                key={edge.id}
+                d={edge.path}
+                fill="none"
+                stroke={highlighted ? "var(--accent-ink)" : "var(--line-strong)"}
+                strokeWidth={highlighted ? 2.25 : 1.5}
+                opacity={activeFocusId && !highlighted ? 0.45 : 0.9}
+              />
+            );
+          })}
+        </g>
+
+        {/* Cross-cutting typed relation edges */}
+        <g>
+          {layout.relationEdges.map((edge) => (
+            <RelationArc
+              key={edge.id}
+              edge={edge}
+              activeFocusId={activeFocusId}
+              locale={locale}
+            />
+          ))}
+        </g>
+      </svg>
+
+      {/* HTML Node Layer */}
+      {layout.nodes.map((positioned) => (
+        <MindMapNodeCard
+          key={positioned.id}
+          positioned={positioned}
+          selected={selectedNodeId === positioned.id}
+          connected={activeFocusId !== null && connectedNodeIds.has(positioned.id)}
+          hasFocus={activeFocusId !== null}
+          relationIndex={relationIndex}
+          locale={locale}
+          missionHeading={missionHeading}
+          onSelect={() => onSelectNode(positioned.id)}
+          onToggleExpand={() => onToggleExpand(positioned.id)}
+          onHoverChange={(hovering) => onHoverNode(hovering ? positioned.id : null)}
+        />
+      ))}
+    </>
+  );
+});
 
 function RelationArc({
   edge,
