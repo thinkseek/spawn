@@ -1,8 +1,10 @@
 //! `RefLedger::record_snapshot` canonical-id semantics on the in-memory ledger,
 //! mirroring `spawn_snapshot_record` (`#113`): concurrent writers that record
-//! the same Git commit (same `git_oid`, `tree`, `parents`, `project`) under a
-//! different digest or timestamp get the canonical existing id back, and a
-//! ref move through that id succeeds; real conflicts are still refused.
+//! the same Git content (same `git_oid`, `tree`, `parents`; the recording
+//! project is first-writer metadata, not part of the canonical key) under a
+//! different digest or timestamp — including the same content recorded by
+//! another project — get the canonical existing id back, and a ref move through
+//! that id succeeds; real content conflicts are still refused.
 
 use spawn_cas::{Digest, GitOid};
 use spawn_host::{D6RefKind, InMemoryRefLedger, RefLedger};
@@ -64,18 +66,32 @@ fn conflicting_content_is_still_refused() {
     ledger
         .record_snapshot(&first, &oid("cc"), &tree, &[], "proj", 1)
         .expect("first");
-    // Same git_oid, other id, mismatched tree / project / parents.
-    for (t, parents, project) in [
-        (digest("44"), vec![], "proj"),
-        (tree.clone(), vec![], "other"),
-        (tree.clone(), vec![digest("45")], "proj"),
-    ] {
+    // Same git_oid, other id, mismatched tree or parents: genuine content
+    // conflicts are still refused.
+    for (t, parents) in [(digest("44"), vec![]), (tree.clone(), vec![digest("45")])] {
         assert!(
             ledger
-                .record_snapshot(&other, &oid("cc"), &t, &parents, project, 1)
+                .record_snapshot(&other, &oid("cc"), &t, &parents, "proj", 1)
                 .is_err()
         );
     }
+    // R4 canonical contract (mirrors
+    // d6_refs::snapshot_record_still_refuses_conflicting_git_oid_content and
+    // the spawn_snapshot_record SQL): the canonical key is
+    // (git_oid, tree, parents); project is first-writer metadata. The same
+    // content recorded by another project under another id canonicalizes to
+    // the first id instead of conflicting, and the first writer's project
+    // stays on the canonical row.
+    let canonical = ledger
+        .record_snapshot(&other, &oid("cc"), &tree, &[], "other-project", 1)
+        .expect("same content across projects canonicalizes to the first id");
+    assert_eq!(canonical, first);
+    let row = ledger
+        .get_snapshot(&first)
+        .expect("read canonical row")
+        .expect("canonical row exists");
+    assert_eq!(row.project, "proj");
+    assert!(ledger.get_snapshot(&other).expect("read").is_none());
     // Same id, other git_oid or tree.
     assert!(
         ledger
