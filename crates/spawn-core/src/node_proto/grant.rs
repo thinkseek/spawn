@@ -174,8 +174,9 @@ pub struct AgentInputs {
     pub herdr_session: Option<String>,
 }
 
-/// The engines that run without an operator (Go `unattendedEngine`).
-pub const UNATTENDED_ENGINES: [&str; 3] = ["claude", "ccr", "codex"];
+/// The engines that run without an operator. A model is configuration
+/// (a model-relay route on the `claude` engine), never an engine id.
+pub const UNATTENDED_ENGINES: [&str; 2] = ["claude", "codex"];
 
 /// An agent's L0 charge (tmpfs, MiB) in a grant's `cost`.
 pub const TMPFS_MB: &str = "tmpfs_mb";

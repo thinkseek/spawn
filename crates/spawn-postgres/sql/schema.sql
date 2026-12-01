@@ -10031,9 +10031,10 @@ end $$;
 -- AR-5C: a terminal named after an `agent` job this node holds or held
 -- (the control plane sends `inputs.terminal = job_id`) is that job's
 -- execution: its events carry `execution_id = job_id`, and the payload's
--- `usage` entries (`model.usage`, one per model call, keyed
--- `<source_event_id>:usage`) are recorded under it, so the cost fold finds
--- the job's task. Usage of a terminal that is no job's is dropped, counted.
+-- `usage` entries (`model.usage`, one per model call, keyed as the entry
+-- that carried it) are recorded under it, so the cost fold finds the job's
+-- task. They are source `usage`, the entries `observer`: an observation's
+-- key never shadows a usage record's, nor the reverse. Usage of a terminal that is no job's is dropped, counted.
 create or replace function spawn_node_gw_agent_events(
     p_node_id text, p_boot_id text, p_terminal text, p_payload jsonb
 ) returns jsonb language plpgsql security definer as $$
@@ -10211,7 +10212,7 @@ begin
     else
         for v_ev in select value from jsonb_array_elements(v_usage) loop
             select a.out_inserted into v_inserted
-              from spawn_append_trusted(v_agent, v_session, v_execution, 'observer',
+              from spawn_append_trusted(v_agent, v_session, v_execution, 'usage',
                                         v_ev ->> 'source_event_id', v_ev -> 'kind') a;
             if v_inserted then
                 v_usage_inserted := v_usage_inserted + 1;
@@ -10401,12 +10402,17 @@ end $$;
 -- judging_id?, mission_id?, task_id?, spec, requires, cost, base_commit?,
 -- max_attempts?, queue_wait_ms?, attended_on?}. Returns the job's id.
 -- What is wrong with agent job `p_job` (null: nothing), as agent runtime 2
--- (Go `startRuntime2`) and the ledger read it: its terminal is its job
--- (the ledger ties the terminal's usage to the job by it); a workspace
--- (`repo` a slug without `..`, `base` a full commit), no `working_dir`;
--- one slot of its engine's pool; never both tiers; unattended exactly
--- when `oneshot`, then an engine that needs no operator and one tier
--- charged; attended, never L0 (the jail's tmpfs).
+-- (Go `startRuntime2`), the gateway's grant (`Grant::validate`) and the
+-- ledger read it, so a job queued here is never one the gateway refuses
+-- to grant: its terminal is its job (the ledger ties the terminal's usage
+-- to the job by it); a workspace (`repo` a slug without `..`, `base` a
+-- full commit), no `working_dir`; a known `prompt_mode`, and a non-empty
+-- `resume_native_session_id` exactly under `resume`; the optional inputs
+-- strings, the timeouts integers below 2^53; env names only of
+-- `AGENT_GRANT_ENV`, string values; the grant within 8 KiB (bounded from
+-- above by the spec's text); one slot of its engine's pool; never both
+-- tiers; unattended exactly when `oneshot`, then an engine that needs no
+-- operator and one tier charged; attended, never L0 (the jail's tmpfs).
 create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
 language plpgsql immutable as $$
 declare
@@ -10419,6 +10425,12 @@ declare
     v_l1 boolean := coalesce(case when jsonb_typeof(v_cost -> 'scratch_mb') = 'number'
                                   then (v_cost ->> 'scratch_mb')::numeric > 0 end, false);
     v_unattended boolean := p_job ->> 'attended_on' is null;
+    v_mode text := p_job #>> '{spec,inputs,prompt_mode}';
+    v_env jsonb := coalesce(nullif(p_job #> '{spec,env}', 'null'::jsonb), '{}'::jsonb);
+    c_env constant text[] := array['LANG', 'TERM', 'NO_COLOR', 'SPAWN_AGENT_MODEL',
+                                   'SPAWN_EXECUTION_ID', 'SPAWN_SESSION_ID', 'SPAWN_TASK_ID',
+                                   'SPAWN_MISSION_ID', 'CLAUDE_MODEL', 'ANTHROPIC_MODEL',
+                                   'OPENAI_MODEL'];
 begin
     if jsonb_typeof(v_inputs) is distinct from 'object'
        or coalesce(v_engine, '') !~ '^[a-z0-9][a-z0-9_-]{0,31}$' then
@@ -10436,16 +10448,49 @@ begin
     if coalesce(v_inputs ->> 'working_dir', '') <> '' then
         return 'working_dir';
     end if;
+    if coalesce(jsonb_typeof(v_inputs -> 'prompt_mode'), 'null') <> 'null'
+       and (jsonb_typeof(v_inputs -> 'prompt_mode') <> 'string'
+            or v_mode not in ('interactive', 'oneshot', 'resume')) then
+        return 'prompt_mode';
+    end if;
+    if (case when v_mode = 'resume'
+             then jsonb_typeof(v_inputs -> 'resume_native_session_id') is distinct from 'string'
+                  or v_inputs ->> 'resume_native_session_id' = ''
+             else coalesce(jsonb_typeof(v_inputs -> 'resume_native_session_id'), 'null')
+                  <> 'null' end) then
+        return 'resume_native_session_id';
+    end if;
+    if exists (select 1 from unnest(array['initial_prompt', 'model', 'herdr_session',
+                                          'working_dir']) as f
+                where coalesce(jsonb_typeof(v_inputs -> f), 'null') not in ('null', 'string'))
+       or exists (select 1 from (values (v_inputs -> 'turn_timeout_s'),
+                                        (p_job #> '{spec,timeout_s}')) t(v)
+                   where case when coalesce(jsonb_typeof(t.v), 'null') = 'null' then false
+                              when jsonb_typeof(t.v) <> 'number'
+                                   or t.v::text !~ '^[0-9]{1,16}$' then true
+                              else t.v::text::numeric >= 9007199254740992 end) then
+        return 'inputs';
+    end if;
+    if (case when jsonb_typeof(v_env) <> 'object' then true
+             else exists (select 1 from jsonb_each(v_env) e
+                           where not (e.key = any(c_env)) or jsonb_typeof(e.value) <> 'string')
+             end) then
+        return 'env';
+    end if;
+    if octet_length(v_inputs::text) + octet_length(v_env::text) + octet_length(v_cost::text)
+       + 512 > 8192 then
+        return 'size';
+    end if;
     if (v_cost -> ('agent_' || v_engine)) is distinct from '1'::jsonb then
         return 'engine slot';
     end if;
     if v_l0 and v_l1 then
         return 'tier';
     end if;
-    if v_unattended <> (coalesce(v_inputs ->> 'prompt_mode', '') = 'oneshot') then
+    if v_unattended <> (coalesce(v_mode, '') = 'oneshot') then
         return 'prompt_mode';
     end if;
-    if v_unattended and (v_engine not in ('claude', 'ccr', 'codex') or not (v_l0 or v_l1)) then
+    if v_unattended and (v_engine not in ('claude', 'codex') or not (v_l0 or v_l1)) then
         return 'unattended';
     end if;
     if not v_unattended and v_l0 then
