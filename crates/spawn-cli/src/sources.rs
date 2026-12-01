@@ -1377,6 +1377,15 @@ pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf
     Ok(mirror)
 }
 
+/// Whether `source` is reachable and lists no `refs/heads/main`: a fork
+/// must refuse such a source by name rather than start from the mirror's
+/// stale main (P2-4). A source that cannot be reached (a failed
+/// `ls-remote`) is not this: the caller keeps D5's "retry later".
+fn source_has_no_main(source: &str) -> bool {
+    git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])
+        .is_ok_and(|listed| listed.trim().is_empty())
+}
+
 /// The refusal of a source that has no `refs/heads/main` (D6): a mission's
 /// branch is its source's main, never its `HEAD`.
 fn no_source_main(source: &str) -> WorkspaceError {
@@ -1840,15 +1849,22 @@ impl WorkspaceStore for MissionWorkspaces {
         } else {
             match ensure_mirror(&self.root, Some(&source)) {
                 Ok(repo) => {
-                    self.refresh_main(&repo, &source, true);
-                    match Self::import_source(&routed, &repo, &source) {
-                        Ok(main) => main,
-                        Err(error) if Self::d6_has_main(&routed) => {
-                            eprintln!("sources: {error}; starting from D6's main");
-                            None
+                    // A source that is reachable and has no `refs/heads/main`
+                    // is refused by name, as at the clone: the mirror's last
+                    // main is not the source's, and a fork from it would hide
+                    // that the source lost its branch (P2-4). An unreachable
+                    // source keeps D5's "retry later" on the cached main.
+                    if let Err(error) = refresh(&repo, &source) {
+                        if source_has_no_main(&source) {
+                            return Err(no_source_main(&source));
                         }
-                        Err(error) => return Err(error),
+                        eprintln!("sources: {error}");
                     }
+                    // A history this root cannot import (a published
+                    // checkpoint whose CAS envelope the root lacks) fails
+                    // the fork here, by name: D6 must never answer a branch
+                    // whose mount would then fail (P1-2).
+                    Self::import_source(&routed, &repo, &source)?
                 }
                 Err(error) if Self::d6_has_main(&routed) => {
                     eprintln!("sources: {error}; starting from D6's main");
@@ -3261,6 +3277,20 @@ mod tests {
         .ok()
     }
 
+    /// The agent id the store assigned to `task`.
+    fn agent_of_task(store: &spawn_postgres::PostgresStore, task: i64) -> String {
+        let board = store.mission_board(50).expect("board");
+        board["missions"]
+            .as_array()
+            .expect("missions")
+            .iter()
+            .flat_map(|mission| mission["tasks"].as_array().expect("tasks"))
+            .find(|row| row["id"] == task)
+            .and_then(|row| row["agent_id"].as_str())
+            .expect("the task's agent")
+            .to_string()
+    }
+
     fn delete_ref(repo: &Path, reference: &str) {
         git(&[
             "--git-dir",
@@ -4036,6 +4066,259 @@ mod tests {
             "newer\n",
         );
         workspaces.unmount(&second_view).expect("unmount");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A published checkpoint this root's CAS cannot materialize fails the
+    /// fork by name (P1-2): moving the old root aside and reopening the same
+    /// path gives the ledger its v2 rows but the new CAS none of their
+    /// objects. The import's `MissingSnapshotObject` must reach the fork,
+    /// naming the mission's source, the published ref, its Git OID and the
+    /// missing digest, instead of returning a branch whose mount would then
+    /// fail on the absent object.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one root's loss, step by step
+    fn an_unmountable_published_checkpoint_fails_the_fork_by_name() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_unmountable_fork");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-unmountable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let source = repo.to_string_lossy().to_string();
+        let mission = store
+            .mission_add(
+                "a mission whose checkpoint this root loses",
+                &serde_json::json!([source.clone()]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let workspaces = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let first = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "publish a checkpoint",
+                "default",
+            )
+            .expect("task_assign");
+        let agent = agent_of_task(&store, first);
+        let branch = BranchName::new(agent.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&branch, None)
+            .expect("the first branch");
+        let workspace = workspaces.mount(&branch).expect("mount");
+        std::fs::write(
+            Path::new(workspace.path()).join("checkpoint.txt"),
+            "checkpoint\n",
+        )
+        .expect("write");
+        let Commit::Created(head) = workspaces.commit(&workspace, "checkpoint").expect("commit")
+        else {
+            panic!("a checkpoint is a new commit");
+        };
+        workspaces.unmount(&workspace).expect("unmount");
+        let published = format!("refs/heads/spawn/{agent}");
+        assert_eq!(
+            workspaces.publish_agent(&agent).expect("publish"),
+            Some(Pushed::Done),
+            "the checkpoint is on the source"
+        );
+        assert_eq!(rev(&repo, &published).as_deref(), Some(head.as_str()));
+        let routed = workspaces.route(&agent).expect("routed");
+        let digest = routed
+            .store
+            .d6_workspace()
+            .branch_snapshot(branch.as_str())
+            .expect("branch snapshot")
+            .expect("the checkpoint's snapshot")
+            .id
+            .to_string();
+        drop(workspaces);
+
+        // The old root goes aside; the same path opens with a fresh CAS over
+        // the same ledger: the rows are there, the objects are not.
+        let old = base.join("d6-root-old");
+        std::fs::rename(&root, &old).expect("the old root goes aside");
+        let reopened = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let second = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "fork after the loss",
+                "default",
+            )
+            .expect("task_assign");
+        let next = agent_of_task(&store, second);
+        let next_branch = BranchName::new(next.as_str()).expect("branch");
+        let error = reopened
+            .ensure_branch(&next_branch, None)
+            .expect_err("a checkpoint this root cannot mount fails the fork");
+        let said = error.to_string();
+        assert!(said.contains(&source), "names the mission's source: {said}");
+        assert!(said.contains(&published), "names the published ref: {said}");
+        assert!(
+            said.contains(head.as_str()),
+            "names the checkpoint's Git OID: {said}"
+        );
+        assert!(said.contains(&digest), "names the missing digest: {said}");
+        let routed = reopened.route(&next).expect("routed");
+        assert!(
+            routed
+                .store
+                .d6_workspace()
+                .branch_snapshot(next_branch.as_str())
+                .expect("branch snapshot")
+                .is_none(),
+            "no branch was made for a history this root cannot mount"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A source that is reachable and lost `refs/heads/main` after the mirror
+    /// was warmed refuses the next fork by name (P2-4): the mirror's main is
+    /// then only the last copy, never the source's. A source that is absent
+    /// is not this (D5): the fork starts from the cached main and retries the
+    /// source later.
+    #[test]
+    #[allow(clippy::too_many_lines)] // both sides of the refusal, step by step
+    fn a_reachable_source_that_lost_main_refuses_the_next_fork() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_lost_main");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-lost-main-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let source = repo.to_string_lossy().to_string();
+        let origin = rev(&repo, "refs/heads/main").expect("the source's main");
+        let mission = store
+            .mission_add(
+                "a mission whose source loses main",
+                &serde_json::json!([source.clone()]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let workspaces = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let first = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "warm the mirror",
+                "default",
+            )
+            .expect("task_assign");
+        let first_agent = agent_of_task(&store, first);
+        workspaces
+            .ensure_branch(
+                &BranchName::new(first_agent.as_str()).expect("branch"),
+                None,
+            )
+            .expect("the first fork warms the mirror");
+        // The source loses main: the next fork is refused by name, not
+        // started from the mirror's last copy.
+        git(&["--git-dir", &source, "update-ref", "-d", "refs/heads/main"])
+            .expect("the source loses main");
+        let second = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "fork from a source without main",
+                "default",
+            )
+            .expect("task_assign");
+        let second_agent = agent_of_task(&store, second);
+        let second_branch = BranchName::new(second_agent.as_str()).expect("branch");
+        let error = workspaces
+            .ensure_branch(&second_branch, None)
+            .expect_err("a source without main refuses the fork");
+        let said = error.to_string();
+        assert!(said.contains(&source), "names the source: {said}");
+        assert!(
+            said.contains("refs/heads/main"),
+            "names the lost ref: {said}"
+        );
+        let routed = workspaces.route(&second_agent).expect("routed");
+        let d6 = routed.store.d6_workspace();
+        assert!(
+            d6.branch_snapshot(second_branch.as_str())
+                .expect("branch snapshot")
+                .is_none(),
+            "no branch starts from a source that lost its main"
+        );
+
+        // The source away is not the refusal: D6 serves the cached main and
+        // the source is retried later.
+        let away = format!("{source}.away");
+        std::fs::rename(&source, &away).expect("the source goes away");
+        let third = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "git_source",
+                "fork from the cached main",
+                "default",
+            )
+            .expect("task_assign");
+        let third_agent = agent_of_task(&store, third);
+        let third_branch = BranchName::new(third_agent.as_str()).expect("branch");
+        workspaces
+            .ensure_branch(&third_branch, None)
+            .expect("a fork from the cached main");
+        assert_eq!(
+            d6.branch_head(&third_branch)
+                .expect("head")
+                .map(|commit| commit.as_str().to_string()),
+            Some(origin),
+            "the fork starts from the mirror's last main"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

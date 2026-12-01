@@ -23,6 +23,7 @@ fn oid_of_hex(fill: &str) -> String {
 fn setup_accepted_task(
     store: &PostgresStore,
     source: &str,
+    project: &str,
     base_oid: &str,
     candidate_oid: &str,
 ) -> i64 {
@@ -45,6 +46,7 @@ fn setup_accepted_task(
             "verdict": "accepted",
             "base": base_oid,
             "candidate": candidate_oid,
+            "project": project,
         }))
         .expect("accepted verdict");
     task
@@ -472,7 +474,13 @@ fn land_main_ref_requires_exact_accepted_gate_verdict_and_blocks_cas_ref() {
         Err(StoreError::Rejected(_))
     ));
 
-    let task = setup_accepted_task(&store, "/tmp/proj-main.git", &base_oid, &cand_oid);
+    let task = setup_accepted_task(
+        &store,
+        "/tmp/proj-main.git",
+        "proj-main",
+        &base_oid,
+        &cand_oid,
+    );
     assert!(matches!(
         store.land_main_ref(
             "proj-main",
@@ -537,7 +545,7 @@ fn land_main_ref_refuses_a_task_from_another_project() {
         .land_main_ref("b-bound", "main", None, &base, None, "bootstrap")
         .expect("bootstrap B main at the shared row");
 
-    let task = setup_accepted_task(&store, "/tmp/a-bound.git", &base_oid, &cand_oid);
+    let task = setup_accepted_task(&store, "/tmp/a-bound.git", "a-bound", &base_oid, &cand_oid);
     let refused = store
         .land_main_ref("b-bound", "main", Some(&base), &cand, Some(task), "cross")
         .expect_err("mission A's task must not advance b-bound's main");
@@ -557,6 +565,86 @@ fn land_main_ref_refuses_a_task_from_another_project() {
     store
         .land_main_ref("a-bound", "main", Some(&base), &cand, Some(task), "own")
         .expect("the task lands on its own project");
+}
+
+/// Review probe (D1 round 3): B's own base and candidate rows, with mission
+/// A's accepted task whose verdict names A's project. Every snapshot row here
+/// is B's, so the round-2 project checks pass; only the verdict's project can
+/// refuse the landing, and it must: no row changes, SQLSTATE 42501.
+#[test]
+fn land_main_ref_refuses_another_missions_accepted_task_on_the_same_rows() {
+    let (store, _schema) = store("d6_land_cross_mission");
+    let tree = sha256_of_hex("cc");
+    let (base, base_oid) = (sha256_of_hex("30"), oid_of_hex("3a"));
+    let (cand, cand_oid) = (sha256_of_hex("40"), oid_of_hex("4b"));
+    store
+        .record_snapshot(&base, &base_oid, &tree, &[], "b-bound", 100)
+        .expect("B's base");
+    store
+        .record_snapshot(
+            &cand,
+            &cand_oid,
+            &tree,
+            std::slice::from_ref(&base),
+            "b-bound",
+            200,
+        )
+        .expect("B's candidate");
+    store
+        .land_main_ref("b-bound", "main", None, &base, None, "bootstrap B main")
+        .expect("bootstrap B main");
+    let before_seq = store.latest_ref_log_seq().expect("ref log seq");
+
+    // Mission A's task names B's base and candidate; its gate's verdict
+    // names mission A's project.
+    let mission = store
+        .mission_add(
+            "D6 cross-mission landing test",
+            &json!(["/tmp/a-bound.git"]),
+            "human",
+        )
+        .expect("add mission A");
+    store
+        .mission_configure(mission, Some("/scenarios"), "gate", None, None)
+        .expect("configure mission A");
+    let task = store
+        .task_assign(mission, "ephemeral", "w_a", "land A's work", "default")
+        .expect("assign task");
+    store.task_delivered(task, 1).expect("delivered");
+    assert!(store.task_reported(task, "done").expect("reported"));
+    store
+        .integrator_record(&json!({
+            "type": "task.gated",
+            "id": task,
+            "revision": 0,
+            "verdict": "accepted",
+            "base": base_oid,
+            "candidate": cand_oid,
+            "project": "a-bound",
+        }))
+        .expect("A's accepted verdict");
+
+    let refused = store
+        .land_main_ref("b-bound", "main", Some(&base), &cand, Some(task), "cross")
+        .expect_err("mission A's task must not advance B's main");
+    let StoreError::Rejected(message) = &refused else {
+        panic!("the refusal is the SQL's (42501): {refused:?}");
+    };
+    assert!(message.contains("no accepted gate verdict"), "{message}");
+    assert!(message.contains("b-bound"), "{message}");
+
+    let b_main = store
+        .list_refs(Some("b-bound"))
+        .expect("b refs")
+        .into_iter()
+        .find(|row| row.kind == RefKind::Main)
+        .expect("b main");
+    assert_eq!(b_main.snapshot, base, "B's main stayed where it was");
+    assert_eq!(
+        store.latest_ref_log_seq().expect("ref log seq"),
+        before_seq,
+        "no ref log row was written"
+    );
 }
 
 #[test]
@@ -651,6 +739,7 @@ fn retire_project_refs_allows_rebootstrap_while_preserving_main_gate_guard() {
     let task = setup_accepted_task(
         &store,
         "/tmp/proj-rb.git",
+        "proj-rb",
         &oid_of_hex("22"),
         &oid_of_hex("33"),
     );

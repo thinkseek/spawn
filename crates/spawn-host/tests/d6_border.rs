@@ -263,7 +263,13 @@ fn setup_mission_task(store: &PostgresStore, source: &str) -> (i64, String) {
     (task, agent)
 }
 
-fn accept_task(store: &PostgresStore, task: i64, base_oid: &GitOid, candidate_oid: &GitOid) {
+fn accept_task(
+    store: &PostgresStore,
+    task: i64,
+    project: &str,
+    base_oid: &GitOid,
+    candidate_oid: &GitOid,
+) {
     store
         .integrator_record(&json!({
             "type": "task.gated",
@@ -272,6 +278,7 @@ fn accept_task(store: &PostgresStore, task: i64, base_oid: &GitOid, candidate_oi
             "verdict": "accepted",
             "base": base_oid.to_hex(),
             "candidate": candidate_oid.to_hex(),
+            "project": project,
         }))
         .expect("integrator_record accepted");
 }
@@ -607,7 +614,7 @@ fn merkle_mutations_and_atomic_publish_roundtrip_with_live_pg16_and_gc_fence() {
     let oid3 = cas_store
         .project_snapshot_oid(&snap3_candidate, &[pub1.git_oid, pub2.git_oid])
         .expect("project merge oid");
-    accept_task(&ledger.pg, task_id, &pub1.git_oid, &oid3);
+    accept_task(&ledger.pg, task_id, "proj-step2", &pub1.git_oid, &oid3);
     let pub3 = cas_store
         .publish_snapshot(
             &ledger,
@@ -1828,4 +1835,163 @@ fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
     assert!(message.contains("v2-fresh"), "{message}");
     assert!(message.contains(&native.git_oid.to_hex()), "{message}");
     assert!(message.contains(&native.snapshot.to_string()), "{message}");
+}
+
+/// Review probe (P2-5): materializing a D6-only landing candidate writes
+/// objects and creates no ref, watched while it runs. A
+/// `reference-transaction` hook in the mirror records every ref update of
+/// the operation: none may create anything (the only update is the cleanup
+/// of a ref an older build left behind, a delete).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn materialize_snapshot_creates_no_ref_even_transiently() {
+    let scratch = Scratch::new("materialize-no-ref");
+    let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+    let (blob, size) = cas.put_bytes_blob(b"candidate\n").expect("blob");
+    let tree = cas
+        .put_tree_cached(
+            &Tree::from_entries(vec![TreeEntry::file(b"work.txt".to_vec(), &blob, size)])
+                .expect("tree"),
+        )
+        .expect("put tree");
+    let body = format_commit_body(
+        "Gate <gate@spawn.local> 1700000000 +0000",
+        "Gate <gate@spawn.local> 1700000000 +0000",
+        "land candidate\n",
+    );
+    let snapshot = Snapshot {
+        tree,
+        parents: Vec::new(),
+        commit_body: body,
+    };
+    let snap_id = cas.cas().put_merkle_snapshot(&snapshot).expect("put snap");
+    cas.cas().sync_store().expect("sync");
+    let oid = cas
+        .project_snapshot_oid(&snapshot, &[])
+        .expect("projected oid");
+
+    let mirror = scratch.join("mirror.git");
+    let out = test_git_command()
+        .args(["init", "--quiet", "--bare"])
+        .arg(&mirror)
+        .output()
+        .expect("init mirror");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mirror_s = mirror.to_string_lossy().to_string();
+    let empty = test_git_command()
+        .args([
+            "--git-dir",
+            &mirror_s,
+            "hash-object",
+            "-t",
+            "tree",
+            "-w",
+            "--stdin",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("empty tree");
+    assert!(empty.status.success());
+    let empty_tree = String::from_utf8_lossy(&empty.stdout).trim().to_string();
+    let raw = format!(
+        "tree {empty_tree}\nauthor l <l@l> 1000 +0000\ncommitter l <l@l> 1000 +0000\n\nlegacy\n"
+    );
+    let mut commit = test_git_command()
+        .args([
+            "--git-dir",
+            &mirror_s,
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("legacy commit");
+    {
+        use std::io::Write as _;
+        let mut stdin = commit.stdin.take().expect("stdin");
+        stdin.write_all(raw.as_bytes()).expect("write commit");
+        stdin.flush().expect("flush");
+    }
+    let commit = commit.wait_with_output().expect("commit");
+    assert!(commit.status.success());
+    let legacy = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+    let out = test_git_command()
+        .args([
+            "--git-dir",
+            &mirror_s,
+            "update-ref",
+            "refs/spawn/border/materialized",
+            &legacy,
+        ])
+        .output()
+        .expect("legacy ref");
+    assert!(out.status.success());
+
+    // Every ref transaction of the operation, from now on.
+    let log = scratch.join("refs.log");
+    let hook = mirror.join("hooks").join("reference-transaction");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nwhile read old new ref; do printf '%s %s %s %s\\n' \"$1\" \"$old\" \"$new\" \"$ref\" >> '{}'; done\nexit 0\n",
+            log.display()
+        ),
+    )
+    .expect("hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    GitBorderAdapter::new()
+        .materialize_snapshot(&cas, None, &mirror, &snap_id)
+        .expect("materialize");
+    let out = test_git_command()
+        .args([
+            "--git-dir",
+            &mirror_s,
+            "cat-file",
+            "-e",
+            &format!("{oid}^{{commit}}"),
+        ])
+        .output()
+        .expect("cat-file");
+    assert!(
+        out.status.success(),
+        "the candidate's objects are in the mirror"
+    );
+    let refs = test_git_command()
+        .args([
+            "--git-dir",
+            &mirror_s,
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/d6-stage",
+        ])
+        .output()
+        .expect("refs");
+    assert!(
+        String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+        "a stage ref was left behind"
+    );
+
+    let log = fs::read_to_string(&log).expect("the reference-transaction hook ran");
+    let mut updates = 0;
+    for line in log.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        assert_eq!(fields.len(), 4, "{line}");
+        let new = fields[2];
+        assert!(
+            new.bytes().all(|byte| byte == b'0'),
+            "the materialization created a ref: {line}"
+        );
+        updates += 1;
+    }
+    assert!(updates > 0, "the hook never ran during the operation");
 }

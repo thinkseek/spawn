@@ -3767,6 +3767,204 @@ fn a_d6_landing_candidate_is_in_the_mirror_when_the_gate_starts() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The reviewer's P1-3 probe: D6's main is the commit imported first (`X`),
+/// the source moved on to `B'` and was imported after it, and the gate's
+/// candidate `C` (`Judge::d6_landing_candidate`) has `B'` as its first
+/// parent. The accepted verdict is the test's to record: the gate judged
+/// against the source's main `B'`, which is not D6's ref base `X`.
+struct D6CatchUp {
+    base: PathBuf,
+    source: String,
+    mirror: String,
+    root: PathBuf,
+    first_main: String,
+    moved: String,
+    candidate: String,
+    project: String,
+    mission: i64,
+    task: i64,
+    db: Db,
+}
+
+fn d6_catch_up_world(tag: &str) -> D6CatchUp {
+    let (base, source, scenarios, integrator) = world(tag, "exit 1\n");
+    let db = Db::new(&tag.replace('-', "_"));
+    let mirror = mirror_of(&integrator, &source);
+    let first_main = source_main(&source);
+    let mission = db.gated_mission(&source, &scenarios);
+    let task = db.reported_task(mission, "w");
+    let agent = agent_of(&db, mission, task);
+    let root = integrator.judge.root.clone();
+    let import = || {
+        let repo =
+            crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
+                .expect("open the mission's D6 store");
+        let d6 = repo.d6_workspace();
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                Path::new(&mirror),
+                "mission source",
+            )
+            .expect("import the mirror into D6");
+        d6.project_name().to_string()
+    };
+    // What the mission's first use does: the mirror's main into D6.
+    let project = import();
+    // The source moves on after that import: D6's gate-owned main stays X
+    // while the source's (and the gate's) base is B'.
+    let moved = main_moves(&base, &source, "moved.txt");
+    crate::sources::refresh(Path::new(&mirror), &source).expect("refresh main");
+    import();
+    // The agent's work on the moved main, in the mirror and in D6.
+    let pushed = push_work(&base, &source, &agent, "work.txt");
+    git(&[
+        "--git-dir",
+        &mirror,
+        "fetch",
+        "-q",
+        &source,
+        &format!("+refs/heads/spawn/{agent}:refs/heads/{agent}"),
+    ])
+    .expect("fetch the branch into the mirror");
+    import();
+    let repo = crate::sources::open_workspace_store_readonly(Path::new(&mirror), &root, &db.store)
+        .expect("open the mission's D6 store");
+    let candidate = super::Judge::d6_landing_candidate(
+        repo.d6_workspace(),
+        &moved,
+        &pushed,
+        "Land the moved base's work (task 0)",
+    )
+    .expect("a D6 landing candidate")
+    .expect("a clean merge");
+    D6CatchUp {
+        base,
+        source,
+        mirror,
+        root,
+        first_main,
+        moved,
+        candidate,
+        project,
+        mission,
+        task,
+        db,
+    }
+}
+
+/// P1-3: an accepted landing whose gate judged a moved-on source main lands
+/// its own line. D6's main is the commit imported first; the candidate
+/// descends from both that base and the task's base, so the landing catches
+/// D6's main up to the git main instead of leaving it behind.
+#[test]
+fn an_accepted_landing_catches_d6_main_up_to_the_landed_git_main() {
+    let w = d6_catch_up_world("d6-catch-up");
+    let repo =
+        crate::sources::open_workspace_store_readonly(Path::new(&w.mirror), &w.root, &w.db.store)
+            .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        w.first_main,
+        "D6's main is the commit imported first"
+    );
+    w.db.record(&json!({"type": "task.gated", "id": w.task, "revision": 0,
+                        "verdict": "accepted", "base": w.moved, "candidate": w.candidate,
+                        "project": w.project}));
+    let landed = super::land(
+        &w.db.store,
+        &w.root,
+        Path::new(&w.mirror),
+        &w.source,
+        &ready_task(&w.db, w.task),
+    )
+    .expect("the accepted landing");
+    assert_eq!(landed, super::Landing::Landed);
+    assert_eq!(
+        source_main(&w.source),
+        w.candidate,
+        "git landed the candidate"
+    );
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        w.candidate,
+        "D6's main caught up to the landed git main, from the moved base"
+    );
+    assert_eq!(task_state(&w.db, w.mission, w.task), "landed");
+    let _ = std::fs::remove_dir_all(&w.base);
+}
+
+/// P1-3: a landing whose D6 advance is refused keeps the task `landing` and
+/// D6's main where it was. The git push happened, so the next pass finds main
+/// at the candidate and retries; the task is never recorded landed while D6's
+/// main is behind, and the D6 advance is never dropped.
+#[test]
+fn a_landing_whose_d6_advance_is_refused_stays_landing() {
+    let w = d6_catch_up_world("d6-advance-refused");
+    let repo =
+        crate::sources::open_workspace_store_readonly(Path::new(&w.mirror), &w.root, &w.db.store)
+            .expect("open the mission's D6 store");
+    let d6 = repo.d6_workspace();
+    w.db.record(&json!({"type": "task.gated", "id": w.task, "revision": 0,
+                        "verdict": "accepted", "base": w.moved, "candidate": w.candidate,
+                        "project": "another mission's project"}));
+    let error = super::land(
+        &w.db.store,
+        &w.root,
+        Path::new(&w.mirror),
+        &w.source,
+        &ready_task(&w.db, w.task),
+    )
+    .expect_err("the D6 advance is refused");
+    assert!(error.contains("D6 main was not advanced"), "{error}");
+    assert_eq!(source_main(&w.source), w.candidate, "the git push happened");
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        w.first_main,
+        "D6's main stayed behind"
+    );
+    assert_eq!(task_state(&w.db, w.mission, w.task), "landing");
+    assert!(
+        task_records(&w.db, "task.landed", w.task).is_empty(),
+        "never recorded landed while D6's main is behind"
+    );
+    // The next pass retries the landed task; the D6 advance is never dropped.
+    let again = super::land(
+        &w.db.store,
+        &w.root,
+        Path::new(&w.mirror),
+        &w.source,
+        &ready_task(&w.db, w.task),
+    );
+    assert!(again.is_err(), "{again:?}");
+    assert_eq!(task_state(&w.db, w.mission, w.task), "landing");
+    assert_eq!(
+        d6.main_snapshot()
+            .expect("main")
+            .expect("main seeded")
+            .git_oid
+            .to_hex(),
+        w.first_main,
+        "D6's main is still behind"
+    );
+    let _ = std::fs::remove_dir_all(&w.base);
+}
+
 /// An adopted judging (gate v2 step 2, D5) judges the candidate its
 /// `judging.json` names: one that is empty or whitespace is a parameter
 /// abort before any gate run is bound (no `env`), counted toward the abort

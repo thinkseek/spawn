@@ -327,10 +327,16 @@ impl GitBorderAdapter {
     }
 
     /// Write `snapshot` and its ancestors into the mirror's object database
-    /// and leave no ref behind: what a push by commit OID reads.
+    /// and create no ref at all: what a push by commit OID reads.
     ///
     /// A landing candidate is recorded in D6 but has no mirrored ref of its
-    /// own; the landing's push names it by OID.
+    /// own; the landing's push names it by OID. Fast-import names a ref for
+    /// every commit it writes, so it runs in a throwaway bare repository
+    /// that sees the mirror's objects through `objects/info/alternates`
+    /// (only the objects the mirror lacks are written); the result is then
+    /// fetched into the mirror by that ref's name, which records a
+    /// `FETCH_HEAD` and moves no ref (P2-5). The scratch repository is
+    /// removed whatever happens.
     pub fn materialize_snapshot(
         &self,
         store: &CasMerkleStore,
@@ -338,33 +344,73 @@ impl GitBorderAdapter {
         mirror_dir: &Path,
         snapshot: &Digest,
     ) -> Result<(), D6StoreError> {
-        // Fast-import names a ref for every commit. Give this
-        // materialization one of its own and drop it at once: an
-        // interrupted run cannot leave a shared ref behind that a later
-        // materialization would overwrite or a reader would take for a
-        // branch.
+        if !mirror_dir.join("HEAD").is_file() {
+            self.init_bare_mirror(mirror_dir)?;
+        }
         let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_ref = format!("refs/d6-stage/materialize-{}-{run_id}", std::process::id());
-        self.export_refs(
-            store,
-            ledger,
-            mirror_dir,
-            &[BorderRefTarget {
-                git_ref: stage_ref.clone(),
-                snapshot: snapshot.clone(),
-            }],
-        )?;
-        let out = run_with_stdin(
-            self.git_bare(mirror_dir).args(["update-ref", "--stdin"]),
-            format!("delete {stage_ref}\n").as_bytes(),
-        )?;
-        ensure_git_ok("update-ref delete", &out)?;
+        let scratch = std::env::temp_dir().join(format!(
+            "spawn-d6-materialize-{}-{run_id}.git",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&scratch);
+        let result =
+            self.materialize_snapshot_objects(store, ledger, mirror_dir, snapshot, &scratch);
+        let _ = fs::remove_dir_all(&scratch);
+        result?;
         // An interrupted materialization of an older build could have left
         // this fixed ref behind; it names nothing anyone started.
         let _ = self
             .git_bare(mirror_dir)
             .args(["update-ref", "-d", "refs/spawn/border/materialized"])
             .output();
+        Ok(())
+    }
+
+    fn materialize_snapshot_objects(
+        &self,
+        store: &CasMerkleStore,
+        ledger: Option<&dyn RefLedger>,
+        mirror_dir: &Path,
+        snapshot: &Digest,
+        scratch: &Path,
+    ) -> Result<(), D6StoreError> {
+        self.init_bare_mirror(scratch)?;
+        let info = scratch.join("objects").join("info");
+        fs::create_dir_all(&info)?;
+        let mirror_objects = mirror_dir.join("objects").canonicalize()?;
+        fs::write(
+            info.join("alternates"),
+            format!("{}\n", mirror_objects.display()),
+        )?;
+        let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_ref = format!("refs/d6-stage/materialize-{}-{run_id}", std::process::id());
+        let report = self.export_refs(
+            store,
+            ledger,
+            scratch,
+            &[BorderRefTarget {
+                git_ref: stage_ref.clone(),
+                snapshot: snapshot.clone(),
+            }],
+        )?;
+        let oid = report.refs.get(&stage_ref).copied().ok_or_else(|| {
+            D6StoreError::InvalidInput(format!("materialized snapshot {snapshot} has no commit"))
+        })?;
+        let out = self
+            .git_bare(mirror_dir)
+            .args(["fetch", "--quiet", "--no-tags", "--"])
+            .arg(scratch)
+            .arg(&stage_ref)
+            .output()?;
+        ensure_git_ok("fetch materialized", &out)?;
+        let got = self.rev_parse_commit(mirror_dir, &oid.to_hex())?;
+        if got != oid {
+            return Err(D6StoreError::OidMismatch {
+                what: "materialized commit",
+                expected: got.to_hex(),
+                actual: oid.to_hex(),
+            });
+        }
         Ok(())
     }
 
@@ -1159,12 +1205,18 @@ impl GitBorderAdapter {
         for r in refs {
             unique_tips.insert(r.commit_oid.to_hex());
         }
-        let mut cmd = self.git_bare(repo);
-        cmd.args(["rev-list", "--topo-order", "--reverse"]);
+        // Tips go on stdin, never argv: a mirror with tens of thousands of
+        // refs (a branch per agent) would overrun the argument list before
+        // git runs, failing the import with E2BIG (P2-6).
+        let mut tips = String::with_capacity(unique_tips.len() * 41);
         for tip in &unique_tips {
-            cmd.arg(tip);
+            let _ = writeln!(tips, "{tip}");
         }
-        let out = cmd.output()?;
+        let out = run_with_stdin(
+            self.git_bare(repo)
+                .args(["rev-list", "--topo-order", "--reverse", "--stdin"]),
+            tips.as_bytes(),
+        )?;
         ensure_git_ok("rev-list", &out)?;
         let mut commits = Vec::new();
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2200,5 +2252,93 @@ mod stdin_drain_tests {
             COMMITS,
             "every OID is answered"
         );
+    }
+}
+
+#[cfg(test)]
+mod rev_list_tips_tests {
+    use super::{D6RefKind, GitBorderAdapter, GitOid, SourceRef, parse_marks_file};
+    use crate::Scratch;
+    use std::fmt::Write as _;
+    use std::process::Stdio;
+
+    /// Review probe (P2-6): a mirror with 60,000 branch tips must import.
+    /// Passing the tips on argv names about 2.4 MB of commits and overruns
+    /// the argument list (E2BIG) before `git rev-list` runs; `--stdin`
+    /// reads them all.
+    #[test]
+    fn sixty_thousand_rev_list_tips_do_not_overrun_argv() {
+        const COMMITS: usize = 60_000;
+        let scratch = Scratch::new("rev-list-tips");
+        let repo = scratch.join("many.git");
+        let out = crate::test_git_command()
+            .args(["init", "--quiet", "--bare"])
+            .arg(&repo)
+            .output()
+            .expect("init bare");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut stream = String::new();
+        for i in 0..COMMITS {
+            let _ = writeln!(stream, "commit refs/heads/main");
+            let _ = writeln!(stream, "mark :{}", i + 1);
+            let _ = writeln!(
+                stream,
+                "committer Spawn Test <test@example.invalid> {} +0000",
+                1_700_000_000 + i
+            );
+            let _ = writeln!(stream, "data 0");
+            if i > 0 {
+                let _ = writeln!(stream, "from :{i}");
+            }
+        }
+        stream.push_str("done\n");
+        let marks_path = scratch.join("marks");
+        let mut import = crate::test_git_command()
+            .arg("--git-dir")
+            .arg(&repo)
+            .args(["fast-import", "--quiet", "--force", "--done"])
+            .arg(format!("--export-marks={}", marks_path.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("fast-import");
+        {
+            use std::io::Write as _;
+            let mut stdin = import.stdin.take().expect("stdin");
+            stdin.write_all(stream.as_bytes()).expect("write stream");
+            stdin.flush().expect("flush");
+        }
+        let imported = import.wait_with_output().expect("wait");
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+        let marks: std::collections::HashMap<usize, GitOid> =
+            parse_marks_file(&marks_path).expect("marks");
+        assert_eq!(marks.len(), COMMITS);
+        let tips: Vec<SourceRef> = (1..=COMMITS)
+            .map(|mark| SourceRef {
+                git_ref: format!("refs/heads/b{mark}"),
+                ledger_name: format!("b{mark}"),
+                kind: D6RefKind::Branch,
+                commit_oid: marks[&mark],
+            })
+            .collect();
+        assert!(
+            tips.len() * 41 > 2_000_000,
+            "the tips overrun a 2 MB argument list"
+        );
+
+        let commits = GitBorderAdapter::new()
+            .topo_rev_list(&repo, &tips)
+            .expect("60,000 tips are read from stdin");
+        assert_eq!(commits.len(), COMMITS);
     }
 }

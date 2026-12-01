@@ -12210,6 +12210,8 @@ language plpgsql security definer as $$
 declare
     v_new_snap spawn_snapshots%rowtype;
     v_base_snap spawn_snapshots%rowtype;
+    v_task_base_snap spawn_snapshots%rowtype;
+    v_reaches boolean;
     v_existing spawn_refs%rowtype;
     v_has_existing boolean := false;
     v_task mission_tasks%rowtype;
@@ -12287,9 +12289,41 @@ begin
         select * into v_task from mission_tasks where id = p_task_id;
         if not found
            or v_task.state <> 'landing'
-           or v_task.base is distinct from v_base_snap.git_oid
-           or v_task.candidate is distinct from v_new_snap.git_oid
-           or not exists (
+           or v_task.candidate is distinct from v_new_snap.git_oid then
+            raise exception 'task % is not a landing task for candidate %',
+                            p_task_id, p_new_snapshot
+                using errcode = '42501';
+        end if;
+
+        -- The task's own base, by the Git OID it names: D6's main may have
+        -- moved past the base the gate judged (the source moved on and was
+        -- imported first), and that task still lands its own line.
+        select * into v_task_base_snap from spawn_snapshots where git_oid = v_task.base;
+        if not found then
+            raise exception 'task % base % has no snapshot row', p_task_id, v_task.base
+                using errcode = '42501';
+        end if;
+
+        -- A task lands only on the project that recorded its snapshots:
+        -- base, candidate and the task's own base are that project's work.
+        -- Without this, mission A's accepted task could advance mission B's
+        -- main when B names A's snapshots (content-addressed rows are
+        -- shared storage).
+        if v_base_snap.project <> p_project
+           or v_new_snap.project <> p_project
+           or v_task_base_snap.project <> p_project then
+            raise exception 'task % does not belong to project %: base % is %''s, candidate % is %''s, task base % is %''s',
+                            p_task_id, p_project, p_expected_base, v_base_snap.project,
+                            p_new_snapshot, v_new_snap.project,
+                            v_task.base, v_task_base_snap.project
+                using errcode = '42501';
+        end if;
+
+        -- A task's accepted verdict names the project its gate judged
+        -- (`task.gated.project`, recorded by the integrator that ran it):
+        -- mission A's accepted task advances only mission A's project, not
+        -- one that happens to name the same content-addressed snapshots.
+        if not exists (
                select 1
                  from spawn_events e
                 cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
@@ -12298,24 +12332,35 @@ begin
                   and x.r ->> 'type' = 'task.gated'
                   and x.r ->> 'id' = p_task_id::text
                   and x.r ->> 'verdict' = 'accepted'
-                  and x.r ->> 'base' = v_base_snap.git_oid
+                  and x.r ->> 'base' = v_task.base
                   and x.r ->> 'candidate' = v_new_snap.git_oid
+                  and x.r ->> 'project' = p_project
                   and (x.r ->> 'revision' is null
                        or (x.r ->> 'revision')::integer = v_task.revisions)
            ) then
-            raise exception 'task % has no accepted gate verdict matching base % and candidate %',
-                            p_task_id, v_base_snap.git_oid, v_new_snap.git_oid
+            raise exception 'task % has no accepted gate verdict matching base % and candidate % in project %',
+                            p_task_id, v_task.base, v_new_snap.git_oid, p_project
                 using errcode = '42501';
         end if;
 
-        -- A task lands only on the project that recorded its snapshots:
-        -- base and candidate are that project's work. Without this,
-        -- mission A's accepted task could advance mission B's main when B
-        -- names A's snapshots (content-addressed rows are shared storage).
-        if v_base_snap.project <> p_project or v_new_snap.project <> p_project then
-            raise exception 'task % does not belong to project %: base % is %''s, candidate % is %''s',
-                            p_task_id, p_project, p_expected_base, v_base_snap.project,
-                            p_new_snapshot, v_new_snap.project
+        -- The new main descends from both the ref's current snapshot and
+        -- the task's base: D6 main catching up is a fast-forward, never a
+        -- jump to unrelated history.
+        with recursive ancestors(id) as (
+            select p_new_snapshot
+          union
+            select parent
+              from ancestors a
+              join spawn_snapshots s on s.id = a.id
+             cross join lateral unnest(s.parents) as parent
+        )
+        select coalesce(bool_or(id = v_base_snap.id), false)
+               and coalesce(bool_or(id = v_task_base_snap.id), false)
+          into v_reaches
+          from ancestors;
+        if not v_reaches then
+            raise exception 'candidate % does not descend from base % (task base %)',
+                            p_new_snapshot, p_expected_base, v_task.base
                 using errcode = '42501';
         end if;
 
