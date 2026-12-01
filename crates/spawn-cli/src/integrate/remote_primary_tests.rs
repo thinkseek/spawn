@@ -1959,6 +1959,7 @@ fn token_file(dir: &Path, token: &str) -> PathBuf {
 /// file) instead of shared directories: loopback only, both or neither,
 /// never beside the directories, the token never shown.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole() {
     let dir = Scratch::new("admin-settings");
     // Paths as the environment holds them (kept for the test's life).
@@ -2234,7 +2235,7 @@ fn core_sha256(bytes: &[u8]) -> String {
 
 /// A long deadline for a test's read.
 fn soon() -> Instant {
-    Instant::now() + Duration::from_secs(60)
+    Instant::now() + Duration::from_mins(1)
 }
 
 /// A node's stored result for `job` at `epoch` in the spool `results`.
@@ -2258,6 +2259,7 @@ fn store_one(results: &Path, job: &str, epoch: i64) -> (ResultMeta, Vec<u8>) {
 /// node's result is read back and its spool reclaimed; a wrong token is
 /// refused.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     let dir = Scratch::new("admin-bridge");
     let fake = FakeBridge::start(dir.0.join("gateway-results"));
@@ -2517,6 +2519,7 @@ fn scripted_answer(status: u16, body: &str) -> String {
 /// refusal, an unexpected status or a malformed answer is the bridge's
 /// ([`remote::Unread::Unreached`]), and nothing is settled on it.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
     let dir = Scratch::new("admin-answers");
     let staged = dir.0.join("staged");
@@ -3276,11 +3279,44 @@ fn a_judging_stopped_while_it_publishes_queues_nothing() {
         !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
         "nothing staged is kept"
     );
-    let staged: Vec<_> = std::fs::read_dir(world.dir.0.join("work-bridge/.artifacts/.tmp"))
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    let staged = staged_files(&world.dir.0.join("work-bridge/.artifacts/.tmp"));
     assert!(staged.is_empty(), "no staged file left: {staged:?}");
     world.no_task_record();
+}
+
+/// The names in `dir`, a staging scratch directory: none when it was
+/// never made; any other failure to read it fails the test.
+fn staged_files(dir: &Path) -> Vec<std::ffi::OsString> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.expect("an entry").file_name())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("{}: {error}", dir.display()),
+    }
+}
+
+/// The next connection to `listener`, within `within` (a test's server
+/// never waits forever for a client that gave up).
+fn accept_within(
+    listener: &std::net::TcpListener,
+    within: Duration,
+) -> (std::net::TcpStream, std::net::SocketAddr) {
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + within;
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                stream.set_nonblocking(false).unwrap();
+                return (stream, peer);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < until, "no connection within {within:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    }
 }
 
 /// A loopback bridge that answers a `HEAD` `404`, then takes a `PUT`'s
@@ -3299,16 +3335,17 @@ fn stalling_bridge(taken: usize) -> (String, std::thread::JoinHandle<usize>) {
                 head.push(byte[0]);
             }
         };
-        let (mut miss, _) = listener.accept().unwrap();
+        let (mut miss, _) = accept_within(&listener, Duration::from_secs(10));
         head_of(&mut miss);
         let _ = miss.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         drop(miss);
-        let (mut put, _) = listener.accept().unwrap();
+        let (mut put, _) = accept_within(&listener, Duration::from_secs(10));
         put.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         head_of(&mut put);
         let _ = put.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let mut body = vec![0_u8; taken];
-        let _ = put.read_exact(&mut body);
+        put.read_exact(&mut body)
+            .expect("the first bytes of the body");
         // Then nothing is read for a while (the client's stop comes
         // meanwhile); what it had sent by then is counted.
         std::thread::sleep(Duration::from_secs(2));
@@ -3375,14 +3412,16 @@ fn a_stop_during_a_cache_head_rebuilds_nothing() {
     // The repository is never reached: no bundle is made.
     let refused = artifacts.baseline_bundle(&dir.0.join("no-repo"), base, &stop);
     let took = started.elapsed();
-    assert!(refused.is_err(), "{refused:?}");
+    let refused = refused.expect_err("stopped");
+    assert!(
+        refused.contains("stopped"),
+        "the stop, not the missing repository: {refused}"
+    );
     assert!(
         took < Duration::from_millis(1500),
         "within a slice of the stop: {took:?}"
     );
     assert_eq!(script.finish().len(), 1, "the HEAD alone");
-    let staged: Vec<_> = std::fs::read_dir(staging.join(".tmp"))
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    let staged = staged_files(&staging.join(".tmp"));
     assert!(staged.is_empty(), "nothing built: {staged:?}");
 }
