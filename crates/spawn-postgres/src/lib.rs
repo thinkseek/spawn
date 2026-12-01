@@ -127,6 +127,13 @@ pub(crate) const WATERMARK_RACE_ATTEMPTS: usize = 5;
 ///        relation lock, same-DB committed user-schema relation lock (excluding
 ///        `pg_catalog`, `information_schema`, `pg_temp_*`, `pg_toast_temp_*`),
 ///        or same-DB other-schema exclusive `L0` migration lock.
+///   - A transaction held back by those rules is still not held back when
+///     the non-event proof holds: it holds `NS_NON_EVENT_TX` (`1399957403`,
+///     taken by `spawn_mark_non_event_tx()`) on `snap.ns_oid`, no
+///     non-`AccessShareLock` lock on `spawn_events` itself, and no exclusive
+///     `L0`. Such a transaction (a cost fold) can commit no event, so a long
+///     one never holds the watermark back; one that wrote `spawn_events`
+///     fails the second condition and stays held.
 ///
 /// Uncommitted relations (`c.oid is null`) and `pg_catalog` locks never count
 /// as outside proof (fail-closed for `CREATE TEMP TABLE`, `CREATE TABLE` in
@@ -141,7 +148,8 @@ macro_rules! commit_watermark_cte {
         "snap as materialized (
                     select pg_current_snapshot() as s,
                            (select oid from pg_database where datname = current_database()) as db_oid,
-                           (select relnamespace from pg_class where oid = 'spawn_events'::regclass) as ns_oid
+                           (select relnamespace from pg_class where oid = 'spawn_events'::regclass) as ns_oid,
+                           (select oid from pg_class where oid = 'spawn_events'::regclass) as ev_oid
                  ), locks as materialized (
                     select l.locktype, l.mode, l.granted, l.database, l.relation,
                            l.classid, l.objid, l.objsubid, l.transactionid, l.virtualtransaction
@@ -152,7 +160,7 @@ macro_rules! commit_watermark_cte {
                            or (l.locktype = 'relation' and l.mode <> 'AccessShareLock')
                            or (l.locktype = 'advisory'
                                and l.database = snap.db_oid
-                               and l.classid = 1399957400::oid
+                               and l.classid in (1399957400::oid, 1399957403::oid)
                                and l.objsubid = 2)
                        )
                  ), xip as materialized (
@@ -173,7 +181,7 @@ macro_rules! commit_watermark_cte {
                                 (select min(xip.x)
                                    from xip, snap
                                   where xip.vtx is null
-                                     or exists (
+                                     or ((exists (
                                             select 1
                                               from locks rl
                                               join pg_class c on c.oid = rl.relation
@@ -228,7 +236,46 @@ macro_rules! commit_watermark_cte {
                                                        and rl.mode = 'ExclusiveLock'
                                                    )
                                                )
-                                        )),
+                                        ))
+                                        and not (
+                                            -- The non-event proof: a transaction
+                                            -- spawn_mark_non_event_tx() marked
+                                            -- (NS_NON_EVENT_TX on this schema)
+                                            -- that holds no write lock on
+                                            -- spawn_events and is no migration
+                                            -- can commit no event: it holds
+                                            -- nothing back.
+                                            exists (
+                                                select 1
+                                                  from locks ne
+                                                 where ne.virtualtransaction = xip.vtx
+                                                   and ne.locktype = 'advisory'
+                                                   and ne.database = snap.db_oid
+                                                   and ne.classid = 1399957403::oid
+                                                   and ne.objsubid = 2
+                                                   and ne.objid = snap.ns_oid
+                                                   and ne.granted
+                                            )
+                                            and not exists (
+                                                select 1
+                                                  from locks ev
+                                                 where ev.virtualtransaction = xip.vtx
+                                                   and ev.locktype = 'relation'
+                                                   and ev.database = snap.db_oid
+                                                   and ev.relation = snap.ev_oid
+                                            )
+                                            and not exists (
+                                                select 1
+                                                  from locks ml
+                                                 where ml.virtualtransaction = xip.vtx
+                                                   and ml.locktype = 'advisory'
+                                                   and ml.database = snap.db_oid
+                                                   and ml.classid = 1399957400::oid
+                                                   and ml.objsubid = 2
+                                                   and ml.objid = snap.ns_oid
+                                                   and ml.mode = 'ExclusiveLock'
+                                            )
+                                        ))),
                                 pg_snapshot_xmax(snap.s)
                             )
                         end as safe_xid,
@@ -326,7 +373,7 @@ pub use sessions::{
     ExecutionRow, Freshness, LivenessFacts, LogEntry, OpenTool, SessionLatest, SessionState,
     TimelineEntry,
 };
-pub use wake::{CommittedWatermark, Frontier, Listener};
+pub use wake::{CommittedWatermark, Listener};
 
 /// Schema installed by [`PostgresStore::migrate`].
 const SCHEMA: &str = include_str!("../sql/schema.sql");

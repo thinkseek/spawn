@@ -546,9 +546,10 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     cost::sessions::start(crate::config::home_dir(), root.as_deref(), &prices);
     let monitor = disk::Monitor::new(root.as_deref());
     // The housekeeping, beside the passes: nothing it waits for holds up
-    // the Bridge. Dropped when this returns, by a stop or an error, it is
-    // stopped and drained ([`Running`]).
-    let _housekeeping = Housekeeping {
+    // the Bridge. Started once the fleet is built, so that it is dropped
+    // (stopped and drained: [`Running`]) before the fleet is, on a stop or
+    // an error alike.
+    let housekeeping = Housekeeping {
         storage: crate::storage::Sampler::new(root.as_deref()),
         storage_bytes: crate::storage_bytes::Sampler::default(),
         core_lines,
@@ -559,8 +560,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         cost: Step::new(),
         alerts: Step::new(),
         interval: loop_interval(),
-    }
-    .start()?;
+    };
     let mut fleet = Fleet {
         runtime: runtime(flags)?,
         sessions: Sessions::Open,
@@ -583,9 +583,18 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         steps_at: None,
         resolver: crate::resolve::Resolver::new(approve),
     };
+    let mut housekeeping = housekeeping.start()?;
     loop {
         fleet.pass()?;
         if fleet.wait(&stopping) {
+            // The housekeeping first (its storage-bytes script killed, its
+            // thread drained), then the fleet's own pending pushes.
+            if !housekeeping.stop_within(DRAIN) {
+                eprintln!(
+                    "spawn loop: loop-housekeeping: still in a call after {} s; left to the exit",
+                    DRAIN.as_secs()
+                );
+            }
             eprintln!("spawn loop: stopping; pending pushes are made first");
             return Ok(0);
         }
@@ -698,10 +707,9 @@ impl Fleet {
             }
             self.listener = None;
         }
-        // The watermark and the queue's readiness, in one round trip.
-        let frontier = match &self.store {
-            Some(open) => match open.frontier() {
-                Ok(frontier) => Some(frontier),
+        let watermark = match &self.store {
+            Some(open) => match open.watermark() {
+                Ok(watermark) => Some(watermark),
                 Err(error) => {
                     Fleet::fail(&mut errors, "watermark", &error.to_string());
                     None
@@ -715,11 +723,10 @@ impl Fleet {
         // burst of appends inside one interval is one pass's work.
         let due =
             self.schedule.due(now) || self.steps_at.is_none_or(|at| at.elapsed() >= self.interval);
-        if let (Some(open), Some(frontier)) = (self.store.clone(), frontier) {
-            let watermark = frontier.watermark;
+        if let (Some(open), Some(watermark)) = (self.store.clone(), watermark) {
             self.bridge_work(
                 &open,
-                frontier,
+                watermark,
                 now,
                 (&mut warnings, &mut notes),
                 &mut errors,
@@ -798,23 +805,19 @@ impl Fleet {
     /// it runs whenever the watermark moved or its lease says so, never
     /// behind the pass interval the heavier steps keep to.
     ///
-    /// A command the queue says may be claimed now runs it too, whatever
-    /// the watermark: the watermark is held back while any transaction that
-    /// wrote this schema is open (a long cost fold beside the passes), and
-    /// a command committed after it must not wait for that commit.
+    /// A cost fold beside the passes never holds the watermark back (it
+    /// marks itself as writing no event: `spawn_mark_non_event_tx`), so a
+    /// command committed while one runs is claimed at the next pass.
     fn bridge_work(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
-        frontier: spawn_postgres::Frontier,
+        watermark: i64,
         now: i64,
         (warnings, notes): (&mut Vec<String>, &mut Vec<String>),
         errors: &mut Vec<String>,
     ) {
         const MAX_WORK_ROUNDS: usize = 4;
-        let watermark = frontier.watermark;
-        if !(self.schedule.bridge.runs(watermark, now) || frontier.queue_due(now))
-            || self.sessions == Sessions::Lost
-        {
+        if !self.schedule.bridge.runs(watermark, now) || self.sessions == Sessions::Lost {
             return;
         }
         let mut final_due = None;
@@ -829,19 +832,25 @@ impl Fleet {
             };
             warnings.extend(report.warnings);
             notes.extend(report.notes);
-            let (next_due, lease_ok) = match open.next_lease_ms() {
-                Ok(due) => (due, true),
+            let lease = match open.next_lease_ms() {
+                Ok(due) => Some(due),
                 Err(error) => {
                     Fleet::fail(errors, "bridge", &error.to_string());
-                    (None, false)
+                    None
                 }
             };
-            let due_now = next_due.is_some_and(|due_ms| due_ms <= now_ms());
-            final_due = if more && (!lease_ok || due_now) {
-                Some(now)
-            } else {
-                next_due
-            };
+            let at = now_ms();
+            let due_now = lease.flatten().is_some_and(|due_ms| due_ms <= at);
+            final_due = bridge_due(
+                Worked {
+                    now,
+                    at,
+                    more,
+                    commands: report.commands,
+                },
+                lease,
+                self.interval,
+            );
             let ready_now = more && report.commands > 0 && due_now;
             if !ready_now || round + 1 == MAX_WORK_ROUNDS {
                 break;
@@ -1059,6 +1068,46 @@ impl Fleet {
                 pause_unless_stopped(pause, stopping)
             }
         }
+    }
+}
+
+/// What one round of the Bridge's work did, for [`bridge_due`].
+#[derive(Debug, Clone, Copy)]
+struct Worked {
+    /// The pass's time.
+    now: i64,
+    /// The time the round ended.
+    at: i64,
+    /// Its claim stopped at the per-tick limit.
+    more: bool,
+    /// Commands it claimed.
+    commands: usize,
+}
+
+/// When the Bridge's step is next due after a round: `lease` is the queue's
+/// earliest lease (`None`: it could not be read; `Some(None)`: no command
+/// unfinished). A round that claimed something and may claim more runs
+/// again at once; a lease still to come is waited for. A lease already due
+/// that the round claimed nothing of (a command waiting behind one in
+/// flight, or another shard's: `0`) is looked at again a pass interval
+/// later, never at once: the loop must not spin on a command it cannot
+/// claim (the append that frees it moves the watermark anyway).
+fn bridge_due(round: Worked, lease: Option<Option<i64>>, interval: Duration) -> Option<i64> {
+    let later = round
+        .at
+        .saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
+    match lease {
+        None if round.more && round.commands > 0 => Some(round.now),
+        None if round.more => Some(later),
+        None => None,
+        Some(Some(due)) if due <= round.at => {
+            if round.commands > 0 {
+                Some(round.now)
+            } else {
+                Some(later)
+            }
+        }
+        Some(due) => due,
     }
 }
 
@@ -1443,9 +1492,9 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        Beside, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule, Step, Waited, backoff,
-        beside, cost_step, pause_unless_stopped, said, stop_on_signal, tick_bridge,
-        wait_unless_stopped,
+        Beside, COST_RETRY_MS, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule, Step,
+        Waited, Worked, backoff, beside, bridge_due, cost_step, pause_unless_stopped, said,
+        stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1745,6 +1794,64 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(step.mark(), Some(7));
         assert!(step.runs(8, 2_001));
+
+        // A step that had acted on the watermark and was due by its clock:
+        // a failure on that same watermark is tried again COST_RETRY_MS
+        // later, not before.
+        let mut step = Step::new();
+        step.ran(9, Some(3_000));
+        let failed = cost_step(&mut step, 9, 3_000, || Err("cost: gone".to_string()));
+        assert!(failed.is_err());
+        let early = cost_step(&mut step, 9, 3_000 + COST_RETRY_MS - 1, || {
+            panic!("not before its retry")
+        });
+        assert_eq!(early, Ok(None));
+        let mut retried = false;
+        let on_time = cost_step(&mut step, 9, 3_000 + COST_RETRY_MS, || {
+            retried = true;
+            Ok(None)
+        });
+        assert_eq!(on_time, Ok(None));
+        assert!(retried, "tried again at its retry");
+    }
+
+    /// The Bridge's next due time after a round: never "now" for a lease
+    /// already due that the round claimed nothing of (a command waiting
+    /// behind one in flight: lease 0), so the loop does not spin; a round
+    /// that claimed and may claim more runs again at once; a lease to come
+    /// is waited for exactly.
+    #[test]
+    fn the_bridge_never_spins_on_a_command_it_cannot_claim() {
+        let interval = Duration::from_secs(1);
+        let round = |more, commands| Worked {
+            now: 1_000,
+            at: 1_010,
+            more,
+            commands,
+        };
+        assert_eq!(
+            bridge_due(round(false, 0), Some(Some(0)), interval),
+            Some(2_010),
+            "lease 0, nothing claimed: a pass interval later"
+        );
+        assert_eq!(
+            bridge_due(round(true, 0), Some(Some(0)), interval),
+            Some(2_010)
+        );
+        assert_eq!(
+            bridge_due(round(true, 2), Some(Some(0)), interval),
+            Some(1_000),
+            "claimed, more to claim: at once"
+        );
+        assert_eq!(
+            bridge_due(round(false, 0), Some(Some(5_000)), interval),
+            Some(5_000),
+            "a lease to come, exactly"
+        );
+        assert_eq!(bridge_due(round(false, 0), Some(None), interval), None);
+        assert_eq!(bridge_due(round(true, 1), None, interval), Some(1_000));
+        assert_eq!(bridge_due(round(true, 0), None, interval), Some(2_010));
+        assert_eq!(bridge_due(round(false, 0), None, interval), None);
     }
 
     /// A step's answer that could not reach the database loses the
@@ -2348,10 +2455,7 @@ mod tests {
         // A step that never ran runs whatever the watermark.
         fleet.bridge_work(
             &store,
-            spawn_postgres::Frontier {
-                watermark: 0,
-                next_lease_ms: None,
-            },
+            0,
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
@@ -2366,18 +2470,33 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("remove the root");
     }
 
-    /// Review H1 of PR #391: a transaction that wrote this schema and is
-    /// still open (a long cost fold beside the passes) holds the committed
-    /// watermark back; a command submitted after it is claimed anyway, on
-    /// the queue's own readiness, before that transaction commits.
+    /// Review H1 of PR #391: a cost fold held open beside the passes (a
+    /// real `spawn_cost_record`, marked as writing no event) holds the
+    /// committed watermark back no longer: a command submitted after it
+    /// moves the watermark and is claimed by `Bridge::work` before the fold
+    /// commits.
     #[test]
-    fn a_command_is_claimed_while_a_cost_write_holds_the_watermark_back() {
+    fn a_command_is_claimed_while_a_cost_fold_is_open() {
         use spawn_core::command::{CommandAction, Submission};
-        use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
-        use spawn_core::port::CommandQueue;
+        use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
+        use spawn_core::id::{
+            AgentId, CommandId, ExecutionId, IdempotencyKey, Principal, SessionId, WorkspaceId,
+        };
+        use spawn_core::port::{CommandQueue, EventLog};
 
-        let schema = spawn_postgres::testing::TestSchema::new("loop_claim_held");
+        let schema = spawn_postgres::testing::TestSchema::new("loop_claim_fold");
         let store = Arc::new(schema.store());
+        // Every connection the test needs, opened before the fold: a store
+        // opened later migrates, and waits for the fold's locks.
+        let submitter = store.new_connection().expect("the submitter");
+        let mut fold = postgres::Client::connect(schema.url(), postgres::NoTls).expect("fold");
+        fold.batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("the schema");
+        let mut watch = postgres::Client::connect(schema.url(), postgres::NoTls).expect("watch");
+        watch
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("the schema");
+
         let memory = Arc::new(MemoryStore::new("spawn", Arc::new(SystemClock)));
         let mut config = BridgeConfig::new("spawn-loop-claim");
         config.recover_worker_leases = true;
@@ -2388,8 +2507,47 @@ mod tests {
         let root = std::env::temp_dir().join(format!("spawn-loop-claim-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("root");
         let mut fleet = fleet_over(runtime, &root);
+
+        // A usage event to fold, for an execution of its own.
+        let (agent, session) = ("agent_fold_1", "session_fold_1");
+        let event = |key: &str, kind: EventKind| NewEvent {
+            agent_id: AgentId::new(agent).expect("agent"),
+            session_id: SessionId::new(session).expect("session"),
+            execution_id: Some(ExecutionId::for_command(CommandId(1))),
+            source: Source::Claude,
+            source_event_id: Some(key.to_string()),
+            kind,
+        };
+        store
+            .append(event(
+                "start-1",
+                EventKind::ExecutionStarted {
+                    engine: ENGINE.to_string(),
+                    workspace: WorkspaceId::new("1:/workspaces/1").expect("workspace"),
+                    command_id: CommandId(1),
+                    fork: None,
+                    model: ModelProfile::Default,
+                    transcript_from: None,
+                    launch: None,
+                },
+            ))
+            .expect("started");
+        store
+            .append(event(
+                "usage-1",
+                EventKind::ModelUsage {
+                    message_id: "msg_fold_1".to_string(),
+                    model: "model-x".to_string(),
+                    at_ms: super::now_ms(),
+                    input_tokens: 10,
+                    output_tokens: 1,
+                    cache_write_tokens: 0,
+                    cache_read_tokens: 0,
+                },
+            ))
+            .expect("usage");
         let (mut warnings, mut notes, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        let before = store.frontier().expect("frontier");
+        let before = store.watermark().expect("watermark");
         fleet.bridge_work(
             &store,
             before,
@@ -2399,36 +2557,25 @@ mod tests {
         );
         assert!(errors.is_empty(), "{errors:?}");
 
-        let connect = || {
-            let mut client =
-                postgres::Client::connect(schema.url(), postgres::NoTls).expect("connect");
-            client
-                .batch_execute(&format!("set search_path to {}", schema.name()))
-                .expect("the schema");
-            client
-        };
-        // A cost write, open on a connection of its own.
-        let mut cost = connect();
-        let mut held = cost.transaction().expect("begin");
-        held.execute(
-            "insert into spawn_cost_messages
-                 (message_id, execution_id, agent_id, session_id, model, at_ms,
-                  input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
-                  event_id, event_at_ms, recorded_at_ms)
-             values ('msg_held', 'exec_held', 'agent_held', 'session_held', 'model-x', 1,
-                     1, 0, 0, 0, 0, 0, 1)",
-            &[],
-        )
-        .expect("the cost write");
-        // A command, submitted and committed on a second connection.
-        schema
-            .store()
+        // The cost fold, open.
+        let mut held = fold.transaction().expect("begin");
+        let folded: i32 = held
+            .query_one(
+                "select spawn_cost_record($1)",
+                &[&serde_json::json!({"model-x": {"input": 1, "output": 1,
+                                                  "cache_write": 1, "cache_read": 1}})],
+            )
+            .expect("the fold")
+            .get(0);
+        assert_eq!(folded, 1, "the fold wrote");
+        // A command, submitted and committed on the second connection.
+        submitter
             .submit(
                 &Principal::new("human").expect("principal"),
                 &Submission {
                     agent_id: AgentId::new("agent_claim_1").expect("agent"),
                     session_id: SessionId::new("session_claim_1").expect("session"),
-                    idempotency_key: IdempotencyKey::new("claim-held-1").expect("key"),
+                    idempotency_key: IdempotencyKey::new("claim-fold-1").expect("key"),
                     action: CommandAction::Input {
                         text: "hello".to_string(),
                         tags: Vec::new(),
@@ -2436,7 +2583,6 @@ mod tests {
                 },
             )
             .expect("submit");
-        let mut watch = connect();
         let pending = |watch: &mut postgres::Client| -> i64 {
             watch
                 .query_one(
@@ -2449,26 +2595,17 @@ mod tests {
                 .get(0)
         };
         assert_eq!(pending(&mut watch), 1);
-        let now = super::now_ms();
-        let frontier = store.frontier().expect("frontier");
-        assert_eq!(
-            frontier.watermark, before.watermark,
-            "the open cost write holds the watermark back"
-        );
-        assert!(frontier.queue_due(now), "{frontier:?}");
+        let after = store.watermark().expect("watermark");
+        assert!(after > before, "the open fold holds nothing back");
         fleet.bridge_work(
             &store,
-            frontier,
-            now,
+            after,
+            super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
         );
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(
-            pending(&mut watch),
-            0,
-            "claimed before the cost write commits"
-        );
+        assert_eq!(pending(&mut watch), 0, "claimed before the fold commits");
         held.commit().expect("commit");
         std::fs::remove_dir_all(&root).expect("remove the root");
     }

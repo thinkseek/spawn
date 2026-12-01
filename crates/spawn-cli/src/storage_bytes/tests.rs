@@ -516,6 +516,32 @@ fn the_script_is_run_bounded_and_stoppable() {
     assert!(begun.elapsed() < Duration::from_secs(20));
 }
 
+/// Review M4 of PR #391: a script that never reads its input, given more
+/// than a pipe holds, is still stopped at once: its input is written beside
+/// the watch of its stop, never before it.
+#[test]
+fn a_script_that_reads_no_input_is_still_stopped_at_once() {
+    let dir = Scratch(scratch("fake-extents-deaf"));
+    let deaf = fake(&dir, "deaf.py", "import time\ntime.sleep(60)\n");
+    // Far more than a pipe's buffer (64 KiB on Linux).
+    let input = json!({"bound_secs": 5, "padding": "x".repeat(8 * 1024 * 1024), "sources": []});
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&deaf, &input, Duration::from_mins(1), &stop);
+    let _ = setter.join();
+    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "stopped well under its limit: {:?}",
+        begun.elapsed()
+    );
+}
+
 /// The real script, as the loop runs it: the tree's
 /// scripts/storage-extents.py, which is the owner's (180-owner.diff). A tree
 /// without it yet says so and checks nothing of it.
