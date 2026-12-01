@@ -1047,7 +1047,7 @@ struct ModelPreflightOutcome {
 
 /// [`model_relay`] over the environment `lookup` reads (an empty value,
 /// `"off"`, or `"stub"` reads as unset).
-fn resolve_model_relay(lookup: impl Fn(&str) -> Option<String>) -> Option<ModelRelay> {
+pub(crate) fn resolve_model_relay(lookup: impl Fn(&str) -> Option<String>) -> Option<ModelRelay> {
     let value = |name: &str| {
         lookup(name)
             .map(|raw| raw.trim().to_string())
@@ -1359,7 +1359,11 @@ fn bootstrap_managed_claude_config(
 /// enables nothing until the owner names it. agy's home is `SPAWN_AGY_HOME`
 /// (else `$HOME/.gemini/antigravity-cli`), its program `SPAWN_AGY_PROGRAM`
 /// (else `agy`) and its model `SPAWN_AGY_MODEL` (unset, a start of agy is
-/// refused: agy left to pick falls back to its costliest model). An
+/// refused: agy left to pick falls back to its costliest model). `ccr`
+/// (Claude Code on Seed Serving) runs `SPAWN_CCR_PROGRAM` (else
+/// `SPAWN_CLAUDE_PROGRAM`, else `claude`), writes Claude Code's
+/// transcripts (its projects directory, `SPAWN_CLAUDE_CONFIG_DIR`'s when
+/// isolated) and runs the start's model label, else `SPAWN_CCR_MODEL`. An
 /// unknown name stops `spawn loop`, said.
 pub(crate) fn engines(
     lookup: impl Fn(&str) -> Option<String>,
@@ -1391,7 +1395,9 @@ fn engines_for(
         if name == spawn_core::driver::DEFAULT || engines.iter().any(|(known, _)| known == name) {
             continue;
         }
-        let engine_home = if name == spawn_core::driver::CODEX_ID {
+        let engine_home = if name == spawn_core::driver::CCR_ID {
+            ccr_home(&lookup)
+        } else if name == spawn_core::driver::CODEX_ID {
             let codex_home = lookup("SPAWN_CODEX_HOME").unwrap_or_else(|| {
                 let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
                 format!(
@@ -1454,6 +1460,24 @@ fn engines_for(
         engines.push((name.to_string(), engine_home));
     }
     Ok(engines)
+}
+
+/// Where `ccr` (Claude Code on Seed Serving) lives: Claude Code's program
+/// unless `SPAWN_CCR_PROGRAM` names another, Claude Code's transcripts (in
+/// the same configuration directory as Claude Code's own engines), and the
+/// host's label for it (`SPAWN_CCR_MODEL`, blank for none).
+fn ccr_home(lookup: impl Fn(&str) -> Option<String>) -> spawn_core::driver::EngineHome {
+    spawn_core::driver::EngineHome {
+        program: lookup("SPAWN_CCR_PROGRAM")
+            .or_else(|| lookup("SPAWN_CLAUDE_PROGRAM"))
+            .unwrap_or_else(|| "claude".to_string()),
+        sessions: resolve_claude_projects(&lookup),
+        model: lookup("SPAWN_CCR_MODEL")
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty()),
+        data_dir: None,
+        isolate_brain: false,
+    }
 }
 
 /// The filesystem view policy (`SPAWN_ENGINE_VIEW`) for the engines
@@ -2571,6 +2595,69 @@ mod tests {
         let refused =
             engines(lookup(&[("SPAWN_ENGINES", "claude,opencode")])).expect_err("opencode");
         assert!(refused.contains("opencode"), "{refused}");
+        assert!(refused.contains("ccr"), "the list names ccr: {refused}");
+    }
+
+    /// `ccr` (Claude Code on Seed Serving): Claude Code's program unless
+    /// its own is named, Claude Code's transcripts (the isolated
+    /// configuration directory's when set), and its model label.
+    #[test]
+    fn ccr_runs_claude_codes_program_and_transcripts_on_its_own_model() {
+        let plain = engines_for(
+            environment(&[("SPAWN_ENGINES", "claude,ccr"), ("HOME", "/home/a")]),
+            true,
+        )
+        .expect("ccr");
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].0, spawn_core::driver::CCR_ID);
+        assert_eq!(plain[0].1.program, "claude");
+        assert_eq!(
+            plain[0].1.sessions,
+            resolve_claude_projects(environment(&[("HOME", "/home/a")]))
+        );
+        assert_eq!(plain[0].1.model, None);
+        assert_eq!(plain[0].1.data_dir, None);
+        assert!(!plain[0].1.isolate_brain);
+
+        let claude_program = engines_for(
+            environment(&[
+                ("SPAWN_ENGINES", "ccr"),
+                ("SPAWN_CLAUDE_PROGRAM", "/opt/claude/bin/claude"),
+                (
+                    "SPAWN_CCR_MODEL",
+                    " model_api/seed-serving-dev-test-20261128 ",
+                ),
+                ("SPAWN_CLAUDE_CONFIG_DIR", "/data/claude-fleet"),
+                ("HOME", "/home/a"),
+            ]),
+            false,
+        )
+        .expect("ccr");
+        assert_eq!(claude_program[0].1.program, "/opt/claude/bin/claude");
+        assert_eq!(
+            claude_program[0].1.model.as_deref(),
+            Some("model_api/seed-serving-dev-test-20261128")
+        );
+        assert_eq!(claude_program[0].1.sessions, "/data/claude-fleet/projects");
+
+        let own = engines_for(
+            environment(&[
+                ("SPAWN_ENGINES", "ccr,ccr,agy"),
+                ("SPAWN_CLAUDE_PROGRAM", "/opt/claude/bin/claude"),
+                ("SPAWN_CCR_PROGRAM", "/opt/ccr/bin/claude"),
+                ("SPAWN_CCR_MODEL", "  "),
+                ("SPAWN_CLAUDE_PROJECTS", "/mnt/transcripts"),
+                ("HOME", "/home/a"),
+            ]),
+            true,
+        )
+        .expect("ccr and agy");
+        assert_eq!(own.len(), 2);
+        assert_eq!(own[0].0, "ccr");
+        assert_eq!(own[0].1.program, "/opt/ccr/bin/claude");
+        assert_eq!(own[0].1.model, None, "a blank label is none");
+        assert_eq!(own[0].1.sessions, "/mnt/transcripts");
+        assert_eq!(own[1].0, "agy");
     }
 
     #[test]

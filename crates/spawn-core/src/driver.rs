@@ -9,14 +9,16 @@
 //! [`NativeSessionHook::Reported`]). Drivers perform no IO and read no clock.
 //!
 //! The registry is static: [`ClaudeDriver`] (Claude Code, [`DEFAULT`]),
-//! [`AgyDriver`] (the Antigravity CLI, `agy`), and [`CodexDriver`] (OpenAI
-//! Codex CLI, `codex`). A command naming any other engine does not parse
-//! ([`crate::command`]), and a logged record naming one falls back to Claude
-//! Code ([`driver_or_default`]). A registered engine runs only where the host
-//! enables it (`SPAWN_ENGINES`, Claude Code alone by default).
+//! [`AgyDriver`] (the Antigravity CLI, `agy`), [`CodexDriver`] (OpenAI
+//! Codex CLI, `codex`), and [`CcrDriver`] (Claude Code on Seed Serving
+//! through the model relay, `ccr`). A command naming any other engine does
+//! not parse ([`crate::command`]), and a logged record naming one falls
+//! back to Claude Code ([`driver_or_default`]). A registered engine runs
+//! only where the host enables it (`SPAWN_ENGINES`, Claude Code alone by
+//! default).
 
 use crate::bridge::{
-    ModelRelay, claude_arguments, claude_session_id, claude_settings_in,
+    ModelRelay, claude_arguments, claude_session_id, claude_settings_for_model, claude_settings_in,
     transcript_path as claude_transcript_path,
 };
 use crate::event::ModelProfile;
@@ -1178,23 +1180,111 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn read_line(&self, line: &str, cursor: &mut LineCursor) -> LineFacts {
-        cursor.lines = cursor.lines.saturating_add(1);
-        let mut events = claude_line(line);
-        if let Some(usage) = claude_usage(line) {
-            events.insert(0, usage);
-        }
-        LineFacts {
-            events,
-            version: claude_version(line),
-        }
+        claude_read_line(line, cursor)
     }
 
     fn session_binding(&self) -> NativeSessionHook {
-        NativeSessionHook::Assigned {
-            new_session_id: claude_session_id,
-            transcript_path: claude_transcript_for,
+        claude_session_binding()
+    }
+}
+
+/// What one Claude Code transcript line says, a model call's usage first
+/// (Claude Code's and Seed Serving's through it).
+fn claude_read_line(line: &str, cursor: &mut LineCursor) -> LineFacts {
+    cursor.lines = cursor.lines.saturating_add(1);
+    let mut events = claude_line(line);
+    if let Some(usage) = claude_usage(line) {
+        events.insert(0, usage);
+    }
+    LineFacts {
+        events,
+        version: claude_version(line),
+    }
+}
+
+/// Claude Code's sessions: named by the Bridge before it starts.
+fn claude_session_binding() -> NativeSessionHook {
+    NativeSessionHook::Assigned {
+        new_session_id: claude_session_id,
+        transcript_path: claude_transcript_for,
+    }
+}
+
+/// The wire id of [`CcrDriver`].
+pub const CCR_ID: &str = "ccr";
+
+/// Declarative specification for [`CcrDriver`]: Claude Code's
+/// ([`CLAUDE_SPEC`]) under its own id, since it is Claude Code that runs.
+pub const CCR_SPEC: DriverSpec = DriverSpec {
+    id: CCR_ID,
+    title: "Seed Serving (CCR)",
+    ..CLAUDE_SPEC
+};
+
+/// Claude Code on Seed Serving (CCR): Claude Code itself, every model slot
+/// pinned to the start's model label (a `model_api/…` or `ark/…` label),
+/// through the model relay, which sends those labels to CCR with CCR's own
+/// key ([`claude_settings_for_model`]; `scripts/model-relay.py`). Its
+/// screen, dialogs, transcript, session and deny rules
+/// ([`Guard::Settings`]) are Claude Code's. The Bridge refuses a start
+/// with no model label (neither the start's nor `SPAWN_CCR_MODEL`) or with
+/// no reachable relay: without it the labels would reach Claude Code's own
+/// gateway, which does not serve them.
+///
+/// It reads only the user's settings files (`--setting-sources user`): a
+/// workspace's `.claude/settings.json` or `.claude/settings.local.json`
+/// never names its models or base URL.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CcrDriver;
+
+/// The arguments of a [`CcrDriver`] launch: Claude Code's
+/// ([`claude_arguments`]) with only the user's settings files read.
+pub fn ccr_arguments(session: NativeSession<'_>, settings: &str) -> Vec<String> {
+    let mut arguments = claude_arguments(session, settings);
+    let at = arguments
+        .iter()
+        .position(|argument| argument == "--settings")
+        .unwrap_or(0);
+    arguments.insert(at, "user".to_string());
+    arguments.insert(at, "--setting-sources".to_string());
+    arguments
+}
+
+impl AgentDriver for CcrDriver {
+    fn spec(&self) -> &'static DriverSpec {
+        &CCR_SPEC
+    }
+
+    /// The model is the launch's (the start's `model_label`), else the
+    /// home's (`SPAWN_CCR_MODEL`); the Bridge starts it only with one and
+    /// with a relay.
+    fn launch(&self, home: &EngineHome, launch: &EngineLaunch<'_>) -> LaunchPlan {
+        let model = launch.model.or(home.model.as_deref()).unwrap_or_default();
+        let settings = claude_settings_for_model(launch.relay, launch.config_dir, model, None);
+        LaunchPlan {
+            program: home.program.clone(),
+            arguments: ccr_arguments(launch.session, &settings),
+            environment: Vec::new(),
+            settings,
         }
     }
+
+    fn read_line(&self, line: &str, cursor: &mut LineCursor) -> LineFacts {
+        claude_read_line(line, cursor)
+    }
+
+    fn session_binding(&self) -> NativeSessionHook {
+        claude_session_binding()
+    }
+}
+
+/// Whether the engine `id` runs Claude Code itself: Claude Code
+/// ([`DEFAULT`]) and Seed Serving through it ([`CCR_ID`]). Such an engine
+/// is followed through its transcript and screen as Claude Code is, on any
+/// terminal host.
+#[must_use]
+pub fn runs_claude_code(id: &str) -> bool {
+    id == DEFAULT || id == CCR_ID
 }
 
 /// agy's default home, below the user's: `~/.gemini/antigravity-cli`
@@ -1432,7 +1522,9 @@ static AGY: AgyDriver = AgyDriver;
 
 static CODEX: CodexDriver = CodexDriver;
 
-static DRIVERS: [&dyn AgentDriver; 3] = [&CLAUDE, &AGY, &CODEX];
+static CCR: CcrDriver = CcrDriver;
+
+static DRIVERS: [&dyn AgentDriver; 4] = [&CLAUDE, &AGY, &CODEX, &CCR];
 
 /// Every registered driver.
 pub fn drivers() -> &'static [&'static dyn AgentDriver] {
@@ -1458,8 +1550,8 @@ mod tests {
         driver_or_default, drivers, excerpt_for, plain_session_id,
     };
     use crate::bridge::{
-        ModelRelay, claude_arguments, claude_session_id, claude_settings, claude_settings_in,
-        transcript_path,
+        ModelRelay, claude_arguments, claude_session_id, claude_settings,
+        claude_settings_for_model, claude_settings_in, transcript_path,
     };
     use crate::event::{ENGINE, ModelProfile};
     use crate::id::{CommandId, ExecutionId, WorkspaceId};
@@ -1621,10 +1713,11 @@ mod tests {
     #[test]
     fn registry_holds_claude_alone() {
         assert_eq!(DEFAULT, ENGINE);
-        assert_eq!(drivers().len(), 3);
+        assert_eq!(drivers().len(), 4);
         assert_eq!(drivers()[0].id(), ENGINE);
         assert_eq!(driver("claude").map(AgentDriver::id), Some("claude"));
         assert_eq!(driver("codex").map(AgentDriver::id), Some("codex"));
+        assert_eq!(driver("ccr").map(AgentDriver::id), Some("ccr"));
         assert!(driver("opencode").is_none());
         assert!(driver("").is_none());
         assert!(driver("Claude").is_none());
@@ -2323,5 +2416,247 @@ mod tests {
             hard_block_for(None, "Please run /login", &[]),
             Some("login required")
         );
+    }
+
+    // --- ccr: Claude Code on Seed Serving, through the model relay -------
+
+    const SEED: &str = "model_api/seed-serving-dev-test-20261128";
+
+    fn ccr() -> &'static dyn AgentDriver {
+        driver(super::CCR_ID).expect("ccr registered")
+    }
+
+    fn ccr_relay() -> ModelRelay {
+        ModelRelay {
+            url: "http://127.0.0.1:8791".to_string(),
+            cheap_model: "deepseek-flash".to_string(),
+            small_model: "deepseek-small".to_string(),
+            default_model: Some("claude-main".to_string()),
+            ..ModelRelay::default()
+        }
+    }
+
+    /// Registered fourth, after Claude Code, agy and Codex; its traits,
+    /// session, transcript and screen are Claude Code's.
+    #[test]
+    fn ccr_is_registered_as_claude_code_under_its_own_id() {
+        assert_eq!(super::CCR_ID, "ccr");
+        assert_eq!(drivers()[3].id(), "ccr");
+        assert_eq!(driver_or_default("ccr").id(), "ccr");
+        assert!(driver("CCR").is_none());
+        assert_eq!(ccr().title(), "Seed Serving (CCR)");
+        assert_eq!(ccr().traits(), claude().traits());
+        assert_eq!(
+            ccr().traits(),
+            DriverTraits {
+                session: SessionBinding::Assigned,
+                turns: TurnSource::Transcript,
+                guard: Guard::Settings,
+            }
+        );
+        assert_eq!(ccr().tested_versions(), claude().tested_versions());
+        assert!(super::runs_claude_code("ccr"));
+        assert!(super::runs_claude_code("claude"));
+        for other in ["agy", "codex", "", "Claude", "opencode"] {
+            assert!(!super::runs_claude_code(other), "{other}");
+        }
+        let execution = ExecutionId::for_command(CommandId(9));
+        assert_eq!(
+            ccr().new_session_id(&execution),
+            Some(claude_session_id(&execution))
+        );
+        let workspace = WorkspaceId::new("3:/workspaces/agent_a").expect("workspace");
+        assert_eq!(
+            ccr().transcript_path(&home(), &workspace, "abc"),
+            transcript_path("/root/.claude/projects/", &workspace, "abc")
+        );
+        assert_eq!(ccr().session_scan_dir(&home()), None);
+        assert_eq!(ccr().reported_session("{}"), None);
+        let trust = "Do you trust the files in this folder?\n\ny. Yes, I trust this folder\n\
+                     n. No, exit\nEnter y/n:\nEnter to confirm · Esc to cancel\n";
+        for pane in [trust, "╭────╮\n│ > │\n╰────╯\n", ""] {
+            assert_eq!(ccr().read_screen(pane), read_claude_screen(pane));
+            assert_eq!(ccr().startup_answer(pane), claude().startup_answer(pane));
+            assert_eq!(ccr().start_refusal(pane), None);
+        }
+        let banner = "▀▀▀▀▀▀ someone@example.invalid (Pro)\nok\n";
+        assert_eq!(ccr().excerpt_source(banner), banner);
+        assert_eq!(excerpt_for(Some("ccr"), banner), banner);
+        assert_eq!(ccr().hard_block_rules(), claude().hard_block_rules());
+        assert_eq!(
+            ccr().hard_block("Please run /login", &[]),
+            Some("login required")
+        );
+        let shown = dialog(None, "trust", None, &[], &[]);
+        assert!(matches!(
+            ccr().dialog_answer(&shown, &ws()),
+            super::Answer::Escalate(_)
+        ));
+    }
+
+    #[test]
+    fn ccr_reads_claude_code_lines() {
+        let line = r#"{"type":"assistant","version":"2.1.0","timestamp":"2026-11-25T10:00:00.000Z","uuid":"u1","message":{"id":"msg_1","model":"model_api/seed-serving-dev-test-20261128","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}}}"#;
+        let mut theirs = LineCursor::default();
+        let mut ours = LineCursor::default();
+        let facts = super::CcrDriver.read_line(line, &mut ours);
+        assert_eq!(facts, ClaudeDriver.read_line(line, &mut theirs));
+        assert_eq!(ours, theirs);
+        assert!(claude_usage(line).is_some());
+        assert_eq!(facts.events[0], claude_usage(line).expect("usage"));
+    }
+
+    /// Every slot is the start's model label, through the relay, with
+    /// Claude Code's deny rules and only the user's settings files read.
+    #[test]
+    fn ccr_launch_is_claude_code_on_the_starts_model_through_the_relay() {
+        let relay = ccr_relay();
+        let home = EngineHome {
+            program: "/usr/local/bin/claude".to_string(),
+            sessions: "/home/a/.claude-fleet/projects".to_string(),
+            model: Some("ark/doubao-seed-home".to_string()),
+            data_dir: None,
+            isolate_brain: false,
+        };
+        for (label, expected) in [(Some(SEED), SEED), (None, "ark/doubao-seed-home")] {
+            for session in [
+                NativeSession::Unnamed,
+                NativeSession::New("4f1c2b3a-0000-4000-8000-000000000001"),
+                NativeSession::Resume("4f1c2b3a-0000-4000-8000-000000000001"),
+            ] {
+                for profile in [ModelProfile::Default, ModelProfile::Cheap] {
+                    let plan = super::CcrDriver.launch(
+                        &home,
+                        &EngineLaunch {
+                            session,
+                            relay: Some(&relay),
+                            profile,
+                            config_dir: Some("/home/a/.claude-fleet"),
+                            cwd: Some("/workspaces/agent_a"),
+                            model: label,
+                        },
+                    );
+                    let settings = claude_settings_for_model(
+                        Some(&relay),
+                        Some("/home/a/.claude-fleet"),
+                        expected,
+                        None,
+                    );
+                    assert_eq!(plan.program, "/usr/local/bin/claude");
+                    assert_eq!(plan.settings, settings);
+                    assert!(plan.environment.is_empty());
+                    let mut arguments = claude_arguments(session, &settings);
+                    arguments.insert(2, "user".to_string());
+                    arguments.insert(2, "--setting-sources".to_string());
+                    assert_eq!(plan.arguments, arguments);
+                    assert_eq!(plan.arguments, super::ccr_arguments(session, &settings));
+                    assert_eq!(
+                        plan.arguments[..5],
+                        [
+                            "--ax-screen-reader",
+                            "--allow-dangerously-skip-permissions",
+                            "--setting-sources",
+                            "user",
+                            "--settings",
+                        ]
+                    );
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&plan.settings).expect("json");
+                    assert_eq!(parsed["model"], expected);
+                    assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8791");
+                    assert_eq!(parsed["env"]["ANTHROPIC_MODEL"], expected);
+                    assert_eq!(parsed["env"]["ANTHROPIC_SMALL_FAST_MODEL"], expected);
+                }
+            }
+        }
+        // Claude Code's own launch never reads the session's settings
+        // sources flag: unchanged.
+        let claude_plan = ClaudeDriver.launch(
+            &home,
+            &EngineLaunch {
+                session: NativeSession::Unnamed,
+                relay: Some(&relay),
+                profile: ModelProfile::Default,
+                config_dir: None,
+                cwd: None,
+                model: Some(SEED),
+            },
+        );
+        assert!(
+            !claude_plan
+                .arguments
+                .iter()
+                .any(|a| a == "--setting-sources")
+        );
+        assert!(!claude_plan.settings.contains(SEED));
+    }
+
+    /// One model in every slot, the haiku slot's own when named; the
+    /// relay's URL; the deny rules of every engine; and no key or token.
+    #[test]
+    fn claude_settings_for_model_pins_every_slot_and_writes_no_credential() {
+        let relay = ccr_relay();
+        let parsed =
+            |settings: &str| -> serde_json::Value { serde_json::from_str(settings).expect("json") };
+        let one = parsed(&claude_settings_for_model(Some(&relay), None, SEED, None));
+        assert_eq!(one["model"], SEED);
+        assert_eq!(one["permissions"]["defaultMode"], "bypassPermissions");
+        assert_eq!(one["skipDangerousModePermissionPrompt"], true);
+        assert_eq!(one["crossSessionInbound"], "refuse");
+        let base = parsed(&claude_settings_in(None, ModelProfile::Default, None));
+        assert_eq!(one["permissions"], base["permissions"]);
+        for slot in crate::bridge::MODEL_SLOTS {
+            assert_eq!(one["env"][slot], SEED, "{slot}");
+        }
+        let env = one["env"].as_object().expect("env");
+        assert_eq!(env.len(), crate::bridge::MODEL_SLOTS.len() + 1);
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8791");
+        for name in env.keys() {
+            assert!(
+                !name.contains("KEY") && !name.contains("TOKEN"),
+                "no credential slot: {name}"
+            );
+        }
+        let small = parsed(&claude_settings_for_model(
+            Some(&relay),
+            None,
+            SEED,
+            Some("ark/seed-small"),
+        ));
+        for slot in [
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+        ] {
+            assert_eq!(small["env"][slot], SEED, "{slot}");
+        }
+        assert_eq!(
+            small["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+            "ark/seed-small"
+        );
+        assert_eq!(small["env"]["ANTHROPIC_SMALL_FAST_MODEL"], "ark/seed-small");
+        // The relay's other models never leak into a CCR engine's slots.
+        let text = claude_settings_for_model(Some(&relay), None, SEED, None);
+        for other in ["deepseek-flash", "deepseek-small", "claude-main"] {
+            assert!(!text.contains(other), "{other}");
+        }
+        // A configuration directory's secrets are denied as Claude's are.
+        let dir = parsed(&claude_settings_for_model(
+            Some(&relay),
+            Some("/home/a/.claude-fleet"),
+            SEED,
+            None,
+        ));
+        let claude_dir = parsed(&claude_settings_in(
+            Some(&relay),
+            ModelProfile::Default,
+            Some("/home/a/.claude-fleet"),
+        ));
+        assert_eq!(dir["permissions"], claude_dir["permissions"]);
+        // Without a relay the base URL is the user's settings' own.
+        let bare = parsed(&claude_settings_for_model(None, None, SEED, None));
+        assert!(bare["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert_eq!(bare["env"]["ANTHROPIC_MODEL"], SEED);
     }
 }

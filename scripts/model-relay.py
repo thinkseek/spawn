@@ -8,11 +8,22 @@ by the `model` of its JSON body:
 - `deepseek-*` goes to DeepSeek's Anthropic-compatible endpoint with only
   the headers in `DEEPSEEK_HEADERS` from the client (no auth, cookie or
   gateway header) plus `x-api-key: $DEEPSEEK_API_KEY`.
+- A model whose name starts with one of `CCR_MODEL_PREFIXES` (`model_api/`
+  and `ark/` by default: Seed Serving's labels) goes to the CCR endpoint
+  `CCR_ANTHROPIC_URL` (Anthropic-compatible), as DeepSeek's do: only the
+  headers in `DEEPSEEK_HEADERS` from the client, plus the CCR key in
+  `CCR_AUTH_HEADER` (`Authorization: Bearer <key>` by default, as CCR's
+  super-relay takes it; `CCR_AUTH_SCHEME` sets the word before the key).
+  Such a model is never sent to the gateway:
+  with no `CCR_ANTHROPIC_URL`, or no CCR key, the client gets a 503 that
+  names what is missing. Its streams pass as they arrive, with no hold
+  (the hold below is DeepSeek's alone).
 - Everything else goes unchanged to the upstream gateway, with the client's
   own auth headers. The relay never holds the gateway's token.
-- With `MODEL_RELAY_EVERY_MODEL_AS` set (a `deepseek-*` name), every other
-  model goes to DeepSeek too, as that model (a value that is not
-  `deepseek-*` is cleared and ignored, with a warning at start, not refused,
+- With `MODEL_RELAY_EVERY_MODEL_AS` set (a `deepseek-*` name, or a CCR
+  model when `CCR_ANTHROPIC_URL` is set), every model the gateway would
+  get goes to that model's endpoint instead, as that model (any other
+  value is cleared and ignored, with a warning at start, not refused,
   so the relay does not crash-loop). For when the gateway cannot
   serve (its quota spent), so engines keep working without a restart; unset
   it to send them back. The request's `model` is rewritten, and its history
@@ -21,7 +32,8 @@ by the `model` of its JSON body:
   thinking block ("must be passed back") or with a `redacted_thinking` one.
   So each assistant message gets an empty thinking block first where it has
   none, and a redacted one becomes empty. Signed thinking blocks, tool calls
-  and everything else pass as they are.
+  and everything else pass as they are. Sent as a CCR model, only the
+  request's `model` is rewritten.
 
 Responses, server-sent events included, are passed on as they arrive, with
 one hold for DeepSeek's streams. Loaded, DeepSeek (seen 2026-11-07) answered
@@ -75,13 +87,30 @@ directory and no readable, non-empty UTF-8 `deepseek.api-key` in it, the relay
 refuses to start (exit 78) and says which. Without a credentials directory
 (the unit before its move), DEEPSEEK_API_KEY.
 
+The CCR key, like it: the credential `ccr.api-key` when the credentials
+directory holds one (read, its surrounding whitespace dropped; unreadable,
+not UTF-8 or empty, CCR requests get a 503 that says which), else
+CCR_API_KEY. A missing CCR key never stops the relay: only CCR requests
+are refused, and DeepSeek and the gateway serve on.
+
 Environment:
   CREDENTIALS_DIRECTORY   set by systemd for a unit with LoadCredential=
   DEEPSEEK_API_KEY        the key when there is no credentials directory
   DEEPSEEK_ANTHROPIC_URL  default https://api.deepseek.com/anthropic
-  MODEL_RELAY_EVERY_MODEL_AS  a deepseek-* model every other model is sent
-                          to DeepSeek as; unset (the default) for none; a
-                          value that is not deepseek-* is cleared and
+  CCR_ANTHROPIC_URL       the CCR (Seed Serving) Anthropic-compatible
+                          endpoint; unset, CCR models are refused (503)
+  CCR_MODEL_PREFIXES      comma-separated model name prefixes sent to CCR,
+                          default "model_api/,ark/" (also when empty)
+  CCR_API_KEY             the CCR key when there is no ccr.api-key credential
+  CCR_AUTH_HEADER         the header the CCR key goes in, default
+                          authorization
+  CCR_AUTH_SCHEME         a word before the key in it; default bearer
+                          ("Bearer <key>") in authorization, none in any
+                          other header; none, raw or empty for the bare key
+  MODEL_RELAY_EVERY_MODEL_AS  a deepseek-* model (or, with
+                          CCR_ANTHROPIC_URL set, a CCR model) every model
+                          the gateway would get is sent as; unset (the
+                          default) for none; any other value is cleared and
                           ignored, with a warning at start
   MODEL_RELAY_UPSTREAM    the gateway every other model goes to; default the
                           `env.ANTHROPIC_BASE_URL` of Claude Code's user
@@ -206,6 +235,81 @@ def exit_status(environ):
     return CREDENTIAL_EXIT if environ.get("CREDENTIALS_DIRECTORY", "") else 1
 
 
+# The CCR key's name as a credential (LoadCredential's name).
+CCR_CREDENTIAL = "ccr.api-key"
+# The model name prefixes sent to CCR when CCR_MODEL_PREFIXES names none.
+CCR_DEFAULT_PREFIXES = "model_api/,ark/"
+
+
+def ccr_key_from(environ):
+    """(the CCR key, why there is none): the credential CCR_CREDENTIAL when
+    $CREDENTIALS_DIRECTORY holds one (its text, surrounding whitespace
+    dropped), else CCR_API_KEY. A credential that is there but is no key
+    (unreadable, not UTF-8, empty) is no key: the environment is not read
+    then. A why names the credential or the variable, never a value."""
+    directory = environ.get("CREDENTIALS_DIRECTORY", "")
+    path = os.path.join(directory, CCR_CREDENTIAL) if directory else ""
+    if path and os.path.lexists(path):
+        try:
+            with open(path, "rb") as credential:
+                key = credential.read().decode("utf-8").strip()
+        except OSError as error:
+            return "", f"the credential {CCR_CREDENTIAL} cannot be read ({error.strerror})"
+        except UnicodeDecodeError:
+            return "", f"the credential {CCR_CREDENTIAL} is not UTF-8 text"
+        if not key:
+            return "", f"the credential {CCR_CREDENTIAL} is empty"
+        return key, None
+    key = environ.get("CCR_API_KEY", "").strip()
+    if not key:
+        return "", f"CCR_API_KEY is not set, and there is no credential {CCR_CREDENTIAL}"
+    return key, None
+
+
+def ccr_prefixes(environ):
+    """The model name prefixes CCR serves: CCR_MODEL_PREFIXES, comma
+    separated, else (unset or naming none) CCR_DEFAULT_PREFIXES."""
+    named = [
+        prefix.strip()
+        for prefix in (environ.get("CCR_MODEL_PREFIXES") or "").split(",")
+        if prefix.strip()
+    ]
+    return tuple(named or CCR_DEFAULT_PREFIXES.split(","))
+
+
+def is_ccr(model, settings):
+    """Whether `model` is one CCR serves, by its name's prefix."""
+    return bool(model) and model.startswith(settings["ccr_prefixes"])
+
+
+def ccr_header(environ):
+    """The header the CCR key goes in: CCR_AUTH_HEADER, else
+    `authorization` (CCR's super-relay takes `Authorization: Bearer`)."""
+    return (environ.get("CCR_AUTH_HEADER") or "").strip() or "authorization"
+
+
+def ccr_scheme(environ):
+    """The word before the CCR key: CCR_AUTH_SCHEME when set (`none`, `raw`
+    or empty for the bare key), else `bearer` in `authorization` and
+    nothing in any other header."""
+    scheme = environ.get("CCR_AUTH_SCHEME")
+    if scheme is None:
+        return "bearer" if ccr_header(environ).lower() == "authorization" else ""
+    scheme = scheme.strip()
+    return "" if scheme.lower() in ("", "none", "raw") else scheme
+
+
+def ccr_auth(settings):
+    """(header name, value) carrying the CCR key: the key in
+    CCR_AUTH_HEADER, after its scheme when it has one (`bearer` gives
+    `Bearer <key>`)."""
+    scheme = settings["ccr_auth_scheme"]
+    if scheme:
+        scheme = scheme[:1].upper() + scheme[1:]
+        return settings["ccr_auth_header"], f"{scheme} {settings['ccr_key']}"
+    return settings["ccr_auth_header"], settings["ccr_key"]
+
+
 def settings_upstream():
     """`env.ANTHROPIC_BASE_URL` of Claude Code's user settings, if any."""
     home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
@@ -220,12 +324,19 @@ def config(environ):
     """The relay's settings from `environ`."""
     host, _, port = environ.get("MODEL_RELAY_ADDRESS", "127.0.0.1:8791").rpartition(":")
     key, key_missing = key_from(environ)
+    ccr_key, ccr_key_missing = ccr_key_from(environ)
     return {
         "key": key,
         "key_missing": key_missing,
         "deepseek": environ.get(
             "DEEPSEEK_ANTHROPIC_URL", "https://api.deepseek.com/anthropic"
         ).rstrip("/"),
+        "ccr": (environ.get("CCR_ANTHROPIC_URL") or "").strip().rstrip("/"),
+        "ccr_prefixes": ccr_prefixes(environ),
+        "ccr_key": ccr_key,
+        "ccr_key_missing": ccr_key_missing,
+        "ccr_auth_header": ccr_header(environ),
+        "ccr_auth_scheme": ccr_scheme(environ),
         "upstream": (environ.get("MODEL_RELAY_UPSTREAM") or settings_upstream()).rstrip("/"),
         # An empty host would bind every interface; a bare port means loopback.
         "host": host or "127.0.0.1",
@@ -271,6 +382,14 @@ def as_model(body, model):
         if not any(thinks):
             content.insert(0, dict(EMPTY_THINKING))
         message["content"] = content
+    return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def with_model(body, model):
+    """`body` (a JSON object naming a model) naming `model` instead, and
+    nothing else changed: CCR takes the history as Claude Code sends it."""
+    request = json.loads(body)
+    request["model"] = model
     return json.dumps(request, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -394,14 +513,20 @@ def handler(settings):
                 return
             model = routed_model(body) if body else ""
             sent_as = model
-            if model and not model.startswith("deepseek-") and settings["every_model_as"]:
+            own_route = model.startswith("deepseek-") or is_ccr(model, settings)
+            if model and not own_route and settings["every_model_as"]:
                 sent_as = settings["every_model_as"]
-                body = as_model(body, sent_as)
+                if is_ccr(sent_as, settings):
+                    body = with_model(body, sent_as)
+                else:
+                    body = as_model(body, sent_as)
             headers = {
                 name: value
                 for name, value in self.headers.items()
                 if name.lower() not in HOP
             }
+            # Why the request is refused unsent, if it is: a 503 to the client.
+            refused = ""
             if sent_as.startswith("deepseek-"):
                 route, base = "deepseek", settings["deepseek"]
                 headers = {
@@ -410,9 +535,28 @@ def handler(settings):
                     if name.lower() in DEEPSEEK_HEADERS
                 }
                 headers["x-api-key"] = settings["key"]
+            elif is_ccr(sent_as, settings):
+                route, base = "ccr", settings["ccr"]
+                # The client's auth, cookies and gateway headers stay here,
+                # as toward DeepSeek; CCR gets its own key.
+                header, value = ccr_auth(settings)
+                headers = {
+                    name: value
+                    for name, value in headers.items()
+                    if name.lower() in DEEPSEEK_HEADERS and name.lower() != header.lower()
+                }
+                if not base:
+                    refused = (
+                        "CCR_ANTHROPIC_URL is not set, so no CCR model is served "
+                        "(and none is sent to the gateway)"
+                    )
+                elif not settings["ccr_key"]:
+                    refused = settings["ccr_key_missing"] or "CCR_API_KEY is not set"
+                else:
+                    headers[header] = value
             else:
                 route, base = "upstream", settings["upstream"]
-            request = urllib.request.Request(
+            request = None if refused else urllib.request.Request(
                 base + self.path,
                 data=body if self.command not in ("GET", "HEAD") else None,
                 method=self.command,
@@ -427,7 +571,9 @@ def handler(settings):
             # The attempts at a DeepSeek stream, and why each failed one failed.
             self._attempts, self._failures = 1, []
             try:
-                if route == "deepseek" and wants_stream(body):
+                if refused:
+                    self._reply(503, error_body(f"{route}: {refused}"))
+                elif route == "deepseek" and wants_stream(body):
                     cut = self._pass_deepseek_stream(request)
                 else:
                     try:
@@ -465,6 +611,7 @@ def handler(settings):
                     if self._attempts > 1
                     else ""
                 )
+                + (f" REFUSED {refused}" if refused else "")
                 + (f" CUT {cut}" if cut else "")
                 + "\n"
             )
@@ -679,13 +826,16 @@ EVERY_MODEL_AS_SHOWN = 80
 
 
 def normalize_every_model_override(settings):
-    """Clears a MODEL_RELAY_EVERY_MODEL_AS that does not name a deepseek-*
-    model, so the relay serves the normal route instead of exiting (and
-    crash-looping under Restart=always). Returns the one-line warning to
-    write, or None when the setting is empty or valid. The value shown is
-    flattened to one line and at most EVERY_MODEL_AS_SHOWN characters."""
+    """Clears a MODEL_RELAY_EVERY_MODEL_AS that names neither a deepseek-*
+    model nor, with CCR_ANTHROPIC_URL set, a CCR model, so the relay serves
+    the normal route instead of exiting (and crash-looping under
+    Restart=always). Returns the one-line warning to write, or None when
+    the setting is empty or valid. The value shown is flattened to one line
+    and at most EVERY_MODEL_AS_SHOWN characters."""
     value = settings["every_model_as"]
     if not value or value.startswith("deepseek-"):
+        return None
+    if settings.get("ccr") and is_ccr(value, settings):
         return None
     settings["every_model_as"] = ""
     shown = "".join(c if c.isprintable() else "?" for c in value)
@@ -693,7 +843,8 @@ def normalize_every_model_override(settings):
         shown = shown[: EVERY_MODEL_AS_SHOWN - 3] + "..."
     return (
         f"model-relay: MODEL_RELAY_EVERY_MODEL_AS names {shown!r}, not a "
-        "deepseek-* model; ignored, every model keeps its normal route"
+        "deepseek-* model (nor a CCR model with CCR_ANTHROPIC_URL set); "
+        "ignored, every model keeps its normal route"
     )
 
 
@@ -724,14 +875,22 @@ def main():
     server = serve(settings)
     upstream = urllib.parse.urlsplit(settings["upstream"]).hostname
     deepseek = urllib.parse.urlsplit(settings["deepseek"]).hostname
+    every = settings["every_model_as"]
     others = (
-        f"others to {deepseek} as {settings['every_model_as']}"
-        if settings["every_model_as"]
+        f"others to {'CCR' if is_ccr(every, settings) else deepseek} as {every}"
+        if every
         else f"others to {upstream}"
     )
+    prefixes = "|".join(settings["ccr_prefixes"])
+    if not settings["ccr"]:
+        ccr = f"{prefixes} refused (no CCR_ANTHROPIC_URL)"
+    elif not settings["ccr_key"]:
+        ccr = f"{prefixes} refused ({settings['ccr_key_missing']})"
+    else:
+        ccr = f"{prefixes} to {urllib.parse.urlsplit(settings['ccr']).hostname}"
     sys.stderr.write(
         f"model-relay: http://{settings['host']}:{server.server_port}/v1/ -> "
-        f"deepseek-* to {deepseek}, {others}\n"
+        f"deepseek-* to {deepseek}, {ccr}, {others}\n"
     )
     sys.stderr.flush()
     server.serve_forever()

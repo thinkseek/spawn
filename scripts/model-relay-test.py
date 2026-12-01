@@ -13,6 +13,14 @@ an overloaded error, logged as DeepSeek's cut. Also a non-stream answer
 slower than the silence bound, upstream errors, an upstream that hangs up or
 cannot be reached, redirects passed back unfollowed, a stalled client timed
 out, and the request size cap.
+
+The CCR (Seed Serving) route: `model_api/` and `ark/` models (or
+CCR_MODEL_PREFIXES) go to CCR_ANTHROPIC_URL with CCR's key only
+(`Authorization: Bearer` by default, header and scheme settable), its key
+from the `ccr.api-key` credential or CCR_API_KEY; with no URL or no key the
+client gets a 503 naming it and nothing is sent anywhere; streams and errors
+pass as they are; MODEL_RELAY_EVERY_MODEL_AS may name a CCR model, which
+rewrites only the request's `model`.
 """
 
 import contextlib
@@ -39,6 +47,7 @@ SPEC.loader.exec_module(relay)
 
 FAKE_KEY = "sk-test-deepseek"
 CLIENT_TOKEN = "Bearer client-gateway-token"
+CCR_KEY = "ccr-test-seed-key"
 # The fake upstream's whole stream.
 WHOLE = b"event: message_start\ndata: {}\n\nevent: message_stop\ndata: {}\n\n"
 # DeepSeek's comment while a request waits.
@@ -230,7 +239,7 @@ class RelayTest(unittest.TestCase):
         self.relay = self.start_relay(self.gateway.url, self.deepseek.url + "/anthropic")
 
     def start_relay(
-        self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as=""
+        self, upstream, deepseek, max_body=4096, client_timeout=10, every_model_as="", extra=None
     ):
         settings = relay.config(
             {
@@ -241,8 +250,10 @@ class RelayTest(unittest.TestCase):
                 "MODEL_RELAY_MAX_BODY": str(max_body),
                 "MODEL_RELAY_CLIENT_TIMEOUT": str(client_timeout),
                 "MODEL_RELAY_EVERY_MODEL_AS": every_model_as,
+                **(extra or {}),
             }
         )
+        relay.normalize_every_model_override(settings)
         server = relay.serve(settings)
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(server.server_close)
@@ -867,7 +878,7 @@ class RelayTest(unittest.TestCase):
             timeout=10,
         )
 
-    def _start_relay_subprocess(self, extra_env):
+    def _start_relay_subprocess(self, extra_env, seen=None):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "DEEPSEEK_ANTHROPIC_URL": self.deepseek.url + "/anthropic",
@@ -901,6 +912,8 @@ class RelayTest(unittest.TestCase):
         line = ""
         while time.monotonic() < deadline:
             line = proc.stderr.readline()
+            if seen is not None:
+                seen.append(line)
             if "http://127.0.0.1:" in line or not line:
                 break
         self.assertIn("http://127.0.0.1:", line, f"relay failed to start (exit={proc.poll()})")
@@ -1079,6 +1092,297 @@ class RelayTest(unittest.TestCase):
         finally:
             os.kill(pid, 9)
             os.waitpid(pid, 0)
+
+    # --- CCR (Seed Serving): a third route, by model name prefix ---------
+
+    def ccr_relay(self, env=None, every_model_as=""):
+        """A fake CCR upstream (its Anthropic base below `/api`), and a relay
+        whose CCR route goes to it with CCR_KEY, `env` over that."""
+        ccr = Upstream("ccr")
+        self.addCleanup(ccr.close)
+        self.addCleanup(ccr.release.set)
+        extra = {
+            "CCR_ANTHROPIC_URL": ccr.url + "/api/",
+            "CCR_API_KEY": CCR_KEY,
+            **(env or {}),
+        }
+        server = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            every_model_as=every_model_as,
+            extra=extra,
+        )
+        return ccr, server
+
+    def test_ccr_models_go_to_ccr_with_its_bearer_key_only(self):
+        ccr, server = self.ccr_relay()
+        extra = {"Cookie": "session=gateway", "X-Gateway-Tenant": "tenant-secret"}
+        models = ("model_api/seed-serving-dev-test-20261128", "ark/doubao-seed-2")
+        for model in models:
+            status, payload = self.post(
+                "/v1/messages",
+                {"model": model, "max_tokens": 1},
+                headers={**extra, "anthropic-beta": "beta-1"},
+                server=server,
+            )
+            self.assertEqual(status, 200, model)
+            self.assertEqual(json.loads(payload)["from"], "ccr")
+        self.assertEqual(self.gateway.requests, [], "a CCR model reached the gateway")
+        self.assertEqual(self.deepseek.requests, [])
+        urllib_own = {"host", "content-length", "connection", "accept-encoding"}
+        for seen, model in zip(ccr.requests, models):
+            self.assertEqual(seen["path"], "/api/v1/messages")
+            self.assertEqual(json.loads(seen["body"])["model"], model)
+            # The client's own auth (its Authorization and x-api-key), its
+            # cookie and the gateway's header stay in the relay.
+            self.assertEqual(seen["headers"]["authorization"], f"Bearer {CCR_KEY}")
+            self.assertNotIn("x-api-key", seen["headers"])
+            self.assertNotIn("cookie", seen["headers"])
+            self.assertNotIn("x-gateway-tenant", seen["headers"])
+            self.assertNotIn(CLIENT_TOKEN, json.dumps(seen["headers"]))
+            self.assertNotIn(FAKE_KEY, json.dumps(seen["headers"]))
+            self.assertLessEqual(
+                set(seen["headers"]), relay.DEEPSEEK_HEADERS | {"authorization"} | urllib_own
+            )
+            self.assertEqual(seen["headers"]["anthropic-beta"], "beta-1")
+            self.assertEqual(seen["headers"]["anthropic-version"], "2023-06-01")
+        # Claude and DeepSeek models keep their routes beside it.
+        self.post("/v1/messages", {"model": "claude-opus-5-5"}, server=server)
+        self.post("/v1/messages", {"model": "deepseek-flash"}, server=server)
+        self.assertEqual(len(self.gateway.requests), 1)
+        self.assertEqual(len(self.deepseek.requests), 1)
+        self.assertNotIn(CCR_KEY, json.dumps(self.gateway.requests[0]["headers"]))
+        self.assertNotIn(CCR_KEY, json.dumps(self.deepseek.requests[0]["headers"]))
+        self.assertEqual(len(ccr.requests), 2)
+
+    def test_ccr_auth_header_and_scheme_can_be_set(self):
+        cases = (
+            ({"CCR_AUTH_HEADER": "x-api-key"}, "x-api-key", CCR_KEY),
+            ({"CCR_AUTH_HEADER": "X-Api-Key", "CCR_AUTH_SCHEME": "bearer"}, "x-api-key",
+             f"Bearer {CCR_KEY}"),
+            ({"CCR_AUTH_SCHEME": "none"}, "authorization", CCR_KEY),
+            ({"CCR_AUTH_SCHEME": ""}, "authorization", CCR_KEY),
+            ({"CCR_AUTH_SCHEME": "Token"}, "authorization", f"Token {CCR_KEY}"),
+        )
+        for env, header, value in cases:
+            ccr, server = self.ccr_relay(env)
+            status, _ = self.post(
+                "/v1/messages", {"model": "model_api/seed-x"}, server=server
+            )
+            self.assertEqual(status, 200, env)
+            (seen,) = ccr.requests
+            self.assertEqual(seen["headers"][header], value, env)
+            # The client's header of the same name never passes beside it.
+            other = {"authorization", "x-api-key"} - {header}
+            for name in other:
+                self.assertNotIn(name, seen["headers"], env)
+        self.assertEqual(self.gateway.requests, [])
+
+    def test_a_ccr_model_without_a_ccr_url_is_a_503_never_the_gateway(self):
+        with self.relay_log() as log:
+            for model in ("model_api/seed-serving-dev-test-20261128", "ark/x"):
+                status, payload = self.post(
+                    "/v1/messages", {"model": model, "stream": True}
+                )
+                self.assertEqual(status, 503, model)
+                error = json.loads(payload)
+                self.assertEqual(error["type"], "error")
+                self.assertIn("CCR_ANTHROPIC_URL", error["error"]["message"])
+            line = self.logged(log, "-> ccr 503")
+        self.assertIn("REFUSED", line)
+        self.assertEqual(self.gateway.requests, [])
+        self.assertEqual(self.deepseek.requests, [])
+
+    def test_a_ccr_model_without_a_ccr_key_is_a_503_naming_ccr_api_key(self):
+        ccr, server = self.ccr_relay({"CCR_API_KEY": ""})
+        with self.relay_log() as log:
+            status, payload = self.post(
+                "/v1/messages", {"model": "model_api/seed-x"}, server=server
+            )
+            line = self.logged(log, "-> ccr 503")
+        self.assertEqual(status, 503)
+        self.assertIn("CCR_API_KEY", json.loads(payload)["error"]["message"])
+        self.assertIn("CCR_API_KEY", line)
+        self.assertEqual(ccr.requests, [])
+        self.assertEqual(self.gateway.requests, [])
+        # The connection stays usable: the body was read whole.
+        status, _ = self.post("/v1/messages", {"model": "claude-x"}, server=server)
+        self.assertEqual(status, 200)
+
+    def test_the_ccr_key_is_the_credential_when_there_is_one_else_ccr_api_key(self):
+        env_key = "ccr-env-fallback-key"
+        with tempfile.TemporaryDirectory() as directory:
+            credential = pathlib.Path(directory, relay.CCR_CREDENTIAL)
+            both = {"CREDENTIALS_DIRECTORY": directory, "CCR_API_KEY": env_key}
+            # No CCR credential in the directory (the DeepSeek one only):
+            # CCR_API_KEY.
+            pathlib.Path(directory, relay.CREDENTIAL).write_text(FAKE_KEY, encoding="utf-8")
+            self.assertEqual(relay.ccr_key_from(both), (env_key, None))
+            for raw in (CCR_KEY, CCR_KEY + "\n", "  " + CCR_KEY + " \r\n"):
+                credential.write_text(raw, encoding="utf-8")
+                self.assertEqual(relay.ccr_key_from(both), (CCR_KEY, None), repr(raw))
+            for raw in ("", "\n", "  \t\n"):
+                credential.write_text(raw, encoding="utf-8")
+                key, why = relay.ccr_key_from(both)
+                self.assertEqual((key, why), ("", "the credential ccr.api-key is empty"))
+            credential.write_bytes(b"\xff\xfe\xfd")
+            self.assertEqual(
+                relay.ccr_key_from(both), ("", "the credential ccr.api-key is not UTF-8 text")
+            )
+            credential.unlink()
+            credential.mkdir()
+            key, why = relay.ccr_key_from(both)
+            self.assertEqual(key, "", "a credential that is there and no key is no key")
+            self.assertTrue(why.startswith("the credential ccr.api-key cannot be read ("), why)
+            self.assertNotIn(env_key, why)
+            credential.rmdir()
+            # The DeepSeek key is never the CCR key, nor the other way round.
+            self.assertEqual(relay.ccr_key_from({"CREDENTIALS_DIRECTORY": directory})[0], "")
+        self.assertEqual(relay.ccr_key_from({"CCR_API_KEY": " " + env_key + "\n"}), (env_key, None))
+        self.assertEqual(
+            relay.ccr_key_from({"DEEPSEEK_API_KEY": FAKE_KEY}),
+            ("", "CCR_API_KEY is not set, and there is no credential ccr.api-key"),
+        )
+        # A missing CCR key never stops the relay.
+        good = {"DEEPSEEK_API_KEY": FAKE_KEY, "MODEL_RELAY_UPSTREAM": "http://gateway"}
+        self.assertIsNone(relay.refusal(relay.config({**good, "CCR_ANTHROPIC_URL": "http://c"})))
+
+    def test_a_ccr_credential_reaches_ccr_and_its_failure_is_a_clean_503(self):
+        with tempfile.TemporaryDirectory() as directory:
+            credential = pathlib.Path(directory, relay.CCR_CREDENTIAL)
+            credential.write_text(CCR_KEY + "\n", encoding="utf-8")
+            env = {"CREDENTIALS_DIRECTORY": directory, "CCR_API_KEY": "ccr-env-key"}
+            ccr, server = self.ccr_relay(env)
+            status, _ = self.post("/v1/messages", {"model": "ark/x"}, server=server)
+            self.assertEqual(status, 200)
+            self.assertEqual(ccr.requests[0]["headers"]["authorization"], f"Bearer {CCR_KEY}")
+            credential.write_text("", encoding="utf-8")
+            ccr, server = self.ccr_relay(env)
+            status, payload = self.post("/v1/messages", {"model": "ark/x"}, server=server)
+            self.assertEqual(status, 503)
+            message = json.loads(payload)["error"]["message"]
+            self.assertIn("ccr.api-key is empty", message)
+            self.assertNotIn("ccr-env-key", message)
+            self.assertEqual(ccr.requests, [])
+
+    def test_a_ccr_stream_passes_event_by_event_and_its_errors_as_they_are(self):
+        ccr, server = self.ccr_relay()
+        connection, response = self.stream("model_api/seed-x", server=server)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
+        first = response.read1(65536)
+        self.assertIn(b"message_start", first)
+        self.assertFalse(ccr.finished.is_set())
+        ccr.release.set()
+        self.assertEqual(first + response.read(), WHOLE)
+        connection.close()
+        # No DeepSeek hold or retry: CCR's 500 is the client's at once.
+        ccr.failures = 1
+        connection, response = self.stream("model_api/seed-x", server=server)
+        self.assertEqual(response.status, 500)
+        response.read()
+        connection.close()
+        self.assertEqual(len(ccr.requests), 2)
+        self.assertEqual(self.deepseek.requests, [])
+        # A refusal of the request passes too.
+        status, payload = self.post(
+            "/v1/messages", {"model": "ark/x", "unauthorized": True}, server=server
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(payload)["error"]["type"], "authentication_error")
+
+    def test_a_ccr_redirect_is_passed_back_and_the_key_never_logged(self):
+        collector = Upstream("collector")
+        self.addCleanup(collector.close)
+        ccr, server = self.ccr_relay()
+        with self.relay_log() as log:
+            status, _ = self.post(
+                "/v1/messages",
+                {"model": "ark/x", "redirect": collector.url + "/steal"},
+                server=server,
+            )
+            self.assertEqual(status, 302)
+            status, _ = self.post(
+                "/v1/messages", {"model": "ark/x", "hang_up": True}, server=server
+            )
+            self.assertEqual(status, 502)
+            self.logged(log, "-> ccr 502")
+        self.assertEqual(collector.requests, [], "the CCR key reached the redirect target")
+        self.assertNotIn(CCR_KEY, log.getvalue())
+        self.assertNotIn(FAKE_KEY, log.getvalue())
+
+    def test_ccr_model_prefixes_can_be_set(self):
+        ccr, server = self.ccr_relay({"CCR_MODEL_PREFIXES": " seed/ , ,ep-"})
+        for model in ("seed/x", "ep-2026"):
+            status, payload = self.post("/v1/messages", {"model": model}, server=server)
+            self.assertEqual(json.loads(payload)["from"], "ccr", model)
+        self.post("/v1/messages", {"model": "model_api/x"}, server=server)
+        self.assertEqual(len(ccr.requests), 2)
+        self.assertEqual(len(self.gateway.requests), 1)
+        # Unset or naming none: the defaults.
+        for value in (None, "", " , "):
+            env = {} if value is None else {"CCR_MODEL_PREFIXES": value}
+            self.assertEqual(relay.ccr_prefixes(env), ("model_api/", "ark/"), value)
+
+    def test_every_model_goes_to_ccr_as_its_model_with_only_the_model_rewritten(self):
+        ccr, server = self.ccr_relay(every_model_as="model_api/seed-serving-dev-test-20261128")
+        request = {
+            "model": "claude-opus-5-5",
+            "max_tokens": 1,
+            "messages": [
+                {"role": "user", "content": "héllo"},
+                {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}]},
+                {"role": "assistant", "content": "Done."},
+            ],
+        }
+        status, payload = self.post("/v1/messages", request, server=server)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["from"], "ccr")
+        sent = json.loads(ccr.requests[0]["body"])
+        # No DeepSeek thinking block is added and nothing else changes.
+        self.assertEqual(sent, {**request, "model": "model_api/seed-serving-dev-test-20261128"})
+        # DeepSeek's and CCR's own models keep their own routes.
+        self.post("/v1/messages", {"model": "deepseek-flash"}, server=server)
+        self.post("/v1/messages", {"model": "ark/y"}, server=server)
+        self.assertEqual(json.loads(self.deepseek.requests[0]["body"])["model"], "deepseek-flash")
+        self.assertEqual(json.loads(ccr.requests[1]["body"])["model"], "ark/y")
+        self.assertEqual(self.gateway.requests, [])
+        # With DeepSeek as every model, a CCR model still goes to CCR.
+        ccr, server = self.ccr_relay(every_model_as="deepseek-v4-pro")
+        self.post("/v1/messages", {"model": "ark/z"}, server=server)
+        self.assertEqual(json.loads(ccr.requests[0]["body"])["model"], "ark/z")
+
+    def test_a_ccr_every_model_as_without_a_ccr_url_is_cleared_with_a_warning(self):
+        good = {"DEEPSEEK_API_KEY": FAKE_KEY, "MODEL_RELAY_UPSTREAM": "http://gateway"}
+        settings = relay.config({**good, "MODEL_RELAY_EVERY_MODEL_AS": "model_api/seed-x"})
+        warning = relay.normalize_every_model_override(settings)
+        self.assertEqual(settings["every_model_as"], "")
+        self.assertIn("CCR_ANTHROPIC_URL", warning)
+        settings = relay.config(
+            {
+                **good,
+                "MODEL_RELAY_EVERY_MODEL_AS": "model_api/seed-x",
+                "CCR_ANTHROPIC_URL": "http://ccr.invalid/",
+            }
+        )
+        self.assertIsNone(relay.normalize_every_model_override(settings))
+        self.assertEqual(settings["every_model_as"], "model_api/seed-x")
+        self.assertEqual(settings["ccr"], "http://ccr.invalid")
+
+    def test_the_start_line_names_the_ccr_route_and_no_key(self):
+        for extra, said in (
+            ({"CCR_ANTHROPIC_URL": "http://127.0.0.1:9/api", "CCR_API_KEY": CCR_KEY},
+             "model_api/|ark/ to 127.0.0.1"),
+            ({"CCR_API_KEY": CCR_KEY}, "model_api/|ark/ refused (no CCR_ANTHROPIC_URL)"),
+            ({"CCR_ANTHROPIC_URL": "http://127.0.0.1:9/api"}, "refused (CCR_API_KEY is not set"),
+        ):
+            lines = []
+            self._start_relay_subprocess({"DEEPSEEK_API_KEY": FAKE_KEY, **extra}, lines)
+            (line,) = [text for text in lines if "http://127.0.0.1:" in text]
+            self.assertIn(said, line)
+            self.assertNotIn(CCR_KEY, line)
+            self.assertNotIn(FAKE_KEY, line)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

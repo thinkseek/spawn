@@ -209,16 +209,17 @@ impl Bridge {
     }
 
     /// Why `driver`'s engine cannot run on this terminal host: an engine
-    /// other than Claude Code is followed through the host's own agent
+    /// that is not Claude Code is followed through the host's own agent
     /// readings (its session, its state), which a host with none (tmux)
-    /// cannot give.
+    /// cannot give. Claude Code, on its own models or on Seed Serving's
+    /// (`ccr`), is followed through its transcript on any host.
     fn no_agent_host(
         &self,
         claimed: &Claimed,
         driver: &dyn AgentDriver,
         workspace: &WorkspaceId,
     ) -> Option<String> {
-        if driver.id() == crate::driver::DEFAULT {
+        if crate::driver::runs_claude_code(driver.id()) {
             return None;
         }
         let terminal = TerminalName::for_execution(&ExecutionId::for_command(claimed.command_id));
@@ -312,13 +313,41 @@ impl Bridge {
             Ok(settings) => settings,
             Err(why) => return Ok(Err(why)),
         };
+        let ccr = driver.id() == crate::driver::CCR_ID;
+        // Seed Serving's labels reach CCR only through the relay: without
+        // one they would go to Claude Code's own gateway, which does not
+        // serve them, so no start is made.
+        if ccr && relay.is_none() {
+            return Ok(Err(format!(
+                "engine {} needs the model relay (SPAWN_MODEL_RELAY), which is {}",
+                driver.id(),
+                self.config.model_relay.as_ref().map_or_else(
+                    || "not configured".to_string(),
+                    |relay| format!(
+                        "unreachable at {}",
+                        LaunchSummary::relay_origin(&relay.url)
+                            .unwrap_or_else(|| "(address withheld)".to_string())
+                    )
+                )
+            )));
+        }
         // An engine told its model at launch runs on no relay of Claude
         // Code's: its launch summary is the model it runs, which a resume
-        // of the session reads back (`SessionView::model_label`).
+        // of the session reads back (`SessionView::model_label`). Claude
+        // Code on Seed Serving (`ccr`) keeps its relay and configuration
+        // directory, and runs its label in every slot.
         if label.is_some() {
-            launch = LaunchSummary {
-                model: label.clone(),
-                ..LaunchSummary::default()
+            launch = if ccr {
+                LaunchSummary {
+                    model: label.clone(),
+                    small_model: label.clone(),
+                    ..launch
+                }
+            } else {
+                LaunchSummary {
+                    model: label.clone(),
+                    ..LaunchSummary::default()
+                }
             };
         }
         let fork = match self.ensure_branch(claimed, branch, from, report) {
