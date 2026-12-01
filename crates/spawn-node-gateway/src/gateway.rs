@@ -233,6 +233,8 @@ struct JobSpec {
 impl Gateway {
     /// Constructs a new [`Gateway`] instance from validated [`Settings`].
     pub fn new(settings: Settings) -> Self {
+        // No upload runs yet: the spool sweeps what an earlier process left.
+        let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES);
         Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -244,7 +246,7 @@ impl Gateway {
             keys: KeyCache::default(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
-            spool: results::Spool::default(),
+            spool,
             db_calls: AtomicU64::new(0),
         }
     }
@@ -824,7 +826,7 @@ impl Gateway {
         let whole = rest.saturating_add(meta_line.len() as u64);
         let _reserved = self
             .spool
-            .reserve(&self.results, &dir, whole)
+            .reserve(&dir, whole)
             .map_err(|error| {
                 eprintln!("spawn-node-gateway: results spool: {error}");
                 Answer::Refuse(Refusal::Unavailable)

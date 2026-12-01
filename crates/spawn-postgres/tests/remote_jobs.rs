@@ -2359,6 +2359,53 @@ fn a_beat_with_bad_hardware_telemetry_is_refused_whole() {
     assert_eq!(beat_once(&store, &n252, &boot(1), 4, &good)["ok"], true);
 }
 
+/// A beat or an agent push whose members are of the wrong JSON type is
+/// refused as `bad_request`, never a database error: every array length
+/// and cast is guarded by its type.
+#[test]
+fn members_of_the_wrong_json_type_are_refused_not_an_error() {
+    let (store, _schema) = store("rj_wrong_json_types");
+    let n252 = enroll_with(&store, "n252", 41, &agent_spec("n252"));
+    let held: [(String, i64); 0] = [];
+    for (field, value) in [
+        ("disks", json!("x")),
+        ("disks", json!({"mount_point": "/"})),
+        ("unready_reasons", json!(5)),
+        ("unready_reasons", json!("mem_low")),
+        ("root_disk_misuse", json!("x")),
+        (
+            "root_disk_misuse",
+            json!({"paths": "cas", "recommend": "/data01"}),
+        ),
+        ("load1_milli", json!("19200")),
+        ("mem_total_bytes", json!(true)),
+        ("scratch_budget_mb", json!({"free": "1", "total": 2})),
+    ] {
+        let mut bad = agent_beat("idle", &[], 8, 1_000_000, 0, &held);
+        bad[field] = value.clone();
+        let answer = beat_once(&store, &n252, &boot(1), 1, &bad);
+        assert_eq!(answer["error"], "bad_request", "{field}: {value}");
+    }
+    let ok = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &held),
+    );
+    assert_eq!(ok["ok"], true, "{ok}");
+    for usage in [json!("x"), json!(5), json!({"usage": []}), json!(["x"])] {
+        let payload = json!({"events": [], "usage": usage});
+        let answer = store
+            .node_gw_agent_events(&n252, &boot(1), "agent-types-0001", &payload, |answer| {
+                answer["ok"] == true
+            })
+            .expect("an answer, not an error")
+            .answer;
+        assert_eq!(answer["error"], "bad_request", "usage {usage}: {answer}");
+    }
+}
+
 /// W1: a job whose L0 does not fit the node's free RAM tier is granted on
 /// its L1 (`scratch_mb`, same size), the row keeping its own cost; with
 /// neither free, nothing. A young job waits for a fresh node that ranks
@@ -2429,6 +2476,38 @@ fn a_job_spills_to_l1_and_waits_briefly_for_a_better_node() {
     assert_eq!(
         granted_costs(&beat_once(&store, &slow, &boot(1), 3, &full)),
         []
+    );
+}
+
+/// W1 never spills a zero L0 key onto a positive L1 charge: a job of
+/// `tmpfs_mb: 0` and `scratch_mb` waits for a node with that much L1,
+/// rather than going to one without any at a charge of nothing.
+#[test]
+fn a_zero_l0_key_never_erases_the_l1_charge() {
+    let (store, _schema) = store("rj_spill_zero_l0");
+    let node = enroll(&store, "nzero", 39, &json!({}));
+    store
+        .remote_job_enqueue(&job(
+            "gate-zero-l0-0001",
+            &[],
+            &[("gate_sandbox", 1), ("tmpfs_mb", 0), ("scratch_mb", 20_480)],
+        ))
+        .expect("enqueue");
+    // Plenty of L0, no L1: nothing.
+    let no_scratch = beat(&[], &[], 2, 262_144);
+    assert_eq!(
+        granted_costs(&beat_once(&store, &node, &boot(1), 1, &no_scratch)),
+        []
+    );
+    // Its L1 free: granted at its own charge.
+    let mut scratch = beat(&[], &[], 2, 262_144);
+    scratch["scratch_budget_mb"] = json!({"free": 100_000, "total": 100_000});
+    assert_eq!(
+        granted_costs(&beat_once(&store, &node, &boot(1), 2, &scratch)),
+        [(
+            "gate-zero-l0-0001".to_string(),
+            json!({"gate_sandbox": 1, "scratch_mb": 20_480, "tmpfs_mb": 0})
+        )]
     );
 }
 
@@ -2553,7 +2632,7 @@ fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
                 &answer["usage_inserted"],
                 &answer["usage_dropped"]
             ),
-            (&json!(id), &json!(1), &json!(0)),
+            (&json!(format!("exec_{id}")), &json!(1), &json!(0)),
             "{answer}"
         );
     };
@@ -2659,7 +2738,7 @@ fn an_observation_keyed_like_usage_never_shadows_the_usage_record() {
         .query(
             "select source, source_event_id from spawn_events
               where execution_id = $1 order by id",
-            &[&id],
+            &[&format!("exec_{id}")],
         )
         .expect("the job's events")
         .iter()
@@ -2675,16 +2754,19 @@ fn an_observation_keyed_like_usage_never_shadows_the_usage_record() {
         ]
     );
     store.cost_record(&json!({})).expect("the cost fold");
-    let folded: Vec<(String, Option<i64>)> = client
+    let folded: Vec<(String, String, Option<i64>)> = client
         .query(
-            "select execution_id, task_id from spawn_cost_messages where message_id = 'k'",
+            "select message_id, execution_id, task_id from spawn_cost_messages",
             &[],
         )
         .expect("the folded call")
         .iter()
-        .map(|row| (row.get(0), row.get(1)))
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect();
-    assert_eq!(folded, [(id.to_string(), Some(42))]);
+    assert_eq!(
+        folded,
+        [(format!("remote:{id}:k"), format!("exec_{id}"), Some(42))]
+    );
 }
 
 /// An agent job runtime 2 would refuse is never queued: the ledger
@@ -2828,6 +2910,93 @@ fn an_agent_job_the_gateway_cannot_grant_is_never_queued() {
     fine.spec["inputs"]["turn_timeout_s"] = json!(900);
     fine.spec["inputs"]["initial_prompt"] = json!("x".repeat(4096));
     fine.spec["env"] = json!({"SPAWN_TASK_ID": "42", "LANG": "C.UTF-8"});
+    store.remote_job_enqueue(&fine).expect("in bounds");
+}
+
+/// An artifact the gateway takes: a known role, a `sha256:` digest, an
+/// integer size and `url`.
+fn artifact(url: &str) -> Value {
+    json!({"role": "delta_bundle", "digest": format!("sha256:{}", "a".repeat(64)),
+           "size": 1024, "url": url})
+}
+
+/// Admission reads `spec.requires` and `spec.artifact_urls` as the
+/// gateway's `JobSpec` does, counts them toward the 8 KiB grant, takes a
+/// tier key only as a positive charge, and an id only as an execution
+/// id's body (no `.`: its events name `exec_<job_id>`).
+#[test]
+fn an_agent_jobs_holds_artifacts_tiers_and_id_are_the_gateways() {
+    type Change = fn(&mut RemoteJobSpec);
+    let (store, _schema) = store("rj_agent_spec_fields");
+    let cases: [(&str, Change); 16] = [
+        ("a dotted id", |j| {
+            j.job_id = "agent.dotted-0001".into();
+            j.spec["inputs"]["terminal"] = json!("agent.dotted-0001");
+        }),
+        ("a zero L0 key beside L1", |j| {
+            j.cost.insert("tmpfs_mb".into(), 0);
+            j.cost.insert("scratch_mb".into(), 20_480);
+        }),
+        ("a negative L1 key", |j| {
+            j.cost.insert("scratch_mb".into(), -1);
+        }),
+        ("requires not an object", |j| {
+            j.spec["requires"] = json!(["pg"]);
+        }),
+        ("a hold not a string", |j| {
+            j.spec["requires"] = json!({"registry": 5});
+        }),
+        ("artifact_urls not an array", |j| {
+            j.spec["artifact_urls"] = json!({"url": "/node/v1/artifacts/x"});
+        }),
+        ("an artifact not an object", |j| {
+            j.spec["artifact_urls"] = json!(["/node/v1/artifacts/x"]);
+        }),
+        ("an unknown role", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1/artifacts/x")]);
+            j.spec["artifact_urls"][0]["role"] = json!("source_tarball");
+        }),
+        ("a blake3 digest", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1/artifacts/x")]);
+            j.spec["artifact_urls"][0]["digest"] = json!(format!("blake3:{}", "a".repeat(64)));
+        }),
+        ("a fractional size", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1/artifacts/x")]);
+            j.spec["artifact_urls"][0]["size"] = json!(1.5);
+        }),
+        ("a size as text", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1/artifacts/x")]);
+            j.spec["artifact_urls"][0]["size"] = json!("1024");
+        }),
+        ("a dot-dot segment", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1/artifacts/../keys")]);
+        }),
+        ("a double slash", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/node/v1//artifacts/x")]);
+        }),
+        ("outside /node/v1/", |j| {
+            j.spec["artifact_urls"] = json!([artifact("/admin/artifacts/x")]);
+        }),
+        ("plain http", |j| {
+            j.spec["artifact_urls"] = json!([artifact("http://example.com/x")]);
+        }),
+        ("over 8 KiB in artifacts", |j| {
+            let long = format!("https://example.com/{}", "x".repeat(2000));
+            j.spec["artifact_urls"] = Value::Array(vec![artifact(&long); 4]);
+        }),
+    ];
+    for (n, (case, change)) in cases.iter().enumerate() {
+        let mut bad = agent_job(&format!("agent-specfield-{n:04}"), None);
+        change(&mut bad);
+        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
+    }
+    // Not vacuous: holds and artifacts in bounds are queued, both URL kinds.
+    let mut fine = agent_job("agent-specfield-ok01", None);
+    fine.spec["requires"] = json!({"toolchain": "1.95", "pg": null});
+    fine.spec["artifact_urls"] = json!([
+        artifact("/node/v1/artifacts/sha256:abc?part=1"),
+        artifact("https://example.com/x")
+    ]);
     store.remote_job_enqueue(&fine).expect("in bounds");
 }
 
@@ -3045,4 +3214,93 @@ fn a_remote_delivery_queues_the_tasks_agent_job_with_its_record() {
     again.job_id = "agent-task-000002".to_string();
     assert!(!store.task_delivered_remote(task, &again).expect("answered"));
     assert!(store.remote_job("agent-task-000002").unwrap().is_none());
+}
+
+/// A task delivered to a remote agent job is busy by the job's own events
+/// (`task_activity`, which `task_stalled` reads): its node's
+/// `agent.observed` entries and its usage under `exec_<job_id>` move
+/// `at_ms`, and its `tool_started` entries count as tool calls; another
+/// job's events never do.
+#[test]
+fn a_remote_tasks_activity_is_its_jobs_observations_and_usage() {
+    let (store, _schema) = store("rj_remote_activity");
+    let mission = store
+        .mission_add("Remote activity", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "work remotely", "default")
+        .expect("a task");
+    let id = "agent-activity-0001";
+    let mut agent = agent_job(id, None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &agent)
+            .expect("delivered")
+    );
+    let other = "agent-activity-0002";
+    store
+        .remote_job_enqueue(&agent_job(other, None))
+        .expect("enqueue the other");
+    let activity = || store.task_activity().expect("activity")[task.to_string()].clone();
+    let quiet = &activity();
+    assert_eq!(
+        (&quiet["at_ms"], &quiet["event"], &quiet["tool_calls"]),
+        (&Value::Null, &Value::Null, &json!(0)),
+        "{quiet}"
+    );
+
+    let n252 = enroll_with(&store, "n252", 42, &agent_spec("n252"));
+    let granted = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&granted).len(), 2, "{granted}");
+    let observed = |key: &str| {
+        json!({"source_event_id": key,
+               "kind": {"name": "agent.observed",
+                        "detail": {"engine": "claude", "fidelity": "session_enriched",
+                                   "origins": ["native_session"], "event_kind": "tool_started",
+                                   "summary": "ran check", "metadata": {}}}})
+    };
+    let push = |terminal: &str, payload: &Value| {
+        let answer = store
+            .node_gw_agent_events(&n252, &boot(1), terminal, payload, |a| a["ok"] == true)
+            .expect("agent events")
+            .answer;
+        assert_eq!(answer["ok"], true, "{answer}");
+    };
+    // The other job's events: never this task's.
+    push(
+        other,
+        &json!({"events": [observed("obs-other-1")], "usage": [usage_entry("use-other-1")]}),
+    );
+    let still = &activity();
+    assert_eq!(
+        (&still["event"], &still["tool_calls"]),
+        (&Value::Null, &json!(0))
+    );
+
+    push(
+        id,
+        &json!({"events": [observed("obs-1"), observed("obs-2")]}),
+    );
+    let busy = &activity();
+    assert_eq!(
+        (&busy["event"], &busy["tool_calls"]),
+        (&json!("agent.observed"), &json!(2)),
+        "{busy}"
+    );
+    assert!(busy["at_ms"].is_i64(), "{busy}");
+    push(id, &json!({"events": [], "usage": [usage_entry("use-1")]}));
+    let used = &activity();
+    assert_eq!(
+        (&used["event"], &used["tool_calls"]),
+        (&json!("model.usage"), &json!(2)),
+        "{used}"
+    );
 }

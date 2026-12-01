@@ -20,7 +20,7 @@
 //!   `PostgresStore::task_delivered_remote` as `RemoteJobKind::Agent`, and
 //!   its result collected from `remote_agent_jobs_completed`.
 //! - `serve.rs`: reads only. `/api/cost` folds the `model.usage` events the
-//!   ledger records under the job's execution (`execution_id = job_id`).
+//!   ledger records under the job's execution (`exec_<job_id>`).
 //! - `bridge.rs`: untouched. A remote session's transcript never reaches
 //!   this host; its events arrive already fused through `agent-events`.
 
@@ -670,8 +670,9 @@ mod tests {
     }
 
     /// A terminal named after an agent job the node holds is that job's
-    /// execution: its events carry `execution_id = job_id`, its usage is
-    /// recorded once under it, and the cost fold gives the job's task.
+    /// execution: its events carry `execution_id = exec_<job_id>`, its
+    /// usage is recorded once under it (its message the job's own), and
+    /// the cost fold gives the job's task.
     #[test]
     fn an_agent_jobs_usage_reaches_the_cost_fold_under_its_task() {
         let ledger = Ledger::new("remote_agent_cost");
@@ -709,7 +710,7 @@ mod tests {
                 })
                 .expect("ingest")
                 .answer;
-            assert_eq!(answer["execution_id"], JOB, "{answer}");
+            assert_eq!(answer["execution_id"], format!("exec_{JOB}"), "{answer}");
             assert_eq!(
                 (&answer["usage_inserted"], &answer["usage_dropped"]),
                 (&json!(1 - round), &json!(0)),
@@ -727,7 +728,7 @@ mod tests {
             .iter()
             .map(|row| (row.get(0), row.get(1)))
             .collect();
-        let job = Some(JOB.to_string());
+        let job = Some(format!("exec_{JOB}"));
         assert_eq!(
             rows,
             [
@@ -754,9 +755,9 @@ mod tests {
         assert_eq!(
             folded,
             [(
-                "msg_01".to_string(),
+                format!("remote:{JOB}:msg_01"),
                 Some(42),
-                JOB.to_string(),
+                format!("exec_{JOB}"),
                 Some(257_250)
             )]
         );
@@ -770,5 +771,125 @@ mod tests {
             .expect("answered")
             .answer;
         assert_eq!(refused["error"], "bad_request", "{refused}");
+    }
+
+    /// Enroll N252, queue the agent jobs `jobs` (each with its task), lease
+    /// them in one beat and push the Go node's events (one model call,
+    /// `msg_01`) from each job's terminal.
+    fn lease_and_push(ledger: &Ledger, jobs: &[(&str, i64)]) {
+        let spec = serde_json::to_value(spec_of(
+            "n252",
+            12,
+            8,
+            &[SANDBOX_LABEL, "os:linux"],
+            &PROBED,
+        ))
+        .unwrap();
+        let node = ledger.node_with("n252", 14, &spec);
+        for (job, task) in jobs {
+            let mut queued = agent_job(job, None);
+            queued.task_id = Some(*task);
+            ledger.store.remote_job_enqueue(&queued).expect("enqueue");
+        }
+        let mut tiers: Value = serde_json::from_str(GO_BEAT_TIERS).unwrap();
+        tiers["spec_sha256"] = json!(SPEC_SHA);
+        let leased = ledger
+            .store
+            .node_gw_beat(&node, BOOT, 2, &tiers, |_| true)
+            .expect("a beat")
+            .answer;
+        assert_eq!(
+            leased["grants"].as_array().map(Vec::len),
+            Some(jobs.len()),
+            "{leased}"
+        );
+        for (job, _) in jobs {
+            let push = GO_PUSH.replace(r#""terminal":"t7""#, &format!(r#""terminal":"{job}""#));
+            let push = NodeAgentEventsPush::parse(push.as_bytes()).expect("a push");
+            let payload = ledger_payload(&push.events).expect("a ledger payload");
+            let answer = ledger
+                .store
+                .node_gw_agent_events(&node, BOOT, job, &payload, |answer| answer["ok"] == true)
+                .expect("ingest")
+                .answer;
+            assert_eq!(answer["usage_inserted"], 1, "{answer}");
+        }
+    }
+
+    /// Two remote jobs, and a local session, whose engines name the same
+    /// message: three calls in the cost fold, each under its own task.
+    /// The remote events read back through the typed log as every reader
+    /// of it reads them (an execution id, source `usage`).
+    #[test]
+    fn remote_calls_fold_apart_and_read_back_typed() {
+        use spawn_core::event::{EventKind, GlobalPosition, Source};
+        use spawn_core::port::EventLog as _;
+
+        const OTHER: &str = "agent-0123456789abcdee";
+        let ledger = Ledger::new("remote_agent_apart");
+        lease_and_push(&ledger, &[(JOB, 42), (OTHER, 43)]);
+        let mut admin = ledger.admin();
+        admin
+            .query(
+                "select * from spawn_append_trusted('agent_local', 'session_local',
+                     'exec_local-1', 'claude', 'local-1', $1)",
+                &[&json!({"name": "model.usage", "detail": {
+                    "message_id": "msg_01", "model": "claude-opus-5-5", "at_ms": 1,
+                    "input_tokens": 1, "output_tokens": 1, "cache_write_tokens": 0,
+                    "cache_read_tokens": 0}})],
+            )
+            .expect("a local call");
+        ledger.store.cost_record(&json!({})).expect("the cost fold");
+        let folded: Vec<(String, Option<i64>, String)> = admin
+            .query(
+                "select message_id, task_id, execution_id from spawn_cost_messages
+                  order by message_id",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect();
+        let call =
+            |message: String, task: Option<i64>, execution: String| (message, task, execution);
+        assert_eq!(
+            folded,
+            [
+                call("msg_01".into(), None, "exec_local-1".into()),
+                call(
+                    format!("remote:{OTHER}:msg_01"),
+                    Some(43),
+                    format!("exec_{OTHER}")
+                ),
+                call(
+                    format!("remote:{JOB}:msg_01"),
+                    Some(42),
+                    format!("exec_{JOB}")
+                ),
+            ]
+        );
+
+        let records = ledger
+            .store
+            .read_global(GlobalPosition(0), 1000)
+            .expect("the log reads back typed");
+        let usage: Vec<(String, String)> = records
+            .iter()
+            .filter(|record| record.event.source == Source::Usage)
+            .map(|record| {
+                let EventKind::ModelUsage { message_id, .. } = &record.event.kind else {
+                    panic!("usage is model.usage: {record:?}");
+                };
+                let execution = record.event.execution_id.as_ref().expect("an execution");
+                (execution.as_str().to_string(), message_id.clone())
+            })
+            .collect();
+        assert_eq!(
+            usage,
+            [
+                (format!("exec_{JOB}"), format!("remote:{JOB}:msg_01")),
+                (format!("exec_{OTHER}"), format!("remote:{OTHER}:msg_01")),
+            ]
+        );
     }
 }
