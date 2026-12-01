@@ -72,7 +72,7 @@ fn signed_spec(seq: u64) -> (Vec<(String, String)>, Vec<u8>) {
 /// written or removed.
 #[test]
 fn the_nodes_listener_never_serves_internal_routes() {
-    for prefix in ["", "/gw"] {
+    for prefix in ["", "/gw", "/internal"] {
         let harness = Harness::start_with_prefix(
             &format!("admin_public{}", prefix.len()),
             no_database(),
@@ -94,9 +94,12 @@ fn the_nodes_listener_never_serves_internal_routes() {
             format!("{prefix}/internal/v1/results/gate-1.1/log"),
             format!("{prefix}/internal/v1/results/gate-1.1"),
             format!("{prefix}/internal"),
-            "/internal/v1/results/gate-1.1".to_string(),
         ];
+        // Without the prefix: an admin route (`404`), unless the prefix is
+        // `/internal` itself, which strips to another target (refused).
+        let bare = "/internal/v1/results/gate-1.1".to_string();
         let near = [
+            bare.clone(),
             format!("{prefix}//internal/v1/results/gate-1.1/log"),
             format!("{prefix}/./internal/v1/results/gate-1.1/log"),
             format!("{prefix}/%69nternal/v1/results/gate-1.1/log"),
@@ -104,7 +107,13 @@ fn the_nodes_listener_never_serves_internal_routes() {
             format!("{prefix}/internal%2fv1/results/gate-1.1"),
         ];
         let mut seq = 1;
-        for (targets, exact) in [(&exact[..], true), (&near[..], false)] {
+        let bare_exact = [bare];
+        let bare = if prefix == "/internal" {
+            &[][..]
+        } else {
+            &bare_exact[..]
+        };
+        for (targets, exact) in [(&exact[..], true), (bare, true), (&near[..], false)] {
             for target in targets {
                 for method in ["POST", "GET", "HEAD", "PUT", "DELETE"] {
                     let (mut headers, body) = signed_spec(seq);
@@ -888,10 +897,16 @@ fn a_symlinked_shard_directory_is_never_walked() {
         1,
         "nothing written through the link"
     );
+    // The shard is checked before any scratch file or body: no scratch
+    // file, and with `Expect: 100-continue`, a 503 at once, never told to
+    // continue.
     let left: Vec<_> = std::fs::read_dir(harness.artifacts.join(".tmp"))
-        .unwrap()
-        .collect();
+        .map(|entries| entries.collect())
+        .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
+    let answer = exchange(addr, &expecting(&artifact_target(&digest), TOKEN, 1 << 30));
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer:?}");
+    assert!(!answer.contains("100 Continue"), "{answer:?}");
 
     // A linked algorithm directory, too.
     let other = Harness::start("admin_algo_link", no_database());
@@ -975,4 +990,57 @@ fn a_symlinked_artifacts_root_or_scratch_directory_is_never_walked() {
     );
     assert!(spawn_node_gateway::admin::claim_scratch(&linked.artifacts).is_err());
     assert_eq!(std::fs::read_dir(&away).unwrap().count(), 0);
+}
+
+/// A public prefix of `/internal` is a prefix as any other: the nodes'
+/// routes beneath it are served (stripped first), while `/internal/…`
+/// beneath it is still never an admin route (`404`); a target without the
+/// prefix is refused.
+#[test]
+fn a_public_prefix_of_internal_serves_the_nodes_routes_beneath_it() {
+    let harness = Harness::start_with_prefix("admin_public_internal", no_database(), "/internal");
+    harness.remember_node();
+    let pack = spawn_cas::sha256_of(b"a pack");
+    std::fs::write(
+        harness.artifacts.join("registry-manifest.json"),
+        manifest_bytes(&pack, 6),
+    )
+    .unwrap();
+    let headers = |seq: u64| -> Vec<(String, String)> {
+        signer()
+            .sign(
+                Method::Get,
+                "/node/v1/registry-manifest",
+                seq,
+                now_ms(),
+                b"",
+            )
+            .unwrap()
+            .to_headers()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect()
+    };
+    let served = send_to(
+        harness.addr,
+        "GET",
+        "/internal/node/v1/registry-manifest",
+        &headers(1),
+        None,
+    );
+    assert_eq!(
+        served.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&served.body)
+    );
+    for (seq, target, status) in [
+        (2, "/internal/internal/v1/registry-manifest", 404),
+        (3, "/internal/internal", 404),
+        (4, "/node/v1/registry-manifest", 400),
+    ] {
+        let reply = send_to(harness.addr, "GET", target, &headers(seq), None);
+        assert_eq!(reply.status, status, "{target}");
+        assert!(reply.header("Spawn-Primary-Sig").is_some(), "{target}");
+    }
 }

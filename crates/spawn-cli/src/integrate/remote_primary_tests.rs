@@ -2602,6 +2602,22 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
             false,
             None,
         ),
+        // A control byte in the reason: NUL, DEL, another CTL.
+        (
+            "HTTP/1.1 404 Not\0Found\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not\x7fFound\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not\x1bFound\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
         // A control byte in a header's value.
         (
             "HTTP/1.1 404 Not Found\r\nX-Note: a\0b\r\nContent-Length: 0\r\n\r\n".to_string(),
@@ -2780,6 +2796,10 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
         "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        // A control byte in the reason: malformed, no Continue.
+        "HTTP/1.1 100 Cont\0inue\r\n\r\n",
+        "HTTP/1.1 100 Cont\x7finue\r\n\r\n",
+        "HTTP/1.1 100 Cont\x01inue\r\n\r\n",
         // A control byte in a header's value: malformed, no Continue.
         "HTTP/1.1 100 Continue\r\nX-Note: a\0b\r\n\r\n",
         // A header's name that is no token: malformed, no Continue.

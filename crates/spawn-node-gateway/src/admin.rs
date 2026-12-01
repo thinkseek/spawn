@@ -556,6 +556,12 @@ impl Admin {
         if len > MAX_ARTIFACT {
             return error(413, "too_large");
         }
+        // Where it goes, made and checked (no symlink on the way) before
+        // any body is taken: a refusal comes before `100 Continue`.
+        let shard = match self.shard_dir(digest) {
+            Ok(shard) => shard,
+            Err(why) => return self.fault("shard", &why),
+        };
         let (scratch, file) = match self.scratch("artifact") {
             Ok(scratch) => scratch,
             Err(why) => return self.fault("scratch", &why),
@@ -569,10 +575,7 @@ impl Admin {
         if got != digest.hex() {
             return error(400, "digest_mismatch");
         }
-        let placed = self
-            .shard_dir(digest)
-            .and_then(|shard| scratch.persist(&shard, digest.hex()));
-        if let Err(why) = placed {
+        if let Err(why) = scratch.persist(&shard, digest.hex()) {
             return self.fault("rename", &why);
         }
         json(
