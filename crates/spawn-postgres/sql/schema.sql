@@ -10029,8 +10029,13 @@ begin
             'key', 'remote_job:' || p_job_id || ':' || p_lease_epoch || ':completed')));
         return true;
     end if;
+    -- A retry of the result stored (its answer lost): acknowledged, also
+    -- once judged valid or kept moved the epoch past it (the stored
+    -- result names the epoch it was sent at).
     return exists (select 1 from spawn_remote_jobs j
-                    where j.job_id = p_job_id and j.lease_epoch = p_lease_epoch
+                    where j.job_id = p_job_id
+                      and (j.lease_epoch = p_lease_epoch
+                           or j.result ->> 'lease_epoch' = p_lease_epoch::text)
                       and j.node_id = p_node_id and j.state = 'completed'
                       and j.result_sha256 = p_result ->> 'result_sha256');
 end $$;
@@ -10451,8 +10456,8 @@ language sql immutable as $$
 -- artifacts (a known role, a `sha256:` digest, an integer size, a gateway
 -- path or an `https://` URL) the gateway's `JobSpec` reads; the grant
 -- within 8 KiB (bounded from above by the spec's text); one slot of its
--- engine's pool; a tier key only as a positive integer below 2^53; never
--- both tiers; unattended exactly when `oneshot`, then an engine that needs no
+-- engine's pool; every charge (a tier's too) a positive integer below
+-- 2^53; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
 -- operator and one tier charged; attended, never L0 (the jail's tmpfs).
 create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
 language plpgsql immutable as $$
@@ -10480,6 +10485,7 @@ begin
         return 'job_id';
     end if;
     if jsonb_typeof(v_inputs) is distinct from 'object'
+       or jsonb_typeof(v_inputs -> 'engine') is distinct from 'string'
        or coalesce(v_engine, '') !~ '^[a-z0-9][a-z0-9_-]{0,31}$' then
         return 'engine';
     end if;
@@ -10488,6 +10494,8 @@ begin
         return 'terminal';
     end if;
     if jsonb_typeof(v_inputs -> 'workspace') is distinct from 'object'
+       or jsonb_typeof(v_inputs #> '{workspace,repo}') is distinct from 'string'
+       or jsonb_typeof(v_inputs #> '{workspace,base}') is distinct from 'string'
        or coalesce(v_repo, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
        or strpos(v_repo, '..') > 0
        or coalesce(v_inputs #>> '{workspace,base}', '') !~ '^[0-9a-f]{40}$' then
@@ -10568,6 +10576,20 @@ begin
                               then (v_cost -> k)::text::numeric >= 9007199254740992
                               else true end) then
         return 'tier';
+    end if;
+    -- Every pool's charge as the grant's `cost` (u64) reads it, and one a
+    -- placement casts to bigint: a positive integer below 2^53. jsonb keeps
+    -- a number as its numeric, so an exponent that is a whole number in
+    -- range (`1e3`) is stored, and sent, as `1000`; any other (`1e-1`,
+    -- `1.5e0`, `1e16`) is not of this shape.
+    if (case when jsonb_typeof(v_cost) <> 'object' then true
+             else exists (select 1 from jsonb_each(v_cost) e
+                           where case when jsonb_typeof(e.value) = 'number'
+                                           and e.value::text ~ '^[1-9][0-9]{0,15}$'
+                                      then e.value::text::numeric >= 9007199254740992
+                                      else true end)
+             end) then
+        return 'cost';
     end if;
     if v_unattended <> (coalesce(v_mode, '') = 'oneshot') then
         return 'prompt_mode';
