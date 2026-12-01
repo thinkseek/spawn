@@ -824,6 +824,15 @@ impl Gateway {
             job_id: job_id.to_string(),
             lease_epoch: meta.lease_epoch,
         };
+        // The result's claim first: it serializes the ledger lookup below
+        // with an upload of the same result and with the admin bridge's
+        // reclaim of it, so a lookup never reads `false` while another
+        // upload completes the result and it is reclaimed, then writes it
+        // back (or is refused by a full spool).
+        let _claim = self
+            .in_flight
+            .claim(&format!("{job_id}.{}", meta.lease_epoch))
+            .ok_or(Answer::Refuse(Refusal::RateLimited))?;
         // A retry of a result the ledger holds (its answer lost): answered
         // as it was, before any spool room is taken or a file written, so
         // a result judged and reclaimed since is never written back, and a
@@ -833,10 +842,6 @@ impl Gateway {
         })? {
             return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
         }
-        let _claim = self
-            .in_flight
-            .claim(&format!("{job_id}.{}", meta.lease_epoch))
-            .ok_or(Answer::Refuse(Refusal::RateLimited))?;
         // The spool's cap (4 GiB), the whole result reserved under it
         // until this request ends: past it, `503 busy`, and the node sends
         // the result again later.

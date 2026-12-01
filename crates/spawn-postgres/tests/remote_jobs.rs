@@ -968,7 +968,7 @@ fn the_gateway_login_reaches_exactly_its_functions_and_no_table() {
             "select p.oid::regprocedure::text from pg_proc p
               where p.pronamespace = current_schema()::regnamespace
                 and has_function_privilege($1, p.oid, 'execute')
-              order by 1 collate \"C\"",
+              order by p.oid::regprocedure::text collate \"C\"",
             &[&role],
         )
         .expect("the reachable functions")
