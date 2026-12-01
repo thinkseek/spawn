@@ -1183,6 +1183,70 @@ fn a_resume_whose_transcript_is_gone_without_a_copy_fails_and_starts_nothing() {
     );
 }
 
+/// A session whose engine never wrote its transcript (task 601 on
+/// 2026-12-01: its first start stopped at Claude Code's first-run screen,
+/// before its prompt) has nothing to resume, and a resume of it exits at
+/// once, on every retry. The resume starts the engine afresh under a native
+/// session of its own and types its prompt.
+#[test]
+fn a_resume_of_a_session_that_wrote_no_transcript_starts_its_engine_afresh() {
+    let store = store();
+    for command in 1..=3 {
+        let execution = ExecutionId::for_command(CommandId(command));
+        store.set_pane(&TerminalName::for_execution(&execution), READY);
+    }
+    let mut bridge = Bridge::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        BridgeConfig::new("tester"),
+    );
+    submit_start(&store, "first");
+    tick(&mut bridge, &store).expect("start");
+    let (native, _) = transcript_of_latest(&store);
+    submit(&store, "key_stop", CommandAction::Stop);
+    tick(&mut bridge, &store).expect("stop");
+    submit(
+        &store,
+        "key_resume",
+        CommandAction::Resume {
+            prompt: Some("go on".to_string()),
+            model: None,
+        },
+    );
+    let report = tick(&mut bridge, &store).expect("resume");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("wrote no transcript")),
+        "{:?}",
+        report.warnings
+    );
+    let launch = store.launches().pop().expect("a launch");
+    assert!(
+        !launch.arguments.iter().any(|argument| argument == "--resume"),
+        "{:?}",
+        launch.arguments
+    );
+    let fresh = launch
+        .arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--session-id")
+        .map(|pair| pair[1].clone())
+        .expect("a native session of its own");
+    assert_ne!(fresh, native);
+    let pane = store
+        .capture_tail(
+            &TerminalName::for_execution(&ExecutionId::for_command(CommandId(3))),
+            &any_workspace(),
+            40,
+        )
+        .expect("the resumed pane exists");
+    assert!(pane.contains("go on"), "the prompt was typed: {pane}");
+}
+
 #[test]
 fn an_engine_that_exits_between_the_two_reads_is_exited_not_lost() {
     let store = store();
@@ -1438,6 +1502,16 @@ fn bridge_resumes_the_stored_native_session() {
         })
         .expect("append succeeds");
 
+    // The engine wrote its transcript: there is something to resume.
+    store.append_file(
+        &spawn_core::bridge::transcript_path(
+            &BridgeConfig::new("tester").claude_projects,
+            &any_workspace(),
+            "native-7",
+        ),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{\"content\":\"go\"}}\n",
+    );
+
     // A fresh store accepts this submission as command 1, so the execution
     // and its terminal are known before the tick runs.
     let execution = ExecutionId::for_command(CommandId(1));
@@ -1482,6 +1556,15 @@ fn bridge_resumes_the_stored_native_session() {
         )
         .expect("the resumed pane exists");
     assert!(pane.contains("继续"), "the resume prompt reached the pane");
+    let launch = store.launches().pop().expect("a launch");
+    assert!(
+        launch
+            .arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--resume" && pair[1] == "native-7"),
+        "{:?}",
+        launch.arguments
+    );
 }
 
 #[test]

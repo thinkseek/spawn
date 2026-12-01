@@ -381,6 +381,32 @@ Enter to confirm · Esc to cancel
             })
     }
 
+    /// The engine's first turn, in the transcript the resume reads: the
+    /// memory host mounts every workspace under a path of its own (a real
+    /// host keeps the agent's), and the resume's is its second.
+    fn first_turn(store: &MemoryStore) {
+        let native = store
+            .read_global(GlobalPosition(0), 500)
+            .expect("read")
+            .into_iter()
+            .find_map(|record| match record.event.kind {
+                EventKind::NativeSessionStarted {
+                    native_session_id, ..
+                } => Some(native_session_id),
+                _ => None,
+            })
+            .expect("a native session");
+        let resumed = WorkspaceId::new("2:/workspaces/2").expect("valid workspace");
+        store.append_file(
+            &spawn_core::bridge::transcript_path(
+                &BridgeConfig::new("tester").claude_projects,
+                &resumed,
+                &native,
+            ),
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"message\":{\"content\":\"go\"}}\n",
+        );
+    }
+
     fn pressed(keys: &Keys) -> Vec<String> {
         keys.pressed.lock().expect("lock").clone()
     }
@@ -423,7 +449,8 @@ Enter to confirm · Esc to cancel
         (pressed(&keys), succeeded(&store, 1))
     }
 
-    /// Start a session on a ready pane and stop it, then resume it in a
+    /// Start a session on a ready pane, write its first turn, and stop it,
+    /// then resume it in a
     /// terminal whose first pane is `pane`: the keys pressed by the resume,
     /// whether it succeeded, and the arguments the engine was resumed with.
     /// The engine's own config can lose a workspace's trust while the
@@ -436,6 +463,7 @@ Enter to confirm · Esc to cancel
         submit(&store, "key_start", start());
         settle(&store, &mut bridge, 1);
         assert!(succeeded(&store, 1), "the start succeeded");
+        first_turn(&store);
         submit(&store, "key_stop", CommandAction::Stop);
         bridge.tick().expect("tick");
         assert!(succeeded(&store, 2), "the stop succeeded");
