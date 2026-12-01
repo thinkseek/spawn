@@ -2508,9 +2508,10 @@ fn a_tmpfs_budget_fault_requeues_the_job_spilled_on_the_same_node() {
     );
 }
 
-/// One model call's usage entry, as `ledger_payload` keys it.
+/// One model call's usage entry, as `ledger_payload` keys it: as the
+/// entry that carried it.
 fn usage_entry(key: &str) -> Value {
-    json!({"source_event_id": format!("{key}:usage"),
+    json!({"source_event_id": key,
            "kind": {"name": "model.usage",
                     "detail": {"message_id": key, "model": "claude-opus-5-5",
                                "at_ms": 1_764_400_000_000_u64, "input_tokens": 10,
@@ -2611,6 +2612,81 @@ fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
     assert_eq!(stranger["execution_id"], Value::Null, "{stranger}");
 }
 
+/// An observation keyed like a usage record (`k:usage`) and the entry `k`
+/// that carries a model call's usage both land: the usage record is
+/// source `usage`, the observations `observer`, so neither key shadows
+/// the other, and the call reaches the cost fold under the job's task.
+#[test]
+fn an_observation_keyed_like_usage_never_shadows_the_usage_record() {
+    let (store, schema) = store("rj_usage_namespace");
+    let n252 = enroll_with(&store, "n252", 41, &agent_spec("n252"));
+    let id = "agent-usage-keys-01";
+    store
+        .remote_job_enqueue(&agent_job(id, None))
+        .expect("enqueue");
+    let leased = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&leased), [(id.to_string(), 1)]);
+    let observed = |key: &str, event_kind: &str| {
+        json!({"source_event_id": key,
+               "kind": {"name": "agent.observed",
+                        "detail": {"terminal_address": id, "event_kind": event_kind}}})
+    };
+    let payload = json!({
+        "events": [observed("k:usage", "tool_started"), observed("k", "model_usage")],
+        "usage": [usage_entry("k")]
+    });
+    let answer = store
+        .node_gw_agent_events(&n252, &boot(1), id, &payload, |answer| answer["ok"] == true)
+        .expect("agent events")
+        .answer;
+    assert_eq!(
+        (
+            &answer["inserted"],
+            &answer["usage_inserted"],
+            &answer["usage_dropped"]
+        ),
+        (&json!(2), &json!(1), &json!(0)),
+        "{answer}"
+    );
+    let mut client = admin(&schema);
+    let recorded: Vec<(String, String)> = client
+        .query(
+            "select source, source_event_id from spawn_events
+              where execution_id = $1 order by id",
+            &[&id],
+        )
+        .expect("the job's events")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let pair = |from: &str, key: &str| (from.to_string(), key.to_string());
+    assert_eq!(
+        recorded,
+        [
+            pair("observer", "k:usage"),
+            pair("observer", "k"),
+            pair("usage", "k")
+        ]
+    );
+    store.cost_record(&json!({})).expect("the cost fold");
+    let folded: Vec<(String, Option<i64>)> = client
+        .query(
+            "select execution_id, task_id from spawn_cost_messages where message_id = 'k'",
+            &[],
+        )
+        .expect("the folded call")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(folded, [(id.to_string(), Some(42))]);
+}
+
 /// An agent job runtime 2 would refuse is never queued: the ledger
 /// checks at enqueue what Go's `startRuntime2` checks at the node, and
 /// that the terminal is the job (its usage's execution).
@@ -2618,8 +2694,10 @@ fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
 fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
     type Change = fn(&mut RemoteJobSpec);
     let (store, _schema) = store("rj_agent_admission");
-    let cases: [(&str, Change); 11] = [
-        ("terminal", |j| j.spec["inputs"]["terminal"] = json!("t7")),
+    let cases: [(&str, Change); 14] = [
+        ("terminal", |j| {
+            j.spec["inputs"]["terminal"] = json!("t7");
+        }),
         ("no terminal", |j| {
             j.spec["inputs"].as_object_mut().unwrap().remove("terminal");
         }),
@@ -2633,7 +2711,7 @@ fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
             j.spec["inputs"]["workspace"]["repo"] = json!("spawn..git");
         }),
         ("working_dir", |j| {
-            j.spec["inputs"]["working_dir"] = json!("spawn")
+            j.spec["inputs"]["working_dir"] = json!("spawn");
         }),
         ("no engine slot", |j| {
             j.cost.remove("agent_claude");
@@ -2655,6 +2733,19 @@ fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
         ("attended, oneshot", |j| {
             j.attended_on = Some("mac24".into());
             j.cost.remove("tmpfs_mb");
+        }),
+        // A resumed session names its native session, a non-empty one; any
+        // other names none (Rust's `AgentInputs::validate`).
+        ("resume without its session", |j| {
+            attend(j, "resume");
+        }),
+        ("resume with an empty session", |j| {
+            attend(j, "resume");
+            j.spec["inputs"]["resume_native_session_id"] = json!("");
+        }),
+        ("a session outside resume", |j| {
+            attend(j, "interactive");
+            j.spec["inputs"]["resume_native_session_id"] = json!("nat-1");
         }),
     ];
     for (n, (case, change)) in cases.iter().enumerate() {
@@ -2681,6 +2772,63 @@ fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
     store
         .remote_job_enqueue(&unattended_scratch)
         .expect("unattended on L1");
+    let mut resumed = agent_job("agent-admitted-04", None);
+    attend(&mut resumed, "resume");
+    resumed.spec["inputs"]["resume_native_session_id"] = json!("nat-1");
+    store
+        .remote_job_enqueue(&resumed)
+        .expect("an attended session resumed");
+}
+
+/// Makes `job` attended on Mac24 (no L0), started as `mode`.
+fn attend(job: &mut RemoteJobSpec, mode: &str) {
+    job.attended_on = Some("mac24".into());
+    job.cost.remove("tmpfs_mb");
+    job.spec["inputs"]["prompt_mode"] = json!(mode);
+}
+
+/// An agent job whose grant the gateway would refuse is never queued
+/// either, so it is never granted, refused and requeued over and over: a
+/// `prompt_mode` it does not know, an optional input of the wrong type, a
+/// timeout past 2^53, an env name outside `AGENT_GRANT_ENV`, a grant over
+/// 8 KiB.
+#[test]
+fn an_agent_job_the_gateway_cannot_grant_is_never_queued() {
+    type Change = fn(&mut RemoteJobSpec);
+    let (store, _schema) = store("rj_agent_grantable");
+    let cases: [(&str, Change); 7] = [
+        ("unknown prompt_mode", |j| attend(j, "chat")),
+        ("prompt_mode not a string", |j| {
+            j.spec["inputs"]["prompt_mode"] = json!(1);
+        }),
+        ("model not a string", |j| {
+            j.spec["inputs"]["model"] = json!(5);
+        }),
+        ("turn timeout past 2^53", |j| {
+            j.spec["inputs"]["turn_timeout_s"] = json!(9_007_199_254_740_992_u64);
+        }),
+        ("timeout not an integer", |j| {
+            j.spec["timeout_s"] = json!(1.5);
+        }),
+        ("env outside the allowlist", |j| {
+            j.spec["env"] = json!({"PATH": "/tmp"});
+        }),
+        ("over 8 KiB", |j| {
+            j.spec["inputs"]["initial_prompt"] = json!("x".repeat(8192));
+        }),
+    ];
+    for (n, (case, change)) in cases.iter().enumerate() {
+        let mut bad = agent_job(&format!("agent-ungrantable-{n:04}"), None);
+        change(&mut bad);
+        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
+    }
+    // Not vacuous: the same inputs in bounds are queued.
+    let mut fine = agent_job("agent-grantable-0001", None);
+    fine.spec["inputs"]["model"] = json!("claude-opus-5-5");
+    fine.spec["inputs"]["turn_timeout_s"] = json!(900);
+    fine.spec["inputs"]["initial_prompt"] = json!("x".repeat(4096));
+    fine.spec["env"] = json!({"SPAWN_TASK_ID": "42", "LANG": "C.UTF-8"});
+    store.remote_job_enqueue(&fine).expect("in bounds");
 }
 
 /// The candidate scan takes the jobs a node may run at all before its

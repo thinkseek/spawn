@@ -75,6 +75,10 @@ pub fn result_dir(root: &Path, job_id: &str, lease_epoch: u64) -> PathBuf {
 /// Streams `log_bytes` bytes of `body` into `dir`, then, for an agent's
 /// result, the `bundle` (its length and SHA-256), and stores the result
 /// (see the module). `meta_line` is the metadata line without its newline.
+/// A result stored before is answered first, before any byte is read or
+/// written: the very same line is [`Stored::Same`] (its line binds the
+/// log's and the bundle's digests, checked when they were stored), any
+/// other [`Refused::Conflict`]; so a retry never writes a second copy.
 pub fn store(
     dir: &Path,
     meta_line: &[u8],
@@ -83,6 +87,12 @@ pub fn store(
     bundle: Option<(u64, &str)>,
     body: &mut impl Read,
 ) -> Result<Stored, Refused> {
+    match std::fs::read(dir.join(META)) {
+        Ok(stored) if stored == meta_line => return Ok(Stored::Same),
+        Ok(_) => return Err(Refused::Conflict),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     std::fs::create_dir_all(dir)?;
     let part = dir.join(LOG_PART);
     let bundle_part = dir.join(BUNDLE_PART);
@@ -95,21 +105,6 @@ pub fn store(
         let _ = std::fs::remove_file(&part);
         let _ = std::fs::remove_file(&bundle_part);
         return Err(error);
-    }
-    match std::fs::read(dir.join(META)) {
-        Ok(stored) => {
-            std::fs::remove_file(&part)?;
-            if bundle.is_some() {
-                std::fs::remove_file(&bundle_part)?;
-            }
-            return if stored == meta_line {
-                Ok(Stored::Same)
-            } else {
-                Err(Refused::Conflict)
-            };
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
     }
     std::fs::rename(&part, dir.join(LOG))?;
     if bundle.is_some() {
@@ -247,8 +242,10 @@ impl Spool {
     /// Reserves `bytes` (a whole result: its metadata line, log and
     /// bundle) for an upload into `dir` under `root`; `None` when the
     /// stored results, the other uploads' reservations and these bytes
-    /// would pass the cap. What `dir` already holds is credited: a retry
-    /// of a result stored before needs no new room.
+    /// would pass the cap. A result stored before (its `meta.json`
+    /// written) needs no new room: [`store`] answers its retry without
+    /// writing. Anything else in `dir` (a log an upload left without its
+    /// `meta.json`) is no credit: [`store`] writes the whole result anew.
     pub fn reserve(
         &self,
         root: &Path,
@@ -260,7 +257,7 @@ impl Spool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stored = spool_bytes(root)?;
-        let need = bytes.saturating_sub(result_bytes(dir)?);
+        let need = if dir.join(META).is_file() { 0 } else { bytes };
         if stored.saturating_add(*reserved).saturating_add(need) > self.cap {
             return Ok(None);
         }
@@ -435,10 +432,19 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A body that must not be read: any read is an error.
+    struct Unread;
+
+    impl Read for Unread {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("the body of a stored result was read"))
+        }
+    }
+
     /// Uploads running at once reserve under one cap, metadata line
     /// included; a reservation is given back when dropped; a retry of a
-    /// stored result is credited what it holds, so a near-full spool still
-    /// takes it.
+    /// stored result needs no room and [`store`] answers it without
+    /// writing (or reading) a byte, so a near-full spool still takes it.
     #[test]
     fn concurrent_uploads_share_the_spool_cap_and_a_retry_is_credited() {
         let root = scratch("spool");
@@ -502,13 +508,35 @@ mod tests {
             .unwrap()
             .expect("the rest");
         assert!(spool.reserve(&root, &b, 1).unwrap().is_none());
-        // Its retry needs nothing new.
-        assert!(spool.reserve(&root, &a, stored_len).unwrap().is_some());
+        // Its retry, at the cap, needs nothing new and writes nothing: the
+        // same line is answered before a byte of the body is read, another
+        // refused alike.
+        let retry = spool.reserve(&root, &a, stored_len).unwrap();
+        assert!(retry.is_some());
+        assert_eq!(
+            store(&a, meta, 9, &sha, None, &mut Unread).unwrap(),
+            Stored::Same
+        );
+        assert!(matches!(
+            store(&a, b"{\"m\":2}", 9, &sha, None, &mut Unread),
+            Err(Refused::Conflict)
+        ));
+        assert!(!a.join(LOG_PART).exists() && !a.join(BUNDLE_PART).exists());
+        assert_eq!(spool_bytes(&root).unwrap(), stored_len);
+        drop(retry);
+        // A log an upload left without its `meta.json` is no credit: the
+        // next upload there writes the whole result again.
+        let left = result_dir(&root, "agent-c", 1);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join(LOG), b"stale").unwrap();
+        drop(filler);
+        let room = 100 - spool_bytes(&root).unwrap();
+        assert!(spool.reserve(&root, &left, room + 1).unwrap().is_none());
+        assert!(spool.reserve(&root, &left, room).unwrap().is_some());
         // A `.part` of a running upload is its reservation's, not stored.
         std::fs::create_dir_all(&b).unwrap();
         std::fs::write(b.join(LOG_PART), [0_u8; 50]).unwrap();
-        assert_eq!(spool_bytes(&root).unwrap(), stored_len);
-        drop(filler);
+        assert_eq!(spool_bytes(&root).unwrap(), stored_len + 5);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

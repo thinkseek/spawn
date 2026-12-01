@@ -26,13 +26,6 @@ pub const MAX_NODE_AGENT_EVENTS_BATCH: usize = 200;
 /// Maximum UTF-8 byte length for `latest_key` and `source_event_id`.
 pub const MAX_EVENT_KEY_BYTES: usize = 256;
 
-/// What a usage entry's key adds to its event's (`<source_event_id>:usage`).
-pub const USAGE_KEY_SUFFIX: &str = ":usage";
-
-/// Maximum `source_event_id` of an entry that carries usage: its usage
-/// key must fit [`MAX_EVENT_KEY_BYTES`].
-pub const MAX_USAGE_EVENT_KEY_BYTES: usize = MAX_EVENT_KEY_BYTES - USAGE_KEY_SUFFIX.len();
-
 /// One signed `agent.observed` entry pushed by a `spawn-node` host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeAgentEventEntry {
@@ -168,23 +161,20 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 /// gateway and the IPC route share: `{events, usage}`. `events` are the
 /// entries, secret-redacted. `usage` holds, for every entry of event kind
 /// `model_usage`, the [`EventKind::ModelUsage`] it stands for
-/// ([`super::agent::model_usage`], at its `observed_at_ms`), keyed
-/// `<source_event_id>:usage`; the ledger records them under the job's
+/// ([`super::agent::model_usage`], at its `observed_at_ms`), keyed as its
+/// entry; the ledger records them under source `usage` (the entries under
+/// `observer`), so the two key spaces never meet, and under the job's
 /// execution, where the cost fold reads them. Refused whole: an entry
-/// [`NodeAgentEventsPush::validate`] refuses, a malformed usage entry, or
-/// a usage entry keyed over [`MAX_USAGE_EVENT_KEY_BYTES`].
+/// [`NodeAgentEventsPush::validate`] refuses, or a malformed usage entry.
 pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     validate_entries(events)?;
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
         if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
-            if entry.source_event_id.len() > MAX_USAGE_EVENT_KEY_BYTES {
-                return Err(Error::Body("source_event_id"));
-            }
             redact_event(&mut model_usage);
             usage.push(json!({
-                "source_event_id": format!("{}{USAGE_KEY_SUFFIX}", entry.source_event_id),
+                "source_event_id": entry.source_event_id,
                 "kind": model_usage,
             }));
         }
@@ -313,7 +303,7 @@ mod tests {
         assert_eq!(payload["events"].as_array().map(Vec::len), Some(2));
         assert_eq!(
             payload["usage"],
-            json!([{"source_event_id": "n:t7:k-2:usage",
+            json!([{"source_event_id": "n:t7:k-2",
                     "kind": {"name": "model.usage", "detail": {
                         "message_id": "msg_01", "model": "claude-opus-5-5",
                         "at_ms": 1_764_400_000_000_u64, "input_tokens": 1200,
@@ -321,7 +311,8 @@ mod tests {
                         "cache_read_tokens": 80000}}}])
         );
 
-        let longest = "k".repeat(MAX_USAGE_EVENT_KEY_BYTES);
+        // Keyed as its entry, to the longest key there is, and no longer.
+        let longest = "k".repeat(MAX_EVENT_KEY_BYTES);
         let payload = ledger_payload(&[usage_entry(&longest, usage.clone())]).unwrap();
         assert_eq!(
             payload["usage"][0]["source_event_id"]
@@ -329,7 +320,7 @@ mod tests {
                 .map(str::len),
             Some(MAX_EVENT_KEY_BYTES)
         );
-        let over = "k".repeat(MAX_USAGE_EVENT_KEY_BYTES + 1);
+        let over = "k".repeat(MAX_EVENT_KEY_BYTES + 1);
         assert_eq!(
             ledger_payload(&[usage_entry(&over, usage.clone())]),
             Err(Error::Body("source_event_id"))
