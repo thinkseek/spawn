@@ -20,7 +20,9 @@ use spawn_cas::{
     git_pointer_bytes,
 };
 
-use crate::cas_merkle::{CasMerkleStore, D6RefKind, D6StoreError, RefLedger, is_pointer_sized};
+use crate::cas_merkle::{
+    CasMerkleStore, D6RefKind, D6StoreError, RefLedger, SnapshotRecord, is_pointer_sized,
+};
 use crate::git_border::GitBorderAdapter;
 use crate::git_process::git_command;
 use crate::tree_path::{TreePath, nul_fields};
@@ -103,6 +105,10 @@ impl<L: RefLedger + ?Sized> RefLedger for DynLedgerBridge<'_, L> {
     ) -> Result<Digest, D6StoreError> {
         self.0
             .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        self.0.record_snapshots(rows)
     }
 
     fn get_snapshot(

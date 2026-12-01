@@ -23,7 +23,7 @@ use spawn_cas::{
 };
 
 use crate::cas_merkle::{
-    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger,
+    CasMerkleStore, D6RefKind, D6StoreError, LedgerRef, LedgerSnapshot, RefLedger, SnapshotRecord,
     is_pointer_sized, project_commit_git_body,
 };
 use crate::git_process::git_command;
@@ -1040,21 +1040,34 @@ impl GitBorderAdapter {
         reused: &HashSet<GitOid>,
         commit_map: &mut HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>,
     ) -> Result<(), D6StoreError> {
+        let mut rows = Vec::with_capacity(commit_order.len() - reused.len());
         for commit_oid in commit_order {
             if reused.contains(commit_oid) {
                 continue;
             }
-            let canonical_id = {
-                let (snap_id, tree_digest, parents, at_ms) = &commit_map[commit_oid];
-                ledger.record_snapshot(
-                    snap_id,
-                    commit_oid,
-                    tree_digest,
-                    parents,
-                    project,
-                    *at_ms,
-                )?
-            };
+            let (snap_id, tree_digest, parents, at_ms) = &commit_map[commit_oid];
+            rows.push(SnapshotRecord {
+                id: snap_id.clone(),
+                git_oid: *commit_oid,
+                tree: tree_digest.clone(),
+                parents: parents.clone(),
+                project: project.to_string(),
+                created_at_ms: *at_ms,
+            });
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let ids = ledger.record_snapshots(&rows)?;
+        if ids.len() != rows.len() {
+            return Err(D6StoreError::Ledger(format!(
+                "ledger returned {} ids for {} recorded snapshots",
+                ids.len(),
+                rows.len()
+            )));
+        }
+        for (row, canonical_id) in rows.iter().zip(ids) {
+            let commit_oid = &row.git_oid;
             let Some(entry) = commit_map.get_mut(commit_oid) else {
                 continue;
             };

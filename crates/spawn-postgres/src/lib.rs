@@ -287,7 +287,9 @@ pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
     ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,
 };
-pub use d6_refs::{DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRow, SnapshotState};
+pub use d6_refs::{
+    DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRecordRow, SnapshotRow, SnapshotState,
+};
 pub use device_tokens::{
     CreateDeviceTokenParams, DeviceTokenError, DeviceTokenRecord, DeviceTokenRole,
     MAX_DEVICE_LABEL_CHARS, MAX_DEVICE_UA_CHARS, sanitize_user_agent, validate_device_id,

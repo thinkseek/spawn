@@ -28,8 +28,8 @@ use spawn_core::port::{Branch, WorkspaceStore};
 use spawn_host::cas_merkle::PublishCommitV2Request;
 use spawn_host::{
     BorderRefTarget, CasMerkleStore, D6RefKind, D6StoreError, D6Workspace, GitBorderAdapter,
-    InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, TrackedSetPolicy,
-    format_commit_body, test_git_command,
+    InMemoryRefLedger, LedgerRef, LedgerSnapshot, PublishRequest, RefLedger, SnapshotRecord,
+    TrackedSetPolicy, format_commit_body, test_git_command,
 };
 use spawn_postgres::testing::TestSchema;
 use spawn_postgres::{PostgresStore, RefKind};
@@ -1203,13 +1203,17 @@ fn chain_repo(scratch: &Scratch, n: usize) -> PathBuf {
 }
 
 /// [`InMemoryRefLedger`] counting how the import asks it: batched lookups
-/// ([`RefLedger::recorded_snapshots`]) and per-commit ones
-/// ([`RefLedger::get_snapshot_by_oid`]).
+/// ([`RefLedger::recorded_snapshots`]), per-commit ones
+/// ([`RefLedger::get_snapshot_by_oid`]), batched writes
+/// ([`RefLedger::record_snapshots`]) and per-commit ones
+/// ([`RefLedger::record_snapshot`]).
 #[derive(Default)]
 struct CountingLedger {
     inner: InMemoryRefLedger,
     batched: AtomicUsize,
     by_oid: AtomicUsize,
+    batched_records: AtomicUsize,
+    single_records: AtomicUsize,
 }
 
 impl RefLedger for CountingLedger {
@@ -1222,8 +1226,14 @@ impl RefLedger for CountingLedger {
         project: &str,
         created_at_ms: i64,
     ) -> Result<Digest, D6StoreError> {
+        self.single_records.fetch_add(1, Ordering::Relaxed);
         self.inner
             .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn record_snapshots(&self, rows: &[SnapshotRecord]) -> Result<Vec<Digest>, D6StoreError> {
+        self.batched_records.fetch_add(1, Ordering::Relaxed);
+        self.inner.record_snapshots(rows)
     }
 
     fn get_snapshot(&self, id: &Digest) -> Result<Option<LedgerSnapshot>, D6StoreError> {
@@ -1391,6 +1401,91 @@ fn an_import_through_an_arc_ledger_asks_it_once_for_the_whole_history() {
         ledger.by_oid.load(Ordering::Relaxed),
         0,
         "never one lookup per commit"
+    );
+}
+
+/// The first import records every commit it built in one batched ledger
+/// call, never one per commit: the write side of #355's 2026-12-01 redeploy
+/// (7,798 commits at ~180 ms of round trip each) must not repeat on a fresh
+/// root. A second import records nothing at all.
+#[test]
+fn a_first_import_records_its_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record");
+    let bare = chain_repo(&scratch, 4);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = CountingLedger::default();
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "one batched record call for the whole history"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record", &bare, "second import")
+        .expect("second import");
+    assert_eq!(second.snapshots_imported, 0);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "a second import records nothing"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "a second import records nothing"
+    );
+}
+
+/// The same batched record call reaches the ledger through the `Arc` the
+/// live workspace holds: its `RefLedger` wrapper forwards
+/// [`RefLedger::record_snapshots`], so the PostgreSQL override runs.
+#[test]
+fn an_import_through_an_arc_ledger_records_its_commits_in_one_batch() {
+    let scratch = Scratch::new("batched_record_arc");
+    let bare = chain_repo(&scratch, 4);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = Arc::new(CountingLedger::default());
+    let adapter = GitBorderAdapter::new();
+
+    let first = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record-arc", &bare, "first import")
+        .expect("first import");
+    assert_eq!(first.snapshots_imported, 4);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "one batched record call, through the Arc"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "never one record call per commit"
+    );
+
+    let second = adapter
+        .import_bare_repo(&cas, &ledger, "batched-record-arc", &bare, "second import")
+        .expect("second import");
+    assert_eq!(second.snapshots_imported, 0);
+    assert_eq!(
+        ledger.batched_records.load(Ordering::Relaxed),
+        1,
+        "a second import records nothing"
+    );
+    assert_eq!(
+        ledger.single_records.load(Ordering::Relaxed),
+        0,
+        "a second import records nothing"
     );
 }
 
