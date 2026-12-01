@@ -788,8 +788,10 @@ impl TryFrom<RawNodeV1> for NodeV1 {
 /// printable ASCII characters, non-negative integer telemetry fields
 /// (`load1_milli`, `mem_available_mb`, `mem_total_bytes`, `mem_avail_bytes`,
 /// `tmpfs_free_mb`, `tmpfs_total_mb`, `scratch_free_mb`, `scratch_total_mb`),
-/// and `capacities` object; `spec_matched` whether the beat names the spec
-/// the ledger holds (the grant's own `v_need_spec` test, negated);
+/// and `capacities` object; `spec_matched` whether there is a beat object
+/// and it names the spec the ledger holds (the grant's own `v_need_spec`
+/// test, negated; never true for a node that never beat, whose spec and
+/// beat are both null);
 /// `beat_state` the beat's `state` (a snake-case
 /// word, `unknown` when the beat holds none) and null only when there is
 /// no beat object at all; `unready_reasons` always an array (its JSON
@@ -846,8 +848,9 @@ const NODE_V1_BEAT_FIELDS: &str = "jsonb_build_object(
                   and (n.beat #>> '{scratch_budget_mb,total}') ~ '^[0-9]{1,18}$'
              then n.beat #> '{scratch_budget_mb,total}' end,
         'spec_matched',
-        n.spec_sha256 is not distinct from
-            (case when jsonb_typeof(n.beat) = 'object' then n.beat ->> 'spec_sha256' end),
+        coalesce(jsonb_typeof(n.beat) = 'object'
+                 and n.spec_sha256 is not distinct from (n.beat ->> 'spec_sha256'),
+                 false),
         'beat_state',
         case when jsonb_typeof(n.beat) = 'object'
              then case when jsonb_typeof(n.beat -> 'state') = 'string'

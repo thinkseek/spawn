@@ -1504,6 +1504,7 @@ fn v1_beat_memory_bytes_project_into_node_v1_and_nodes_v1() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // every beat shape, read through both readers
 fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
     let (store, schema) = store("rj_beat_readiness");
     let n1 = enroll(&store, "nrdy1", 81, &json!({}));
@@ -1644,6 +1645,27 @@ fn v1_beat_readiness_and_scratch_project_into_node_v1_and_nodes_v1() {
         let one = listed.iter().find(|n| n.name == "nrdy1").expect("nrdy1");
         assert_eq!(one.beat_state, None, "{what}");
     }
+}
+
+/// A node with only an enrollment token (`pending`: no spec and no beat,
+/// both null) has not matched any spec, through either reader.
+#[test]
+fn a_pending_node_never_beat_has_no_matched_spec() {
+    let (store, _schema) = store("rj_pending_spec");
+    store
+        .node_enroll_token("npend1", None, &[91; 32], 600_000)
+        .expect("a token");
+    let row = store.node_v1("npend1").expect("node_v1").expect("row");
+    assert_eq!(row.status, NodeStatus::Pending);
+    assert_eq!(
+        (row.spec_sha256.as_deref(), row.beat_state.as_deref()),
+        (None, None)
+    );
+    assert!(!row.spec_matched, "node_v1");
+    let listed = store.nodes_v1().expect("nodes_v1");
+    let one = listed.iter().find(|n| n.name == "npend1").expect("npend1");
+    assert!(!one.spec_matched, "nodes_v1");
+    assert_eq!(one.beat_state, None);
 }
 
 #[test]

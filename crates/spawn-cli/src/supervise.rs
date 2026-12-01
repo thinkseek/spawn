@@ -462,9 +462,7 @@ fn capacity_text(nodes: Option<&[NodeV1]>, now_ms: i64, lost_after_ms: i64) -> S
             .to_string();
     };
     if nodes.is_empty() {
-        return "\n\nCLUSTER CAPACITY: no remote nodes registered; gates and agents run on the \
-primary.\n"
-            .to_string();
+        return "\n\nCLUSTER CAPACITY: no remote nodes registered.\n".to_string();
     }
     let health: Vec<(NodeHealth, &NodeV1)> = nodes
         .iter()
@@ -1242,11 +1240,10 @@ work.",
     #[test]
     fn an_empty_or_unreadable_cluster_is_one_line() {
         let empty = text(&[]);
-        assert_eq!(
-            empty,
-            "\n\nCLUSTER CAPACITY: no remote nodes registered; gates and agents run on the \
-primary.\n"
-        );
+        assert_eq!(empty, "\n\nCLUSTER CAPACITY: no remote nodes registered.\n");
+        // Only the absence: where gates run is the gate mode's to say
+        // (`node-required` refuses to judge on the primary).
+        assert!(!empty.contains("primary"), "{empty}");
         let unavailable = capacity_text(None, NOW, LOST);
         assert!(
             unavailable.contains("CLUSTER CAPACITY: unavailable"),
@@ -1604,11 +1601,13 @@ build_skew 2 distinct builds (counts: 3, 1)",
     /// PG16: the section reads the ledger as it is, beats included, and
     /// changes nothing in it.
     #[test]
+    #[allow(clippy::too_many_lines)] // one ledger, every kind of node, one exact section
     fn the_section_reads_the_node_ledger_and_changes_nothing() {
         let schema = spawn_postgres::testing::TestSchema::new("supervise_capacity");
         let store = schema.store();
-        assert!(
-            cluster_capacity(&store).contains("no remote nodes registered"),
+        assert_eq!(
+            cluster_capacity(&store),
+            "\n\nCLUSTER CAPACITY: no remote nodes registered.\n",
             "an empty ledger"
         );
         let mut admin =
