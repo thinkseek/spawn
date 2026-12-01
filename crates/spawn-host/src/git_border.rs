@@ -11,7 +11,8 @@ use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +30,82 @@ use crate::git_process::git_command;
 use crate::tree_path::nul_fields;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// What one import has already read or written, by Git OID (its blobs, its
+/// trees), and the CAS objects it found whole ([`CasMerkleStore::missing_object`]).
+#[derive(Default)]
+struct ImportCaches {
+    blobs: HashMap<(GitOid, bool), (Digest, u64)>,
+    trees: HashMap<GitOid, Digest>,
+    complete: HashSet<Digest>,
+}
+
+/// A directory one call created exclusively under the temporary directory
+/// (never a path that was there before), removed when the guard drops: on
+/// every return, an error and an unwind alike.
+struct OwnedDir(PathBuf);
+
+impl OwnedDir {
+    /// `<temp_dir>/<prefix>-<pid>-<n>.git`, mode `0700`, with the first `n`
+    /// no one has taken.
+    fn create(prefix: &str) -> io::Result<Self> {
+        for _ in 0..1024 {
+            let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("{prefix}-{}-{run_id}.git", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                // Left by an earlier process of this pid, or anyone's: not ours.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("no free {prefix} directory under the temporary directory"),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The `objects/info/alternates` line that names the object directory
+/// `objects`, byte for byte: a Unix path is any bytes but NUL, and
+/// `Path::display` would replace the ones that are not UTF-8. Git reads one
+/// path per line, a line that starts with `#` as a comment and one that
+/// starts with `"` as a C-quoted path (gitrepository-layout(5)), so a path
+/// that holds a newline, or starts with either, is written C-quoted.
+fn alternates_line(objects: &Path) -> Vec<u8> {
+    let bytes = objects.as_os_str().as_bytes();
+    let mut line = Vec::with_capacity(bytes.len() + 3);
+    if bytes.contains(&b'\n') || matches!(bytes.first(), Some(b'"' | b'#')) {
+        line.push(b'"');
+        for &byte in bytes {
+            match byte {
+                b'"' => line.extend_from_slice(b"\\\""),
+                b'\\' => line.extend_from_slice(b"\\\\"),
+                b'\n' => line.extend_from_slice(b"\\n"),
+                control if control < 0x20 || control == 0x7f => {
+                    let _ = write!(line, "\\{control:03o}");
+                }
+                other => line.push(other),
+            }
+        }
+        line.push(b'"');
+    } else {
+        line.extend_from_slice(bytes);
+    }
+    line.push(b'\n');
+    line
+}
 
 /// Ref target to materialize on a Git boundary mirror.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,9 +411,10 @@ impl GitBorderAdapter {
     /// every commit it writes, so it runs in a throwaway bare repository
     /// that sees the mirror's objects through `objects/info/alternates`
     /// (only the objects the mirror lacks are written); the result is then
-    /// fetched into the mirror by that ref's name, which records a
-    /// `FETCH_HEAD` and moves no ref (P2-5). The scratch repository is
-    /// removed whatever happens.
+    /// fetched into the mirror by that ref's name, which moves no ref and
+    /// writes no `FETCH_HEAD`: the mirror's own fetches share that file
+    /// (P2-5). The scratch repository is one this call created, and goes
+    /// however the call ends, an unwind too.
     pub fn materialize_snapshot(
         &self,
         store: &CasMerkleStore,
@@ -347,16 +425,8 @@ impl GitBorderAdapter {
         if !mirror_dir.join("HEAD").is_file() {
             self.init_bare_mirror(mirror_dir)?;
         }
-        let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let scratch = std::env::temp_dir().join(format!(
-            "spawn-d6-materialize-{}-{run_id}.git",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&scratch);
-        let result =
-            self.materialize_snapshot_objects(store, ledger, mirror_dir, snapshot, &scratch);
-        let _ = fs::remove_dir_all(&scratch);
-        result?;
+        let scratch = OwnedDir::create("spawn-d6-materialize")?;
+        self.materialize_snapshot_objects(store, ledger, mirror_dir, snapshot, scratch.path())?;
         // An interrupted materialization of an older build could have left
         // this fixed ref behind; it names nothing anyone started.
         let _ = self
@@ -378,10 +448,7 @@ impl GitBorderAdapter {
         let info = scratch.join("objects").join("info");
         fs::create_dir_all(&info)?;
         let mirror_objects = mirror_dir.join("objects").canonicalize()?;
-        fs::write(
-            info.join("alternates"),
-            format!("{}\n", mirror_objects.display()),
-        )?;
+        fs::write(info.join("alternates"), alternates_line(&mirror_objects))?;
         let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_ref = format!("refs/d6-stage/materialize-{}-{run_id}", std::process::id());
         let report = self.export_refs(
@@ -398,7 +465,13 @@ impl GitBorderAdapter {
         })?;
         let out = self
             .git_bare(mirror_dir)
-            .args(["fetch", "--quiet", "--no-tags", "--"])
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+            ])
             .arg(scratch)
             .arg(&stage_ref)
             .output()?;
@@ -838,21 +911,19 @@ impl GitBorderAdapter {
 
         let commit_order = self.topo_rev_list(source_repo, &raw_refs)?;
         // One lookup for the whole history: a commit already recorded and
-        // still complete in this root's CAS is not imported again, whichever
+        // still whole in this root's CAS is not imported again, whichever
         // project recorded it first (a snapshot is its content; this
-        // project's refs may name it). A recorded commit whose snapshot or
-        // tree this root does not have (a fresh root sharing the ledger) is
-        // imported like any other.
+        // project's refs may name it). A recorded commit whose envelope this
+        // root does not have (a fresh root sharing the ledger) is imported
+        // like any other ([`Self::reuse_recorded`]).
         let recorded = ledger.recorded_snapshots(&commit_order)?;
         let mut reused: HashSet<GitOid> = HashSet::new();
-        let mut blob_cache: HashMap<(GitOid, bool), (Digest, u64)> = HashMap::new();
-        let mut tree_cache: HashMap<GitOid, Digest> = HashMap::new();
+        let mut caches = ImportCaches::default();
         let mut commit_map: HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)> = HashMap::new();
 
         for commit_oid in &commit_order {
             if let Some(snap) = recorded.get(commit_oid)
-                && store.cas().has(&snap.id)
-                && store.cas().has(&snap.tree)
+                && self.reuse_recorded(store, project, source_repo, &raw_refs, snap, &mut caches)?
             {
                 commit_map.insert(
                     *commit_oid,
@@ -871,8 +942,8 @@ impl GitBorderAdapter {
                 store,
                 source_repo,
                 parsed.tree_oid,
-                &mut blob_cache,
-                &mut tree_cache,
+                &mut caches.blobs,
+                &mut caches.trees,
             )?;
 
             let expected_tree_oid = store.project_tree_oid(&tree_digest)?;
@@ -916,10 +987,11 @@ impl GitBorderAdapter {
         // Durability barrier before publishing snapshots/refs to PG ledger & refs.journal.
         store.cas().sync_store()?;
 
-        Self::record_imported_snapshots(
+        self.record_imported_snapshots(
             store,
             ledger,
             project,
+            source_repo,
             &raw_refs,
             &commit_order,
             &reused,
@@ -954,11 +1026,15 @@ impl GitBorderAdapter {
     /// content-addressed object, and substituting the id silently would
     /// leave every later export reading a missing envelope. When the CAS
     /// has the canonical object, use it; otherwise fail here, naming the
-    /// project, ref, Git OID and missing digest.
+    /// project, a ref that reaches the commit, its Git OID and the missing
+    /// digest.
+    #[expect(clippy::too_many_arguments)]
     fn record_imported_snapshots(
+        &self,
         store: &CasMerkleStore,
         ledger: &dyn RefLedger,
         project: &str,
+        source_repo: &Path,
         raw_refs: &[SourceRef],
         commit_order: &[GitOid],
         reused: &HashSet<GitOid>,
@@ -984,22 +1060,85 @@ impl GitBorderAdapter {
             };
             if entry.0 != canonical_id {
                 if !store.cas().has(&canonical_id) {
-                    let reference = raw_refs
-                        .iter()
-                        .find(|raw| raw.commit_oid == *commit_oid)
-                        .or_else(|| raw_refs.first())
-                        .map_or_else(|| project.to_string(), |raw| raw.git_ref.clone());
                     return Err(D6StoreError::MissingSnapshotObject {
                         project: project.to_string(),
-                        reference,
+                        reference: self.reaching_ref(source_repo, raw_refs, commit_oid),
                         git_oid: commit_oid.to_hex(),
                         snapshot: canonical_id.to_string(),
+                        missing: canonical_id.to_string(),
                     });
                 }
                 entry.0 = canonical_id;
             }
         }
         Ok(())
+    }
+
+    /// Whether `recorded`, the ledger's row of one of this import's commits,
+    /// is this import's snapshot of it: when this root's CAS holds its
+    /// content whole (the envelope, the tree and everything under it), and
+    /// when only objects under its tree are gone (the envelope kept), once
+    /// Git's copy of the tree has put them back (P1-2). `false` when its
+    /// envelope itself is gone: the commit is imported again like any other
+    /// ([`Self::record_imported_snapshots`]). Content that Git cannot give
+    /// back fails the import, naming the project, a ref that reaches the
+    /// commit, its Git OID and the missing digest.
+    fn reuse_recorded(
+        &self,
+        store: &CasMerkleStore,
+        project: &str,
+        source_repo: &Path,
+        raw_refs: &[SourceRef],
+        recorded: &LedgerSnapshot,
+        caches: &mut ImportCaches,
+    ) -> Result<bool, D6StoreError> {
+        let Some(missing) =
+            store.missing_object(&recorded.id, &recorded.tree, &mut caches.complete)?
+        else {
+            return Ok(true);
+        };
+        if missing == recorded.id {
+            return Ok(false);
+        }
+        let parsed = self.read_git_commit(source_repo, recorded.git_oid)?;
+        self.import_git_tree_recursive(
+            store,
+            source_repo,
+            parsed.tree_oid,
+            &mut caches.blobs,
+            &mut caches.trees,
+        )?;
+        match store.missing_object(&recorded.id, &recorded.tree, &mut caches.complete)? {
+            None => Ok(true),
+            Some(still) => Err(D6StoreError::MissingSnapshotObject {
+                project: project.to_string(),
+                reference: self.reaching_ref(source_repo, raw_refs, &recorded.git_oid),
+                git_oid: recorded.git_oid.to_hex(),
+                snapshot: recorded.id.to_string(),
+                missing: still.to_string(),
+            }),
+        }
+    }
+
+    /// A ref of `repo` that reaches `oid`, for an error that must say where
+    /// the commit is: the ref whose tip it is, else the first ref (by name)
+    /// whose history holds it. A checkpoint with a later checkpoint on top
+    /// is the tip of no ref, and the first ref listed (often
+    /// `refs/heads/main`) need not reach it at all.
+    fn reaching_ref(&self, repo: &Path, raw_refs: &[SourceRef], oid: &GitOid) -> String {
+        if let Some(raw) = raw_refs.iter().find(|raw| raw.commit_oid == *oid) {
+            return raw.git_ref.clone();
+        }
+        self.git_bare(repo)
+            .args(["for-each-ref", "--count=1", "--format=%(refname)"])
+            .arg(format!("--contains={}", oid.to_hex()))
+            .args(["refs/heads", "refs/tags"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("a ref of {}", repo.display()))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2340,5 +2479,93 @@ mod rev_list_tips_tests {
             .topo_rev_list(&repo, &tips)
             .expect("60,000 tips are read from stdin");
         assert_eq!(commits.len(), COMMITS);
+    }
+}
+
+#[cfg(test)]
+mod alternates_tests {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::alternates_line;
+    use crate::Scratch;
+
+    /// `git args`, which must succeed: its trimmed stdout.
+    fn git(args: &[&OsStr]) -> String {
+        let out = crate::test_git_command()
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Review probe (P2-5): the alternates file names the mirror's object
+    /// directory byte for byte. A plain path is written as it is, a path
+    /// that is not UTF-8 keeps its bytes, and one holding a newline (a line
+    /// break to Git) is C-quoted. Git then reads an object through each.
+    #[test]
+    fn git_reads_objects_through_an_alternates_line_of_any_path() {
+        assert_eq!(
+            alternates_line(Path::new("/srv/mirror.git/objects")),
+            b"/srv/mirror.git/objects\n"
+        );
+        assert_eq!(
+            alternates_line(Path::new(OsStr::from_bytes(b"/srv/caf\xe9.git/objects"))),
+            b"/srv/caf\xe9.git/objects\n"
+        );
+        assert_eq!(
+            alternates_line(Path::new("/srv/a\nb\"c\\d/objects")),
+            b"\"/srv/a\\nb\\\"c\\\\d/objects\"\n"
+        );
+        let scratch = Scratch::new("alternates-bytes");
+        let mut names = vec![OsString::from("odd\n\"x\\y.git")];
+        // A name that is not UTF-8: ext4 and the like take any byte but NUL
+        // and `/`, where APFS refuses it.
+        if cfg!(target_os = "linux") {
+            names.push(OsStr::from_bytes(b"caf\xe9.git").to_os_string());
+        }
+        for (index, name) in names.iter().enumerate() {
+            let holder = scratch.join(name);
+            git(&[
+                "init".as_ref(),
+                "--quiet".as_ref(),
+                "--bare".as_ref(),
+                holder.as_os_str(),
+            ]);
+            let file = scratch.join(format!("blob-{index}.txt"));
+            std::fs::write(&file, format!("{name:?}\n")).expect("write the blob");
+            let blob = git(&[
+                "--git-dir".as_ref(),
+                holder.as_os_str(),
+                "hash-object".as_ref(),
+                "-w".as_ref(),
+                file.as_os_str(),
+            ]);
+            let reader = scratch.join(format!("reader-{index}.git"));
+            git(&[
+                "init".as_ref(),
+                "--quiet".as_ref(),
+                "--bare".as_ref(),
+                reader.as_os_str(),
+            ]);
+            std::fs::write(
+                reader.join("objects").join("info").join("alternates"),
+                alternates_line(&holder.join("objects")),
+            )
+            .expect("write the alternates file");
+            git(&[
+                "--git-dir".as_ref(),
+                reader.as_os_str(),
+                "cat-file".as_ref(),
+                "-e".as_ref(),
+                blob.as_ref(),
+            ]);
+        }
     }
 }

@@ -12025,12 +12025,16 @@ create trigger spawn_ref_log_untruncated
 -- `spawn_ref_land_main`). Returns `p_id` when newly inserted. When a row is
 -- already recorded (also by a concurrent writer: `on conflict do nothing`
 -- covers both the `id` primary key and `spawn_snapshots_git_oid_key`):
---   * same `id`: returns it when `(git_oid, tree, parents, project)` match.
---     `created_at_ms` is first-writer-wins metadata: concurrent writers of
---     the same content-addressed snapshot stamp it with their own clocks;
+--   * same `id`: returns it when `(git_oid, tree, parents)` match;
 --   * same `git_oid`, other `id`: returns the existing (canonical) id when
---     `(tree, parents, project)` match: the same Git commit content recorded
+--     `(tree, parents)` match: the same Git commit content recorded
 --     concurrently under another digest.
+-- A snapshot is its content: `project` and `created_at_ms` are first-writer
+-- metadata (the project whose import recorded it first, by its clock). Two
+-- projects that share history (two spellings of one source, a mission and
+-- the scratch work it came from) record the same rows, and the second
+-- writer gets the canonical id, never a refusal: a row is storage, not a
+-- grant (`spawn_ref_land_main` authorizes a landing by its verdict).
 -- Anything else raises `23505`.
 create or replace function spawn_snapshot_record(
     p_id text,
@@ -12068,8 +12072,7 @@ begin
     if found then
         if v_existing.git_oid = p_git_oid
            and v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents
-           and v_existing.project = p_project then
+           and v_existing.parents is not distinct from v_parents then
             return v_existing.id;
         end if;
         raise exception 'snapshot % is recorded already with different content', p_id
@@ -12079,8 +12082,7 @@ begin
     select * into v_existing from spawn_snapshots where git_oid = p_git_oid;
     if found then
         if v_existing.tree = p_tree
-           and v_existing.parents is not distinct from v_parents
-           and v_existing.project = p_project then
+           and v_existing.parents is not distinct from v_parents then
             return v_existing.id;
         end if;
         raise exception 'git_oid % is recorded already as snapshot % with different content',
@@ -12192,12 +12194,46 @@ begin
     return v_seq;
 end $$;
 
+-- Whether task `p_task_id` is `landing` on an accepted gate verdict bound to
+-- project `p_project`: the trusted integrator's `task.gated` record for the
+-- task's revision, naming the task's own base and candidate and
+-- `project = p_project` (the project whose snapshots the gate judged,
+-- written by the integrator that ran it, kept verbatim by the record's
+-- mask). The one authorization `spawn_ref_land_main` advances a main by,
+-- and what the integrator asks before it moves Git main, so it never pushes
+-- a landing whose D6 advance this would refuse (#363). An acceptance
+-- recorded before verdicts named their project binds none.
+create or replace function spawn_task_landing_bound(p_project text, p_task_id bigint)
+returns boolean
+language sql stable security definer as $$
+    select exists (
+        select 1
+          from mission_tasks t
+          join spawn_events e
+            on e.session_id = 'session_control'
+           and e.event_name = 'control.recorded'
+         cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
+         where t.id = p_task_id
+           and t.state = 'landing'
+           and t.base is not null
+           and t.candidate is not null
+           and x.r ->> 'type' = 'task.gated'
+           and x.r ->> 'id' = p_task_id::text
+           and x.r ->> 'verdict' = 'accepted'
+           and x.r ->> 'base' = t.base
+           and x.r ->> 'candidate' = t.candidate
+           and x.r ->> 'project' = p_project
+           and (x.r ->> 'revision' is null
+                or (x.r ->> 'revision')::integer = t.revisions)
+    )
+$$;
+
 -- Advance or bootstrap a `kind = 'main'` ref (owner only). Initial bootstrap
 -- accepts `p_expected_base is null and p_task_id is null` only when no ref
--- exists yet; any advancement from `p_expected_base` requires a `landing` task
--- in `mission_tasks` and a matching accepted `task.gated` verdict in
--- `spawn_events` with exact `base` (`git_oid` of `p_expected_base`) and
--- `candidate` (`git_oid` of `p_new_snapshot`).
+-- exists yet; any advancement from `p_expected_base` requires a `landing`
+-- task whose candidate is `p_new_snapshot`'s commit and whose accepted
+-- verdict binds it to `p_project` (`spawn_task_landing_bound`), and a new
+-- main that descends from both the ref's snapshot and the task's base.
 create or replace function spawn_ref_land_main(
     p_project text,
     p_name text,
@@ -12215,6 +12251,7 @@ declare
     v_existing spawn_refs%rowtype;
     v_has_existing boolean := false;
     v_task mission_tasks%rowtype;
+    v_has_task boolean := false;
     v_now bigint;
     v_updated integer;
     v_seq bigint;
@@ -12287,60 +12324,33 @@ begin
         end if;
 
         select * into v_task from mission_tasks where id = p_task_id;
+        v_has_task := found;
 
-        -- The candidate is the task's own work in the project it lands on.
-        -- The base is not: it is the source's main, a content-addressed row
-        -- another project may have recorded first when two missions share
-        -- history (a row is storage, not a grant). Binding the base too
-        -- would refuse a mission's own landing whenever its source started
-        -- from a line another mission imported before it. Mission A's
-        -- accepted task still cannot advance mission B's main: its
-        -- candidate is A's row, and the verdict below names A's project.
-        if found and v_new_snap.project <> p_project then
-            raise exception 'task % does not belong to project %: candidate % is %''s',
-                            p_task_id, p_project, p_new_snapshot, v_new_snap.project
-                using errcode = '42501';
-        end if;
-
-        -- The task's own base is the Git OID the gate judged (which D6's
-        -- main may have moved past when the source moved on): its snapshot
-        -- row is what the candidate must descend from below.
-        if found and v_task.base is not null then
-            select * into v_task_base_snap from spawn_snapshots where git_oid = v_task.base;
-            if not found then
-                raise exception 'task % base % has no snapshot row', p_task_id, v_task.base
-                    using errcode = '42501';
-            end if;
-        end if;
-
-        -- A task's accepted verdict names the project its gate judged
-        -- (`task.gated.project`, recorded by the integrator that ran it):
-        -- mission A's accepted task advances only mission A's project, not
-        -- one that happens to name the same content-addressed snapshots.
-        if not found
-           or v_task.state <> 'landing'
+        -- The authorization is the task's accepted verdict, bound to this
+        -- project by the trusted integrator that recorded it, for exactly
+        -- this candidate. Snapshot rows grant nothing: `spawn_snapshots` is
+        -- shared content-addressed storage, and a row's `project` only says
+        -- which project recorded it first (another spelling of the same
+        -- source may import a landing's candidate before its own landing
+        -- does). Mission A's accepted task still never advances mission B's
+        -- main: its verdict names A's project.
+        if not v_has_task
            or v_task.candidate is distinct from v_new_snap.git_oid
-           or not exists (
-               select 1
-                 from spawn_events e
-                cross join lateral (select e.kind -> 'detail' -> 'record' as r) x
-                where e.session_id = 'session_control'
-                  and e.event_name = 'control.recorded'
-                  and x.r ->> 'type' = 'task.gated'
-                  and x.r ->> 'id' = p_task_id::text
-                  and x.r ->> 'verdict' = 'accepted'
-                  and x.r ->> 'base' = v_task.base
-                  and x.r ->> 'candidate' = v_new_snap.git_oid
-                  and x.r ->> 'project' = p_project
-                  and (x.r ->> 'revision' is null
-                       or (x.r ->> 'revision')::integer = v_task.revisions)
-           ) then
+           or not spawn_task_landing_bound(p_project, p_task_id) then
             raise exception 'task % has no accepted gate verdict matching base % and candidate % in project %',
                             p_task_id, coalesce(v_task.base, v_base_snap.git_oid),
                             v_new_snap.git_oid, p_project
                 using errcode = '42501';
         end if;
 
+        -- The task's own base is the Git OID the gate judged (which D6's
+        -- main may have moved past when the source moved on): its snapshot
+        -- row is what the candidate must descend from below.
+        select * into v_task_base_snap from spawn_snapshots where git_oid = v_task.base;
+        if not found then
+            raise exception 'task % base % has no snapshot row', p_task_id, v_task.base
+                using errcode = '42501';
+        end if;
 
         -- The new main descends from both the ref's current snapshot and
         -- the task's base: D6 main catching up is a fast-forward, never a
@@ -12466,6 +12476,7 @@ begin
     foreach v_function in array array[
         'spawn_snapshot_record(text, text, text, text[], text, bigint)',
         'spawn_ref_cas(text, text, text, text, text, text)',
+        'spawn_task_landing_bound(text, bigint)',
         'spawn_ref_land_main(text, text, text, text, bigint, text)',
         'spawn_ref_retire_project(text, text)',
         'spawn_snapshot_mark_collected(text[])'
