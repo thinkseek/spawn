@@ -5276,6 +5276,110 @@ mod tests {
         }
     }
 
+    /// A batch whose row is answered under another id (its Git commit
+    /// recorded already, as by a concurrent writer) while a later row names
+    /// that row as its parent is refused whole: the child would record a
+    /// parent digest that is no row. The unrelated rows before it, a whole
+    /// 1,000-row chunk run earlier in the same transaction, are rolled back
+    /// with it.
+    #[test]
+    fn pg_batched_snapshot_recording_refuses_a_child_of_a_remapped_row_and_records_nothing() {
+        use spawn_host::RefLedger;
+
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("d6_batched_remap");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect"),
+        );
+        let ledger = super::PostgresRefLedger::new(std::sync::Arc::clone(&store));
+        let oid_of = |digest: &spawn_cas::Digest| {
+            let hex: String = digest.to_string().chars().skip(7).take(40).collect();
+            spawn_cas::GitOid::parse_hex(&hex).expect("git oid")
+        };
+
+        let canonical_id = spawn_cas::sha256_of(b"remap-canonical");
+        let ancestor_oid = oid_of(&canonical_id);
+        let tree = spawn_cas::sha256_of(b"remap-tree");
+        let canonical = ledger
+            .record_snapshot(
+                &canonical_id,
+                &ancestor_oid,
+                &tree,
+                &[],
+                "remap-project",
+                1_000_000,
+            )
+            .expect("the writer's row");
+        assert_eq!(canonical, canonical_id);
+
+        let mut rows = batch_snapshot_rows(1_000, "remap-x");
+        let rebuilt = spawn_host::SnapshotRecord {
+            id: spawn_cas::sha256_of(b"remap-rebuilt"),
+            git_oid: ancestor_oid,
+            tree,
+            parents: Vec::new(),
+            project: "remap-project".to_string(),
+            created_at_ms: 1_000_001,
+        };
+        let child_id = spawn_cas::sha256_of(b"remap-child");
+        let child = spawn_host::SnapshotRecord {
+            id: child_id.clone(),
+            git_oid: oid_of(&child_id),
+            tree: spawn_cas::sha256_of(b"remap-child-tree"),
+            parents: vec![rebuilt.id.clone()],
+            project: "remap-project".to_string(),
+            created_at_ms: 1_000_002,
+        };
+        rows.push(rebuilt.clone());
+        rows.push(child.clone());
+
+        let error = ledger
+            .record_snapshots(&rows)
+            .expect_err("the child of a remapped row is refused");
+        assert!(
+            matches!(error, spawn_host::D6StoreError::Ledger(_)),
+            "a ledger refusal, which an import retries on a fresh lookup: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&rebuilt.id.to_string()), "{message}");
+        assert!(message.contains(&canonical_id.to_string()), "{message}");
+
+        for (what, oid) in [
+            ("the first unrelated row", rows[0].git_oid),
+            ("the last unrelated row", rows[999].git_oid),
+            ("the child", child.git_oid),
+        ] {
+            assert_eq!(
+                ledger.get_snapshot_by_oid(&oid).expect("read back"),
+                None,
+                "{what} is rolled back"
+            );
+        }
+        assert_eq!(
+            ledger
+                .get_snapshot(&rebuilt.id)
+                .expect("read back")
+                .map(|row| row.id),
+            None,
+            "the rebuilt digest is no row"
+        );
+        assert_eq!(
+            ledger
+                .get_snapshot_by_oid(&ancestor_oid)
+                .expect("read back")
+                .map(|row| row.id),
+            Some(canonical_id),
+            "the writer's row stands"
+        );
+    }
+
     #[test]
     fn workspace_settings_readonly_accepts_d6_and_fails_closed_on_retired_roots() {
         use super::workspace_settings_readonly;
