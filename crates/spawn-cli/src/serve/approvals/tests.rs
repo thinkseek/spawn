@@ -5,8 +5,8 @@
 //! them.
 
 use super::{
-    ATTENTION_NEEDS_HUMAN, Act, ActRequest, Answer, Choice, ChoiceAction, KeysAct, Pane, Prompt,
-    Send, action_of, detect, excerpt, fnv1a, items, what_to_send,
+    Act, ActRequest, Answer, Choice, ChoiceAction, KeysAct, Pane, Prompt, Send, action_of, detect,
+    excerpt, fnv1a, items, what_to_send,
 };
 use serde_json::{Value, json};
 use spawn_core::command::NamedKey;
@@ -287,13 +287,26 @@ fn pane(session: &str, text: &str, judgement: Value) -> Pane {
         backend: Some("herdr"),
         text: text.to_string(),
         judgement,
+        status: json!({"kind": "working", "since_ms": 1}),
+    }
+}
+
+/// `pane` whose status waits on its owner for `ask`.
+fn asking(session: &str, text: &str, ask: Value) -> Pane {
+    let mut status = json!({"kind": "needs_owner", "since_ms": 1});
+    status["ask"] = ask;
+    Pane {
+        status,
+        ..pane(
+            session,
+            text,
+            json!({"state": "WAITING", "needs_human": 0.9}),
+        )
     }
 }
 
 #[test]
 fn the_items_are_the_prompts_the_asking_judgements_and_the_halted_missions() {
-    let asking = json!({"state": "WAITING", "needs_human": ATTENTION_NEEDS_HUMAN,
-                        "attention": "question", "reason": "asks which branch to use"});
     let calm = json!({"state": "WORKING", "needs_human": 0.1});
     let board = json!({"missions": [
         {"id": 7, "halt": {"event": 991, "reason": "3 gate rejections in a row", "at_ms": 5}},
@@ -302,7 +315,11 @@ fn the_items_are_the_prompts_the_asking_judgements_and_the_halted_missions() {
     let listed = items(
         &[
             pane("session_worker_a", CLAUDE, calm.clone()),
-            pane("session_worker_b", "idle\n> ", asking),
+            asking(
+                "session_worker_b",
+                "idle\n> ",
+                json!({"what": "question", "text": "asks which branch to use"}),
+            ),
             pane("session_worker_c", "building...", calm),
         ],
         &board,
@@ -335,6 +352,7 @@ fn the_items_are_the_prompts_the_asking_judgements_and_the_halted_missions() {
     assert_eq!(again[0]["id"], first["id"]);
     assert_eq!(listed[1]["label"], "asks which branch to use");
     assert_eq!(listed[1]["options"], json!([]));
+    assert_eq!(listed[1]["ask"]["what"], "question");
     let halted = &listed[2];
     assert_eq!(halted["resume"]["endpoint"], "/api/missions/7/resume");
     assert_eq!(halted["resume"]["halt"], 991);
@@ -1196,4 +1214,68 @@ fn wire_contract_conflicts_return_409() {
         let err = what_to_send(act, &session, target).expect_err(why);
         assert_eq!(err.0, 409, "{why}: {err:?}");
     }
+}
+
+/// The live supervisor of 2026-12-01: idle at its prompt after naming things
+/// for its owner, judged WAITING_FOR_USER_INPUT with `needs_human` 0.74.
+/// The judge's opinion is no fact that it waits on anyone: no item. The
+/// same judgement with an open question, a permission dialog or a stalled
+/// end is one, labelled in words, never with the judge's reason code.
+#[test]
+fn only_a_status_waiting_on_its_owner_makes_an_attention_item() {
+    let judged = json!({"state": "WAITING", "needs_human": 0.74, "attention": true,
+                        "reason": "WAITING_FOR_USER_INPUT"});
+    let idle = Pane {
+        status: json!({"kind": "idle", "since_ms": 5}),
+        ..pane(
+            "session_supervisor",
+            "For the owner:\n- backups\n> ",
+            judged.clone(),
+        )
+    };
+    assert!(items(&[idle], &json!({}), 1).is_empty());
+
+    let ended = Pane {
+        status: json!({"kind": "ended", "at_ms": 5, "end": {"how": "exited", "code": 0}}),
+        ..pane("session_supervisor", "", judged)
+    };
+    assert!(items(&[ended], &json!({}), 1).is_empty());
+
+    for (ask, label) in [
+        (
+            json!({"what": "question", "text": "  Which branch?  "}),
+            "Which branch?",
+        ),
+        (
+            json!({"what": "question", "text": null}),
+            "it asked a question",
+        ),
+        (json!({"what": "permission"}), "a permission dialog is open"),
+        (
+            json!({"what": "end_stalled"}),
+            "its end keeps failing: settle it",
+        ),
+    ] {
+        let listed = items(
+            &[asking("session_supervisor", "> ", ask.clone())],
+            &json!({}),
+            1,
+        );
+        assert_eq!(listed.len(), 1, "{ask}");
+        assert_eq!(listed[0]["kind"], "attention");
+        assert_eq!(listed[0]["label"], label);
+        assert_eq!(listed[0]["ask"], ask);
+        assert!(
+            !listed[0]["label"]
+                .as_str()
+                .unwrap_or("")
+                .contains("WAITING_FOR")
+        );
+    }
+    // A status of no closed shape asks nothing.
+    let odd = Pane {
+        status: json!({"kind": "needs_owner", "ask": null}),
+        ..pane("session_supervisor", "> ", Value::Null)
+    };
+    assert!(items(&[odd], &json!({}), 1).is_empty());
 }
