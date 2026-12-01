@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt;
@@ -118,17 +118,21 @@ pub enum D6StoreError {
         /// Captured stderr or diagnostic.
         detail: String,
     },
-    /// A recorded snapshot's CAS object is absent (a fresh root sharing a
-    /// ledger, a native `spawn-commit-v2` Git cannot rebuild).
+    /// An object of a recorded snapshot's content is absent from this CAS
+    /// (a fresh root sharing a ledger, a native `spawn-commit-v2` Git cannot
+    /// rebuild, a tree or blob removed under a kept envelope).
     MissingSnapshotObject {
         /// Project whose import or use needs the object.
         project: String,
-        /// Git ref or revision that names the commit.
+        /// Git ref or revision that names (or reaches) the commit.
         reference: String,
         /// Deterministic 40-hex Git commit OID.
         git_oid: String,
-        /// Recorded `sha256:<64 hex>` snapshot digest with no CAS envelope.
+        /// Recorded `sha256:<64 hex>` snapshot digest.
         snapshot: String,
+        /// The absent object: the snapshot's own envelope (`snapshot`), or a
+        /// tree, subtree, blob or chunk of its content.
+        missing: String,
     },
 }
 
@@ -158,12 +162,20 @@ impl fmt::Display for D6StoreError {
                 reference,
                 git_oid,
                 snapshot,
-            } => write!(
-                f,
-                "snapshot {snapshot} recorded for {project} (Git commit {git_oid}, reached by \
-                 {reference}) has no CAS object; the original object must be recovered before \
-                 that history can be used"
-            ),
+                missing,
+            } => {
+                let what = if missing == snapshot {
+                    "has no CAS object".to_string()
+                } else {
+                    format!("lacks CAS object {missing} of its content")
+                };
+                write!(
+                    f,
+                    "{project}'s snapshot {snapshot} (Git commit {git_oid}, reached by \
+                     {reference}) {what}; the original object must be recovered before that \
+                     history can be used"
+                )
+            }
         }
     }
 }
@@ -256,9 +268,12 @@ pub trait RefLedger {
     /// canonical snapshot id.
     ///
     /// The returned id may differ from `id` when a concurrent writer already
-    /// recorded the same Git commit (`git_oid`, `tree`, `parents`, `project`)
-    /// under another digest; callers must reference the returned id in
-    /// subsequent ref moves so `spawn_refs.snapshot` foreign keys hold.
+    /// recorded the same Git commit (`git_oid`, `tree`, `parents`) under
+    /// another digest; callers must reference the returned id in subsequent
+    /// ref moves so `spawn_refs.snapshot` foreign keys hold. A snapshot is
+    /// its content: `project` (like `created_at_ms`) is first-writer
+    /// metadata, and another project recording the same content gets the
+    /// canonical id, never a refusal.
     fn record_snapshot(
         &self,
         id: &Digest,
@@ -377,11 +392,9 @@ impl RefLedger for InMemoryRefLedger {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = guard.snapshots.get(id) {
-            // `created_at_ms` is first-writer-wins metadata (mirrors SQL).
-            if existing.git_oid == *git_oid
-                && existing.tree == *tree
-                && existing.parents == parents
-                && existing.project == project
+            // `project` and `created_at_ms` are first-writer-wins metadata
+            // (mirrors SQL): a snapshot is its content.
+            if existing.git_oid == *git_oid && existing.tree == *tree && existing.parents == parents
             {
                 return Ok(existing.id.clone());
             }
@@ -393,7 +406,6 @@ impl RefLedger for InMemoryRefLedger {
             if let Some(existing) = guard.snapshots.get(other)
                 && existing.tree == *tree
                 && existing.parents == parents
-                && existing.project == project
             {
                 return Ok(existing.id.clone());
             }
@@ -877,6 +889,89 @@ impl CasMerkleStore {
         let mut reader = BufReader::new(file);
         let stored = self.cas.put_blob(NS_BLOB, &mut reader)?;
         Ok((stored.digest, stored.size))
+    }
+
+    /// The first object of a snapshot's content this CAS lacks, or `None`
+    /// when it holds every one: the envelope `snapshot`, its root `tree`,
+    /// then every subtree, blob and chunk under it (P1-2). A mount reads all
+    /// of them, so a snapshot whose envelope and root tree survive is still
+    /// unusable when a deeper object is gone. A damaged tree (one that does
+    /// not hash to its digest) is removed by its read and counts as absent.
+    /// `complete` remembers the objects found whole (a tree with everything
+    /// under it): one import's commits share most of their subtrees, so a
+    /// caller that checks many snapshots passes the same set and reads each
+    /// tree once.
+    pub fn missing_object(
+        &self,
+        snapshot: &Digest,
+        tree: &Digest,
+        complete: &mut HashSet<Digest>,
+    ) -> Result<Option<Digest>, D6StoreError> {
+        if !self.cas.has(snapshot) {
+            return Ok(Some(snapshot.clone()));
+        }
+        self.missing_in_tree(tree, complete)
+    }
+
+    fn missing_in_tree(
+        &self,
+        tree: &Digest,
+        complete: &mut HashSet<Digest>,
+    ) -> Result<Option<Digest>, D6StoreError> {
+        // The empty tree needs no object ([`Self::read_tree_cached`]).
+        if complete.contains(tree) || *tree == empty_tree_digest() {
+            return Ok(None);
+        }
+        if !self.cas.has(tree) {
+            return Ok(Some(tree.clone()));
+        }
+        let node = match self.read_tree_cached(tree) {
+            Ok(node) => node,
+            Err(D6StoreError::Cas(error)) if error.is_not_found() || error.is_mismatch() => {
+                return Ok(Some(tree.clone()));
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in &node.entries {
+            // A gitlink names a commit of another repository, never an object here.
+            let Some(digest) = entry.digest() else {
+                continue;
+            };
+            let missing = if entry.kind == TreeEntryKind::Dir {
+                self.missing_in_tree(&digest, complete)?
+            } else {
+                self.missing_blob(&digest, complete)?
+            };
+            if missing.is_some() {
+                return Ok(missing);
+            }
+        }
+        complete.insert(tree.clone());
+        Ok(None)
+    }
+
+    /// A blob is one object, or a chunk index and its chunks (past the
+    /// chunk size): the absent one of them, if any.
+    fn missing_blob(
+        &self,
+        blob: &Digest,
+        complete: &mut HashSet<Digest>,
+    ) -> Result<Option<Digest>, D6StoreError> {
+        if complete.contains(blob) {
+            return Ok(None);
+        }
+        if !self.cas.has(blob) {
+            let index = match self.cas.read_chunk_index(blob) {
+                Ok(index) => index,
+                Err(error) if error.is_not_found() => return Ok(Some(blob.clone())),
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(chunk) = index.chunks.iter().find(|chunk| !self.cas.has(&chunk.id)) {
+                return Ok(Some(chunk.id.clone()));
+            }
+        }
+        complete.insert(blob.clone());
+        Ok(None)
     }
 
     /// Read and decode a canonical `spawn-tree-v1` object through the immutable in-memory cache.

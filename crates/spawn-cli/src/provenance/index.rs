@@ -2589,6 +2589,7 @@ mod commit_v2_tests {
         task: i64,
         base_oid: spawn_cas::GitOid,
         cand_oid: spawn_cas::GitOid,
+        project: &str,
     ) {
         store.task_delivered(task, 1).expect("task_delivered");
         assert!(store.task_reported(task, "done").expect("task_reported"));
@@ -2600,6 +2601,7 @@ mod commit_v2_tests {
                 "verdict": "accepted",
                 "base": base_oid.to_hex(),
                 "candidate": cand_oid.to_hex(),
+                "project": project,
             }))
             .expect("integrator_record accepted");
     }
@@ -2650,7 +2652,7 @@ mod commit_v2_tests {
         let t1_oid = cas
             .project_commit_object_oid(&CommitObject::V2(t1_v2), &[base_pub.git_oid])
             .expect("project t1 oid");
-        accept_task_for_commit(store, task_11, base_pub.git_oid, t1_oid);
+        accept_task_for_commit(store, task_11, base_pub.git_oid, t1_oid, "proj-v2");
         let pub1 = cas
             .publish_commit_v2(
                 ledger,
@@ -2711,7 +2713,7 @@ mod commit_v2_tests {
         let t2_oid = cas
             .project_commit_object_oid(&CommitObject::V2(t2_v2), &[t1_pub.git_oid])
             .expect("project t2 oid");
-        accept_task_for_commit(store, task_12, t1_pub.git_oid, t2_oid);
+        accept_task_for_commit(store, task_12, t1_pub.git_oid, t2_oid, "proj-v2");
         let pub2 = cas
             .publish_commit_v2(
                 ledger,
@@ -3154,7 +3156,7 @@ spawn checkpoint exec_zzprobe\n";
                 &[fx.land_12_git_oid, ckpt_pub.git_oid],
             )
             .expect("project t3 merge oid");
-        accept_task_for_commit(&fx.store, task_3, fx.land_12_git_oid, t3_oid);
+        accept_task_for_commit(&fx.store, task_3, fx.land_12_git_oid, t3_oid, "proj-v2");
 
         let _pub3 = cas
             .publish_commit_v2(

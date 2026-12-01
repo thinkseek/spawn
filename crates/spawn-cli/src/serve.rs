@@ -12742,6 +12742,7 @@ mod tests {
                 "verdict": "accepted",
                 "base": o0,
                 "candidate": o3,
+                "project": "proj-alpha",
             }))
             .expect("task.gated");
         store

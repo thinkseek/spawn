@@ -1015,6 +1015,7 @@ mod tests {
 
     fn setup_accepted_land_task(
         store: &spawn_postgres::PostgresStore,
+        project: &str,
         base_oid: &str,
         candidate_oid: &str,
         tag: i64,
@@ -1048,6 +1049,7 @@ mod tests {
                 "verdict": "accepted",
                 "base": base_oid,
                 "candidate": candidate_oid,
+                "project": project,
             }))
             .expect("accepted verdict");
         task
@@ -1097,6 +1099,7 @@ mod tests {
         let task_id = match db {
             Some(db) => setup_accepted_land_task(
                 &db.store,
+                store.project_name(),
                 &prev.git_oid.to_hex(),
                 &git_oid.to_hex(),
                 at_ms,

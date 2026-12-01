@@ -77,6 +77,11 @@ const VERBATIM: &[&str] = &[
     // known residual: a source URL with a password is stored as written).
     "source",
     "sources",
+    // The D6 project a gate judged (a mirror's path): `spawn_ref_land_main`
+    // advances only the main of the project an accepted `task.gated` names
+    // (`spawn_task_landing_bound`), compared byte for byte, so a path with a
+    // credential-shaped directory must not come back masked.
+    "project",
     // Enums and flags the folds branch on (verdict, state, cause, ...).
     "verdict",
     "head_verdict",
@@ -434,6 +439,28 @@ mod tests {
             URL,
             "a verbatim field"
         );
+    }
+
+    /// P1-1: an accepted verdict's `project` is the path of the mirror whose
+    /// D6 project the gate judged, compared as written when the landing
+    /// advances that project's main. A path with a credential-shaped
+    /// directory or repository name is stored byte for byte, while the
+    /// record's free text is still masked.
+    #[test]
+    fn a_verdicts_project_path_survives_masking_whole() {
+        let project = format!("/srv/PGPASSWORD=s3cret/.sources/{TOKEN}-0123456789abcdef.git");
+        assert_ne!(
+            spawn_core::redact::redact(&project),
+            project,
+            "the path holds credential-shaped text"
+        );
+        let record = json!({"type": "task.gated", "id": 9, "verdict": "accepted",
+                            "base": "b".repeat(40), "candidate": "c".repeat(40),
+                            "project": project, "note": format!("token {TOKEN}")});
+        let stored = masked(&record);
+        assert_eq!(stored["project"], record["project"]);
+        assert_eq!(stored_text("task.gated", "project", &project), project);
+        assert!(free(&stored["note"]).contains("[redacted]"), "{stored}");
     }
 
     #[test]
