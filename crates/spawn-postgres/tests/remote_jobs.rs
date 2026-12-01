@@ -3841,8 +3841,8 @@ fn an_oversized_usage_id_or_model_is_refused_and_never_wedges_the_cost_fold() {
 /// (`spawn_node_gw_result_preflight`): `accept` while the node holds that
 /// epoch's lease; `acked` for the very result it completed with, judged
 /// since or not; `conflict` for another result at that epoch; `fenced` for
-/// anything else, a W3 spill's requeue included, or another node, another
-/// epoch, no such job.
+/// anything else, a W3 spill's requeue included, the epoch a judging moved
+/// the row to, or another node, another epoch, no such job.
 #[test]
 fn a_results_preflight_tells_accept_acked_conflict_and_fenced_apart() {
     use spawn_postgres::ResultPreflight::{Accept, Acked, Conflict, Fenced};
@@ -3887,6 +3887,15 @@ fn a_results_preflight_tells_accept_acked_conflict_and_fenced_apart() {
     assert!(store.remote_job_valid(judged, 1).expect("valid"));
     assert_eq!(preflight(&n252, judged, 1, &same), Acked);
     assert_eq!(preflight(&n252, judged, 1, &other), Conflict);
+    // The epoch the judging moved the row to was never a lease's: fenced,
+    // whatever the result (the stored one names epoch 1).
+    assert_eq!(state(&store, judged).lease_epoch, 2);
+    assert_eq!(preflight(&n252, judged, 2, &same), Fenced, "judged's epoch");
+    assert_eq!(
+        preflight(&n252, judged, 2, &other),
+        Fenced,
+        "judged's epoch"
+    );
 
     // A W3 spill requeues the job at the next epoch: the old one is fenced.
     let spill = store

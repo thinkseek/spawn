@@ -160,9 +160,13 @@ fn validate_entries(events: &[NodeAgentEventEntry]) -> Result<(), Error> {
 /// The payload `spawn_node_gw_agent_events` records, the one copy the
 /// gateway and the IPC route share: `{events, usage}`. `events` are the
 /// entries, secret-redacted. `usage` holds, for every entry of event kind
-/// `model_usage`, the [`EventKind::ModelUsage`] its redacted entry stands
-/// for ([`super::agent::model_usage`], at its `observed_at_ms`; redacted
-/// again), keyed as its entry; the ledger records them under source `usage` (the entries under
+/// `model_usage`, the [`EventKind::ModelUsage`] it stands for
+/// ([`super::agent::model_usage`], at its `observed_at_ms`), its message
+/// id and model checked as sent (bounded as a key: redaction never
+/// shrinks or cleans one into bounds), then redacted ([`redact_event`]: a
+/// message id that held a credential becomes a digest of itself, distinct
+/// per call; a model redaction lengthened past the bound becomes
+/// [`crate::redact::REDACTED`]), keyed as its entry; the ledger records them under source `usage` (the entries under
 /// `observer`), so the two key spaces never meet, and under the job's
 /// execution, where the cost fold reads them. Refused whole: an entry
 /// [`NodeAgentEventsPush::validate`] refuses, or a malformed usage entry.
@@ -171,16 +175,27 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
-        // Redacted first: no secret the entry carries reaches its usage.
-        let mut kind = entry.kind.clone();
-        redact_event(&mut kind);
-        if let Some(mut model_usage) = super::agent::model_usage(&kind)? {
+        // Checked as sent, then redacted: no secret reaches the usage.
+        if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
             redact_event(&mut model_usage);
+            if let EventKind::ModelUsage {
+                message_id, model, ..
+            } = &mut model_usage
+            {
+                if !valid_bounded_key(model) {
+                    *model = crate::redact::REDACTED.to_string();
+                }
+                if !valid_bounded_key(message_id) {
+                    return Err(Error::Body("model_usage"));
+                }
+            }
             usage.push(json!({
                 "source_event_id": entry.source_event_id,
                 "kind": model_usage,
             }));
         }
+        let mut kind = entry.kind.clone();
+        redact_event(&mut kind);
         items.push(json!({
             "source_event_id": entry.source_event_id,
             "kind": kind,
@@ -353,6 +368,54 @@ mod tests {
         widest["message_id"] = json!("m".repeat(MAX_EVENT_KEY_BYTES));
         widest["model"] = json!("o".repeat(MAX_EVENT_KEY_BYTES));
         assert!(ledger_payload(&[usage_entry("n:t7:k-6", widest)]).is_ok());
+
+        // Checked as sent: a credential that redaction would shrink into
+        // bounds, or a control character it would remove, is refused.
+        for (field, bad) in [
+            (
+                "message_id",
+                format!("TOKEN={}", "x".repeat(MAX_EVENT_KEY_BYTES)),
+            ),
+            (
+                "model",
+                format!("TOKEN={}", "x".repeat(MAX_EVENT_KEY_BYTES)),
+            ),
+            ("message_id", "{\"token\": \"ab\tcd\"}".to_string()),
+            ("model", "{\"token\": \"ab\tcd\"}".to_string()),
+        ] {
+            let mut raw = usage.clone();
+            raw[field] = json!(bad);
+            assert_eq!(
+                ledger_payload(&[usage_entry("n:t7:k-8", raw)]),
+                Err(Error::Body("model_usage")),
+                "{field}: {bad:?}"
+            );
+        }
+
+        // Two calls whose message ids hold different secrets: two keys,
+        // each the same on a retry, no secret in either.
+        let call = |secret: &str| {
+            let mut entry = usage.clone();
+            entry["message_id"] = json!(format!("msg {secret}"));
+            ledger_payload(&[usage_entry("n:t7:k-9", entry)]).unwrap()["usage"][0]["kind"]["detail"]
+                ["message_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (one, two) = (
+            call("ghp_0123456789abcdefghij012345"),
+            call("ghp_9876543210abcdefghij012345"),
+        );
+        assert_ne!(one, two, "two calls, two keys");
+        assert_eq!(
+            call("ghp_0123456789abcdefghij012345"),
+            one,
+            "a retry, one key"
+        );
+        for key in [&one, &two] {
+            assert!(key.starts_with(REDACTED) && !key.contains("ghp_"), "{key}");
+        }
 
         // A secret in a usage entry's message id or model is redacted in
         // its entry and its usage alike.
