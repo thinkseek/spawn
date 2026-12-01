@@ -104,6 +104,11 @@ pub struct TaskEpisode {
 
     /// Most recent delivered command identifier.
     pub last_command_id: Option<i64>,
+    /// The agent job of the most recent delivery, when it went to a node
+    /// (AR-5C); exactly one of this and `last_command_id` after a
+    /// `task.delivered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_remote_job: Option<String>,
     /// Latest submitted completion report text.
     pub last_report: Option<String>,
     /// Commit SHA carried on the latest completion report.

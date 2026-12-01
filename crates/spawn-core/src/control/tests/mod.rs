@@ -174,6 +174,7 @@ fn base_episode() -> TaskEpisode {
         deliveries: 0,
         reports: 0,
         last_command_id: None,
+        last_remote_job: None,
         last_report: None,
         last_report_commit: None,
         review_note: None,

@@ -830,6 +830,25 @@ fn task_review_and_land_help_contracts_are_locked() {
     }
 }
 
+/// `spawn task remote --help` (AR-5C) prints the usage with the command's
+/// line on stdout, rc 0, and opens no store: no database is needed, and one
+/// that answers nobody is never asked.
+#[test]
+fn task_remote_help_prints_its_line_without_a_database() {
+    let nowhere = [("SPAWN_DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")];
+    for extra in [&[][..], &nowhere[..]] {
+        let output = spawn(&["task", "remote", "--help"], extra);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        assert!(
+            stdout.contains("spawn task remote --id N [--engine claude]"),
+            "{stdout}"
+        );
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+}
+
 fn run_test_git(cwd: Option<&std::path::Path>, args: &[&str]) -> String {
     let mut cmd = spawn_host::test_git_command();
     if let Some(path) = cwd {

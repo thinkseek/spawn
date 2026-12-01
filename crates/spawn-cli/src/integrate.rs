@@ -759,8 +759,8 @@ pub(crate) fn gate_slots(
 }
 
 fn gate_slots_from(flags: &Flags) -> Result<usize, String> {
-    let remote_required = remote::gate_remote(crate::config::env_value)
-        == Ok(Some(remote::Fallback::RemoteRequired));
+    let remote_required =
+        remote::gate_remote(crate::config::env_value) == Ok(Some(remote::Fallback::RemoteRequired));
     gate_slots_with(
         flags.get("gates"),
         crate::config::env_value("SPAWN_INTEGRATE_GATES"),
@@ -1915,13 +1915,13 @@ pub(crate) fn publish_agent_base(
     let base = match revise {
         None => {
             let path = mirror.to_string_lossy().to_string();
-            git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?.trim().to_string()
+            git(&["--git-dir", &path, "rev-parse", "refs/heads/main"])?
+                .trim()
+                .to_string()
         }
-        Some(agent) => {
-            sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("{source} has no spawn/{agent} to revise"))?
-        }
+        Some(agent) => sources::fetch_pushed_into(&mirror, source, agent, &integrator_ref(agent))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{source} has no spawn/{agent} to revise"))?,
     };
     gate::validate_revision("base", &base)?;
     let staging = root.join(".remote-agent");
@@ -1939,6 +1939,108 @@ pub(crate) fn publish_agent_base(
 
 fn git(arguments: &[&str]) -> Result<String, String> {
     sources::git(arguments).map_err(|error| error.to_string())
+}
+
+/// The gateway's stored results of remote agent jobs, where the collection
+/// reads and removes them (AR-5C, [`crate::agent_jobs`]): directories
+/// shared with the gateway, or its admin bridge, as a gate's remote spool
+/// is configured.
+pub(crate) struct AgentResults {
+    spool: remote::Spool,
+    /// Where a result read through the bridge is copied.
+    staging: PathBuf,
+}
+
+/// Why an agent job's stored result was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentResultUnread {
+    /// Its files are not the result (one of them missing): the node's.
+    Unreadable(String),
+    /// The bridge was not reached: read again on a later pass.
+    Unreached(String),
+}
+
+/// One agent job's stored result as a directory here, the copy a bridged
+/// read made removed when dropped.
+pub(crate) struct AgentResultDir {
+    path: PathBuf,
+    copied: bool,
+}
+
+impl AgentResultDir {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AgentResultDir {
+    fn drop(&mut self) {
+        if self.copied {
+            remote::remove_tree(&self.path);
+        }
+    }
+}
+
+impl AgentResults {
+    /// The remote spool `lookup` configures (`SPAWN_NODE_ARTIFACTS` and
+    /// `SPAWN_NODE_RESULTS`, or the admin bridge), its bridged copies made
+    /// under `root`; `None` when no remote spool is configured.
+    pub(crate) fn configured(
+        root: &Path,
+        lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let names = [
+            remote::ARTIFACTS_ENV,
+            remote::RESULTS_ENV,
+            remote::ADMIN_URL_ENV,
+            remote::ADMIN_TOKEN_FILE_ENV,
+        ];
+        if !names
+            .iter()
+            .any(|name| lookup(name).is_some_and(|value| !value.trim().is_empty()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            spool: remote::spool_from(lookup)?,
+            staging: root.join(".remote-agent").join("results"),
+        }))
+    }
+
+    /// `job_id`'s stored result at `lease_epoch` as a directory here, or
+    /// `None` while the gateway holds none.
+    pub(crate) fn read(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+    ) -> Result<Option<AgentResultDir>, AgentResultUnread> {
+        let copied = matches!(self.spool, remote::Spool::Bridge(_));
+        let staging = self.staging.join(format!("{job_id}.{lease_epoch}"));
+        // A copy a crashed pass left is never read as this one.
+        remote::remove_tree(&staging);
+        let read = self.spool.agent_result(job_id, lease_epoch, &staging);
+        if copied && !matches!(read, Ok(Some(_))) {
+            remote::remove_tree(&staging);
+        }
+        match read {
+            Ok(Some(path)) => Ok(Some(AgentResultDir { path, copied })),
+            Ok(None) => Ok(None),
+            Err(remote::Unread::Unreadable(why)) => Err(AgentResultUnread::Unreadable(why)),
+            Err(remote::Unread::Unreached(why)) => Err(AgentResultUnread::Unreached(why)),
+            Err(remote::Unread::Stopped) => Err(AgentResultUnread::Unreached("stopped".into())),
+        }
+    }
+
+    /// A settled result removed from the gateway's spool.
+    pub(crate) fn remove(&self, job_id: &str, lease_epoch: i64) {
+        self.spool.remove_agent_result(job_id, lease_epoch);
+    }
+
+    /// The agent results a shared spool holds, as `(job, epoch)`; none
+    /// through the bridge.
+    pub(crate) fn left(&self) -> Vec<(String, i64)> {
+        self.spool.agent_results_left()
+    }
 }
 
 /// The source's branch (`refs/heads/main`, the one rule every path uses)
@@ -2027,14 +2129,6 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
              the gate does not get it"
         );
     }
-    if let Some(path) = crate::config::env_value(gate::GATE_ENV_FILE)
-        && let Err(error) = gate::write_gate_env(Path::new(&path), std::process::id(), &gate_env)
-    {
-        eprintln!(
-            "integrate: {}: {error}; a deploy does not warm the gate's base cache",
-            gate::GATE_ENV_FILE
-        );
-    }
     let gates = gate_slots_from(&flags)?;
     // What the host must have before a gate starts, read once like the
     // gate's environment (gate::Room).
@@ -2065,6 +2159,8 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
     // Primary remote gate dispatch on spawn-node v1 (remote.rs), first: it
     // decides whether anything of a gate runs on this host at all.
     integrator = integrator.with_nodes_from_env();
+    let gate_env_file = crate::config::env_value(gate::GATE_ENV_FILE);
+    give_deploy_gate_env(&integrator, gate_env_file.as_deref(), std::process::id());
     // The base warm after each landing (warm.rs), unless the owner turned
     // it off; its logs and pid file under the user's cache, beside the base
     // cache it fills. A control plane that judges no gate warms nothing
@@ -2090,6 +2186,34 @@ pub(crate) fn integrate(rest: &[String]) -> Result<i32, String> {
             run_passes(&integrator, &drain_asked, drain_bound)
         }
         RunMode::Drain => unreachable!("handled above"),
+    }
+}
+
+/// The gate's environment for a deploy's base-only gate, written to `path`
+/// (`SPAWN_GATE_ENV_FILE`) under this process's `pid`, only when this
+/// integrator judges gates here: a control plane that judges none
+/// (`node-required`, AR-5C §3.1) gives a deploy no gate to warm, so it
+/// starts none. Whether it was written.
+fn give_deploy_gate_env(integrator: &Integrator, path: Option<&str>, pid: u32) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    if !integrator.judge.remote.judges_here() {
+        println!(
+            "integrate: {} not written: no gate is judged on this host, so a deploy warms none",
+            gate::GATE_ENV_FILE
+        );
+        return false;
+    }
+    match gate::write_gate_env(Path::new(path), pid, &integrator.judge.gate_env) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "integrate: {}: {error}; a deploy does not warm the gate's base cache",
+                gate::GATE_ENV_FILE
+            );
+            false
+        }
     }
 }
 
@@ -2652,6 +2776,31 @@ struct RemoteJudged {
     given: Value,
     env: Value,
     base_check: Option<String>,
+}
+
+/// Task `task`'s candidate judging a node's run gave no verdict on, under
+/// node-required ([`remote::PrimaryOutcome::Unjudged`]): refused, except
+/// that a red main it found is the outcome (recorded as a local gate's,
+/// `source.main_red`), and the red check it passed on the base is kept.
+fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
+    let remote::Unjudged {
+        given,
+        env,
+        why,
+        failure,
+        base_check,
+        ..
+    } = unjudged;
+    println!("integrate: task {task}: not judged (remote_required): {why}");
+    RemoteJudged {
+        judged: Err(match failure {
+            Some(red @ GateFailure::MainRed { .. }) => red,
+            _ => remote::remote_required(&why),
+        }),
+        given,
+        env,
+        base_check,
+    }
 }
 
 /// What an adopted judging judges, as its `judging.json` says: the
@@ -3444,14 +3593,17 @@ impl Integrator {
     /// again for its source's main at the first passes ([`Self::poll_warm`]).
     /// Never on a control plane that judges no gate here
     /// ([`remote::Route::judges_here`], AR-5C §3.1 item 3): a warm is a
-    /// gate's build, so its routing is set first ([`Self::with_nodes_from_env`]).
+    /// gate's build, so its routing is set first ([`Self::with_nodes_from_env`]);
+    /// there a predecessor's warm is still stopped, and nothing warms again.
     fn with_warm(self, dir: PathBuf) -> Self {
+        let mut warms = warm::Warms::new(self.judge.gate.clone(), self.judge.gate_env.clone(), dir);
+        // A predecessor's warm is stopped whatever this integrator does:
+        // one that judges nothing here never warms it again either.
+        warms.take_over();
         if !self.judge.remote.judges_here() {
             println!("integrate: no gate is judged on this host: no base warm after a landing");
             return self;
         }
-        let mut warms = warm::Warms::new(self.judge.gate.clone(), self.judge.gate_env.clone(), dir);
-        warms.take_over();
         *self.warms.borrow_mut() = Some(warms);
         self
     }
@@ -3742,8 +3894,8 @@ impl Integrator {
         }
         self.poll_warm(store, steps.is_ok());
         Self::sweep_nodes(store);
-        // The remote agents' returns (AR-5C §3.5), every pass while the
-        // gateway's results are shared with this host.
+        // The remote agents' returns (AR-5C §3.5), every pass while a
+        // remote spool is configured (shared directories or the bridge).
         crate::agent_jobs::collect_from_env(store, &self.judge.root);
         steps
     }
@@ -3863,8 +4015,7 @@ impl Integrator {
                 let source = mission.source.clone()?;
                 Some((
                     source,
-                    needs_test_database(&pinned(Path::new(&mission.gate)))
-                        && gate::on_shared_server(&self.judge.gate_env),
+                    self.shares_server_here(&pinned(Path::new(&mission.gate))),
                 ))
             }),
             self.gates,
@@ -4080,6 +4231,25 @@ impl Integrator {
         Ok(())
     }
 
+    /// Whether a gate of `gate` (a mission's gate directory) shares this
+    /// host's test server: it needs a test database, the gates here run on
+    /// the shared server, and this host judges gates at all (a control
+    /// plane that judges none, AR-5C §3.1, gives its gates to nodes, whose
+    /// servers are their own).
+    fn shares_server_here(&self, gate: &Path) -> bool {
+        self.judge.remote.judges_here()
+            && needs_test_database(gate)
+            && gate::on_shared_server(&self.judge.gate_env)
+    }
+
+    /// This host's cores as the gates' budget: none on a control plane
+    /// that judges no gate here (its gates spend a node's cores).
+    fn cpu_here(&self) -> Option<&gate::Cpu> {
+        self.cpu
+            .as_ref()
+            .filter(|_| self.judge.remote.judges_here())
+    }
+
     /// Whether an owner judging fits the caps now: its jobs
     /// ([`gate::Cpu::jobs_for`], None when the cores are not shared), or
     /// what it waits for, `running` being the judgings on the shared test
@@ -4093,19 +4263,17 @@ impl Integrator {
         if waits_for_gate(shares_server, running, self.gates) {
             return Err(format!("a gate ({running} of {} running)", self.gates));
         }
-        let jobs = self
-            .cpu
-            .as_ref()
-            .map(|cpu| cpu.jobs_for(shares_server, at_once));
-        if let (Some(cpu), Some(jobs)) = (&self.cpu, jobs) {
-            let busy: usize = self.running.borrow().iter().map(|gate| gate.jobs).sum();
-            if !cpu.fits(busy, jobs) {
-                return Err(format!(
-                    "CPU room: its gate's {jobs} jobs and the running gates' {busy}"
-                ));
-            }
+        let Some(cpu) = self.cpu_here() else {
+            return Ok(None);
+        };
+        let jobs = cpu.jobs_for(shares_server, at_once);
+        let busy: usize = self.running.borrow().iter().map(|gate| gate.jobs).sum();
+        if !cpu.fits(busy, jobs) {
+            return Err(format!(
+                "CPU room: its gate's {jobs} jobs and the running gates' {busy}"
+            ));
         }
-        Ok(jobs)
+        Ok(Some(jobs))
     }
 
     /// Start the owner judging of `request` (a gated owner's request step 0
@@ -4145,8 +4313,7 @@ impl Integrator {
         gated.gate = pinned(Path::new(&mission.gate))
             .to_string_lossy()
             .into_owned();
-        let shares_server = needs_test_database(Path::new(&gated.gate))
-            && gate::on_shared_server(&self.judge.gate_env);
+        let shares_server = self.shares_server_here(Path::new(&gated.gate));
         let running = self
             .running
             .borrow()
@@ -4407,8 +4574,7 @@ impl Integrator {
             // one is the shared server: with SPAWN_GATE_PG_IMAGE or
             // SPAWN_GATE_PG_BIN every gate runs a server of its own, and
             // `--gates` (a bound on the shared server) does not hold it.
-            let shares_server = needs_test_database(Path::new(&candidate.gated.gate))
-                && gate::on_shared_server(&self.judge.gate_env);
+            let shares_server = self.shares_server_here(Path::new(&candidate.gated.gate));
             let running = self
                 .running
                 .borrow()
@@ -4429,11 +4595,10 @@ impl Integrator {
                 }
                 continue;
             }
-            let jobs = self.cpu.as_ref().map(|cpu| {
-                let shared = shares_server;
-                cpu.jobs_for(shared, at_once)
-            });
-            if let (Some(cpu), Some(jobs)) = (&self.cpu, jobs) {
+            let jobs = self
+                .cpu_here()
+                .map(|cpu| cpu.jobs_for(shares_server, at_once));
+            if let (Some(cpu), Some(jobs)) = (self.cpu_here(), jobs) {
                 let busy: usize = self.running.borrow().iter().map(|gate| gate.jobs).sum();
                 if !cpu.fits(busy, jobs) {
                     if self
@@ -6218,6 +6383,11 @@ impl Judge {
                 reason: gate::STOPPED.to_string(),
                 log: String::new(),
             })),
+            // No verdict, but a red main the node found on the job's own
+            // inputs is the source's, recorded as a local gate's is
+            // (`source.main_red`); and a red check it passed on the base
+            // says main is green again, whatever the candidate ended with.
+            remote::PrimaryOutcome::Unjudged(unjudged) => Some(node_unjudged(task.id, *unjudged)),
         }
     }
 
@@ -6300,6 +6470,24 @@ impl Judge {
                 reason: gate::STOPPED.to_string(),
                 log: String::new(),
             }),
+            // The head's base is red, or fails the check with the head (on
+            // the job's own inputs): the merge's rejection stands, as a
+            // local re-judging leaves it (the unjudged head of `verdicts`).
+            remote::PrimaryOutcome::Unjudged(unjudged) => {
+                let remote::Unjudged { why, failure, .. } = *unjudged;
+                failure.map_or_else(
+                    || {
+                        println!(
+                            "integrate: task {}: the head {} alone not judged \
+                             (remote_required): {why}",
+                            task.id,
+                            head.head.get(..12).unwrap_or(head.head),
+                        );
+                        Err(remote::remote_required(&why))
+                    },
+                    Err,
+                )
+            }
             remote::PrimaryOutcome::Refused { why } | remote::PrimaryOutcome::Local { why } => {
                 println!(
                     "integrate: task {}: the head {} alone not judged (remote_required): {why}",

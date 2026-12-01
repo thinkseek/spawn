@@ -178,7 +178,7 @@ fn compat_parser_preserves_legacy_strings_and_future_kinds() {
         panic!("unexpected variant: {rec:?}");
     };
     assert_eq!(d.id, 77);
-    assert_eq!(d.command_id, 9);
+    assert_eq!(d.command_id, Some(9));
 
     let future = ControlRecord::from_value_compat(&json!({"type": "restore.drilled", "ok": true}))
         .expect("unknown future allowed only in compat mode");

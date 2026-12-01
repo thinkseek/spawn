@@ -173,12 +173,15 @@ pub(super) const PG_MAJOR: &str = "16";
 pub(super) const REGISTRY_MANIFEST: &str = "registry-manifest.json";
 
 /// [`QUEUE_WAIT_ENV`]'s text as a wait: whole seconds from 1; anything
-/// else is the default.
+/// else is the default (the tests' reading: the settings read it with the
+/// route's own default, [`queue_wait_or`]).
+#[cfg(test)]
 pub(super) fn queue_wait(text: Option<&str>) -> Duration {
     queue_wait_or(text, DEFAULT_QUEUE_WAIT)
 }
 
-/// [`queue_wait`] with `default` for a text that names no wait.
+/// [`QUEUE_WAIT_ENV`]'s text as a wait: whole seconds from 1; anything
+/// else is `default`.
 fn queue_wait_or(text: Option<&str>, default: Duration) -> Duration {
     text.and_then(|text| text.trim().parse::<u64>().ok())
         .filter(|secs| *secs >= 1)
@@ -339,6 +342,66 @@ impl Spool {
                 }
             }
         }
+    }
+}
+
+impl Spool {
+    /// Where an agent job's stored result is read (AR-5C collection), or
+    /// `None` while the gateway holds none: shared, the gateway's own
+    /// directory; bridged, a copy made in `staging`
+    /// ([`AdminBridge::agent_result`]).
+    pub(super) fn agent_result(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        staging: &Path,
+    ) -> Result<Option<PathBuf>, Unread> {
+        match self {
+            Self::Shared { results, .. } => {
+                let dir = results.join(format!("{job_id}.{lease_epoch}"));
+                Ok(dir.is_dir().then_some(dir))
+            }
+            Self::Bridge(bridge) => Ok(bridge
+                .agent_result(job_id, lease_epoch, staging)?
+                .then(|| staging.to_path_buf())),
+        }
+    }
+
+    /// An agent job's settled result removed from the gateway's spool:
+    /// shared, its directory here; bridged, the gateway's
+    /// ([`Self::reclaim`]). Gone already is fine; a failure is said.
+    pub(super) fn remove_agent_result(&self, job_id: &str, lease_epoch: i64) {
+        match self {
+            Self::Shared { results, .. } => {
+                let dir = results.join(format!("{job_id}.{lease_epoch}"));
+                if let Err(error) = std::fs::remove_dir_all(&dir)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("integrate: remove {}: {error}", dir.display());
+                }
+            }
+            Self::Bridge(_) => self.reclaim(job_id, lease_epoch, &|| false),
+        }
+    }
+
+    /// The agent results left in a shared spool (`<job>.<epoch>` of an
+    /// `agent-…` job); none through the bridge, which lists nothing.
+    pub(super) fn agent_results_left(&self) -> Vec<(String, i64)> {
+        let Self::Shared { results, .. } = self else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(results) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let (job, epoch) = name.rsplit_once('.')?;
+                let epoch = epoch.parse::<i64>().ok()?;
+                job.starts_with("agent-").then(|| (job.to_string(), epoch))
+            })
+            .collect()
     }
 }
 
@@ -969,14 +1032,10 @@ impl AdminBridge {
         }
     }
 
-    /// An answer's body: framed by exactly one `Content-Length` of digits,
-    /// never by a `Transfer-Encoding`; none for a `HEAD`.
-    fn finish(
-        reader: &mut AdminReader<'_>,
-        status: u16,
-        headers: Vec<(String, String)>,
-        head_only: bool,
-    ) -> std::io::Result<AdminAnswer> {
+    /// The length an answer's `headers` frame its body with: exactly one
+    /// `Content-Length` of digits (none at all is `None`), never a
+    /// `Transfer-Encoding`.
+    fn body_length(headers: &[(String, String)]) -> std::io::Result<Option<u64>> {
         let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
         let named = |name: &str| {
             headers
@@ -993,7 +1052,7 @@ impl AdminBridge {
             return Err(bad("an answer with a repeated Content-Length"));
         }
         // A length is digits, whether a body follows or not (a `HEAD`).
-        let length = lengths
+        lengths
             .first()
             .map(|value| {
                 Some(*value)
@@ -1001,7 +1060,19 @@ impl AdminBridge {
                     .and_then(|value| value.parse::<u64>().ok())
                     .ok_or_else(|| bad("an answer with a malformed Content-Length"))
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    /// An answer's body: framed by exactly one `Content-Length` of digits,
+    /// never by a `Transfer-Encoding`; none for a `HEAD`.
+    fn finish(
+        reader: &mut AdminReader<'_>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        head_only: bool,
+    ) -> std::io::Result<AdminAnswer> {
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+        let length = Self::body_length(&headers)?;
         let mut answer = AdminAnswer {
             status,
             headers: Vec::new(),
@@ -1192,6 +1263,119 @@ impl AdminBridge {
                 );
             }
             pause = (pause * 2).min(ADMIN_RETRY_MOST);
+        }
+    }
+
+    /// `GET target`, its `200` body streamed into `into` (never held in
+    /// memory): its length, or `None`, nothing written, when the body is
+    /// longer than `limit`. Any other status is the answer's fault.
+    fn download(
+        &self,
+        target: &str,
+        into: &mut std::fs::File,
+        limit: u64,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<u64>, BridgeFault> {
+        use std::io::Write as _;
+        let what = format!("the admin bridge GET {target}");
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(BridgeFault::Transient(format!(
+                "{what}: its deadline passed"
+            )));
+        }
+        let stream = self
+            .connect(deadline, stopped)
+            .map_err(|error| io_fault(&what, &error))?;
+        let mut writer = Deadlined::new(&stream, deadline, stopped);
+        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline, stopped));
+        let head = format!(
+            "GET {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Connection: close\r\n\r\n",
+            self.addr, self.token
+        );
+        writer
+            .write_all(head.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| io_fault(&what, &error))?;
+        let (status, headers) = loop {
+            let (status, headers) = Self::head(&mut reader).map_err(|e| io_fault(&what, &e))?;
+            if status != 100 {
+                break (status, headers);
+            }
+            Self::interim_framing(&headers).map_err(|error| io_fault(&what, &error))?;
+        };
+        if status != 200 {
+            let answer = Self::finish(&mut reader, status, headers, false)
+                .map_err(|error| io_fault(&what, &error))?;
+            return Err(answer.fault(&what));
+        }
+        let length = Self::body_length(&headers)
+            .map_err(|error| io_fault(&what, &error))?
+            .ok_or_else(|| BridgeFault::Permanent(format!("{what}: no Content-Length")))?;
+        if length > limit {
+            return Ok(None);
+        }
+        let copied = std::io::copy(&mut std::io::Read::take(&mut reader, length), into)
+            .map_err(|error| io_fault(&what, &error))?;
+        if copied != length {
+            let ended = std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the answer's body ended early",
+            );
+            return Err(io_fault(&what, &ended));
+        }
+        Ok(Some(length))
+    }
+
+    /// An agent job's stored result copied into `staging` (AR-5C
+    /// collection): its `meta.json` and `log`, and the bundle its metadata
+    /// names streamed to a file there, at most [`Limit::ResultBundle`] (a
+    /// longer one is left out, so the bundle's check refuses the result).
+    /// `Ok(false)` when the gateway holds no metadata for it (`404`).
+    pub(super) fn agent_result(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        staging: &Path,
+    ) -> Result<bool, Unread> {
+        let deadline = Instant::now() + ADMIN_IO;
+        let stopped: Stopped<'_> = &|| false;
+        let unreached = |fault: BridgeFault| match fault {
+            BridgeFault::Absent(why) => Unread::Unreadable(why),
+            BridgeFault::Transient(why) | BridgeFault::Permanent(why) => Unread::Unreached(why),
+        };
+        let line = match self.result_file(job_id, lease_epoch, "meta.json", deadline, stopped) {
+            Ok(line) => line,
+            Err(BridgeFault::Absent(_)) => return Ok(false),
+            Err(fault) => return Err(unreached(fault)),
+        };
+        let log = self
+            .result_file(job_id, lease_epoch, "log", deadline, stopped)
+            .map_err(unreached)?;
+        let local =
+            |error: std::io::Error| Unread::Unreached(format!("{}: {error}", staging.display()));
+        std::fs::create_dir_all(staging).map_err(local)?;
+        std::fs::write(staging.join("meta.json"), &line).map_err(local)?;
+        std::fs::write(staging.join("log"), &log).map_err(local)?;
+        let named = ResultMeta::parse(line.strip_suffix(b"\n").unwrap_or(&line))
+            .map_or(0, |meta| meta.bundle_bytes());
+        if named == 0 {
+            return Ok(true);
+        }
+        let path = staging.join("bundle");
+        let mut file = std::fs::File::create_new(&path).map_err(local)?;
+        let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/bundle");
+        let limit = spawn_core::node_proto::Limit::ResultBundle.bytes() as u64;
+        match self.download(&target, &mut file, limit, deadline, stopped) {
+            Ok(Some(_)) => Ok(true),
+            // Over the limit, or none: no bundle, which its check refuses.
+            Ok(None) | Err(BridgeFault::Absent(_)) => {
+                drop(file);
+                std::fs::remove_file(&path).map_err(local)?;
+                Ok(true)
+            }
+            Err(fault) => Err(unreached(fault)),
         }
     }
 
@@ -3095,6 +3279,25 @@ pub(super) enum PrimaryOutcome {
     /// plane judges no gate itself ([`Fallback::RemoteRequired`]): nothing
     /// is judged here; the judging ends without a verdict.
     Refused { why: String },
+    /// As [`Self::Refused`], but the node's run on the job's own inputs
+    /// found something of the base first, believed as a local gate's
+    /// would be: main is red, or the red check passed on the base.
+    Unjudged(Box<Unjudged>),
+}
+
+/// A node's run on the job's own inputs (`given`) that gave no verdict
+/// (`why`) under [`Fallback::RemoteRequired`], with what it found of the
+/// base: `failure` main red on a check, or a check failing on the
+/// candidate and on the base (never the node's); `base_check` the red
+/// check it passed on the base before the candidate. At least one is set.
+#[derive(Debug)]
+pub(super) struct Unjudged {
+    pub(super) job_id: String,
+    pub(super) given: Value,
+    pub(super) env: Value,
+    pub(super) why: String,
+    pub(super) failure: Option<GateFailure>,
+    pub(super) base_check: Option<String>,
 }
 
 /// A node's verdict the primary path believed: `given` is what the node
@@ -3194,6 +3397,25 @@ fn node_env(stored: &Stored, node: &str) -> Value {
             .and_then(|(stdout, _)| super::inputs::toolchain_of(&String::from_utf8_lossy(stdout)))
     });
     json!({"host": said("host"), "toolchain": toolchain, "runner": format!("node:{node}")})
+}
+
+/// Whether the node's run of a job stated the job's own inputs, all five
+/// of them ([`super::inputs::unequal`]): what it found is of these commits.
+fn inputs_verified(meta: &ResultMeta, given: &Value) -> bool {
+    meta.inputs
+        .as_ref()
+        .and_then(|inputs| serde_json::to_value(inputs).ok())
+        .is_some_and(|theirs| super::inputs::unequal(&theirs, given).is_empty())
+}
+
+/// Whether a gate's `failure` is a fact about the base, not the node: main
+/// is red on a check, or a check fails on the candidate and on the base.
+fn of_the_base(failure: &GateFailure) -> bool {
+    match failure {
+        GateFailure::MainRed { .. } => true,
+        GateFailure::HostFault { on, .. } => on == "candidate and base",
+        _ => false,
+    }
 }
 
 /// What one completed run leaves the primary path ([`Primary::completed`]).
@@ -3317,43 +3539,54 @@ impl Primary {
         Ok(requires)
     }
 
+    /// The delta and the baseline bundles of `request`. A candidate that is
+    /// its base (an owner's judging of a commit already on main) ships no
+    /// delta: the baseline alone brings the node the candidate.
     fn publish_bundles(
         &self,
         request: &PrimaryRequest<'_>,
         stopped: Stopped<'_>,
-    ) -> Result<(Published, Published), String> {
+    ) -> Result<(Option<Published>, Published), String> {
+        let delta = request.base != request.candidate;
         if let Some((cas, ledger)) = &request.d6_border {
-            Ok((
-                self.artifacts.delta_bundle_from_d6(
-                    cas,
-                    ledger.as_ref(),
-                    request.base,
-                    request.candidate,
-                    stopped,
-                )?,
-                self.artifacts.baseline_bundle_from_d6(
-                    cas,
-                    ledger.as_ref(),
-                    request.base,
-                    stopped,
-                )?,
-            ))
+            let delta = delta
+                .then(|| {
+                    self.artifacts.delta_bundle_from_d6(
+                        cas,
+                        ledger.as_ref(),
+                        request.base,
+                        request.candidate,
+                        stopped,
+                    )
+                })
+                .transpose()?;
+            let baseline = self.artifacts.baseline_bundle_from_d6(
+                cas,
+                ledger.as_ref(),
+                request.base,
+                stopped,
+            )?;
+            Ok((delta, baseline))
         } else {
-            Ok((
-                self.artifacts.delta_bundle(
-                    request.repo,
-                    request.base,
-                    request.candidate,
-                    stopped,
-                )?,
-                self.artifacts
-                    .baseline_bundle(request.repo, request.base, stopped)?,
-            ))
+            let delta = delta
+                .then(|| {
+                    self.artifacts.delta_bundle(
+                        request.repo,
+                        request.base,
+                        request.candidate,
+                        stopped,
+                    )
+                })
+                .transpose()?;
+            let baseline = self
+                .artifacts
+                .baseline_bundle(request.repo, request.base, stopped)?;
+            Ok((delta, baseline))
         }
     }
 
-    /// The job for `request`, its artifacts written: the delta and the
-    /// baseline bundles, the controller pack of a snapshot of the gate
+    /// The job for `request`, its artifacts written: the delta (none when
+    /// the candidate is the base) and the baseline bundles, the controller pack of a snapshot of the gate
     /// directory (so `scenarios_sha256` is the set the node receives), the
     /// registry's pack and manifest; its inputs the five a verdict binds.
     /// Through the bridge, `stopped` ends an upload at once.
@@ -3440,11 +3673,14 @@ impl Primary {
             repo,
             inputs,
             env: grant_env(request.gate_env),
-            artifacts: vec![
-                delta.url(ArtifactRole::DeltaBundle),
-                baseline.url(ArtifactRole::BaselineBundle),
-                pack.url(ArtifactRole::ControllerPack),
-            ],
+            artifacts: delta
+                .map(|delta| delta.url(ArtifactRole::DeltaBundle))
+                .into_iter()
+                .chain([
+                    baseline.url(ArtifactRole::BaselineBundle),
+                    pack.url(ArtifactRole::ControllerPack),
+                ])
+                .collect(),
             requires,
         })
     }
@@ -3512,7 +3748,9 @@ impl Primary {
     /// (only when the take-back wins: a node granted it meanwhile keeps
     /// it, and its result is waited for); a lease fenced back to the queue
     /// gets a whole wait again; a completed run is judged ([`Self::completed`];
-    /// `test_database` as [`PrimaryRequest::test_database`]).
+    /// `test_database` as [`PrimaryRequest::test_database`]). A node's run
+    /// gets the whole of [`PrimarySettings::limit`] from its lease: the time
+    /// the job waited in the queue is never taken from it.
     /// The nodes' sweep is the integrator pass's own, never run here.
     #[allow(clippy::too_many_lines)]
     pub(super) fn follow(
@@ -3524,15 +3762,19 @@ impl Primary {
         test_database: bool,
         stopped: &dyn Fn() -> bool,
     ) -> PrimaryOutcome {
-        let started = Instant::now();
+        let (queue_wait, limit) = (self.settings.queue_wait, self.settings.limit);
         let mut since = Instant::now();
+        // Until a lease: the queue wait and a whole run after it; from each
+        // lease (a new epoch), a whole run.
+        let mut deadline = since + queue_wait + limit;
+        let mut leased: Option<i64> = None;
         let mut failures = 0u32;
         loop {
             if stopped() {
                 Self::abandon(store, job_id);
                 return PrimaryOutcome::Stopped;
             }
-            if started.elapsed() >= self.settings.limit {
+            if Instant::now() >= deadline {
                 Self::abandon(store, job_id);
                 return PrimaryOutcome::Local {
                     why: format!(
@@ -3541,15 +3783,7 @@ impl Primary {
                     ),
                 };
             }
-            let looked = store
-                .remote_job(job_id)
-                .map_err(|error| error.to_string())
-                .and_then(|row| match row {
-                    Some(row) => look(store, &row, since, self.settings.queue_wait)
-                        .map(|looked| Some((looked, row))),
-                    None => Ok(None),
-                });
-            let (looked, row) = match looked {
+            let (looked, row) = match self.look_up(store, job_id, since) {
                 Ok(Some(looked)) => {
                     failures = 0;
                     looked
@@ -3574,8 +3808,12 @@ impl Primary {
             };
             match looked {
                 Look::Queued => std::thread::sleep(self.settings.every),
-                Look::Leased(_) => {
+                Look::Leased(epoch) => {
                     since = Instant::now();
+                    if leased != Some(epoch) {
+                        leased = Some(epoch);
+                        deadline = since + limit;
+                    }
                     std::thread::sleep(self.settings.every);
                 }
                 Look::Raced => {
@@ -3599,11 +3837,14 @@ impl Primary {
                     &row,
                     given,
                     test_database,
-                    started + self.settings.limit,
+                    deadline,
                     stopped,
                 ) {
                     Settled::Believed(outcome) => return outcome,
-                    Settled::Requeued => since = Instant::now(),
+                    Settled::Requeued => {
+                        since = Instant::now();
+                        deadline = since + queue_wait + limit;
+                    }
                     Settled::Local(why) => return PrimaryOutcome::Local { why },
                     Settled::Stopped => {
                         Self::abandon(store, job_id);
@@ -3617,6 +3858,24 @@ impl Primary {
                 }
             }
         }
+    }
+
+    /// One [`look`] at job `job_id`, queued `since`, with its row; None
+    /// when it is gone from the ledger.
+    fn look_up(
+        &self,
+        store: &PostgresStore,
+        job_id: &str,
+        since: Instant,
+    ) -> Result<Option<(Look, RemoteJob)>, String> {
+        let Some(row) = store
+            .remote_job(job_id)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let looked = look(store, &row, since, self.settings.queue_wait)?;
+        Ok(Some((looked, row)))
     }
 
     /// A job this judging no longer waits for: taken back while still
@@ -3639,7 +3898,7 @@ impl Primary {
     /// own), and `stopped` ends it at once; the gateway's copy of it is
     /// reclaimed only once the ledger confirms the run's epoch closed
     /// ([`Self::reclaim_if_settled`]).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn completed(
         &self,
         store: &PostgresStore,
@@ -3732,6 +3991,26 @@ impl Primary {
         if stopped() {
             return Settled::Stopped;
         }
+        self.without_verdict(whose, row, &stored, given, judged, &node, settled)
+    }
+
+    /// A completed run of `row` that gave no verdict, `settled` on the
+    /// ledger: said, then waited for on another node, or judged here. A
+    /// control plane that judges nothing here still believes what the
+    /// node's run on the job's own inputs found of the base
+    /// ([`PrimaryOutcome::Unjudged`]).
+    #[allow(clippy::too_many_arguments)]
+    fn without_verdict(
+        &self,
+        whose: &str,
+        row: &RemoteJob,
+        stored: &Stored,
+        given: &Value,
+        judged: Judged,
+        node: &str,
+        settled: Result<Settlement, String>,
+    ) -> Settled {
+        let job_id = &row.job_id;
         match &settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: {whose}'s node gate {job_id} on {node}: {} ({}): strike {}, \
@@ -3753,16 +4032,39 @@ impl Primary {
             ) => {}
             Err(error) => eprintln!("integrate: {whose}'s node gate {job_id}: {error}"),
         }
-        match settled {
-            Ok(Settlement::Fault(FaultOutcome::Applied {
-                next: FaultNext::Queued,
-                ..
-            })) => Settled::Requeued,
-            _ => Settled::Local(format!(
-                "node {node} gave no verdict to believe on {job_id}: {} ({})",
-                judged.evidence, judged.reason
-            )),
+        if let Ok(Settlement::Fault(FaultOutcome::Applied {
+            next: FaultNext::Queued,
+            ..
+        })) = settled
+        {
+            return Settled::Requeued;
         }
+        let why = format!(
+            "node {node} gave no verdict to believe on {job_id}: {} ({})",
+            judged.evidence, judged.reason
+        );
+        if self.settings.fallback != Fallback::RemoteRequired
+            || !inputs_verified(&stored.meta, given)
+        {
+            return Settled::Local(why);
+        }
+        let failure = judged.failure.filter(of_the_base);
+        let base_check = stored
+            .meta
+            .verdict_raw
+            .as_deref()
+            .and_then(gate::seen_base_check);
+        if failure.is_none() && base_check.is_none() {
+            return Settled::Local(why);
+        }
+        Settled::Believed(PrimaryOutcome::Unjudged(Box::new(Unjudged {
+            job_id: job_id.clone(),
+            given: given.clone(),
+            env: node_env(stored, node),
+            why,
+            failure,
+            base_check,
+        })))
     }
 
     /// `row`'s stored result, or what its absence comes to: a result that
@@ -5878,14 +6180,8 @@ pub(super) mod tests {
         // refused rather than judged here.
         let remote_required = primary(Fallback::RemoteRequired);
         let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
-        let followed = remote_required.follow(
-            &ledger.store,
-            "task 7",
-            &job,
-            &job_inputs(),
-            false,
-            &never,
-        );
+        let followed =
+            remote_required.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &never);
         match remote_required.settings.fallback.apply(followed) {
             PrimaryOutcome::Refused { why } => assert!(why.contains("taken back"), "{why}"),
             other => panic!("judged here under RemoteRequired: {other:?}"),
@@ -5963,14 +6259,21 @@ pub(super) mod tests {
             assert_eq!(on.queue_wait, Duration::from_mins(30));
         }
         for refused in ["0", "yes", "true"] {
-            let error = with(&[(GATE_REMOTE_ENV, "node-required"), (BELIEVE_REJECT_ENV, refused)])
-                .expect_err(refused);
+            let error = with(&[
+                (GATE_REMOTE_ENV, "node-required"),
+                (BELIEVE_REJECT_ENV, refused),
+            ])
+            .expect_err(refused);
             assert!(error.contains(BELIEVE_REJECT_ENV), "{error}");
         }
         let explicit = with(&[(GATE_REMOTE_ENV, "node-required"), (QUEUE_WAIT_ENV, "45")])
             .unwrap()
             .expect("on");
-        assert_eq!(explicit.queue_wait, Duration::from_secs(45), "an explicit wait wins");
+        assert_eq!(
+            explicit.queue_wait,
+            Duration::from_secs(45),
+            "an explicit wait wins"
+        );
         let node = with(&[(GATE_REMOTE_ENV, "node")]).unwrap().expect("on");
         assert!(!node.believe_reject, "M3a by default beside node");
         assert_eq!(node.queue_wait, DEFAULT_QUEUE_WAIT);

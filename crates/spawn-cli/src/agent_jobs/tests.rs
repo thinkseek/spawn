@@ -135,21 +135,44 @@ fn change(how: &str, meta: &mut ResultMeta, bundle: &mut Vec<u8>) {
 /// struck, and where the job goes. The first seven are read from the
 /// result's ending alone.
 const FAULTS: [(&str, &str, bool, FaultNext); 10] = [
-    (TMPFS_BUDGET_EXCEEDED, TMPFS_BUDGET_EXCEEDED, false, FaultNext::Queued),
-    (SCRATCH_BUDGET_EXCEEDED, SCRATCH_BUDGET_EXCEEDED, false, FaultNext::Queued),
+    (
+        TMPFS_BUDGET_EXCEEDED,
+        TMPFS_BUDGET_EXCEEDED,
+        false,
+        FaultNext::Queued,
+    ),
+    (
+        SCRATCH_BUDGET_EXCEEDED,
+        SCRATCH_BUDGET_EXCEEDED,
+        true,
+        FaultNext::Queued,
+    ),
     (AGENT_DRAINED, AGENT_DRAINED, false, FaultNext::Queued),
     ("self_fenced", "self_fenced", false, FaultNext::Queued),
     ("timed_out", "timed_out", false, FaultNext::DeadLetter),
-    ("jail_setup_failed", "wrapper_error", true, FaultNext::Queued),
+    (
+        "jail_setup_failed",
+        "wrapper_error",
+        true,
+        FaultNext::Queued,
+    ),
     ("no_return", "no_agent_return", true, FaultNext::Queued),
     ("another_bundle", "bundle_mismatch", true, FaultNext::Queued),
     ("another_base", "base_mismatch", true, FaultNext::Queued),
-    ("headless_bundle", "bundle_mismatch", true, FaultNext::Queued),
+    (
+        "headless_bundle",
+        "bundle_mismatch",
+        true,
+        FaultNext::Queued,
+    ),
 ];
 
 #[test]
 fn a_models_profile_is_the_deployments_model_and_never_sent_by_its_name() {
-    assert_eq!(resolve_model("cheap", &profiles), Ok(Some(CHEAP.to_string())));
+    assert_eq!(
+        resolve_model("cheap", &profiles),
+        Ok(Some(CHEAP.to_string()))
+    );
     assert_eq!(
         resolve_model(" claude-opus-5-5 ", &profiles),
         Ok(Some("claude-opus-5-5".to_string()))
@@ -157,7 +180,10 @@ fn a_models_profile_is_the_deployments_model_and_never_sent_by_its_name() {
     // `default` is the deployment's default, or the engine's own.
     assert_eq!(resolve_model("default", &profiles), Ok(None));
     let deployed = |name: &str| (name == "SPAWN_DEFAULT_MODEL").then(|| "m-1".to_string());
-    assert_eq!(resolve_model("default", &deployed), Ok(Some("m-1".to_string())));
+    assert_eq!(
+        resolve_model("default", &deployed),
+        Ok(Some("m-1".to_string()))
+    );
     // A profile whose model is unset is refused, never sent as "small".
     let unset = resolve_model("small", &profiles).expect_err("small is unset");
     assert!(unset.contains("SPAWN_SMALL_MODEL"), "{unset}");
@@ -196,7 +222,10 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
     let unattended = job(&remote(None, Some(CHEAP)));
     let value = serde_json::to_value(&unattended).expect("json");
     assert_eq!(value["kind"], "agent");
-    assert_eq!(value["cost"], json!({"agent_claude": 1, "tmpfs_mb": 32_768}));
+    assert_eq!(
+        value["cost"],
+        json!({"agent_claude": 1, "tmpfs_mb": 32_768})
+    );
     assert_eq!(value["task_id"], 7);
     assert_eq!(value["mission_id"], 3);
     assert_eq!(value["base_commit"], BASE);
@@ -209,7 +238,8 @@ fn an_unattended_agent_takes_l0_and_an_attended_one_only_its_engine_slot() {
     assert_eq!(inputs["model"], CHEAP);
     assert_eq!(
         value["spec"]["env"],
-        json!({"SPAWN_TASK_ID": "7", "SPAWN_MISSION_ID": "3", "SPAWN_EXECUTION_ID": JOB})
+        json!({"SPAWN_TASK_ID": "7", "SPAWN_MISSION_ID": "3",
+               "SPAWN_EXECUTION_ID": format!("exec_{JOB}")})
     );
     assert_eq!(value["spec"]["timeout_s"], 14_400);
     assert_eq!(value["spec"]["artifact_urls"][0]["role"], "baseline_bundle");
@@ -266,8 +296,28 @@ fn the_arguments_refuse_what_no_node_would_run() {
         &["--id", "7", "--timeout-s", "86401"],
     ];
     for words in refused {
-        assert!(Remote::parse(&flags(words), &profiles).is_err(), "{words:?}");
+        assert!(
+            Remote::parse(&flags(words), &profiles).is_err(),
+            "{words:?}"
+        );
     }
+}
+
+/// A flag `spawn task remote` does not take is refused, never ignored: a
+/// misspelt `--attended-on` would send an attended session unattended.
+#[test]
+fn a_flag_no_remote_delivery_takes_is_refused() {
+    let unknown: [&[&str]; 3] = [
+        &["--id", "7", "--attended", "mac24"],
+        &["--id", "7", "--modle", "cheap"],
+        &["--id", "7", "--brief", "x"],
+    ];
+    for words in unknown {
+        let refused = Remote::parse(&flags(words), &profiles).expect_err("an unknown flag");
+        assert!(refused.contains(&format!("not {}", words[2])), "{refused}");
+    }
+    let root = ["--id", "7", "--root", "/srv/spawn"];
+    assert!(Remote::parse(&flags(&root), &profiles).is_ok());
 }
 
 #[test]
@@ -298,10 +348,19 @@ fn a_bundle_is_believed_only_at_its_size_and_digest() {
     let head = "2".repeat(40);
     let returned = agent_return(BASE, &head, &bytes, "");
     let missing = check_bundle(&dir.0, &returned).expect_err("no bundle file");
-    assert_eq!((missing.evidence.as_str(), missing.strike), ("bundle_mismatch", true));
+    assert_eq!(
+        (missing.evidence.as_str(), missing.strike),
+        ("bundle_mismatch", true)
+    );
     std::fs::write(dir.0.join(BUNDLE), &bytes).expect("write");
-    assert_eq!(check_bundle(&dir.0, &returned), Ok(Some(dir.0.join(BUNDLE))));
-    for other in [b"# v2 git bundle\n!".to_vec(), b"# v2 git bundlE\n".to_vec()] {
+    assert_eq!(
+        check_bundle(&dir.0, &returned),
+        Ok(Some(dir.0.join(BUNDLE)))
+    );
+    for other in [
+        b"# v2 git bundle\n!".to_vec(),
+        b"# v2 git bundlE\n".to_vec(),
+    ] {
         std::fs::write(dir.0.join(BUNDLE), &other).expect("write");
         let refused = check_bundle(&dir.0, &returned).expect_err("another bundle");
         assert_eq!(refused.evidence, "bundle_mismatch");
@@ -485,7 +544,14 @@ impl World {
         commit_in(&path, "work");
         let head = git(&["-C", &path, "rev-parse", "HEAD"]);
         let bundle = clone.join("work.bundle").to_string_lossy().to_string();
-        git(&["-C", &path, "bundle", "create", &bundle, &format!("{base}..work")]);
+        git(&[
+            "-C",
+            &path,
+            "bundle",
+            "create",
+            &bundle,
+            &format!("{base}..work"),
+        ]);
         (base, head, std::fs::read(&bundle).expect("the bundle"))
     }
 
@@ -516,8 +582,66 @@ impl World {
         self.results().join(format!("{job}.{epoch}"))
     }
 
+    /// The spool the deployment's settings configure: the shared
+    /// directories.
+    fn spool(&self) -> AgentResults {
+        let configured = AgentResults::configured(&self.root(), &self.lookup());
+        configured.expect("the settings").expect("a spool")
+    }
+
     fn collect(&self) -> Vec<(String, Collected)> {
-        collect(&self.store, &self.root(), &self.results())
+        collect(&self.store, &self.root(), &self.spool())
+    }
+
+    /// The task's revision count, as its delivery keys name it.
+    fn revisions(&self) -> i32 {
+        let row = self.admin().query_one(
+            "select revisions from mission_tasks where id = $1",
+            &[&self.task],
+        );
+        row.expect("the task").get(0)
+    }
+
+    /// A local delivery of the task submitted as the dispatcher submits
+    /// one (`deliver-<task>-<revisions>`); its command, if any was.
+    fn submit_local(&self) -> Option<spawn_core::id::CommandId> {
+        use spawn_core::command::{CommandAction, Submission};
+        use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
+        let facts = self.facts();
+        let key = format!("deliver-{}-{}", self.task, self.revisions());
+        let submission = Submission {
+            agent_id: AgentId::new(facts.agent_id).expect("an agent"),
+            session_id: SessionId::new(facts.session_id).expect("a session"),
+            idempotency_key: IdempotencyKey::new(key).expect("a key"),
+            action: CommandAction::Start {
+                engine: DEFAULT_ENGINE.to_string(),
+                prompt: "Fix the parser.".to_string(),
+                parent_session_id: None,
+                from: None,
+                model: None,
+                charter: None,
+                model_label: None,
+            },
+        };
+        let principal = Principal::new("spawn-dispatch").expect("a principal");
+        let submitted = self
+            .store
+            .task_delivery_submit(self.task, &principal, &submission);
+        submitted.expect("the ledger")
+    }
+
+    /// The local delivery commands of the task.
+    fn local_deliveries(&self) -> Vec<String> {
+        let pattern = format!("deliver-{}-%", self.task);
+        self.admin()
+            .query(
+                "select state from spawn_commands where idempotency_key like $1 order by id",
+                &[&pattern],
+            )
+            .expect("the commands")
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
     }
 
     /// Delivered, leased, and the session's work done: the job, its epoch,
@@ -665,7 +789,10 @@ fn a_remote_delivery_queues_one_job_with_the_task_delivered() {
     assert_eq!(inputs["workspace"]["base"], main.as_str());
     let repo = crate::integrate::mirror_repo(&world.mirror());
     assert_eq!(inputs["workspace"]["repo"], repo.as_str());
-    assert_eq!(row.spec["env"]["SPAWN_TASK_ID"], world.task.to_string().as_str());
+    assert_eq!(
+        row.spec["env"]["SPAWN_TASK_ID"],
+        world.task.to_string().as_str()
+    );
     // Its baseline is published where the gateway reads it.
     assert_eq!(row.spec["artifact_urls"][0]["role"], "baseline_bundle");
     let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
@@ -722,7 +849,8 @@ fn a_returned_head_is_pushed_recorded_and_reported_then_judged_valid() {
     let [(execution, key, detail)] = checkpoints.as_slice() else {
         panic!("one checkpoint: {checkpoints:?}");
     };
-    assert_eq!(execution.as_deref(), Some(job.as_str()));
+    let exec = format!("exec_{job}");
+    assert_eq!(execution.as_deref(), Some(exec.as_str()));
     let keyed = format!("node-return:{job}:{epoch}");
     assert_eq!(key.as_deref(), Some(keyed.as_str()));
     assert_eq!(detail["reason"], "node_returned");
@@ -739,6 +867,28 @@ fn a_returned_head_is_pushed_recorded_and_reported_then_judged_valid() {
         .node_return_record(&facts.agent_id, &facts.session_id, &job, epoch, artifact)
         .expect("recorded");
     assert!(!again, "a collection run again records the return once");
+    // The log reads it back whole, a typed event of the job's execution.
+    let read = spawn_core::port::EventLog::read_global(
+        &world.store,
+        spawn_core::event::GlobalPosition::default(),
+        100_000,
+    )
+    .expect("every event decodes");
+    let returned: Vec<_> = read
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.event.kind,
+                spawn_core::event::EventKind::ArtifactCommitted { .. }
+            )
+        })
+        .collect();
+    let [returned] = returned.as_slice() else {
+        panic!("one checkpoint read: {returned:?}");
+    };
+    let execution = returned.event.execution_id.as_ref();
+    let execution = execution.map(spawn_core::id::ExecutionId::as_str);
+    assert_eq!(execution, Some(exec.as_str()));
     // The task reported with the head, and the run judged valid.
     assert_eq!(facts.state, "reported");
     let reports = world.records("task.reported");
@@ -747,7 +897,10 @@ fn a_returned_head_is_pushed_recorded_and_reported_then_judged_valid() {
     };
     assert_eq!(report["report"], "Fixed the parser; tests pass.");
     assert_eq!(report["commit"], head.as_str());
-    assert!(!world.result_dir(&job, 1).exists(), "the results are removed");
+    assert!(
+        !world.result_dir(&job, 1).exists(),
+        "the results are removed"
+    );
     assert_eq!(world.completed(), []);
     assert_eq!(world.collect(), []);
     assert!(world.dead_alerts(&job).is_empty());
@@ -793,11 +946,19 @@ fn assert_fault(n: usize, (how, evidence, strike, want): (&str, &str, bool, Faul
         panic!("{how}: {collected:?}");
     };
     assert_eq!(
-        (id.as_str(), failure.evidence.as_str(), failure.strike, *next),
+        (
+            id.as_str(),
+            failure.evidence.as_str(),
+            failure.strike,
+            *next
+        ),
         (job.as_str(), evidence, strike, Some(want)),
         "{how}"
     );
-    assert!(!world.result_dir(&job, 1).exists(), "{how}: results removed");
+    assert!(
+        !world.result_dir(&job, 1).exists(),
+        "{how}: results removed"
+    );
     // Never the task's: still delivered on this job, nothing reported.
     let facts = world.facts();
     assert_eq!(facts.state, "delivered", "{how}");
@@ -813,7 +974,11 @@ fn assert_fault(n: usize, (how, evidence, strike, want): (&str, &str, bool, Faul
         RemoteJobState::Queued
     };
     assert_eq!(job_row.state(), state, "{how}");
-    assert_eq!(world.dead_alerts(&job).len(), usize::from(dead_lettered), "{how}");
+    assert_eq!(
+        world.dead_alerts(&job).len(),
+        usize::from(dead_lettered),
+        "{how}"
+    );
     // Only the job's own L0 spills, to the same node's L1.
     let spilled = evidence == TMPFS_BUDGET_EXCEEDED;
     if !dead_lettered {
@@ -845,14 +1010,21 @@ fn a_return_the_agents_branch_refuses_is_dead_lettered_and_kept() {
     let moved = git(&["-C", &other_path, "rev-parse", "HEAD"]);
     let refspec = format!("HEAD:refs/heads/spawn/{}", world.facts().agent_id);
     git(&["-C", &other_path, "push", "-q", "origin", &refspec]);
-    let (meta, log) = meta(&job, epoch, Some(agent_return(&base, &head, &bundle, "done")));
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
     world.finish(&meta, &log, &bundle);
     let collected = world.collect();
     let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
         panic!("{collected:?}");
     };
     assert_eq!(failure.evidence, "non_fast_forward");
-    assert_eq!((failure.strike, *next), (false, Some(FaultNext::DeadLetter)));
+    assert_eq!(
+        (failure.strike, *next),
+        (false, Some(FaultNext::DeadLetter))
+    );
     // The branch is not forced; the work stays in the mirror for a person.
     assert_eq!(world.agent_branch().as_deref(), Some(moved.as_str()));
     let scratch = format!("{RETURNS_REF}/{job}");
@@ -877,10 +1049,17 @@ fn a_return_the_agents_branch_refuses_is_dead_lettered_and_kept() {
 fn a_task_sent_back_is_delivered_again_on_its_agents_branch() {
     let world = World::new("revise", "Fix the parser.");
     let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
-    let (meta, log) = meta(&job, epoch, Some(agent_return(&base, &head, &bundle, "done")));
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
     world.finish(&meta, &log, &bundle);
     let collected = world.collect();
-    assert!(matches!(collected.as_slice(), [(_, Collected::Reported { .. })]), "{collected:?}");
+    assert!(
+        matches!(collected.as_slice(), [(_, Collected::Reported { .. })]),
+        "{collected:?}"
+    );
     world
         .store
         .task_review(world.task, false, "the parser still fails on tabs", None)
@@ -892,4 +1071,210 @@ fn a_task_sent_back_is_delivered_again_on_its_agents_branch() {
     assert_eq!(said["base"], head.as_str());
     assert_eq!(world.job(again).base_commit.as_deref(), Some(head.as_str()));
     assert_eq!(world.facts().remote_job.as_deref(), Some(again));
+}
+
+/// A task with a contract is refused before anything is published or
+/// queued: its report is a handoff sealed under the contract, which a
+/// remote agent does not seal. The ledger refuses its delivery too.
+#[test]
+fn a_contracted_task_is_refused_with_nothing_published_or_queued() {
+    let world = World::new("contracted", "Fix the parser.");
+    let mission = world.facts().mission_id;
+    world
+        .admin()
+        .execute(
+            "insert into coord_contracts (task, revision, mission, source, digest, contract,
+                                          event, at_ms)
+             values ($1, 1, $2, $3, 'sha256:' || repeat('0', 64), '{}', 0, 0)",
+            &[&world.task, &mission, &world.source],
+        )
+        .expect("a contract");
+    assert!(world.facts().contracted);
+    let refused = world.dispatch().expect_err("contracted");
+    assert!(refused.contains("has a contract"), "{refused}");
+    let facts = world.facts();
+    assert_eq!((facts.state.as_str(), facts.remote_job), ("assigned", None));
+    assert!(world.queued_agents().is_empty());
+    let published = std::fs::read_dir(world.artifacts()).map_or(0, Iterator::count);
+    assert_eq!(published, 0, "nothing is published for a contracted task");
+    let artifacts = [baseline()];
+    let spec = job_spec(&Job {
+        job_id: JOB,
+        task: world.task,
+        mission,
+        repo: "spawn",
+        base: BASE,
+        prompt: "Fix the parser.",
+        remote: &world.remote(),
+        artifacts: &artifacts,
+    });
+    let refused = world.store.task_delivered_remote(world.task, &spec);
+    let refused = refused.expect_err("the ledger refuses it").to_string();
+    assert!(refused.contains("has a contract"), "{refused}");
+    assert!(world.queued_agents().is_empty());
+}
+
+/// One delivery wins, under the mission's lock: a local delivery's command
+/// in flight refuses a delivery to a node (nothing queued), and a task
+/// delivered to a node takes no local delivery's command. A local command
+/// cancelled no longer holds the task.
+#[test]
+fn a_local_and_a_remote_delivery_never_both_take_a_task() {
+    let local_first = World::new("local_first", "Fix the parser.");
+    assert!(
+        local_first.submit_local().is_some(),
+        "the local delivery sent"
+    );
+    let refused = local_first
+        .dispatch()
+        .expect_err("a local delivery is under way");
+    assert!(refused.contains("under way"), "{refused}");
+    assert!(local_first.queued_agents().is_empty(), "nothing queued");
+    assert_eq!(local_first.facts().remote_job, None);
+    local_first
+        .admin()
+        .execute(
+            "update spawn_commands set state = 'cancelled' where idempotency_key like $1",
+            &[&format!("deliver-{}-%", local_first.task)],
+        )
+        .expect("cancelled");
+    let said = local_first
+        .dispatch()
+        .expect("delivered once the local one is cancelled");
+    assert_eq!(said["delivered"], true);
+
+    let remote_first = World::new("remote_first", "Fix the parser.");
+    remote_first.dispatch().expect("delivered to a node");
+    assert_eq!(remote_first.submit_local(), None, "no local delivery sent");
+    assert!(remote_first.local_deliveries().is_empty(), "no command");
+    assert_eq!(remote_first.queued_agents().len(), 1);
+}
+
+/// A returned head that is no commit (an annotated tag at the work) or is
+/// not work on the job's base (an unrelated history) is the node's fault:
+/// struck, the job queued again, nothing pushed, recorded or reported.
+#[test]
+fn a_head_that_is_no_commit_or_not_on_its_base_is_the_nodes_fault() {
+    for (case, evidence) in [
+        ("not_a_commit", "not_a_commit"),
+        ("unrelated", "unrelated_head"),
+    ] {
+        let world = World::new(case, "Fix the parser.");
+        let (job, epoch, (base, _, _)) = world.delivered_and_worked();
+        let clone = world.dir.0.join("node-work-1");
+        let path = clone.to_string_lossy().to_string();
+        let file = clone.join("odd.bundle").to_string_lossy().to_string();
+        let head = if case == "not_a_commit" {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let tag = ["tag", "-a", "-m", "a tag", "t", "work"];
+            git(&[["-C", path.as_str()].as_slice(), &identity, &tag].concat());
+            git(&[
+                "-C",
+                &path,
+                "bundle",
+                "create",
+                &file,
+                "refs/tags/t",
+                &format!("^{base}"),
+            ]);
+            git(&["-C", &path, "rev-parse", "refs/tags/t"])
+        } else {
+            git(&["-C", &path, "checkout", "-q", "--orphan", "lone"]);
+            std::fs::write(clone.join("lone.txt"), "lone\n").expect("write");
+            commit_in(&path, "lone");
+            git(&["-C", &path, "bundle", "create", &file, "lone"]);
+            git(&["-C", &path, "rev-parse", "lone"])
+        };
+        let bundle = std::fs::read(&file).expect("the bundle");
+        let returned = agent_return(&base, &head, &bundle, "done");
+        let (meta, log) = meta(&job, epoch, Some(returned));
+        world.finish(&meta, &log, &bundle);
+        let collected = world.collect();
+        let [(_, Collected::Faulted { failure, next })] = collected.as_slice() else {
+            panic!("{case}: {collected:?}");
+        };
+        assert_eq!(failure.evidence, evidence, "{case}: {}", failure.reason);
+        assert_eq!(
+            (failure.strike, *next),
+            (true, Some(FaultNext::Queued)),
+            "{case}"
+        );
+        assert_eq!(world.agent_branch(), None, "{case}: nothing pushed");
+        assert_eq!(
+            world.mirror_ref(&format!("{RETURNS_REF}/{job}")),
+            None,
+            "{case}"
+        );
+        assert!(world.checkpoints().is_empty(), "{case}");
+        assert!(world.records("task.reported").is_empty(), "{case}");
+        assert_eq!(world.facts().state, "delivered", "{case}");
+        assert_eq!(world.job(&job).state(), RemoteJobState::Queued, "{case}");
+    }
+}
+
+/// A push the source refuses is no refusal when the agent's branch holds
+/// the returned head already (a pass that pushed it and stopped before its
+/// judgement): the work is reported, never dead-lettered. A judged result
+/// left in the spool is swept on the next pass.
+#[test]
+fn a_head_the_agents_branch_holds_already_is_reported_and_its_result_swept() {
+    let world = World::new("pushed_before", "Fix the parser.");
+    let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+    // The head on the agent's branch, and a commit past it.
+    let clone = world.dir.0.join("node-work-1");
+    let path = clone.to_string_lossy().to_string();
+    std::fs::write(clone.join("more.txt"), "more\n").expect("write");
+    commit_in(&path, "more");
+    let refspec = format!("HEAD:refs/heads/spawn/{}", world.facts().agent_id);
+    git(&["-C", &path, "push", "-q", &world.source, &refspec]);
+    let past = git(&["-C", &path, "rev-parse", "HEAD"]);
+    let (meta, log) = meta(
+        &job,
+        epoch,
+        Some(agent_return(&base, &head, &bundle, "done")),
+    );
+    world.finish(&meta, &log, &bundle);
+    let reported = Collected::Reported {
+        task: world.task,
+        head: head.clone(),
+    };
+    assert_eq!(world.collect(), [(job.clone(), reported)]);
+    assert_eq!(
+        world.agent_branch().as_deref(),
+        Some(past.as_str()),
+        "never forced"
+    );
+    assert_eq!(world.mirror_ref(&format!("{RETURNS_REF}/{job}.tip")), None);
+    assert!(world.dead_alerts(&job).is_empty());
+    assert_eq!(world.checkpoints().len(), 1);
+    // A pass that judged it and stopped before the removal left it.
+    let epoch = u64::try_from(epoch).expect("an epoch");
+    let left = world.result_dir(&job, epoch);
+    std::fs::create_dir_all(&left).expect("left behind");
+    std::fs::write(left.join("log"), b"left\n").expect("write");
+    assert_eq!(world.collect(), []);
+    assert!(!left.exists(), "swept");
+}
+
+/// The task's report is fenced to the job it is delivered as: a report of
+/// another job (one the task no longer waits for) is refused and moves
+/// nothing.
+#[test]
+fn a_report_of_a_job_the_task_is_not_delivered_as_is_refused() {
+    let world = World::new("fenced_report", "Fix the parser.");
+    let said = world.dispatch().expect("delivered");
+    let job = said["remote_job"].as_str().expect("a job");
+    let main = git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"]);
+    let other = "agent-000000000000-zzzzzzzz";
+    let taken = world
+        .store
+        .task_reported_remote(world.task, other, "r", &main);
+    assert!(!taken.expect("the ledger"), "another job's report");
+    assert_eq!(world.facts().state, "delivered");
+    assert!(world.records("task.reported").is_empty());
+    let taken = world
+        .store
+        .task_reported_remote(world.task, job, "r", &main);
+    assert!(taken.expect("the ledger"), "its own job's report");
+    assert_eq!(world.facts().state, "reported");
 }

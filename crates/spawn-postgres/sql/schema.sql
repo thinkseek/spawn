@@ -4986,11 +4986,73 @@ begin
     return true;
 end $$;
 
+-- Whether a delivery of task `p_task` to its session on this host is under
+-- way or done (AR-5C): a command of the dispatcher's delivery of its
+-- current revision (`deliver-<task>-<revision>`, a retry `-retry-<n>` or a
+-- deploy's extra attempt `-moved-<event>`, deliver/binding.rs) that is
+-- pending, held or finished without failing. A remote delivery waits for
+-- none of them: its worker here may have the brief already.
+create or replace function spawn_task_local_delivery_claimed(p_task bigint)
+returns boolean language sql stable as $$
+    select exists (
+        select 1 from spawn_commands c join mission_tasks k on k.id = p_task
+         where c.idempotency_key ~ ('^deliver-' || p_task || '-' || k.revisions
+                                    || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')
+           and c.state not in ('failed', 'cancelled')
+           and c.succeeded is distinct from false)
+$$;
+
+-- A delivery's command, submitted by the dispatcher (AR-5C), owner only:
+-- under the mission's lock every delivery takes, and only while the task
+-- is still `assigned` or `revise`, so a delivery planned before the task
+-- went to a node (spawn_task_delivered_remote) is never sent. The
+-- command's id (spawn_submit's, the same for the same key), or null when
+-- nothing was submitted.
+create or replace function spawn_task_delivery_submit(p_task bigint, p_principal text,
+                                                      p_key text, p_agent text,
+                                                      p_session text, p_action jsonb)
+returns bigint language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+    v_id bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not deliver tasks', session_user using errcode = '42501';
+    end if;
+    if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise')) then
+        return null;
+    end if;
+    select s.out_id into v_id from spawn_submit(p_principal, p_key, p_agent, p_session, p_action) s;
+    return v_id;
+end $$;
+
+-- The agent job task `p_task`'s latest `task.delivered` names (AR-5C), or
+-- null when it was never delivered to a node or its latest delivery was
+-- to its session here.
+create or replace function spawn_task_remote_job(p_task bigint)
+returns text language sql stable as $$
+    select e.kind -> 'detail' -> 'record' ->> 'remote_job'
+      from spawn_events e
+     where e.session_id = 'session_control'
+       and e.event_name = 'control.recorded'
+       and e.kind -> 'detail' -> 'record' ->> 'type' = 'task.delivered'
+       and e.kind -> 'detail' -> 'record' ->> 'id' = p_task::text
+     order by e.id desc
+     limit 1
+$$;
+
 -- A task delivered to a remote agent (AR-5C, `spawn task remote`), owner
 -- only, atomic: the same lock and checks as spawn_task_delivered, then the
 -- task's own `agent` job queued (spawn_remote_job_enqueue's `p_job`) and
 -- `task.delivered` recorded naming it. False, with nothing queued or
--- recorded, when the task is not `assigned` or `revise`.
+-- recorded, when the task is not `assigned` or `revise`, or a delivery to
+-- its session on this host is under way or done
+-- (spawn_task_local_delivery_claimed). A task with a contract is refused
+-- (22023): its report is a handoff sealed under its contract, which a
+-- remote agent does not seal.
 create or replace function spawn_task_delivered_remote(p_task bigint, p_job jsonb)
 returns boolean language plpgsql security definer as $$
 declare
@@ -5003,13 +5065,18 @@ begin
         raise exception '% may not record deliveries', session_user using errcode = '42501';
     end if;
     if not exists (select 1 from mission_tasks where id = p_task and state in ('assigned', 'revise'))
-       or not spawn_task_may_move(p_task, 'delivered') then
+       or not spawn_task_may_move(p_task, 'delivered')
+       or spawn_task_local_delivery_claimed(p_task) then
         return false;
     end if;
     if p_job ->> 'kind' is distinct from 'agent'
        or (p_job ->> 'task_id')::bigint is distinct from p_task then
         raise exception 'a remote delivery queues an agent job for its own task'
             using errcode = '22023';
+    end if;
+    if exists (select 1 from coord_contracts c where c.task = p_task) then
+        raise exception 'task % has a contract: its report is a handoff sealed under it, which a remote agent does not seal',
+            p_task using errcode = '22023';
     end if;
     perform spawn_remote_job_enqueue(p_job);
     perform spawn_control_record(jsonb_build_object(
@@ -5102,6 +5169,29 @@ create or replace function spawn_task_reported(p_task bigint, p_report text)
 returns boolean language plpgsql security definer as $$
 begin
     return spawn_task_reported(p_task, p_report, null);
+end $$;
+
+-- A remote agent's report of task `p_task` (AR-5C collection), owner only:
+-- recorded as spawn_task_reported records it, and only while the task's
+-- latest delivery is job `p_job`, under the mission's lock every delivery
+-- and report takes: a report never lands on a task delivered again since,
+-- or delivered here instead. False, and nothing recorded, otherwise.
+create or replace function spawn_task_reported_remote(p_task bigint, p_job text,
+                                                      p_report text, p_commit text)
+returns boolean language plpgsql security definer as $$
+declare
+    v_lock_mission bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    select mission_id into v_lock_mission from mission_tasks where id = p_task;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not record reports', session_user using errcode = '42501';
+    end if;
+    if spawn_task_remote_job(p_task) is distinct from p_job then
+        return false;
+    end if;
+    return spawn_task_reported(p_task, p_report, p_commit);
 end $$;
 
 -- Append one record to the control stream under an idempotency key (the
@@ -12437,6 +12527,10 @@ begin
         'spawn_resident_retire(text)', 'spawn_resident_approve(text)',
         'spawn_task_steal(bigint, text, text, text)', 'spawn_cancel_notice_untold(text)',
         'spawn_task_delivered(bigint, bigint)', 'spawn_task_delivered_remote(bigint, jsonb)',
+        'spawn_task_local_delivery_claimed(bigint)',
+        'spawn_task_delivery_submit(bigint, text, text, text, text, jsonb)',
+        'spawn_task_remote_job(bigint)',
+        'spawn_task_reported_remote(bigint, text, text, text)',
         'spawn_task_reported(bigint, text)',
         'spawn_task_reported(bigint, text, text, jsonb, text)',
         'spawn_task_contract(text)', 'spawn_decision_record(text)',
