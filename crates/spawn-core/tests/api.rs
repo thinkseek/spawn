@@ -1226,7 +1226,10 @@ fn a_resume_of_a_session_that_wrote_no_transcript_starts_its_engine_afresh() {
     );
     let launch = store.launches().pop().expect("a launch");
     assert!(
-        !launch.arguments.iter().any(|argument| argument == "--resume"),
+        !launch
+            .arguments
+            .iter()
+            .any(|argument| argument == "--resume"),
         "{:?}",
         launch.arguments
     );
