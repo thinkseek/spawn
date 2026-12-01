@@ -64,7 +64,7 @@ struct ParsedItem {
     kind: ItemKind,
     raw_tokens: Vec<String>,
     is_glob_use: bool,
-    has_non_test_cfg_attr: bool,
+    non_test_attrs: Vec<String>,
 }
 
 /// Verify that `(head_source, added_files)` is a pure token-preserving split of `base_source`.
@@ -109,9 +109,15 @@ pub fn verify_pure_move(
         };
     }
 
-    let (head_kept, head_mod_decls) = collect_head_items(&head_items, &mut flags);
-    let base_remaining =
-        match_head_against_base(&base_items, &head_kept, &mut flags, &mut violations);
+    let (head_kept, head_mod_decls, head_use_tokens) =
+        collect_head_items(&base_items, &head_items, &mut flags);
+    let base_remaining = match_head_against_base(
+        &base_items,
+        &head_kept,
+        &head_use_tokens,
+        &mut flags,
+        &mut violations,
+    );
     let added_body_items = flatten_added_items(&added_map, &mut flags);
     let moved_items = match_removed_base_items(
         &base_remaining,
@@ -131,34 +137,47 @@ pub fn verify_pure_move(
 }
 
 fn collect_head_items(
+    base_items: &[ParsedItem],
     head_items: &[ParsedItem],
     flags: &mut Vec<MoveFlag>,
-) -> (Vec<Vec<String>>, BTreeSet<String>) {
+) -> (Vec<Vec<String>>, BTreeSet<String>, BTreeSet<Vec<String>>) {
+    let base_headers: BTreeSet<&Vec<String>> = base_items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::HeaderUse | ItemKind::HeaderModDecl(_)))
+        .map(|item| &item.raw_tokens)
+        .collect();
     let mut head_kept = Vec::new();
     let mut head_mod_decls = BTreeSet::new();
+    let mut head_use_tokens = BTreeSet::new();
     for item in head_items {
+        let is_new_header = !base_headers.contains(&item.raw_tokens);
         match &item.kind {
             ItemKind::HeaderUse => {
-                if item.is_glob_use {
+                head_use_tokens.insert(item.raw_tokens.clone());
+                if is_new_header && item.is_glob_use {
                     flags.push(MoveFlag {
                         location: "head".to_string(),
-                        message: format!("glob re-export `{}` added to source", item.label),
+                        message: format!("glob import added: `{}`", item.label),
                     });
                 }
-                if item.has_non_test_cfg_attr {
-                    flags.push(MoveFlag {
-                        location: "head".to_string(),
-                        message: format!("non-test attribute on header `{}`", item.label),
-                    });
+                if is_new_header {
+                    for attr in &item.non_test_attrs {
+                        flags.push(MoveFlag {
+                            location: "head".to_string(),
+                            message: format!("attribute other than #[cfg(test)] added: {attr}"),
+                        });
+                    }
                 }
             }
             ItemKind::HeaderModDecl(name) => {
                 head_mod_decls.insert(name.clone());
-                if item.has_non_test_cfg_attr {
-                    flags.push(MoveFlag {
-                        location: "head".to_string(),
-                        message: format!("non-test attribute on `mod {name};`"),
-                    });
+                if is_new_header {
+                    for attr in &item.non_test_attrs {
+                        flags.push(MoveFlag {
+                            location: "head".to_string(),
+                            message: format!("attribute other than #[cfg(test)] added: {attr}"),
+                        });
+                    }
                 }
             }
             ItemKind::InlineMod { .. } | ItemKind::MovedBody { .. } => {
@@ -166,12 +185,13 @@ fn collect_head_items(
             }
         }
     }
-    (head_kept, head_mod_decls)
+    (head_kept, head_mod_decls, head_use_tokens)
 }
 
 fn match_head_against_base<'a>(
     base_items: &'a [ParsedItem],
     head_kept: &[Vec<String>],
+    head_use_tokens: &BTreeSet<Vec<String>>,
     flags: &mut Vec<MoveFlag>,
     violations: &mut Vec<MoveViolation>,
 ) -> Vec<&'a ParsedItem> {
@@ -188,10 +208,12 @@ fn match_head_against_base<'a>(
         }
         match &b_item.kind {
             ItemKind::HeaderUse => {
-                flags.push(MoveFlag {
-                    location: "head".to_string(),
-                    message: format!("dropped `use` header `{}`", b_item.label),
-                });
+                if !head_use_tokens.contains(&b_item.raw_tokens) {
+                    flags.push(MoveFlag {
+                        location: "head".to_string(),
+                        message: format!("import removed: {}", b_item.label),
+                    });
+                }
             }
             ItemKind::HeaderModDecl(name) => {
                 violations.push(MoveViolation {
@@ -206,17 +228,15 @@ fn match_head_against_base<'a>(
     }
     for (i, used) in used_head.iter().enumerate() {
         if !used {
+            let preview = head_kept[i]
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             violations.push(MoveViolation {
                 location: "head".to_string(),
-                message: format!(
-                    "head introduces new or modified non-header item `{}`",
-                    head_kept[i]
-                        .iter()
-                        .take(6)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ),
+                message: format!("head added what is not mod/use: `{preview}`"),
             });
         }
     }
@@ -235,7 +255,13 @@ fn flatten_added_items<'a>(
                     if item.is_glob_use {
                         flags.push(MoveFlag {
                             location: (*path).to_string(),
-                            message: format!("glob `use` `{}` in moved file", item.label),
+                            message: format!("glob import added in moved file: `{}`", item.label),
+                        });
+                    }
+                    for attr in &item.non_test_attrs {
+                        flags.push(MoveFlag {
+                            location: (*path).to_string(),
+                            message: format!("attribute other than #[cfg(test)] added: {attr}"),
                         });
                     }
                 }
@@ -299,7 +325,7 @@ fn match_removed_base_items(
             let (path, item) = added_body_items[idx];
             violations.push(MoveViolation {
                 location: path.to_string(),
-                message: format!("added file contains unmatched item `{}`", item.label),
+                message: format!("added item `{}` not moved from source", item.label),
             });
         }
     }
@@ -422,19 +448,19 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
     match item {
         Item::Use(item_use) => {
             let is_glob = item_use_has_glob(&item_use.tree);
-            let non_test = has_non_test_cfg(&item_use.attrs);
+            let non_test_attrs = collect_non_test_attrs(source, &item_use.attrs);
             let label = item_use_summary(source, &item_use);
             ParsedItem {
                 label,
                 kind: ItemKind::HeaderUse,
                 raw_tokens,
                 is_glob_use: is_glob,
-                has_non_test_cfg_attr: non_test,
+                non_test_attrs,
             }
         }
         Item::Mod(item_mod) => {
             let name = item_mod.ident.to_string();
-            let non_test = has_non_test_cfg(&item_mod.attrs);
+            let non_test_attrs = collect_non_test_attrs(source, &item_mod.attrs);
             if let Some((_, content)) = item_mod.content {
                 let mut body_tokens = Vec::new();
                 for sub in content {
@@ -451,7 +477,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                     kind: ItemKind::InlineMod { name, body_tokens },
                     raw_tokens,
                     is_glob_use: false,
-                    has_non_test_cfg_attr: non_test,
+                    non_test_attrs,
                 }
             } else {
                 ParsedItem {
@@ -459,7 +485,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                     kind: ItemKind::HeaderModDecl(name),
                     raw_tokens,
                     is_glob_use: false,
-                    has_non_test_cfg_attr: non_test,
+                    non_test_attrs,
                 }
             }
         }
@@ -474,7 +500,7 @@ fn classify_item(source: &str, item: Item) -> ParsedItem {
                 },
                 raw_tokens,
                 is_glob_use: false,
-                has_non_test_cfg_attr: false,
+                non_test_attrs: Vec::new(),
             }
         }
     }
@@ -518,16 +544,23 @@ fn item_use_has_glob(tree: &syn::UseTree) -> bool {
     }
 }
 
-fn has_non_test_cfg(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("cfg") {
-            return true;
+fn collect_non_test_attrs(source: &str, attrs: &[syn::Attribute]) -> Vec<String> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if attr.path().is_ident("doc") {
+            continue;
         }
-        if let syn::Meta::List(list) = &attr.meta {
-            return list.tokens.to_string().trim() != "test";
+        let is_cfg_test = attr.path().is_ident("cfg")
+            && matches!(&attr.meta, syn::Meta::List(list) if list.tokens.to_string().trim() == "test");
+        if !is_cfg_test {
+            let rendered = crate::slice_span(source, attr.span()).map_or_else(
+                || "#[...]".to_string(),
+                |s| s.split_whitespace().collect::<Vec<_>>().join(" "),
+            );
+            out.push(rendered);
         }
-        true
-    })
+    }
+    out
 }
 
 fn item_use_summary(source: &str, item: &syn::ItemUse) -> String {
@@ -560,33 +593,52 @@ fn normalize_item_tokens(source: &str, item: &Item) -> Vec<String> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    flatten_normalized(&ts, false, &mut out);
+    flatten_normalized(&ts, false, false, &mut out);
+    if let Some(slice) = crate::slice_span(source, item.span()) {
+        out.extend(extract_non_doc_comments(slice));
+    }
     out
 }
 
-fn flatten_normalized(stream: &TokenStream, preceding_is_call_head: bool, out: &mut Vec<String>) {
+fn is_single_expr_closure_block(inner: &[TokenTree]) -> bool {
+    !inner.iter().any(|tt| {
+        matches!(tt, TokenTree::Punct(p) if p.as_char() == ';')
+            || matches!(tt, TokenTree::Ident(id) if id == "let")
+    })
+}
+
+fn flatten_normalized(
+    stream: &TokenStream,
+    preceding_is_call_head: bool,
+    preceding_is_pipe: bool,
+    out: &mut Vec<String>,
+) {
     let trees: Vec<TokenTree> = stream.clone().into_iter().collect();
     let mut prev_call_head = preceding_is_call_head;
-    for (idx, tt) in trees.iter().enumerate() {
+    let mut prev_pipe = preceding_is_pipe;
+    for tt in &trees {
         match tt {
             TokenTree::Group(group) => {
+                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
+                let strip_closure_braces = group.delimiter() == Delimiter::Brace
+                    && prev_pipe
+                    && is_single_expr_closure_block(&inner);
                 let (open, close) = match group.delimiter() {
                     Delimiter::Parenthesis => ("(", ")"),
-                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Brace if !strip_closure_braces => ("{", "}"),
                     Delimiter::Bracket => ("[", "]"),
-                    Delimiter::None => ("", ""),
+                    Delimiter::Brace | Delimiter::None => ("", ""),
                 };
                 if !open.is_empty() {
                     out.push(open.to_string());
                 }
-                let inner: Vec<TokenTree> = group.stream().into_iter().collect();
                 let drop_trailing_comma = match group.delimiter() {
                     Delimiter::Brace | Delimiter::Bracket => true,
                     Delimiter::Parenthesis => prev_call_head || top_level_commas(&inner) >= 2,
                     Delimiter::None => false,
                 };
                 let mut inner_out = Vec::new();
-                flatten_normalized(&group.stream(), false, &mut inner_out);
+                flatten_normalized(&group.stream(), false, false, &mut inner_out);
                 if drop_trailing_comma && inner_out.last().is_some_and(|tok| tok == ",") {
                     inner_out.pop();
                 }
@@ -595,22 +647,24 @@ fn flatten_normalized(stream: &TokenStream, preceding_is_call_head: bool, out: &
                     out.push(close.to_string());
                 }
                 prev_call_head = false;
+                prev_pipe = false;
             }
             TokenTree::Punct(p) => {
                 let ch = p.as_char();
                 out.push(ch.to_string());
                 prev_call_head = ch == '!';
-                let _ = idx;
+                prev_pipe = ch == '|';
             }
             TokenTree::Ident(id) => {
                 out.push(id.to_string());
                 prev_call_head = true;
+                prev_pipe = false;
             }
             TokenTree::Literal(lit) => {
-                // Keep literal text exact; drop Span dependency.
                 let _: Span = lit.span();
                 out.push(lit.to_string());
                 prev_call_head = false;
+                prev_pipe = false;
             }
         }
     }
@@ -621,4 +675,133 @@ fn top_level_commas(trees: &[TokenTree]) -> usize {
         .iter()
         .filter(|tt| matches!(tt, TokenTree::Punct(p) if p.as_char() == ','))
         .count()
+}
+
+fn extract_non_doc_comments(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if let Some(next_idx) = skip_string_or_char(source, bytes, idx) {
+            idx = next_idx;
+            continue;
+        }
+        if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            let end = bytes[idx + 2..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |off| idx + 2 + off);
+            let comment = source[idx..end].trim_end();
+            if !comment.starts_with("///") && !comment.starts_with("//!") {
+                out.push(format!("COMMENT:{comment}"));
+            }
+            idx = end;
+        } else if bytes[idx] == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            let end = find_block_comment_end(bytes, idx + 2);
+            let inner = source[idx..end]
+                .lines()
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !inner.starts_with("/**") && !inner.starts_with("/*!") {
+                out.push(format!("COMMENT:{inner}"));
+            }
+            idx = end;
+        } else {
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn skip_string_or_char(source: &str, bytes: &[u8], idx: usize) -> Option<usize> {
+    if (bytes[idx] == b'r' || (bytes[idx] == b'b' && bytes.get(idx + 1) == Some(&b'r')))
+        && let Some(end) = skip_raw_string(bytes, idx)
+    {
+        return Some(end);
+    }
+    if bytes[idx] == b'"' {
+        return Some(skip_quoted(bytes, idx + 1, b'"'));
+    }
+    if bytes[idx] == b'\'' {
+        // Distinguish char literal from lifetime (`'a` / `'static`).
+        let mut cursor = idx + 1;
+        if cursor < bytes.len() && bytes[cursor] == b'\\' {
+            cursor += 2;
+            while cursor < bytes.len() && bytes[cursor] != b'\'' && bytes[cursor] != b'\n' {
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b'\'') {
+                return Some(cursor + 1);
+            }
+        } else if let Some(ch) = source[cursor..].chars().next()
+            && ch != '\n'
+        {
+            let after_ch = cursor + ch.len_utf8();
+            if bytes.get(after_ch) == Some(&b'\'') {
+                return Some(after_ch + 1);
+            }
+        }
+    }
+    None
+}
+
+fn skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = if bytes[start] == b'b' {
+        start + 1
+    } else {
+        start
+    };
+    if bytes.get(cursor) != Some(&b'r') {
+        return None;
+    }
+    cursor += 1;
+    let mut hashes = 0usize;
+    while bytes.get(cursor) == Some(&b'#') {
+        hashes += 1;
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'"') {
+        return None;
+    }
+    cursor += 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"' {
+            let rest = &bytes[cursor + 1..];
+            if rest.len() >= hashes && rest[..hashes].iter().all(|&b| b == b'#') {
+                return Some(cursor + 1 + hashes);
+            }
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_quoted(bytes: &[u8], mut cursor: usize, quote: u8) -> usize {
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            cursor = (cursor + 2).min(bytes.len());
+        } else if bytes[cursor] == quote {
+            return cursor + 1;
+        } else {
+            cursor += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn find_block_comment_end(bytes: &[u8], mut cursor: usize) -> usize {
+    let mut depth = 1usize;
+    while cursor + 1 < bytes.len() && depth > 0 {
+        if bytes[cursor] == b'/' && bytes[cursor + 1] == b'*' {
+            depth += 1;
+            cursor += 2;
+        } else if bytes[cursor] == b'*' && bytes[cursor + 1] == b'/' {
+            depth -= 1;
+            cursor += 2;
+        } else {
+            cursor += 1;
+        }
+    }
+    if depth > 0 { bytes.len() } else { cursor }
 }

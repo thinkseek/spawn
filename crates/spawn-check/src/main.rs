@@ -239,25 +239,31 @@ fn run_git(repo: &str, git_args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn cmd_move_check(args: &[String]) -> ExitCode {
+struct MoveCheckArgs {
+    repo: String,
+    allowed: Vec<String>,
+    base: String,
+    head: String,
+    source: String,
+}
+
+fn parse_move_check_args(args: &[String]) -> Result<MoveCheckArgs, String> {
     let mut repo = ".".to_string();
-    let mut allowed: Vec<String> = Vec::new();
-    let mut positional: Vec<String> = Vec::new();
+    let mut allowed = Vec::new();
+    let mut positional = Vec::new();
     let mut idx = 0usize;
     while idx < args.len() {
         match args[idx].as_str() {
             "-C" => {
                 let Some(dir) = args.get(idx + 1) else {
-                    eprintln!("move-check: -C requires <repo>");
-                    return ExitCode::from(2);
+                    return Err("move-check: -C requires <repo>".to_string());
                 };
                 repo.clone_from(dir);
                 idx += 2;
             }
             "--allow" => {
                 let Some(path) = args.get(idx + 1) else {
-                    eprintln!("move-check: --allow requires <path>");
-                    return ExitCode::from(2);
+                    return Err("move-check: --allow requires <path>".to_string());
                 };
                 allowed.push(path.clone());
                 idx += 2;
@@ -269,18 +275,37 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
         }
     }
     if positional.len() != 3 {
-        eprintln!(
+        return Err(
             "usage: spawn-check move-check [-C <repo>] [--allow <path>]... <base> <head> <source>"
+                .to_string(),
         );
-        return ExitCode::from(2);
     }
-    let (base, head, source) = (&positional[0], &positional[1], &positional[2]);
+    let mut pos = positional.into_iter();
+    Ok(MoveCheckArgs {
+        repo,
+        allowed,
+        base: pos.next().unwrap_or_default(),
+        head: pos.next().unwrap_or_default(),
+        source: pos.next().unwrap_or_default(),
+    })
+}
 
-    let Ok(changed_out) = run_git(&repo, &["diff", "--name-only", "-z", base, head]) else {
+fn cmd_move_check(args: &[String]) -> ExitCode {
+    let opts = match parse_move_check_args(args) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(2);
+        }
+    };
+    let (repo, allowed) = (opts.repo.as_str(), &opts.allowed);
+    let (base, head, source) = (opts.base.as_str(), opts.head.as_str(), opts.source.as_str());
+
+    let Ok(changed_out) = run_git(repo, &["diff", "--name-only", "-z", base, head]) else {
         return ExitCode::from(2);
     };
     let Ok(added_out) = run_git(
-        &repo,
+        repo,
         &["diff", "--name-only", "--diff-filter=A", "-z", base, head],
     ) else {
         return ExitCode::from(2);
@@ -299,23 +324,25 @@ fn cmd_move_check(args: &[String]) -> ExitCode {
             && !added_set.contains(&changed)
             && !allowed.iter().any(|a| a == changed)
         {
-            eprintln!("move-check: FAIL {changed}: changed file not listed in --allow");
+            println!(
+                "move-check: FAIL {changed}: only {source}, new .rs files, and --allow paths may change"
+            );
             return ExitCode::from(1);
         }
     }
 
     let base_ref = format!("{base}:{source}");
     let head_ref = format!("{head}:{source}");
-    let Ok(base_src) = run_git(&repo, &["show", &base_ref]) else {
+    let Ok(base_src) = run_git(repo, &["show", &base_ref]) else {
         return ExitCode::from(2);
     };
-    let Ok(head_src) = run_git(&repo, &["show", &head_ref]) else {
+    let Ok(head_src) = run_git(repo, &["show", &head_ref]) else {
         return ExitCode::from(2);
     };
     let mut added_contents = Vec::new();
     for path in &added_set {
         let obj = format!("{head}:{path}");
-        let Ok(body) = run_git(&repo, &["show", &obj]) else {
+        let Ok(body) = run_git(repo, &["show", &obj]) else {
             return ExitCode::from(2);
         };
         added_contents.push((*path, body));
