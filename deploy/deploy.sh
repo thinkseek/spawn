@@ -2121,6 +2121,16 @@ bash "$repo/deploy/controller.sh" build spawn "$(git rev-parse --absolute-git-di
 sandbox_rw "$export_dir" "$target"
 sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"
+# A target-less `cargo fetch --locked` downloads every platform's crates (the
+# host release build fetches only the host target's): listenfd pulls uuid and
+# winapi only under cfg(windows), so the gate's offline
+# `cargo tree --target all` (crates/spawn-postgres/tests/env_boundary_guard.rs)
+# fails on a crate another target needs. This runs on the host, not in
+# sandbox_run: that sandbox unshares the network, forces CARGO_NET_OFFLINE=true
+# and binds the real registry read-only, so a fetch inside it could not
+# download; it populates the same CARGO_HOME the sandbox below binds.
+say "fetching every target's crates (cargo fetch --locked)"
+( cd "$export_dir" && cargo fetch --locked -q )
 sandbox_run "$export_dir" cargo build --release -q
 # The UI is built from the same commit and served from the live directory,
 # so edits in the checkout never reach the served UI before a deploy. Vite
