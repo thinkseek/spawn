@@ -334,7 +334,7 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
           <div
             className={cx(
               "flex min-w-0 flex-1 flex-col",
-              fullscreen ? "min-h-0" : "gap-3 lg:flex-row",
+              fullscreen ? "min-h-0" : "gap-3",
             )}
           >
             <FeatureMindMap
@@ -349,10 +349,14 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
               fullscreen={fullscreen}
               onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
               canvasOverlay={
-                fullscreen && selectedNode ? (
+                // The inspector floats over the canvas, in and out of
+                // fullscreen: opening it never resizes the map, and the map
+                // pans the selected card into the part left in view. A sheet
+                // from the bottom on a phone, a panel on the right above.
+                selectedNode ? (
                   <div
                     data-mindmap-overlay-drawer="true"
-                    className="absolute inset-y-0 right-0 z-30 flex w-[400px] max-w-[92vw] flex-col overflow-hidden border-l border-surface-border bg-surface shadow-raised"
+                    className="absolute inset-x-0 bottom-0 z-30 flex h-[58%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-auto sm:w-[400px] sm:max-w-[92vw] sm:rounded-none sm:border-t-0 sm:border-l"
                   >
                     <FeatureInspector
                       mission={mission}
@@ -371,19 +375,6 @@ export function FeatureMapView({ onOpenSession, coverage, onCoverageChange }: Fe
                 ) : null
               }
             />
-            {!fullscreen && selectedNode && (
-              <InspectorDrawer
-                mission={mission}
-                node={selectedNode}
-                tree={tree}
-                fileIndex={fileIndex}
-                relationIndex={relationIndex}
-                truth={truthData}
-                onSelectNode={handleJumpToNode}
-                onOpenSession={onOpenSession}
-                onClose={() => setSelectedNodeId(null)}
-              />
-            )}
           </div>
           {!fullscreen && <UnmappedNotice mission={mission} />}
         </div>

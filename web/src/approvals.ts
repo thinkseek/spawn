@@ -1,7 +1,7 @@
 // The approvals queue (issue #91 P1b): `GET /api/approvals`, the prompts a
 // person must answer read from the live panes (numbered choices,
-// permission buttons, yes/no, confirm), sessions whose judgement asks for a
-// person, and halted missions; and the one click that answers one, `POST
+// permission buttons, yes/no, confirm), sessions whose status waits on their
+// owner (an `attention` item: a person types the reply), and halted missions; and the one click that answers one, `POST
 // /api/approvals/<session_id>/act` (crates/spawn-cli/src/serve/approvals.rs).
 //
 // An answer of a prompt carries the item's `id` as `approval_id`: the server
@@ -11,7 +11,10 @@
 // twice. A halted mission's one option is its resume
 // (`POST /api/missions/<id>/resume` with `{halt, key}`).
 //
-// Pure (type imports only), tested in web/test/approvals.test.ts.
+// Pure (it imports only pure modules), tested in web/test/approvals.test.ts.
+
+import { askWords, normalizeAsk, type Ask } from "./agentStatus.ts";
+import { tr, type Locale } from "./i18n.ts";
 
 export type ApprovalKind = "choice" | "permission" | "yes_no" | "confirm" | "attention" | "mission_halted";
 export type ApprovalAction = "allow" | "allow_always" | "deny" | "keys" | "resume";
@@ -42,6 +45,8 @@ export interface Approval {
   /** A mission's resume: its mission and halt event. */
   resume: { mission: number; halt: number } | null;
   judgement: { state: string | null; needs_human: number | null; reason: string | null } | null;
+  /** An `attention` item's ask: what its agent waits on its owner for. */
+  ask: Ask | null;
   detected_at_ms: number | null;
 }
 
@@ -114,6 +119,7 @@ export function normalizeApprovals(raw: unknown): Approvals {
         : [],
       resume: item.kind === "mission_halted" ? resumeOf(item.resume) : null,
       judgement: judgement(item.judgement),
+      ask: item.kind === "attention" ? normalizeAsk(item.ask) : null,
       detected_at_ms: number(item.detected_at_ms),
     }));
   return {
@@ -139,6 +145,34 @@ export function actBody(item: Approval, choice: ApprovalOption, key: string): Re
     body.keys = choice.keys;
   }
   return body;
+}
+
+/** The body of the act typing `text` to a session as a reply, under
+ * idempotency key `key` (a bare `text` act reads no pane); null for no
+ * session or an empty reply. */
+export function textActBody(session: string | null, text: string, key: string): Record<string, unknown> | null {
+  if (session === null || text.trim() === "") return null;
+  return { action: "text", text, key };
+}
+
+/** The judge's reason codes an older server put in an item's label. */
+const REASON_WORDS: Record<string, { zh: string; en: string }> = {
+  WAITING_FOR_USER_INPUT: { zh: "等待你回复", en: "Waiting for your reply" },
+  WAITING_FOR_USER_PERMISSION: { zh: "等待你批准一个权限确认", en: "Waiting for you to approve a permission prompt" },
+  WAITING_FOR_BACKGROUND_JOB: { zh: "在等自己启动的后台任务", en: "Waiting on its own background job" },
+};
+
+/** What an `attention` item asks, in the reader's words: its ask (the
+ * question it asked, or what it waits on), else its label, with a reason
+ * code (`WAITING_FOR_USER_INPUT`) put in words, never shown raw. */
+export function attentionText(item: Approval, locale: Locale): string {
+  if (item.ask) return askWords(item.ask, locale).reason;
+  const label = item.label.trim();
+  if (/^[A-Z][A-Z0-9_]+$/.test(label)) {
+    const words = REASON_WORDS[label];
+    return words ? words[locale] : tr(locale, "它在等你处理", "It waits for you");
+  }
+  return label;
 }
 
 /** The act's URL for a session. */
@@ -214,7 +248,7 @@ const KIND_TEXT: Record<ApprovalKind, { zh: string; en: string }> = {
   permission: { zh: "权限", en: "permission" },
   yes_no: { zh: "是 / 否", en: "yes / no" },
   confirm: { zh: "确认", en: "confirm" },
-  attention: { zh: "需要人工", en: "needs a person" },
+  attention: { zh: "等你回复", en: "needs your reply" },
   mission_halted: { zh: "任务已阻断", en: "mission halted" },
 };
 

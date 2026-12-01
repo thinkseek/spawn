@@ -57,7 +57,10 @@ import {
   mindMapNodeTitle,
   moveViewport,
   reconcileExpandedIds,
+  focusedRelationEdges,
+  revealViewport,
   shouldAutoFitOnInspectorToggle,
+  visibleCanvasRect,
   shouldAutoFitOnRefresh,
   wheelZoomFactor,
 } from "../../featuresGraph";
@@ -123,6 +126,8 @@ export function FeatureMindMap({
   const [activeRelations, setActiveRelations] = useState<Set<RelationKind>>(
     () => new Set<RelationKind>(RELATION_KINDS),
   );
+  // Cross-cutting arcs: only the focused node's, unless all are asked for.
+  const [showAllRelations, setShowAllRelations] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   // The viewport renders from state; event handlers compute from the ref,
   // which `setViewport` keeps equal to the latest value set.
@@ -257,22 +262,57 @@ export function FeatureMindMap({
     return () => window.cancelAnimationFrame(raf);
   }, [fitRequest, fitToView]);
 
-  // Center on focused node when triggered explicitly (e.g. clicking a link in Inspector).
+  // The part of the canvas the inspector overlay leaves in view.
+  const visibleRect = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const overlay = el.parentElement
+      ?.querySelector("[data-mindmap-overlay-drawer='true']")
+      ?.getBoundingClientRect();
+    return visibleCanvasRect(
+      rect.width,
+      rect.height,
+      overlay
+        ? { x: overlay.left - rect.left, y: overlay.top - rect.top, width: overlay.width, height: overlay.height }
+        : null,
+    );
+  }, []);
+
+  // Center on focused node when triggered explicitly (e.g. clicking a link in
+  // Inspector), in the part of the canvas the inspector leaves in view.
   useEffect(() => {
     if (focusTrigger === 0 || !selectedNodeId) return;
     const pos = layout.nodeMap[selectedNodeId];
-    const el = viewportRef.current;
-    if (!pos || !el) return;
-    const rect = el.getBoundingClientRect();
-    const scale = Math.max(transformRef.current.scale, 0.85);
-    const centerX = pos.x + pos.width / 2;
-    const centerY = pos.y + pos.height / 2;
-    setViewport({
-      scale,
-      x: rect.width / 2 - centerX * scale,
-      y: rect.height / 2 - centerY * scale,
+    const visible = visibleRect();
+    if (!pos || !visible) return;
+    setViewport(revealViewport(transformRef.current, pos, visible, "center"));
+  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
+
+  // A node newly selected (a click on the map) stays in view beside the
+  // inspector that opens for it: pan it in at the same zoom if the inspector
+  // would cover it, once its card is laid out (a jump expands its branch
+  // first). Nothing moves when it is already in view.
+  const revealRef = useRef<string | null>(null);
+  const lastSelectedRef = useRef(selectedNodeId);
+  useEffect(() => {
+    if (selectedNodeId !== lastSelectedRef.current) {
+      lastSelectedRef.current = selectedNodeId;
+      revealRef.current = selectedNodeId;
+    }
+    const id = revealRef.current;
+    if (id === null || !layout.nodeMap[id]) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (revealRef.current !== id) return;
+      revealRef.current = null;
+      const pos = layout.nodeMap[id];
+      const visible = visibleRect();
+      if (!pos || !visible) return;
+      const next = revealViewport(transformRef.current, pos, visible, "if-hidden");
+      if (next !== transformRef.current) setViewport(next);
     });
-  }, [focusTrigger, selectedNodeId, layout.nodeMap, setViewport]);
+    return () => window.cancelAnimationFrame(raf);
+  }, [selectedNodeId, layout.nodeMap, setViewport, visibleRect]);
 
   const activeFocusId = hoveredNodeId ?? selectedNodeId;
 
@@ -628,6 +668,23 @@ export function FeatureMindMap({
           </button>
         )}
 
+        {presentRelationKinds.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setShowAllRelations((on) => !on)}
+            aria-pressed={showAllRelations}
+            data-mindmap-all-links="true"
+            title={
+              showAllRelations
+                ? tr(locale, "只显示所选或悬停能力的依赖", "Show only the selected or hovered capability's links")
+                : tr(locale, "显示全部跨分支依赖", "Show every cross-branch link")
+            }
+            className={cx(toolButton, "shrink-0", showAllRelations && "bg-info-tint text-info hover:text-info", FOCUS_RING)}
+          >
+            {showAllRelations ? tr(locale, "仅看所选依赖", "Selected links") : tr(locale, "显示全部依赖", "All links")}
+          </button>
+        )}
+
         {/* Zoom controls */}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
@@ -737,6 +794,7 @@ export function FeatureMindMap({
             relationIndex={relationIndex}
             locale={locale}
             missionHeading={missionText(mission, locale)}
+            showAllRelations={showAllRelations}
             onSelectNode={onSelectNode}
             onToggleExpand={toggleExpand}
             onHoverNode={setHoveredNodeId}
@@ -821,6 +879,7 @@ const MindMapScene = memo(function MindMapScene({
   relationIndex,
   locale,
   missionHeading,
+  showAllRelations,
   onSelectNode,
   onToggleExpand,
   onHoverNode,
@@ -832,10 +891,12 @@ const MindMapScene = memo(function MindMapScene({
   relationIndex: RelationIndex;
   locale: FeatureLocale;
   missionHeading: string;
+  showAllRelations: boolean;
   onSelectNode: (nodeId: string) => void;
   onToggleExpand: (nodeId: string) => void;
   onHoverNode: (nodeId: string | null) => void;
 }) {
+  const relationEdges = focusedRelationEdges(layout.relationEdges, activeFocusId, showAllRelations);
   return (
     <>
       {/* SVG Layer: Hierarchy curves + Typed relation arcs */}
@@ -874,8 +935,9 @@ const MindMapScene = memo(function MindMapScene({
                 d={edge.path}
                 fill="none"
                 stroke={highlighted ? "var(--accent-ink)" : "var(--line-strong)"}
-                strokeWidth={highlighted ? 2.25 : 1.5}
-                opacity={activeFocusId && !highlighted ? 0.45 : 0.9}
+                strokeWidth={highlighted ? 2 : 1.25}
+                strokeLinecap="round"
+                opacity={activeFocusId && !highlighted ? 0.35 : 0.8}
               />
             );
           })}
@@ -883,7 +945,7 @@ const MindMapScene = memo(function MindMapScene({
 
         {/* Cross-cutting typed relation edges */}
         <g>
-          {layout.relationEdges.map((edge) => (
+          {relationEdges.map((edge) => (
             <RelationArc
               key={edge.id}
               edge={edge}
@@ -1022,7 +1084,10 @@ function MindMapNodeCard({
         height: positioned.height,
       }}
       className={cx(
-        "absolute flex items-stretch rounded-card border bg-surface shadow-card transition-[box-shadow,opacity,border-color]",
+        "absolute flex items-stretch rounded-card border shadow-card transition-[box-shadow,opacity,border-color]",
+        // Tiers read apart: the mission and its branches sit on the inset
+        // tone, capabilities on the card surface with a state strip.
+        node.nodeKind === "feature" ? "bg-surface" : "bg-inset",
         selected
           ? "border-accent-ink ring-2 ring-accent-ink/30 shadow-raised z-20"
           : positioned.isMatch
@@ -1033,12 +1098,21 @@ function MindMapNodeCard({
         dimmed && "opacity-45",
       )}
     >
+      {feature && (
+        <span
+          aria-hidden="true"
+          className={cx(
+            "pointer-events-none absolute inset-y-2 left-0 w-[3px] rounded-r-full",
+            STATE_INFO[feature.state].dot,
+          )}
+        />
+      )}
       {/* Clickable node body */}
       <button
         type="button"
         onClick={onSelect}
         className={cx(
-          "flex min-w-0 flex-1 flex-col justify-between px-2.5 py-2 text-left rounded-l-card",
+          "flex min-w-0 flex-1 flex-col justify-between py-2 pr-2.5 pl-3 text-left rounded-l-card",
           !positioned.hasChildren && "rounded-r-card",
           FOCUS_RING,
         )}

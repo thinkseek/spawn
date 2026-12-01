@@ -65,7 +65,7 @@ function words(value: unknown): string | null {
   return typeof value === "string" && value.trim() !== "" ? value : null;
 }
 
-function normalizeAsk(value: unknown): Ask | null {
+export function normalizeAsk(value: unknown): Ask | null {
   const ask = object(value);
   switch (ask?.what) {
     case "permission":
@@ -159,7 +159,7 @@ function endReason(end: End, locale: Locale): string {
   }
 }
 
-function askWords(ask: Ask, locale: Locale): StatusWords {
+export function askWords(ask: Ask, locale: Locale): StatusWords {
   const label = tr(locale, "等你处理", "Needs you");
   switch (ask.what) {
     case "permission":

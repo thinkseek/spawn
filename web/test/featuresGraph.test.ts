@@ -36,6 +36,9 @@ import {
   TAP_SLOP,
   validateFeatureGraph,
   wheelZoomFactor,
+  focusedRelationEdges,
+  revealViewport,
+  visibleCanvasRect,
 } from "../src/featuresGraph.ts";
 
 function makeMission(features: Array<Record<string, unknown>>, id = 4): FeatureMission {
@@ -1531,11 +1534,15 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   // Fullscreen covers the whole viewport (sidebar and page header included).
   assert.match(mapView, /"fixed inset-0 z-50 flex flex-col bg-page-canvas"/);
   assert.match(mapView, /data-mindmap-shell="true"/);
-  // The fullscreen inspector floats over the canvas instead of shrinking it.
+  // The inspector floats over the canvas, in and out of fullscreen, instead
+  // of shrinking it: a bottom sheet on a phone, a right panel above.
   assert.match(
     mapView,
-    /data-mindmap-overlay-drawer="true"[\s\S]*absolute inset-y-0 right-0 z-30 flex w-\[400px\] max-w-\[92vw\]/,
+    /data-mindmap-overlay-drawer="true"[\s\S]*absolute inset-x-0 bottom-0 z-30 flex h-\[58%\][\s\S]*sm:right-0 sm:h-auto sm:w-\[400px\] sm:max-w-\[92vw\]/,
   );
+  const mindmapShell = mapView.slice(mapView.indexOf('viewMode === "mindmap" ? ('), mapView.indexOf('<div className="min-h-0 flex-1 overflow-y-auto">'));
+  assert.doesNotMatch(mindmapShell, /<InspectorDrawer/, "no inspector beside the canvas that would shrink it");
+  assert.doesNotMatch(mindmapShell, /fullscreen && selectedNode \?/, "the overlay is not fullscreen-only");
   assert.match(mapView, /window\.addEventListener\("keydown"/);
   assert.match(mapView, /mindMapEscapeAction\(/);
 
@@ -1635,4 +1642,45 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.match(inspector, /defaultOpen=\{feature\.files\.length <= 5\}/);
   assert.match(inspector, /truthSummary\.status !== "clean"/);
   assert.match(inspector, /relationLabel\(rel\.kind, locale, true\)/);
+});
+
+test("visibleCanvasRect: a right panel leaves the strip left of it, a bottom sheet the strip above it", () => {
+  assert.deepEqual(visibleCanvasRect(1000, 600, null), { x: 0, y: 0, width: 1000, height: 600 });
+  assert.deepEqual(visibleCanvasRect(1000, 600, { x: 600, y: 0, width: 400, height: 600 }), { x: 0, y: 0, width: 600, height: 600 });
+  assert.deepEqual(visibleCanvasRect(390, 600, { x: 0, y: 240, width: 390, height: 360 }), { x: 0, y: 0, width: 390, height: 240 });
+  assert.deepEqual(visibleCanvasRect(390, 600, { x: 0, y: 0, width: 390, height: 600 }), { x: 0, y: 0, width: 390, height: 600 });
+});
+
+test("revealViewport keeps a node already in view and pans a hidden one into the visible strip at the same scale", () => {
+  const visible = { x: 0, y: 0, width: 600, height: 600 };
+  const vp = { x: 0, y: 0, scale: 1 };
+  const inView = { x: 100, y: 100, width: 200, height: 60 };
+  assert.equal(revealViewport(vp, inView, visible, "if-hidden"), vp);
+  // A child at x 800 sits behind a 400 px inspector on a 1000 px canvas.
+  const behind = { x: 800, y: 300, width: 200, height: 60 };
+  const moved = revealViewport(vp, behind, visible, "if-hidden");
+  assert.equal(moved.scale, 1);
+  const left = moved.x + behind.x * moved.scale;
+  assert.ok(left >= 24 && left + behind.width <= 600 - 24, "the node lands inside the visible strip");
+  assert.equal(left + behind.width / 2, 300, "centred in it");
+  // At a small zoom the same holds; "center" zooms in to the minimum.
+  const small = { x: -50, y: 0, scale: 0.4 };
+  assert.equal(revealViewport(small, behind, visible, "if-hidden"), small, "in view at 40%");
+  const far = { x: 1600, y: 300, width: 200, height: 60 };
+  const panned = revealViewport(small, far, visible, "if-hidden");
+  assert.equal(panned.scale, 0.4);
+  assert.ok(Math.abs(panned.x + (far.x + far.width / 2) * 0.4 - 300) < 1e-9);
+  assert.equal(revealViewport(small, far, visible, "center").scale, 0.85);
+});
+
+test("focusedRelationEdges draws only the focused node's arcs unless all are asked for", () => {
+  const edges = [
+    { id: "a", sourceId: "x", targetId: "y" },
+    { id: "b", sourceId: "y", targetId: "z" },
+    { id: "c", sourceId: "z", targetId: "w" },
+  ];
+  assert.deepEqual(focusedRelationEdges(edges, null, false), []);
+  assert.deepEqual(focusedRelationEdges(edges, "y", false).map((e) => e.id), ["a", "b"]);
+  assert.deepEqual(focusedRelationEdges(edges, "w", false).map((e) => e.id), ["c"]);
+  assert.equal(focusedRelationEdges(edges, null, true), edges);
 });
