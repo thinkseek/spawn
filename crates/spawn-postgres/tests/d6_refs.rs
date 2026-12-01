@@ -263,20 +263,39 @@ fn snapshot_record_still_refuses_conflicting_git_oid_content() {
         .record_snapshot(&first, &oid, &tree, &[], "proj-c", 10)
         .expect("first");
 
-    let mismatches: [(String, Vec<String>, &str); 3] = [
-        (sha256_of_hex("54"), vec![], "proj-c"),
-        (tree.clone(), vec![], "proj-other"),
-        (tree.clone(), vec![first.clone()], "proj-c"),
+    let mismatches: [(String, Vec<String>); 2] = [
+        (sha256_of_hex("54"), vec![]),
+        (tree.clone(), vec![first.clone()]),
     ];
-    for (t, parents, project) in &mismatches {
+    for (t, parents) in &mismatches {
         let err = store
-            .record_snapshot(&other, &oid, t, parents, project, 11)
+            .record_snapshot(&other, &oid, t, parents, "proj-c", 11)
             .expect_err("conflicting git_oid content refused");
         assert!(
             matches!(err, StoreError::Backend(ref msg) if msg.contains("23505")),
             "{err:?}"
         );
     }
+    // The same content recorded by another project (another spelling of the
+    // same source) is the canonical row, not a conflict: a snapshot is its
+    // content, and its project is the first writer's.
+    for id in [&other, &first] {
+        assert_eq!(
+            store
+                .record_snapshot(id, &oid, &tree, &[], "proj-other", 12)
+                .expect("the same content from another project"),
+            first
+        );
+    }
+    assert_eq!(
+        store
+            .get_snapshot(&first)
+            .expect("read")
+            .expect("the canonical row")
+            .project,
+        "proj-c",
+        "the first writer's project stays"
+    );
     // Same id, different git_oid: still refused.
     let err = store
         .record_snapshot(&first, &oid_of_hex("d2"), &tree, &[], "proj-c", 10)
@@ -551,7 +570,7 @@ fn land_main_ref_refuses_a_task_from_another_project() {
         .expect_err("mission A's task must not advance b-bound's main");
     assert!(
         matches!(&refused, StoreError::Rejected(msg)
-            if msg.contains("does not belong to project b-bound")),
+            if msg.contains("no accepted gate verdict") && msg.contains("b-bound")),
         "{refused:?}"
     );
     let b_main = store
@@ -645,6 +664,119 @@ fn land_main_ref_refuses_another_missions_accepted_task_on_the_same_rows() {
         before_seq,
         "no ref log row was written"
     );
+}
+
+/// Review probe (P1-1/P1-3): the candidate row is shared content. Project B
+/// (another spelling of A's source) imports A's pushed candidate before A's
+/// own D6 advance records it, so the row names B. A's genuine task still
+/// lands on A's main, by its verdict, and still never on B's (42501).
+#[test]
+fn a_candidate_another_project_recorded_first_lands_by_its_verdict() {
+    let (store, _schema) = store("d6_land_shared_candidate");
+    let tree = sha256_of_hex("dd");
+    let (base, base_oid) = (sha256_of_hex("50"), oid_of_hex("5a"));
+    let (cand, cand_oid) = (sha256_of_hex("60"), oid_of_hex("6b"));
+    store
+        .record_snapshot(&base, &base_oid, &tree, &[], "a-bound", 100)
+        .expect("A's base");
+    // B's fork imports the candidate first: the row names B.
+    store
+        .record_snapshot(
+            &cand,
+            &cand_oid,
+            &tree,
+            std::slice::from_ref(&base),
+            "b-bound",
+            200,
+        )
+        .expect("B records the candidate first");
+    // A's own import of the same commit gets the canonical row back.
+    assert_eq!(
+        store
+            .record_snapshot(
+                &cand,
+                &cand_oid,
+                &tree,
+                std::slice::from_ref(&base),
+                "a-bound",
+                201,
+            )
+            .expect("A records the same candidate"),
+        cand
+    );
+    for project in ["a-bound", "b-bound"] {
+        store
+            .land_main_ref(project, "main", None, &base, None, "bootstrap")
+            .expect("bootstrap main");
+    }
+    let task = setup_accepted_task(&store, "/tmp/a-bound.git", "a-bound", &base_oid, &cand_oid);
+    assert!(store.task_landing_bound("a-bound", task).expect("bound"));
+    assert!(!store.task_landing_bound("b-bound", task).expect("bound"));
+
+    let refused = store
+        .land_main_ref("b-bound", "main", Some(&base), &cand, Some(task), "cross")
+        .expect_err("A's task never advances B's main");
+    assert!(
+        matches!(&refused, StoreError::Rejected(msg)
+            if msg.contains("no accepted gate verdict") && msg.contains("b-bound")),
+        "{refused:?}"
+    );
+    store
+        .land_main_ref("a-bound", "main", Some(&base), &cand, Some(task), "own")
+        .expect("A's task lands on A's main through B's row");
+    let main_of = |project: &str| {
+        store
+            .list_refs(Some(project))
+            .expect("refs")
+            .into_iter()
+            .find(|row| row.kind == RefKind::Main)
+            .expect("main")
+            .snapshot
+    };
+    assert_eq!(main_of("a-bound"), cand, "A's main landed");
+    assert_eq!(main_of("b-bound"), base, "B's main stayed");
+}
+
+/// Review probe (P1-1): an accepted verdict's `project` is a mirror's path,
+/// compared byte for byte when the landing advances that project's main. A
+/// path holding credential-shaped text passes the control record's masking
+/// unchanged, so its genuine acceptance lands.
+#[test]
+fn a_credential_shaped_project_path_survives_its_verdict_and_lands() {
+    let (store, _schema) = store("d6_land_masked_project");
+    let project = "/srv/PGPASSWORD=s3cret/.sources/ghp_abcdefghijklmnopqrstuvwxyz0123456789-0123456789abcdef.git";
+    assert_ne!(
+        spawn_core::redact::redact(project),
+        project,
+        "the path holds text the record's masking would rewrite"
+    );
+    let tree = sha256_of_hex("ee");
+    let (base, base_oid) = (sha256_of_hex("70"), oid_of_hex("7a"));
+    let (cand, cand_oid) = (sha256_of_hex("80"), oid_of_hex("8b"));
+    store
+        .record_snapshot(&base, &base_oid, &tree, &[], project, 100)
+        .expect("base");
+    store
+        .record_snapshot(
+            &cand,
+            &cand_oid,
+            &tree,
+            std::slice::from_ref(&base),
+            project,
+            200,
+        )
+        .expect("candidate");
+    store
+        .land_main_ref(project, "main", None, &base, None, "bootstrap")
+        .expect("bootstrap main");
+    let task = setup_accepted_task(&store, "/tmp/masked.git", project, &base_oid, &cand_oid);
+    assert!(
+        store.task_landing_bound(project, task).expect("bound"),
+        "the stored verdict names the project as written"
+    );
+    store
+        .land_main_ref(project, "main", Some(&base), &cand, Some(task), "land")
+        .expect("the genuine acceptance lands");
 }
 
 #[test]

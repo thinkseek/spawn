@@ -1837,6 +1837,115 @@ fn a_fresh_root_refuses_a_native_v2_envelope_its_cas_lacks() {
     assert!(message.contains(&native.snapshot.to_string()), "{message}");
 }
 
+/// Review probe (P1-2): when the native checkpoint whose envelope a fresh
+/// root lacks has a later checkpoint on top, no ref has it as its tip. The
+/// refusal names a ref that reaches it (`refs/heads/spawn/w1`), never the
+/// first ref listed (`refs/heads/main`, which does not reach it).
+#[test]
+#[allow(clippy::too_many_lines)] // the v1 import, two native checkpoints, a fresh root
+fn a_missing_ancestor_checkpoint_names_a_ref_that_reaches_it() {
+    let scratch = Scratch::new("v2_missing_ancestor");
+    let source_repo = chain_repo(&scratch, 1);
+    let cas = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+    let ledger = InMemoryRefLedger::new();
+    let adapter = GitBorderAdapter::new();
+    let imported = adapter
+        .import_bare_repo(&cas, &ledger, "v2-ancestor", &source_repo, "import v1")
+        .expect("import v1");
+    let main = imported
+        .refs
+        .iter()
+        .find(|r| r.git_ref == "refs/heads/main")
+        .expect("main ref");
+    let main_row = ledger
+        .get_snapshot(&main.snapshot)
+        .expect("ledger")
+        .expect("row");
+    let actor = CommitActor::System {
+        id: "v2 <s@l>".to_string(),
+    };
+    let intent = CommitIntent {
+        origin: CommitOrigin::Import,
+        task_id: None,
+        transcript_ref: None,
+        message: "native v2".to_string(),
+    };
+    let publish = |tree: &Digest, parent: &Digest, expected: Option<&Digest>, at_ms: i64| {
+        cas.publish_commit_v2(
+            &ledger,
+            &PublishCommitV2Request {
+                project: "v2-ancestor",
+                ref_name: "spawn/w1",
+                kind: D6RefKind::Branch,
+                expected_ref: expected,
+                tree,
+                parents: std::slice::from_ref(parent),
+                created_at_ms: at_ms,
+                actor: &actor,
+                intent: &intent,
+                git_compat_body: None,
+                reason: "native v2",
+                landing_task_id: None,
+            },
+        )
+        .expect("publish native v2")
+    };
+    let ancestor = publish(&main_row.tree, &main_row.id, None, 1_700_050_000_000);
+    let (blob, size) = cas.put_bytes_blob(b"later\n").expect("blob");
+    let later = cas
+        .apply_mutations(
+            &main_row.tree,
+            &[spawn_cas::TreeMutation::Upsert {
+                path: vec![b"later.txt".to_vec()],
+                kind: TreeEntryKind::File,
+                id: blob.as_bytes(),
+                size,
+            }],
+        )
+        .expect("later tree");
+    let tip = publish(
+        &later,
+        &ancestor.snapshot,
+        Some(&ancestor.snapshot),
+        1_700_060_000_000,
+    );
+    let mirror = scratch.join("mirror.git");
+    adapter
+        .export_refs(
+            &cas,
+            Some(&ledger),
+            &mirror,
+            &[
+                BorderRefTarget {
+                    git_ref: "refs/heads/main".to_string(),
+                    snapshot: main_row.id.clone(),
+                },
+                BorderRefTarget {
+                    git_ref: "refs/heads/spawn/w1".to_string(),
+                    snapshot: tip.snapshot.clone(),
+                },
+            ],
+        )
+        .expect("export");
+
+    let fresh = CasMerkleStore::open(scratch.join("cas-fresh")).expect("fresh cas");
+    let error = adapter
+        .import_bare_repo(&fresh, &ledger, "v2-ancestor", &mirror, "fresh root")
+        .expect_err("the missing envelope is refused");
+    let D6StoreError::MissingSnapshotObject {
+        reference, git_oid, ..
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        git_oid,
+        &ancestor.git_oid.to_hex(),
+        "the first checkpoint missing is the ancestor: {error}"
+    );
+    assert_eq!(reference, "refs/heads/spawn/w1", "{error}");
+}
+
 /// Review probe (P2-5): materializing a D6-only landing candidate writes
 /// objects and creates no ref, watched while it runs. A
 /// `reference-transaction` hook in the mirror records every ref update of
@@ -1936,6 +2045,11 @@ fn materialize_snapshot_creates_no_ref_even_transiently() {
         .expect("legacy ref");
     assert!(out.status.success());
 
+    // An earlier fetch's answer, which another fetch of the mirror may still
+    // read: the materialization must leave it as it was (P2-5).
+    let fetch_head = format!("{legacy}\t\tbranch 'main' of /elsewhere\n");
+    fs::write(mirror.join("FETCH_HEAD"), &fetch_head).expect("FETCH_HEAD");
+
     // Every ref transaction of the operation, from now on.
     let log = scratch.join("refs.log");
     let hook = mirror.join("hooks").join("reference-transaction");
@@ -1965,6 +2079,11 @@ fn materialize_snapshot_creates_no_ref_even_transiently() {
     assert!(
         out.status.success(),
         "the candidate's objects are in the mirror"
+    );
+    assert_eq!(
+        fs::read_to_string(mirror.join("FETCH_HEAD")).expect("FETCH_HEAD"),
+        fetch_head,
+        "the materialization wrote the mirror's FETCH_HEAD"
     );
     let refs = test_git_command()
         .args([

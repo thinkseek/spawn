@@ -893,21 +893,70 @@ impl<L: RefLedger> D6Workspace<L> {
         if self.store.cas().has(&snap.id) {
             return Ok(());
         }
-        Err(WorkspaceError::Unavailable(format!(
-            "snapshot {} of project {} (Git commit {}, named by {reference}) has no CAS object; \
-             the original object must be recovered before it can be used",
-            snap.id, self.project, snap.git_oid
-        )))
+        Err(self.missing_refusal(snap, reference, &snap.id))
     }
 
-    /// The branch's head must be a snapshot this root's CAS holds. A ref
-    /// whose checkpoint only the ledger names (the store was moved aside,
-    /// the ledger kept) cannot be mounted, and is refused by name here.
-    fn require_branch_object(&self, branch: &str) -> Result<(), WorkspaceError> {
-        let head = self.branch_snapshot(branch)?.ok_or_else(|| {
-            WorkspaceError::Unavailable(format!("branch {branch} has no snapshot"))
-        })?;
-        self.require_snapshot_object(&head, &format!("refs/heads/{branch}"))
+    /// Refuse a snapshot this root's CAS does not hold whole: its envelope,
+    /// its tree, or any subtree or blob under it (P1-2). A fork is published
+    /// from, and a branch answered as existing, only when this holds: its
+    /// mount reads every one of those objects, and a missing one is named
+    /// now (project, reference, Git OID, missing digest), not met as ENOENT
+    /// in the middle of a cold mount.
+    fn require_snapshot_content(
+        &self,
+        snap: &LedgerSnapshot,
+        reference: &str,
+    ) -> Result<(), WorkspaceError> {
+        match self
+            .store
+            .missing_object(&snap.id, &snap.tree, &mut HashSet::new())
+            .map_err(map_store_err)?
+        {
+            None => Ok(()),
+            Some(missing) => Err(self.missing_refusal(snap, reference, &missing)),
+        }
+    }
+
+    /// The refusal of `snap` (named by `reference`) whose CAS object
+    /// `missing` this root lacks.
+    fn missing_refusal(
+        &self,
+        snap: &LedgerSnapshot,
+        reference: &str,
+        missing: &Digest,
+    ) -> WorkspaceError {
+        WorkspaceError::Unavailable(
+            D6StoreError::MissingSnapshotObject {
+                project: self.project.clone(),
+                reference: reference.to_string(),
+                git_oid: snap.git_oid.to_hex(),
+                snapshot: snap.id.to_string(),
+                missing: missing.to_string(),
+            }
+            .to_string(),
+        )
+    }
+
+    /// Why the mount of `head` (named by `reference`) failed: the object of
+    /// its content this CAS lacks when one is (a cold mount reads them all),
+    /// and otherwise `error` itself, with the project, the reference and the
+    /// Git OID it was for. A refusal keeps its code.
+    fn unmountable(
+        &self,
+        head: &LedgerSnapshot,
+        reference: &str,
+        error: WorkspaceError,
+    ) -> WorkspaceError {
+        if let Err(missing) = self.require_snapshot_content(head, reference) {
+            return missing;
+        }
+        match error {
+            WorkspaceError::Unavailable(text) => WorkspaceError::Unavailable(format!(
+                "mount {reference} of project {} (snapshot {}, Git commit {}): {text}",
+                self.project, head.id, head.git_oid
+            )),
+            refused @ WorkspaceError::Refused { .. } => refused,
+        }
     }
 
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
@@ -1846,20 +1895,32 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         }
         let _lock = self.lock_branch(branch.as_str())?;
         let main_snap = self.ensure_base_seeded()?;
-        if self.find_ref(branch.as_str())?.is_some() {
-            // A branch whose checkpoint this root's CAS lacks (a ledger kept
-            // while the store was moved aside) is never answered as existing:
-            // its mount cannot succeed, and the refusal names the project,
-            // the ref, the Git OID and the missing digest now, not ENOENT
-            // later (D3).
-            self.require_branch_object(branch.as_str())?;
+        if let Some(head) = self.branch_snapshot(branch.as_str())? {
+            // A branch whose content this root's CAS lacks (a ledger kept
+            // while the store was moved aside, an object removed under a
+            // kept envelope) is never answered as existing: its mount cannot
+            // succeed, and the refusal names the project, the ref, the Git
+            // OID and the missing digest now, not ENOENT later (D3, P1-2).
+            self.require_snapshot_content(&head, &format!("refs/heads/{}", branch.as_str()))?;
             return Ok(Branch::Existing);
         }
 
-        let (label, target) = match from {
-            None => (BASE_BRANCH.to_string(), main_snap),
-            Some(spec) => (spec.to_string(), self.resolve_from(spec)?),
+        let (label, target, reference) = match from {
+            None => (
+                BASE_BRANCH.to_string(),
+                main_snap,
+                format!("refs/heads/{BASE_BRANCH}"),
+            ),
+            Some(spec) => {
+                let (target, reference) = self.resolve_from(spec)?;
+                (spec.to_string(), target, reference)
+            }
         };
+        // Whatever the fork starts from (the ledger's main, another agent's
+        // branch, a commit), it is published only when this root can mount
+        // it: the new branch would otherwise be answered `Created` and fail
+        // at its first mount (P1-2).
+        self.require_snapshot_content(&target, &reference)?;
 
         let at_ms = self.now_ms();
         let mut synced = false;
@@ -1903,14 +1964,19 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
         let head = self.branch_snapshot(branch.as_str())?.ok_or_else(|| {
             WorkspaceError::Unavailable(format!("branch {branch} has no snapshot"))
         })?;
-        self.require_snapshot_object(&head, &format!("refs/heads/{}", branch.as_str()))?;
+        let reference = format!("refs/heads/{}", branch.as_str());
+        self.require_snapshot_object(&head, &reference)?;
         self.refuse_files_outside_d6(&head.id)?;
 
         let parent_tree = head
             .parents
             .first()
             .and_then(|pid| self.snapshot_tree(pid).ok());
-        let (layer_dir, _) = self.ensure_warm_layer(&head.tree, parent_tree.as_ref())?;
+        // A warm layer already made needs no object; a cold one reads every
+        // object of the tree, and its failure names the one that is gone.
+        let (layer_dir, _) = self
+            .ensure_warm_layer(&head.tree, parent_tree.as_ref())
+            .map_err(|error| self.unmountable(&head, &reference, error))?;
         self.mount_layer_with_l1_fallback(branch.as_str(), &head, &layer_dir, ready)
     }
 
@@ -2323,7 +2389,11 @@ impl<L: RefLedger> D6Workspace<L> {
             })
     }
 
-    fn resolve_from(&self, from: &str) -> Result<LedgerSnapshot, WorkspaceError> {
+    /// The snapshot a fork's `from` names, and the reference a refusal of
+    /// it names (`refs/heads/<agent>` for an agent's branch, the commit as
+    /// given). Whether this root can mount it is [`Self::ensure_branch`]'s
+    /// check, the same for every `from`.
+    fn resolve_from(&self, from: &str) -> Result<(LedgerSnapshot, String), WorkspaceError> {
         let refused = |message: String| WorkspaceError::Refused {
             code: "NoSuchFrom".to_string(),
             message,
@@ -2331,6 +2401,7 @@ impl<L: RefLedger> D6Workspace<L> {
         match ForkFrom::parse(from)? {
             ForkFrom::Agent(agent) => self
                 .branch_snapshot(agent.as_str())?
+                .map(|snap| (snap, format!("refs/heads/{agent}")))
                 .ok_or_else(|| refused(format!("{agent} has no branch in {}", self.project))),
             ForkFrom::Commit(commit) => {
                 if let Ok(oid) = GitOid::parse_hex(commit.as_str()) {
@@ -2345,8 +2416,7 @@ impl<L: RefLedger> D6Workspace<L> {
                                 self.project
                             )));
                         }
-                        self.require_snapshot_object(&snap, commit.as_str())?;
-                        return Ok(snap);
+                        return Ok((snap, commit.as_str().to_string()));
                     }
                     return Err(refused(format!("no commit {commit} in {}", self.project)));
                 }
@@ -2359,8 +2429,7 @@ impl<L: RefLedger> D6Workspace<L> {
                                 self.project
                             )));
                         }
-                        self.require_snapshot_object(&snap, commit.as_str())?;
-                        return Ok(snap);
+                        return Ok((snap, commit.as_str().to_string()));
                     }
                 }
                 Err(refused(format!("no commit {commit} in {}", self.project)))
@@ -6001,5 +6070,139 @@ MemAvailable:   2087943188 kB
             .resolve_snapshot(&oid.to_hex())
             .expect_err("the OID fails the same way");
         assert!(by_oid.to_string().contains(&full), "{by_oid}");
+    }
+
+    /// P1-2: a root moved aside keeps its ledger, and its CAS envelopes stay
+    /// behind. A new branch is published only from a snapshot this root
+    /// holds whole: forked from the ledger's main (no `from`) or from an
+    /// agent's branch, a snapshot whose envelope only the old root had is
+    /// refused naming the project, the ref, the Git OID and the missing
+    /// digest, and no ref is written for it.
+    #[test]
+    fn a_fork_from_a_snapshot_whose_envelope_this_root_lacks_is_refused_by_name() {
+        let (scratch, _cas, ledger, old_root, _clock) = test_workspace();
+        let agent = BranchName::new("agent_1").expect("branch");
+        assert!(matches!(
+            old_root
+                .ensure_branch(&agent, None)
+                .expect("a fork on the old root"),
+            Branch::Created(_)
+        ));
+        let main = old_root.main_snapshot().expect("main").expect("seeded");
+        let fresh = D6Workspace::new(
+            "proj",
+            scratch.join("work-fresh"),
+            Arc::new(CasMerkleStore::open(scratch.join("cas-fresh")).expect("open the fresh cas")),
+            ledger,
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let oid = main.git_oid.to_hex();
+        let digest = main.id.to_string();
+        for (branch, from, reference) in [
+            ("agent_2", None, "refs/heads/main"),
+            ("agent_3", Some("agent_1"), "refs/heads/agent_1"),
+        ] {
+            let name = BranchName::new(branch).expect("branch");
+            let message = fresh
+                .ensure_branch(&name, from)
+                .expect_err("no envelope, no fork")
+                .to_string();
+            for needle in ["proj's snapshot", reference, oid.as_str(), digest.as_str()] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+            assert!(
+                fresh.branch_snapshot(branch).expect("read").is_none(),
+                "{branch} was never published"
+            );
+        }
+    }
+
+    /// P1-2: a branch whose envelope and root tree survive while a deeper
+    /// object of its content is gone (a blob, then the subtree above it) is
+    /// never answered `Existing`, and its cold mount fails naming the
+    /// project, the ref, the Git OID and the missing digest, not ENOENT.
+    #[test]
+    fn a_branch_missing_a_blob_or_a_subtree_is_neither_existing_nor_mounted() {
+        let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+        let main0 = store.ensure_base_seeded().expect("seeded main");
+        let (readme, readme_len) = cas.put_bytes_blob(b"base\n").expect("readme");
+        let (guide, guide_len) = cas.put_bytes_blob(b"guide\n").expect("guide");
+        let docs = cas
+            .put_tree_cached(
+                &Tree::from_entries(vec![TreeEntry::file(
+                    b"guide.md".to_vec(),
+                    &guide,
+                    guide_len,
+                )])
+                .expect("docs tree"),
+            )
+            .expect("put docs");
+        let tree = cas
+            .put_tree_cached(
+                &Tree::from_entries(vec![
+                    TreeEntry::file(b"README.md".to_vec(), &readme, readme_len),
+                    TreeEntry::dir(b"docs".to_vec(), &docs),
+                ])
+                .expect("root tree"),
+            )
+            .expect("put root");
+        let body = format_commit_body(
+            "spawn <s@l> 1700000010 +0000",
+            "spawn <s@l> 1700000010 +0000",
+            "docs\n",
+        );
+        let snap = cas
+            .cas()
+            .put_merkle_snapshot(&Snapshot {
+                tree,
+                parents: vec![main0.id.clone()],
+                commit_body: body,
+            })
+            .expect("put snap");
+        store
+            .land_main_snapshot(Some(&main0.id), &snap, Some(1), "test seed")
+            .expect("land main");
+        let agent = BranchName::new("agent_1").expect("branch");
+        assert!(matches!(
+            store
+                .ensure_branch(&agent, None)
+                .expect("a fork of the whole main"),
+            Branch::Created(_)
+        ));
+        let head = store
+            .branch_snapshot("agent_1")
+            .expect("read")
+            .expect("published");
+        let oid = head.git_oid.to_hex();
+
+        fs::remove_file(cas.cas().object_path(&guide)).expect("remove the blob");
+        let guide_digest = guide.to_string();
+        let named = |message: &str, missing: &str| {
+            for needle in [
+                "proj's snapshot",
+                "refs/heads/agent_1",
+                oid.as_str(),
+                missing,
+            ] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+        };
+        let existing = store
+            .ensure_branch(&agent, None)
+            .expect_err("never Existing without its blob")
+            .to_string();
+        named(existing.as_str(), guide_digest.as_str());
+        let mounted = store
+            .mount(&agent)
+            .expect_err("a cold mount cannot read the blob")
+            .to_string();
+        named(mounted.as_str(), guide_digest.as_str());
+
+        fs::remove_file(cas.cas().object_path(&docs)).expect("remove the subtree");
+        let existing = store
+            .ensure_branch(&agent, None)
+            .expect_err("never Existing without its subtree")
+            .to_string();
+        named(existing.as_str(), docs.to_string().as_str());
     }
 }

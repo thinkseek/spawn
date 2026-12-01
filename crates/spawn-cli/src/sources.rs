@@ -1327,19 +1327,36 @@ impl MissionWorkspaces {
 /// The mirror of a mission's source under `<root>/.sources/`, cloned on
 /// first use; an empty scratch repository when the mission has none.
 pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf, WorkspaceError> {
-    let mirror = mirror_path(root, source)?;
-    let directory = root.join(".sources");
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| unavailable(format!("create {}: {error}", directory.display())))?;
     let Some(source) = source else {
+        let mirror = mirror_path(root, None)?;
+        let directory = root.join(".sources");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| unavailable(format!("create {}: {error}", directory.display())))?;
         if !mirror.exists() {
             git(&["init", "--quiet", "--bare", &mirror.to_string_lossy()])?;
         }
         return Ok(mirror);
     };
+    mission_mirror(root, source).map_err(WorkspaceError::from)
+}
+
+/// [`ensure_mirror`] of a mission's `source`, telling a source that answered
+/// without `refs/heads/main` ([`MainUnread::NoMain`]) from any other
+/// failure: a fork refuses the first by name whatever D6 holds, and may
+/// start from D6's main only on the second (P2-4).
+pub(crate) fn mission_mirror(root: &Path, source: &str) -> Result<PathBuf, MainUnread> {
+    let mirror = mirror_path(root, Some(source)).map_err(MainUnread::Failed)?;
+    let directory = root.join(".sources");
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        MainUnread::Failed(unavailable(format!(
+            "create {}: {error}",
+            directory.display()
+        )))
+    })?;
     // A source is handed to git only once it is one ([`MissionSource`]):
     // a source stored before the check is refused here, not run.
-    let source = MissionSource::parse(source).map_err(unavailable)?;
+    let source =
+        MissionSource::parse(source).map_err(|error| MainUnread::Failed(unavailable(error)))?;
     let source = source.as_str();
     if !mirror.exists()
         && let Err(error) = git(&[
@@ -1359,7 +1376,7 @@ pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf
         if std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
             let _ = std::fs::remove_dir(&directory);
         }
-        return Err(error);
+        return Err(MainUnread::Failed(error));
     }
     // The mission's branch is its source's `refs/heads/main`, in the clone
     // as on the source (D6). A source that has none is refused here, and
@@ -1372,18 +1389,61 @@ pub(crate) fn ensure_mirror(root: &Path, source: Option<&str>) -> Result<PathBuf
         if std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none()) {
             let _ = std::fs::remove_dir(&directory);
         }
-        return Err(no_source_main(source));
+        return Err(MainUnread::NoMain(source.to_string()));
     }
     Ok(mirror)
 }
 
-/// Whether `source` is reachable and lists no `refs/heads/main`: a fork
-/// must refuse such a source by name rather than start from the mirror's
-/// stale main (P2-4). A source that cannot be reached (a failed
-/// `ls-remote`) is not this: the caller keeps D5's "retry later".
-fn source_has_no_main(source: &str) -> bool {
-    git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])
-        .is_ok_and(|listed| listed.trim().is_empty())
+/// Why a mission's mirror could not follow its source's `refs/heads/main`
+/// ([`mission_mirror`], [`refresh`]).
+#[derive(Debug)]
+pub(crate) enum MainUnread {
+    /// The source answered, and has no `refs/heads/main` (the source, as
+    /// named): a refusal by name ([`no_source_main`]), never a reason to
+    /// start from the mirror's last copy of main or from D6's.
+    NoMain(String),
+    /// Anything else (an unreachable source, a broken mirror), in the
+    /// failing call's words: the mirror's `main` is then only the last copy.
+    Failed(WorkspaceError),
+}
+
+impl std::fmt::Display for MainUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMain(source) => write!(f, "{}", no_source_main(source)),
+            // The call's own words, as a failed refresh always said them.
+            Self::Failed(WorkspaceError::Unavailable(text)) => f.write_str(text),
+            Self::Failed(refused) => write!(f, "{refused}"),
+        }
+    }
+}
+
+impl From<MainUnread> for WorkspaceError {
+    fn from(unread: MainUnread) -> Self {
+        match unread {
+            MainUnread::NoMain(source) => no_source_main(&source),
+            MainUnread::Failed(error) => error,
+        }
+    }
+}
+
+impl From<MainUnread> for String {
+    fn from(unread: MainUnread) -> Self {
+        unread.to_string()
+    }
+}
+
+/// Whether `source` lists `refs/heads/main` itself, or an error when it
+/// cannot be read. `ls-remote` matches a pattern against every ref's tail,
+/// so `refs/heads/main` also lists `refs/heads/archive/refs/heads/main`:
+/// only a line whose ref column is exactly `refs/heads/main` is main
+/// (P2-4).
+fn lists_main(source: &str) -> Result<bool, WorkspaceError> {
+    let listed = git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])?;
+    Ok(listed.lines().any(|line| {
+        line.split_once('\t')
+            .is_some_and(|(_, name)| name == "refs/heads/main")
+    }))
 }
 
 /// The refusal of a source that has no `refs/heads/main` (D6): a mission's
@@ -1470,10 +1530,14 @@ pub(crate) fn push_recorded(
 /// topic branch where main was. A source that cannot be reached leaves the
 /// mirror as it was, and says so: the mirror's `main` is then only the last
 /// copy, not the source's main. A workspace may start from it; the
-/// integrator may not judge or halt by it.
-pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), String> {
+/// integrator may not judge or halt by it. A source that answered without
+/// `refs/heads/main` is [`MainUnread::NoMain`], told apart here, once: a
+/// second probe could find the source gone and lose it (P2-4).
+pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), MainUnread> {
     let path = mirror.to_string_lossy();
-    MissionSource::parse(source).map_err(|error| format!("not refreshing {path}: {error}"))?;
+    MissionSource::parse(source).map_err(|error| {
+        MainUnread::Failed(unavailable(format!("not refreshing {path}: {error}")))
+    })?;
     if let Err(error) = git(&[
         "--git-dir",
         &path,
@@ -1486,12 +1550,12 @@ pub(crate) fn refresh(mirror: &Path, source: &str) -> Result<(), String> {
         // A source that has no `refs/heads/main` is refused by name, as at
         // the clone; anything else (an unreachable source, a broken mirror)
         // keeps git's own words.
-        if let Ok(listed) = git(&["ls-remote", "--heads", "--", source, "refs/heads/main"])
-            && listed.trim().is_empty()
-        {
-            return Err(no_source_main(source).to_string());
+        if matches!(lists_main(source), Ok(false)) {
+            return Err(MainUnread::NoMain(source.to_string()));
         }
-        return Err(format!("could not refresh {path} from {source}: {error}"));
+        return Err(MainUnread::Failed(unavailable(format!(
+            "could not refresh {path} from {source}: {error}"
+        ))));
     }
     Ok(())
 }
@@ -1847,18 +1911,18 @@ impl WorkspaceStore for MissionWorkspaces {
         let source_main = if existing {
             None
         } else {
-            match ensure_mirror(&self.root, Some(&source)) {
+            // A source that answered without `refs/heads/main` is refused by
+            // name, at the clone and at the refresh alike, whatever D6 holds
+            // (P2-4): neither the mirror's last main nor D6's is the
+            // source's, and a fork from either would hide that the source
+            // lost its branch. Any other failure keeps D5's "retry later":
+            // an unreachable source never fails a fork D6 can serve.
+            match mission_mirror(&self.root, &source) {
                 Ok(repo) => {
-                    // A source that is reachable and has no `refs/heads/main`
-                    // is refused by name, as at the clone: the mirror's last
-                    // main is not the source's, and a fork from it would hide
-                    // that the source lost its branch (P2-4). An unreachable
-                    // source keeps D5's "retry later" on the cached main.
-                    if let Err(error) = refresh(&repo, &source) {
-                        if source_has_no_main(&source) {
-                            return Err(no_source_main(&source));
-                        }
-                        eprintln!("sources: {error}");
+                    match refresh(&repo, &source) {
+                        Ok(()) => {}
+                        Err(unread @ MainUnread::NoMain(_)) => return Err(unread.into()),
+                        Err(unread) => eprintln!("sources: {unread}"),
                     }
                     // A history this root cannot import (a published
                     // checkpoint whose CAS envelope the root lacks) fails
@@ -1866,11 +1930,11 @@ impl WorkspaceStore for MissionWorkspaces {
                     // whose mount would then fail (P1-2).
                     Self::import_source(&routed, &repo, &source)?
                 }
-                Err(error) if Self::d6_has_main(&routed) => {
+                Err(MainUnread::Failed(error)) if Self::d6_has_main(&routed) => {
                     eprintln!("sources: {error}; starting from D6's main");
                     None
                 }
-                Err(error) => return Err(error),
+                Err(unread) => return Err(unread.into()),
             }
         };
         let from = from.or(source_main.as_deref());
@@ -3598,8 +3662,137 @@ mod tests {
 
         // A source read again by a refresh is refused the same way.
         let error = super::refresh(&mirror, &seed_path).expect_err("refresh refuses too");
-        assert!(error.contains(&seed_path), "{error}");
-        assert!(error.contains("refs/heads/main"), "{error}");
+        assert!(
+            matches!(&error, super::MainUnread::NoMain(source) if *source == seed_path),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&seed_path), "{message}");
+        assert!(message.contains("refs/heads/main"), "{message}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// P2-4: `ls-remote` matches a pattern against every ref's tail, so a
+    /// source whose main was archived as `refs/heads/archive/refs/heads/main`
+    /// still lists a line for `refs/heads/main`. Main is that ref exactly:
+    /// the source has none, and the refresh says so, by name.
+    #[test]
+    fn a_main_archived_under_another_name_is_no_main() {
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-archived-main-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = backend_repo(&base);
+        let source = repo.to_string_lossy().to_string();
+        let mirror = ensure_mirror(&base.join("root"), Some(&source)).expect("clone the source");
+        git(&[
+            "--git-dir",
+            &source,
+            "branch",
+            "-m",
+            "main",
+            "archive/refs/heads/main",
+        ])
+        .expect("archive main");
+        let listed =
+            git(&["ls-remote", "--heads", "--", &source, "refs/heads/main"]).expect("ls-remote");
+        assert!(
+            listed.contains("refs/heads/archive/refs/heads/main"),
+            "the pattern matches the archived ref's tail: {listed}"
+        );
+        let error = super::refresh(&mirror, &source).expect_err("no main, by name");
+        assert!(
+            matches!(&error, super::MainUnread::NoMain(named) if *named == source),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("has no refs/heads/main"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// P2-4: a source that lost its main is refused by name when its mirror
+    /// must be cloned again, though D6 still has a main: the clone's
+    /// confirmed "no main" is never taken for an outage D6's main may stand
+    /// in for, and no branch is published.
+    #[test]
+    fn a_recloned_mirror_without_main_refuses_the_fork_though_d6_has_main() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+        let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
+            "SPAWN_TEST_DATABASE_URL must point at a disposable database; tests do not skip",
+        );
+        let schema = spawn_postgres::testing::TestSchema::new("recloned_no_main");
+        let store = std::sync::Arc::new(
+            spawn_postgres::PostgresStore::connect_in_schema_with_options(
+                &url,
+                &schema,
+                &spawn_postgres::testing::test_connect_options(),
+            )
+            .expect("connect and migrate"),
+        );
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-reclone-no-main-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = backend_repo(&base).to_string_lossy().to_string();
+        let mission = store
+            .mission_add(
+                "a mission whose source loses its main",
+                &serde_json::json!([source.clone()]),
+                "human",
+            )
+            .expect("mission_add");
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve d6");
+        let workspaces = settings.one_shot(&base.join("no-mission.git"), &root, store.clone());
+        let branch_of = |worker: &str| {
+            let task = store
+                .task_assign(mission, "ephemeral", worker, "work", "default")
+                .expect("task_assign");
+            BranchName::new(agent_of_task(&store, task).as_str()).expect("branch")
+        };
+        let first = branch_of("first_agent");
+        workspaces
+            .ensure_branch(&first, None)
+            .expect("the first fork imports main into D6");
+        let routed = workspaces.route(first.as_str()).expect("routed");
+        let d6 = routed.store.d6_workspace();
+        assert!(d6.main_snapshot().expect("main").is_some(), "D6 has a main");
+
+        // The mirror is gone (a clean-up), and the source loses its main.
+        std::fs::remove_dir_all(mirror_path(&root, Some(source.as_str())).expect("mirror path"))
+            .expect("remove the mirror");
+        git(&[
+            "--git-dir",
+            &source,
+            "branch",
+            "-m",
+            "main",
+            "archive/refs/heads/main",
+        ])
+        .expect("archive main");
+        let second = branch_of("second_agent");
+        let message = workspaces
+            .ensure_branch(&second, None)
+            .expect_err("refused by name, not served from D6's main")
+            .to_string();
+        assert!(message.contains(&source), "{message}");
+        assert!(message.contains("has no refs/heads/main"), "{message}");
+        assert!(
+            d6.branch_snapshot(second.as_str()).expect("read").is_none(),
+            "no branch was published"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

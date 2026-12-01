@@ -628,13 +628,80 @@ fn d6_reaches(
     Ok(false)
 }
 
+/// Why the landing of `task` must not push `candidate` onto main at `base`
+/// this pass, read from the mission's D6 `main` before git's main moves
+/// (#363). `Err` when D6's main is off the candidate's line (the source was
+/// re-anchored on a rewritten history, and D6 still names the old tip): no
+/// advance from it can reach the candidate, so nothing is pushed, and the
+/// task stays `landing`, the error naming the project, D6's main and the
+/// base, until D6's main is put back on the source's line. Any failure to
+/// read D6 is an error too: nothing is pushed on a guess. `Some` (the
+/// `stale` reason) when D6's main must move and the task's acceptance is not
+/// bound to this project ([`UNBOUND_ACCEPTANCE`]): the advance would be
+/// refused after the push, so the task is judged again instead. `None` when
+/// the project has no D6 main (git only), when D6's main holds the candidate
+/// already, or when the candidate descends from it under a bound acceptance.
+fn d6_blocks(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    mirror: &Path,
+    task: &Task,
+    (base, candidate): (&str, &str),
+) -> Result<Option<String>, String> {
+    let workspace = sources::open_workspace_store_readonly(mirror, root, store)?;
+    let d6 = workspace.d6_workspace();
+    let Some(main) = d6.main_snapshot().map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let main = main.git_oid.to_hex();
+    let mirror_path = mirror.to_string_lossy();
+    // In the mirror, which holds the candidate and all its history here: a
+    // D6 main it lacks is no ancestor of the candidate.
+    let is_ancestor = |older: &str, newer: &str| {
+        git(&[
+            "--git-dir",
+            &mirror_path,
+            "merge-base",
+            "--is-ancestor",
+            older,
+            newer,
+        ])
+        .is_ok()
+    };
+    if main == candidate || is_ancestor(candidate, main.as_str()) {
+        return Ok(None);
+    }
+    if !is_ancestor(main.as_str(), candidate) {
+        return Err(format!(
+            "task {}: D6 project {}'s main {main} is an ancestor of neither the source's base \
+             {base} nor the candidate {candidate}: the source's main left D6's main's line, so \
+             no landing can advance D6's main; nothing was pushed",
+            task.id,
+            d6.project_name()
+        ));
+    }
+    let bound = store
+        .task_landing_bound(d6.project_name(), task.id)
+        .map_err(|error| error.to_string())?;
+    Ok((!bound).then(|| UNBOUND_ACCEPTANCE.to_string()))
+}
+
+/// Why an acceptance is judged again before its push ([`d6_blocks`]): its
+/// verdict is not bound to the mission's D6 project (one recorded before
+/// the binding, #363, or naming another project), and D6's main advances
+/// only through a bound one.
+pub(super) const UNBOUND_ACCEPTANCE: &str = "the accepted verdict is not bound to this mission's \
+     D6 project (one from before the binding, #363), and D6's main advances only through a bound \
+     one: judged again, nothing pushed";
+
 /// What [`land`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Landing {
     /// Recorded `task.landed`: the push moved main, or the candidate was
     /// already under it.
     Landed,
-    /// Main moved past the task's base without it (or it had none): gated
+    /// Main moved past the task's base without it (or it had none), or the
+    /// candidate must not be pushed ([`foreign`], [`d6_blocks`]): gated
     /// `stale`, judged again.
     Stale,
     /// No longer landing (its mission was dropped).
@@ -656,6 +723,9 @@ pub(super) enum Landing {
 /// pushed. A candidate already under main landed before the hold and is
 /// recorded `task.landed`; any other records `task.held` (once per task and
 /// hold) and stays `landing`. So a hold never splits a push from its record.
+///
+/// Nothing is pushed that D6's main could not follow ([`d6_blocks`]), so the
+/// D6 advance after a push is never refused by its project or its line.
 pub(super) fn land(
     store: &std::sync::Arc<PostgresStore>,
     root: &Path,
@@ -703,16 +773,21 @@ pub(super) fn land(
     // merged on the old history would bring it back onto main.
     if let Some(reason) = foreign(mirror, source, base, candidate)? {
         println!("integrate: task {}: {reason}; judging again", task.id);
-        return record(
-            store,
-            &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                    "revision": task.revisions, "reason": reason,
-                    "inputs": inputs::known(Some(base), Some(candidate))}),
-        )
-        .map(|()| Landing::Stale);
+        return judged_again(store, task, (base, candidate), Some(reason.as_str()));
     }
     let mirror_path = mirror.to_string_lossy().to_string();
-    let (branch, _) = source_head(source)?;
+    let (branch, before) = source_head(source)?;
+    // Git's main moves only to a candidate D6's main can follow (#363): the
+    // D6 advance after the push must never be refused, or git's main and
+    // D6's split, and every retry finds main at the candidate and hits the
+    // same refusal. Read only when the push can move main (main is at the
+    // base): a candidate an earlier pass pushed is recorded below as it was.
+    if before == base
+        && let Some(reason) = d6_blocks(store, root, mirror, task, (base, candidate))?
+    {
+        println!("integrate: task {}: {reason}; judging again", task.id);
+        return judged_again(store, task, (base, candidate), Some(reason.as_str()));
+    }
     let pushed = git(&[
         "--git-dir",
         &mirror_path,
@@ -744,13 +819,7 @@ pub(super) fn land(
                 "integrate: task {}: {branch} moved to {now}; judging again",
                 task.id
             );
-            return record(
-                store,
-                &json!({"type": "task.gated", "id": task.id, "verdict": "stale",
-                        "revision": task.revisions,
-                        "inputs": inputs::known(Some(base), Some(candidate))}),
-            )
-            .map(|()| Landing::Stale);
+            return judged_again(store, task, (base, candidate), None);
         }
         println!(
             "integrate: task {}: {candidate} is already under {branch} ({now})",
@@ -779,6 +848,23 @@ pub(super) fn land(
     // logged, and `spawn prov index` records the same rows later.
     crate::provenance::record_land_logged(store, mirror, source, task.id, candidate);
     Ok(Landing::Landed)
+}
+
+/// Record `task` judged again (`stale`) on its `(base, candidate)`, with the
+/// `reason` when one is known: nothing was pushed by this pass.
+fn judged_again(
+    store: &PostgresStore,
+    task: &Task,
+    (base, candidate): (&str, &str),
+    reason: Option<&str>,
+) -> Result<Landing, String> {
+    let mut stale = json!({"type": "task.gated", "id": task.id, "verdict": "stale",
+                           "revision": task.revisions,
+                           "inputs": inputs::known(Some(base), Some(candidate))});
+    if let Some(reason) = reason {
+        stale["reason"] = json!(reason);
+    }
+    record(store, &stale).map(|()| Landing::Stale)
 }
 
 /// What the landing of `task` (main `from` -> `to`, recorded as `event`)
@@ -861,6 +947,12 @@ fn land_held(
     hold: i64,
 ) -> Result<Landing, String> {
     let (branch, now) = source_head(source)?;
+    // The mirror follows the source first, even when main is the candidate:
+    // a push whose process stopped before it moved the mirror leaves the
+    // mirror's main behind, and the D6 advance imports the candidate from
+    // the mirror (P1-3). A fetch that fails leaves the mirror as it was;
+    // the advance then says what it lacks, and the next pass retries.
+    let _ = sources::refresh(mirror, source);
     // A recovery pass may find the candidate only in D6 (its mirror refs
     // gone, the source not moved): put it in the mirror before the
     // ancestry check, or the check reads a cache miss as "not under main".
@@ -869,7 +961,6 @@ fn land_held(
     // waits behind the hold like any other. A row D6 recorded whose object
     // is gone still fails, naming it.
     if now != candidate {
-        let _ = sources::refresh(mirror, source);
         let _ = place_candidate(store, root, mirror, candidate)?;
     }
     let under_main = now == candidate
@@ -936,14 +1027,16 @@ pub(super) fn read_main(
     mirror: &Path,
     pending: &std::collections::HashMap<String, i64>,
 ) -> Result<Reading, String> {
-    let main = match sources::refresh(mirror, source).and_then(|()| {
-        git(&[
-            "--git-dir",
-            &mirror.to_string_lossy(),
-            "rev-parse",
-            "refs/heads/main",
-        ])
-    }) {
+    let main = match sources::refresh(mirror, source)
+        .map_err(String::from)
+        .and_then(|()| {
+            git(&[
+                "--git-dir",
+                &mirror.to_string_lossy(),
+                "rev-parse",
+                "refs/heads/main",
+            ])
+        }) {
         Ok(main) => main,
         Err(error) => {
             eprintln!("integrate: mission {}: {error}", mission.id);
