@@ -17,8 +17,8 @@ fn golden_path() -> PathBuf {
 fn golden_dataset_meets_all_accuracy_attention_and_contract_thresholds() {
     let report = evaluate_dataset_path(&golden_path()).expect("golden dataset should load");
     assert!(
-        report.total_cases >= 24,
-        "expected >= 24 golden cases, found {}",
+        report.total_cases >= 35,
+        "expected >= 35 golden cases, found {}",
         report.total_cases
     );
     assert_eq!(

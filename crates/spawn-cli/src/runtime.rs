@@ -1054,15 +1054,21 @@ fn resolve_model_relay(lookup: impl Fn(&str) -> Option<String>) -> Option<ModelR
             .filter(|trimmed| !trimmed.is_empty())
     };
     let url = value("SPAWN_MODEL_RELAY").filter(|url| !is_disabled_endpoint(url))?;
-    let or = |name: &str, fallback: &str| value(name).unwrap_or_else(|| fallback.to_string());
+    let cheap_or = |name: &str, fallback: &str| {
+        value(name).map_or_else(
+            || fallback.to_string(),
+            |raw| spawn_core::grading::resolve_l1_model_alias(&raw).to_string(),
+        )
+    };
     Some(ModelRelay {
         url: url.trim_end_matches('/').to_string(),
-        cheap_model: or("SPAWN_CHEAP_MODEL", "deepseek-flash"),
-        small_model: or("SPAWN_SMALL_MODEL", "deepseek-flash"),
+        cheap_model: cheap_or("SPAWN_CHEAP_MODEL", "deepseek-flash"),
+        small_model: cheap_or("SPAWN_SMALL_MODEL", "deepseek-flash"),
         default_model: value("SPAWN_DEFAULT_MODEL"),
         sonnet_model: value("SPAWN_SONNET_MODEL"),
         opus_model: value("SPAWN_OPUS_MODEL"),
-        subagent_model: value("SPAWN_SUBAGENT_MODEL"),
+        subagent_model: value("SPAWN_SUBAGENT_MODEL")
+            .map(|raw| spawn_core::grading::resolve_l1_model_alias(&raw).to_string()),
     })
 }
 
@@ -2233,6 +2239,21 @@ mod tests {
         assert_eq!(slots.sonnet_model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(slots.opus_model, None, "empty reads as unset");
         assert_eq!(slots.subagent_model.as_deref(), Some("claude-haiku-5-5"));
+
+        let seeded = resolve_model_relay(environment(&[
+            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
+            ("SPAWN_CHEAP_MODEL", "seed"),
+            ("SPAWN_SMALL_MODEL", "seed-serving-dev-test"),
+        ]))
+        .expect("seeded relay");
+        assert_eq!(
+            seeded.cheap_model,
+            spawn_core::grading::TOPDOWN_L1_SEED_MODEL_LABEL
+        );
+        assert_eq!(
+            seeded.small_model,
+            spawn_core::grading::TOPDOWN_L1_SEED_MODEL_LABEL
+        );
     }
 
     const FLEET: &str = "postgres://fleet:pw@%2Fhome%2Fo%2Ffleet-pg%2Fsock:5442/spawn_fleet_test";

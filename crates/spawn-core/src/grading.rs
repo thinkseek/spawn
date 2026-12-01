@@ -470,6 +470,44 @@ const TOPDOWN_L1_MODEL_LABEL: &str = "deepseek-v4";
 const TOPDOWN_L1_EXECUTION_PROFILE: &str = "mechanical-l1";
 const TOPDOWN_L1_COST_RANK: u32 = 10;
 
+/// Preset id for the Seed serving L1 mechanical offload preset.
+pub const TOPDOWN_L1_SEED_PRESET_ID: &str = "topdown-l1-seed";
+/// Canonical model label for the `seed-serving-dev-test` endpoint.
+pub const TOPDOWN_L1_SEED_MODEL_LABEL: &str = "model_api/seed-serving-dev-test-20261128";
+/// Execution profile for the Seed serving L1 preset.
+pub const TOPDOWN_L1_SEED_EXECUTION_PROFILE: &str = "seed-l1";
+
+/// Expand friendly L1/cheap model aliases (such as `seed`) to
+/// [`TOPDOWN_L1_SEED_MODEL_LABEL`], or return the trimmed label verbatim.
+pub fn resolve_l1_model_alias(label: &str) -> &str {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("seed")
+        || trimmed.eq_ignore_ascii_case("seed-serving")
+        || trimmed.eq_ignore_ascii_case("seed-dev-test")
+        || trimmed.eq_ignore_ascii_case("seed-serving-dev-test")
+    {
+        TOPDOWN_L1_SEED_MODEL_LABEL
+    } else {
+        trimmed
+    }
+}
+
+/// Build the Seed L1 (`model_api/seed-serving-dev-test-20261128`) preset
+/// specification for controlled deterministic mechanical offload.
+pub fn topdown_seed_l1_spec() -> TopDownPresetSpec {
+    TopDownPresetSpec {
+        preset_id: TOPDOWN_L1_SEED_PRESET_ID,
+        tier: TopDownTier::MechanicalOffload,
+        engine_label: TOPDOWN_L1_ENGINE_LABEL,
+        model_label: TOPDOWN_L1_SEED_MODEL_LABEL.to_string(),
+        model_profile: ModelProfile::Cheap,
+        execution_profile: TOPDOWN_L1_SEED_EXECUTION_PROFILE,
+        cost_rank: 8,
+        initial_grade: SkillGrade::L1,
+        lock_initial_grade: false,
+    }
+}
+
 /// Specification for one preset seeded by `spawn grade init-topdown`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopDownPresetSpec {
@@ -527,7 +565,7 @@ pub fn topdown_default_stack(
     ];
     if include_l1 {
         let model = l1_model_label
-            .map(str::trim)
+            .map(resolve_l1_model_alias)
             .filter(|label| !label.is_empty())
             .unwrap_or(TOPDOWN_L1_MODEL_LABEL)
             .to_string();
@@ -3191,5 +3229,35 @@ mod tests {
         assert_eq!(ready.per_preset[1].tier_role, "mainline");
         assert_eq!(ready.per_preset[2].preset_id, TOPDOWN_L3_PRESET_ID);
         assert_eq!(ready.per_preset[2].tier_role, "top-decision");
+    }
+
+    #[test]
+    fn seed_serving_alias_and_topdown_spec_resolve_deterministically() {
+        assert_eq!(resolve_l1_model_alias("seed"), TOPDOWN_L1_SEED_MODEL_LABEL);
+        assert_eq!(
+            resolve_l1_model_alias("  Seed-Serving-Dev-Test  "),
+            TOPDOWN_L1_SEED_MODEL_LABEL
+        );
+        assert_eq!(
+            resolve_l1_model_alias("deepseek-v4.1-flash"),
+            "deepseek-v4.1-flash"
+        );
+
+        let seed_spec = topdown_seed_l1_spec();
+        assert_eq!(seed_spec.preset_id, TOPDOWN_L1_SEED_PRESET_ID);
+        assert_eq!(seed_spec.tier, TopDownTier::MechanicalOffload);
+        assert_eq!(seed_spec.engine_label, "claude");
+        assert_eq!(seed_spec.model_label, TOPDOWN_L1_SEED_MODEL_LABEL);
+        assert_eq!(seed_spec.model_profile, ModelProfile::Cheap);
+        assert_eq!(
+            seed_spec.execution_profile,
+            TOPDOWN_L1_SEED_EXECUTION_PROFILE
+        );
+        assert_eq!(seed_spec.initial_grade, SkillGrade::L1);
+        assert!(!seed_spec.lock_initial_grade);
+
+        let stack = topdown_default_stack(true, Some("seed"));
+        assert_eq!(stack.len(), 3);
+        assert_eq!(stack[2].model_label, TOPDOWN_L1_SEED_MODEL_LABEL);
     }
 }

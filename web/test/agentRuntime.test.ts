@@ -91,6 +91,7 @@ import {
   reduceQueueMutation,
   reduceSnapshot,
   resetDirectKeyQueue,
+  sessionFormatBadgeLabel,
   snapshotFromState,
   snapshotPredatesAction,
   SUPPORTED_NAMED_KEYS,
@@ -910,6 +911,53 @@ test("parseAgentsListResponse parses optional AR-4A session and telemetry fields
   };
   const parsedGemini = parseAgentsListResponse(geminiPayload);
   assert.equal(parsedGemini.agents[0].session?.format, "gemini_jsonl");
+
+  const formatCases = [
+    ["claude_jsonl", "claude"],
+    ["codex_rollout_jsonl", "codex"],
+    ["agy_full_jsonl", "agy"],
+    ["opencode_jsonl", "opencode"],
+    ["gemini_jsonl", "gemini"],
+    ["generic_jsonl", "generic"],
+  ] as const;
+  for (const [format, badge] of formatCases) {
+    assert.equal(sessionFormatBadgeLabel(format), badge);
+    const parsedFormat = parseAgentsListResponse({
+      agents: [
+        {
+          ...sampleDiscoveredTerminals()[0],
+          session: {
+            path: `/tmp/${format}.jsonl`,
+            format,
+            method: "process_open_fd",
+            confidence: "exact_fd",
+            native_session_id: "sess-fmt",
+            cwd: "/repo",
+          },
+        },
+      ],
+      count: 1,
+    });
+    assert.equal(parsedFormat.agents[0].session?.format, format);
+  }
+  assert.throws(() =>
+    parseAgentsListResponse({
+      agents: [
+        {
+          ...sampleDiscoveredTerminals()[0],
+          session: {
+            path: "/tmp/unknown.jsonl",
+            format: "unknown_jsonl",
+            method: "process_open_fd",
+            confidence: "exact_fd",
+            native_session_id: null,
+            cwd: null,
+          },
+        },
+      ],
+      count: 1,
+    }),
+  );
 });
 
 test("agentEventsUrl, validateAfterKey, and fetchAgentEventsWithFetch enforce AR-4A contracts and ETags", async () => {

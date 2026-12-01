@@ -350,3 +350,45 @@ test("GradingView declutters Episode Replay diagnostics into collapsible disclos
     "EpisodeRow right-hand metrics wrap cleanly on narrow screens",
   );
 });
+
+test("topdown-l1-seed and gemini driver presets normalize and group into T1 and T2 tiers", () => {
+  const catalog = normalizeGrading({
+    presets: [
+      {
+        preset_id: "topdown-l1-seed",
+        engine_label: "claude",
+        model_label: "model_api/seed-serving-dev-test-20261128",
+        model_profile: "cheap",
+        execution_profile: "seed-l1",
+        cost_rank: 8,
+        state: "active",
+        onboarded_grade: "l1",
+        calibrated_grade: "l1",
+        routing_grade: "l1",
+        driver: "claude",
+      },
+      {
+        preset_id: "topdown-l2-gemini",
+        engine_label: "gemini",
+        model_label: "gemini-2.5-pro",
+        model_profile: "default",
+        execution_profile: "gemini-mainline",
+        cost_rank: 22,
+        state: "active",
+        locked_grade: "l2",
+        routing_grade: "l2",
+        driver: "gemini",
+        lock_initial_grade: true,
+      },
+    ],
+  });
+  assert.equal(catalog.presets.length, 2);
+  const groups = groupByTopDownTier(catalog.presets);
+  const t1 = groups.find((g) => g.id === "t1");
+  const t2 = groups.find((g) => g.id === "t2");
+  assert.equal(t1?.presets[0]?.preset_id, "topdown-l1-seed");
+  assert.equal(t1?.presets[0]?.model_label, "model_api/seed-serving-dev-test-20261128");
+  assert.equal(t1?.presets[0]?.tier_role, "mechanical-offload");
+  assert.equal(t2?.presets[0]?.driver, "gemini");
+  assert.equal(t2?.presets[0]?.tier_role, "mainline");
+});

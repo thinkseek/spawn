@@ -3488,6 +3488,24 @@ export function describeAgentHealth(
   }
 }
 
+/** Compact badge label for a discovered `SessionFileFormat` value. */
+export function sessionFormatBadgeLabel(format: SessionFileFormat): string {
+  switch (format) {
+    case "claude_jsonl":
+      return "claude";
+    case "codex_rollout_jsonl":
+      return "codex";
+    case "agy_full_jsonl":
+      return "agy";
+    case "opencode_jsonl":
+      return "opencode";
+    case "gemini_jsonl":
+      return "gemini";
+    case "generic_jsonl":
+      return "generic";
+  }
+}
+
 export function describeSessionDiscovery(
   status: SessionDiscoveryStatus,
   locale: Locale,

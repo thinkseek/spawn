@@ -71,7 +71,8 @@ pub(crate) const USAGE: &str = "usage:
        topdown-l3-fable on claude / claude-fable-5-2, and locked l2 mainline preset
        topdown-l2-neon on agy / gemini-pro-orchestrator-neon; --with-l1 also seeds and
        onboards l1 mechanical-offload preset topdown-l1-mechanical on deepseek-v4 or
-       --l1-model, leaving existing presets untouched)
+       --l1-model (supports `seed` -> `model_api/seed-serving-dev-test-20261128`), leaving
+       existing presets untouched)
   spawn grade status [--json]
       (read-only catalog and PV5 28-day calibration window readiness status: presets with
        routing_grade, profile, driver, tier_role and reprobe_due, profiles, and
@@ -263,7 +264,9 @@ fn validate_init_topdown_flags(rest: &[String]) -> Result<(bool, Option<String>)
     let flags = Flags::parse_with_switches(rest, &["with-l1", "json"])?;
     only(&flags, &["l1-model"])?;
     let with_l1 = flags.switch("with-l1");
-    let l1_model = flags.get("l1-model");
+    let l1_model = flags
+        .get("l1-model")
+        .map(|raw| spawn_core::grading::resolve_l1_model_alias(&raw).to_string());
     if l1_model.is_some() && !with_l1 {
         return Err("--l1-model requires --with-l1".to_string());
     }
@@ -298,7 +301,8 @@ pub(crate) fn init_topdown(
     with_l1: bool,
     l1_model: Option<&str>,
 ) -> Result<Value, String> {
-    if let Some(label) = l1_model
+    let resolved_l1_model = l1_model.map(spawn_core::grading::resolve_l1_model_alias);
+    if let Some(label) = resolved_l1_model
         && !spawn_core::command::is_model_label(label)
     {
         return Err(format!(
@@ -306,7 +310,7 @@ pub(crate) fn init_topdown(
         ));
     }
     let existing = store.grading_catalog().map_err(|error| error.to_string())?;
-    let specs = topdown_default_stack(with_l1, l1_model);
+    let specs = topdown_default_stack(with_l1, resolved_l1_model);
     let mut created = Vec::new();
     let mut already_present = Vec::new();
 
@@ -1718,6 +1722,20 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ok, (true, Some("deepseek-v4.1-flash".to_string())));
+
+        let seed_alias = super::validate_init_topdown_flags(&[
+            "--with-l1".to_string(),
+            "--l1-model".to_string(),
+            "seed".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            seed_alias,
+            (
+                true,
+                Some(spawn_core::grading::TOPDOWN_L1_SEED_MODEL_LABEL.to_string())
+            )
+        );
     }
 
     #[test]

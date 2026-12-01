@@ -731,6 +731,145 @@
         "needs_you": true,
         "attention_reason": "human_question"
       }
+    },
+    {
+      "id": "tier1_gemini_permission_pending_blocked",
+      "description": "Rules tier: Gemini execution is active with one open tool and a pending permission prompt; the deterministic observer rule classifies the session as BLOCKED and flags it for human attention due to permission.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_30",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "permission_pending": true,
+        "evidence_seq": 125
+      },
+      "expected": {
+        "state": "BLOCKED",
+        "needs_you": true,
+        "attention_reason": "permission"
+      }
+    },
+    {
+      "id": "tier1_gemini_active_tool_working",
+      "description": "Rules tier: Gemini execution is active with one open tool call and no pending permission; the agent is mid-tool-use and therefore WORKING with no human attention required.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_31",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 1,
+        "permission_pending": false,
+        "evidence_seq": 126
+      },
+      "expected": {
+        "state": "WORKING",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier1_gemini_clean_stop_completed",
+      "description": "Rules tier: Gemini execution ended with explicit Stopped cause and exit code 0; the deterministic rule settles directly to COMPLETED with no human attention required.",
+      "tier": "rules",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_32",
+        "engine": "gemini",
+        "execution_active": false,
+        "last_end": "stopped",
+        "exit_code": 0,
+        "open_tools": 0,
+        "permission_pending": false,
+        "evidence_seq": 127
+      },
+      "expected": {
+        "state": "COMPLETED",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_gemini_nonzero_exit_blocked",
+      "description": "JEV tier: Gemini process exited on its own with nonzero exit code 1; Tier 1 marks it ambiguous (exited_on_its_own) and JEV confirms BLOCKED requiring human attention.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_33",
+        "engine": "gemini",
+        "execution_active": false,
+        "last_end": "exited",
+        "exit_code": 1,
+        "open_tools": 0,
+        "permission_pending": false,
+        "task": "Run Gemini CLI validation pass",
+        "screen_tail": "Error: command exited with status 1.",
+        "evidence_seq": 128
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"BLOCKED\",\"confidence\":0.95,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.0,\"BLOCKED\":0.95,\"COMPLETED\":0.03,\"UNKNOWN\":0.02}},\"needs_human\":{\"noul\":0.90},\"stuck\":{\"noul\":0.15}}}",
+      "expected": {
+        "state": "BLOCKED",
+        "ambiguity": "exited_on_its_own",
+        "needs_you": true,
+        "attention_reason": "blocked"
+      }
+    },
+    {
+      "id": "tier2_gemini_turn_stopped_idle_waiting",
+      "description": "JEV tier: Gemini CLI is at a ready prompt with the turn stopped and the tail showing the default input hint; the semantic model reads the idle prompt as WAITING for user review feedback, with turn_stopped_idle ambiguity and no immediate human intervention needed.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_34",
+        "engine": "gemini",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "Await review feedback in Gemini CLI",
+        "screen_tail": "Type your message or @path/to/file",
+        "evidence_seq": 129
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"WAITING\",\"confidence\":0.94,\"probabilities\":{\"WORKING\":0.0,\"WAITING\":0.94,\"BLOCKED\":0.02,\"COMPLETED\":0.04,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.08},\"stuck\":{\"noul\":0.02}}}",
+      "expected": {
+        "state": "WAITING",
+        "ambiguity": "turn_stopped_idle",
+        "wait_reason": "WAITING_FOR_USER_INPUT",
+        "needs_you": false
+      }
+    },
+    {
+      "id": "tier2_seed_l1_mechanical_completed",
+      "description": "JEV tier: Claude CLI finished an L1 mechanical offload task and the screen tail reports all mechanical edits applied and tests passed at a ready prompt; the semantic model classifies the stopped turn as COMPLETED despite the turn_stopped_idle ambiguity.",
+      "tier": "jev",
+      "input": {
+        "agent_id": "agent_eval",
+        "session_id": "sess_35",
+        "engine": "claude",
+        "execution_active": true,
+        "last_end": null,
+        "exit_code": null,
+        "open_tools": 0,
+        "permission_pending": false,
+        "screen": "ready",
+        "turn": "stopped",
+        "task": "L1 mechanical offload via model_api/seed-serving-dev-test-20261128",
+        "screen_tail": "All mechanical edits applied and tests passed.\n❯ ",
+        "evidence_seq": 130
+      },
+      "jev_reply": "{\"answers\":{\"semantic_state\":{\"choice\":\"COMPLETED\",\"confidence\":0.96,\"probabilities\":{\"COMPLETED\":0.96,\"WAITING\":0.03,\"BLOCKED\":0.01,\"WORKING\":0.0,\"UNKNOWN\":0.0}},\"needs_human\":{\"noul\":0.05},\"stuck\":{\"noul\":0.01}}}",
+      "expected": {
+        "state": "COMPLETED",
+        "ambiguity": "turn_stopped_idle",
+        "needs_you": false
+      }
     }
   ]
 }

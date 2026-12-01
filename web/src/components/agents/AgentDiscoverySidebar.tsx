@@ -3,6 +3,7 @@ import { Bot, Search, SquareTerminal } from "lucide-react";
 import type { ReadState, Roster, RosterAgent } from "../../agentRoster.ts";
 import {
   formatRssKib,
+  sessionFormatBadgeLabel,
   visibleAgentsForRole,
   type DiscoveredTerminal,
 } from "../../agentRuntime.ts";
@@ -385,10 +386,7 @@ export function AgentDiscoverySidebar({
                             )}
                             {terminal.session ? (
                               <Badge tone="purple">
-                                {terminal.session.format.replace(
-                                  /_(rollout_)?jsonl$/,
-                                  "",
-                                )}
+                                {sessionFormatBadgeLabel(terminal.session.format)}
                               </Badge>
                             ) : terminal.telemetry.discovery_status.status ===
                               "read_failed" ? (
