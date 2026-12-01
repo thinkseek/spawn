@@ -132,9 +132,14 @@ fn run() -> Result<(), ConfigError> {
     let listener = take_or_bind(&mut sockets, config.listen)?;
     let server =
         spawn(listener, &gateway, config.workers).map_err(|error| fail(error.to_string()))?;
-    let admin_server = match (&config.admin, admin_token) {
-        (Some(settings), Some(token)) => Some(start_admin(settings, &config, token, &gateway)?),
-        _ => None,
+    // The scratch lock lives as long as this function: until the drain
+    // is over.
+    let (admin_server, _scratch_lock) = match (&config.admin, admin_token) {
+        (Some(settings), Some(token)) => {
+            let (server, lock) = start_admin(settings, &config, token, &gateway)?;
+            (Some(server), Some(lock))
+        }
+        _ => (None, None),
     };
     let addr = server.addr();
     let primary = gateway.primary_key();
@@ -149,30 +154,32 @@ fn run() -> Result<(), ConfigError> {
 }
 
 /// The admin bridge on its own loopback listener, over the gateway's
-/// directories and respecting its uploads in flight; what a crash left of
-/// its scratch files is swept first.
+/// directories and respecting its uploads in flight. Its port is bound
+/// first, then its scratch directory claimed ([`admin::claim_scratch`]:
+/// another gateway's bridge holding it refuses this start, nothing
+/// touched), and only then is what a crash left there swept. The lock is
+/// returned, to be held while the bridge serves.
 fn start_admin(
     settings: &AdminConfig,
     config: &Config,
     token: AdminToken,
     gateway: &Gateway,
-) -> Result<Server, ConfigError> {
+) -> Result<(Server, admin::ScratchLock), ConfigError> {
     let fail = |message: String| ConfigError {
         message,
         exit_code: 1,
     };
-    match admin::sweep_scratch(&config.artifacts) {
-        Ok(0) => {}
-        Ok(swept) => {
-            eprintln!("spawn-node-gateway: admin bridge: {swept} abandoned scratch file(s) removed")
-        }
-        Err(error) => eprintln!(
-            "spawn-node-gateway: admin bridge: {}/.tmp not swept: {error}",
-            config.artifacts.display()
-        ),
-    }
     let listener = TcpListener::bind(settings.listen)
         .map_err(|error| fail(format!("admin bridge on {}: {error}", settings.listen)))?;
+    let (lock, swept) = admin::claim_scratch(&config.artifacts).map_err(|error| {
+        fail(format!(
+            "admin bridge: {}/.tmp not claimed: {error}",
+            config.artifacts.display()
+        ))
+    })?;
+    if swept > 0 {
+        eprintln!("spawn-node-gateway: admin bridge: {swept} abandoned scratch file(s) removed");
+    }
     let bridge = Arc::new(Admin::new(
         config.artifacts.clone(),
         config.results.clone(),
@@ -185,7 +192,7 @@ fn start_admin(
         "spawn-node-gateway: admin bridge on {} (loopback only, bearer token)",
         server.addr()
     );
-    Ok(server)
+    Ok((server, lock))
 }
 
 /// Answer signals until a stop (module doc), then drain `server`. `config`

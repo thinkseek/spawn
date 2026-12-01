@@ -224,29 +224,36 @@ pub(super) enum Spool {
 /// Why a node's stored result was not read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Unread {
-    /// Missing, or not the whole result it says it is: the node's fault
-    /// (`unreadable_result`).
+    /// Evidence against the result itself: a file of it missing (`404`), or
+    /// its metadata or log not the whole result it says it is. The node's
+    /// fault (`unreadable_result`).
     Unreadable(String),
-    /// The admin bridge could not be read before the judging's deadline (a
-    /// tunnel down, the gateway busy): nobody's fault, nothing settled.
+    /// The bridge, not the result: its transport or deadline, a refusal
+    /// (`401`, an unexpected status, `5xx` past the deadline) or a
+    /// malformed answer. Nobody's fault: nothing settled, the node not
+    /// struck.
     Unreached(String),
+    /// The judging was stopped while the result was read.
+    Stopped,
 }
 
 impl Spool {
     /// A node's stored result for `job_id` at `lease_epoch`
     /// ([`read_stored`]); through the bridge, transient trouble is tried
-    /// again until `deadline` ([`AdminBridge::read_stored`]).
+    /// again until `deadline`, and a stop ends it at once
+    /// ([`AdminBridge::read_stored`]).
     pub(super) fn read_stored(
         &self,
         job_id: &str,
         lease_epoch: i64,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<Stored, Unread> {
         match self {
             Self::Shared { results, .. } => {
                 read_stored(results, job_id, lease_epoch).map_err(Unread::Unreadable)
             }
-            Self::Bridge(bridge) => bridge.read_stored(job_id, lease_epoch, deadline),
+            Self::Bridge(bridge) => bridge.read_stored(job_id, lease_epoch, deadline, stopped),
         }
     }
 
@@ -278,8 +285,10 @@ impl Spool {
 
 /// How long connecting to the admin bridge may take.
 const ADMIN_CONNECT: Duration = Duration::from_secs(10);
-/// How long one read or write on the admin bridge may wait.
+/// How long one read or write on the admin bridge may wait without a byte.
 const ADMIN_IO: Duration = Duration::from_mins(2);
+/// How long one look of a wait lasts: a stop is seen within it.
+const ADMIN_SLICE: Duration = Duration::from_millis(150);
 /// How long a `PUT` waits for `100 Continue` (or an early refusal) before
 /// its body is sent anyway.
 const ADMIN_CONTINUE: Duration = Duration::from_secs(3);
@@ -326,60 +335,101 @@ pub(super) enum BridgeFault {
     /// The connection, the tunnel, a deadline, or the gateway's own
     /// trouble (`503`, `409` while a node uploads): worth another try.
     Transient(String),
-    /// An answer another try would not change: a refusal, a missing file,
-    /// a malformed answer, a result that is not whole.
+    /// An answer another try would not change: a refusal (`401`, an
+    /// unexpected status) or a malformed answer.
     Permanent(String),
+    /// The bridge answered `404`: no such file on the gateway.
+    Absent(String),
 }
 
 impl std::fmt::Display for BridgeFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transient(why) | Self::Permanent(why) => f.write_str(why),
+            Self::Transient(why) | Self::Permanent(why) | Self::Absent(why) => f.write_str(why),
         }
     }
 }
 
-/// The socket under one absolute deadline: every read and write waits at
-/// most until it (and at most [`ADMIN_IO`] at a time).
+/// Whether the judging was stopped (an owner's urgent landing): every wait
+/// on the bridge looks at it often and ends at once when it says so.
+pub(super) type Stopped<'a> = &'a dyn Fn() -> bool;
+
+/// A judging that is never stopped (publishing, reclaiming).
+fn never_stopped() -> bool {
+    false
+}
+
+/// The socket under one absolute deadline and a stop: every read and write
+/// waits in short slices ([`ADMIN_SLICE`]) until it moves, the deadline
+/// passes (`TimedOut`), [`ADMIN_IO`] passes without a byte (`TimedOut`), or
+/// the judging is stopped ([`stopped_error`]).
 struct Deadlined<'a> {
     stream: &'a TcpStream,
     until: std::cell::Cell<Instant>,
+    stopped: Stopped<'a>,
+}
+
+/// The error of a wait the judging's stop ended.
+fn stopped_error() -> std::io::Error {
+    std::io::Error::other("the judging was stopped")
 }
 
 impl<'a> Deadlined<'a> {
-    fn new(stream: &'a TcpStream, until: Instant) -> Self {
+    fn new(stream: &'a TcpStream, until: Instant, stopped: Stopped<'a>) -> Self {
         Self {
             stream,
             until: std::cell::Cell::new(until),
+            stopped,
         }
     }
 
-    fn left(&self) -> std::io::Result<Duration> {
-        let left = self.until.get().saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the deadline passed",
-            ))
-        } else {
-            Ok(left.min(ADMIN_IO))
+    /// `op` given each slice's timeout until it does not time out.
+    fn wait<T>(&self, mut op: impl FnMut(Duration) -> std::io::Result<T>) -> std::io::Result<T> {
+        let stalled = Instant::now() + ADMIN_IO;
+        loop {
+            if (self.stopped)() {
+                return Err(stopped_error());
+            }
+            let left = self
+                .until
+                .get()
+                .min(stalled)
+                .saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the deadline passed",
+                ));
+            }
+            match op(left.min(ADMIN_SLICE)) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                other => return other,
+            }
         }
     }
 }
 
 impl std::io::Read for Deadlined<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.left()?))?;
         let mut stream = self.stream;
-        std::io::Read::read(&mut stream, buf)
+        self.wait(|slice| {
+            stream.set_read_timeout(Some(slice))?;
+            std::io::Read::read(&mut stream, buf)
+        })
     }
 }
 
 impl std::io::Write for Deadlined<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.left()?))?;
         let mut stream = self.stream;
-        std::io::Write::write(&mut stream, buf)
+        self.wait(|slice| {
+            stream.set_write_timeout(Some(slice))?;
+            std::io::Write::write(&mut stream, buf)
+        })
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -459,11 +509,25 @@ impl AdminAnswer {
     /// own trouble, permanent otherwise.
     fn fault(&self, what: &str) -> BridgeFault {
         let why = format!("{what}: {}", self.said());
-        if matches!(self.status, 409 | 429 | 502 | 503 | 504) {
-            BridgeFault::Transient(why)
-        } else {
-            BridgeFault::Permanent(why)
+        match self.status {
+            404 => BridgeFault::Absent(why),
+            409 | 429 | 502 | 503 | 504 => BridgeFault::Transient(why),
+            _ => BridgeFault::Permanent(why),
         }
+    }
+}
+
+/// Why one read of a stored result failed.
+enum ReadFault {
+    /// The bridge's answer (or its absence).
+    Bridge(BridgeFault),
+    /// The files read are not the whole result they say they are.
+    Corrupt(String),
+}
+
+impl From<BridgeFault> for ReadFault {
+    fn from(fault: BridgeFault) -> Self {
+        Self::Bridge(fault)
     }
 }
 
@@ -538,7 +602,8 @@ impl AdminBridge {
                 "{ADMIN_TOKEN_FILE_ENV} {shown} must be a regular file"
             ));
         }
-        let mode = meta.mode() & 0o777;
+        // Setuid, setgid and sticky bits count too: exactly 0400 or 0600.
+        let mode = meta.mode() & 0o7777;
         if mode != 0o400 && mode != 0o600 {
             return Err(format!(
                 "{ADMIN_TOKEN_FILE_ENV} {shown} has mode {mode:o}: must be 0400 or 0600"
@@ -577,6 +642,7 @@ impl AdminBridge {
         target: &str,
         upload: Upload<'_>,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<AdminAnswer, BridgeFault> {
         use std::fmt::Write as _;
         use std::io::Write as _;
@@ -601,8 +667,8 @@ impl AdminBridge {
         }
         let stream = TcpStream::connect_timeout(&self.addr, ADMIN_CONNECT.min(left))
             .map_err(|error| io_fault(&what, &error))?;
-        let mut writer = Deadlined::new(&stream, deadline);
-        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline));
+        let mut writer = Deadlined::new(&stream, deadline, stopped);
+        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline, stopped));
         let mut head = format!(
             "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
              Connection: close\r\n",
@@ -638,38 +704,56 @@ impl AdminBridge {
         }
     }
 
-    /// What comes first after a `PUT`'s head, waiting at most
-    /// [`ADMIN_CONTINUE`] (within the deadline).
+    /// What comes first after a `PUT`'s head: the whole of it (a status
+    /// line and every header) within [`ADMIN_CONTINUE`] (and the deadline),
+    /// or nothing at all (then the body goes anyway); bytes that begin an
+    /// answer but do not finish its head in time are an error, and no body
+    /// is sent. A `100 Continue` must frame no body of its own.
     fn interim(reader: &mut AdminReader<'_>, deadline: Instant) -> std::io::Result<Interim> {
         use std::io::BufRead as _;
         reader
             .get_ref()
             .until
             .set(deadline.min(Instant::now() + ADMIN_CONTINUE));
-        let waited = reader.fill_buf().map(<[u8]>::is_empty);
-        reader.get_ref().until.set(deadline);
-        match waited {
-            Ok(true) => Err(std::io::Error::new(
+        let waited = match reader.fill_buf() {
+            Ok(bytes) if bytes.is_empty() => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the bridge closed before answering",
             )),
-            Ok(false) => {
-                let (status, headers) = Self::head(reader)?;
-                if status == 100 {
-                    Ok(Interim::Continue)
-                } else {
-                    Self::finish(reader, status, headers, false).map(Interim::Final)
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) =>
-            {
-                Ok(Interim::Silent)
-            }
+            Ok(_) => Self::head(reader).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(None),
             Err(error) => Err(error),
+        };
+        reader.get_ref().until.set(deadline);
+        match waited? {
+            None => Ok(Interim::Silent),
+            Some((100, headers)) => {
+                Self::interim_framing(&headers)?;
+                Ok(Interim::Continue)
+            }
+            Some((status, headers)) => {
+                Self::finish(reader, status, headers, false).map(Interim::Final)
+            }
+        }
+    }
+
+    /// A `100 Continue` frames nothing: no `Transfer-Encoding`, and at most
+    /// one `Content-Length`, of 0.
+    fn interim_framing(headers: &[(String, String)]) -> std::io::Result<()> {
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+        let named = |name: &str| {
+            headers
+                .iter()
+                .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        if !named("Transfer-Encoding").is_empty() {
+            return Err(bad("a 100 Continue with a Transfer-Encoding"));
+        }
+        match named("Content-Length").as_slice() {
+            [] | ["0"] => Ok(()),
+            _ => Err(bad("a 100 Continue with a body's length")),
         }
     }
 
@@ -731,6 +815,7 @@ impl AdminBridge {
             if status != 100 {
                 return Self::finish(reader, status, headers, head_only);
             }
+            Self::interim_framing(&headers)?;
         }
     }
 
@@ -796,7 +881,7 @@ impl AdminBridge {
     ) -> Result<Option<u64>, BridgeFault> {
         let target = Self::artifact_target(digest);
         let what = format!("the admin bridge HEAD {target}");
-        let answer = self.call("HEAD", &target, Upload::Empty, deadline)?;
+        let answer = self.call("HEAD", &target, Upload::Empty, deadline, &never_stopped)?;
         match answer.status {
             200 => answer
                 .header(ADMIN_ARTIFACT_SIZE)
@@ -824,7 +909,7 @@ impl AdminBridge {
         }
         let target = Self::artifact_target(&published.digest);
         let answer = self
-            .call("PUT", &target, Upload::File(file), deadline)
+            .call("PUT", &target, Upload::File(file), deadline, &never_stopped)
             .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
             Ok(())
@@ -844,6 +929,7 @@ impl AdminBridge {
                 target,
                 Upload::Bytes(bytes),
                 Instant::now() + ADMIN_IO,
+                &never_stopped,
             )
             .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
@@ -862,53 +948,76 @@ impl AdminBridge {
         lease_epoch: i64,
         file: &str,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<Vec<u8>, BridgeFault> {
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/{file}");
-        let answer = self.call("GET", &target, Upload::Empty, deadline)?;
+        let answer = self.call("GET", &target, Upload::Empty, deadline, stopped)?;
         match answer.status {
             200 => Ok(answer.body),
             _ => Err(answer.fault(&format!("the admin bridge GET {target}"))),
         }
     }
 
-    /// One try of [`read_stored`] over the bridge: a result that is not
-    /// whole is a permanent fault.
+    /// One try of [`read_stored`] over the bridge: the bridge's trouble, or
+    /// what the stored files themselves say ([`Unread::Unreadable`] when
+    /// they are not the whole result).
     fn try_read_stored(
         &self,
         job_id: &str,
         lease_epoch: i64,
         deadline: Instant,
-    ) -> Result<Stored, BridgeFault> {
-        let line = self.result_file(job_id, lease_epoch, "meta.json", deadline)?;
-        let meta = stored_meta(&line, job_id, lease_epoch).map_err(BridgeFault::Permanent)?;
-        let log = self.result_file(job_id, lease_epoch, "log", deadline)?;
-        bound_log(meta, log).map_err(BridgeFault::Permanent)
+        stopped: Stopped<'_>,
+    ) -> Result<Stored, ReadFault> {
+        let line = self.result_file(job_id, lease_epoch, "meta.json", deadline, stopped)?;
+        let meta = stored_meta(&line, job_id, lease_epoch).map_err(ReadFault::Corrupt)?;
+        let log = self.result_file(job_id, lease_epoch, "log", deadline, stopped)?;
+        bound_log(meta, log).map_err(ReadFault::Corrupt)
     }
 
-    /// [`read_stored`] over the bridge: transient trouble tried again (a
-    /// pause doubling from [`ADMIN_RETRY_FIRST`]) until `deadline`
-    /// ([`Unread::Unreached`] then); a missing or broken result is the
-    /// node's ([`Unread::Unreadable`]).
+    /// [`read_stored`] over the bridge. Only evidence against the result
+    /// itself (a file of it `404`, its files not the whole result) is the
+    /// node's ([`Unread::Unreadable`]); transient trouble is tried again (a
+    /// pause doubling from [`ADMIN_RETRY_FIRST`]) until `deadline`, and any
+    /// other trouble of the bridge's is [`Unread::Unreached`]. A stop is
+    /// looked at before every try and through every wait and pause, and
+    /// ends the read at once ([`Unread::Stopped`]).
     pub(super) fn read_stored(
         &self,
         job_id: &str,
         lease_epoch: i64,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<Stored, Unread> {
         let mut pause = ADMIN_RETRY_FIRST;
         loop {
-            match self.try_read_stored(job_id, lease_epoch, deadline) {
-                Ok(stored) => return Ok(stored),
-                Err(BridgeFault::Permanent(why)) => return Err(Unread::Unreadable(why)),
-                Err(BridgeFault::Transient(why)) => {
-                    if Instant::now() + pause >= deadline {
-                        return Err(Unread::Unreached(why));
-                    }
-                    eprintln!("integrate: {why}; read again in {} ms", pause.as_millis());
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(ADMIN_RETRY_MOST);
-                }
+            if stopped() {
+                return Err(Unread::Stopped);
             }
+            let why = match self.try_read_stored(job_id, lease_epoch, deadline, stopped) {
+                Ok(stored) => return Ok(stored),
+                Err(_) if stopped() => return Err(Unread::Stopped),
+                Err(ReadFault::Corrupt(why) | ReadFault::Bridge(BridgeFault::Absent(why))) => {
+                    return Err(Unread::Unreadable(why));
+                }
+                Err(ReadFault::Bridge(BridgeFault::Permanent(why))) => {
+                    return Err(Unread::Unreached(why));
+                }
+                Err(ReadFault::Bridge(BridgeFault::Transient(why))) => why,
+            };
+            if Instant::now() + pause >= deadline {
+                return Err(Unread::Unreached(why));
+            }
+            eprintln!("integrate: {why}; read again in {} ms", pause.as_millis());
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                if stopped() {
+                    return Err(Unread::Stopped);
+                }
+                std::thread::sleep(
+                    ADMIN_SLICE.min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+            pause = (pause * 2).min(ADMIN_RETRY_MOST);
         }
     }
 
@@ -920,7 +1029,7 @@ impl AdminBridge {
         deadline: Instant,
     ) -> Result<(), BridgeFault> {
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}");
-        let answer = self.call("DELETE", &target, Upload::Empty, deadline)?;
+        let answer = self.call("DELETE", &target, Upload::Empty, deadline, &never_stopped)?;
         match answer.status {
             200 | 404 => Ok(()),
             _ => Err(answer.fault(&format!("the admin bridge DELETE {target}"))),
@@ -2349,21 +2458,22 @@ pub(super) fn next_for(kind: RemoteJobKind, next: FaultNext) -> FaultNext {
 /// node from the job, makes a third strike `degraded` and refunds the
 /// strike of a poison pill. A verdict (believed or not: the run was valid)
 /// is judged once per completion by `spawn_remote_job_valid`, which puts
-/// the node's strikes back to 0 and leaves `degraded` as it is; it answers
-/// `None` like a self-fenced run, which changes nothing here. Never
-/// anything toward a task's halts or back-offs.
+/// the node's strikes back to 0 and leaves `degraded` as it is. A
+/// self-fenced run changes nothing here. Never anything toward a task's
+/// halts or back-offs.
 pub(super) fn settle(
     store: &PostgresStore,
     job: &RemoteJob,
     judged: &Judged,
-) -> Result<Option<FaultOutcome>, String> {
+) -> Result<Settlement, String> {
     let Some(next) = judged.next else {
-        if judged.verdict.is_some() {
-            store
-                .remote_job_valid(&job.job_id, job.lease_epoch)
-                .map_err(|error| format!("its valid run not judged: {error}"))?;
+        if judged.verdict.is_none() {
+            return Ok(Settlement::Nothing);
         }
-        return Ok(None);
+        return store
+            .remote_job_valid(&job.job_id, job.lease_epoch)
+            .map(|applied| Settlement::Valid { applied })
+            .map_err(|error| format!("its valid run not judged: {error}"));
     };
     store
         .remote_job_fault(
@@ -2373,8 +2483,43 @@ pub(super) fn settle(
             judged.strike,
             next_for(job.kind, next),
         )
-        .map(Some)
+        .map(Settlement::Fault)
         .map_err(|error| format!("its fault not judged: {error}"))
+}
+
+/// What [`settle`] did on the ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Settlement {
+    /// Nothing to judge: a self-fenced run.
+    Nothing,
+    /// A valid run, `applied` when this call closed the epoch (`false`:
+    /// the epoch was not, or no longer, the completed one).
+    Valid { applied: bool },
+    /// A fault judged ([`FaultOutcome`]).
+    Fault(FaultOutcome),
+}
+
+impl Settlement {
+    /// The fault judged, if any.
+    pub(super) fn fault(self) -> Option<FaultOutcome> {
+        match self {
+            Self::Fault(outcome) => Some(outcome),
+            Self::Nothing | Self::Valid { .. } => None,
+        }
+    }
+
+    /// Whether this settlement closed the run's epoch for good: a valid run
+    /// the ledger recorded, or a fault applied that moves the job on
+    /// (requeued, local, dead letter). Only then is the gateway's copy of
+    /// the result no longer needed; a kept job (`Keep`), a fault not
+    /// applied, a valid run not recorded and nothing settled all leave it.
+    pub(super) fn closes_epoch(self) -> bool {
+        match self {
+            Self::Valid { applied } => applied,
+            Self::Fault(FaultOutcome::Applied { next, .. }) => next != FaultNext::Keep,
+            Self::Fault(FaultOutcome::NotApplied) | Self::Nothing => false,
+        }
+    }
 }
 
 /// Where a task's candidate gate is judged (design §12.2 S5): unset, empty
@@ -2736,6 +2881,8 @@ pub(super) enum Settled {
     Requeued,
     /// Judged here, for this reason.
     Local(String),
+    /// The judging was stopped while the result was read.
+    Stopped,
 }
 
 /// What M3a or M3b makes of a node's judged run when it gave a verdict:
@@ -3019,6 +3166,7 @@ impl Primary {
     /// gets a whole wait again; a completed run is judged ([`Self::completed`];
     /// `test_database` as [`PrimaryRequest::test_database`]).
     /// The nodes' sweep is the integrator pass's own, never run here.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn follow(
         &self,
         store: &PostgresStore,
@@ -3104,10 +3252,15 @@ impl Primary {
                     given,
                     test_database,
                     started + self.settings.limit,
+                    stopped,
                 ) {
                     Settled::Believed(outcome) => return outcome,
                     Settled::Requeued => since = Instant::now(),
                     Settled::Local(why) => return PrimaryOutcome::Local { why },
+                    Settled::Stopped => {
+                        Self::abandon(store, job_id);
+                        return PrimaryOutcome::Stopped;
+                    }
                 },
                 Look::Ended(state) => {
                     return PrimaryOutcome::Local {
@@ -3135,8 +3288,10 @@ impl Primary {
     /// is settled on the ledger (strike, exclusion, poison pill) and
     /// either waits for another node or is judged here.
     /// `deadline` bounds the reading of the stored result (the judging's
-    /// own); the gateway's copy of it is reclaimed only once the ledger
-    /// confirms the run settled ([`Self::reclaim_if_settled`]).
+    /// own), and `stopped` ends it at once; the gateway's copy of it is
+    /// reclaimed only once the ledger confirms the run's epoch closed
+    /// ([`Self::reclaim_if_settled`]).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn completed(
         &self,
         store: &PostgresStore,
@@ -3145,9 +3300,10 @@ impl Primary {
         given: &Value,
         test_database: bool,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Settled {
         let job_id = &row.job_id;
-        let stored = match self.stored_of(store, task, row, deadline) {
+        let stored = match self.stored_of(store, task, row, deadline, stopped) {
             Ok(stored) => stored,
             Err(settled) => return settled,
         };
@@ -3205,7 +3361,7 @@ impl Primary {
         let settled = settle(store, row, &judged);
         self.reclaim_if_settled(row, &settled);
         match &settled {
-            Ok(Some(FaultOutcome::Applied { next, poison, .. })) => println!(
+            Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \
                  next {:?}{}",
                 judged.evidence,
@@ -3218,11 +3374,15 @@ impl Primary {
                     ""
                 }
             ),
-            Ok(Some(FaultOutcome::NotApplied) | None) => {}
+            Ok(
+                Settlement::Fault(FaultOutcome::NotApplied)
+                | Settlement::Nothing
+                | Settlement::Valid { .. },
+            ) => {}
             Err(error) => eprintln!("integrate: task {task}'s node gate {job_id}: {error}"),
         }
         match settled {
-            Ok(Some(FaultOutcome::Applied {
+            Ok(Settlement::Fault(FaultOutcome::Applied {
                 next: FaultNext::Queued,
                 ..
             })) => Settled::Requeued,
@@ -3236,19 +3396,21 @@ impl Primary {
     /// `row`'s stored result, or what its absence comes to: a result that
     /// is missing or not whole is the node's fault (settled so); one the
     /// admin bridge could not deliver before `deadline` is nobody's (nothing
-    /// settled, the node not struck), and judged here.
+    /// settled, the node not struck), and judged here; a stop while it is
+    /// read settles nothing either.
     fn stored_of(
         &self,
         store: &PostgresStore,
         task: i64,
         row: &RemoteJob,
         deadline: Instant,
+        stopped: Stopped<'_>,
     ) -> Result<Stored, Settled> {
         let job_id = &row.job_id;
         match self
             .settings
             .spool
-            .read_stored(job_id, row.lease_epoch, deadline)
+            .read_stored(job_id, row.lease_epoch, deadline, stopped)
         {
             Ok(stored) => Ok(stored),
             Err(Unread::Unreadable(error)) => {
@@ -3265,15 +3427,20 @@ impl Primary {
                 "{job_id}'s result could not be fetched through the admin bridge before the \
                  judging's deadline (its node is not struck): {error}"
             ))),
+            Err(Unread::Stopped) => Err(Settled::Stopped),
         }
     }
 
     /// The gateway's copy of `row`'s result reclaimed once the ledger
-    /// confirmed the run settled (its valid run recorded, or its fault
-    /// applied): never before, so a crash or a ledger error loses no result
-    /// the epoch still needs.
-    fn reclaim_if_settled(&self, row: &RemoteJob, settled: &Result<Option<FaultOutcome>, String>) {
-        if matches!(settled, Ok(None | Some(FaultOutcome::Applied { .. }))) {
+    /// confirmed this settlement closed the run's epoch
+    /// ([`Settlement::closes_epoch`]): never before, so a crash, a ledger
+    /// error, a kept job or a settlement the ledger did not apply loses no
+    /// result the epoch still needs.
+    pub(super) fn reclaim_if_settled(&self, row: &RemoteJob, settled: &Result<Settlement, String>) {
+        if settled
+            .as_ref()
+            .is_ok_and(|settlement| settlement.closes_epoch())
+        {
             self.settings.spool.reclaim(&row.job_id, row.lease_epoch);
         }
     }
@@ -4576,7 +4743,7 @@ pub(super) mod tests {
         };
         let stored = read_stored(results, job, row.lease_epoch).unwrap();
         let judged = judge_stored(&stored, &job_inputs());
-        let outcome = settle(&ledger.store, &row, &judged).unwrap();
+        let outcome = settle(&ledger.store, &row, &judged).unwrap().fault();
         (judged, outcome)
     }
 
