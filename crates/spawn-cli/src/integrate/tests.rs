@@ -3661,3 +3661,468 @@ fn integrate_d6_corrupt_cas_tree_fails_closed_and_absent_oid_returns_not_in_d6()
     ));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// A [`spawn_host::RefLedger`] wrapper that counts `get_snapshot` calls so a
+/// test can prove `Judge::d6_is_ancestor` resolves nodes from the local CAS
+/// first and only touches the ledger for snapshots the CAS lacks.
+struct CountingLedger {
+    inner: TestBorderLedger,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingLedger {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: TestBorderLedger::default(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn get_snapshot_calls(&self) -> usize {
+        self.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl spawn_host::RefLedger for CountingLedger {
+    fn record_snapshot(
+        &self,
+        id: &spawn_cas::Digest,
+        git_oid: &spawn_cas::GitOid,
+        tree: &spawn_cas::Digest,
+        parents: &[spawn_cas::Digest],
+        project: &str,
+        created_at_ms: i64,
+    ) -> Result<spawn_cas::Digest, spawn_host::D6StoreError> {
+        self.inner
+            .record_snapshot(id, git_oid, tree, parents, project, created_at_ms)
+    }
+
+    fn get_snapshot(
+        &self,
+        id: &spawn_cas::Digest,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_snapshot(id)
+    }
+
+    fn get_snapshot_by_oid(
+        &self,
+        git_oid: &spawn_cas::GitOid,
+    ) -> Result<Option<spawn_host::LedgerSnapshot>, spawn_host::D6StoreError> {
+        self.inner.get_snapshot_by_oid(git_oid)
+    }
+
+    fn cas_ref(
+        &self,
+        project: &str,
+        name: &str,
+        kind: spawn_host::D6RefKind,
+        expected: Option<&spawn_cas::Digest>,
+        new_snapshot: &spawn_cas::Digest,
+        reason: &str,
+    ) -> Result<u64, spawn_host::D6StoreError> {
+        self.inner
+            .cas_ref(project, name, kind, expected, new_snapshot, reason)
+    }
+
+    fn land_main_ref(
+        &self,
+        project: &str,
+        name: &str,
+        expected_base: Option<&spawn_cas::Digest>,
+        new_snapshot: &spawn_cas::Digest,
+        task_id: Option<i64>,
+        reason: &str,
+    ) -> Result<u64, spawn_host::D6StoreError> {
+        self.inner
+            .land_main_ref(project, name, expected_base, new_snapshot, task_id, reason)
+    }
+
+    fn list_refs(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<spawn_host::LedgerRef>, spawn_host::D6StoreError> {
+        self.inner.list_refs(project)
+    }
+}
+
+/// Unique scratch directory for the CAS-first ancestry test.
+fn ancestor_cas_tmp_dir() -> std::path::PathBuf {
+    let tmp = std::env::temp_dir().join(format!(
+        "spawn-d6-ancestor-cas-{}-{}-{:?}",
+        std::process::id(),
+        fastrand_name(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create test tmp");
+    tmp
+}
+
+/// Put one snapshot envelope into a local `CasMerkleStore`.
+fn put_ancestor_snapshot(
+    cas: &spawn_host::CasMerkleStore,
+    tree: &spawn_cas::Digest,
+    parents: Vec<spawn_cas::Digest>,
+    body: &[u8],
+) -> spawn_cas::Digest {
+    let snapshot = spawn_cas::Snapshot {
+        tree: tree.clone(),
+        parents,
+        commit_body: body.to_vec(),
+    };
+    cas.cas()
+        .put_merkle_snapshot(&snapshot)
+        .expect("put merkle snapshot")
+}
+
+/// Build a `D6Workspace` backed by a counting ledger for one case directory.
+fn ancestor_d6(
+    tmp: &std::path::Path,
+    case: &str,
+    cas: std::sync::Arc<spawn_host::CasMerkleStore>,
+    ledger: std::sync::Arc<CountingLedger>,
+) -> spawn_host::D6Workspace<CountingLedger> {
+    spawn_host::D6Workspace::new(
+        "ancestor-cas",
+        tmp.join(format!("root-{case}")),
+        cas,
+        ledger,
+        spawn_host::DEFAULT_MAX_FILE_BYTES,
+    )
+}
+
+/// Case A: a three-commit chain (`root <- mid <- desc`) wholly in the local
+/// CAS resolves ancestry with zero ledger reads; a disjoint chain costs zero
+/// ledger reads on the negative walk too.
+fn ancestor_case_local_cas_chain(tmp: &std::path::Path, empty_tree: &spawn_cas::Digest) {
+    let cas_a = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(tmp.join("cas-a")).expect("open cas a"),
+    );
+    cas_a.cas().put_empty_tree().expect("empty tree a");
+    let root = put_ancestor_snapshot(cas_a.as_ref(), empty_tree, vec![], b"root commit body\n");
+    let mid = put_ancestor_snapshot(
+        cas_a.as_ref(),
+        empty_tree,
+        vec![root.clone()],
+        b"middle body\n",
+    );
+    let desc = put_ancestor_snapshot(
+        cas_a.as_ref(),
+        empty_tree,
+        vec![mid.clone()],
+        b"desc body\n",
+    );
+    let ledger_a = CountingLedger::new();
+    let d6_a = ancestor_d6(tmp, "a", cas_a.clone(), ledger_a.clone());
+    assert!(
+        super::Judge::d6_is_ancestor(&d6_a, &root, &desc).expect("ancestor walk ok"),
+        "root must be an ancestor of desc using only local CAS snapshots"
+    );
+    assert_eq!(
+        ledger_a.get_snapshot_calls(),
+        0,
+        "every BFS node must come from the local CAS, not the RefLedger"
+    );
+
+    let other_root = put_ancestor_snapshot(cas_a.as_ref(), empty_tree, vec![], b"other root\n");
+    let other_desc = put_ancestor_snapshot(
+        cas_a.as_ref(),
+        empty_tree,
+        vec![other_root.clone()],
+        b"other desc\n",
+    );
+    assert!(
+        !super::Judge::d6_is_ancestor(&d6_a, &root, &other_desc).expect("disjoint walk ok"),
+        "a disjoint chain must not be reported as an ancestor"
+    );
+    assert_eq!(
+        ledger_a.get_snapshot_calls(),
+        0,
+        "the negative walk must also stay on the local CAS"
+    );
+}
+
+/// Case B: the middle envelope is absent from the CAS but recorded in the
+/// ledger; the walk reads it from the ledger exactly once and reaches `anc`.
+fn ancestor_case_ledger_fallback(tmp: &std::path::Path, empty_tree: &spawn_cas::Digest) {
+    use spawn_host::RefLedger as _;
+
+    let cas_b = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(tmp.join("cas-b")).expect("open cas b"),
+    );
+    cas_b.cas().put_empty_tree().expect("empty tree b");
+    let anc = put_ancestor_snapshot(cas_b.as_ref(), empty_tree, vec![], b"ancestor root\n");
+    let ledger_only = spawn_cas::Snapshot {
+        tree: empty_tree.clone(),
+        parents: vec![anc.clone()],
+        commit_body: b"ledger-only middle\n".to_vec(),
+    };
+    // Canonical id exactly as `put_merkle_snapshot` computes it, without
+    // writing the envelope into cas_b.
+    let middle_id =
+        spawn_cas::sha256_of(&ledger_only.encode().expect("encode ledger-only snapshot"));
+    let desc_b = put_ancestor_snapshot(
+        cas_b.as_ref(),
+        empty_tree,
+        vec![middle_id.clone()],
+        b"desc over the ledger-only middle\n",
+    );
+    let ledger_b = CountingLedger::new();
+    let zero_oid = spawn_cas::GitOid::parse_hex(&"0".repeat(40)).expect("zero git oid");
+    ledger_b
+        .inner
+        .record_snapshot(
+            &middle_id,
+            &zero_oid,
+            empty_tree,
+            std::slice::from_ref(&anc),
+            "ancestor-cas",
+            1_700_000_000_000,
+        )
+        .expect("seed the ledger-only middle row");
+    let d6_b = ancestor_d6(tmp, "b", cas_b.clone(), ledger_b.clone());
+    assert!(
+        super::Judge::d6_is_ancestor(&d6_b, &anc, &desc_b).expect("fallback ancestor walk ok"),
+        "ancestor must be reached through the CAS-missing, ledger-present middle"
+    );
+    assert_eq!(
+        ledger_b.get_snapshot_calls(),
+        1,
+        "only the CAS-missing middle may fall back to one RefLedger read"
+    );
+}
+
+/// Case C: a corrupt snapshot object is a real CAS error, not a missing one:
+/// it propagates and must not trigger the ledger fallback.
+fn ancestor_case_corruption_propagates(tmp: &std::path::Path, empty_tree: &spawn_cas::Digest) {
+    let cas_c = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(tmp.join("cas-c")).expect("open cas c"),
+    );
+    let anc_c = put_ancestor_snapshot(cas_c.as_ref(), empty_tree, vec![], b"case c ancestor\n");
+    let corrupt_id = put_ancestor_snapshot(
+        cas_c.as_ref(),
+        empty_tree,
+        vec![anc_c.clone()],
+        b"corrupt me\n",
+    );
+    let object_path = cas_c.cas().object_path(&corrupt_id);
+    std::fs::remove_file(&object_path).expect("remove the real snapshot object");
+    std::fs::write(&object_path, b"corrupt-bytes").expect("plant a corrupt object");
+    let ledger_c = CountingLedger::new();
+    let d6_c = ancestor_d6(tmp, "c", cas_c.clone(), ledger_c.clone());
+    let error = super::Judge::d6_is_ancestor(&d6_c, &anc_c, &corrupt_id)
+        .expect_err("a corrupt CAS snapshot must propagate rather than fall back");
+    assert!(
+        error.contains("hashes to") || error.contains("CAS error") || error.contains("malformed"),
+        "expected a CAS corruption error, got: {error}"
+    );
+    assert_eq!(
+        ledger_c.get_snapshot_calls(),
+        0,
+        "corruption must not be swallowed into the RefLedger fallback"
+    );
+}
+
+/// Case D: a chain mixing a legacy `spawn-snapshot-v1` root (as
+/// `publish_snapshot`/border imports write) with native `spawn-commit-v2`
+/// commits (as the D6 commit path writes) resolves entirely from the local
+/// CAS with zero ledger reads; the walk must decode both object formats.
+fn ancestor_case_commit_v2_chain(tmp: &std::path::Path, empty_tree: &spawn_cas::Digest) {
+    use spawn_cas::{CommitActor, CommitIntent, CommitOrigin, CommitV2, WorkBoundary, WorkChange};
+
+    let cas_d = std::sync::Arc::new(
+        spawn_host::CasMerkleStore::open(tmp.join("cas-d")).expect("open cas d"),
+    );
+    cas_d.cas().put_empty_tree().expect("empty tree d");
+    let v1_root = put_ancestor_snapshot(cas_d.as_ref(), empty_tree, vec![], b"v1 main root\n");
+    let v2_mid = cas_d
+        .cas()
+        .put_commit_v2(&CommitV2 {
+            tree: empty_tree.clone(),
+            parents: vec![v1_root.clone()],
+            at_ms: 1_700_000_000_100,
+            actor: CommitActor::Agent {
+                id: "agent-d".to_string(),
+                execution_id: None,
+                model_label: None,
+                preset_id: None,
+            },
+            intent: CommitIntent {
+                origin: CommitOrigin::Work {
+                    change: WorkChange::Edit,
+                    boundary: WorkBoundary::Checkpoint,
+                },
+                task_id: Some(252),
+                transcript_ref: None,
+                message: "v2 middle".to_string(),
+            },
+            git_compat_body: None,
+        })
+        .expect("put v2 middle commit");
+    let v2_desc = cas_d
+        .cas()
+        .put_commit_v2(&CommitV2 {
+            tree: empty_tree.clone(),
+            parents: vec![v2_mid.clone()],
+            at_ms: 1_700_000_000_200,
+            actor: CommitActor::Agent {
+                id: "agent-d".to_string(),
+                execution_id: None,
+                model_label: None,
+                preset_id: None,
+            },
+            intent: CommitIntent {
+                origin: CommitOrigin::Work {
+                    change: WorkChange::Edit,
+                    boundary: WorkBoundary::Checkpoint,
+                },
+                task_id: Some(252),
+                transcript_ref: None,
+                message: "v2 desc".to_string(),
+            },
+            git_compat_body: None,
+        })
+        .expect("put v2 desc commit");
+    let ledger_d = CountingLedger::new();
+    let d6_d = ancestor_d6(tmp, "d", cas_d.clone(), ledger_d.clone());
+    assert!(
+        super::Judge::d6_is_ancestor(&d6_d, &v1_root, &v2_desc)
+            .expect("mixed-format ancestor walk ok"),
+        "a v1 snapshot root must be an ancestor of a v2 commit descendant via local CAS"
+    );
+    assert_eq!(
+        ledger_d.get_snapshot_calls(),
+        0,
+        "both commit formats must resolve from the local CAS without ledger reads"
+    );
+}
+
+/// `d6_is_ancestor` walks a multi-commit chain from the local `CasMerkleStore`
+/// with zero `RefLedger::get_snapshot` calls when every commit object is on
+/// disk (both `spawn-snapshot-v1` and native `spawn-commit-v2`); a node
+/// missing from the CAS falls back to the ledger exactly once; and a real CAS
+/// corruption propagates instead of triggering the fallback.
+#[test]
+fn d6_is_ancestor_reads_local_cas_first_and_falls_back_to_ledger() {
+    let tmp = ancestor_cas_tmp_dir();
+    let empty_tree = spawn_cas::empty_tree_digest();
+    ancestor_case_local_cas_chain(&tmp, &empty_tree);
+    ancestor_case_ledger_fallback(&tmp, &empty_tree);
+    ancestor_case_corruption_propagates(&tmp, &empty_tree);
+    ancestor_case_commit_v2_chain(&tmp, &empty_tree);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// When `main` advances externally on the mission source and is fetched into
+/// the bare mirror while a worker branch is already in D6 (and the new main is
+/// not), the `judge_pushed` main-sync helper imports the mirror into D6 with
+/// the border adapter and the previously failing
+/// `Judge::store_conflict_markers` call then succeeds instead of reporting
+/// `commit <main> missing from D6 RefLedger`.
+#[test]
+fn judge_main_sync_imports_external_main_before_conflict_markers() {
+    let tag = format!("d6-judge-main-sync-{}", fastrand_name());
+    let (base, source, root, mirror, store) = world(&tag);
+    let mirror_s = mirror.to_string_lossy().into_owned();
+    let agent = "alice";
+
+    // The agent's branch is forked from the seeded main, gets a non-overlapping
+    // file, is committed in D6 and exported/pushed into the mirror/source.
+    agent_with_work(&store, &mirror, &source, agent, |directory| {
+        std::fs::write(directory.join("worker-only.txt"), b"worker work\n")
+            .expect("write worker file");
+    });
+    let worker_hex = store
+        .branch_snapshot(agent)
+        .expect("query worker branch snapshot")
+        .expect("worker branch must be in D6")
+        .git_oid
+        .to_hex();
+
+    // Main then advances OUTSIDE D6: a new commit on the source is pushed and
+    // fetched into the mirror, but nothing imports it into the RefLedger.
+    let new_main = main_moves(&base, &source, &mirror, |clone| {
+        std::fs::write(clone.join("main-only.txt"), b"external main advance\n")
+            .expect("write external main file");
+    });
+
+    // A `LocalWorkspaceStore` sharing the exact CAS and ledger of the test
+    // D6 store, so the production `Judge::store_conflict_markers` entry point
+    // and the `judge_pushed` helper run against the same state.
+    let ledger_arc: std::sync::Arc<TestBorderLedger> = store.ledger().clone();
+    let local = spawn_host::LocalWorkspaceStore::d6(
+        store.project_name().to_string(),
+        root,
+        spawn_host::workspace::D6StoreOptions::new(
+            store.store().clone(),
+            ledger_arc as spawn_host::DynRefLedger,
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        ),
+    );
+
+    // Precondition: the external main is NotInD6 while the worker head is Found.
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &new_main).expect("lookup new main"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &worker_hex).expect("lookup worker"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+
+    // Before the judge main-sync, conflict markers take the D6 path (the worker
+    // side is present) and fail closed on the missing external main row.
+    let pre_sync = super::Judge::store_conflict_markers(&local, &mirror_s, &new_main, &worker_hex)
+        .expect_err("external main missing from D6 must fail before the sync");
+    assert!(
+        pre_sync.contains("missing from D6 RefLedger") && pre_sync.contains(&new_main),
+        "expected the missing-main RefLedger error, got: {pre_sync}"
+    );
+
+    // The sync only serves the D6-native path whose candidate head is itself
+    // already recorded in D6. A git-only candidate (a raw push fetched into the
+    // mirror's private `refs/spawn-integrate/*` namespace, as the database
+    // harnesses push) must be a no-op: importing main alone would create a
+    // one-sided D6 pair and make `store_conflict_markers` fail closed on the
+    // missing head. The external main therefore stays NotInD6.
+    super::Judge::sync_judge_main_into_d6(
+        local.d6_workspace(),
+        &mirror,
+        &new_main,
+        Some("0000000000000000000000000000000000000000"),
+    )
+    .expect("sync for a git-only candidate is a no-op, not an error");
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &new_main).expect("main still absent"),
+        super::D6SnapshotLookup::NotInD6
+    ));
+
+    // The production shape: the worker head is in D6 and only the external
+    // main is missing. The helper `judge_pushed` calls immediately after
+    // opening the workspace imports the bare mirror with the same
+    // border-adapter pattern as landing.
+    super::Judge::sync_judge_main_into_d6(
+        local.d6_workspace(),
+        &mirror,
+        &new_main,
+        Some(&worker_hex),
+    )
+    .expect("judge main sync imports the external main into D6");
+
+    // The external main is now resolvable in D6 ...
+    assert!(matches!(
+        super::Judge::lookup_d6_snapshot(&store, &new_main).expect("re-lookup new main"),
+        super::D6SnapshotLookup::Found(_)
+    ));
+    // ... and the exact call that failed before now succeeds. The worker and
+    // main changes touch disjoint files, so there are no conflict markers.
+    let markers = super::Judge::store_conflict_markers(&local, &mirror_s, &new_main, &worker_hex)
+        .expect("conflict markers must resolve after the judge main sync");
+    assert!(
+        markers.is_empty(),
+        "disjoint worker/main changes must yield no conflict markers: {markers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

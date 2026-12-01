@@ -4808,18 +4808,41 @@ impl Judge {
             if &id == ancestor {
                 return Ok(true);
             }
-            let parents = if let Some(row) = d6
-                .ledger()
-                .get_snapshot(&id)
-                .map_err(|error| error.to_string())?
-            {
-                row.parents
-            } else {
-                d6.store()
-                    .cas()
-                    .read_merkle_snapshot(&id)
-                    .map_err(|error| error.to_string())?
-                    .parents
+            // Read the local content-addressed commit object FIRST. This BFS
+            // walks every commit between `desc` and `ancestor`; preferring the
+            // on-disk CAS turns each node into a local read instead of a
+            // sequential `RefLedger::get_snapshot` RPC (PostgreSQL-backed in
+            // production, thousands of round trips over a cross-region link
+            // when `main` has advanced far past a branch).
+            // `get_commit_object` decodes both canonical formats a D6 ledger
+            // row may be keyed at: legacy `spawn-snapshot-v1` envelopes
+            // (border imports and `publish_snapshot`) and native
+            // `spawn-commit-v2` commits (the D6 commit path); both carry
+            // parent digests. The ledger is consulted only for a commit object
+            // this local CAS does not hold. A genuine CAS failure (corrupt
+            // object, hash mismatch, unknown format, I/O error) is propagated,
+            // never swallowed into the ledger fallback.
+            let parents = match d6.store().cas().get_commit_object(&id) {
+                Ok(object) => object.parents().to_vec(),
+                Err(error) if error.is_not_found() => {
+                    match d6
+                        .ledger()
+                        .get_snapshot(&id)
+                        .map_err(|error| error.to_string())?
+                    {
+                        Some(row) => row.parents,
+                        // Absent from both the local CAS and the ledger: the
+                        // ancestry cannot be walked faithfully. Fail closed,
+                        // matching the previous CAS-read `?` on a missing node.
+                        None => {
+                            return Err(format!(
+                                "commit {id} is absent from both the local CAS and the D6 \
+                                 RefLedger"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => return Err(error.to_string()),
             };
             for parent in parents {
                 if &parent == ancestor {
@@ -5104,6 +5127,78 @@ impl Judge {
         Ok(out.stdout.len())
     }
 
+    /// Import the bare `mirror` into D6 when the judged `main` revision is
+    /// still absent from the `RefLedger` and the candidate worker head is
+    /// already recorded in D6.
+    ///
+    /// `main` can advance on the mission source outside this integrator and
+    /// be fetched into `mirror` without ever being imported into D6, while
+    /// the agent's worker branches already have snapshot rows. In that state
+    /// [`Judge::store_conflict_markers`] takes the D6 path because the worker
+    /// side is present and fails with `commit <main> missing from D6
+    /// RefLedger` until a new worker forks and happens to import main. The
+    /// same border-adapter import as
+    /// [`integrate::landing::ensure_landed_snapshot`] records the external
+    /// main; an import never moves an existing D6 main ref. A mirror without
+    /// a `HEAD` file is not a bare repository and is left to the Git
+    /// fallback. Real import or lookup errors propagate.
+    ///
+    /// The candidate-presence guard is essential: `import_bare_repo` enumerates
+    /// only `refs/heads` and `refs/tags`, while the integrator fetches a
+    /// pushed worker branch into the mirror's private `refs/spawn-integrate/*`
+    /// namespace. A candidate that exists only in Git (raw pushes in the
+    /// database harnesses, git-only adopters) is therefore not imported by
+    /// this call. Importing main alone would create a one-sided D6 pair and
+    /// make `store_conflict_markers`'s fail-closed D6 reader fail on the
+    /// missing head; leaving the mirror untouched keeps the Git landing path
+    /// the base behavior for that mixed state.
+    fn sync_judge_main_into_d6<L: spawn_host::RefLedger>(
+        d6: &spawn_host::d6_workspace::D6Workspace<L>,
+        mirror: &Path,
+        main: &str,
+        branch: Option<&str>,
+    ) -> Result<(), String> {
+        // The sync serves the D6-native judging path, whose worker head is
+        // already a D6 row (the agent's push records its snapshot). A
+        // git-only candidate keeps the caller on the Git path.
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        if !matches!(
+            Self::lookup_d6_snapshot(d6, branch)?,
+            D6SnapshotLookup::Found(_)
+        ) {
+            return Ok(());
+        }
+        if !matches!(
+            Self::lookup_d6_snapshot(d6, main)?,
+            D6SnapshotLookup::NotInD6
+        ) {
+            return Ok(());
+        }
+        if !mirror.join("HEAD").is_file() {
+            return Ok(());
+        }
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                mirror,
+                "judge main sync",
+            )
+            .map_err(|error| {
+                format!(
+                    "import judge main {main} into D6 project {}: {error}",
+                    d6.project_name()
+                )
+            })?;
+        // Re-resolve after the import so the caller's branch selects the D6
+        // landing/conflict path for the now-recorded main row.
+        let _ = Self::lookup_d6_snapshot(d6, main)?;
+        Ok(())
+    }
+
     /// Judge `branch`, the agent's pushed head already in the mirror (`None`:
     /// the agent has nothing to land).
     #[allow(clippy::too_many_arguments)]
@@ -5120,6 +5215,13 @@ impl Judge {
         jobs: Option<usize>,
     ) -> Result<(), String> {
         let repo = sources::open_workspace_store_readonly(mirror, &self.root, store)?;
+        // An externally advanced main fetched into the mirror may be absent
+        // from the RefLedger while worker branches are already in it; import
+        // the mirror once so main resolves on the D6 conflict/landing paths.
+        // The helper no-ops for a git-only candidate, preserving the Git
+        // fallback; `store_conflict_markers` keeps its fail-closed behavior
+        // for rows that remain missing or corrupt.
+        Self::sync_judge_main_into_d6(repo.d6_workspace(), mirror, main, branch)?;
         if matches!(
             Self::lookup_d6_snapshot(repo.d6_workspace(), main)?,
             D6SnapshotLookup::Found(_)
