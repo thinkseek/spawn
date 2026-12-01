@@ -719,6 +719,7 @@ fn a_stored_result_is_read_back_and_reclaimed() {
         &line,
         log.len() as u64,
         &spawn_node_proto::codec::sha256_hex(&log),
+        None,
         &mut &log[..],
     )
     .unwrap();
@@ -769,6 +770,7 @@ fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
         inputs: None,
         env: None,
         wrapper_error: None,
+        agent_return: None,
     };
     let line = meta.to_bytes();
     let body = spawn_node_proto::result::build_body(&line, log);
@@ -824,6 +826,7 @@ fn the_bridge_round_trip_over_the_ledger() {
             base_commit: None,
             max_attempts: None,
             queue_wait_ms: None,
+            attended_on: None,
         })
         .unwrap();
     let granted = harness.post(&node, "/node/v1/heartbeat", 2, v("beat_body").as_bytes());

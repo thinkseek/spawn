@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 use spawn_core::port::StoreError;
 
-use crate::{ConnectOptions, PostgresStore, SchemaScope, SecretString, backend};
+use crate::{ConnectOptions, PostgresStore, SchemaScope, SecretString, backend, quote_pg_ident};
 
 /// How a background worker reaches this store's database and schema on a
 /// connection of its own, made on the worker's thread (never the caller's):
@@ -183,12 +183,32 @@ select coalesce(jsonb_object_agg(a.key, a.subject), '{}'::jsonb)
   from spawn_alerts a where a.kind = 'node_lost' and a.state = 'open'";
 
 /// The node index (schema.sql, "The nodes"), built concurrently after the
-/// schema's transaction: appends go on while it is built.
+/// schema's transaction: appends go on while it is built. Its spec, after
+/// `on <schema>.spawn_events` ([`PostgresStore::concurrent_index`]).
 const NODE_INDEX: &str = r"
-create index concurrently if not exists spawn_events_node
-    on spawn_events ((kind -> 'detail' -> 'record' ->> 'type'),
+    ((kind -> 'detail' -> 'record' ->> 'type'),
                      (kind -> 'detail' -> 'record' ->> 'name'), session_seq)
     where session_id = 'session_control' and event_name = 'node.recorded'";
+
+/// The advisory lock namespace (the first key) under which
+/// [`PostgresStore::concurrent_index`] builds an index; the second key is
+/// `hashtext('<schema>.<index>')`. No other lock of the schema uses it.
+pub(crate) const INDEX_LOCK: i32 = 1_399_957_405;
+
+/// How long [`PostgresStore::concurrent_index`] tries for [`INDEX_LOCK`]
+/// ([`crate::try_lock_until`]) before it gives up.
+const INDEX_LOCK_WAIT: Duration = Duration::from_mins(2);
+
+/// A remote agent job's own events (AR-5C), found by its execution without
+/// reading the rest: its usage (source `usage`) and its node's
+/// `agent.observed` entries, which tell a remotely delivered task's activity
+/// (`TASK_ACTIVITY`) and none of which is any local session's. Built as the
+/// node index is, after the schema's transaction. Its spec, as
+/// [`NODE_INDEX`]'s.
+const REMOTE_EXECUTION_INDEX: &str = r"
+    (execution_id, id)
+    where execution_id is not null
+      and (source = 'usage' or event_name = 'agent.observed')";
 
 /// Historical P1 `node.heartbeat` samples in `[since_ms, until_ms)`, oldest first.
 const NODE_HEARTBEAT_HISTORY: &str = r"
@@ -266,22 +286,110 @@ impl PostgresStore {
     /// cut short leaves an invalid one, dropped and built again):
     /// concurrently, outside any transaction, so no append waits for it.
     /// A second migration finds it and does nothing.
-    pub(crate) fn node_index(&self) -> Result<(), postgres::Error> {
-        let mut client = self.lock();
-        let valid: Option<bool> = client
-            .query_opt(
-                "select i.indisvalid from pg_index i
-                  where i.indexrelid = to_regclass('spawn_events_node')",
-                &[],
-            )?
-            .map(|row| row.get(0));
-        match valid {
-            Some(true) => return Ok(()),
-            Some(false) => {
-                client.batch_execute("drop index concurrently if exists spawn_events_node")?;
-            }
-            None => {}
-        }
-        client.batch_execute(NODE_INDEX)
+    pub(crate) fn node_index(client: &mut postgres::Client) -> Result<(), StoreError> {
+        Self::concurrent_index(client, "spawn_events_node", NODE_INDEX)
     }
+
+    /// Build the remote execution index ([`REMOTE_EXECUTION_INDEX`]) as
+    /// [`Self::node_index`] builds its own.
+    pub(crate) fn remote_execution_index(client: &mut postgres::Client) -> Result<(), StoreError> {
+        Self::concurrent_index(
+            client,
+            "spawn_events_remote_execution",
+            REMOTE_EXECUTION_INDEX,
+        )
+    }
+
+    /// The index `name` of the session's schema, on its `spawn_events` by
+    /// `spec` (what follows `on <table>`), built concurrently when it is
+    /// not there, or not valid (dropped concurrently first). The schema is
+    /// named in every statement: an index of the name in another schema of
+    /// the search path is never taken for it, nor dropped.
+    ///
+    /// Under a session lock of its own ([`INDEX_LOCK`], per schema and
+    /// index; neither the append lock nor the server's migration lock): two
+    /// migrations never both find an index invalid, nor one drop what the
+    /// other just built. The lock is tried, not waited on in a statement:
+    /// a statement waiting holds a snapshot, which a concurrent build by
+    /// the lock's holder would wait for in turn. Between tries no statement
+    /// runs. Not had within [`INDEX_LOCK_WAIT`]: an error. Released however
+    /// the build ends; a release that fails is the answer when the build
+    /// did not fail first.
+    fn concurrent_index(
+        client: &mut postgres::Client,
+        name: &str,
+        spec: &str,
+    ) -> Result<(), StoreError> {
+        // No schema on the search path: NULL, refused as not a string.
+        let schema: String = client
+            .query_one("select current_schema()::text", &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(|error| backend(&error))?;
+        let key = format!("{schema}.{name}");
+        let had = crate::try_lock_until(INDEX_LOCK_WAIT, || {
+            client
+                .query_one(
+                    "select pg_try_advisory_lock($1, hashtext($2))",
+                    &[&INDEX_LOCK, &key],
+                )
+                .map(|row| row.get::<_, bool>(0))
+        })
+        .map_err(|error| backend(&error))?;
+        if !had {
+            return Err(StoreError::Backend(format!(
+                "the build lock of index {key} was not had within {} s",
+                INDEX_LOCK_WAIT.as_secs()
+            )));
+        }
+        let built = build_index(client, &schema, name, spec).map_err(|error| backend(&error));
+        let released = client
+            .query_one(
+                "select pg_advisory_unlock($1, hashtext($2))",
+                &[&INDEX_LOCK, &key],
+            )
+            .map_err(|error| backend(&error))
+            .and_then(|row| {
+                if row.get::<_, bool>(0) {
+                    Ok(())
+                } else {
+                    Err(StoreError::Backend(format!(
+                        "the build lock of index {key} was not held at its release"
+                    )))
+                }
+            });
+        built.and(released)
+    }
+}
+
+/// [`PostgresStore::concurrent_index`]'s work, under its lock: index
+/// `name` of `schema` checked, dropped when invalid, built on
+/// `<schema>.spawn_events` by `spec` when absent.
+fn build_index(
+    client: &mut postgres::Client,
+    schema: &str,
+    name: &str,
+    spec: &str,
+) -> Result<(), postgres::Error> {
+    let valid: Option<bool> = client
+        .query_opt(
+            "select i.indisvalid from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+               join pg_namespace n on n.oid = c.relnamespace
+              where n.nspname = $1 and c.relname = $2",
+            &[&schema, &name],
+        )?
+        .map(|row| row.get(0));
+    let quoted = quote_pg_ident(schema);
+    match valid {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            client.batch_execute(&format!(
+                "drop index concurrently if exists {quoted}.{name}"
+            ))?;
+        }
+        None => {}
+    }
+    client.batch_execute(&format!(
+        "create index concurrently if not exists {name} on {quoted}.spawn_events {spec}"
+    ))
 }

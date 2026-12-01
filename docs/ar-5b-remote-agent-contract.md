@@ -4,7 +4,8 @@ Status: **locked** for owner decisions 3A, 5A and 2A. Go side pinned to
 `thinkseek/spawn-node@94e5bc16`. Stage 1 lands the wire types, the
 placement and capability rules, and the contract tests. Stage 2 (AR-5C) is
 the ledger, gateway and dispatch work that Golden Demo #4 still needs.
-Section 6 lists it.
+AR-5C PR-2 lands the ledger, the placement, the gateway and the protocol
+(agent runtime 2); section 6 lists what is left.
 
 ## 1. Who runs what (3A, 5A)
 
@@ -15,22 +16,29 @@ Section 6 lists it.
 | `spawn-node v1` without the sandbox (Mac24) | **attended** agent sessions only (an operator watches) | unattended agents, gates |
 
 The capability gate is `spawn_core::node_proto::agent::eligible(spec,
-engine, attendance)`. It reads only the spec the node posts:
+engine, attendance)`; the ledger's `spawn_node_place` makes the same choice
+when it grants (a table-driven test in `remote_agent.rs` holds the two to
+one answer). It reads only the spec the node posts:
 
 1. `versions["spawn-hc"]` is set. Only `94e5bc16` and later write it, and
    only after the `spawn-hc` probe passes. Otherwise: `NoAgentSupport`.
-2. `capacities_total["agent_<engine>"] > 0`. The Go node zeroes it when the
+2. `versions["agent-runtime"] = "2"` (AR-5C): the node reads
+   `inputs.workspace`, runs the session in the jail where it has one, and
+   returns the work. Otherwise: `OldRuntime`.
+3. `capacities_total["agent_<engine>"] > 0`. The Go node zeroes it when the
    engine probe fails. Otherwise: `NoEngine`.
-3. Unattended runs only: `Isolation::Namespace` needs **both**
-   `gate_sandbox > 0` (the Go node zeroes it on a non-Linux host) **and** the
-   operator label `sandbox:namespace`. The label is needed because a
-   `direct-unsafe` node keeps the pool on any host. Otherwise: `Unisolated`.
+4. Unattended runs (`attended_on` null): `Isolation::Namespace` needs
+   **both** `versions["agent-jail"]` (written only on Linux, once the jail
+   probe passed: a tmpfs write works, `/` is read-only, `node.key` cannot
+   be read) **and** the operator label `sandbox:namespace` (a
+   `direct-unsafe` node is never labelled). It no longer reads
+   `gate_sandbox`: an operator may stop gates and keep agents. Otherwise:
+   `Unisolated`.
+5. Attended runs (`attended_on = <node>`): only on that node, whose
+   operator watches. Otherwise: `AttendedElsewhere`.
 
-At `94e5bc16` the Go agent executor starts the engine through `spawn-hc`
-itself, not inside `bwrap`. "Unattended only on bwrap nodes" is therefore
-a host-eligibility rule enforced on the control plane, not a claim that
-every session is jailed. Wrapping the engine in `bwrap` is a node-side
-follow-up.
+Inside the jail `/` is read-only; the session writes only its own tmpfs
+(L0), `<job>/out` and its engine's home (both on a data disk, L1).
 
 ## 2. `RemoteRequired`: no local fallback on a thin control plane
 
@@ -77,13 +85,19 @@ A thin plane must not start until those are closed, or until it runs with
 | Item | Rust (`spawn-core::node_proto`) | Go |
 | --- | --- | --- |
 | kind tag | `JobKind::Agent` → `"agent"` | `proto.JobKindAgent` |
-| grant `inputs` | `GrantInputs::Agent(AgentInputs)`, an untagged union with `Gate(GateInputs)`; `Grant::validate` refuses any kind/inputs mismatch and an agent grant without inputs; `resume_native_session_id` is non-empty under `resume` and absent (not `""`) otherwise | `AgentGrantInputs` (`engine` required; terminal grammar; `prompt_mode ∈ {interactive, oneshot, resume}`) |
+| grant `inputs` | `GrantInputs::Agent(AgentInputs)`, an untagged union with `Gate(GateInputs)`; `Grant::validate` refuses any kind/inputs mismatch and an agent grant without inputs; `resume_native_session_id` is non-empty under `resume` and absent (not `""`) otherwise. Runtime 2 (decision D3): `workspace: {repo, base}` (a slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` without `..`, and 40 hex) replaces `workspace_ref` and `snapshot_digest`, and excludes a non-empty `working_dir`; `terminal` is the job id (`build_grant` refuses an agent grant whose terminal is not its job). With a workspace, `Grant::validate` refuses both tiers charged, and a `oneshot` (unattended) grant that charges no tier or runs an engine outside `UNATTENDED_ENGINES` (`claude`, `codex`; a model is a model-relay route on `claude`, never an engine id) | `AgentGrantInputs` (`engine` required; terminal grammar; `prompt_mode ∈ {interactive, oneshot, resume}`; `Workspace{Repo,Base}`); `startRuntime2`, `tiers.Of` |
 | grant `env` | `AGENT_GRANT_ENV` (11 names); no `*DATABASE_URL*`, `PGPASSWORD`, `PGPASSFILE`; `NODE_OWNED_ENV` refused | `AllowedAgentGrantEnv`, `CheckGrantEnvForKind` |
-| grant `cost` | `{"agent_<engine>": 1}` (`agent::agent_grant`), ≤ 8 KiB; `agent_grant` reads its own bytes back with `read_grant` (strict JSON, every integer below 2^53, e.g. `turn_timeout_s`) and refuses what does not read back as itself | `Executor.reserve` charges the engine pool |
+| grant `cost` | the ledger's chosen cost: `{"agent_<engine>": 1, "tmpfs_mb": N}` on L0, or `{"agent_<engine>": 1, "scratch_mb": N}` spilled to L1 (attended: `{"agent_<engine>": 1}`), ≤ 8 KiB; the gateway's `build_grant` maps `"agent"` to `JobKind::Agent` and validates it; `agent_grant` reads its own bytes back with `read_grant` | `Executor.reserve` routes by key: `tmpfs_mb` and `scratch_mb` to the tiers, the rest to the pools |
 | events | `POST /node/v1/agent-events`, `NodeAgentEventsPush` (≤ 200 entries, ≤ 256 KiB, `agent.observed` only) | `proto.AgentEventsPush` |
-| usage | an `agent.observed` entry with `event_kind: "model_usage"` and metadata `{message_id, model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens}`; `agent::usage_of` reads it as `model.usage` | **not emitted at `94e5bc16`** (node-side follow-up) |
-| result | `ResultMeta` unchanged; `wrapper_error: "agent_drained"` (`AGENT_DRAINED`); `AgentHandoff::of_line` reads `agent_handoff` | `result.Meta.AgentHandoff`, `WrapAgentDrained` |
+| usage | an `agent.observed` entry with `event_kind: "model_usage"`, metadata exactly `{message_id, model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens}` and `observed_at_ms`; `agent_events::ledger_payload` (gateway and IPC alike) adds one `model.usage` entry keyed as its entry (≤ 256 bytes), which the ledger records under source `usage` (the entries under `observer`), so neither key space shadows the other; its `message_id` and `model` are bounded as a key is, as sent (1 to 256 bytes, no control character; the ledger keys the cost fold by `remote:<job>:<message_id>`, ≤ 328 bytes), then redacted in the usage entry: its `message_id`, and the entry's key (the Go emitter's embeds the message id) for the entry and its usage alike, are kept by `redact::safe_key` (one holding a credential becomes `[redacted]:sha256:<32 hex>` of itself, one that reads as a generated key, starting `[redacted]:` or `literal:`, becomes `literal:sha256:<32 hex>` of itself, any other stays as sent: the same call one key, two calls two, and a plain key never aliases a credential's), a `model` redaction lengthened past 256 bytes becomes `[redacted]`; the entry itself is redacted as any; a malformed entry refuses the push | emitted from the transcript, key `n:<boot8>:<term>:usage:<message_id>:<hex12>` |
+| result | `ResultMeta.agent_return: {base, head, bundle_bytes, bundle_sha256, report}` (`deny_unknown_fields`; bundle ≤ 64 MiB, 0 exactly when `head == base`, then the empty SHA-256; report ≤ 64 KiB); the body is the line, the log, the bundle; `wrapper_error: "agent_drained"` (`AGENT_DRAINED`); `AgentHandoff::of_line` reads `agent_handoff`, without `workspace_snapshot_digest` | `result.Meta.AgentReturn`, `AgentHandoff`, `WrapAgentDrained`, `WrapScratchBudgetExceeded` |
+| heartbeat | `Beat`: `scratch_budget_mb {free,total}`, `load1_milli`, `unready_reasons` (≤ 8 names `^[a-z][a-z0-9_]{0,31}$`, sorted, distinct, only on a `draining` beat), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none, budget ≤ avail ≤ total), `disks` (≤ 8 `{mount_point, fs_type, role: root\|data\|memory\|other, read_only?, total_bytes, avail_bytes, used_pct}`), `root_disk_misuse`; `scratch_budget_mb.total` ≤ 2^43 − 1 MiB (`MAX_SCRATCH_BUDGET_MB`); no `mem_available_mb`; the ledger's `spawn_node_beat_valid` checks the same | `proto.Heartbeat`, `proto/health.go` (O55 #4) |
 | IPC fixture | `testdata/spawn-ipc-v1/MANIFEST.sha256` already byte-equal (route `/ipc/v1/node/agent-events`) | same file |
+
+**Byte fixtures.** `remote_agent.rs` pins `AGENT_GRANT_V2` (the grant
+`build_grant` writes; the gateway's own test pins the same bytes),
+`GO_RESULT_META_AGENT` (with its log and bundle) and `GO_BEAT_TIERS`. The
+Go side pins the same bytes in its golden tests.
 
 **Unknown kinds.** A node older than `94e5bc16` refuses an `agent` grant in
 `VerifyGrant` (`grant: kind "agent"`). It logs the refusal, never takes the
@@ -94,20 +108,126 @@ any kind it does not know (`gate_shadow`, which only the ledger names, or
 anything newer). Contract tests pin the exact grant bytes, and the N252
 harness checks that `94e5bc16` accepts them and its parent refuses them.
 
-## 4. Return path, disk budget, credentials
+## 4. Return path, placement, disk budget, credentials
 
 - **DB-blind.** A node never receives a database URL; sections 1 and 3
   enforce this. Everything flows through the signed gateway.
-- **Returns.** Events go through `agent-events`. The log, capped at 32 MiB,
-  and `agent_handoff` come back in the result. The agent's commits return
-  in stage 2 as a `git bundle` of `base..head` (≤ 64 MiB), named by
-  `agent_handoff.workspace_snapshot_digest` (`sha256:`) and fetched into D6
-  by the integrator. Landing then goes through the ordinary node gate. No
-  ref is ever pushed from a node.
-- **23 GiB Vultr disk.** Agent bundles, plus logs that have not been landed
-  or were dropped within 72 h, take at most 4 GiB in total. At most 4 agent
-  leases at once means ≤ 384 MiB in flight. The gateway refuses a bundle
-  past either cap (stage 2).
+- **Execution and cost.** The control plane names the terminal after the
+  job (`inputs.terminal = job_id`; `spawn_remote_job_enqueue` refuses an
+  agent job otherwise). `spawn_node_gw_agent_events` finds the `agent` job
+  of that id this node holds or ever held (`holders`, every node a lease
+  of the job was granted to, kept through a fence and a W3 requeue) and
+  records the terminal's events, and the payload's `usage`, with
+  `execution_id = exec_<job_id>` (an execution id, so typed readers such
+  as `read_global` parse it; the grant's `SPAWN_EXECUTION_ID` env is
+  unchanged). Each usage entry's `message_id` is stored as
+  `remote:<job_id>:<message_id>`, so two remote jobs and a local session
+  that report the same message id are three cost rows.
+  `spawn_cost_record` gives a message of such an execution the job's
+  `task_id` first. A task delivered to a remote job is busy by that job's
+  usage and `agent.observed` entries (`task_activity`, read by
+  `task_stalled`, through the index `spawn_events_remote_execution`,
+  which `PostgresStore::migrate` builds concurrently after the schema's
+  transaction, as it does `spawn_events_node`), and remote usage is
+  never a session fact for the Observer. The stored result is bounded at
+  512 KiB of jsonb text (`spawn_remote_jobs_result_check`), which holds
+  any 256 KiB metadata line as jsonb writes it back. Usage of a terminal that is no
+  job's is dropped and counted (`usage_dropped`); the node's answer is
+  unchanged, the gateway logs the new members.
+- **Returns.** Events go through `agent-events`. The result body is the
+  metadata line, the log (≤ 32 MiB), then the agent's commits as a
+  `git bundle` of `base..head` (≤ 64 MiB, `agent_return`). The gateway
+  streams the bundle to `bundle.part`, checks its length and SHA-256, and
+  renames it to `bundle` before `meta.json`, which stays the commit point.
+  `spawn_node_gw_result` refuses an `agent_return` on any non-agent job.
+  The integrator lists the uncollected ones with
+  `PostgresStore::remote_agent_jobs_completed` (still at the epoch their
+  result was stored at; any judging, a valid run or a fault, kept or not,
+  moves the epoch, so a judged job is never listed again; until then host
+  disk GC counts it in use, `active_remote_job_refs`, and the row sweep
+  `spawn_gc_sweep` neither counts nor deletes its row; the stored result
+  always names the epoch it completed at, stamped by
+  `spawn_node_gw_result` when the result omits it), fetches the bundle into the task's branch and
+  lands it through the ordinary node gate. No ref is ever pushed from a
+  node.
+- **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
+  agent runtime 2 or the gateway's grant would refuse
+  (`spawn_remote_agent_job_problem`), so a queued job is never one the
+  gateway cannot grant: an id that is not an execution id's body (a
+  `.`), its terminal not its job (the very string), no workspace or a
+  `working_dir`, an unknown `prompt_mode`, a `resume_native_session_id`
+  missing or empty under `resume` or present outside it, an optional
+  input of the wrong type, a timeout past 2^53, an env name outside
+  `AGENT_GRANT_ENV`, an input that is not one of an agent's (a gate's
+  `repo`, `candidate`, ...: a grant's inputs are read by its kind), a
+  `spec.requires` or `spec.artifact_urls` the
+  gateway's `JobSpec` would not read (holds not strings; an unknown role,
+  a digest not `sha256:`, a size not an integer below 2^53, a URL neither a gateway
+  path as `check_target` takes it nor `https://`), a grant over 8 KiB
+  (bounded from above, those two included), no slot of its engine's pool,
+  an engine, `workspace.repo` or `workspace.base` that is not a JSON
+  string, any charge in `cost` (a tier's or any other pool's) not a
+  positive integer below 2^53 (jsonb stores a number as its numeric, so
+  a whole exponent such as `1e3` is `1000` and taken; `1e-1`, `1.5e0`,
+  `1e16` are not), both tiers, unattended (no `attended_on`) without
+  `oneshot` or the reverse, an unattended engine outside `claude` and
+  `codex` or charging no tier, an attended one charging L0.
+- **Placement.** A beat grants only while the node is ready
+  (`spawn_node_ready`: not draining, no `unready_reasons`). Its candidate
+  scan (32 rows) takes only jobs the node may run at all
+  (`spawn_node_admits`, decision 5A) before the limit, so jobs pinned to
+  another node never starve the ones behind them.
+  `spawn_node_place` gives each queued job the cost to grant and a rank:
+  L0 (`tmpfs_mb`) when it fits the beat's free RAM tier, else spilled to
+  L1 (`scratch_mb`, the same size) when that fits, else nothing. Only a
+  positive L0 charge with no L1 key spills, here and in W3, so a zero
+  `tmpfs_mb` never replaces a job's `scratch_mb`. Ranks
+  prefer L0, a warm base, the most slot or CPU headroom, the most L0 left.
+  A job younger than 10 s is left to a fresh, ready node of the cell that
+  ranks strictly better. A spill at placement is not stored. A job the
+  node's watchdog stopped for its RAM tier (`tmpfs_budget_exceeded`) is
+  queued again spilled: `spawn_remote_job_fault` rewrites its `tmpfs_mb`
+  to `scratch_mb`, gives it one more attempt, does not exclude the node and
+  clears the completion fields (a queued row). The integrator's collector
+  keeps the kill's name as the fault's evidence, unstruck
+  (`scratch_budget_exceeded`, the data mount's, is struck).
+  A change of readiness is recorded once, as `node.ready` or
+  `node.unready`.
+- **23 GiB Vultr disk.** The gateway's results spool holds at most 4 GiB:
+  each upload reserves its whole result (metadata line, log, bundle) under
+  the cap until it ends (`results::Spool`), so uploads at once never pass
+  it together, and a retry of a stored result is credited what it holds.
+  One upload per result directory at a time. An upload that writes a
+  result first removes what an earlier upload left there without its
+  `meta.json` (parts, `log`, `bundle`; an unlink that fails fails the
+  reservation) and counts every file of the result, parts and renamed
+  files alike, as its reservation until it ends, so a rename or the ledger
+  call never counts a byte twice; a retry of a stored result removes and
+  counts only the three parts. The parts are removed when the upload ends
+  however it ends (the reservation's drop); every other file, any other
+  `.part` included, counts toward the cap as disk. The gateway sweeps the three when it
+  opens the spool. A retry whose metadata differs from
+  the stored result is still checked in full (a corrupt body is
+  `bad_request`) before it is answered as a conflict. A retry of the very
+  result stored (its answer lost) is acknowledged by the ledger even after
+  the result was judged valid or kept, which moves the epoch; the gateway
+  asks first, under the result's claim (`spawn_node_gw_result_preflight`:
+  acked, accept, conflict or fenced), and answers an acked or a fenced
+  result without spool room or a write, so a full spool never refuses it
+  and a reclaimed result is never written back (a W3 spill's old epoch is
+  fenced, as is the epoch a judging moved a row to: a completed row is
+  found at the epoch its result is stamped with). A line holding a NUL is
+  `400` before a byte is stored. The spool's root is one gateway's: `Spool::open` takes
+  `<results>/.spool.lock` (an exclusive `flock`, held for the gateway's
+  life) before it sweeps a part, so a second gateway over the same
+  directory, on any port, with or without the admin bridge, fails to
+  start and touches nothing. An entry that
+  vanishes while the spool is scanned (a rename, a reclaim) counts as
+  nothing rather than failing the upload.
+  Past it a result is answered `503 busy` and the node sends it again.
+  The integrator deletes `<results>/<job>.<epoch>/` once it judged the
+  result. Concurrent agents are bounded by the engines' pools and the
+  L0/L1 budgets (decision D2), not a fixed lease count.
 - **OAuth.** Each node runs its own engine login under its own `HOME`. A
   grant can name no credential (the `AGENT_GRANT_ENV` allowlist refuses
   `ANTHROPIC_API_KEY`, for example). Refresh files are never copied between
@@ -129,15 +249,29 @@ tests. Nothing in the binary dispatches an agent job until stage 2.
 
 ## 6. Stage 2 (AR-5C): what Golden Demo #4 (2A) still needs
 
-1. `schema.sql`: admit `kind = 'agent'` in `spawn_remote_jobs`, apply the
-   eligibility of section 1 in `spawn_node_gw_beat`, and give
-   agent-events from a leased job that job's execution id (today they land
-   with `execution_id = null`, which the cost fold skips).
-2. Gateway: map `"agent" → JobKind::Agent` in `build_grant`; derive
-   `model.usage` from `usage_of` at ingest; enforce the bundle caps.
-3. Go node: emit `model_usage` entries; return the bundle.
-4. `integrate.rs`, `owner.rs`, `warm.rs`: close the four local paths of
-   section 2, and queue the head's re-judging for a node.
+Done in PR-2 (this repo):
+
+1. `schema.sql`: `kind = 'agent'` and `attended_on` in `spawn_remote_jobs`
+   (migrated in place, idempotent); the placement of section 4 in
+   `spawn_node_gw_beat` (`spawn_node_beat_valid`, `spawn_node_fits`,
+   `spawn_node_avail`, `spawn_node_ready`, `spawn_node_place`, all closed
+   to public); the fault-time spill; agent-events tied to the job's
+   execution with their usage; the cost fold's job lookup;
+   `spawn_task_delivered_remote` (owner only, atomic: queues the task's
+   agent job and records `task.delivered` naming it).
+2. Gateway: `"agent" → JobKind::Agent` in `build_grant`; `ledger_payload`
+   at ingest; the bundle and the spool cap.
+
+Still to do:
+
+3. Go node (PR-1): agent runtime 2, the jail, the tiers, `model_usage`
+   entries, the returned bundle, the heartbeat's `scratch_budget_mb`.
+4. PR-3: `spawn task remote` and the collector; `integrate.rs`,
+   `owner.rs`, `warm.rs`: close the four local paths of section 2, and
+   queue the head's re-judging for a node. A remote `task.delivered`
+   carries `remote_job` and no `command_id`; the control-record readers
+   that require `command_id` (`TaskDeliveredRecord`, the episode views)
+   must accept it before PR-3 calls `task_delivered_remote`.
 
 Demo #4 passes when Spawn dispatches a real agent job to N252, the session
 lands a gate-passing change, `spawn_events` holds its events, and

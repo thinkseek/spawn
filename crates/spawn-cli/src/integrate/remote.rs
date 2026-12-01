@@ -72,7 +72,9 @@ use sha2::{Digest as _, Sha256};
 use spawn_cas::{Digest, GitOid, TREE_SKIP_REGISTRY};
 use spawn_core::node_proto::artifact_path;
 use spawn_core::node_proto::grant::{ArtifactRole, ArtifactUrl, NODE_OWNED_ENV};
-use spawn_core::node_proto::result::{ResultMeta, Signal};
+use spawn_core::node_proto::result::{
+    ResultMeta, SCRATCH_BUDGET_EXCEEDED, Signal, TMPFS_BUDGET_EXCEEDED,
+};
 use spawn_host::git_border::{BorderRefTarget, GitBorderAdapter};
 use spawn_host::workspace::DynRefLedger;
 use spawn_host::{CasMerkleStore, RefLedger};
@@ -2032,6 +2034,7 @@ impl GateJob {
             base_commit: self.inputs["base"].as_str().map(str::to_string),
             max_attempts: None,
             queue_wait_ms: None,
+            attended_on: None,
         }
     }
 }
@@ -2333,8 +2336,8 @@ pub(super) struct Judged {
     /// The row's name: `accepted`, `rejected`, `aborted`, `unequal_inputs`,
     /// `no_room`, `no_room_slot`, `base_disagrees`, `host_fault`,
     /// `validator_defect`, `main_red`, `cannot_judge`, `unread_version`,
-    /// `signal`, `timed_out`, `wrapper_error`, `self_fenced`,
-    /// `unreadable_result`.
+    /// `signal`, `timed_out`, `wrapper_error`, `tmpfs_budget_exceeded`,
+    /// `scratch_budget_exceeded`, `self_fenced`, `unreadable_result`.
     pub(super) evidence: &'static str,
     /// The gate's verdict (exit 0 with its file), when the node judged the
     /// job's own inputs.
@@ -2460,12 +2463,30 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
         });
     }
     if let Some(error) = &meta.wrapper_error {
-        return Some(Judged::fault(
-            "wrapper_error",
-            true,
-            FaultNext::Queued,
-            format!("the gate never started on the node: {error}"),
-        ));
+        return Some(match error.as_str() {
+            // The watchdog's kills keep their names: the ledger spills a
+            // job out of its RAM tier to the same node's L1 (W3), unstruck
+            // (its footprint, not the node's fault), and sends one whose
+            // data mount ran low elsewhere.
+            TMPFS_BUDGET_EXCEEDED => Judged::fault(
+                TMPFS_BUDGET_EXCEEDED,
+                false,
+                FaultNext::Queued,
+                "the node's watchdog stopped the job: its RAM tier ran out",
+            ),
+            SCRATCH_BUDGET_EXCEEDED => Judged::fault(
+                SCRATCH_BUDGET_EXCEEDED,
+                true,
+                FaultNext::Queued,
+                "the node's watchdog stopped the job: its data mount ran low",
+            ),
+            _ => Judged::fault(
+                "wrapper_error",
+                true,
+                FaultNext::Queued,
+                format!("the gate never started on the node: {error}"),
+            ),
+        });
     }
     meta.timed_out.then(|| {
         Judged::fault(
@@ -3797,6 +3818,7 @@ pub(super) mod tests {
                 ("tier".to_string(), "tmpfs-bwrap".to_string()),
             ])),
             wrapper_error: None,
+            agent_return: None,
         };
         (meta, log)
     }
@@ -4997,6 +5019,66 @@ pub(super) mod tests {
         let judged = judge_stored(&stored, &job_inputs());
         let outcome = settle(&ledger.store, &row, &judged).unwrap().fault();
         (judged, outcome)
+    }
+
+    /// The node's watchdog stopping a gate for its RAM tier, from its
+    /// metadata line to the ledger: the collector keeps the kill's name,
+    /// unstruck, and the ledger queues the job again on the same node's L1
+    /// (W3): its cost on `scratch_mb`, one attempt more, the node not
+    /// excluded, no completion kept. A data mount running low still
+    /// strikes.
+    #[test]
+    fn a_tmpfs_watchdog_kill_reaches_the_ledger_as_a_spill() {
+        let ledger = Ledger::new("remote_tmpfs_spill");
+        let results = Scratch::new("tmpfs-spill-results");
+        let node = ledger.enroll("n252", 1, &json!({"pg": "16"}));
+        let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
+        let before = ledger.store.remote_job(&job).unwrap().unwrap();
+        let grants = ledger.beat(&node);
+        let epoch = grants
+            .iter()
+            .find(|(id, _)| *id == job)
+            .unwrap_or_else(|| panic!("{job} not granted: {grants:?}"))
+            .1;
+        let (mut killed, log) = meta(&job, epoch, None, None, "", "", Some(&job_inputs()));
+        killed.wrapper_error = Some(TMPFS_BUDGET_EXCEEDED.to_string());
+        ledger.complete(&results.0, &node, &killed, &log);
+        let Waited::Completed(completed) =
+            step(&ledger.store, &job, Instant::now(), DEFAULT_QUEUE_WAIT).unwrap()
+        else {
+            panic!("{job} not completed");
+        };
+        let stored = read_stored(&results.0, &job, completed.lease_epoch).unwrap();
+        let judged = judge_stored(&stored, &job_inputs());
+        assert_eq!(
+            row(&judged),
+            (TMPFS_BUDGET_EXCEEDED, false, Some(FaultNext::Queued))
+        );
+        let outcome = settle(&ledger.store, &completed, &judged).unwrap().fault();
+        assert_eq!(
+            outcome.and_then(FaultOutcome::next),
+            Some(FaultNext::Queued)
+        );
+        assert_eq!(ledger.strikes("n252"), (0, false));
+
+        // The ledger reads the requeued row back (no completion fields on a
+        // queued row without exclusions).
+        let after = ledger.store.remote_job(&job).unwrap().unwrap();
+        assert_eq!(after.state(), RemoteJobState::Queued);
+        assert_eq!(
+            after.cost,
+            json!({"gate_sandbox": 1, "scratch_mb": GATE_TMPFS_MB})
+        );
+        assert!(after.excluded_nodes.is_empty());
+        assert_eq!(after.max_attempts, before.max_attempts + 1);
+
+        // The data mount's watchdog: struck, named.
+        let mut low = stored.clone();
+        low.meta.wrapper_error = Some(SCRATCH_BUDGET_EXCEEDED.to_string());
+        assert_eq!(
+            row(&judge_stored(&low, &job_inputs())),
+            (SCRATCH_BUDGET_EXCEEDED, true, Some(FaultNext::Queued))
+        );
     }
 
     /// The ledger end to end, without a strike: a verdict leaves no fault;

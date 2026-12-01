@@ -108,6 +108,16 @@ pub fn redact_event(kind: &mut EventKind) {
             }
             redact_strings(metadata);
         }
+        // A remote node's model call (AR-5C): its ids are the node's text.
+        // Its message id is the cost fold's key: kept safe ([`safe_key`]),
+        // so two calls stay two rows and a retry of one stays one, and no
+        // credential text is kept.
+        EventKind::ModelUsage {
+            message_id, model, ..
+        } => {
+            *message_id = safe_key(message_id);
+            clean(model);
+        }
         EventKind::AgentQueueUpdated { summary, error, .. } => {
             if let Some(text) = summary.as_mut() {
                 clean(text);
@@ -117,6 +127,39 @@ pub fn redact_event(kind: &mut EventKind) {
             }
         }
         _ => {}
+    }
+}
+
+/// The key a credential-bearing `text` is kept under:
+/// `[redacted]:sha256:<32 hex>`, the first 128 bits of its SHA-256. The
+/// same for the same text, distinct for distinct texts, no credential in
+/// it; never a key [`safe_key`] keeps as sent.
+pub(crate) fn redacted_key(text: &str) -> String {
+    format!("{REDACTED}:sha256:{}", key_digest(text))
+}
+
+/// The first 128 bits of `text`'s SHA-256, in hex.
+fn key_digest(text: &str) -> String {
+    crate::node_proto::codec::sha256_hex(text.as_bytes())[..32].to_string()
+}
+
+/// The key `text` (a node's key or message id) is kept under, the same
+/// for the same text and distinct for distinct texts, with no credential
+/// in it:
+///
+/// - one holding a credential: `[redacted]:sha256:<32 hex>`, the first 128
+///   bits of its SHA-256;
+/// - one that reads as a generated key (it starts `[redacted]:` or
+///   `literal:`): `literal:sha256:<32 hex>` of itself, so a plain key can
+///   never alias a credential's;
+/// - any other: itself.
+pub(crate) fn safe_key(text: &str) -> String {
+    if redact(text) != text {
+        redacted_key(text)
+    } else if text.starts_with(&format!("{REDACTED}:")) || text.starts_with("literal:") {
+        format!("literal:sha256:{}", key_digest(text))
+    } else {
+        text.to_string()
     }
 }
 
@@ -1818,5 +1861,67 @@ mod tests {
             let expected = format!("Deployment\nOK\n{value}\nA PGP key ends with [redacted] here.");
             assert_eq!(crate::redact::redact(&text), expected);
         }
+    }
+
+    /// A remote node's model call carries the node's text in its message
+    /// id and model: a model is redacted as text; a message id that held a
+    /// credential becomes a digest of itself, the cost fold's key: the
+    /// same call the same key, two calls two keys, no credential kept. A
+    /// message id without one is left as it is.
+    #[test]
+    fn a_model_calls_message_id_and_model_are_redacted() {
+        let redacted = |message_id: &str, model: &str| {
+            let mut usage = EventKind::ModelUsage {
+                message_id: message_id.to_string(),
+                model: model.to_string(),
+                at_ms: 1,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            };
+            redact_event(&mut usage);
+            let EventKind::ModelUsage {
+                message_id, model, ..
+            } = usage
+            else {
+                panic!("still a model call");
+            };
+            (message_id, model)
+        };
+        let first = "msg ghp_0123456789abcdefghij012345";
+        let second = "msg ghp_9876543210abcdefghij012345";
+        let (key, model) = redacted(first, "opus sk-ant-secret1234567890abcdef");
+        assert!(
+            !model.contains("sk-ant-secret") && model.contains(REDACTED),
+            "{model}"
+        );
+        assert!(!key.contains("ghp_"), "{key}");
+        assert!(key.starts_with(&format!("{REDACTED}:sha256:")), "{key}");
+        assert_eq!(key.len(), REDACTED.len() + ":sha256:".len() + 32);
+        assert_eq!(
+            redacted(first, "opus").0,
+            key,
+            "the same call, the same key"
+        );
+        assert_ne!(redacted(second, "opus").0, key, "two calls, two keys");
+        assert_eq!(redacted("msg_01", "opus").0, "msg_01", "nothing to redact");
+
+        // A plain message id written as the credential call's key is kept
+        // apart from it: never the same cost row.
+        let (literal, _) = redacted(&key, "opus");
+        assert!(literal.starts_with("literal:sha256:"), "{literal}");
+        assert_ne!(literal, key);
+        assert_eq!(
+            redacted(&key, "opus").0,
+            literal,
+            "the same text, the same key"
+        );
+        assert_ne!(
+            redacted(&literal, "opus").0,
+            literal,
+            "a literal of a literal"
+        );
+        assert_eq!(super::safe_key(&key), literal);
     }
 }

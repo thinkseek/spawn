@@ -14,13 +14,11 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_cas::{Digest, Store, is_valid_name};
-use spawn_core::event::EventKind;
 use spawn_core::node_proto::Limit;
 use spawn_core::node_proto::agent_events::{
-    MAX_EVENT_KEY_BYTES, MAX_NODE_AGENT_EVENTS_BATCH, validate_node_local_terminal,
+    NodeAgentEventEntry, ledger_payload, validate_node_local_terminal,
 };
 use spawn_core::node_proto::codec::{is_lower_hex, unhex};
-use spawn_core::redact::redact_event;
 use spawn_postgres::NodeEnroll;
 
 use super::http::{IpcRequest, IpcResponse};
@@ -73,18 +71,11 @@ struct NodeResultReq {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NodeAgentEventItemReq {
-    source_event_id: String,
-    kind: Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct NodeAgentEventsReq {
     node_id: String,
     boot_id: String,
     terminal: String,
-    events: Vec<NodeAgentEventItemReq>,
+    events: Vec<NodeAgentEventEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,43 +351,6 @@ fn handle_node_result(body: &[u8], state: &IpcState) -> IpcResponse {
     }
 }
 
-fn sanitize_node_agent_events(items: &[NodeAgentEventItemReq]) -> Result<Value, IpcResponse> {
-    if items.len() > MAX_NODE_AGENT_EVENTS_BATCH {
-        return Err(err_json(
-            400,
-            "bad_request",
-            format!("events batch exceeds {MAX_NODE_AGENT_EVENTS_BATCH} entries"),
-        ));
-    }
-    let mut sanitized = Vec::with_capacity(items.len());
-    for entry in items {
-        let key = entry.source_event_id.as_str();
-        if key.is_empty() || key.len() > MAX_EVENT_KEY_BYTES || key.chars().any(char::is_control) {
-            return Err(err_json(400, "bad_request", "invalid source_event_id"));
-        }
-        let mut kind: EventKind = serde_json::from_value(entry.kind.clone()).map_err(|e| {
-            err_json(
-                400,
-                "bad_request",
-                format!("invalid EventKind payload: {e}"),
-            )
-        })?;
-        if !matches!(kind, EventKind::AgentObserved { .. }) {
-            return Err(err_json(
-                400,
-                "bad_request",
-                "only agent.observed EventKind payloads are permitted",
-            ));
-        }
-        redact_event(&mut kind);
-        sanitized.push(json!({
-            "source_event_id": entry.source_event_id,
-            "kind": kind,
-        }));
-    }
-    Ok(json!({ "events": sanitized }))
-}
-
 fn check_node_agent_events_size(body_len: usize) -> Option<IpcResponse> {
     let limit = Limit::AgentEvents.bytes();
     (body_len > limit).then(|| {
@@ -432,9 +386,11 @@ fn handle_node_agent_events(body: &[u8], state: &IpcState) -> IpcResponse {
             "invalid node_id, boot_id, or local terminal",
         );
     }
-    let payload = match sanitize_node_agent_events(&parsed.events) {
-        Ok(val) => val,
-        Err(resp) => return resp,
+    // The gateway's own payload: the entries checked and redacted, and the
+    // usage they carry.
+    let payload = match ledger_payload(&parsed.events) {
+        Ok(payload) => payload,
+        Err(error) => return err_json(400, "bad_request", format!("node/agent-events: {error}")),
     };
     match with_write(state.pools.node_pool(), |gw_conn| {
         gw_conn.node_gw_agent_events(

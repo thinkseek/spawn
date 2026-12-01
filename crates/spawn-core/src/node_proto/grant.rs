@@ -79,15 +79,30 @@ pub enum JobKind {
 }
 
 /// A grant's `inputs`: a gate's commits, or an agent's session. Which one a
-/// grant carries is fixed by its [`JobKind`] ([`Grant::validate`]). The two
-/// shapes share no required field, so the wire needs no tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// grant carries is fixed by its [`JobKind`]: written untagged, and read by
+/// the kind beside it ([`GrantInputs::of_kind`]), never by trying one
+/// shape and then the other (an agent's inputs that also name a gate's
+/// members are still an agent's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum GrantInputs {
     /// The inputs of a `gate` job.
     Gate(GateInputs),
     /// The inputs of an `agent` job.
     Agent(AgentInputs),
+}
+
+impl GrantInputs {
+    /// `value` read as the inputs of a job of `kind`: an agent's for
+    /// [`JobKind::Agent`], a gate's for any other kind.
+    pub fn of_kind(kind: JobKind, value: serde_json::Value) -> Result<Self, serde_json::Error> {
+        Ok(match kind {
+            JobKind::Agent => Self::Agent(serde_json::from_value(value)?),
+            JobKind::Gate | JobKind::Build | JobKind::DeBatch => {
+                Self::Gate(serde_json::from_value(value)?)
+            }
+        })
+    }
 }
 
 /// How an agent session starts (Go `AgentGrantInputs.PromptMode`).
@@ -102,22 +117,54 @@ pub enum PromptMode {
     Resume,
 }
 
-/// The inputs of an agent job (Go `proto.AgentGrantInputs` at
-/// `94e5bc16`, field for field). Every field but `engine` is written only
+/// The repository and commit an agent session works on (AR-5C, decision
+/// D3): the node clones `base` from its mirror of `repo` (`git clone
+/// --shared`) into the job's own tmpfs, and returns its commits on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorkspace {
+    /// Repository slug, as a gate's `inputs.repo` names it.
+    pub repo: String,
+    /// The commit to start from (40 lowercase hex).
+    pub base: String,
+}
+
+impl AgentWorkspace {
+    /// A slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` with no `..` (as Go's
+    /// `workspaceRepoRE` and its `..` check) and a full commit id.
+    pub fn validate(&self) -> Result<(), Error> {
+        let repo = self.repo.as_bytes();
+        if repo.is_empty()
+            || repo.len() > 64
+            || !repo[0].is_ascii_alphanumeric()
+            || !repo
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || repo.windows(2).any(|pair| pair == b"..")
+        {
+            return Err(Error::Grant("agent workspace repo"));
+        }
+        if !is_lower_hex(&self.base, 40) {
+            return Err(Error::Grant("agent workspace base"));
+        }
+        Ok(())
+    }
+}
+
+/// The inputs of an agent job (Go `proto.AgentGrantInputs`, field for
+/// field; agent runtime 2, AR-5C). Every field but `engine` is written only
 /// when set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInputs {
     /// Engine name, `^[a-z0-9][a-z0-9_-]{0,31}$` (`claude`, `codex`, ...).
     pub engine: String,
-    /// Node-local terminal name; the node picks one from the job id when absent.
+    /// Node-local terminal name; the node picks one from the job id when
+    /// absent. The control plane sends the job id: the ledger ties the
+    /// terminal's events to the job's execution by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
-    /// The workspace the session works in, as the node names it.
+    /// The repository and commit the session works on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_ref: Option<String>,
-    /// The workspace snapshot the session starts from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snapshot_digest: Option<String>,
+    pub workspace: Option<AgentWorkspace>,
     /// Working directory under the node's agent work root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
@@ -142,6 +189,15 @@ pub struct AgentInputs {
     pub herdr_session: Option<String>,
 }
 
+/// The engines that run without an operator. A model is configuration
+/// (a model-relay route on the `claude` engine), never an engine id.
+pub const UNATTENDED_ENGINES: [&str; 2] = ["claude", "codex"];
+
+/// An agent's L0 charge (tmpfs, MiB) in a grant's `cost`.
+pub const TMPFS_MB: &str = "tmpfs_mb";
+/// An agent's L1 charge (data disk, MiB) in a grant's `cost`.
+pub const SCRATCH_MB: &str = "scratch_mb";
+
 /// `^[a-z0-9][a-z0-9_-]{0,31}$` (Go `proto.ValidEngine`).
 pub fn is_engine(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -165,6 +221,16 @@ impl AgentInputs {
         if let Some(terminal) = self.terminal.as_deref() {
             super::agent_events::validate_node_local_terminal(terminal)
                 .map_err(|_| Error::Grant("agent terminal"))?;
+        }
+        if let Some(workspace) = &self.workspace {
+            workspace.validate()?;
+            if self
+                .working_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.is_empty())
+            {
+                return Err(Error::Grant("agent workspace and working_dir"));
+            }
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
         match (resumes, self.resume_native_session_id.as_deref()) {
@@ -235,8 +301,10 @@ impl ArtifactUrl {
 }
 
 /// A grant's JSON. Fields after `expires_ms` are absent from a minimal
-/// grant and are not written when `None`.
+/// grant and are not written when `None`. Read through [`GrantWire`], so
+/// its `inputs` are read by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "GrantWire")]
 pub struct Grant {
     /// Protocol version.
     pub v: u64,
@@ -273,6 +341,72 @@ pub struct Grant {
     pub artifact_urls: Option<Vec<ArtifactUrl>>,
 }
 
+/// A [`Grant`] as read, its `inputs` still JSON: [`Grant`]'s fields, with
+/// the same defaults.
+#[derive(Deserialize)]
+struct GrantWire {
+    v: u64,
+    job_id: String,
+    lease_epoch: u64,
+    node_id: String,
+    kind: JobKind,
+    expires_ms: u64,
+    #[serde(default)]
+    attempt: Option<u64>,
+    #[serde(default)]
+    cost: Option<OrderedMap<u64>>,
+    #[serde(default)]
+    timeout_s: Option<u64>,
+    #[serde(default)]
+    inputs: Option<serde_json::Value>,
+    #[serde(default)]
+    env: Option<OrderedMap<String>>,
+    #[serde(default)]
+    requires: Option<Holds>,
+    #[serde(default)]
+    artifact_urls: Option<Vec<ArtifactUrl>>,
+}
+
+impl TryFrom<GrantWire> for Grant {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: GrantWire) -> Result<Self, Self::Error> {
+        // Read by the kind. Inputs that are not that kind's but read as the
+        // other kind's are kept so (that grant [`Grant::validate`] refuses:
+        // `agent inputs` or `inputs`); inputs that are neither (a
+        // `prompt_mode` no agent has, say) are the kind's own error.
+        let inputs = match wire.inputs {
+            None => None,
+            Some(value) => match GrantInputs::of_kind(wire.kind, value.clone()) {
+                Ok(inputs) => Some(inputs),
+                Err(error) => Some(match wire.kind {
+                    JobKind::Agent => GrantInputs::Gate(
+                        serde_json::from_value::<GateInputs>(value).map_err(|_| error)?,
+                    ),
+                    JobKind::Gate | JobKind::Build | JobKind::DeBatch => GrantInputs::Agent(
+                        serde_json::from_value::<AgentInputs>(value).map_err(|_| error)?,
+                    ),
+                }),
+            },
+        };
+        Ok(Self {
+            v: wire.v,
+            job_id: wire.job_id,
+            lease_epoch: wire.lease_epoch,
+            node_id: wire.node_id,
+            kind: wire.kind,
+            expires_ms: wire.expires_ms,
+            attempt: wire.attempt,
+            cost: wire.cost,
+            timeout_s: wire.timeout_s,
+            inputs,
+            env: wire.env,
+            requires: wire.requires,
+            artifact_urls: wire.artifact_urls,
+        })
+    }
+}
+
 impl Grant {
     /// The checks that do not depend on who reads the grant.
     pub fn validate(&self) -> Result<(), Error> {
@@ -296,6 +430,9 @@ impl Grant {
         match (self.kind, &self.inputs) {
             (JobKind::Agent, Some(GrantInputs::Agent(inputs))) => {
                 inputs.validate()?;
+                if inputs.workspace.is_some() {
+                    self.check_runtime2_charge(inputs)?;
+                }
                 if let Some(name) = self
                     .env
                     .iter()
@@ -322,6 +459,30 @@ impl Grant {
             if !url_ok {
                 return Err(Error::Grant("artifact url"));
             }
+        }
+        Ok(())
+    }
+
+    /// Agent runtime 2 (a grant with a `workspace`) as Go's
+    /// `startRuntime2` admits it: never both tiers charged; a `oneshot`
+    /// session is unattended, so its engine is one of
+    /// [`UNATTENDED_ENGINES`] and it charges exactly one tier.
+    fn check_runtime2_charge(&self, inputs: &AgentInputs) -> Result<(), Error> {
+        let charge = |key: &str| {
+            self.cost
+                .as_ref()
+                .and_then(|cost| cost.get(key))
+                .is_some_and(|mb| *mb > 0)
+        };
+        let (l0, l1) = (charge(TMPFS_MB), charge(SCRATCH_MB));
+        if l0 && l1 {
+            return Err(Error::Grant("agent tier"));
+        }
+        let charged = l0 || l1;
+        if inputs.prompt_mode == Some(PromptMode::Oneshot)
+            && (!charged || !UNATTENDED_ENGINES.contains(&inputs.engine.as_str()))
+        {
+            return Err(Error::Grant("agent unattended"));
         }
         Ok(())
     }

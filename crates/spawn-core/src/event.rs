@@ -43,6 +43,11 @@ pub enum Source {
     /// The control stream: missions, tasks, residents and landings
     /// (docs/fleet-architecture.md §10.1).
     Control,
+    /// The `model.usage` of a remote agent's model calls, which the ledger
+    /// derives from a node's `agent.observed` entries and keys as the
+    /// entry: a source of its own, so an observation's key never shadows
+    /// a usage record's, nor the reverse (AR-5C).
+    Usage,
 }
 
 impl Source {
@@ -54,6 +59,7 @@ impl Source {
             Self::Observer => "observer",
             Self::Gateway => "gateway",
             Self::Control => "control",
+            Self::Usage => "usage",
         }
     }
 
@@ -65,6 +71,7 @@ impl Source {
             Self::Observer,
             Self::Gateway,
             Self::Control,
+            Self::Usage,
         ]
         .into_iter()
         .find(|source| source.as_str() == text)

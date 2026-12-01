@@ -30,8 +30,8 @@ use spawn_node_proto::result::ResultMeta;
 use spawn_node_proto::{Method, NodeSigner, Refusal, SigningKey};
 use spawn_postgres::testing::{TestDatabase, TestSchema};
 use spawn_postgres::{
-    ConnectOptions, NodeAction, PostgresStore, RemoteJobKind, RemoteJobProgress, RemoteJobSpec,
-    RemoteJobState,
+    ConnectOptions, FaultNext, FaultOutcome, NodeAction, PostgresStore, RemoteJobKind,
+    RemoteJobProgress, RemoteJobSpec, RemoteJobState,
 };
 
 const JOB: &str = "gate-0123456789ab-k3x9q2ma";
@@ -110,11 +110,22 @@ fn job(id: &str) -> RemoteJobSpec {
         base_commit: None,
         max_attempts: None,
         queue_wait_ms: None,
+        attended_on: None,
     }
 }
 
 fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let meta = ResultMeta {
+    result_body_with(job_id, epoch, log, |_| {})
+}
+
+/// [`result_body`], its metadata changed by `tweak` first.
+fn result_body_with(
+    job_id: &str,
+    epoch: u64,
+    log: &[u8],
+    tweak: impl FnOnce(&mut ResultMeta),
+) -> (Vec<u8>, Vec<u8>) {
+    let mut meta = ResultMeta {
         v: 1,
         job_id: job_id.to_string(),
         lease_epoch: epoch,
@@ -131,7 +142,9 @@ fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
         inputs: None,
         env: None,
         wrapper_error: None,
+        agent_return: None,
     };
+    tweak(&mut meta);
     let line = meta.to_bytes();
     let body = spawn_node_proto::result::build_body(&line, log);
     (line, body)
@@ -160,6 +173,215 @@ fn enroll_beat_grant_result_and_their_refusals() {
     results(&owner, &harness);
     let digest = spec_and_artifacts(&harness);
     replay_rollback_and_revoke(&owner, &harness, &digest);
+}
+
+/// A retry of a result the ledger completed and the integrator judged
+/// and reclaimed since (its answer lost) is answered `200` from the
+/// ledger alone: no spool room asked, even with the spool full, and the
+/// reclaimed result never written back. Another result at that epoch is
+/// a conflict (`409`, or `400` when its body does not match its line),
+/// never the full spool's `503`; the epoch the judging moved the row to
+/// is fenced at once.
+#[test]
+fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
+    let (_schema, owner, harness) = setup("gw_retry_reclaimed");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let (line, body) = result_body(JOB, 1, b"the gate's log");
+    let done = post_result(&harness, 3, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    // Judged, then reclaimed from the gateway's disk.
+    assert!(owner.remote_job_valid(JOB, 1).unwrap());
+    let dir = harness.results.join(format!("{JOB}.1"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    // The spool full: a sparse file the size of its cap.
+    let filler = harness.results.join("filler-0000000000.1");
+    std::fs::create_dir_all(&filler).unwrap();
+    std::fs::File::create(filler.join("log"))
+        .unwrap()
+        .set_len(spawn_node_gateway::results::SPOOL_CAP_BYTES)
+        .unwrap();
+
+    let again = post_result(&harness, 4, JOB, &line, &body);
+    assert_eq!(again.status, 200, "{}", again.json());
+    again.verify(&node_id(), &boot_id(), 4);
+    let answer: ResultAnswer = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!((answer.job_id.as_str(), answer.lease_epoch), (JOB, 1));
+    assert!(!dir.exists(), "the reclaimed result is not written back");
+
+    // Another result at that epoch: a conflict, refused once its body
+    // checks, from the ledger alone (never the full spool's 503).
+    let (other, other_body) = result_body(JOB, 1, b"another log");
+    post_result(&harness, 5, JOB, &other, &other_body).assert_refused(Refusal::LeaseFenced, 5);
+    assert!(!dir.exists());
+
+    // The result's claim comes before the ledger lookup: while another
+    // request (an upload, the admin bridge's reclaim) holds it, a retry is
+    // refused with no database call, never answered from a stale lookup.
+    let in_flight = harness.gateway.in_flight();
+    let held = in_flight
+        .claim(&format!("{JOB}.1"))
+        .expect("the claim is free");
+    let calls = harness.gateway.db_calls();
+    post_result(&harness, 6, JOB, &line, &body).assert_refused(Refusal::RateLimited, 6);
+    assert_eq!(
+        harness.gateway.db_calls(),
+        calls,
+        "no lookup without the claim"
+    );
+    drop(held);
+    assert_eq!(post_result(&harness, 7, JOB, &line, &body).status, 200);
+    assert!(!dir.exists());
+
+    // A conflicting result whose body does not match its own line: the
+    // sender's error first, read and never written.
+    let (corrupt, mut corrupt_body) = result_body(JOB, 1, b"a corrupt log");
+    *corrupt_body.last_mut().unwrap() = b'x';
+    post_result(&harness, 8, JOB, &corrupt, &corrupt_body).assert_refused(Refusal::BadRequest, 8);
+    assert!(!dir.exists());
+    // The epoch the judging moved the row to was never this node's lease:
+    // fenced at once, its body unread (a corrupt one too).
+    let (next, mut next_body) = result_body(JOB, 2, b"a corrupt log");
+    *next_body.last_mut().unwrap() = b'x';
+    post_result(&harness, 9, JOB, &next, &next_body).assert_refused(Refusal::LeaseFenced, 9);
+    assert!(!harness.results.join(format!("{JOB}.2")).exists());
+    std::fs::remove_dir_all(&filler).unwrap();
+}
+
+/// A metadata line holding a NUL (`\u0000`) anywhere, which the ledger's
+/// jsonb refuses, is `400` before a byte is stored: in an agent's report
+/// (refused by the line's own rules) or in any other string (by the
+/// gateway's). The same lease then takes a valid result.
+#[test]
+fn a_result_line_holding_a_nul_is_refused_before_the_spool() {
+    let (_schema, owner, harness) = setup("gw_result_nul");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let dir = harness.results.join(format!("{JOB}.1"));
+    let log = b"the gate's log";
+    let (report, report_body) = result_body_with(JOB, 1, log, |meta| {
+        meta.agent_return = Some(spawn_node_proto::result::AgentReturn {
+            base: "c".repeat(40),
+            head: "c".repeat(40),
+            bundle_bytes: 0,
+            bundle_sha256: spawn_node_proto::codec::sha256_hex(b""),
+            report: "done\0".to_string(),
+        });
+    });
+    assert!(String::from_utf8_lossy(&report).contains("\\u0000"));
+    post_result(&harness, 3, JOB, &report, &report_body).assert_refused(Refusal::BadRequest, 3);
+    let (env, env_body) = result_body_with(JOB, 1, log, |meta| {
+        meta.env = Some([("host", "n252\0".to_string())].into_iter().collect());
+    });
+    post_result(&harness, 4, JOB, &env, &env_body).assert_refused(Refusal::BadRequest, 4);
+    assert!(!dir.exists(), "nothing stored");
+    assert_eq!(
+        owner.remote_job(JOB).unwrap().unwrap().state(),
+        RemoteJobState::Leased
+    );
+
+    let (line, body) = result_body(JOB, 1, log);
+    let done = post_result(&harness, 5, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    assert!(dir.join("meta.json").exists());
+}
+
+/// The longest metadata line a gateway takes (256 KiB, its strings
+/// escaped: `\u0001` is six bytes on the wire, and as jsonb writes it back)
+/// is stored and completed: the ledger's bound on the stored result holds
+/// it with `result_sha256`, the stamped epoch and jsonb's spaces, so the
+/// lease is never wedged by a valid line.
+#[test]
+fn the_longest_metadata_line_is_stored_and_completed() {
+    let (_schema, owner, harness) = setup("gw_result_longest_line");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let log = b"the gate's log";
+    let with_host = |host: String| {
+        result_body_with(JOB, 1, log, move |meta| {
+            meta.env = Some([("host", host)].into_iter().collect());
+        })
+    };
+    let limit = spawn_node_proto::Limit::ResultMeta.bytes();
+    let (empty, _) = with_host(String::new());
+    let (line, body) = with_host("\u{1}".repeat((limit - empty.len()) / 6));
+    assert!(
+        line.len() <= limit && line.len() > limit - 6,
+        "{} bytes",
+        line.len()
+    );
+    let done = post_result(&harness, 3, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    let stored = owner.remote_job(JOB).unwrap().unwrap();
+    assert_eq!(stored.state(), RemoteJobState::Completed);
+    let RemoteJobProgress::Completed { completion, .. } = &stored.progress else {
+        panic!("expected completed job progress, got {:?}", stored.progress);
+    };
+    assert_eq!(
+        completion.result["env"]["host"].as_str().map(str::len),
+        Some((limit - empty.len()) / 6)
+    );
+}
+
+/// A retry for an epoch the ledger moved past (a W3 spill requeued the
+/// job on L1 at the next epoch; the integrator reclaimed the old result)
+/// is `409 lease_fenced` from the ledger alone: no spool room asked, even
+/// with the spool full, and nothing written back.
+#[test]
+fn a_retry_for_a_spilled_epoch_is_fenced_without_the_spool() {
+    let (_schema, owner, harness) = setup("gw_retry_spilled");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    let id = "gate-0123456789ab-w3spill1";
+    let mut spec = job(id);
+    spec.cost.insert("tmpfs_mb".to_string(), 1024);
+    owner.remote_job_enqueue(&spec).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let (line, body) = result_body(id, 1, b"killed for its RAM tier");
+    let done = post_result(&harness, 3, id, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    // W3: the watchdog's kill judged, the job queued again spilled.
+    let spill = owner
+        .remote_job_fault(id, 1, "tmpfs_budget_exceeded", false, FaultNext::Queued)
+        .unwrap();
+    assert!(
+        matches!(
+            spill,
+            FaultOutcome::Applied {
+                next: FaultNext::Queued,
+                ..
+            }
+        ),
+        "{spill:?}"
+    );
+    let row = owner.remote_job(id).unwrap().unwrap();
+    assert_eq!((row.state(), row.lease_epoch), (RemoteJobState::Queued, 2));
+    let dir = harness.results.join(format!("{id}.1"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let filler = harness.results.join("filler-0000000000.1");
+    std::fs::create_dir_all(&filler).unwrap();
+    std::fs::File::create(filler.join("log"))
+        .unwrap()
+        .set_len(spawn_node_gateway::results::SPOOL_CAP_BYTES)
+        .unwrap();
+
+    post_result(&harness, 4, id, &line, &body).assert_refused(Refusal::LeaseFenced, 4);
+    assert!(!dir.exists(), "nothing written back");
+    std::fs::remove_dir_all(&filler).unwrap();
 }
 
 /// Enroll (proof of possession, the token consumed, the primary pinned),

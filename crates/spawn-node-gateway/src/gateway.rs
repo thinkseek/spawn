@@ -18,7 +18,7 @@
 //!    `Spawn-Primary-Key`, `Spawn-Primary-Sig`) and carries
 //!    `server_time_ms`.
 
-use std::io::{BufRead as _, Read as _};
+use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use spawn_node_proto::agent_events::{NodeAgentEventsAnswer, NodeAgentEventsPush};
+use spawn_node_proto::agent_events::{NodeAgentEventsAnswer, NodeAgentEventsPush, ledger_payload};
 use spawn_node_proto::codec::{parse_decimal, sha256, sha256_hex};
 use spawn_node_proto::enroll::{EnrollAnswer, EnrollRequest};
 use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_prefix};
@@ -44,7 +44,7 @@ use spawn_node_proto::spec::{Holds, NodeSpec, spec_sha256};
 use spawn_node_proto::{
     Checked, Envelope, Limit, Method, PublicKey, Refusal, SigningKey, VERSION, Verb, check_request,
 };
-use spawn_postgres::{NodeEnroll, PostgresStore};
+use spawn_postgres::{NodeEnroll, PostgresStore, ResultPreflight};
 
 use crate::artifacts::{self, Miss, REGISTRY_MANIFEST};
 use crate::cache::KeyCache;
@@ -101,6 +101,7 @@ pub struct Gateway {
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
     in_flight: Arc<InFlight>,
+    spool: results::Spool,
     db_calls: AtomicU64,
 }
 
@@ -219,8 +220,9 @@ struct LedgerGrant {
 struct JobSpec {
     #[serde(default)]
     timeout_s: Option<u64>,
+    /// Read by the job's kind ([`GrantInputs::of_kind`]) once it is known.
     #[serde(default)]
-    inputs: Option<GrantInputs>,
+    inputs: Option<Value>,
     #[serde(default)]
     env: Option<OrderedMap<String>>,
     #[serde(default)]
@@ -230,9 +232,14 @@ struct JobSpec {
 }
 
 impl Gateway {
-    /// Constructs a new [`Gateway`] instance from validated [`Settings`].
-    pub fn new(settings: Settings) -> Self {
-        Self {
+    /// Constructs a new [`Gateway`] instance from validated [`Settings`],
+    /// once it holds its results spool ([`results::Spool::open`]): an
+    /// error, nothing swept, while another gateway serves that directory.
+    pub fn new(settings: Settings) -> io::Result<Self> {
+        // No upload of this process runs yet: under the spool's lock, the
+        // spool sweeps what an earlier process left.
+        let spool = results::Spool::open(&settings.results, results::SPOOL_CAP_BYTES)?;
+        Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
             public_prefix: settings.public_prefix,
@@ -243,8 +250,9 @@ impl Gateway {
             keys: KeyCache::default(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
+            spool,
             db_calls: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Swap the pacing allowances in place (at start, and on a SIGHUP
@@ -718,7 +726,8 @@ impl Gateway {
             return Err(BAD);
         }
         self.verify_cached(checked)?;
-        let payload = push.sanitized_ledger_payload();
+        let payload =
+            ledger_payload(&push.events).map_err(|error| Answer::Refuse(error.refusal()))?;
         let envelope = &checked.envelope;
         let mut verified = None;
         let called = self.ledger(store, |ledger| {
@@ -742,6 +751,20 @@ impl Gateway {
             return Err(Refusal::Unavailable.into());
         };
         self.keys.insert(&envelope.node_id, key, &envelope.boot_id);
+        // The node's answer stays as it was; the usage only goes to the log.
+        if called.answer["usage_inserted"].as_u64().unwrap_or(0) > 0
+            || called.answer["usage_dropped"].as_u64().unwrap_or(0) > 0
+        {
+            eprintln!(
+                "spawn-node-gateway: agent-events {}: execution {}, usage inserted {}, dropped {}",
+                called.answer["terminal_address"]
+                    .as_str()
+                    .unwrap_or_default(),
+                called.answer["execution_id"].as_str().unwrap_or("none"),
+                called.answer["usage_inserted"],
+                called.answer["usage_dropped"],
+            );
+        }
         let answer = NodeAgentEventsAnswer {
             v: VERSION,
             server_time_ms: now,
@@ -757,8 +780,9 @@ impl Gateway {
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
 
-    /// `POST /node/v1/jobs/<job_id>/result`: the log streamed to disk and
-    /// checked, the files in place, then the fenced completion.
+    /// `POST /node/v1/jobs/<job_id>/result`: the log (and an agent's
+    /// bundle) streamed to disk and checked, the files in place, then the
+    /// fenced completion.
     fn result(
         &self,
         store: &mut Option<PostgresStore>,
@@ -771,41 +795,97 @@ impl Gateway {
         self.require_cached(checked)?;
         let meta_line = checked.signed_body;
         let meta = ResultMeta::parse(meta_line).map_err(|error| Answer::Refuse(error.refusal()))?;
-        if meta.job_id != job_id {
+        // The line as the ledger stores it (jsonb): a NUL anywhere in it
+        // is refused here, before a byte is stored, never by the ledger
+        // after `meta.json` and the bundle are on disk.
+        let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
+        if meta.job_id != job_id || json_contains_nul(&value) {
             return Err(BAD);
         }
-        let log_len = len - meta_line.len() as u64 - 1;
-        if log_len > Limit::ResultLog.bytes() as u64 {
+        let rest = len - meta_line.len() as u64 - 1;
+        let bundle_bytes = meta.bundle_bytes();
+        if meta.log_bytes > Limit::ResultLog.bytes() as u64
+            || bundle_bytes > Limit::ResultBundle.bytes() as u64
+        {
             return Err(Refusal::TooLarge.into());
         }
-        if log_len != meta.log_bytes {
+        if rest != meta.log_bytes + bundle_bytes {
             return Err(BAD);
         }
+        let bundle = meta
+            .agent_return
+            .as_ref()
+            .filter(|agent_return| agent_return.bundle_bytes > 0)
+            .map(|agent_return| {
+                (
+                    agent_return.bundle_bytes,
+                    agent_return.bundle_sha256.as_str(),
+                )
+            });
         let epoch = i64::try_from(meta.lease_epoch).map_err(|_| BAD)?;
         let dir = results::result_dir(&self.results, job_id, meta.lease_epoch);
+        let node_id = &checked.envelope.node_id;
+        let result_sha256 = sha256_hex(meta_line);
+        // The very value the ledger is sent, before the spool is touched.
+        value["result_sha256"] = Value::String(result_sha256.clone());
+        let answered = ResultAnswer {
+            v: VERSION,
+            server_time_ms: now,
+            job_id: job_id.to_string(),
+            lease_epoch: meta.lease_epoch,
+        };
+        // The result's claim first: it serializes the ledger lookup below
+        // with an upload of the same result and with the admin bridge's
+        // reclaim of it, so a lookup never reads a state another upload or
+        // a reclaim changes before this request acts on it.
         let _claim = self
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
             .ok_or(Answer::Refuse(Refusal::RateLimited))?;
+        // What the result comes to, before any spool room is taken or a
+        // file written: a retry of the result the ledger holds (its answer
+        // lost) is answered as it was, a fenced one refused, so neither is
+        // ever written back after a reclaim nor refused by a full spool; a
+        // conflicting one is refused once its body checks.
+        let preflight = self.ledger(store, |ledger| {
+            ledger.node_gw_result_preflight(node_id, job_id, epoch, &result_sha256)
+        })?;
+        match preflight {
+            ResultPreflight::Acked => {
+                return Ok(self.signed(200, rid, now, json::to_vec(&answered)));
+            }
+            ResultPreflight::Fenced => return Err(Refusal::LeaseFenced.into()),
+            ResultPreflight::Conflict => {
+                results::check(meta.log_bytes, &meta.log_sha256, bundle, request.body())
+                    .map_err(|error| refused_result(job_id, error))?;
+                return Err(Refusal::LeaseFenced.into());
+            }
+            ResultPreflight::Accept => {}
+        }
+        // The spool's cap (4 GiB), the whole result reserved under it
+        // until this request ends: past it, `503 busy`, and the node sends
+        // the result again later.
+        let whole = rest.saturating_add(meta_line.len() as u64);
+        let _reserved = self
+            .spool
+            .reserve(&dir, whole)
+            .map_err(|error| {
+                eprintln!("spawn-node-gateway: results spool: {error}");
+                Answer::Refuse(Refusal::Unavailable)
+            })?
+            .ok_or_else(|| {
+                eprintln!("spawn-node-gateway: result {job_id}: the results spool is full");
+                Answer::Refuse(Refusal::Unavailable)
+            })?;
         let stored = results::store(
             &dir,
             meta_line,
             meta.log_bytes,
             &meta.log_sha256,
+            bundle,
             request.body(),
         )
-        .map_err(|error| match error {
-            results::Refused::Mismatch => BAD,
-            results::Refused::TooLarge => Refusal::TooLarge.into(),
-            results::Refused::Conflict => Refusal::LeaseFenced.into(),
-            results::Refused::Io(error) => {
-                eprintln!("spawn-node-gateway: result {job_id}: {error}");
-                Refusal::Unavailable.into()
-            }
-        })?;
-        let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
-        value["result_sha256"] = Value::String(sha256_hex(meta_line));
-        let node_id = &checked.envelope.node_id;
+        .map_err(|error| refused_result(job_id, error))?;
         let done = self.ledger(store, |ledger| {
             ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
         })?;
@@ -815,13 +895,7 @@ impl Gateway {
             }
             return Err(Refusal::LeaseFenced.into());
         }
-        let answer = ResultAnswer {
-            v: VERSION,
-            server_time_ms: now,
-            job_id: job_id.to_string(),
-            lease_epoch: meta.lease_epoch,
-        };
-        Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+        Ok(self.signed(200, rid, now, json::to_vec(&answered)))
     }
 
     /// `GET /node/v1/artifacts/<algo:hex>`: no ledger call; the cached key
@@ -856,6 +930,32 @@ impl Gateway {
     }
 }
 
+/// Whether any string or member name of `value` holds a NUL, which
+/// PostgreSQL's `jsonb` refuses.
+fn json_contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(json_contains_nul),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, member)| name.contains('\0') || json_contains_nul(member)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// The answer to a result of `job_id` that was not stored.
+fn refused_result(job_id: &str, error: results::Refused) -> Answer {
+    match error {
+        results::Refused::Mismatch => BAD,
+        results::Refused::TooLarge => Refusal::TooLarge.into(),
+        results::Refused::Conflict => Refusal::LeaseFenced.into(),
+        results::Refused::Io(error) => {
+            eprintln!("spawn-node-gateway: result {job_id}: {error}");
+            Refusal::Unavailable.into()
+        }
+    }
+}
+
 /// A grant's exact bytes from a lease `spawn_node_gw_beat` returned: the
 /// job's kind, epoch, attempt and cost, and the grant fields of its spec
 /// (without the baseline bundle when the ledger says `needs_baseline:
@@ -874,8 +974,15 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         "gate" | "gate_shadow" => JobKind::Gate,
         "build" => JobKind::Build,
         "de_batch" => JobKind::DeBatch,
+        // Its inputs and env are checked below (`Grant::validate`).
+        "agent" => JobKind::Agent,
         other => return Err(format!("{}: kind {other}", ledger.job_id)),
     };
+    let inputs = job
+        .inputs
+        .map(|value| GrantInputs::of_kind(kind, value))
+        .transpose()
+        .map_err(|error| format!("{}: job spec inputs: {error}", ledger.job_id))?;
     let mut artifact_urls = job.artifact_urls;
     if ledger.needs_baseline == Some(false)
         && let Some(urls) = artifact_urls.as_mut()
@@ -892,7 +999,7 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
         attempt: ledger.attempt,
         cost: ledger.cost.filter(|cost| !cost.is_empty()),
         timeout_s: job.timeout_s,
-        inputs: job.inputs,
+        inputs,
         env: job.env,
         requires: job.requires.filter(|requires| !requires.is_empty()),
         artifact_urls,
@@ -900,6 +1007,16 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
     grant
         .validate()
         .map_err(|error| format!("{}: {error}", grant.job_id))?;
+    // An agent's terminal is its job: the ledger ties the terminal's
+    // events and usage to the job's execution by it (AR-5C).
+    if let Some(GrantInputs::Agent(inputs)) = &grant.inputs
+        && inputs.terminal.as_deref() != Some(grant.job_id.as_str())
+    {
+        return Err(format!(
+            "{}: an agent's terminal is not its job",
+            grant.job_id
+        ));
+    }
     let bytes = grant.to_bytes();
     if bytes.len() > Limit::Grant.bytes() {
         return Err(format!("{}: {} bytes", grant.job_id, bytes.len()));
@@ -1085,6 +1202,57 @@ mod tests {
             (2, 9, Some(600))
         );
         assert_eq!(grant.node_id, node);
+    }
+
+    /// The unattended agent grant of agent runtime 2: spawn-node's
+    /// `testdata/ar5c/agent_grant_v2.json` (pinned in `spawn-cli`'s
+    /// `remote_agent.rs`), less its empty `requires` and `artifact_urls`.
+    const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
+
+    /// An agent lease as `spawn_node_gw_beat` returns it.
+    fn agent_lease() -> Value {
+        let job = "agent-0123456789abcdef";
+        json!({
+            "job_id": job, "lease_epoch": 1, "kind": "agent", "attempt": 1,
+            "cost": {"tmpfs_mb": 32768, "agent_claude": 1},
+            "needs_baseline": true,
+            "spec": {"timeout_s": 14400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn",
+                                              "base": "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},
+                                "prompt_mode": "oneshot",
+                                "initial_prompt": "Fix the flaky test.\n\nCommit your work; write .spawn/report.md.",
+                                "model": "claude-opus-5-5"},
+                     "env": {"SPAWN_TASK_ID": "42", "SPAWN_MISSION_ID": "7",
+                             "SPAWN_EXECUTION_ID": job}}
+        })
+    }
+
+    #[test]
+    fn an_agent_lease_makes_the_v2_agent_grant() {
+        let node = "3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e";
+        let bytes = build_grant(&agent_lease(), node, 1_793_771_200_000).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), AGENT_GRANT_V2);
+        // Its env names only agent variables; its inputs are an agent's.
+        let mut forbidden = agent_lease();
+        forbidden["spec"]["env"]["SPAWN_GATE_JOBS"] = "4".into();
+        assert!(build_grant(&forbidden, node, 9).is_err());
+        let mut gate_shaped = lease(None);
+        gate_shaped["kind"] = "agent".into();
+        assert!(build_grant(&gate_shaped, node, 9).is_err());
+        let mut no_inputs = agent_lease();
+        no_inputs["spec"].as_object_mut().unwrap().remove("inputs");
+        assert!(build_grant(&no_inputs, node, 9).is_err());
+        // Its terminal is its job, named: never another, never left out.
+        let mut elsewhere = agent_lease();
+        elsewhere["spec"]["inputs"]["terminal"] = "t7".into();
+        assert!(build_grant(&elsewhere, node, 9).is_err());
+        let mut unnamed = agent_lease();
+        unnamed["spec"]["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("terminal");
+        assert!(build_grant(&unnamed, node, 9).is_err());
     }
 
     #[test]
