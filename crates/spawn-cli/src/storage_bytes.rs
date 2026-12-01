@@ -388,12 +388,14 @@ fn gathered(
         return Ok(String::new());
     };
     while !handle.is_finished() {
+        // The script has ended (and is reaped): these say its output, not
+        // the script, outlasted the stop or the limit.
         if stop.load(Ordering::SeqCst) {
-            return Err("stopped by a hold".to_string());
+            return Err("output stayed open after stop".to_string());
         }
         if begun.elapsed() >= limit {
             return Err(format!(
-                "stopped after its limit of {} s (its output stayed open)",
+                "output stayed open past its limit of {} s",
                 limit.as_secs()
             ));
         }

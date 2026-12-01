@@ -1715,11 +1715,13 @@ fn a_fold_with_nothing_changed_takes_no_lock_and_no_id() {
     assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
 }
 
-/// Review round 5 of #391: the fold's pre-check makes the very selection the
-/// fold makes. A message held at 100 tokens, then lines of it at its time
-/// that are no usage (a count missing, a count that is not a number) change
-/// nothing: no error, no lock, no transaction id. A larger line is a change
-/// both see: it waits for the lock, then folds to it; then nothing again.
+/// Review rounds 5 and 6 of #391: the fold's pre-check makes the very
+/// selection the fold makes. A message held at 100 tokens, then lines of it
+/// at its time that are no usage (a count missing, a count that is not a
+/// number, no model, a count below zero) change nothing: no error, no lock,
+/// no transaction id. A larger line is a change both see: it waits for the
+/// lock, then folds to it; then nothing again. A 19-digit count folds
+/// exactly.
 #[test]
 fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
     let (store, schema) = store("cost_fold_same_lines");
@@ -1764,6 +1766,19 @@ fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
         "usage:malformed",
         json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
                "input_tokens": "lots", "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    // No model; a count below zero.
+    line(
+        "usage:no-model",
+        json!({"message_id": "msg_same", "at_ms": now,
+               "input_tokens": 900, "output_tokens": 0, "cache_write_tokens": 0,
+               "cache_read_tokens": 0}),
+    );
+    line(
+        "usage:negative",
+        json!({"message_id": "msg_same", "model": "model-x", "at_ms": now,
+               "input_tokens": 900, "output_tokens": -50, "cache_write_tokens": 0,
                "cache_read_tokens": 0}),
     );
 
@@ -1820,4 +1835,27 @@ fn the_folds_pre_check_and_its_fold_select_the_same_lines() {
         .get(0);
     assert_eq!(input, 200, "the larger line, never the one missing a count");
     assert_eq!(unchanged(&mut client), (0, None), "nothing changed again");
+
+    // A 19-digit count is a count: it folds, exactly.
+    usage(
+        &store,
+        &worker,
+        1,
+        ("msg_big", "model-x", now),
+        [1_000_000_000_000_000_000, 0, 0, 0],
+    );
+    assert_eq!(store.cost_record(&prices(3.0)).expect("fold"), 1);
+    let big: i64 = client
+        .query_one(
+            "select input_tokens from spawn_cost_messages where message_id = 'msg_big'",
+            &[],
+        )
+        .expect("held")
+        .get(0);
+    assert_eq!(big, 1_000_000_000_000_000_000);
+    assert_eq!(
+        unchanged(&mut client),
+        (0, None),
+        "and then nothing changed"
+    );
 }
