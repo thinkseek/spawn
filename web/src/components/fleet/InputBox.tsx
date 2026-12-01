@@ -60,6 +60,7 @@ export function InputBox({
   closed = null,
   commands: shared,
   className,
+  autoFocus = false,
 }: {
   sessionId: string;
   /** Who reads it, in words: "the supervisor", an agent's id. */
@@ -72,6 +73,8 @@ export function InputBox({
    * before its first reading. Absent: the box reads them itself. */
   commands?: readonly CommandState[] | null;
   className?: string;
+  /** Focus the box once it may be typed in (opened to reply). */
+  autoFocus?: boolean;
 }) {
   const { locale } = useLocale();
   const writable = useWritable(sessionId);
@@ -100,6 +103,13 @@ export function InputBox({
   const state: Writable =
     closed !== null ? { state: "no", reason: closed } : refusedBy ? { state: "no", reason: refusedBy } : writable;
   const ready = state.state === "yes";
+  // The box is disabled until the probe answers: focus it once it may type.
+  const focusedOnce = useRef(false);
+  useEffect(() => {
+    if (!autoFocus || !ready || focusedOnce.current) return;
+    focusedOnce.current = true;
+    area.current?.focus({ preventScroll: true });
+  }, [autoFocus, ready]);
 
   const send = async () => {
     if (sending || !ready) return;

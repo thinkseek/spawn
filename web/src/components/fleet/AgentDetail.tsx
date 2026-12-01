@@ -9,7 +9,7 @@ import {
   Send,
   Sparkles,
 } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 
 import { fetchSessionTail, postKey, postTaskMove, usePoll } from "../../api";
@@ -43,6 +43,7 @@ import { cardMoves, closedReason, liveScreen, moveRefusalWords, paneIntervalMs, 
 import { forHowLong, historyClock, judgementLine, judgementRuns, judgementSpeaks, runLabel, summaryTask } from "../../agentPage";
 import type { HeldTask, JudgementRun } from "../../agentPage";
 import { recentToolRows, rowText, runEnd } from "../../trace";
+import { takeReplyFocus } from "../../replyFocus";
 import { freshAt } from "../../validated";
 import { LiveBadge, TerminalPanel } from "../Terminal";
 import { Ago, Button, Card, CardHeader, DRAWER_ROW, Drawer, EmptyState, FOCUS_RING, cx, tr, useLocale, type Locale } from "../ui";
@@ -128,6 +129,15 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
   const words = statusWords(agent.status, locale);
   const statusTitle = `${tr(locale, "Jev 判断", "Jev's judgement")}: ${stateLabelUpper(agent.state, locale)}`;
   const closed = closedReason(agent.watched, agent.status, locale);
+  // It waits on its owner (a fact of its records): the reply bar says why.
+  const waiting = agent.status?.kind === "needs_owner";
+  // Opened to reply ("Open agent" on a Home item asking for one): the reply
+  // box takes the focus, and the drawer scrolls to it.
+  const [focusReply] = useState(() => takeReplyFocus(sessionId));
+  const replyRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (focusReply) replyRef.current?.scrollIntoView({ block: "nearest" });
+  }, [focusReply]);
 
   return (
     <Drawer
@@ -179,6 +189,39 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
     >
       <div className="min-h-0 flex-1 overflow-y-auto bg-app-shell">
         <AgentSummary agent={agent} held={held} commands={commands.data} />
+        {/* Reply first: what it waits on (when it waits on you) and the box,
+            above the fold, before the tools and the screen. */}
+        <section
+          ref={replyRef}
+          data-agent-reply="true"
+          aria-label={tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
+          className={cx(
+            "mx-3 mt-3 rounded-card bg-surface px-3 py-2.5 shadow-card sm:mx-4",
+            waiting && "ring-2 ring-warning/40",
+          )}
+        >
+          {waiting ? (
+            <div className="mb-2 flex min-w-0 items-start gap-2">
+              <span className="mt-1.5 inline-block size-1.5 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+              <p className="min-w-0 break-words text-label text-foreground">
+                <span className="font-semibold">{tr(locale, "需要你处理：", "Needs you: ")}</span>
+                {words.reason}
+                <span className="text-muted-foreground"> · {words.action}</span>
+              </p>
+            </div>
+          ) : (
+            <h3 className="mb-1.5 text-caption font-medium text-muted-foreground">
+              {tr(locale, "回复 / 给 Agent 发指令", "Reply / message the agent")}
+            </h3>
+          )}
+          <InputBox
+            sessionId={sessionId}
+            to={shownName}
+            closed={closed}
+            commands={commands.data}
+            autoFocus={focusReply}
+          />
+        </section>
         {agent.role === "worker" && (
           <WorkerMoves
             sessionId={sessionId}
@@ -205,14 +248,6 @@ export function AgentDetail({ agent, name = null, held = null, onClose, onOpenTi
                   at: shown.at,
                 }}
               />
-              <div className="rounded-card bg-surface px-3 py-2.5 shadow-card">
-                <InputBox
-                  sessionId={sessionId}
-                  to={shownName}
-                  closed={closed}
-                  commands={commands.data}
-                />
-              </div>
             </div>
           </div>
           {/* The record, folded: one line each until opened. */}
@@ -1019,7 +1054,7 @@ function AgentScreen({
               <span aria-hidden="true" className="inline-block size-1.5 rounded-full bg-info" />
               <span className="tnum whitespace-nowrap">
                 {tr(locale, "判断时截取", "Kept when judged")}
-                {screen.at ? <> · {relativeTime(screen.at, locale)}</> : null}
+                {screen.at ? <span className="hidden sm:inline"> · {relativeTime(screen.at, locale)}</span> : null}
               </span>
             </span>
           ) : (
