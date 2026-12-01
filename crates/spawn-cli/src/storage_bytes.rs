@@ -392,9 +392,21 @@ pub(crate) fn run_script(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("could not start it: {error}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.to_string().as_bytes());
-    }
+    // Its input is written on a thread of its own (and the pipe closed
+    // there), so a script that never reads it cannot hold up the watch of
+    // its stop and its limit below: killed, its writer ends on the broken
+    // pipe.
+    let input = input.to_string().into_bytes();
+    let feeder = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        })
+    });
+    let fed = move || {
+        if let Some(feeder) = feeder {
+            let _ = feeder.join();
+        }
+    };
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let begun = Instant::now();
@@ -404,22 +416,23 @@ pub(crate) fn run_script(
         Err(why)
     };
     let status = loop {
-        match child.try_wait() {
+        let why = match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(error) => return stopped(&mut child, format!("could not wait for it: {error}")),
-        }
-        if stop.load(Ordering::SeqCst) {
-            return stopped(&mut child, "stopped by a hold".to_string());
-        }
-        if begun.elapsed() >= limit {
-            return stopped(
-                &mut child,
-                format!("stopped after its limit of {} s", limit.as_secs()),
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+            Ok(None) if stop.load(Ordering::SeqCst) => "stopped by a hold".to_string(),
+            Ok(None) if begun.elapsed() >= limit => {
+                format!("stopped after its limit of {} s", limit.as_secs())
+            }
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => format!("could not wait for it: {error}"),
+        };
+        let failed = stopped(&mut child, why);
+        fed();
+        return failed;
     };
+    fed();
     let joined = |handle: Option<std::thread::JoinHandle<String>>| {
         handle
             .and_then(|handle| handle.join().ok())

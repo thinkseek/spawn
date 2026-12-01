@@ -41,6 +41,9 @@ const LOCK_L2_CONTROL: &str = "1399957402";
 const LOCK_L3_SESSION: &str = "1399957401";
 const LOCK_COST_FOLD: &str = "1399957341";
 const LOCK_D6_REFS: &str = "1399957360";
+/// `NS_NON_EVENT_TX`: only ever taken shared (`spawn_mark_non_event_tx`), so
+/// no one waits on it; it ranks with L0 and orders nothing.
+const LOCK_NON_EVENT_TX: &str = "1399957403";
 
 /// Explicitly audited write functions exempt from calling
 /// `spawn_lock_migrate_shared()`. Must remain empty unless an exemption has a
@@ -52,6 +55,7 @@ const EXEMPT_DML_FUNCTIONS: &[&str] = &[];
 enum AdvisoryLockTier {
     L1LandingHold,
     L0SchemaMigrate,
+    L0NonEventTx,
     L2Control,
     L2CostFold,
     L2D6Ref,
@@ -62,7 +66,7 @@ impl AdvisoryLockTier {
     const fn rank(self) -> u8 {
         match self {
             Self::L1LandingHold => 1,
-            Self::L0SchemaMigrate => 2,
+            Self::L0SchemaMigrate | Self::L0NonEventTx => 2,
             Self::L2Control | Self::L2CostFold | Self::L2D6Ref => 3,
             Self::L3Session => 4,
         }
@@ -79,6 +83,7 @@ impl AdvisoryLockTier {
         match key {
             LOCK_L1_LANDING_HOLD => Some(Self::L1LandingHold),
             LOCK_L0_MIGRATE => Some(Self::L0SchemaMigrate),
+            LOCK_NON_EVENT_TX => Some(Self::L0NonEventTx),
             LOCK_L2_CONTROL => Some(Self::L2Control),
             LOCK_COST_FOLD => Some(Self::L2CostFold),
             LOCK_D6_REFS => Some(Self::L2D6Ref),
@@ -92,7 +97,7 @@ impl AdvisoryLockTier {
             return false;
         }
         match self {
-            Self::L1LandingHold | Self::L0SchemaMigrate => true,
+            Self::L1LandingHold | Self::L0SchemaMigrate | Self::L0NonEventTx => true,
             Self::L2Control => matches!(next, Self::L2Control | Self::L3Session),
             Self::L2CostFold => next == Self::L2CostFold,
             Self::L2D6Ref => next == Self::L2D6Ref,
@@ -106,6 +111,7 @@ impl fmt::Display for AdvisoryLockTier {
         match self {
             Self::L1LandingHold => write!(f, "L1({LOCK_L1_LANDING_HOLD})"),
             Self::L0SchemaMigrate => write!(f, "L0({LOCK_L0_MIGRATE})"),
+            Self::L0NonEventTx => write!(f, "NonEventTx({LOCK_NON_EVENT_TX})"),
             Self::L2Control => write!(f, "L2({LOCK_L2_CONTROL})"),
             Self::L2CostFold => write!(f, "CostLeaf({LOCK_COST_FOLD})"),
             Self::L2D6Ref => write!(f, "D6RefLeaf({LOCK_D6_REFS})"),

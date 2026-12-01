@@ -69,18 +69,16 @@ pub(crate) fn parse_commit_xid(raw: &str) -> Result<u64, StoreError> {
         .map_err(|error| StoreError::Corrupt(format!("invalid commit_xid {raw:?}: {error}")))
 }
 
-/// [`WATERMARK`]'s statement, with `$extra` columns after its own.
-macro_rules! watermark_sql {
-    ($extra:literal) => {
-        concat!(
-            "with ",
-            commit_watermark_cte!(),
-            "
+/// The log's authoritative committed frontier in `(commit_xid, id)` order
+/// strictly below the schema-scoped `xid8` commit watermark
+/// (`commit_watermark_cte!()`), `('0', 0)` on an empty or wholly uncommitted log.
+pub(crate) const WATERMARK: &str = concat!(
+    "with ",
+    commit_watermark_cte!(),
+    "
       select coalesce(top.commit_xid, '0'::xid8)::text as xid,
              coalesce(top.id, 0) as id,
-             wm.wm_raced",
-            $extra,
-            "
+             wm.wm_raced
         from wm
         left join lateral (
             select commit_xid, id
@@ -89,23 +87,6 @@ macro_rules! watermark_sql {
              order by commit_xid desc, id desc
              limit 1
         ) top on true"
-        )
-    };
-}
-
-/// The log's authoritative committed frontier in `(commit_xid, id)` order
-/// strictly below the schema-scoped `xid8` commit watermark
-/// (`commit_watermark_cte!()`), `('0', 0)` on an empty or wholly uncommitted log.
-pub(crate) const WATERMARK: &str = watermark_sql!("");
-
-/// [`WATERMARK`] and [`NEXT_LEASE`] in one statement (`next_lease`): what
-/// the loop reads once a pass. The queue's readiness is read beside the
-/// watermark, never behind it: a transaction elsewhere that holds the
-/// watermark back (a long cost fold) holds back no command's claim.
-pub(crate) const FRONTIER: &str = watermark_sql!(
-    ",
-             (select min(coalesce(c.lease_until_ms, 0)) from spawn_commands c
-               where c.state not in ('finished', 'failed', 'cancelled')) as next_lease"
 );
 
 /// When the earliest leased command in the queue may be claimed: the next
@@ -117,25 +98,6 @@ pub(crate) const NEXT_LEASE: &str = concat!(
     "select min(coalesce(c.lease_until_ms, 0)) from spawn_commands c",
     " where c.state not in ('finished', 'failed', 'cancelled')"
 );
-
-/// What the loop reads once a pass ([`PostgresStore::frontier`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Frontier {
-    /// The committed watermark, as [`PostgresStore::watermark`] reads it.
-    pub watermark: i64,
-    /// When the earliest unfinished command may be claimed, as
-    /// [`PostgresStore::next_lease_ms`] reads it (`None`: none unfinished;
-    /// `0`: one that holds no lease, due now).
-    pub next_lease_ms: Option<i64>,
-}
-
-impl Frontier {
-    /// Whether a command may be claimed at `now_ms`, whatever the watermark.
-    #[must_use]
-    pub fn queue_due(&self, now_ms: i64) -> bool {
-        self.next_lease_ms.is_some_and(|due| due <= now_ms)
-    }
-}
 
 /// The channel `spawn_append_trusted` notifies on every append.
 const CHANNEL: &str = "spawn_events";
@@ -154,17 +116,6 @@ impl PostgresStore {
     /// `self.committed_watermark()?.as_i64()`.
     pub fn watermark(&self) -> Result<i64, StoreError> {
         self.committed_watermark().map(CommittedWatermark::as_i64)
-    }
-
-    /// The committed watermark ([`Self::watermark`]) and the time the
-    /// earliest unfinished command may be claimed ([`Self::next_lease_ms`]),
-    /// in one round trip (`FRONTIER`).
-    pub fn frontier(&self) -> Result<Frontier, StoreError> {
-        let row = self.query_one_watermark(FRONTIER, &[])?;
-        Ok(Frontier {
-            watermark: row.get("id"),
-            next_lease_ms: row.get("next_lease"),
-        })
     }
 
     /// The time the earliest unfinished command may be claimed

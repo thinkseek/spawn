@@ -98,9 +98,10 @@ pub(crate) fn start(root: Option<&Path>, prices: &Prices) {
 /// counted here, without a call: the store would place none of its
 /// messages, so they are skipped as it would skip them (and, as then, its
 /// files stay unmarked, so a later start counts it again once it has one).
-/// Before the count ends, the agents it skipped are asked about once more,
-/// in one call: one whose first execution started meanwhile is counted
-/// now. An agent with no execution whose files hold no message is marked,
+/// Before the count ends, the agents it skipped are asked about again, in
+/// one call a round, until a round finds none with an execution (at most
+/// [`RECHECKS`] rounds): one whose first execution started meanwhile is
+/// counted now, from its files as they are then. An agent with no execution whose files hold no message is marked,
 /// as any agent whose files held none.
 pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> Vec<String> {
     count_with(store, archive, prices, |names| {
@@ -108,14 +109,16 @@ pub(crate) fn count(store: &PostgresStore, archive: &Path, prices: &Prices) -> V
     })
 }
 
-/// An agent with no execution, skipped: its directory, its files and how
-/// many messages they hold.
+/// An agent with no execution, skipped: its directory and how many
+/// messages its files held.
 struct Skipped {
     agent: String,
     directory: PathBuf,
-    files: Vec<ArchiveFile>,
     messages: i64,
 }
+
+/// The most rounds the skipped agents are asked about again.
+const RECHECKS: usize = 4;
 
 /// [`count`], with what the store knows of the agents read by `state_of`.
 fn count_with(
@@ -167,7 +170,6 @@ fn count_with(
                     skipped.push(Skipped {
                         agent: agent.clone(),
                         directory: directory.clone(),
-                        files: now,
                         messages,
                     });
                 }
@@ -177,30 +179,44 @@ fn count_with(
         });
         add(counted, &agent, &mut lines);
     }
-    if !skipped.is_empty() {
+    // The skipped agents, asked about again until a round finds none with
+    // an execution now (at most RECHECKS rounds, one call each): each that
+    // has one is counted from its files as they are now.
+    for _ in 0..RECHECKS {
+        if skipped.is_empty() {
+            break;
+        }
         let names: Vec<String> = skipped.iter().map(|one| one.agent.clone()).collect();
-        let again = state_of(&names).unwrap_or_else(|error| {
-            lines.push(format!("cost: archive: reading its marks again: {error}"));
-            ArchiveState::default()
-        });
-        for one in skipped {
-            let counted = if again.executed.contains(&one.agent) {
-                record_agent(
-                    store,
-                    &one.agent,
-                    &one.directory,
-                    one.files,
-                    prices,
-                    &mut longest,
-                )
-            } else {
-                Ok(ArchiveCounted {
-                    counted: 0,
-                    unplaced: one.messages,
-                })
-            };
+        let again = match state_of(&names) {
+            Ok(again) => again,
+            Err(error) => {
+                lines.push(format!("cost: archive: reading its marks again: {error}"));
+                break;
+            }
+        };
+        let (placed, still): (Vec<Skipped>, Vec<Skipped>) = skipped
+            .into_iter()
+            .partition(|one| again.executed.contains(&one.agent));
+        skipped = still;
+        if placed.is_empty() {
+            break;
+        }
+        for one in placed {
+            let counted = files(&one.directory).and_then(|now| {
+                record_agent(store, &one.agent, &one.directory, now, prices, &mut longest)
+            });
             add(counted, &one.agent, &mut lines);
         }
+    }
+    for one in skipped {
+        add(
+            Ok(ArchiveCounted {
+                counted: 0,
+                unplaced: one.messages,
+            }),
+            &one.agent,
+            &mut lines,
+        );
     }
     if total.counted > 0 {
         lines.push(format!(
