@@ -7,7 +7,9 @@
 //! the metadata line is written to `meta.json` (synced, renamed), so
 //! `meta.json` is the commit point — all before the ledger is told. When
 //! the ledger says the lease moved, the files this request wrote are
-//! removed again. The spool holds at most [`SPOOL_CAP_BYTES`].
+//! removed again. The spool holds at most [`SPOOL_CAP_BYTES`]: an upload
+//! reserves its bytes first ([`Spool::reserve`]), so uploads running at
+//! once never pass it together.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -174,8 +176,10 @@ pub fn remove(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// The bytes the spool's results hold now: every file of every
-/// `<job>.<epoch>/` under `root` (none when it does not exist yet).
+/// The bytes the spool's stored results hold now: every whole file of
+/// every `<job>.<epoch>/` under `root` (none when it does not exist yet).
+/// A `.part` file is an upload still running, which its [`Reservation`]
+/// counts instead.
 pub fn spool_bytes(root: &Path) -> io::Result<u64> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -185,17 +189,98 @@ pub fn spool_bytes(root: &Path) -> io::Result<u64> {
     let mut total = 0_u64;
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        for file in std::fs::read_dir(entry.path())? {
-            let metadata = file?.metadata()?;
-            if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
-            }
+        if entry.file_type()?.is_dir() {
+            total = total.saturating_add(result_bytes(&entry.path())?);
         }
     }
     Ok(total)
+}
+
+/// The bytes of one result's whole files (0 when `dir` does not exist).
+fn result_bytes(dir: &Path) -> io::Result<u64> {
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut total = 0_u64;
+    for file in files {
+        let file = file?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() && !file.file_name().to_string_lossy().ends_with(".part") {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    Ok(total)
+}
+
+/// The results spool's cap and the bytes the uploads running now have
+/// reserved under it.
+#[derive(Debug)]
+pub struct Spool {
+    cap: u64,
+    reserved: Mutex<u64>,
+}
+
+/// Bytes reserved in the [`Spool`] until dropped (stored or not).
+#[derive(Debug)]
+pub struct Reservation<'a> {
+    spool: &'a Spool,
+    bytes: u64,
+}
+
+impl Default for Spool {
+    fn default() -> Self {
+        Self::new(SPOOL_CAP_BYTES)
+    }
+}
+
+impl Spool {
+    /// A spool of at most `cap` bytes.
+    pub fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            reserved: Mutex::new(0),
+        }
+    }
+
+    /// Reserves `bytes` (a whole result: its metadata line, log and
+    /// bundle) for an upload into `dir` under `root`; `None` when the
+    /// stored results, the other uploads' reservations and these bytes
+    /// would pass the cap. What `dir` already holds is credited: a retry
+    /// of a result stored before needs no new room.
+    pub fn reserve(
+        &self,
+        root: &Path,
+        dir: &Path,
+        bytes: u64,
+    ) -> io::Result<Option<Reservation<'_>>> {
+        let mut reserved = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = spool_bytes(root)?;
+        let need = bytes.saturating_sub(result_bytes(dir)?);
+        if stored.saturating_add(*reserved).saturating_add(need) > self.cap {
+            return Ok(None);
+        }
+        *reserved += need;
+        Ok(Some(Reservation {
+            spool: self,
+            bytes: need,
+        }))
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self
+            .spool
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *reserved = reserved.saturating_sub(self.bytes);
+    }
 }
 
 /// The `<job>.<epoch>` results being stored right now: one upload at a
@@ -347,6 +432,83 @@ mod tests {
         ));
         remove(&dir);
         assert!(!dir.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Uploads running at once reserve under one cap, metadata line
+    /// included; a reservation is given back when dropped; a retry of a
+    /// stored result is credited what it holds, so a near-full spool still
+    /// takes it.
+    #[test]
+    fn concurrent_uploads_share_the_spool_cap_and_a_retry_is_credited() {
+        let root = scratch("spool");
+        let spool = Spool::new(100);
+        let (a, b) = (
+            result_dir(&root, "agent-a", 1),
+            result_dir(&root, "agent-b", 1),
+        );
+        let first = spool.reserve(&root, &a, 60).unwrap().expect("room for a");
+        assert!(
+            spool.reserve(&root, &b, 41).unwrap().is_none(),
+            "60 + 41 > 100"
+        );
+        let second = spool.reserve(&root, &b, 40).unwrap().expect("room for b");
+        assert!(spool.reserve(&root, &b, 1).unwrap().is_none(), "full");
+        drop(second);
+        assert!(
+            spool.reserve(&root, &b, 40).unwrap().is_some(),
+            "given back"
+        );
+        // Eight uploads at once, each holding its reservation until all
+        // have asked: exactly the four that fit the 40 bytes left get one.
+        let barrier = std::sync::Barrier::new(8);
+        let fitted = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8_u64)
+                .map(|n| {
+                    let (spool, root, barrier) = (&spool, &root, &barrier);
+                    scope.spawn(move || {
+                        let dir = result_dir(root, "agent-t", n);
+                        let held = spool.reserve(root, &dir, 10).unwrap();
+                        barrier.wait();
+                        held.is_some()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|fitted| *fitted)
+                .count()
+        });
+        assert_eq!(fitted, 4);
+        assert!(
+            spool.reserve(&root, &b, 40).unwrap().is_some(),
+            "all given back"
+        );
+        drop(first);
+
+        // A stored result of 9 + 7 bytes, the spool then nearly full.
+        let log = b"hello log";
+        let meta = b"{\"m\":1}";
+        let sha = sha256_hex(log);
+        let stored_len = (log.len() + meta.len()) as u64;
+        assert_eq!(
+            store(&a, meta, 9, &sha, None, &mut &log[..]).unwrap(),
+            Stored::Written
+        );
+        assert_eq!(spool_bytes(&root).unwrap(), stored_len);
+        let filler = spool
+            .reserve(&root, &b, 100 - stored_len)
+            .unwrap()
+            .expect("the rest");
+        assert!(spool.reserve(&root, &b, 1).unwrap().is_none());
+        // Its retry needs nothing new.
+        assert!(spool.reserve(&root, &a, stored_len).unwrap().is_some());
+        // A `.part` of a running upload is its reservation's, not stored.
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join(LOG_PART), [0_u8; 50]).unwrap();
+        assert_eq!(spool_bytes(&root).unwrap(), stored_len);
+        drop(filler);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

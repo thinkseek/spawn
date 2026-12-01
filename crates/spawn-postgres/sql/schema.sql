@@ -9247,6 +9247,10 @@ do $$ begin
                    or (kind = 'agent' and attended_on ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'));
     end if;
 end $$;
+-- Every node a lease of the job was ever granted to, in grant order: a
+-- terminal's usage reaches the job's execution from any of them, also
+-- after a fence or a W3 requeue took the job from it (AR-5C).
+alter table spawn_remote_jobs add column if not exists holders text[] not null default '{}';
 
 -- One `node.recorded` record of the control session. `p_key` makes a
 -- transition recorded once.
@@ -9491,9 +9495,12 @@ begin
                     <= (p_beat ->> 'mem_total_bytes')::numeric) then
         return false;
     end if;
+    -- Free within total, the total at most 2^43 - 1 MiB (Go
+    -- proto.MaxTmpfsBudgetMB, Rust MAX_SCRATCH_BUDGET_MB).
     if p_beat ? 'scratch_budget_mb'
-       and (p_beat #>> '{scratch_budget_mb,free}')::numeric
-           > (p_beat #>> '{scratch_budget_mb,total}')::numeric then
+       and ((p_beat #>> '{scratch_budget_mb,free}')::numeric
+                > (p_beat #>> '{scratch_budget_mb,total}')::numeric
+            or (p_beat #>> '{scratch_budget_mb,total}')::numeric > 8796093022207) then
         return false;
     end if;
     for v in select d from jsonb_array_elements(v_disks) d loop
@@ -9593,6 +9600,24 @@ language sql immutable as $$
 -- unattended one only in the jail of a namespace-sandboxed node; an
 -- attended one only on the node named (owner decision 5A). Mirrors
 -- `spawn_core::node_proto::agent::eligible`.
+-- Owner decision 5A: whether node `p_name` (spec `p_spec`) may ever run
+-- `p_job`, whatever it has free. Any job but an agent's, yes; an agent
+-- job needs spawn-hc, agent runtime 2 and its engine's pool, and, when
+-- unattended, the jail and its namespace sandbox, or else, attended, is
+-- its operator's node's only.
+create or replace function spawn_node_admits(p_name text, p_spec jsonb, p_job spawn_remote_jobs)
+returns boolean language sql immutable as $$
+    select p_job.kind <> 'agent' or coalesce(
+               coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
+           and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
+           and coalesce((p_spec -> 'capacities_total'
+                         ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
+           and case when p_job.attended_on is null
+                    then coalesce(p_spec #>> '{versions,agent-jail}', '') <> ''
+                         and coalesce(p_spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
+                    else p_job.attended_on = p_name end, false)
+$$;
+
 create or replace function spawn_node_place(
     p_name text, p_spec jsonb, p_avail jsonb, p_warm text[], p_load1 bigint,
     p_job spawn_remote_jobs, out o_cost jsonb, out o_rank bigint[]
@@ -9606,14 +9631,7 @@ begin
     if not coalesce(p_job.requires <@ coalesce(p_spec -> 'holds', '{}'::jsonb), false) then
         return;
     end if;
-    if p_job.kind = 'agent' and not coalesce(                            -- 5A
-           coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
-       and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
-       and coalesce((p_spec -> 'capacities_total' ->> v_pool)::bigint, 0) > 0
-       and case when p_job.attended_on is null
-                then coalesce(p_spec #>> '{versions,agent-jail}', '') <> ''
-                     and coalesce(p_spec -> 'labels', '[]'::jsonb) ? 'sandbox:namespace'
-                else p_job.attended_on = p_name end, false) then
+    if not spawn_node_admits(p_name, p_spec, p_job) then
         return;
     end if;
     o_cost := p_job.cost;
@@ -9788,14 +9806,16 @@ begin
     -- Grants: at most two an answer, each within what the node says is free
     -- (L0, or spilled to L1), to a ready node (not draining, nothing
     -- unready). SKIP LOCKED: two nodes beating at once never wait on, nor
-    -- share, a job. 32 candidates, so jobs this node may not run never
-    -- starve the ones behind them.
+    -- share, a job. 32 candidates, of the jobs this node may run at all
+    -- (5A, before the limit): agent jobs pinned to another node, or needing
+    -- what this node has not, never starve the ones behind them.
     if not v_n.drained and not v_n.degraded and not v_need_spec and spawn_node_ready(p_beat) then
         v_avail := spawn_node_avail(p_beat);
         for v_job in
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id
                and not (p_node_id = any(j.excluded_nodes))
+               and spawn_node_admits(v_n.name, v_n.spec, j)
              order by j.priority desc, j.enqueued_at_ms
              for update skip locked
              limit 32
@@ -9831,6 +9851,8 @@ begin
               into v_avail from jsonb_each_text(v_avail) a;
             update spawn_remote_jobs j
                set state = 'leased', node_id = p_node_id, boot_id = p_boot_id,
+                   holders = case when p_node_id = any(j.holders) then j.holders
+                                  else array_append(j.holders, p_node_id) end,
                    lease_epoch = j.lease_epoch + 1, lease_expires_ms = v_now + v_ttl_ms,
                    leased_at_ms = v_now, grant_seq = p_seq, attempts = j.attempts + 1,
                    grace_until_ms = null
@@ -10074,11 +10096,15 @@ begin
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
     end if;
-    -- The job this terminal runs, when it is an agent job of this node (or
-    -- was: `excluded_nodes` keeps a node that later lost the lease).
+    -- The job this terminal runs (an agent's terminal is its job), when
+    -- this node holds it or ever held it: `holders` keeps a node whose
+    -- lease was fenced or requeued (W3), so its late usage still lands
+    -- under the job's execution; `excluded_nodes` a holder from before
+    -- `holders`.
     select j.job_id into v_execution from spawn_remote_jobs j
      where j.job_id = p_terminal and j.kind = 'agent'
-       and (j.node_id = p_node_id or p_node_id = any(j.excluded_nodes));
+       and (j.node_id = p_node_id or p_node_id = any(j.holders)
+            or p_node_id = any(j.excluded_nodes));
     if p_payload is null or jsonb_typeof(p_payload) is distinct from 'object' then
         return jsonb_build_object('ok', false, 'error', 'bad_request', 'pubkey', v_pub,
                                   'server_time_ms', v_now);
@@ -10374,14 +10400,76 @@ end $$;
 -- The integrator's enqueue. `p_job`: {job_id, kind, cell_id?, priority?,
 -- judging_id?, mission_id?, task_id?, spec, requires, cost, base_commit?,
 -- max_attempts?, queue_wait_ms?, attended_on?}. Returns the job's id.
+-- What is wrong with agent job `p_job` (null: nothing), as agent runtime 2
+-- (Go `startRuntime2`) and the ledger read it: its terminal is its job
+-- (the ledger ties the terminal's usage to the job by it); a workspace
+-- (`repo` a slug without `..`, `base` a full commit), no `working_dir`;
+-- one slot of its engine's pool; never both tiers; unattended exactly
+-- when `oneshot`, then an engine that needs no operator and one tier
+-- charged; attended, never L0 (the jail's tmpfs).
+create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
+language plpgsql immutable as $$
+declare
+    v_inputs jsonb := p_job #> '{spec,inputs}';
+    v_engine text := p_job #>> '{spec,inputs,engine}';
+    v_repo text := p_job #>> '{spec,inputs,workspace,repo}';
+    v_cost jsonb := coalesce(p_job -> 'cost', '{}'::jsonb);
+    v_l0 boolean := coalesce(case when jsonb_typeof(v_cost -> 'tmpfs_mb') = 'number'
+                                  then (v_cost ->> 'tmpfs_mb')::numeric > 0 end, false);
+    v_l1 boolean := coalesce(case when jsonb_typeof(v_cost -> 'scratch_mb') = 'number'
+                                  then (v_cost ->> 'scratch_mb')::numeric > 0 end, false);
+    v_unattended boolean := p_job ->> 'attended_on' is null;
+begin
+    if jsonb_typeof(v_inputs) is distinct from 'object'
+       or coalesce(v_engine, '') !~ '^[a-z0-9][a-z0-9_-]{0,31}$' then
+        return 'engine';
+    end if;
+    if (v_inputs ->> 'terminal') is distinct from (p_job ->> 'job_id') then
+        return 'terminal';
+    end if;
+    if jsonb_typeof(v_inputs -> 'workspace') is distinct from 'object'
+       or coalesce(v_repo, '') !~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+       or strpos(v_repo, '..') > 0
+       or coalesce(v_inputs #>> '{workspace,base}', '') !~ '^[0-9a-f]{40}$' then
+        return 'workspace';
+    end if;
+    if coalesce(v_inputs ->> 'working_dir', '') <> '' then
+        return 'working_dir';
+    end if;
+    if (v_cost -> ('agent_' || v_engine)) is distinct from '1'::jsonb then
+        return 'engine slot';
+    end if;
+    if v_l0 and v_l1 then
+        return 'tier';
+    end if;
+    if v_unattended <> (coalesce(v_inputs ->> 'prompt_mode', '') = 'oneshot') then
+        return 'prompt_mode';
+    end if;
+    if v_unattended and (v_engine not in ('claude', 'ccr', 'codex') or not (v_l0 or v_l1)) then
+        return 'unattended';
+    end if;
+    if not v_unattended and v_l0 then
+        return 'attended tier';
+    end if;
+    return null;
+end $$;
+
 create or replace function spawn_remote_job_enqueue(p_job jsonb) returns text
 language plpgsql security definer as $$
 declare
     v_now bigint := spawn_now_ms();
+    v_problem text;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner queues a remote job; % may not', session_user
             using errcode = '42501';
+    end if;
+    if p_job ->> 'kind' = 'agent' then
+        v_problem := spawn_remote_agent_job_problem(p_job);
+        if v_problem is not null then
+            raise exception 'agent job %: its % is not runtime 2''s', p_job ->> 'job_id', v_problem
+                using errcode = '22023';
+        end if;
     end if;
     perform spawn_lock_migrate_shared();
     insert into spawn_remote_jobs (job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
@@ -10440,6 +10528,7 @@ declare
     v_strikes integer;
     v_next text := p_next;
     v_spill boolean;
+    v_max_attempts integer;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner judges a remote job; % may not', session_user
@@ -10468,9 +10557,7 @@ begin
     end if;
     v_spill := p_evidence = 'tmpfs_budget_exceeded' and v_j.cost ? 'tmpfs_mb'
                and p_next = 'queued';
-    if v_spill then
-        v_j.max_attempts := v_j.max_attempts + 1;
-    end if;
+    v_max_attempts := v_j.max_attempts + case when v_spill then 1 else 0 end;
     v_poison := coalesce(p_strike, false) and cardinality(v_j.fault_nodes) >= 1
                 and not (v_j.node_id = any(v_j.fault_nodes));
     if v_poison then
@@ -10486,19 +10573,29 @@ begin
          where name = v_n.name
         returning host_fault_strikes into v_strikes;
     end if;
-    if v_next = 'queued' and v_j.attempts >= v_j.max_attempts then
+    if v_next = 'queued' and v_j.attempts >= v_max_attempts then
         v_next := case when v_j.kind = 'gate' then 'fallback_local'
                        when v_j.kind = 'gate_shadow' then 'keep' else 'dead_letter' end;
     end if;
+    -- A spill is a requeue on L1, the node not excluded: the row is queued
+    -- as if never run (no completion fields; `holders` keeps the node for
+    -- its late usage), its own cost on L1, one attempt more.
+    v_spill := v_spill and v_next = 'queued';
     update spawn_remote_jobs
        set fault_nodes = case when coalesce(p_strike, false)
                               then array_append(fault_nodes, v_j.node_id) else fault_nodes end,
            cost = case when v_spill
                        then (cost - 'tmpfs_mb') || jsonb_build_object('scratch_mb', cost -> 'tmpfs_mb')
                        else cost end,
-           max_attempts = v_j.max_attempts,
+           max_attempts = case when v_spill then v_max_attempts else max_attempts end,
            excluded_nodes = case when v_spill then excluded_nodes
                                  else array_append(excluded_nodes, v_j.node_id) end,
+           finished_at_ms = case when v_spill then null else finished_at_ms end,
+           exit_code = case when v_spill then null else exit_code end,
+           result = case when v_spill then null else result end,
+           result_sha256 = case when v_spill then null else result_sha256 end,
+           log_sha256 = case when v_spill then null else log_sha256 end,
+           log_bytes = case when v_spill then null else log_bytes end,
            state = case when v_next = 'keep' then state else v_next end,
            lease_epoch = case when v_next = 'keep' then lease_epoch else lease_epoch + 1 end,
            node_id = case when v_next = 'queued' then null else node_id end,
@@ -10607,7 +10704,9 @@ begin
         'spawn_remote_job_valid(text, bigint)',
         'spawn_node_beat_valid(jsonb)', 'spawn_node_fits(jsonb, jsonb)',
         'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
-        'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)'] loop
+        'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
+        'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
+        'spawn_remote_agent_job_problem(jsonb)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;

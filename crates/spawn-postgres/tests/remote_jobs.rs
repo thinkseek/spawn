@@ -2136,13 +2136,18 @@ fn mac24_spec() -> Value {
            "versions": {"spawn-hc": "0.4.1", "agent-runtime": "2"}})
 }
 
-/// An agent job for task 42: unattended (an engine slot and 32 GiB of L0)
-/// or attended on `attended_on` (an engine slot).
+/// An agent job for task 42: unattended (`oneshot`, an engine slot and
+/// 32 GiB of L0) or attended on `attended_on` (`interactive`, an engine
+/// slot).
 fn agent_job(id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
     let mut cost = BTreeMap::from([("agent_claude".to_string(), 1)]);
-    if attended_on.is_none() {
+    // Unattended exactly when oneshot, charging its L0.
+    let mode = if attended_on.is_none() {
         cost.insert("tmpfs_mb".to_string(), 32_768);
-    }
+        "oneshot"
+    } else {
+        "interactive"
+    };
     RemoteJobSpec {
         job_id: id.to_string(),
         kind: RemoteJobKind::Agent,
@@ -2153,7 +2158,8 @@ fn agent_job(id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
         task_id: Some(42),
         spec: json!({"timeout_s": 14_400,
                      "inputs": {"engine": "claude", "terminal": id,
-                                "workspace": {"repo": "spawn", "base": "c".repeat(40)}}}),
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": mode}}),
         requires: BTreeMap::new(),
         cost,
         base_commit: Some("c".repeat(40)),
@@ -2303,6 +2309,10 @@ fn a_beat_with_bad_hardware_telemetry_is_refused_whole() {
         ("load1_milli", json!(1.5)),
         ("scratch_budget_mb", json!({"free": 2, "total": 1})),
         (
+            "scratch_budget_mb",
+            json!({"free": 0, "total": 8_796_093_022_208_u64}),
+        ),
+        (
             "disks",
             json!([{"mount_point": "/data01/", "fs_type": "xfs", "role": "data",
                            "total_bytes": 10, "avail_bytes": 1, "used_pct": 90}]),
@@ -2343,6 +2353,9 @@ fn a_beat_with_bad_hardware_telemetry_is_refused_whole() {
         {"mount_point": "/dev/shm", "fs_type": "tmpfs", "role": "memory",
          "total_bytes": 10, "avail_bytes": 10, "used_pct": 0}]);
     good["root_disk_misuse"] = json!({"paths": ["cas", "tmpdir"], "recommend": "/data01"});
+    // The widest scratch budget there is: 2^43 - 1 MiB.
+    good["scratch_budget_mb"] =
+        json!({"free": 8_796_093_022_207_u64, "total": 8_796_093_022_207_u64});
     assert_eq!(beat_once(&store, &n252, &boot(1), 4, &good)["ok"], true);
 }
 
@@ -2492,6 +2505,216 @@ fn a_tmpfs_budget_fault_requeues_the_job_spilled_on_the_same_node() {
     assert_eq!(
         (job.max_attempts, job.excluded_nodes.clone()),
         (3, vec![node.clone()])
+    );
+}
+
+/// One model call's usage entry, as `ledger_payload` keys it.
+fn usage_entry(key: &str) -> Value {
+    json!({"source_event_id": format!("{key}:usage"),
+           "kind": {"name": "model.usage",
+                    "detail": {"message_id": key, "model": "claude-opus-5-5",
+                               "at_ms": 1_764_400_000_000_u64, "input_tokens": 10,
+                               "output_tokens": 2, "cache_write_tokens": 0,
+                               "cache_read_tokens": 0}}})
+}
+
+/// A node's late usage for an agent job it held lands under the job's
+/// execution after the job left it: requeued on L1 by a W3 fault (the
+/// node not excluded and no longer its holder), or fenced away from it.
+/// Never answered `ok` and dropped.
+#[test]
+fn an_agents_late_usage_lands_after_a_spill_or_a_fence() {
+    let (store, _schema) = store("rj_agent_late_usage");
+    let n252 = enroll_with(&store, "n252", 38, &agent_spec("n252"));
+    let id = "agent-late-usage-01";
+    store
+        .remote_job_enqueue(&agent_job(id, None))
+        .expect("enqueue");
+    let first = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&first), [(id.to_string(), 1)]);
+    let late = |key: &str| -> Value {
+        let payload = json!({"events": [], "usage": [usage_entry(key)]});
+        store
+            .node_gw_agent_events(&n252, &boot(1), id, &payload, |answer| answer["ok"] == true)
+            .expect("agent events")
+            .answer
+    };
+    let landed = |answer: &Value| {
+        assert_eq!(
+            (
+                &answer["execution_id"],
+                &answer["usage_inserted"],
+                &answer["usage_dropped"]
+            ),
+            (&json!(id), &json!(1), &json!(0)),
+            "{answer}"
+        );
+    };
+
+    // W3: the watchdog's spill queues it again, the node not excluded.
+    complete(&store, &n252, id, 1);
+    store
+        .remote_job_fault(id, 1, "tmpfs_budget_exceeded", false, FaultNext::Queued)
+        .expect("a fault");
+    let spilled = state(&store, id);
+    assert_eq!(
+        (spilled.state(), spilled.excluded_nodes.clone()),
+        (RemoteJobState::Queued, Vec::<String>::new())
+    );
+    landed(&late("n252:late-1"));
+
+    // Leased again on L1, then fenced by a beat that does not hold it.
+    let again = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        2,
+        &agent_beat("idle", &[], 8, 0, 50_000, &[]),
+    );
+    assert_eq!(grants(&again), [(id.to_string(), 3)]);
+    let lost = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        3,
+        &agent_beat("idle", &[], 8, 0, 0, &[]),
+    );
+    assert_eq!(lost["ok"], true, "{lost}");
+    assert_ne!(state(&store, id).state(), RemoteJobState::Leased);
+    landed(&late("n252:late-2"));
+
+    // A node that never held it ties nothing.
+    let n199 = enroll_with(&store, "n199", 39, &agent_spec("n199"));
+    beat_once(
+        &store,
+        &n199,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 0, 0, 0, &[]),
+    );
+    let stranger = store
+        .node_gw_agent_events(
+            &n199,
+            &boot(1),
+            id,
+            &json!({"events": [], "usage": [usage_entry("n199:late-3")]}),
+            |answer| answer["ok"] == true,
+        )
+        .expect("agent events")
+        .answer;
+    assert_eq!(stranger["execution_id"], Value::Null, "{stranger}");
+}
+
+/// An agent job runtime 2 would refuse is never queued: the ledger
+/// checks at enqueue what Go's `startRuntime2` checks at the node, and
+/// that the terminal is the job (its usage's execution).
+#[test]
+fn an_agent_job_runtime_2_would_refuse_is_never_queued() {
+    type Change = fn(&mut RemoteJobSpec);
+    let (store, _schema) = store("rj_agent_admission");
+    let cases: [(&str, Change); 11] = [
+        ("terminal", |j| j.spec["inputs"]["terminal"] = json!("t7")),
+        ("no terminal", |j| {
+            j.spec["inputs"].as_object_mut().unwrap().remove("terminal");
+        }),
+        ("no workspace", |j| {
+            j.spec["inputs"]
+                .as_object_mut()
+                .unwrap()
+                .remove("workspace");
+        }),
+        ("repo ..", |j| {
+            j.spec["inputs"]["workspace"]["repo"] = json!("spawn..git");
+        }),
+        ("working_dir", |j| {
+            j.spec["inputs"]["working_dir"] = json!("spawn")
+        }),
+        ("no engine slot", |j| {
+            j.cost.remove("agent_claude");
+        }),
+        ("both tiers", |j| {
+            j.cost.insert("scratch_mb".into(), 1);
+        }),
+        ("unattended, interactive", |j| {
+            j.spec["inputs"]["prompt_mode"] = json!("interactive");
+        }),
+        ("unattended, no tier", |j| {
+            j.cost.remove("tmpfs_mb");
+        }),
+        ("unattended, attended-only engine", |j| {
+            j.spec["inputs"]["engine"] = json!("gemini");
+            j.cost.remove("agent_claude");
+            j.cost.insert("agent_gemini".into(), 1);
+        }),
+        ("attended, oneshot", |j| {
+            j.attended_on = Some("mac24".into());
+            j.cost.remove("tmpfs_mb");
+        }),
+    ];
+    for (n, (case, change)) in cases.iter().enumerate() {
+        let mut bad = agent_job(&format!("agent-refused-{n:04}"), None);
+        change(&mut bad);
+        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
+    }
+    let mut attended_tmpfs = agent_job("agent-attended-l0", Some("mac24"));
+    attended_tmpfs.cost.insert("tmpfs_mb".into(), 1);
+    assert!(
+        store.remote_job_enqueue(&attended_tmpfs).is_err(),
+        "attended on L0"
+    );
+    // Not vacuous: each shape, unchanged, is queued.
+    store
+        .remote_job_enqueue(&agent_job("agent-admitted-01", None))
+        .expect("unattended");
+    store
+        .remote_job_enqueue(&agent_job("agent-admitted-02", Some("mac24")))
+        .expect("attended");
+    let mut unattended_scratch = agent_job("agent-admitted-03", None);
+    unattended_scratch.cost.remove("tmpfs_mb");
+    unattended_scratch.cost.insert("scratch_mb".into(), 32_768);
+    store
+        .remote_job_enqueue(&unattended_scratch)
+        .expect("unattended on L1");
+}
+
+/// The candidate scan takes the jobs a node may run at all before its
+/// limit of 32: forty attended jobs pinned to a node that is offline,
+/// ahead in the queue, never starve the gate and the unattended agent
+/// behind them.
+#[test]
+fn jobs_pinned_elsewhere_never_starve_the_ones_behind_them() {
+    let (store, _schema) = store("rj_agent_starve");
+    let n252 = enroll_with(&store, "n252", 40, &agent_spec("n252"));
+    for n in 0..40 {
+        let mut pinned = agent_job(&format!("agent-pinned-{n:05}"), Some("mac24"));
+        pinned.priority = Some(10);
+        store.remote_job_enqueue(&pinned).expect("enqueue");
+    }
+    store
+        .remote_job_enqueue(&job("gate-behind-00001", &[], &[("gate_sandbox", 1)]))
+        .expect("enqueue");
+    store
+        .remote_job_enqueue(&agent_job("agent-behind-0001", None))
+        .expect("enqueue");
+    let answer = beat_once(
+        &store,
+        &n252,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    let mut granted: Vec<String> = grants(&answer).into_iter().map(|(id, _)| id).collect();
+    granted.sort();
+    assert_eq!(
+        granted,
+        ["agent-behind-0001", "gate-behind-00001"],
+        "{answer}"
     );
 }
 

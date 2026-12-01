@@ -101,6 +101,7 @@ pub struct Gateway {
     /// Shared with the admin bridge: a result is never removed while a
     /// node uploads it.
     in_flight: Arc<InFlight>,
+    spool: results::Spool,
     db_calls: AtomicU64,
 }
 
@@ -243,6 +244,7 @@ impl Gateway {
             keys: KeyCache::default(),
             limiter: Limiter::default(),
             in_flight: Arc::new(InFlight::default()),
+            spool: results::Spool::default(),
             db_calls: AtomicU64::new(0),
         }
     }
@@ -816,18 +818,21 @@ impl Gateway {
             .in_flight
             .claim(&format!("{job_id}.{}", meta.lease_epoch))
             .ok_or(Answer::Refuse(Refusal::RateLimited))?;
-        // The spool's cap (4 GiB): past it, `503 busy`, and the node sends
+        // The spool's cap (4 GiB), the whole result reserved under it
+        // until this request ends: past it, `503 busy`, and the node sends
         // the result again later.
-        let spool = results::spool_bytes(&self.results).map_err(|error| {
-            eprintln!("spawn-node-gateway: results spool: {error}");
-            Answer::Refuse(Refusal::Unavailable)
-        })?;
-        if spool.saturating_add(rest) > results::SPOOL_CAP_BYTES {
-            eprintln!(
-                "spawn-node-gateway: result {job_id}: the results spool is full ({spool} bytes)"
-            );
-            return Err(Refusal::Unavailable.into());
-        }
+        let whole = rest.saturating_add(meta_line.len() as u64);
+        let _reserved = self
+            .spool
+            .reserve(&self.results, &dir, whole)
+            .map_err(|error| {
+                eprintln!("spawn-node-gateway: results spool: {error}");
+                Answer::Refuse(Refusal::Unavailable)
+            })?
+            .ok_or_else(|| {
+                eprintln!("spawn-node-gateway: result {job_id}: the results spool is full");
+                Answer::Refuse(Refusal::Unavailable)
+            })?;
         let stored = results::store(
             &dir,
             meta_line,
@@ -944,6 +949,16 @@ pub fn build_grant(grant: &Value, node_id: &str, expires_ms: u64) -> Result<Vec<
     grant
         .validate()
         .map_err(|error| format!("{}: {error}", grant.job_id))?;
+    // An agent's terminal is its job: the ledger ties the terminal's
+    // events and usage to the job's execution by it (AR-5C).
+    if let Some(GrantInputs::Agent(inputs)) = &grant.inputs
+        && inputs.terminal.as_deref() != Some(grant.job_id.as_str())
+    {
+        return Err(format!(
+            "{}: an agent's terminal is not its job",
+            grant.job_id
+        ));
+    }
     let bytes = grant.to_bytes();
     if bytes.len() > Limit::Grant.bytes() {
         return Err(format!("{}: {} bytes", grant.job_id, bytes.len()));
@@ -1170,6 +1185,16 @@ mod tests {
         let mut no_inputs = agent_lease();
         no_inputs["spec"].as_object_mut().unwrap().remove("inputs");
         assert!(build_grant(&no_inputs, node, 9).is_err());
+        // Its terminal is its job, named: never another, never left out.
+        let mut elsewhere = agent_lease();
+        elsewhere["spec"]["inputs"]["terminal"] = "t7".into();
+        assert!(build_grant(&elsewhere, node, 9).is_err());
+        let mut unnamed = agent_lease();
+        unnamed["spec"]["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("terminal");
+        assert!(build_grant(&unnamed, node, 9).is_err());
     }
 
     #[test]
@@ -1177,7 +1202,7 @@ mod tests {
         let node = "0".repeat(64);
         let mut forbidden = lease(None);
         forbidden["spec"]["env"] = json!({"PATH": "/tmp"});
-        assert!(build_grant(&forbidden, node, 9).is_err());
+        assert!(build_grant(&forbidden, &node, 9).is_err());
         let mut odd = lease(None);
         odd["kind"] = "mystery".into();
         assert!(build_grant(&odd, &node, 9).is_err());
