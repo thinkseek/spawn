@@ -10451,7 +10451,8 @@ language sql immutable as $$
 -- artifacts (a known role, a `sha256:` digest, an integer size, a gateway
 -- path or an `https://` URL) the gateway's `JobSpec` reads; the grant
 -- within 8 KiB (bounded from above by the spec's text); one slot of its
--- engine's pool; a tier key only as a positive number; never both tiers; unattended exactly when `oneshot`, then an engine that needs no
+-- engine's pool; a tier key only as a positive integer below 2^53; never
+-- both tiers; unattended exactly when `oneshot`, then an engine that needs no
 -- operator and one tier charged; attended, never L0 (the jail's tmpfs).
 create or replace function spawn_remote_agent_job_problem(p_job jsonb) returns text
 language plpgsql immutable as $$
@@ -10482,7 +10483,8 @@ begin
        or coalesce(v_engine, '') !~ '^[a-z0-9][a-z0-9_-]{0,31}$' then
         return 'engine';
     end if;
-    if (v_inputs ->> 'terminal') is distinct from (p_job ->> 'job_id') then
+    if jsonb_typeof(v_inputs -> 'terminal') is distinct from 'string'
+       or (v_inputs ->> 'terminal') is distinct from (p_job ->> 'job_id') then
         return 'terminal';
     end if;
     if jsonb_typeof(v_inputs -> 'workspace') is distinct from 'object'
@@ -10538,8 +10540,11 @@ begin
                                            or jsonb_typeof(a -> 'role') is distinct from 'string'
                                            or jsonb_typeof(a -> 'digest') is distinct from 'string'
                                            or (a ->> 'digest') !~ '^sha256:[0-9a-f]{64}$'
-                                           or jsonb_typeof(a -> 'size') is distinct from 'number'
-                                           or (a -> 'size')::text !~ '^[0-9]{1,16}$'
+                                           or (case when jsonb_typeof(a -> 'size') = 'number'
+                                                         and (a -> 'size')::text ~ '^[0-9]{1,16}$'
+                                                    then (a -> 'size')::text::numeric
+                                                         >= 9007199254740992
+                                                    else true end)
                                            or jsonb_typeof(a -> 'url') is distinct from 'string'
                                            or not (case when left(a ->> 'url', 1) = '/'
                                                         then spawn_node_target_ok(a ->> 'url')
@@ -10558,8 +10563,10 @@ begin
     if v_l0 and v_l1
        or exists (select 1 from unnest(array['tmpfs_mb', 'scratch_mb']) as k
                    where v_cost ? k
-                     and case when jsonb_typeof(v_cost -> k) <> 'number' then true
-                              else (v_cost ->> k)::numeric <= 0 end) then
+                     and case when jsonb_typeof(v_cost -> k) = 'number'
+                                   and (v_cost -> k)::text ~ '^[1-9][0-9]{0,15}$'
+                              then (v_cost -> k)::text::numeric >= 9007199254740992
+                              else true end) then
         return 'tier';
     end if;
     if v_unattended <> (coalesce(v_mode, '') = 'oneshot') then
@@ -10630,7 +10637,8 @@ end $$;
 -- when it is the node's fault: a strike, three make it degraded (no grants
 -- until `spawn node undrain`). `p_next`: 'queued' (another node, this one
 -- excluded), 'fallback_local', 'dead_letter' or 'keep' (the row stays
--- completed). A job that faulted on two nodes is the poison, not they: the
+-- completed, at the next epoch as after spawn_remote_job_valid, so
+-- `remote_agent_jobs_completed` no longer lists it). A job that faulted on two nodes is the poison, not they: the
 -- earlier nodes' strikes from it are given back and the job goes local
 -- (gate), stays (gate_shadow) or is dead-lettered. A completion is judged
 -- once: a second call for it answers ok false.
@@ -10719,7 +10727,7 @@ begin
            log_sha256 = case when v_spill then null else log_sha256 end,
            log_bytes = case when v_spill then null else log_bytes end,
            state = case when v_next = 'keep' then state else v_next end,
-           lease_epoch = case when v_next = 'keep' then lease_epoch else lease_epoch + 1 end,
+           lease_epoch = lease_epoch + 1,
            node_id = case when v_next = 'queued' then null else node_id end,
            boot_id = case when v_next = 'queued' then null else boot_id end,
            grant_seq = null

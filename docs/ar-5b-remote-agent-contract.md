@@ -138,23 +138,24 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   `spawn_node_gw_result` refuses an `agent_return` on any non-agent job.
   The integrator lists the uncollected ones with
   `PostgresStore::remote_agent_jobs_completed` (still at the epoch their
-  result was stored at), fetches the bundle into the task's branch and
+  result was stored at; any judging, a valid run or a fault, kept or not,
+  moves the epoch, so a judged job is never listed again), fetches the bundle into the task's branch and
   lands it through the ordinary node gate. No ref is ever pushed from a
   node.
 - **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
   agent runtime 2 or the gateway's grant would refuse
   (`spawn_remote_agent_job_problem`), so a queued job is never one the
   gateway cannot grant: an id that is not an execution id's body (a
-  `.`), its terminal not its job, no workspace or a
+  `.`), its terminal not its job (the very string), no workspace or a
   `working_dir`, an unknown `prompt_mode`, a `resume_native_session_id`
   missing or empty under `resume` or present outside it, an optional
   input of the wrong type, a timeout past 2^53, an env name outside
   `AGENT_GRANT_ENV`, a `spec.requires` or `spec.artifact_urls` the
   gateway's `JobSpec` would not read (holds not strings; an unknown role,
-  a digest not `sha256:`, a size not an integer, a URL neither a gateway
+  a digest not `sha256:`, a size not an integer below 2^53, a URL neither a gateway
   path as `check_target` takes it nor `https://`), a grant over 8 KiB
   (bounded from above, those two included), no slot of its engine's pool,
-  a tier key not a positive number, both tiers, unattended (no `attended_on`) without
+  a tier key not a positive integer below 2^53, both tiers, unattended (no `attended_on`) without
   `oneshot` or the reverse, an unattended engine outside `claude` and
   `codex` or charging no tier, an attended one charging L0.
 - **Placement.** A beat grants only while the node is ready
@@ -182,10 +183,13 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   each upload reserves its whole result (metadata line, log, bundle) under
   the cap until it ends (`results::Spool`), so uploads at once never pass
   it together, and a retry of a stored result is credited what it holds.
-  One upload per result directory at a time; its `.part` files are
-  removed when it ends however it ends (the reservation's drop), a `.part`
-  no upload owns counts toward the cap, and the gateway sweeps every
-  `.part` when it opens the spool. A retry whose metadata differs from
+  One upload per result directory at a time. A reservation first removes
+  the `log.part`, `bundle.part` and `meta.json.part` an earlier upload left
+  there (an unlink that fails fails the reservation), counts those three
+  as its own while it runs and removes them when it ends however it ends
+  (the reservation's drop); every other file, any other `.part` included,
+  counts toward the cap as disk. The gateway sweeps the three when it
+  opens the spool. A retry whose metadata differs from
   the stored result is still checked in full (a corrupt body is
   `bad_request`) before it is answered as a conflict.
   Past it a result is answered `503 busy` and the node sends it again.
