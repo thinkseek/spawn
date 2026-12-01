@@ -1262,38 +1262,138 @@ export function wheelZoomFactor(deltaY: number, deltaMode: number, ctrlKey: bool
   return 2 ** (-deltaY * perUnit * (ctrlKey ? 10 : 1));
 }
 
-/** The pointers down on the canvas, in the order they went down. */
-export type CanvasPointers = readonly [CanvasPoint, ...CanvasPoint[]];
+export type PointerDevice = "mouse" | "touch" | "pen";
 
-/** A drag or pinch in progress: the viewport when it began, the centre of
- * its pointers then, and how far apart the first two were (0 for one). */
-export interface MindMapGesture {
-  origin: MindMapViewport;
-  center: CanvasPoint;
-  spread: number;
+/** A pointer on the mind map canvas: which one, its device, and where it is
+ * in client (viewport) pixels. */
+export interface CanvasPointer {
+  id: number;
+  device: PointerDevice;
+  x: number;
+  y: number;
+}
+
+export type CanvasPointers = readonly [CanvasPointer, ...CanvasPointer[]];
+
+/** What the pointers on the mind map canvas are doing. */
+export type CanvasGesture =
+  | { kind: "idle" }
+  /** One pointer is down and has not moved past the tap slop: so far a
+   * click, on a card or a button. */
+  | { kind: "press"; pointer: CanvasPointer }
+  /** The pointers of one device move the map. Each is where the map last
+   * followed it, so every move is one step from there. */
+  | { kind: "move"; device: PointerDevice; pointers: CanvasPointers };
+
+/** One step of a drag or pinch: the gesture's pointers before and after a
+ * move (the same pointers, in the same order). */
+export interface GestureStep {
+  before: CanvasPointers;
+  after: CanvasPointers;
+}
+
+/** How far a pointer moves before a press becomes a drag: a finger or a pen
+ * wobbles more than a mouse, and a tap within it must still select its card. */
+export const TAP_SLOP: Record<PointerDevice, number> = { mouse: 3, touch: 10, pen: 10 };
+
+/** A pointer went down on the canvas. A second pointer of the device that is
+ * pressing or moving starts or joins a pinch. A pointer of another device
+ * leaves a moving gesture alone. Anything else is a new press, which also
+ * drops a press whose release the canvas never saw. */
+export function gesturePointerDown(
+  gesture: CanvasGesture,
+  pointer: CanvasPointer,
+  primary: boolean,
+): CanvasGesture {
+  switch (gesture.kind) {
+    case "move":
+      if (pointer.device !== gesture.device) return gesture;
+      return primary
+        ? { kind: "press", pointer }
+        : { ...gesture, pointers: [...gesture.pointers, pointer] };
+    case "press":
+      return !primary && pointer.device === gesture.pointer.device
+        ? { kind: "move", device: pointer.device, pointers: [gesture.pointer, pointer] }
+        : { kind: "press", pointer };
+    case "idle":
+      return { kind: "press", pointer };
+  }
+}
+
+/** A pointer moved: the gesture after it, and the step the map takes, if
+ * any. A press past its slop becomes a drag whose first step starts where
+ * the pointer went down, so the content under it stays under it. */
+export function gesturePointerMove(
+  gesture: CanvasGesture,
+  pointer: CanvasPointer,
+): { gesture: CanvasGesture; step: GestureStep | null } {
+  switch (gesture.kind) {
+    case "idle":
+      return { gesture, step: null };
+    case "press": {
+      const down = gesture.pointer;
+      if (pointer.id !== down.id) return { gesture, step: null };
+      if (Math.hypot(pointer.x - down.x, pointer.y - down.y) < TAP_SLOP[down.device]) {
+        return { gesture, step: null };
+      }
+      return {
+        gesture: { kind: "move", device: down.device, pointers: [pointer] },
+        step: { before: [down], after: [pointer] },
+      };
+    }
+    case "move": {
+      if (!gesture.pointers.some((held) => held.id === pointer.id)) return { gesture, step: null };
+      const [first, ...rest] = gesture.pointers.map((held) => (held.id === pointer.id ? pointer : held));
+      const after: CanvasPointers = [first, ...rest];
+      return { gesture: { ...gesture, pointers: after }, step: { before: gesture.pointers, after } };
+    }
+  }
+}
+
+/** A pointer went up or was cancelled. The gesture's other pointers carry on
+ * from where they are. */
+export function gesturePointerUp(gesture: CanvasGesture, pointerId: number): CanvasGesture {
+  switch (gesture.kind) {
+    case "idle":
+      return gesture;
+    case "press":
+      return gesture.pointer.id === pointerId ? { kind: "idle" } : gesture;
+    case "move": {
+      if (!gesture.pointers.some((held) => held.id === pointerId)) return gesture;
+      const [first, ...rest] = gesture.pointers.filter((held) => held.id !== pointerId);
+      return first ? { ...gesture, pointers: [first, ...rest] } : { kind: "idle" };
+    }
+  }
 }
 
 function pointerSpan([a, b]: CanvasPointers): { center: CanvasPoint; spread: number } {
-  if (!b) return { center: a, spread: 0 };
+  if (!b) return { center: { x: a.x, y: a.y }, spread: 0 };
   return {
     center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
     spread: Math.hypot(b.x - a.x, b.y - a.y),
   };
 }
 
-/** A gesture from the pointers down now. Started again whenever a finger
- * lands or lifts, or something else moves the map, so nothing jumps. */
-export function startGesture(origin: MindMapViewport, pointers: CanvasPointers): MindMapGesture {
-  return { origin, ...pointerSpan(pointers) };
-}
-
-/** The viewport for where the gesture's pointers are now: the content under
- * their starting centre follows their centre, and two pointers zoom by how
- * much farther apart they are than when they began. */
-export function gestureViewport(gesture: MindMapGesture, pointers: CanvasPointers): MindMapViewport {
-  const now = pointerSpan(pointers);
-  const zoom = gesture.spread > 0 && now.spread > 0 ? now.spread / gesture.spread : 1;
-  return moveViewport(gesture.origin, gesture.center, now.center, gesture.origin.scale * zoom);
+/** The viewport after one step of a drag or pinch: the content under the
+ * first two pointers' centre follows it, and two pointers zoom by how much
+ * farther apart they are. `canvas` is the canvas's top-left corner in client
+ * pixels now. Both ends of the step are read against it, so a canvas that
+ * moved or resized since the last step (fullscreen, the inspector) moves the
+ * map only as far as the pointers moved. */
+export function stepViewport(
+  viewport: MindMapViewport,
+  step: GestureStep,
+  canvas: CanvasPoint,
+): MindMapViewport {
+  const before = pointerSpan(step.before);
+  const after = pointerSpan(step.after);
+  const zoom = before.spread > 0 && after.spread > 0 ? after.spread / before.spread : 1;
+  return moveViewport(
+    viewport,
+    { x: before.center.x - canvas.x, y: before.center.y - canvas.y },
+    { x: after.center.x - canvas.x, y: after.center.y - canvas.y },
+    viewport.scale * zoom,
+  );
 }
 
 /** What `Esc` does on the mind map: close the floating inspector first, then
