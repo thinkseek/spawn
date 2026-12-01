@@ -193,40 +193,40 @@
       "summary_zh": "只读观测接口、弱 ETag/304 协商缓存、面板共享缓存、宿主机内存磁盘指标、令牌与 CIDR 守卫及 spawn-ipc-v1 服务。",
       "source": "seed"
     },
-    "1178dc7264845773": {
+    "41b39d2aa1e3bf09": {
       "id": "cap-web-dashboard",
-      "title_zh": "实时控制台、主控交互、审批流与 PWA 外壳",
-      "summary_zh": "基于 SSE 事件流的实时看板、Master 对话下发、离线发件箱、无 ACP 一键审批队列、上下文摘要与无缓存 PWA 外壳。",
+      "title_zh": "控制台：实时事件流、主控交互、审批、上下文摘要与 PWA 外壳（issue 91 P1a 后端、P1b 前端）",
+      "summary_zh": "issue 91 控制台的 Rust 后端：GET /api/stream（独立槽位的 SSE、单一 LISTEN spawn_events 监听、Last-Event-ID / ?after= 补发）、POST /api/master/message（发给监管者并自动唤醒，支持 auto/steer/queue/restart 模式）、无 ACP 审批检测 GET /api/approvals 及一键应答 POST /api/approvals/<session_id>/act，以及节省 Token 的 GET /api/context/digest。前端（P1b）：stream.ts 以 fetch 与 ReadableStream 读取事件流（Bearer 头，URL 中不带 Token），支持断点续传、ready 与 resync、抖动退避重连、页面重新可见时补发，并借助 Web Lock 与 BroadcastChannel 在多标签页间共享；事件会使首页轮询失效。首页把审批队列并入唯一的「需要处理」卡片（一次点击应答，带 approval_id 与幂等键），主控交互位于全局抽屉（auto/steer/queue/restart、本地化，带 IndexedDB 离线发件箱，幂等重放）。节点显示电源与低电量软排空。无依赖 PWA 外壳（manifest、图标、从不缓存 /api/* 与 Token 的 Service Worker）内嵌于二进制，由 spawn serve 以 no-cache 方式提供。应答携带所点选项（choice_id），服务端只按下该选项；审批的按键仅在其显示时才会发送。",
       "source": "seed"
     },
-    "2dae42c82f75aa96": {
+    "c65b6dbd8e387bde": {
       "id": "cap-feature-map-status",
-      "title_zh": "能力地图后端状态推导与展示接口（#/features）",
-      "summary_zh": "依据真实事件记录推导每项能力的规划、已实现、已验证与已上线四态，并附带证据链、缺口、阻塞与发布锚点。",
+      "title_zh": "能力状态地图（/api/features、#/features）",
+      "summary_zh": "依据证据推导的四态能力地图（规划、已实现、已验证、已上线），附带来源、缺口、阻塞与发布锚点（PR #82）；其覆盖率标签页（#/features/coverage）提供文件覆盖与依赖检查。",
       "source": "seed"
     },
-    "5e76436f3ce1a6c0": {
+    "39ed6a98c63a218e": {
       "id": "cap-web-shell-design-system",
-      "title_zh": "Web 外壳框架、路由、设计系统与对比度校验",
-      "summary_zh": "React/Vite/Tailwind 应用外壳、侧边栏与移动端导航、设计 Token、公共 UI 组件、ETag 客户端与视觉对比度校验。",
+      "title_zh": "Web 外壳、路由、认证 Token 与设计系统",
+      "summary_zh": "React/Vite/Tailwind 应用外壳、路由（七个列出的视图，已退役路由自动重定向）、侧边栏与移动端导航、设计 Token、affectUI 与可复用 UI 组件（含 useNow）、ETag 请求客户端、pnpm 锁定安装及对比度校验。",
       "source": "seed"
     },
-    "e6a657f0610f1823": {
+    "db12e510a4695dd0": {
       "id": "cap-web-home-core-lines",
-      "title_zh": "首页待处理分流与核心健康水位卡片",
-      "summary_zh": "以人机协同为核心的首页「需要你」分流视图、核心水位与护栏卡片及收口模型前端测试。",
+      "title_zh": "Web 首页、「需要你」分流与核心水位卡片",
+      "summary_zh": "首页的聚焦读模型（「需要你」分流、任务进度、系统状态、当前 Agent、监管者备注）以及核心北极星与护栏卡片（现为计分板底部的折叠区块）；保留应答与收口模型，以及首页数据单元测试。",
       "source": "seed"
     },
-    "0dfb95f955f55143": {
+    "e9ef6360a6c5b6fe": {
       "id": "cap-web-fleet-board",
-      "title_zh": "实时机群看板、Agent 详情与人工控制台",
-      "summary_zh": "实时机群总览、单 Agent 详情页、常驻节点、关注队列、健康条带、快捷键与人工干预历史。",
+      "title_zh": "Web 机群看板、Agent 详情与操作员控制",
+      "summary_zh": "总览页（FleetView）、Agent 详情页、关注模型与人工输入/按键框；常驻表格、健康条带、节点行、看板与干预历史已在第一波精简中移出首页（相应信息见 Agents、硬件与计分板页面）。",
       "source": "seed"
     },
-    "6be4de3bbd1237ab": {
+    "732920869929fe90": {
       "id": "cap-web-alerts-view",
-      "title_zh": "告警中心视图与通知折叠界面",
-      "summary_zh": "告警看板页面、未关闭告警横幅组件及通知智能折叠前端逻辑。",
+      "title_zh": "Web 通知折叠",
+      "summary_zh": "通知折叠前端逻辑（notices.ts：当前通知、源主干推进）。告警日志页已退役（#/alerts 重定向到总览，其「需要处理」卡片承载需要负责人处理的未关闭告警）。",
       "source": "seed"
     },
     "de41e939429368dc": {
@@ -241,22 +241,22 @@
       "summary_zh": "适合全天候大屏展示的氛围监控画布、自动布局引擎与实时数据流钩子。",
       "source": "seed"
     },
-    "eab8fed5fe7cfd0e": {
+    "064e0e738984caec": {
       "id": "cap-web-missions-view",
-      "title_zh": "任务总览看板、时间线与任务抽屉",
-      "summary_zh": "任务列表与推进看板、任务时间线、Markdown 任务详情面板、挂起提示与 Worker 活动追踪。",
+      "title_zh": "Web 任务时间线、目标与任务面板",
+      "summary_zh": "任务页（#/missions，已并入 RSI 页）：所有任务的统一时间线与任务面板（停机守卫标签、按需门禁检查及其日志），当前聚焦任务及其信息、恢复与源保持操作，来自 /api/objectives 的目标与指标趋势，常驻 Agent 抽屉以及 Worker 任务活动。",
       "source": "seed"
     },
-    "134947f71bab9853": {
+    "2235283a8e432f21": {
       "id": "cap-web-rsi-view",
-      "title_zh": "RSI 自主演进进度、指标曲线与门禁裁决",
-      "summary_zh": "RSI 任务看板、目标指标趋势图、门禁日志、裁决徽章、阶段横幅与实时终端画面。",
+      "title_zh": "Web RSI 读模型、指标曲线与门禁日志",
+      "summary_zh": "RSI 读模型（rsi.ts：/api/objectives、/api/tasks/<n>/gate、窗格与完整提示词；rsiProgress.ts）以及任务页据此绘制的组件：指标棘轮曲线、门禁日志与裁决徽章。RSI 页本身已并入任务页（#/rsi 重定向至此）。",
       "source": "seed"
     },
-    "49c80e4537a6b7a2": {
+    "0b9878ca0c6421fa": {
       "id": "cap-web-session-trace-views",
-      "title_zh": "会话事件时间线、终端窗格与执行链路分析",
-      "summary_zh": "会话全量事件流、终端尾屏展示、执行事实面板、时间轴缩放筛选与 Trace Span 调用详情检查器。",
+      "title_zh": "Web 会话时间线、终端窗格与 Trace Span 视图",
+      "summary_zh": "会话事件时间线、终端尾屏视图、可折叠详情侧栏、执行事实、时间轴窗口拖动筛选、Trace Span 检查器，以及会话视图中可搜索的会话选择器。",
       "source": "seed"
     },
     "878ee6f2f62283d2": {
@@ -271,10 +271,10 @@
       "summary_zh": "基于能力注册表拓扑与实时状态推导的交互式思维导图、关系边高亮与主心骨依赖视图。",
       "source": "seed"
     },
-    "7412a9bbc17a96a2": {
+    "4706af74ad6c9afe": {
       "id": "t559u-slice-b-coverage",
-      "title_zh": "Slice B：纯 Rust 文件覆盖核心与治理界面",
-      "summary_zh": "可复用纯 Rust 文件覆盖率与一致性核心（spawn-core）、CLI/HTTP 适配器、完整仓库审计及 #/coverage 界面。",
+      "title_zh": "Slice B：纯覆盖率核心、注册表、CLI/API 与游离文件界面",
+      "summary_zh": "可复用的纯 Rust 覆盖率/一致性核心（spawn-core::feature_coverage）、IO/CLI/HTTP 适配器、经语义审计的仓库注册表、库抽取分析，以及能力地图的覆盖率标签页（#/features/coverage）。",
       "source": "seed"
     },
     "4a18862bba08bd88": {
