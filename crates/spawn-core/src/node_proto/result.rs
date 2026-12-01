@@ -117,7 +117,9 @@ pub struct AgentReturn {
 }
 
 impl AgentReturn {
-    /// The commits, the bundle's bounds and digest, the report's size.
+    /// The commits, the bundle's bounds and digest, the report's size and
+    /// text (no NUL: the ledger keeps the line as `jsonb`, which refuses
+    /// one).
     pub fn validate(&self) -> Result<(), Error> {
         if !is_lower_hex(&self.base, 40) {
             return Err(Error::Body("agent_return.base"));
@@ -139,7 +141,7 @@ impl AgentReturn {
         {
             return Err(Error::Body("agent_return.bundle_sha256"));
         }
-        if self.report.len() > MAX_AGENT_REPORT_BYTES {
+        if self.report.len() > MAX_AGENT_REPORT_BYTES || self.report.contains('\0') {
             return Err(Error::Body("agent_return.report"));
         }
         Ok(())
@@ -651,6 +653,30 @@ mod tests {
         // statuses, less the 2 lines with no ending (no flag, no wrapper, no
         // status; with or without a verdict).
         assert_eq!(read, 3 * 2 * 2 * 5 - 2);
+    }
+
+    /// An agent's report holding a NUL (`\u0000` on the wire) is refused
+    /// by the line's own rules: the ledger's jsonb could not keep it.
+    #[test]
+    fn an_agents_report_holding_a_nul_is_refused() {
+        let with_report = |report: &str| ResultMeta {
+            agent_return: Some(AgentReturn {
+                base: "c".repeat(40),
+                head: "c".repeat(40),
+                bundle_bytes: 0,
+                bundle_sha256: EMPTY_SHA256.to_string(),
+                report: report.to_string(),
+            }),
+            ..accepted()
+        };
+        let line = with_report("done\0").to_bytes();
+        assert!(String::from_utf8_lossy(&line).contains("\\u0000"));
+        assert_eq!(
+            ResultMeta::parse(&line),
+            Err(Error::Body("agent_return.report"))
+        );
+        let fine = with_report("done").to_bytes();
+        assert!(ResultMeta::parse(&fine).is_ok(), "not vacuous");
     }
 
     /// The shorthands the primary's own tests write (a self-fenced exit 0

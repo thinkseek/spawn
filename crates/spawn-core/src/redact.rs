@@ -109,10 +109,15 @@ pub fn redact_event(kind: &mut EventKind) {
             redact_strings(metadata);
         }
         // A remote node's model call (AR-5C): its ids are the node's text.
+        // A message id that held a credential is the cost fold's key: it
+        // becomes a digest of what it was, so two such calls stay two rows
+        // and a retry of one stays one, and no credential text is kept.
         EventKind::ModelUsage {
             message_id, model, ..
         } => {
-            clean(message_id);
+            if redact(message_id) != *message_id {
+                *message_id = redacted_key(message_id);
+            }
             clean(model);
         }
         EventKind::AgentQueueUpdated { summary, error, .. } => {
@@ -125,6 +130,13 @@ pub fn redact_event(kind: &mut EventKind) {
         }
         _ => {}
     }
+}
+
+/// The key a credential-bearing `text` is kept under: [`REDACTED`] and the
+/// first 128 bits of its SHA-256, in hex (`[redacted]:sha256:<32 hex>`).
+pub(crate) fn redacted_key(text: &str) -> String {
+    let digest = crate::node_proto::codec::sha256_hex(text.as_bytes());
+    format!("{REDACTED}:sha256:{}", &digest[..32])
 }
 
 fn redact_strings(value: &mut Value) {
@@ -1828,29 +1840,47 @@ mod tests {
     }
 
     /// A remote node's model call carries the node's text in its message
-    /// id and model: both are redacted.
+    /// id and model: a model is redacted as text; a message id that held a
+    /// credential becomes a digest of itself, the cost fold's key: the
+    /// same call the same key, two calls two keys, no credential kept. A
+    /// message id without one is left as it is.
     #[test]
     fn a_model_calls_message_id_and_model_are_redacted() {
-        let mut usage = EventKind::ModelUsage {
-            message_id: "msg ghp_0123456789abcdefghij012345".to_string(),
-            model: "opus sk-ant-secret1234567890abcdef".to_string(),
-            at_ms: 1,
-            input_tokens: 1,
-            output_tokens: 1,
-            cache_write_tokens: 0,
-            cache_read_tokens: 0,
+        let redacted = |message_id: &str, model: &str| {
+            let mut usage = EventKind::ModelUsage {
+                message_id: message_id.to_string(),
+                model: model.to_string(),
+                at_ms: 1,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            };
+            redact_event(&mut usage);
+            let EventKind::ModelUsage {
+                message_id, model, ..
+            } = usage
+            else {
+                panic!("still a model call");
+            };
+            (message_id, model)
         };
-        redact_event(&mut usage);
-        let EventKind::ModelUsage {
-            message_id, model, ..
-        } = &usage
-        else {
-            panic!("still a model call");
-        };
-        assert_eq!(message_id, &format!("msg {REDACTED}"));
+        let first = "msg ghp_0123456789abcdefghij012345";
+        let second = "msg ghp_9876543210abcdefghij012345";
+        let (key, model) = redacted(first, "opus sk-ant-secret1234567890abcdef");
         assert!(
             !model.contains("sk-ant-secret") && model.contains(REDACTED),
             "{model}"
         );
+        assert!(!key.contains("ghp_"), "{key}");
+        assert!(key.starts_with(&format!("{REDACTED}:sha256:")), "{key}");
+        assert_eq!(key.len(), REDACTED.len() + ":sha256:".len() + 32);
+        assert_eq!(
+            redacted(first, "opus").0,
+            key,
+            "the same call, the same key"
+        );
+        assert_ne!(redacted(second, "opus").0, key, "two calls, two keys");
+        assert_eq!(redacted("msg_01", "opus").0, "msg_01", "nothing to redact");
     }
 }

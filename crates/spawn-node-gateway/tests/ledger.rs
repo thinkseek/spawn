@@ -115,7 +115,17 @@ fn job(id: &str) -> RemoteJobSpec {
 }
 
 fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let meta = ResultMeta {
+    result_body_with(job_id, epoch, log, |_| {})
+}
+
+/// [`result_body`], its metadata changed by `tweak` first.
+fn result_body_with(
+    job_id: &str,
+    epoch: u64,
+    log: &[u8],
+    tweak: impl FnOnce(&mut ResultMeta),
+) -> (Vec<u8>, Vec<u8>) {
+    let mut meta = ResultMeta {
         v: 1,
         job_id: job_id.to_string(),
         lease_epoch: epoch,
@@ -134,6 +144,7 @@ fn result_body(job_id: &str, epoch: u64, log: &[u8]) -> (Vec<u8>, Vec<u8>) {
         wrapper_error: None,
         agent_return: None,
     };
+    tweak(&mut meta);
     let line = meta.to_bytes();
     let body = spawn_node_proto::result::build_body(&line, log);
     (line, body)
@@ -168,7 +179,9 @@ fn enroll_beat_grant_result_and_their_refusals() {
 /// and reclaimed since (its answer lost) is answered `200` from the
 /// ledger alone: no spool room asked, even with the spool full, and the
 /// reclaimed result never written back. Another result at that epoch is
-/// still refused by the full spool.
+/// a conflict (`409`, or `400` when its body does not match its line),
+/// never the full spool's `503`; the epoch the judging moved the row to
+/// is fenced at once.
 #[test]
 fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
     let (_schema, owner, harness) = setup("gw_retry_reclaimed");
@@ -200,8 +213,10 @@ fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
     assert_eq!((answer.job_id.as_str(), answer.lease_epoch), (JOB, 1));
     assert!(!dir.exists(), "the reclaimed result is not written back");
 
+    // Another result at that epoch: a conflict, refused once its body
+    // checks, from the ledger alone (never the full spool's 503).
     let (other, other_body) = result_body(JOB, 1, b"another log");
-    post_result(&harness, 5, JOB, &other, &other_body).assert_refused(Refusal::Unavailable, 5);
+    post_result(&harness, 5, JOB, &other, &other_body).assert_refused(Refusal::LeaseFenced, 5);
     assert!(!dir.exists());
 
     // The result's claim comes before the ledger lookup: while another
@@ -221,7 +236,62 @@ fn a_retry_of_a_judged_and_reclaimed_result_is_answered_without_the_spool() {
     drop(held);
     assert_eq!(post_result(&harness, 7, JOB, &line, &body).status, 200);
     assert!(!dir.exists());
+
+    // A conflicting result whose body does not match its own line: the
+    // sender's error first, read and never written.
+    let (corrupt, mut corrupt_body) = result_body(JOB, 1, b"a corrupt log");
+    *corrupt_body.last_mut().unwrap() = b'x';
+    post_result(&harness, 8, JOB, &corrupt, &corrupt_body).assert_refused(Refusal::BadRequest, 8);
+    assert!(!dir.exists());
+    // The epoch the judging moved the row to was never this node's lease:
+    // fenced at once, its body unread (a corrupt one too).
+    let (next, mut next_body) = result_body(JOB, 2, b"a corrupt log");
+    *next_body.last_mut().unwrap() = b'x';
+    post_result(&harness, 9, JOB, &next, &next_body).assert_refused(Refusal::LeaseFenced, 9);
+    assert!(!harness.results.join(format!("{JOB}.2")).exists());
     std::fs::remove_dir_all(&filler).unwrap();
+}
+
+/// A metadata line holding a NUL (`\u0000`) anywhere, which the ledger's
+/// jsonb refuses, is `400` before a byte is stored: in an agent's report
+/// (refused by the line's own rules) or in any other string (by the
+/// gateway's). The same lease then takes a valid result.
+#[test]
+fn a_result_line_holding_a_nul_is_refused_before_the_spool() {
+    let (_schema, owner, harness) = setup("gw_result_nul");
+    let node = signer();
+    assert_eq!(enroll(&owner, &harness).status, 200);
+    assert_eq!(beat(&harness, &node, 1).status, 200);
+    owner.remote_job_enqueue(&job(JOB)).unwrap();
+    let granted = beat(&harness, &node, 2);
+    assert_eq!(Ack::parse(&granted.body).unwrap().grants.len(), 1);
+    let dir = harness.results.join(format!("{JOB}.1"));
+    let log = b"the gate's log";
+    let (report, report_body) = result_body_with(JOB, 1, log, |meta| {
+        meta.agent_return = Some(spawn_node_proto::result::AgentReturn {
+            base: "c".repeat(40),
+            head: "c".repeat(40),
+            bundle_bytes: 0,
+            bundle_sha256: spawn_node_proto::codec::sha256_hex(b""),
+            report: "done\0".to_string(),
+        });
+    });
+    assert!(String::from_utf8_lossy(&report).contains("\\u0000"));
+    post_result(&harness, 3, JOB, &report, &report_body).assert_refused(Refusal::BadRequest, 3);
+    let (env, env_body) = result_body_with(JOB, 1, log, |meta| {
+        meta.env = Some([("host", "n252\0".to_string())].into_iter().collect());
+    });
+    post_result(&harness, 4, JOB, &env, &env_body).assert_refused(Refusal::BadRequest, 4);
+    assert!(!dir.exists(), "nothing stored");
+    assert_eq!(
+        owner.remote_job(JOB).unwrap().unwrap().state(),
+        RemoteJobState::Leased
+    );
+
+    let (line, body) = result_body(JOB, 1, log);
+    let done = post_result(&harness, 5, JOB, &line, &body);
+    assert_eq!(done.status, 200, "{}", done.json());
+    assert!(dir.join("meta.json").exists());
 }
 
 /// A retry for an epoch the ledger moved past (a W3 spill requeued the

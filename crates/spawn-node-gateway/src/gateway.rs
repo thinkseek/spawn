@@ -795,7 +795,11 @@ impl Gateway {
         self.require_cached(checked)?;
         let meta_line = checked.signed_body;
         let meta = ResultMeta::parse(meta_line).map_err(|error| Answer::Refuse(error.refusal()))?;
-        if meta.job_id != job_id {
+        // The line as the ledger stores it (jsonb): a NUL anywhere in it
+        // is refused here, before a byte is stored, never by the ledger
+        // after `meta.json` and the bundle are on disk.
+        let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
+        if meta.job_id != job_id || json_contains_nul(&value) {
             return Err(BAD);
         }
         let rest = len - meta_line.len() as u64 - 1;
@@ -880,7 +884,6 @@ impl Gateway {
             request.body(),
         )
         .map_err(|error| refused_result(job_id, error))?;
-        let mut value: Value = serde_json::from_slice(meta_line).map_err(|_| BAD)?;
         value["result_sha256"] = Value::String(result_sha256);
         let done = self.ledger(store, |ledger| {
             ledger.node_gw_result(node_id, job_id, epoch, &value, |done| *done)
@@ -923,6 +926,19 @@ impl Gateway {
             }
         };
         Ok(self.signed(200, rid, now, body))
+    }
+}
+
+/// Whether any string or member name of `value` holds a NUL, which
+/// PostgreSQL's `jsonb` refuses.
+fn json_contains_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(json_contains_nul),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, member)| name.contains('\0') || json_contains_nul(member)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 

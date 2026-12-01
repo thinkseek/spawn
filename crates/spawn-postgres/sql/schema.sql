@@ -10054,8 +10054,9 @@ end $$;
 --              result: refused, its body checked first (no file written);
 --   'fenced'   anything else (the lease moved, a W3 spill requeued the job,
 --              another node, no such job, a node not active): refused.
--- A row completed before results were stamped with their epoch is found at
--- its own.
+-- A completed row is found at the epoch its result is stamped with (never
+-- the one a judging moved it to: that epoch was never a lease's, fenced); a
+-- row completed before results were stamped, at its own.
 create or replace function spawn_node_gw_result_preflight(
     p_node_id text, p_job_id text, p_lease_epoch bigint, p_result_sha256 text
 ) returns text language sql stable security definer as $$
@@ -10065,8 +10066,8 @@ create or replace function spawn_node_gw_result_preflight(
                then 'fenced'
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id
-                             and (j.lease_epoch = p_lease_epoch
-                                  or j.result ->> 'lease_epoch' = p_lease_epoch::text)
+                             and coalesce(j.result ->> 'lease_epoch', j.lease_epoch::text)
+                                 = p_lease_epoch::text
                              and j.node_id = p_node_id and j.state = 'completed'
                              and j.result_sha256 = p_result_sha256)
                then 'acked'
@@ -10077,8 +10078,8 @@ create or replace function spawn_node_gw_result_preflight(
                then 'accept'
              when exists (select 1 from spawn_remote_jobs j
                            where j.job_id = p_job_id
-                             and (j.lease_epoch = p_lease_epoch
-                                  or j.result ->> 'lease_epoch' = p_lease_epoch::text)
+                             and coalesce(j.result ->> 'lease_epoch', j.lease_epoch::text)
+                                 = p_lease_epoch::text
                              and j.node_id = p_node_id and j.state = 'completed')
                then 'conflict'
              else 'fenced'
