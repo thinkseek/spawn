@@ -1296,13 +1296,26 @@ fn write_file_atomic_noclobber_0600(dst: &Path, bytes: &[u8]) -> Result<(), Stri
 /// creates `managed_dir` (`0700`), extracts only authentication keys from host
 /// `settings.json` (never model slots or plugins, and never `ANTHROPIC_BASE_URL`
 /// when `relay_configured` is true), and noclobber-copies `.credentials.json`
-/// (`0600`). Never logs or prints file contents or auth values.
+/// (`0600`). Never logs or prints file contents or auth values. It also
+/// noclobber-writes `.claude.json` containing exactly
+/// `{"hasCompletedOnboarding":true,"theme":"dark"}` (mode `0600`) before the
+/// host-dir early return, so a fresh managed config starts with onboarding
+/// done and never blocks on the first-run theme picker, while an existing
+/// `.claude.json` stays byte-identical because Claude Code owns it once it
+/// exists.
 fn bootstrap_managed_claude_config(
     managed_dir: &Path,
     host_claude_dir: Option<&Path>,
     relay_configured: bool,
 ) -> Result<(), String> {
     ensure_dir_0700(managed_dir, "managed Claude config directory")?;
+    // The onboarding marker is not auth: it is needed with or without a host
+    // dir, and the noclobber writer leaves any existing `.claude.json` alone.
+    let dst_claude_json = managed_dir.join(".claude.json");
+    write_file_atomic_noclobber_0600(
+        &dst_claude_json,
+        b"{\"hasCompletedOnboarding\":true,\"theme\":\"dark\"}\n",
+    )?;
     let Some(host_dir) = host_claude_dir else {
         return Ok(());
     };
@@ -2030,6 +2043,91 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(managed_relay.join(".credentials.json")).expect("creds"),
             r#"{"oauth":"cred-1"}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bootstrap_managed_claude_config_writes_onboarding_marker_fresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let assert_onboarding_marker = |path: &std::path::Path| {
+            let bytes = std::fs::read(path).expect(".claude.json readable");
+            let text = std::str::from_utf8(&bytes).expect(".claude.json is utf-8");
+            assert_eq!(
+                text, "{\"hasCompletedOnboarding\":true,\"theme\":\"dark\"}\n",
+                "exact onboarding bytes"
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&bytes).expect(".claude.json parses as JSON");
+            assert_eq!(parsed["hasCompletedOnboarding"].as_bool(), Some(true));
+            assert_eq!(parsed["theme"].as_str(), Some("dark"));
+            assert_eq!(
+                std::fs::metadata(path)
+                    .expect(".claude.json metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        };
+
+        let base = std::env::temp_dir().join(format!("spawn-b1-onb-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // With a host Claude dir: the marker is written alongside the auth copies.
+        let host_claude = base.join("host/.claude");
+        std::fs::create_dir_all(&host_claude).expect("host dir");
+        std::fs::write(host_claude.join("settings.json"), r"{}").expect("host settings");
+        let managed_with_host = base.join("managed-with-host");
+        super::bootstrap_managed_claude_config(&managed_with_host, Some(&host_claude), false)
+            .expect("bootstrap with host dir");
+        assert_onboarding_marker(&managed_with_host.join(".claude.json"));
+
+        // Without a host dir: the marker is still written before the early return.
+        let managed_without_host = base.join("managed-without-host");
+        super::bootstrap_managed_claude_config(&managed_without_host, None, false)
+            .expect("bootstrap without host dir");
+        assert_onboarding_marker(&managed_without_host.join(".claude.json"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bootstrap_managed_claude_config_preserves_existing_claude_json_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("spawn-b1-onb-clobber-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let host_claude = base.join("host/.claude");
+        std::fs::create_dir_all(&host_claude).expect("host dir");
+        let managed = base.join("managed");
+        std::fs::create_dir_all(&managed).expect("managed dir");
+        let claude_json = managed.join(".claude.json");
+        let original = br#"{"projects":{}}"#;
+        std::fs::write(&claude_json, original).expect("pre-existing .claude.json");
+        std::fs::set_permissions(&claude_json, std::fs::Permissions::from_mode(0o644))
+            .expect("set pre-existing mode");
+
+        super::bootstrap_managed_claude_config(&managed, Some(&host_claude), true)
+            .expect("bootstrap with existing .claude.json");
+
+        let after = std::fs::read(&claude_json).expect("re-read .claude.json");
+        assert_eq!(
+            after,
+            original.to_vec(),
+            "existing .claude.json must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::metadata(&claude_json)
+                .expect(".claude.json metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "Claude Code-owned mode must not be rewritten"
         );
 
         let _ = std::fs::remove_dir_all(&base);
