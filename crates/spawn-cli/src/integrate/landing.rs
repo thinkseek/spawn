@@ -1198,12 +1198,12 @@ pub(super) fn landing_elsewhere(missions: &[Mission], mission: &Mission) -> Opti
 #[cfg(test)]
 mod tests {
     use super::{change_trailers, foreign, main_holds, with_change_trailers};
+    use crate::sources::test_git as git;
     use spawn_cas::{Digest, GitOid};
     use spawn_host::{
         D6RefKind, D6StoreError, InMemoryRefLedger, LedgerRef, LedgerSnapshot, RefLedger,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use crate::sources::test_git as git;
 
     /// Decision D1: a landing whose branch brings in a checkpoint ends with
     /// one `Spawn-Change` line, its task's `edit` Change in the domain of
@@ -1418,7 +1418,11 @@ mod tests {
         };
         let tree = snap(u64::MAX);
         for n in 1..=2_000_u64 {
-            let parents = if n == 1 { Vec::new() } else { vec![snap(n - 1)] };
+            let parents = if n == 1 {
+                Vec::new()
+            } else {
+                vec![snap(n - 1)]
+            };
             let oid = GitOid::parse_hex(&format!("{n:040x}")).expect("oid");
             ledger
                 .record_snapshot(&snap(n), &oid, &tree, &parents, "p", 0)
