@@ -28,11 +28,12 @@ import {
   stateLabel,
 } from "../../features";
 import type {
+  CanvasGesture,
   CanvasPoint,
-  CanvasPointers,
+  CanvasPointer,
   FeatureMindMapTree,
+  GestureStep,
   GraphGroupingMode,
-  MindMapGesture,
   MindMapLayout,
   MindMapRelationEdge,
   MindMapViewport,
@@ -45,7 +46,9 @@ import {
   allBranchIds,
   ancestorsOf,
   defaultExpandedIds,
-  gestureViewport,
+  gesturePointerDown,
+  gesturePointerMove,
+  gesturePointerUp,
   layoutMindMap,
   mindMapGraphIdentity,
   mindMapNodeTitle,
@@ -53,7 +56,7 @@ import {
   reconcileExpandedIds,
   shouldAutoFitOnInspectorToggle,
   shouldAutoFitOnRefresh,
-  startGesture,
+  stepViewport,
   wheelZoomFactor,
 } from "../../featuresGraph";
 import { FOCUS_RING, chip, cx, tr, useLocale } from "../ui";
@@ -76,25 +79,14 @@ export interface FeatureMindMapProps {
   canvasOverlay?: ReactNode;
 }
 
-/** A pointer on the canvas: one pointer down that has not yet moved past the
- * tap slop (so far a click, on a card or a button), or a drag or pinch that
- * moves the map. */
-type CanvasGesture =
-  | { kind: "press"; at: CanvasPoint; slop: number }
-  | { kind: "move"; gesture: MindMapGesture };
-
-/** How far a pointer moves before a press becomes a drag: a finger wobbles
- * more than a mouse, and a tap within it must still select its card. */
-const TAP_SLOP = { mouse: 3, touch: 10 };
-
 function canvasPoint(canvas: HTMLElement, event: { clientX: number; clientY: number }): CanvasPoint {
   const rect = canvas.getBoundingClientRect();
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
-function pointersOf(down: Map<number, CanvasPoint>): CanvasPointers | null {
-  const [first, ...rest] = down.values();
-  return first ? [first, ...rest] : null;
+function canvasPointer(event: React.PointerEvent): CanvasPointer {
+  const device = event.pointerType === "mouse" || event.pointerType === "pen" ? event.pointerType : "touch";
+  return { id: event.pointerId, device, x: event.clientX, y: event.clientY };
 }
 
 /** Interactive Mind-Map canvas: drag (from anywhere, cards included) or
@@ -123,32 +115,18 @@ export function FeatureMindMap({
   );
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   // The viewport renders from state; event handlers compute from the ref,
-  // which `showViewport` keeps equal to the latest value set.
+  // which `setViewport` keeps equal to the latest value set.
   const [transform, setTransform] = useState<MindMapViewport>({ x: 24, y: 24, scale: 1 });
   const transformRef = useRef<MindMapViewport>(transform);
   const [dragging, setDragging] = useState(false);
-  const pointersRef = useRef(new Map<number, CanvasPoint>());
-  const gestureRef = useRef<CanvasGesture | null>(null);
-  // A drag that began on a card ends with a click on it: not a selection.
+  const gestureRef = useRef<CanvasGesture>({ kind: "idle" });
+  // The click that ends a drag begun on a card is not a click on the card.
   const swallowClickRef = useRef(false);
 
-  const showViewport = useCallback((next: MindMapViewport) => {
+  const setViewport = useCallback((next: MindMapViewport) => {
     transformRef.current = next;
     setTransform(next);
   }, []);
-
-  // Any move but the gesture's own (fit, focus, wheel, buttons) restarts a
-  // gesture in progress from the new viewport, so it carries on from there.
-  const setViewport = useCallback(
-    (next: MindMapViewport) => {
-      showViewport(next);
-      const pointers = pointersOf(pointersRef.current);
-      if (gestureRef.current?.kind === "move" && pointers) {
-        gestureRef.current = { kind: "move", gesture: startGesture(next, pointers) };
-      }
-    },
-    [showViewport],
-  );
 
   const graphIdentity = mindMapGraphIdentity(mission, tree);
   const prevGraphIdentityRef = useRef<string | null>(graphIdentity);
@@ -355,89 +333,59 @@ export function FeatureMindMap({
   }, [setViewport]);
 
   // Drag and pinch. The canvas is `touch-action: none`, so a finger reaches
-  // these handlers instead of scrolling the page. A press becomes a drag only
-  // past the tap slop: a tap still clicks its card or button, and only a drag
-  // captures the pointers (a captured pointer's click lands on the canvas).
-  const beginMove = useCallback((canvas: HTMLElement, gesture: MindMapGesture) => {
-    for (const pointerId of pointersRef.current.keys()) {
-      if (!canvas.hasPointerCapture(pointerId)) canvas.setPointerCapture(pointerId);
-    }
-    gestureRef.current = { kind: "move", gesture };
-    swallowClickRef.current = true;
-    userTransformedRef.current = true;
-    setDragging(true);
-  }, []);
-
-  const endPointer = useCallback((pointerId: number) => {
-    const down = pointersRef.current;
-    if (!down.delete(pointerId)) return;
-    const pointers = pointersOf(down);
-    if (!pointers) {
-      gestureRef.current = null;
-      setDragging(false);
-      return;
-    }
-    // A finger lifted from a pinch: the rest carry on from here.
-    if (gestureRef.current?.kind === "move") {
-      gestureRef.current = { kind: "move", gesture: startGesture(transformRef.current, pointers) };
-    }
-  }, []);
+  // these handlers instead of scrolling the page. What the pointers do is
+  // `CanvasGesture` (featuresGraph.ts); here it meets the DOM. Only a drag
+  // captures its pointers, so a tap still clicks its card or button (a
+  // captured pointer's click lands on the canvas).
+  const follow = useCallback(
+    (canvas: HTMLElement, next: CanvasGesture, step: GestureStep | null) => {
+      const prev = gestureRef.current;
+      gestureRef.current = next;
+      if (next.kind === "press" && next !== prev) swallowClickRef.current = false;
+      if (next.kind === "move") {
+        for (const pointer of next.pointers) {
+          if (!canvas.hasPointerCapture(pointer.id)) canvas.setPointerCapture(pointer.id);
+        }
+        userTransformedRef.current = true;
+      }
+      if (prev.kind === "move" && next.kind === "idle") swallowClickRef.current = true;
+      setDragging(next.kind === "move");
+      if (step) {
+        const rect = canvas.getBoundingClientRect();
+        setViewport(stepViewport(transformRef.current, step, { x: rect.left, y: rect.top }));
+      }
+    },
+    [setViewport],
+  );
 
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       if (event.button !== 0) return;
-      const down = pointersRef.current;
-      // A primary pointer starts a new gesture: forget any pointer whose
-      // release happened where the canvas never heard of it.
-      if (event.isPrimary) {
-        down.clear();
-        gestureRef.current = null;
-        swallowClickRef.current = false;
-      }
-      const at = canvasPoint(event.currentTarget, event);
-      down.set(event.pointerId, at);
-      const pointers = pointersOf(down);
-      if (!pointers) return;
-      if (down.size === 1) {
-        const slop = event.pointerType === "mouse" ? TAP_SLOP.mouse : TAP_SLOP.touch;
-        gestureRef.current = { kind: "press", at, slop };
-        return;
-      }
-      // A second finger: a pinch from here on.
-      beginMove(event.currentTarget, startGesture(transformRef.current, pointers));
+      const next = gesturePointerDown(gestureRef.current, canvasPointer(event), event.isPrimary);
+      follow(event.currentTarget, next, null);
     },
-    [beginMove],
+    [follow],
   );
 
   const handlePointerMove = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      const down = pointersRef.current;
       const gesture = gestureRef.current;
-      if (!gesture || !down.has(event.pointerId)) return;
+      if (gesture.kind === "idle") return;
       if (event.buttons === 0) {
-        // Released outside the canvas before it captured the pointer.
-        endPointer(event.pointerId);
+        // Released outside the canvas before a drag captured it.
+        follow(event.currentTarget, gesturePointerUp(gesture, event.pointerId), null);
         return;
       }
-      const at = canvasPoint(event.currentTarget, event);
-      down.set(event.pointerId, at);
-      const pointers = pointersOf(down);
-      if (!pointers) return;
-      if (gesture.kind === "press") {
-        if (Math.hypot(at.x - gesture.at.x, at.y - gesture.at.y) < gesture.slop) return;
-        // A drag, anchored where the pointer went down: the content under it
-        // stays under it.
-        beginMove(event.currentTarget, startGesture(transformRef.current, [gesture.at]));
-      }
-      const moving = gestureRef.current;
-      if (moving?.kind === "move") showViewport(gestureViewport(moving.gesture, pointers));
+      const moved = gesturePointerMove(gesture, canvasPointer(event));
+      follow(event.currentTarget, moved.gesture, moved.step);
     },
-    [beginMove, endPointer, showViewport],
+    [follow],
   );
 
   const handlePointerEnd = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => endPointer(event.pointerId),
-    [endPointer],
+    (event: React.PointerEvent<HTMLDivElement>) =>
+      follow(event.currentTarget, gesturePointerUp(gestureRef.current, event.pointerId), null),
+    [follow],
   );
 
   const handleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
