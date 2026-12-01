@@ -1,0 +1,1452 @@
+{
+  "generated_at_ms": 1800000000000,
+  "answers": {
+    "remote-operator": {
+      "action_required": {
+        "act_count": 1,
+        "items": [
+          {
+            "agent_id": "agent_supervisor",
+            "capability": {
+              "command": null,
+              "kind": "inline_text",
+              "session_id": "session_supervisor"
+            },
+            "key": "approval:session_supervisor:8c1d0e44a2b9f310",
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "subject": {
+              "ask": null,
+              "kind": "agent_waiting",
+              "label": "WAITING_FOR_USER_INPUT",
+              "text": null
+            },
+            "tone": "act"
+          }
+        ],
+        "know_count": 0
+      },
+      "agents": {
+        "idle": 0,
+        "items": [
+          {
+            "agent_id": "agent_worker_7",
+            "bucket": "running",
+            "doing": {
+              "kind": "tool",
+              "summary": "cargo test -p spawn-cli hardware",
+              "tool": "Bash"
+            },
+            "label": "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_n252",
+            "since_ms": 1799998680000,
+            "task": {
+              "mission_id": 4,
+              "mission_name": "Spawn self-iteration",
+              "state_label": "in_progress",
+              "task_id": 812,
+              "title": null
+            }
+          },
+          {
+            "agent_id": "agent_supervisor",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Supervisor · mission #4 · waits for its owner's answer",
+            "role": {
+              "kind": "supervisor"
+            },
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "task": null
+          }
+        ],
+        "running": 1,
+        "total": 2,
+        "unreachable": 0,
+        "waiting_human": 1
+      },
+      "always_on": {
+        "expected": 1,
+        "missing": [],
+        "restarts_24h": 0,
+        "running": 1
+      },
+      "cluster": {
+        "nodes": [
+          {
+            "kind": "control_plane",
+            "last_seen_ms": 1800000000000,
+            "name": "control-plane",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999980000,
+            "name": "n199",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999970000,
+            "name": "n252",
+            "state": "live"
+          }
+        ],
+        "topology": {
+          "control_plane_online": true,
+          "kind": "cluster",
+          "total_nodes": 3,
+          "workers_degraded": 0,
+          "workers_offline": 0,
+          "workers_online": 2
+        }
+      },
+      "freshness": {
+        "frozen_after_ms": 600000,
+        "generated_at_ms": 1800000000000,
+        "incomplete": [],
+        "stale_after_ms": 180000
+      },
+      "generated_at_ms": 1800000000000,
+      "missions": {
+        "active": 1,
+        "completed": 0,
+        "halted": 0,
+        "idle": 0,
+        "items": [
+          {
+            "blocked_tasks": 0,
+            "completed_tasks": 0,
+            "completion_pct": 0,
+            "id": 4,
+            "in_flight": [
+              {
+                "conflicts": 0,
+                "earlier_conflicts": 0,
+                "since_ms": 1799998680000,
+                "state_label": "in_progress",
+                "task_id": 812,
+                "title": null
+              }
+            ],
+            "in_flight_tasks": 1,
+            "landed_today": 0,
+            "last_rejection": null,
+            "name": "Spawn self-iteration",
+            "status": {
+              "kind": "active"
+            },
+            "total_tasks": 1
+          }
+        ],
+        "paused": 0,
+        "tasks": {
+          "blocked": 0,
+          "completed": 0,
+          "completion_pct": 0,
+          "in_flight": 1,
+          "landed_today": 0,
+          "total": 1
+        },
+        "total": 1
+      },
+      "supervisor": {
+        "all_notes": [],
+        "all_notes_count": 0,
+        "latest_notes": [],
+        "state": {
+          "agent_id": "agent_supervisor",
+          "host": "control-plane",
+          "kind": "needs_human",
+          "last_seen_ms": 1799999760000,
+          "question": null,
+          "reason_code": "question",
+          "session_id": "session_supervisor",
+          "since_ms": 1799999760000,
+          "summary": "Supervisor · mission #4 · waits for its owner's answer"
+        }
+      },
+      "system_status": {
+        "host_resources": {
+          "disk": {
+            "available_bytes": 103079215104,
+            "label": "tmpdir",
+            "low": false,
+            "total_bytes": 214748364800
+          },
+          "memory": {
+            "available_bytes": 10200547328,
+            "low": false,
+            "total_bytes": 25769803776
+          }
+        },
+        "reasons": [
+          {
+            "count": 1,
+            "kind": "human_action_needed"
+          }
+        ],
+        "tone": "attention"
+      }
+    },
+    "remote-readonly": {
+      "action_required": {
+        "act_count": 1,
+        "items": [
+          {
+            "agent_id": "agent_supervisor",
+            "capability": {
+              "command": null,
+              "kind": "inline_text",
+              "session_id": "session_supervisor"
+            },
+            "key": "approval:session_supervisor:8c1d0e44a2b9f310",
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "subject": {
+              "ask": null,
+              "kind": "agent_waiting",
+              "label": "WAITING_FOR_USER_INPUT",
+              "text": null
+            },
+            "tone": "act"
+          }
+        ],
+        "know_count": 0
+      },
+      "agents": {
+        "idle": 0,
+        "items": [
+          {
+            "agent_id": "agent_worker_7",
+            "bucket": "running",
+            "doing": {
+              "kind": "tool",
+              "summary": "cargo test -p spawn-cli hardware",
+              "tool": "Bash"
+            },
+            "label": "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_n252",
+            "since_ms": 1799998680000,
+            "task": {
+              "mission_id": 4,
+              "mission_name": "Spawn self-iteration",
+              "state_label": "in_progress",
+              "task_id": 812,
+              "title": null
+            }
+          },
+          {
+            "agent_id": "agent_supervisor",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Supervisor · mission #4 · waits for its owner's answer",
+            "role": {
+              "kind": "supervisor"
+            },
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "task": null
+          }
+        ],
+        "running": 1,
+        "total": 2,
+        "unreachable": 0,
+        "waiting_human": 1
+      },
+      "always_on": {
+        "expected": 1,
+        "missing": [],
+        "restarts_24h": 0,
+        "running": 1
+      },
+      "cluster": {
+        "nodes": [
+          {
+            "kind": "control_plane",
+            "last_seen_ms": 1800000000000,
+            "name": "control-plane",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999980000,
+            "name": "n199",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999970000,
+            "name": "n252",
+            "state": "live"
+          }
+        ],
+        "topology": {
+          "control_plane_online": true,
+          "kind": "cluster",
+          "total_nodes": 3,
+          "workers_degraded": 0,
+          "workers_offline": 0,
+          "workers_online": 2
+        }
+      },
+      "freshness": {
+        "frozen_after_ms": 600000,
+        "generated_at_ms": 1800000000000,
+        "incomplete": [],
+        "stale_after_ms": 180000
+      },
+      "generated_at_ms": 1800000000000,
+      "missions": {
+        "active": 1,
+        "completed": 0,
+        "halted": 0,
+        "idle": 0,
+        "items": [
+          {
+            "blocked_tasks": 0,
+            "completed_tasks": 0,
+            "completion_pct": 0,
+            "id": 4,
+            "in_flight": [
+              {
+                "conflicts": 0,
+                "earlier_conflicts": 0,
+                "since_ms": 1799998680000,
+                "state_label": "in_progress",
+                "task_id": 812,
+                "title": null
+              }
+            ],
+            "in_flight_tasks": 1,
+            "landed_today": 0,
+            "last_rejection": null,
+            "name": "Spawn self-iteration",
+            "status": {
+              "kind": "active"
+            },
+            "total_tasks": 1
+          }
+        ],
+        "paused": 0,
+        "tasks": {
+          "blocked": 0,
+          "completed": 0,
+          "completion_pct": 0,
+          "in_flight": 1,
+          "landed_today": 0,
+          "total": 1
+        },
+        "total": 1
+      },
+      "supervisor": {
+        "all_notes": [],
+        "all_notes_count": 0,
+        "latest_notes": [],
+        "state": {
+          "agent_id": "agent_supervisor",
+          "host": "control-plane",
+          "kind": "needs_human",
+          "last_seen_ms": 1799999760000,
+          "question": null,
+          "reason_code": "question",
+          "session_id": "session_supervisor",
+          "since_ms": 1799999760000,
+          "summary": "Supervisor · mission #4 · waits for its owner's answer"
+        }
+      },
+      "system_status": {
+        "host_resources": {
+          "disk": {
+            "available_bytes": 103079215104,
+            "label": "tmpdir",
+            "low": false,
+            "total_bytes": 214748364800
+          },
+          "memory": {
+            "available_bytes": 10200547328,
+            "low": false,
+            "total_bytes": 25769803776
+          }
+        },
+        "reasons": [
+          {
+            "count": 1,
+            "kind": "human_action_needed"
+          }
+        ],
+        "tone": "attention"
+      }
+    },
+    "local-operator": {
+      "action_required": {
+        "act_count": 2,
+        "items": [
+          {
+            "agent_id": "agent_supervisor",
+            "capability": {
+              "command": null,
+              "kind": "inline_text",
+              "session_id": "session_supervisor"
+            },
+            "key": "approval:session_supervisor:8c1d0e44a2b9f310",
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "subject": {
+              "ask": null,
+              "kind": "agent_waiting",
+              "label": "WAITING_FOR_USER_INPUT",
+              "text": null
+            },
+            "tone": "act"
+          },
+          {
+            "agent_id": "agent_worker_9",
+            "capability": {
+              "approval_id": "session_worker_local:51aa09c3e7d2b6f8",
+              "kind": "choices",
+              "options": [
+                {
+                  "action": "allow",
+                  "danger": false,
+                  "id": "allow",
+                  "keys": [
+                    "enter"
+                  ],
+                  "label": "Allow once"
+                },
+                {
+                  "action": "deny",
+                  "danger": false,
+                  "id": "deny",
+                  "keys": [
+                    "escape"
+                  ],
+                  "label": "Deny"
+                }
+              ],
+              "session_id": "session_worker_local"
+            },
+            "key": "approval:session_worker_local:51aa09c3e7d2b6f8",
+            "session_id": "session_worker_local",
+            "since_ms": 1799999880000,
+            "subject": {
+              "approval_kind": "permission",
+              "excerpt": "Bash command\n  pnpm --dir web run build\n\n❯ Allow once\n  Always allow\n  Deny",
+              "kind": "prompt",
+              "label": "Allow Bash: pnpm --dir web run build",
+              "summary": "Do you want to allow this command?"
+            },
+            "tone": "act"
+          }
+        ],
+        "know_count": 0
+      },
+      "agents": {
+        "idle": 0,
+        "items": [
+          {
+            "agent_id": "agent_worker_7",
+            "bucket": "running",
+            "doing": {
+              "kind": "tool",
+              "summary": "cargo test -p spawn-cli hardware",
+              "tool": "Bash"
+            },
+            "label": "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_n252",
+            "since_ms": 1799998680000,
+            "task": {
+              "mission_id": 4,
+              "mission_name": "Spawn self-iteration",
+              "state_label": "in_progress",
+              "task_id": 812,
+              "title": null
+            }
+          },
+          {
+            "agent_id": "agent_supervisor",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Supervisor · mission #4 · waits for its owner's answer",
+            "role": {
+              "kind": "supervisor"
+            },
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "task": null
+          },
+          {
+            "agent_id": "agent_worker_9",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Worker on mac24 · task #815 · asks to run a command",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_local",
+            "since_ms": 1799999880000,
+            "task": null
+          }
+        ],
+        "running": 1,
+        "total": 3,
+        "unreachable": 0,
+        "waiting_human": 2
+      },
+      "always_on": {
+        "expected": 1,
+        "missing": [],
+        "restarts_24h": 0,
+        "running": 1
+      },
+      "cluster": {
+        "nodes": [
+          {
+            "kind": "control_plane",
+            "last_seen_ms": 1800000000000,
+            "name": "control-plane",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999980000,
+            "name": "n199",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999970000,
+            "name": "n252",
+            "state": "live"
+          }
+        ],
+        "topology": {
+          "control_plane_online": true,
+          "kind": "cluster",
+          "total_nodes": 3,
+          "workers_degraded": 0,
+          "workers_offline": 0,
+          "workers_online": 2
+        }
+      },
+      "freshness": {
+        "frozen_after_ms": 600000,
+        "generated_at_ms": 1800000000000,
+        "incomplete": [],
+        "stale_after_ms": 180000
+      },
+      "generated_at_ms": 1800000000000,
+      "missions": {
+        "active": 1,
+        "completed": 0,
+        "halted": 0,
+        "idle": 0,
+        "items": [
+          {
+            "blocked_tasks": 0,
+            "completed_tasks": 0,
+            "completion_pct": 0,
+            "id": 4,
+            "in_flight": [
+              {
+                "conflicts": 0,
+                "earlier_conflicts": 0,
+                "since_ms": 1799998680000,
+                "state_label": "in_progress",
+                "task_id": 812,
+                "title": null
+              }
+            ],
+            "in_flight_tasks": 1,
+            "landed_today": 0,
+            "last_rejection": null,
+            "name": "Spawn self-iteration",
+            "status": {
+              "kind": "active"
+            },
+            "total_tasks": 1
+          }
+        ],
+        "paused": 0,
+        "tasks": {
+          "blocked": 0,
+          "completed": 0,
+          "completion_pct": 0,
+          "in_flight": 1,
+          "landed_today": 0,
+          "total": 1
+        },
+        "total": 1
+      },
+      "supervisor": {
+        "all_notes": [],
+        "all_notes_count": 0,
+        "latest_notes": [],
+        "state": {
+          "agent_id": "agent_supervisor",
+          "host": "control-plane",
+          "kind": "needs_human",
+          "last_seen_ms": 1799999760000,
+          "question": null,
+          "reason_code": "question",
+          "session_id": "session_supervisor",
+          "since_ms": 1799999760000,
+          "summary": "Supervisor · mission #4 · waits for its owner's answer"
+        }
+      },
+      "system_status": {
+        "host_resources": {
+          "disk": {
+            "available_bytes": 103079215104,
+            "label": "tmpdir",
+            "low": false,
+            "total_bytes": 214748364800
+          },
+          "memory": {
+            "available_bytes": 10200547328,
+            "low": false,
+            "total_bytes": 25769803776
+          }
+        },
+        "reasons": [
+          {
+            "count": 2,
+            "kind": "human_action_needed"
+          }
+        ],
+        "tone": "attention"
+      }
+    },
+    "remote-operator-n199-lost": {
+      "action_required": {
+        "act_count": 1,
+        "items": [
+          {
+            "agent_id": "agent_supervisor",
+            "capability": {
+              "command": null,
+              "kind": "inline_text",
+              "session_id": "session_supervisor"
+            },
+            "key": "approval:session_supervisor:8c1d0e44a2b9f310",
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "subject": {
+              "ask": null,
+              "kind": "agent_waiting",
+              "label": "WAITING_FOR_USER_INPUT",
+              "text": null
+            },
+            "tone": "act"
+          }
+        ],
+        "know_count": 0
+      },
+      "agents": {
+        "idle": 0,
+        "items": [
+          {
+            "agent_id": "agent_worker_7",
+            "bucket": "running",
+            "doing": {
+              "kind": "tool",
+              "summary": "cargo test -p spawn-cli hardware",
+              "tool": "Bash"
+            },
+            "label": "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_n252",
+            "since_ms": 1799998680000,
+            "task": {
+              "mission_id": 4,
+              "mission_name": "Spawn self-iteration",
+              "state_label": "in_progress",
+              "task_id": 812,
+              "title": null
+            }
+          },
+          {
+            "agent_id": "agent_supervisor",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Supervisor · mission #4 · waits for its owner's answer",
+            "role": {
+              "kind": "supervisor"
+            },
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "task": null
+          }
+        ],
+        "running": 1,
+        "total": 2,
+        "unreachable": 0,
+        "waiting_human": 1
+      },
+      "always_on": {
+        "expected": 1,
+        "missing": [],
+        "restarts_24h": 0,
+        "running": 1
+      },
+      "cluster": {
+        "nodes": [
+          {
+            "kind": "control_plane",
+            "last_seen_ms": 1800000000000,
+            "name": "control-plane",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799996400000,
+            "name": "n199",
+            "state": "lost"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999970000,
+            "name": "n252",
+            "state": "live"
+          }
+        ],
+        "topology": {
+          "control_plane_online": true,
+          "kind": "cluster",
+          "total_nodes": 3,
+          "workers_degraded": 0,
+          "workers_offline": 1,
+          "workers_online": 1
+        }
+      },
+      "freshness": {
+        "frozen_after_ms": 600000,
+        "generated_at_ms": 1800000000000,
+        "incomplete": [],
+        "stale_after_ms": 180000
+      },
+      "generated_at_ms": 1800000000000,
+      "missions": {
+        "active": 1,
+        "completed": 0,
+        "halted": 0,
+        "idle": 0,
+        "items": [
+          {
+            "blocked_tasks": 0,
+            "completed_tasks": 0,
+            "completion_pct": 0,
+            "id": 4,
+            "in_flight": [
+              {
+                "conflicts": 0,
+                "earlier_conflicts": 0,
+                "since_ms": 1799998680000,
+                "state_label": "in_progress",
+                "task_id": 812,
+                "title": null
+              }
+            ],
+            "in_flight_tasks": 1,
+            "landed_today": 0,
+            "last_rejection": null,
+            "name": "Spawn self-iteration",
+            "status": {
+              "kind": "active"
+            },
+            "total_tasks": 1
+          }
+        ],
+        "paused": 0,
+        "tasks": {
+          "blocked": 0,
+          "completed": 0,
+          "completion_pct": 0,
+          "in_flight": 1,
+          "landed_today": 0,
+          "total": 1
+        },
+        "total": 1
+      },
+      "supervisor": {
+        "all_notes": [],
+        "all_notes_count": 0,
+        "latest_notes": [],
+        "state": {
+          "agent_id": "agent_supervisor",
+          "host": "control-plane",
+          "kind": "needs_human",
+          "last_seen_ms": 1799999760000,
+          "question": null,
+          "reason_code": "question",
+          "session_id": "session_supervisor",
+          "since_ms": 1799999760000,
+          "summary": "Supervisor · mission #4 · waits for its owner's answer"
+        }
+      },
+      "system_status": {
+        "host_resources": {
+          "disk": {
+            "available_bytes": 103079215104,
+            "label": "tmpdir",
+            "low": false,
+            "total_bytes": 214748364800
+          },
+          "memory": {
+            "available_bytes": 10200547328,
+            "low": false,
+            "total_bytes": 25769803776
+          }
+        },
+        "reasons": [
+          {
+            "kind": "node_offline",
+            "nodes": [
+              "n199"
+            ]
+          },
+          {
+            "count": 1,
+            "kind": "human_action_needed"
+          }
+        ],
+        "tone": "degraded"
+      }
+    },
+    "remote-readonly-n199-lost": {
+      "action_required": {
+        "act_count": 1,
+        "items": [
+          {
+            "agent_id": "agent_supervisor",
+            "capability": {
+              "command": null,
+              "kind": "inline_text",
+              "session_id": "session_supervisor"
+            },
+            "key": "approval:session_supervisor:8c1d0e44a2b9f310",
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "subject": {
+              "ask": null,
+              "kind": "agent_waiting",
+              "label": "WAITING_FOR_USER_INPUT",
+              "text": null
+            },
+            "tone": "act"
+          }
+        ],
+        "know_count": 0
+      },
+      "agents": {
+        "idle": 0,
+        "items": [
+          {
+            "agent_id": "agent_worker_7",
+            "bucket": "running",
+            "doing": {
+              "kind": "tool",
+              "summary": "cargo test -p spawn-cli hardware",
+              "tool": "Bash"
+            },
+            "label": "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+            "role": {
+              "kind": "worker"
+            },
+            "session_id": "session_worker_n252",
+            "since_ms": 1799998680000,
+            "task": {
+              "mission_id": 4,
+              "mission_name": "Spawn self-iteration",
+              "state_label": "in_progress",
+              "task_id": 812,
+              "title": null
+            }
+          },
+          {
+            "agent_id": "agent_supervisor",
+            "bucket": "waiting_human",
+            "doing": {
+              "kind": "status"
+            },
+            "label": "Supervisor · mission #4 · waits for its owner's answer",
+            "role": {
+              "kind": "supervisor"
+            },
+            "session_id": "session_supervisor",
+            "since_ms": 1799999760000,
+            "task": null
+          }
+        ],
+        "running": 1,
+        "total": 2,
+        "unreachable": 0,
+        "waiting_human": 1
+      },
+      "always_on": {
+        "expected": 1,
+        "missing": [],
+        "restarts_24h": 0,
+        "running": 1
+      },
+      "cluster": {
+        "nodes": [
+          {
+            "kind": "control_plane",
+            "last_seen_ms": 1800000000000,
+            "name": "control-plane",
+            "state": "live"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799996400000,
+            "name": "n199",
+            "state": "lost"
+          },
+          {
+            "kind": "worker",
+            "last_seen_ms": 1799999970000,
+            "name": "n252",
+            "state": "live"
+          }
+        ],
+        "topology": {
+          "control_plane_online": true,
+          "kind": "cluster",
+          "total_nodes": 3,
+          "workers_degraded": 0,
+          "workers_offline": 1,
+          "workers_online": 1
+        }
+      },
+      "freshness": {
+        "frozen_after_ms": 600000,
+        "generated_at_ms": 1800000000000,
+        "incomplete": [],
+        "stale_after_ms": 180000
+      },
+      "generated_at_ms": 1800000000000,
+      "missions": {
+        "active": 1,
+        "completed": 0,
+        "halted": 0,
+        "idle": 0,
+        "items": [
+          {
+            "blocked_tasks": 0,
+            "completed_tasks": 0,
+            "completion_pct": 0,
+            "id": 4,
+            "in_flight": [
+              {
+                "conflicts": 0,
+                "earlier_conflicts": 0,
+                "since_ms": 1799998680000,
+                "state_label": "in_progress",
+                "task_id": 812,
+                "title": null
+              }
+            ],
+            "in_flight_tasks": 1,
+            "landed_today": 0,
+            "last_rejection": null,
+            "name": "Spawn self-iteration",
+            "status": {
+              "kind": "active"
+            },
+            "total_tasks": 1
+          }
+        ],
+        "paused": 0,
+        "tasks": {
+          "blocked": 0,
+          "completed": 0,
+          "completion_pct": 0,
+          "in_flight": 1,
+          "landed_today": 0,
+          "total": 1
+        },
+        "total": 1
+      },
+      "supervisor": {
+        "all_notes": [],
+        "all_notes_count": 0,
+        "latest_notes": [],
+        "state": {
+          "agent_id": "agent_supervisor",
+          "host": "control-plane",
+          "kind": "needs_human",
+          "last_seen_ms": 1799999760000,
+          "question": null,
+          "reason_code": "question",
+          "session_id": "session_supervisor",
+          "since_ms": 1799999760000,
+          "summary": "Supervisor · mission #4 · waits for its owner's answer"
+        }
+      },
+      "system_status": {
+        "host_resources": {
+          "disk": {
+            "available_bytes": 103079215104,
+            "label": "tmpdir",
+            "low": false,
+            "total_bytes": 214748364800
+          },
+          "memory": {
+            "available_bytes": 10200547328,
+            "low": false,
+            "total_bytes": 25769803776
+          }
+        },
+        "reasons": [
+          {
+            "kind": "node_offline",
+            "nodes": [
+              "n199"
+            ]
+          },
+          {
+            "count": 1,
+            "kind": "human_action_needed"
+          }
+        ],
+        "tone": "degraded"
+      }
+    }
+  },
+  "nodes": {
+    "remote-operator": [
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999970000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999970000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n252",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      },
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999980000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999980000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n199",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      }
+    ],
+    "remote-readonly": [
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999970000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999970000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n252",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      },
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999980000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999980000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n199",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      }
+    ],
+    "local-operator": [
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999970000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999970000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n252",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      },
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999980000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999980000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n199",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      }
+    ],
+    "remote-operator-n199-lost": [
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999970000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999970000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n252",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      },
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799996400000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799996400000,
+        "lost": true,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n199",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": false,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "lost",
+        "status": "active",
+        "warm_bases": []
+      }
+    ],
+    "remote-readonly-n199-lost": [
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799999970000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799999970000,
+        "lost": false,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n252",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": true,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "active",
+        "status": "active",
+        "warm_bases": []
+      },
+      {
+        "arch": null,
+        "build_sha": null,
+        "cell_id": "c0",
+        "cores": null,
+        "cpu_pct": null,
+        "degraded": false,
+        "disk_total": null,
+        "drained": false,
+        "effective_drained": false,
+        "gpu": null,
+        "heartbeat": {
+          "at_ms": 1799996400000,
+          "capacities": null,
+          "load1": null,
+          "mem_available": null,
+          "power": null,
+          "tmpfs_free_mb": null,
+          "tmpfs_total_mb": null
+        },
+        "host_fault_strikes": 0,
+        "labels": [],
+        "last_beat_ms": 1799996400000,
+        "lost": true,
+        "low_battery_drain": false,
+        "mem_total": null,
+        "mem_used_bytes": null,
+        "mem_used_pct": null,
+        "name": "n199",
+        "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "node_version": null,
+        "os": null,
+        "power": null,
+        "proto": "node-v1",
+        "schedulable": false,
+        "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "lost",
+        "status": "active",
+        "warm_bases": []
+      }
+    ]
+  }
+}

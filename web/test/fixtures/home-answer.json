@@ -1,0 +1,468 @@
+{
+  "action_required": {
+    "act_count": 4,
+    "items": [
+      {
+        "agent_id": "agent_w4",
+        "capability": {
+          "command": null,
+          "kind": "inline_text",
+          "session_id": "session_w4"
+        },
+        "key": "attention:stall-22:session_w4",
+        "session_id": "session_w4",
+        "since_ms": 1799999400000,
+        "subject": {
+          "kind": "escalation",
+          "label": null,
+          "line": "task #22 (mission #4) has not moved from step judgement for 1h31m (bound 1h00m): next",
+          "why": "stalled"
+        },
+        "tone": "act"
+      },
+      {
+        "agent_id": null,
+        "capability": {
+          "command": "spawn deploy --retry",
+          "kind": "read_only"
+        },
+        "key": "alert:deploy_failed:7",
+        "session_id": null,
+        "since_ms": 1799999700000,
+        "subject": {
+          "alert_key": "deploy_failed:7",
+          "alert_kind": "deploy_failed",
+          "kind": "alert",
+          "subject": "deploy",
+          "text": "the deploy of 3b407dff failed"
+        },
+        "tone": "act"
+      },
+      {
+        "agent_id": "agent_w3",
+        "capability": {
+          "approval_id": "session_w3:perm",
+          "kind": "choices",
+          "options": [
+            {
+              "action": "allow",
+              "danger": false,
+              "id": "1",
+              "keys": [
+                "1"
+              ],
+              "label": "Yes"
+            },
+            {
+              "action": "deny",
+              "danger": false,
+              "id": "3",
+              "keys": [
+                "3"
+              ],
+              "label": "No"
+            }
+          ],
+          "session_id": "session_w3"
+        },
+        "key": "approval:session_w3:perm",
+        "session_id": "session_w3",
+        "since_ms": 1799999980000,
+        "subject": {
+          "approval_kind": "permission",
+          "excerpt": "Do you want to proceed?",
+          "kind": "prompt",
+          "label": "Bash",
+          "summary": "rm -rf target"
+        },
+        "tone": "act"
+      },
+      {
+        "agent_id": null,
+        "capability": {
+          "halt": 91,
+          "kind": "resume_mission",
+          "mission": 6
+        },
+        "key": "halted:6",
+        "session_id": null,
+        "since_ms": 1799999992000,
+        "subject": {
+          "gone": [
+            "003.sh"
+          ],
+          "kind": "mission_halted",
+          "mission_id": 6,
+          "mission_name": "Supply PA",
+          "reason": "validator failed on main"
+        },
+        "tone": "act"
+      },
+      {
+        "agent_id": null,
+        "capability": {
+          "kind": "info_only"
+        },
+        "key": "attention:disk:host",
+        "session_id": null,
+        "since_ms": 1799999100000,
+        "subject": {
+          "kind": "escalation",
+          "label": null,
+          "line": "disk is low",
+          "why": "attention"
+        },
+        "tone": "know"
+      }
+    ],
+    "know_count": 1
+  },
+  "agents": {
+    "idle": 2,
+    "items": [
+      {
+        "agent_id": "agent_supervisor",
+        "bucket": "running",
+        "doing": {
+          "kind": "tool",
+          "summary": "cargo test -p spawn-cli",
+          "tool": "Bash"
+        },
+        "label": "session_supervisor label",
+        "role": {
+          "kind": "supervisor"
+        },
+        "session_id": "session_supervisor",
+        "since_ms": 1799999995000,
+        "task": null
+      },
+      {
+        "agent_id": "agent_w1",
+        "bucket": "running",
+        "doing": {
+          "kind": "status"
+        },
+        "label": "session_w1 label",
+        "role": {
+          "kind": "worker"
+        },
+        "session_id": "session_w1",
+        "since_ms": 1799999995000,
+        "task": {
+          "mission_id": 4,
+          "mission_name": "Spawn RSI",
+          "state_label": "in work",
+          "task_id": 21,
+          "title": "Fix the gate"
+        }
+      },
+      {
+        "agent_id": "agent_w3",
+        "bucket": "waiting_human",
+        "doing": {
+          "kind": "status"
+        },
+        "label": "session_w3 label",
+        "role": {
+          "kind": "worker"
+        },
+        "session_id": "session_w3",
+        "since_ms": 1800000000000,
+        "task": null
+      },
+      {
+        "agent_id": "agent_res_pa",
+        "bucket": "idle",
+        "doing": {
+          "kind": "status"
+        },
+        "label": "session_res_pa label",
+        "role": {
+          "kind": "resident",
+          "name": "Supply PA"
+        },
+        "session_id": "session_res_pa",
+        "since_ms": 1799999940000,
+        "task": null
+      },
+      {
+        "agent_id": "agent_w2",
+        "bucket": "idle",
+        "doing": {
+          "kind": "task_step",
+          "state_label": "gating"
+        },
+        "label": "session_w2 label",
+        "role": {
+          "kind": "worker"
+        },
+        "session_id": "session_w2",
+        "since_ms": 1799999940000,
+        "task": {
+          "mission_id": 4,
+          "mission_name": "Spawn RSI",
+          "state_label": "gating",
+          "task_id": 22,
+          "title": "Add a test"
+        }
+      },
+      {
+        "agent_id": "agent_res_docs",
+        "bucket": "unreachable",
+        "doing": {
+          "kind": "status"
+        },
+        "label": "session_res_docs label",
+        "role": {
+          "kind": "resident",
+          "name": "Docs"
+        },
+        "session_id": "session_res_docs",
+        "since_ms": 1799999600000,
+        "task": null
+      },
+      {
+        "agent_id": "agent_w4",
+        "bucket": "unreachable",
+        "doing": {
+          "kind": "status"
+        },
+        "label": "session_w4 label",
+        "role": {
+          "kind": "worker"
+        },
+        "session_id": "session_w4",
+        "since_ms": 1799999500000,
+        "task": null
+      }
+    ],
+    "running": 2,
+    "total": 7,
+    "unreachable": 2,
+    "waiting_human": 1
+  },
+  "always_on": {
+    "expected": 4,
+    "missing": [
+      {
+        "id": "session_res_docs",
+        "name": "Docs",
+        "reason": "unreachable",
+        "role": "resident"
+      },
+      {
+        "id": "agent_res_ghost",
+        "name": "Ghost",
+        "reason": "no_session",
+        "role": "resident"
+      }
+    ],
+    "restarts_24h": 0,
+    "running": 2
+  },
+  "cluster": {
+    "nodes": [
+      {
+        "kind": "control_plane",
+        "last_seen_ms": 1800000000000,
+        "name": "control-plane",
+        "state": "live"
+      },
+      {
+        "kind": "worker",
+        "last_seen_ms": 800000,
+        "name": "n199",
+        "state": "lost"
+      },
+      {
+        "kind": "worker",
+        "last_seen_ms": 1799999996000,
+        "name": "n252",
+        "state": "live"
+      }
+    ],
+    "topology": {
+      "control_plane_online": true,
+      "kind": "cluster",
+      "total_nodes": 3,
+      "workers_degraded": 0,
+      "workers_offline": 1,
+      "workers_online": 1
+    }
+  },
+  "freshness": {
+    "frozen_after_ms": 600000,
+    "generated_at_ms": 1800000000000,
+    "incomplete": [],
+    "stale_after_ms": 180000
+  },
+  "generated_at_ms": 1800000000000,
+  "missions": {
+    "active": 1,
+    "completed": 0,
+    "halted": 1,
+    "idle": 0,
+    "items": [
+      {
+        "blocked_tasks": 0,
+        "completed_tasks": 0,
+        "completion_pct": null,
+        "id": 6,
+        "in_flight": [],
+        "in_flight_tasks": 0,
+        "landed_today": 0,
+        "last_rejection": null,
+        "name": "Supply PA",
+        "status": {
+          "at_ms": 1799999992000,
+          "gone": [
+            "003.sh"
+          ],
+          "halt_event": 91,
+          "kind": "halted",
+          "reason": "validator failed on main"
+        },
+        "total_tasks": 0
+      },
+      {
+        "blocked_tasks": 0,
+        "completed_tasks": 0,
+        "completion_pct": 0,
+        "id": 4,
+        "in_flight": [
+          {
+            "conflicts": 0,
+            "earlier_conflicts": 0,
+            "since_ms": 1799999960000,
+            "state_label": "in work",
+            "task_id": 21,
+            "title": "Fix the gate"
+          },
+          {
+            "conflicts": 0,
+            "earlier_conflicts": 0,
+            "since_ms": 1799999970000,
+            "state_label": "gating",
+            "task_id": 22,
+            "title": "Add a test"
+          }
+        ],
+        "in_flight_tasks": 2,
+        "landed_today": 0,
+        "last_rejection": null,
+        "name": "Spawn RSI",
+        "status": {
+          "kind": "active"
+        },
+        "total_tasks": 2
+      }
+    ],
+    "paused": 0,
+    "tasks": {
+      "blocked": 0,
+      "completed": 0,
+      "completion_pct": 0,
+      "in_flight": 2,
+      "landed_today": 0,
+      "total": 2
+    },
+    "total": 2
+  },
+  "supervisor": {
+    "all_notes": [
+      {
+        "at_ms": 1799999940000,
+        "standing": "current",
+        "tasks": [
+          {
+            "id": 198,
+            "state": "accepted"
+          }
+        ],
+        "text": "deploy ffc9fe7"
+      }
+    ],
+    "all_notes_count": 1,
+    "latest_notes": [
+      {
+        "at_ms": 1799999940000,
+        "standing": "current",
+        "tasks": [
+          {
+            "id": 198,
+            "state": "accepted"
+          }
+        ],
+        "text": "deploy ffc9fe7"
+      }
+    ],
+    "state": {
+      "agent_id": "agent_supervisor",
+      "host": "control-plane",
+      "kind": "active",
+      "last_seen_ms": 1799999999000,
+      "session_id": "session_supervisor",
+      "since_ms": 1799999995000,
+      "summary": "Bash · cargo test -p spawn-cli",
+      "task_label": "session_supervisor label"
+    }
+  },
+  "system_status": {
+    "host_resources": {
+      "disk": {
+        "available_bytes": 100000000000,
+        "label": "workspace",
+        "low": false,
+        "total_bytes": 200000000000
+      },
+      "memory": {
+        "available_bytes": 8000000000,
+        "low": false,
+        "total_bytes": 16000000000
+      }
+    },
+    "reasons": [
+      {
+        "alerts": [
+          {
+            "key": "deploy_failed:7",
+            "kind": "deploy_failed",
+            "subject": "deploy"
+          }
+        ],
+        "kind": "outage_alert"
+      },
+      {
+        "kind": "node_offline",
+        "nodes": [
+          "n199"
+        ]
+      },
+      {
+        "kind": "mission_halted",
+        "missions": [
+          {
+            "id": 6,
+            "name": "Supply PA"
+          }
+        ]
+      },
+      {
+        "kind": "resident_missing",
+        "residents": [
+          "Docs",
+          "Ghost"
+        ]
+      },
+      {
+        "count": 1,
+        "kind": "agents_unreachable"
+      },
+      {
+        "count": 4,
+        "kind": "human_action_needed"
+      }
+    ],
+    "tone": "degraded"
+  }
+}

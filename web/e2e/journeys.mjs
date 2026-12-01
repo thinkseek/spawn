@@ -19,6 +19,7 @@ import { VIEWPORTS, findChrome, launchBrowser } from "./cdp.mjs";
 import { DEEP_CHILD_TITLE, READONLY_ERROR, SUPERVISOR, WORKER } from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import { aboveFold, alignedRow, inside, noHorizontalOverflow, noneOverlap, unobstructed } from "./geometry.mjs";
+import { clusterWords, normalizeHome, reasonWords, supervisorBadge } from "../src/homeModel.ts";
 
 const SHOTS = process.env.SPAWN_WEB_E2E_SCREENSHOTS?.trim() || null;
 if (SHOTS) mkdirSync(SHOTS, { recursive: true });
@@ -96,6 +97,54 @@ async function drawerHeader(page) {
   });
 }
 
+/** Home against `GET /api/home` as the page reads it: the tone, each
+ * reason, the nodes, the supervisor, always-on, the agents, the cards to act
+ * on and the badge say the answer's own figures, none recounted. Returns the
+ * answer. */
+async function assertHomeIsTheAnswer(page, where) {
+  await page.waitForElement('[data-testid="supervisor-card"]');
+  const home = normalizeHome(await page.evaluate(async () => (await fetch("/api/home")).json()));
+  const seen = await page.evaluate(() => {
+    const text = (selector) => document.querySelector(selector)?.innerText ?? null;
+    return {
+      tone: text('[data-testid="system-tone"]'),
+      reasons: [...document.querySelectorAll('[data-testid="system-reasons"] li')].map((li) => li.innerText.trim()),
+      nodes: text('[data-testid="tile-nodes"]'),
+      alwaysOn: text('[data-testid="tile-always-on"]'),
+      agents: text('[data-testid="tile-agents"]'),
+      supervisor: document.querySelector('[data-testid="supervisor-card"]')?.getAttribute("data-state") ?? null,
+      supervisorText: text('[data-testid="supervisor-card"]'),
+      badges: [...document.querySelectorAll('[data-testid="home-act-count"]')].map((el) => el.innerText.trim()),
+      actionKeys: [...document.querySelectorAll("[data-action-key]")].map((el) => el.getAttribute("data-action-key")),
+      body: document.body.innerText,
+    };
+  });
+  const tone = { healthy: "运行正常", attention: "需要关注", degraded: "系统降级" }[home.system_status.tone];
+  assert.ok(seen.tone?.includes(tone), `${where}: the tone reads ${seen.tone}, the answer says ${tone}`);
+  assert.deepEqual(
+    seen.reasons,
+    home.system_status.reasons.map((reason) => reasonWords(reason, "zh").text),
+    `${where}: the reasons are not the answer's`,
+  );
+  const nodes = clusterWords(home.cluster.topology, "zh");
+  assert.ok(seen.nodes?.includes(nodes.figure) && seen.nodes.includes(nodes.line), `${where}: the nodes tile reads ${seen.nodes}`);
+  if (home.cluster.topology.kind === "cluster") {
+    assert.ok(!seen.body.includes("单机控制面"), `${where}: "单机控制面" shows with workers enrolled`);
+  }
+  assert.equal(seen.supervisor, home.supervisor.state.kind, `${where}: the supervisor card's state`);
+  assert.ok(seen.supervisorText?.includes(supervisorBadge(home.supervisor.state, "zh").label), `${where}: the supervisor badge`);
+  assert.ok(seen.alwaysOn?.includes(`${home.always_on.running}/${home.always_on.expected}`), `${where}: always-on reads ${seen.alwaysOn}`);
+  assert.ok(seen.agents?.includes(String(home.agents.running)), `${where}: the agents tile reads ${seen.agents}`);
+  assert.deepEqual(
+    seen.actionKeys,
+    home.action_required.items.filter((item) => item.tone === "act").map((item) => item.key),
+    `${where}: the cards to act on are not the answer's, in its order`,
+  );
+  for (const badge of seen.badges) assert.equal(badge, String(home.action_required.act_count), `${where}: the badge`);
+  assert.ok(!/undefined|NaN|\[object Object\]/.test(seen.body), `${where}: a broken value shows`);
+  return home;
+}
+
 function assertHeaderRow(header, where) {
   assert.ok(header, `${where}: no drawer open`);
   const controls = [...header.actions.map((action) => action.box), ...(header.kbd ? [header.kbd] : []), header.close];
@@ -112,6 +161,9 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       // a reply typed on Home goes once, with its key, and is confirmed.
       await journey("J-UI-01-remote-operator", viewport, "remote-operator", "#/fleet", async (page) => {
         await page.waitForText("待你处理");
+        const home = await assertHomeIsTheAnswer(page, "Home");
+        assert.equal(home.cluster.topology.kind, "cluster", "n252 and n199 are enrolled");
+        assert.equal(home.supervisor.state.kind, "needs_human", "the supervisor waits on its owner");
         const reply = 'form[data-quick-reply="true"] input';
         await page.waitFor(
           (selector) => {
@@ -159,8 +211,20 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
 
       // remote-readonly: no box; the server's reason, in words, no dead end.
-      await journey("J-UI-01-remote-readonly", viewport, "remote-readonly", "#/fleet", async (page) => {
+      await journey(
+        "J-UI-01-remote-readonly",
+        viewport,
+        "remote-readonly",
+        "#/fleet",
+        async (page) => {
         await page.waitForText(`这里不能回复它：${READONLY_ERROR}`);
+        // n199 has been silent for an hour: the server says degraded, and why.
+        const home = await assertHomeIsTheAnswer(page, "Home (read-only, n199 lost)");
+        assert.equal(home.system_status.tone, "degraded");
+        assert.ok(
+          home.system_status.reasons.some((reason) => reason.kind === "node_offline" && reason.nodes.includes("n199")),
+          "n199's loss is a reason",
+        );
         assert.equal(await page.exists('form[data-quick-reply="true"]'), false, "a reply box shows to a viewer");
         const text = await bodyText(page);
         assert.ok(!text.includes("请打开 Agent 回复"), "a viewer is told to open the agent to reply");
@@ -168,11 +232,18 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         const writes = server.find(/^\/api\/(approvals|sessions)\//, "POST").filter((entry) => entry.body?.probe !== true);
         assert.deepEqual(writes, [], "a viewer's page wrote");
         await assertNoOverflow(page, "Home (read-only)");
-      });
+        },
+        {
+          prepare: (state) => {
+            state.n199Lost = true;
+          },
+        },
+      );
 
       // local-operator: a prompt's own answers, pressed once, confirmed.
       await journey("J-UI-01-local-operator", viewport, "local-operator", "#/fleet", async (page) => {
         await page.waitForText("Allow once");
+        await assertHomeIsTheAnswer(page, "Home (local)");
         await page.waitFor(
           () => [...document.querySelectorAll("button")].some((b) => b.innerText.trim() === "Allow once" && !b.disabled),
           { what: "Allow once enabled by the probe" },
@@ -397,7 +468,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
       });
     });
 
-    test("J-UI-06 Background polling: off the board, Home's reads slow down and the map is not polled every 4 s", async () => {
+    test("J-UI-06 Background polling: Home reads one answer; off it, Home's reads slow down and the map is not polled every 4 s", async () => {
       // No `ready` on the stream: each poll runs on its own interval.
       const prepare = (state) => {
         state.streamReady = false;
@@ -406,9 +477,18 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
         await page.waitForText("待你处理");
         await sleep(1_000);
         let from = Date.now();
-        await sleep(7_000);
-        const board = server.find(/^\/api\/fleet$/).filter((entry) => entry.at >= from).length;
-        assert.ok(board >= 2, `the board is not read every few seconds on Overview (${board} in 7 s)`);
+        await sleep(11_000);
+        const onHome = (pattern) => server.find(pattern).filter((entry) => entry.at >= from).length;
+        assert.ok(onHome(/^\/api\/home$/) >= 2, `Home's answer is not read every few seconds on Overview (${onHome(/^\/api\/home$/)} in 11 s)`);
+        // Home is one read: the raw reads it replaced are not polled for it.
+        for (const [pattern, what, most] of [
+          [/^\/api\/fleet$/, "the board", 1],
+          [/^\/api\/attention$/, "attention", 1],
+          [/^\/api\/approvals$/, "approvals", 0],
+          [/^\/api\/alerts$/, "alerts", 0],
+        ]) {
+          assert.ok(onHome(pattern) <= most, `Overview reads ${what} ${onHome(pattern)} times in 11 s`);
+        }
         for (const [hash, label] of [
           ["#/features", "能力地图"],
           ["#/hardware", "硬件监控"],
@@ -421,6 +501,7 @@ for (const viewport of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
           from = Date.now();
           await sleep(8_000);
           const count = (pattern) => server.find(pattern).filter((entry) => entry.at >= from).length;
+          assert.ok(count(/^\/api\/home$/) <= 1, `${hash}: Home's answer is read ${count(/^\/api\/home$/)} times in 8 s off-screen`);
           assert.ok(count(/^\/api\/fleet$/) <= 1, `${hash}: the board is read ${count(/^\/api\/fleet$/)} times in 8 s off-screen`);
           assert.ok(count(/^\/api\/attention$/) <= 1, `${hash}: attention is read ${count(/^\/api\/attention$/)} times in 8 s`);
           assert.ok(count(/^\/api\/approvals$/) <= 1, `${hash}: approvals are read ${count(/^\/api\/approvals$/)} times in 8 s`);

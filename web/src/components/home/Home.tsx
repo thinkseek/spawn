@@ -6,6 +6,7 @@ import {
   Bot,
   CheckCircle2,
   CircleAlert,
+  Crown,
   MessageSquareText,
   Server,
   ShieldAlert,
@@ -13,27 +14,33 @@ import {
 } from "lucide-react";
 
 import { relativeTime } from "../../format";
-import type {
-  AgentsNow,
-  MissionProgressRow,
-  MissionProgressSummary,
-  NoteRow,
-  NotesShown,
-  SystemStatusModel,
-} from "../../home";
 import { conflictText, taskLabelText } from "../../home";
+import type {
+  AgentsSummary,
+  AlwaysOnSummary,
+  ClusterNodesSummary,
+  HomeSystemStatus,
+  MissionsSummary,
+  SupervisorNote,
+  SupervisorSummary,
+} from "../../homeModel";
+import {
+  MISSION_BADGE,
+  bucketWords,
+  clusterWords,
+  doingText,
+  gib,
+  homeAgentName,
+  reasonTone,
+  reasonWords,
+  supervisorBadge,
+  supervisorLine,
+} from "../../homeModel";
 import { tr } from "../../i18n";
 import { HomeCard } from "../aui/HomeCard";
 import { Badge, Button } from "../aui/kit";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
-import { FOCUS_RING, FOCUS_RING_INSET, cx, sinceText, useLocale } from "../ui";
-
-const GIB = 1024 ** 3;
-
-function formatGiB(bytes: number): string {
-  const gib = bytes / GIB;
-  return `${gib.toFixed(gib < 10 ? 1 : 0)} GiB`;
-}
+import { FOCUS_RING, FOCUS_RING_INSET, cx, sinceText, useLocale, useNow } from "../ui";
 
 const TILE =
   "block rounded-control border border-surface-border/70 bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover";
@@ -48,20 +55,27 @@ function TileHead({ icon, label }: { icon: ReactNode; label: string }) {
   );
 }
 
+const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
+
 /**
- * The top of Home: overall health, then four tiles that each open the page
- * that answers them (nodes and resources: Hardware; always-on and agents:
- * Agents; tasks: Missions). Resources stay one quiet chip while healthy and
- * turn into a warning when memory or a disk runs low.
+ * The top of Home: the server's overall tone with every reason behind it
+ * beside it (never "Attention" without saying why), then four tiles that
+ * each open the page that answers them. Every figure is `GET /api/home`'s.
  */
 export function SystemStatusHero({
   status,
-  missionProgress,
+  cluster,
+  alwaysOn,
+  agents,
+  missions,
   onShowMissions,
   onShowAgents,
 }: {
-  status: SystemStatusModel;
-  missionProgress: MissionProgressSummary;
+  status: HomeSystemStatus;
+  cluster: ClusterNodesSummary;
+  alwaysOn: AlwaysOnSummary;
+  agents: AgentsSummary;
+  missions: MissionsSummary;
   onShowMissions: () => void;
   onShowAgents: () => void;
 }) {
@@ -71,7 +85,7 @@ export function SystemStatusHero({
       ? {
           pill: "bg-fail-tint text-destructive",
           icon: <ShieldAlert size={14} className="shrink-0 text-destructive" />,
-          label: tr(locale, "运行受阻", "Degraded"),
+          label: tr(locale, "系统降级", "Degraded"),
         }
       : status.tone === "attention"
         ? {
@@ -84,12 +98,10 @@ export function SystemStatusHero({
             icon: <CheckCircle2 size={14} className="shrink-0 text-success" />,
             label: tr(locale, "运行正常", "Healthy"),
           };
-
-  const diskLow = status.diskLowCount > 0;
-  const resourcesLow = status.memoryLow || diskLow;
-  const hasResources = status.memoryAvailBytes !== null || status.tightestDiskFreeBytes !== null;
-  const alwaysOnDown = status.alwaysOnTotal > 0 && status.alwaysOnUp < status.alwaysOnTotal;
-  const nodesDown = status.nodesTotal > 0 && status.nodesOnline < status.nodesTotal;
+  const nodes = clusterWords(cluster.topology, locale);
+  const memory = status.host_resources.memory;
+  const disk = status.host_resources.disk;
+  const alwaysOnDown = alwaysOn.missing.length > 0;
 
   return (
     <section
@@ -101,108 +113,100 @@ export function SystemStatusHero({
           <Activity size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2 className="text-body font-semibold text-foreground">{tr(locale, "系统状态", "System Status")}</h2>
           <span
+            data-testid="system-tone"
             className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-semibold", toneMeta.pill)}
           >
             {toneMeta.icon}
             {toneMeta.label}
           </span>
         </div>
-
-        {hasResources && (
-          <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5 text-micro">
-            {resourcesLow ? (
-              <>
-                {status.memoryLow && status.memoryAvailBytes !== null && (
-                  <a href="#/hardware" className={cx("tnum rounded-chip bg-wait-tint px-2 py-0.5 font-medium text-warning hover:underline", FOCUS_RING)}>
-                    {tr(locale, `内存不足 · 剩 ${formatGiB(status.memoryAvailBytes)}`, `Low memory · ${formatGiB(status.memoryAvailBytes)} free`)}
-                  </a>
-                )}
-                {diskLow && status.tightestDiskFreeBytes !== null && (
-                  <a href="#/hardware" className={cx("tnum rounded-chip bg-wait-tint px-2 py-0.5 font-medium text-warning hover:underline", FOCUS_RING)}>
-                    {tr(locale, `磁盘不足 · 剩 ${formatGiB(status.tightestDiskFreeBytes)}`, `Low disk · ${formatGiB(status.tightestDiskFreeBytes)} free`)}
-                  </a>
-                )}
-              </>
-            ) : (
-              <a
-                href="#/hardware"
-                title={tr(locale, "查看硬件与资源", "Open Hardware")}
-                className={cx("tnum rounded-chip bg-inset px-2 py-0.5 text-muted-foreground hover:text-foreground", FOCUS_RING)}
-              >
-                {[
-                  status.memoryAvailBytes !== null
-                    ? tr(locale, `内存 ${formatGiB(status.memoryAvailBytes)}`, `Mem ${formatGiB(status.memoryAvailBytes)}`)
-                    : null,
-                  status.tightestDiskFreeBytes !== null
-                    ? tr(locale, `磁盘 ${formatGiB(status.tightestDiskFreeBytes)}`, `Disk ${formatGiB(status.tightestDiskFreeBytes)}`)
-                    : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </a>
-            )}
-          </div>
+        {(memory || disk) && (
+          <a
+            href="#/hardware"
+            title={tr(locale, "查看硬件与资源", "Open Hardware")}
+            className={cx("tnum ml-auto rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground", FOCUS_RING)}
+          >
+            {[
+              memory ? tr(locale, `内存 ${gib(memory.available_bytes)}`, `Mem ${gib(memory.available_bytes)}`) : null,
+              disk ? tr(locale, `磁盘 ${gib(disk.available_bytes)}`, `Disk ${gib(disk.available_bytes)}`) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </a>
         )}
       </div>
 
+      {status.reasons.length > 0 && (
+        <ul aria-label={tr(locale, "原因", "Reasons")} data-testid="system-reasons" className="mt-3 flex flex-wrap gap-1.5">
+          {status.reasons.map((reason, index) => {
+            const words = reasonWords(reason, locale);
+            const pill = cx(
+              PILL,
+              reasonTone(reason) === "degraded" ? "bg-fail-tint text-destructive" : "bg-wait-tint text-warning",
+            );
+            return (
+              <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
+                {words.href ? (
+                  <a href={words.href} title={words.text} className={cx(pill, "hover:underline", FOCUS_RING)}>
+                    {words.text}
+                  </a>
+                ) : (
+                  <span title={words.text} className={pill}>
+                    {words.text}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
       <div className="mt-3.5 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-        <a href="#/hardware" className={cx(TILE, FOCUS_RING_INSET)}>
+        <a href="#/hardware" className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-nodes">
           <TileHead icon={<Server size={12} aria-hidden="true" />} label={tr(locale, "节点", "Nodes")} />
-          <div className={cx("tnum mt-1 text-title-sm font-semibold", nodesDown ? "text-warning" : "text-foreground")}>
-            {status.nodesTotal > 0 ? `${status.nodesOnline}/${status.nodesTotal}` : "1"}
+          <div className={cx("tnum mt-1 text-title-sm font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
+            {nodes.figure}
           </div>
-          <p className="mt-0.5 truncate text-micro text-muted-foreground">
-            {status.nodesTotal === 0
-              ? tr(locale, "单机控制面", "Single host")
-              : nodesDown
-                ? tr(locale, `${status.nodesTotal - status.nodesOnline} 台离线`, `${status.nodesTotal - status.nodesOnline} offline`)
-                : tr(locale, "全部在线", "All online")}
+          <p className="mt-0.5 truncate text-micro text-muted-foreground" title={nodes.line}>
+            {nodes.line}
           </p>
         </a>
 
-        <button type="button" onClick={onShowAgents} className={cx(TILE, FOCUS_RING_INSET)}>
+        <button type="button" onClick={onShowAgents} className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-always-on">
           <TileHead icon={<CheckCircle2 size={12} aria-hidden="true" />} label={tr(locale, "常驻进程", "Always-On")} />
           <div
             className={cx(
               "tnum mt-1 text-title-sm font-semibold",
-              status.alwaysOnTotal === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success",
+              alwaysOn.expected === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success",
             )}
           >
-            {status.alwaysOnUp}/{status.alwaysOnTotal}
+            {alwaysOn.running}/{alwaysOn.expected}
           </div>
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
             {alwaysOnDown
-              ? tr(
-                  locale,
-                  `${status.alwaysOnTotal - status.alwaysOnUp} 个未运行`,
-                  `${status.alwaysOnTotal - status.alwaysOnUp} not running`,
-                )
-              : status.restarts24h > 0
-                ? tr(locale, `24h 自动重启 ${status.restarts24h} 次`, `${status.restarts24h} restarts in 24h`)
+              ? tr(locale, `${alwaysOn.missing.length} 个未运行`, `${alwaysOn.missing.length} not running`)
+              : alwaysOn.restarts_24h > 0
+                ? tr(locale, `24h 自动重启 ${alwaysOn.restarts_24h} 次`, `${alwaysOn.restarts_24h} restarts in 24h`)
                 : tr(locale, "全部在线", "All up")}
           </p>
         </button>
 
-        <button type="button" onClick={onShowAgents} className={cx(TILE, FOCUS_RING_INSET)}>
+        <button type="button" onClick={onShowAgents} className={cx(TILE, FOCUS_RING_INSET)} data-testid="tile-agents">
           <TileHead icon={<Bot size={12} aria-hidden="true" />} label={tr(locale, "活跃 Agents", "Active Agents")} />
           <div className="tnum mt-1 flex items-baseline gap-1.5">
-            <span className="text-title-sm font-semibold text-foreground">{status.workingCount}</span>
+            <span className="text-title-sm font-semibold text-foreground">{agents.running}</span>
             <span className="text-caption text-muted-foreground">{tr(locale, "运行中", "working")}</span>
           </div>
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
-            {tr(
-              locale,
-              `在线 ${status.agentsLive} · 空闲 ${status.idleCount}`,
-              `${status.agentsLive} live · ${status.idleCount} idle`,
-            )}
-            {status.needsOwnerCount > 0 && (
+            {tr(locale, `共 ${agents.total} · 空闲 ${agents.idle}`, `${agents.total} total · ${agents.idle} idle`)}
+            {agents.waiting_human > 0 && (
               <span className="ml-1 font-medium text-warning">
-                · {tr(locale, `等你处理 ${status.needsOwnerCount}`, `${status.needsOwnerCount} need you`)}
+                · {tr(locale, `等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
               </span>
             )}
-            {status.unreachableCount > 0 && (
+            {agents.unreachable > 0 && (
               <span className="ml-1 font-medium text-warning">
-                · {tr(locale, `失联 ${status.unreachableCount}`, `${status.unreachableCount} unreachable`)}
+                · {tr(locale, `失联 ${agents.unreachable}`, `${agents.unreachable} unreachable`)}
               </span>
             )}
           </p>
@@ -211,16 +215,16 @@ export function SystemStatusHero({
         <button type="button" onClick={onShowMissions} className={cx(TILE, FOCUS_RING_INSET)}>
           <TileHead icon={<Target size={12} aria-hidden="true" />} label={tr(locale, "任务推进", "Tasks")} />
           <div className="tnum mt-1 flex items-baseline gap-1.5">
-            <span className="text-title-sm font-semibold text-foreground">{missionProgress.inFlightTasks}</span>
+            <span className="text-title-sm font-semibold text-foreground">{missions.tasks.in_flight}</span>
             <span className="text-caption text-muted-foreground">{tr(locale, "进行中", "in flight")}</span>
           </div>
           <p className="tnum mt-0.5 truncate text-micro text-muted-foreground">
-            <span className={missionProgress.landedToday > 0 ? "text-success" : undefined}>
-              {tr(locale, `今日落地 ${missionProgress.landedToday}`, `${missionProgress.landedToday} landed today`)}
+            <span className={missions.tasks.landed_today > 0 ? "text-success" : undefined}>
+              {tr(locale, `今日落地 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
             </span>
-            {status.haltedMissions > 0 && (
+            {missions.halted > 0 && (
               <span className="ml-1 font-medium text-destructive">
-                · {tr(locale, `${status.haltedMissions} 个任务阻断`, `${status.haltedMissions} halted`)}
+                · {tr(locale, `${missions.halted} 个任务阻断`, `${missions.halted} halted`)}
               </span>
             )}
           </p>
@@ -230,143 +234,223 @@ export function SystemStatusHero({
   );
 }
 
-const PROGRESS_BADGE: Record<
-  MissionProgressRow["status"],
-  { tone: "info" | "danger" | "neutral"; zh: string; en: string }
-> = {
-  active: { tone: "info", zh: "进行中", en: "Active" },
-  halted: { tone: "danger", zh: "已阻断", en: "Halted" },
-  paused: { tone: "neutral", zh: "已暂停", en: "Paused" },
-  idle: { tone: "neutral", zh: "待命", en: "Idle" },
-};
+function NoteLine({ note, full }: { note: SupervisorNote; full: boolean }) {
+  const { locale } = useLocale();
+  const states = note.tasks.map((task) => `T${task.id} ${task.state}`).join(", ");
+  const old = note.standing !== "current";
+  return (
+    <li className="flex min-w-0 items-baseline gap-3 py-2 first:pt-0 last:pb-0">
+      <div className="min-w-0 flex-1">
+        <p className={cx("text-caption", old ? "text-muted-foreground" : "text-foreground", !full && "truncate")} title={note.text}>
+          {note.text}
+        </p>
+        {(old || states) && (
+          <p className="mt-0.5 text-micro text-faint-foreground">
+            {note.standing === "settled" ? tr(locale, "已结束 · ", "Settled · ") : old ? tr(locale, "较早 · ", "Earlier · ") : ""}
+            {states}
+          </p>
+        )}
+      </div>
+      {note.at_ms !== null && (
+        <span className="tnum shrink-0 text-caption text-faint-foreground">{relativeTime(note.at_ms, locale)}</span>
+      )}
+    </li>
+  );
+}
 
 /**
- * Main centerpiece card on Home: shows every active/open mission with
- * completion bar, completed/total ratio, landed today, and active tasks.
- * Missions have no page of their own yet, so a row opens the Missions list.
+ * The supervisor, always on Home: its one state (active, idle, waiting for
+ * you, unreachable, not started), where it runs, what it does or why it
+ * does not, a way to its page and to message it, and its newest notes.
  */
-export function MissionCompletionCard({
-  model,
-  onShowMissions,
+export function SupervisorCard({
+  supervisor,
+  onOpenAgent,
+  onOpenMaster,
 }: {
-  model: MissionProgressSummary;
-  onShowMissions: () => void;
+  supervisor: SupervisorSummary;
+  onOpenAgent: (session: string) => void;
+  onOpenMaster: () => void;
 }) {
   const { locale } = useLocale();
-  const visibleRows = model.rows.filter(
-    (row) => row.status === "active" || row.status === "halted" || row.totalTasks > 0,
+  const now = useNow(60_000);
+  const [all, setAll] = useState(false);
+  const state = supervisor.state;
+  const badge = supervisorBadge(state, locale);
+  const session = state.kind === "not_started" ? null : state.session_id;
+  const notes = all ? supervisor.all_notes : supervisor.latest_notes;
+  const hidden = supervisor.all_notes_count - supervisor.latest_notes.length;
+  const since = state.kind === "active" || state.kind === "idle" || state.kind === "needs_human" ? state.since_ms : null;
+
+  return (
+    <HomeCard
+      icon={<Crown size={14} />}
+      title={tr(locale, "主控状态", "Supervisor")}
+      meta={
+        <div className="flex items-center gap-1.5">
+          {session && (
+            <Button variant="ghost" size="sm" onClick={() => onOpenAgent(session)} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
+              {tr(locale, "详情", "Open")}
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onOpenMaster} icon={<MessageSquareText size={12} aria-hidden="true" />}>
+            {tr(locale, "发消息", "Message")}
+          </Button>
+        </div>
+      }
+    >
+      <div data-testid="supervisor-card" data-state={state.kind} className="flex min-w-0 flex-wrap items-center gap-2">
+        <Badge tone={badge.tone} live={state.kind === "active"}>
+          {badge.label}
+        </Badge>
+        {state.kind !== "not_started" && (
+          <span className="tnum min-w-0 truncate text-micro text-faint-foreground" title={state.session_id}>
+            {state.host} · {state.session_id}
+            {state.last_seen_ms !== null && ` · ${tr(locale, "最近活动", "seen")} ${sinceText(state.last_seen_ms, locale)}`}
+          </span>
+        )}
+        {since !== null && <span className="tnum text-micro text-faint-foreground">{sinceText(since, locale)}</span>}
+      </div>
+      <p
+        className={cx(
+          "mt-2 break-words text-caption",
+          state.kind === "unreachable" || (state.kind === "not_started" && state.reason.kind !== "not_configured")
+            ? "text-destructive"
+            : state.kind === "needs_human"
+              ? "text-warning"
+              : "text-foreground",
+        )}
+      >
+        {supervisorLine(state, locale, now)}
+      </p>
+      {state.kind === "active" && state.task_label && state.summary && (
+        <p className="mt-0.5 truncate text-micro text-muted-foreground" title={state.task_label}>
+          {state.task_label}
+        </p>
+      )}
+      {notes.length > 0 && (
+        <div className="mt-3 border-t border-surface-border pt-2.5">
+          <div className="mb-1.5 flex items-center gap-2 text-micro text-faint-foreground">
+            <MessageSquareText size={12} aria-hidden="true" />
+            <span>{tr(locale, "主控留言", "From the supervisor")}</span>
+          </div>
+          <ul className="divide-y divide-surface-border">
+            {notes.map((note, index) => (
+              <NoteLine key={`${note.at_ms}-${index}`} note={note} full={all} />
+            ))}
+          </ul>
+        </div>
+      )}
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setAll((value) => !value)}
+          aria-expanded={all}
+          className={cx("mt-2 rounded-chip text-micro text-faint-foreground hover:text-foreground hover:underline", FOCUS_RING)}
+        >
+          {all
+            ? tr(locale, "仅看最新", "Latest only")
+            : tr(locale, `全部 ${supervisor.all_notes_count} 条留言`, `All ${supervisor.all_notes_count} notes`)}
+        </button>
+      )}
+    </HomeCard>
   );
-  const quietIdle = model.rows.filter(
-    (row) => row.status !== "active" && row.status !== "halted" && row.totalTasks === 0,
-  );
+}
+
+/**
+ * Every open mission with its completion bar, completed/total, landed
+ * today and tasks in flight; missions with no task fold into one line.
+ * Missions have no page of their own yet, so a row opens the Missions list.
+ */
+export function MissionCompletionCard({ model, onShowMissions }: { model: MissionsSummary; onShowMissions: () => void }) {
+  const { locale } = useLocale();
+  const visible = model.items.filter((row) => row.status.kind === "active" || row.status.kind === "halted" || row.total_tasks > 0);
+  const quiet = model.items.filter((row) => !visible.includes(row));
 
   return (
     <HomeCard
       icon={<Target size={14} />}
       title={tr(locale, "任务完成度", "Mission Completion")}
       meta={
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={onShowMissions}
-          iconRight={<ArrowRight size={12} aria-hidden="true" />}
-        >
+        <Button variant="ghost" size="sm" onClick={onShowMissions} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
           {tr(locale, "查看全部", "All")}
         </Button>
       }
     >
-      {visibleRows.length === 0 ? (
+      {visible.length === 0 ? (
         <div className="space-y-1">
           <p className="text-caption text-muted-foreground">
             {tr(locale, "当前没有进行中的任务。", "No active missions with tasks right now.")}
           </p>
-          {model.closedMissions > 0 && (
+          {model.completed > 0 && (
             <p className="text-micro text-faint-foreground">
-              {tr(locale, `另有 ${model.closedMissions} 个已关闭任务。`, `${model.closedMissions} closed missions.`)}
+              {tr(locale, `另有 ${model.completed} 个已关闭任务。`, `${model.completed} closed missions.`)}
             </p>
           )}
         </div>
       ) : (
         <ul className="divide-y divide-surface-border">
-          {visibleRows.map((row) => {
-            const pct = row.completionPct ?? 0;
-            const meta = PROGRESS_BADGE[row.status];
-            const shownTasks = row.inFlight.slice(0, 4);
-            const hiddenCount = Math.max(0, row.inFlight.length - shownTasks.length);
+          {visible.map((row) => {
+            const pct = row.completion_pct ?? 0;
+            const meta = MISSION_BADGE[row.status.kind];
+            const shown = row.in_flight.slice(0, 4);
+            const hiddenCount = row.in_flight.length - shown.length;
             return (
               <li key={row.id ?? row.name} className="py-3 first:pt-0 last:pb-0">
                 <button
                   type="button"
                   onClick={onShowMissions}
                   title={tr(locale, "在任务页查看", "Open in Missions")}
-                  className={cx(
-                    "-mx-2 block w-[calc(100%+1rem)] rounded-control px-2 py-1.5 text-left hover:bg-surface-hover",
-                    FOCUS_RING_INSET,
-                  )}
+                  className={cx("-mx-2 block w-[calc(100%+1rem)] rounded-control px-2 py-1.5 text-left hover:bg-surface-hover", FOCUS_RING_INSET)}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
-                    {row.id !== null && (
-                      <span className="tnum shrink-0 text-caption text-faint-foreground">#{row.id}</span>
-                    )}
-                    <span className="min-w-0 truncate text-label font-semibold text-foreground">
-                      {row.name}
-                    </span>
+                    {row.id !== null && <span className="tnum shrink-0 text-caption text-faint-foreground">#{row.id}</span>}
+                    <span className="min-w-0 truncate text-label font-semibold text-foreground">{row.name}</span>
                     <Badge tone={meta.tone}>{tr(locale, meta.zh, meta.en)}</Badge>
                     <div className="ml-auto flex shrink-0 items-baseline gap-2.5">
-                      {row.landedToday > 0 && (
-                        <span className="tnum text-micro text-success">
-                          {tr(locale, `今日 +${row.landedToday}`, `+${row.landedToday} today`)}
-                        </span>
+                      {row.landed_today > 0 && (
+                        <span className="tnum text-micro text-success">{tr(locale, `今日 +${row.landed_today}`, `+${row.landed_today} today`)}</span>
                       )}
                       <span className="tnum text-caption font-semibold text-foreground">
-                        {row.completionPct !== null ? `${row.completionPct}%` : "—"}
+                        {row.completion_pct !== null ? `${row.completion_pct}%` : "—"}
                         <span className="ml-1 font-normal text-muted-foreground">
-                          ({row.completedTasks}/{row.totalTasks})
+                          ({row.completed_tasks}/{row.total_tasks})
                         </span>
                       </span>
                     </div>
                   </div>
-
                   <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-inset">
                     <div
                       className={cx(
                         "h-full rounded-full transition-[width] duration-300",
-                        row.status === "halted"
-                          ? "bg-destructive"
-                          : pct === 100
-                            ? "bg-success"
-                            : "bg-info",
+                        row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info",
                       )}
                       style={{ width: `${pct}%` }}
                     />
                   </div>
-
-                  {row.haltedReason && (
-                    <p className="mt-1.5 truncate text-caption text-destructive">
-                      {row.haltedReason}
-                    </p>
+                  {row.status.kind === "halted" && (
+                    <p className="mt-1.5 truncate text-caption text-destructive">{row.status.reason}</p>
                   )}
-
-                  {shownTasks.length > 0 && (
+                  {shown.length > 0 && (
                     <ul className="mt-2 space-y-1">
-                      {shownTasks.map((task) => {
-                        const conflict = conflictText(task.conflicts, task.earlierConflicts, locale);
+                      {shown.map((task) => {
+                        const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
                         return (
-                        <li key={task.task_id ?? task.title} className="flex min-w-0 items-baseline gap-2 text-caption">
-                          <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">
-                            {task.task_id !== null ? `T${task.task_id}` : "T?"}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-foreground">
-                            {task.title ?? tr(locale, "未命名任务", "untitled")}
-                          </span>
-                          {conflict && (
-                            <span className="min-w-0 max-w-[45%] truncate font-medium text-warning" title={conflict}>{conflict}</span>
-                          )}
-                          <span className="tnum shrink-0 text-muted-foreground">
-                            {taskLabelText(task.state, locale)}
-                            {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
-                          </span>
-                        </li>
+                          <li key={task.task_id ?? task.title} className="flex min-w-0 items-baseline gap-2 text-caption">
+                            <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline">
+                              {task.task_id !== null ? `T${task.task_id}` : "T?"}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate text-foreground">{task.title ?? tr(locale, "未命名任务", "untitled")}</span>
+                            {conflict && (
+                              <span className="min-w-0 max-w-[45%] truncate font-medium text-warning" title={conflict}>
+                                {conflict}
+                              </span>
+                            )}
+                            <span className="tnum shrink-0 text-muted-foreground">
+                              {taskLabelText(task.state_label, locale)}
+                              {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
+                            </span>
+                          </li>
                         );
                       })}
                       {hiddenCount > 0 && (
@@ -382,37 +466,59 @@ export function MissionCompletionCard({
           })}
         </ul>
       )}
-      {(quietIdle.length > 0 || model.closedMissions > 0) && visibleRows.length > 0 && (
+      {(quiet.length > 0 || model.completed > 0) && visible.length > 0 && (
         <p className="border-t border-surface-border pt-2 text-caption text-faint-foreground">
-          {quietIdle.length > 0 &&
+          {quiet.length > 0 &&
             tr(
               locale,
-              `待命：${quietIdle.map((r) => (r.id !== null ? `#${r.id} ${r.name}` : r.name)).join("、")}`,
-              `Idle: ${quietIdle.map((r) => (r.id !== null ? `#${r.id} ${r.name}` : r.name)).join(", ")}`,
+              `待命：${quiet.map((row) => `${row.id !== null ? `#${row.id} ` : ""}${row.name}${row.status.kind === "paused" ? "（已暂停）" : ""}`).join("、")}`,
+              `Idle: ${quiet.map((row) => `${row.id !== null ? `#${row.id} ` : ""}${row.name}${row.status.kind === "paused" ? " (paused)" : ""}`).join(", ")}`,
             )}
-          {quietIdle.length > 0 && model.closedMissions > 0 && " · "}
-          {model.closedMissions > 0 &&
-            tr(locale, `${model.closedMissions} 个已结束`, `${model.closedMissions} closed`)}
+          {quiet.length > 0 && model.completed > 0 && " · "}
+          {model.completed > 0 && tr(locale, `${model.completed} 个已结束`, `${model.completed} closed`)}
         </p>
       )}
     </HomeCard>
   );
 }
 
-/** Who works now and on what; idle agents fold into one line. With no live
- * agent at all the hero's 0 says it, so the card is not drawn. */
-export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpenAgent: (session: string) => void }) {
+/** Who works now and on what, by the server's buckets: running and
+ * waiting rows, then idle and unreachable folded into a line each. */
+export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsSummary; onOpenAgent: (session: string) => void }) {
   const { locale } = useLocale();
-  if (model.working.length === 0 && model.idle.length === 0 && model.unreachable.length === 0) return null;
+  if (model.total === 0) return null;
+  const rows = model.items.filter((agent) => agent.bucket === "running" || agent.bucket === "waiting_human");
+  const folded = (bucket: "idle" | "unreachable") => model.items.filter((agent) => agent.bucket === bucket);
+  const idle = folded("idle");
+  const unreachable = folded("unreachable");
+  const foldedLine = (agents: typeof idle, label: string, tone: string, title?: string) =>
+    agents.length > 0 && (
+      <p className={cx("text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")} title={title}>
+        {label}
+        {agents.map((agent, index) => (
+          <span key={agent.session_id}>
+            {index > 0 && tr(locale, "、", ", ")}
+            <button
+              type="button"
+              onClick={() => onOpenAgent(agent.session_id)}
+              className={cx("rounded-chip hover:text-foreground hover:underline", FOCUS_RING)}
+            >
+              {homeAgentName(agent, locale)}
+            </button>
+            {agent.since_ms !== null && ` ${sinceText(agent.since_ms, locale)}`}
+          </span>
+        ))}
+      </p>
+    );
   return (
     <HomeCard
       icon={<Bot size={14} />}
       title={tr(locale, "运行中的 Agents", "Working now")}
-      meta={<Badge tone="neutral" count={model.working.length} />}
+      meta={<Badge tone="neutral" count={model.running} />}
     >
-      {model.working.length > 0 && (
+      {rows.length > 0 && (
         <ul className="divide-y divide-surface-border">
-          {model.working.map((agent) => (
+          {rows.map((agent) => (
             <li key={agent.session_id}>
               <button
                 type="button"
@@ -423,130 +529,32 @@ export function AgentsNowCard({ model, onOpenAgent }: { model: AgentsNow; onOpen
                 )}
               >
                 <span className="inline-flex min-w-0 items-center gap-2">
-                  <PixelGridLoader tone="success" size="xs" />
-                  <span className="truncate text-label font-medium text-foreground">{agent.name}</span>
+                  <PixelGridLoader tone={agent.bucket === "running" ? "success" : "warning"} size="xs" />
+                  <span className="truncate text-label font-medium text-foreground">{homeAgentName(agent, locale)}</span>
                 </span>
-                <span className="truncate text-caption text-muted-foreground" title={agent.task ?? undefined}>
-                  {agent.task ?? tr(locale, "未绑定任务", "No task")}
+                <span className="truncate text-caption text-muted-foreground" title={agent.task?.title ?? agent.label ?? undefined}>
+                  {agent.task?.title ?? agent.label ?? tr(locale, "未绑定任务", "No task")}
                 </span>
                 <span className="tnum flex min-w-0 items-center gap-1.5 text-caption text-foreground sm:justify-end">
-                  <ToolChip label={agent.doing} tone="active" />
-                  {agent.since_ms !== null && (
-                    <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
-                  )}
+                  <ToolChip label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)} tone="active" />
+                  {agent.since_ms !== null && <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>}
                 </span>
               </button>
             </li>
           ))}
         </ul>
       )}
-      {model.idle.length > 0 && (
-        <p
-          className={cx(
-            "text-caption text-faint-foreground",
-            model.working.length > 0 && "border-t border-surface-border pt-2",
-          )}
-        >
-          {tr(locale, "空闲：", "Idle: ")}
-          {model.idle.map((agent, index) => (
-            <span key={agent.session_id}>
-              {index > 0 && tr(locale, "、", ", ")}
-              <button
-                type="button"
-                onClick={() => onOpenAgent(agent.session_id)}
-                className={cx("rounded-chip text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}
-              >
-                {agent.name}
-              </button>
-              {agent.since_ms !== null && ` ${sinceText(agent.since_ms, locale)}`}
-            </span>
-          ))}
-        </p>
+      {foldedLine(idle, tr(locale, "空闲：", "Idle: "), "text-faint-foreground")}
+      {foldedLine(
+        unreachable,
+        tr(locale, "失联：", "Unreachable: "),
+        "text-warning",
+        tr(
+          locale,
+          "没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。",
+          "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run.",
+        ),
       )}
-      {model.unreachable.length > 0 && (
-        <p
-          className={cx(
-            "text-caption text-warning",
-            (model.working.length > 0 || model.idle.length > 0) && "border-t border-surface-border pt-2",
-          )}
-          title={tr(
-            locale,
-            "没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。",
-            "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run.",
-          )}
-        >
-          {tr(locale, "失联：", "Unreachable: ")}
-          {model.unreachable.map((agent, index) => (
-            <span key={agent.session_id}>
-              {index > 0 && tr(locale, "、", ", ")}
-              <button
-                type="button"
-                onClick={() => onOpenAgent(agent.session_id)}
-                className={cx("rounded-chip hover:underline", FOCUS_RING)}
-              >
-                {agent.name}
-              </button>
-              {agent.since_ms !== null && ` ${sinceText(agent.since_ms, locale)}`}
-            </span>
-          ))}
-        </p>
-      )}
-    </HomeCard>
-  );
-}
-
-/** The supervisor's newest lines for the owner, shown only while there are
- * fresh ones (last 6 h, not settled); the full list on demand. */
-export function SupervisorNotes({ model, all }: { model: NotesShown; all: NoteRow[] }) {
-  const { locale } = useLocale();
-  const [open, setOpen] = useState(false);
-  if (model.shown.length === 0) return null;
-  const shown = open ? all : model.shown;
-  const others = model.more + model.earlier + model.settled;
-  return (
-    <HomeCard
-      icon={<MessageSquareText size={14} />}
-      title={tr(locale, "主控留言", "From Master")}
-      meta={
-        others > 0 && (
-          <Button variant="ghost" size="sm" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
-            {open ? tr(locale, "仅看最新", "Latest only") : tr(locale, `全部 ${all.length} 条`, `All ${all.length}`)}
-          </Button>
-        )
-      }
-    >
-      <ul className="divide-y divide-surface-border">
-        {shown.map((note, index) => {
-          const row = open ? (note as NoteRow) : null;
-          const states = row ? row.tasks : (note as NotesShown["shown"][number]).taskStates;
-          const old = row !== null && (row.settled || !row.current);
-          return (
-            <li key={`${note.at_ms}-${index}`} className="flex min-w-0 items-baseline gap-3 py-2 first:pt-0 last:pb-0">
-              <div className="min-w-0 flex-1">
-                <p
-                  className={cx("text-caption", old ? "text-muted-foreground" : "text-foreground", !open && "truncate")}
-                  title={note.text}
-                >
-                  {note.text}
-                </p>
-                {(old || states) && (
-                  <p className="mt-0.5 text-micro text-faint-foreground">
-                    {row?.settled
-                      ? tr(locale, "已结束 · ", "Settled · ")
-                      : old
-                        ? tr(locale, "较早 · ", "Earlier · ")
-                        : ""}
-                    {states}
-                  </p>
-                )}
-              </div>
-              {note.at_ms !== null && (
-                <span className="tnum shrink-0 text-caption text-faint-foreground">{relativeTime(note.at_ms, locale)}</span>
-              )}
-            </li>
-          );
-        })}
-      </ul>
     </HomeCard>
   );
 }

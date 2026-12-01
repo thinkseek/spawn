@@ -1,0 +1,553 @@
+//! `GET /api/home`: Home's one read model, worked out here so the page
+//! only draws it ("thin page, every figure on the server").
+//!
+//! Before it, the page joined six answers (`/api/fleet`, `/api/attention`,
+//! `/api/alerts`, `/api/missions`, `/api/approvals`, `/api/nodes`) in
+//! TypeScript to count nodes, always-on agents, agents by status, mission
+//! progress and what needs the owner. Each count is now said once, here,
+//! from the same reads those routes make:
+//!
+//! - `system_status`: a `tone` and the `reasons` behind it. Every reason
+//!   carries its own tone ([`HealthReason::tone`]); the status's tone is the
+//!   worst of them, `healthy` with none, so "Attention" is never shown
+//!   without saying why.
+//! - `cluster`: the control plane (this host, [`CONTROL_PLANE`] as
+//!   `/api/hardware` names it) and every enrolled node of `/api/nodes`
+//!   (legacy P1 joins and `spawn-node` v1 alike) as a worker. Its
+//!   `topology` is `single_host` only when no worker is enrolled.
+//! - `supervisor`: always present, one closed state (`active`, `idle`,
+//!   `needs_human`, `unreachable`, `not_started`), with its notes for the
+//!   owner.
+//! - `always_on`: the supervisor and the residents expected to run;
+//!   `running + missing.len() == expected`.
+//! - `agents`: every agent that has not ended, in exactly one bucket by its
+//!   status (serve/agent_status.rs): `running + idle + waiting_human +
+//!   unreachable == total`.
+//! - `missions`: each open mission's progress, and the counts by status.
+//! - `action_required`: one queue, each thing once: approvals on live
+//!   panes, escalations, halted missions, held sources and the alerts worth
+//!   acting on, each with the one way it is acted on (`capability`).
+//!   `act_count` is the sidebar's badge.
+//! - `freshness`: when it was worked out, the ages at which a copy of it is
+//!   stale or frozen, and the reads that failed (`incomplete`): a failed
+//!   read leaves its part empty and says so, it never fails the answer.
+//!
+//! The answer is kept for [`CACHE_TTL`] and shared by every reader, so many
+//! tabs cost one computation.
+
+mod actions;
+mod fleet;
+mod missions;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+
+use actions::ActionRequiredSummary;
+use fleet::{AgentsSummary, AlwaysOnSummary, ClusterNodesSummary, SupervisorSummary};
+use missions::MissionsSummary;
+
+/// What the control plane is called among the nodes (`/api/hardware`'s
+/// card of this host).
+pub(super) const CONTROL_PLANE: &str = super::hardware::LOCAL_CONTROL_PLANE_NAME;
+
+/// A copy of the answer older than this is stale (the page says so).
+pub(super) const STALE_AFTER_MS: i64 = 3 * 60_000;
+
+/// A copy of the answer older than this is frozen: nothing it says can be
+/// acted on before it is read again.
+pub(super) const FROZEN_AFTER_MS: i64 = 10 * 60_000;
+
+/// How long one computed answer serves every reader.
+const CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Most characters of a failed read's error kept in `incomplete`.
+const ERROR_CHARS: usize = 200;
+
+/// Every read Home's answer is made of, its one source.
+pub(super) struct Inputs {
+    /// The database's clock at the read.
+    pub(super) now_ms: i64,
+    /// Whether this host runs a supervisor (`SPAWN_SUPERVISOR`).
+    pub(super) supervised: bool,
+    /// The fleet board, labelled, each row with its `status`.
+    pub(super) agents: Value,
+    /// The day's automatic restarts of always-on agents
+    /// (`ladder_24h.liveness`).
+    pub(super) restarts_24h: i64,
+    /// `health.disk`: each watched place.
+    pub(super) disk: Value,
+    /// `health.memory`.
+    pub(super) memory: Value,
+    /// `/api/nodes`' `nodes`.
+    pub(super) nodes: Result<Value, String>,
+    /// `/api/attention`.
+    pub(super) attention: Result<Value, String>,
+    /// `/api/missions?summary=1`.
+    pub(super) missions: Result<Value, String>,
+    /// `/api/alerts?active=1`.
+    pub(super) alerts: Result<Value, String>,
+    /// `/api/approvals`' `items`.
+    pub(super) approvals: Result<Value, String>,
+}
+
+/// The answer ([module docs](self)).
+#[derive(Debug, Serialize)]
+pub(super) struct Home {
+    pub(super) generated_at_ms: i64,
+    pub(super) freshness: HomeFreshness,
+    pub(super) system_status: HomeSystemStatus,
+    pub(super) cluster: ClusterNodesSummary,
+    pub(super) supervisor: SupervisorSummary,
+    pub(super) always_on: AlwaysOnSummary,
+    pub(super) agents: AgentsSummary,
+    pub(super) missions: MissionsSummary,
+    pub(super) action_required: ActionRequiredSummary,
+}
+
+/// One of the reads that may fail without failing the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum HomeSource {
+    Nodes,
+    Attention,
+    Missions,
+    Alerts,
+    Approvals,
+}
+
+/// A read that failed: its part of the answer is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Incomplete {
+    pub(super) source: HomeSource,
+    pub(super) error: String,
+}
+
+/// How fresh the answer is.
+#[derive(Debug, Serialize)]
+pub(super) struct HomeFreshness {
+    pub(super) generated_at_ms: i64,
+    /// A copy older than this is stale.
+    pub(super) stale_after_ms: i64,
+    /// A copy older than this is frozen.
+    pub(super) frozen_after_ms: i64,
+    /// The reads that failed.
+    pub(super) incomplete: Vec<Incomplete>,
+}
+
+/// The overall state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SystemHealthTone {
+    Healthy,
+    Attention,
+    Degraded,
+}
+
+/// A mission a reason names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct MissionRef {
+    pub(super) id: i64,
+    pub(super) name: String,
+}
+
+/// An alert a reason names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct AlertRef {
+    pub(super) key: String,
+    pub(super) kind: String,
+    pub(super) subject: String,
+}
+
+/// Why the supervisor is down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SupervisorDownCause {
+    /// Recorded running, but no Bridge vouches for its engine.
+    Unreachable,
+    /// It is expected and has no session.
+    NoSession,
+    /// Its session ended.
+    Ended,
+}
+
+/// One reason the system is not healthy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum HealthReason {
+    /// Open infrastructure alerts (a deploy failed, the integrator or the
+    /// model judge is down).
+    OutageAlert { alerts: Vec<AlertRef> },
+    /// Enrolled worker nodes that do not answer.
+    NodeOffline { nodes: Vec<String> },
+    /// Missions halted, waiting for a person.
+    MissionHalted { missions: Vec<MissionRef> },
+    /// The supervisor is expected and does not run.
+    SupervisorDown { cause: SupervisorDownCause },
+    /// A place's free space is under the floor: no execution starts.
+    DiskFull {
+        label: String,
+        free_bytes: u64,
+        floor_bytes: u64,
+    },
+    /// Residents expected to run that do not.
+    ResidentMissing { residents: Vec<String> },
+    /// Enrolled worker nodes drained, degraded or not yet keyed.
+    NodeDegraded { nodes: Vec<String> },
+    /// Workers recorded running that no Bridge vouches for.
+    AgentsUnreachable { count: usize },
+    /// Things that wait for the owner to act (`action_required.act_count`).
+    HumanActionNeeded { count: usize },
+    /// The control plane's available memory is under its warning.
+    LowMemory {
+        available_bytes: u64,
+        warn_bytes: u64,
+    },
+    /// A place's free space is under its warning.
+    LowDisk {
+        label: String,
+        free_bytes: u64,
+        warn_bytes: u64,
+    },
+    /// Reads that failed: their parts of Home are not known now.
+    FreshnessStale { sources: Vec<HomeSource> },
+}
+
+impl HealthReason {
+    /// How bad the reason is on its own.
+    pub(super) fn tone(&self) -> SystemHealthTone {
+        match self {
+            Self::OutageAlert { .. }
+            | Self::NodeOffline { .. }
+            | Self::MissionHalted { .. }
+            | Self::SupervisorDown { .. }
+            | Self::DiskFull { .. } => SystemHealthTone::Degraded,
+            Self::ResidentMissing { .. }
+            | Self::NodeDegraded { .. }
+            | Self::AgentsUnreachable { .. }
+            | Self::HumanActionNeeded { .. }
+            | Self::LowMemory { .. }
+            | Self::LowDisk { .. }
+            | Self::FreshnessStale { .. } => SystemHealthTone::Attention,
+        }
+    }
+}
+
+/// A resource of the control plane: what is available, of how much.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct Capacity {
+    pub(super) available_bytes: u64,
+    pub(super) total_bytes: u64,
+    /// Under its warning.
+    pub(super) low: bool,
+}
+
+/// The control plane's memory and its tightest disk place; each null when
+/// it cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct HostResources {
+    pub(super) memory: Option<Capacity>,
+    pub(super) disk: Option<DiskCapacity>,
+}
+
+/// The watched disk place with the least free space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct DiskCapacity {
+    pub(super) label: String,
+    pub(super) available_bytes: u64,
+    pub(super) total_bytes: u64,
+    pub(super) low: bool,
+}
+
+/// `system_status`.
+#[derive(Debug, Serialize)]
+pub(super) struct HomeSystemStatus {
+    pub(super) tone: SystemHealthTone,
+    pub(super) reasons: Vec<HealthReason>,
+    pub(super) host_resources: HostResources,
+}
+
+/// `GET /api/home` ([module docs](self)).
+pub(super) fn home() -> Result<Value, String> {
+    if cfg!(test) {
+        return compute();
+    }
+    if let Some(answer) = CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(Instant::now())
+    {
+        return Ok(answer);
+    }
+    // Worked out without the lock held: a reader that waits on the lock
+    // must not hold a pooled connection the computation needs.
+    let answer = compute()?;
+    CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .put(Instant::now(), answer.clone());
+    Ok(answer)
+}
+
+fn compute() -> Result<Value, String> {
+    let inputs = read()?;
+    serde_json::to_value(build(&inputs)).map_err(super::err)
+}
+
+/// One computed answer and when.
+pub(super) struct TtlCache {
+    ttl: Duration,
+    kept: Option<(Instant, Value)>,
+}
+
+impl TtlCache {
+    pub(super) const fn new(ttl: Duration) -> Self {
+        Self { ttl, kept: None }
+    }
+
+    /// The kept answer while it is younger than the TTL at `now`.
+    pub(super) fn get(&self, now: Instant) -> Option<Value> {
+        self.kept
+            .as_ref()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < self.ttl)
+            .map(|(_, answer)| answer.clone())
+    }
+
+    pub(super) fn put(&mut self, now: Instant, answer: Value) {
+        self.kept = Some((now, answer));
+    }
+}
+
+static CACHE: Mutex<TtlCache> = Mutex::new(TtlCache::new(CACHE_TTL));
+
+/// Every read, in turn: each opens the reader's one connection again (the
+/// pooled slot is parked between them), so no two are held at once.
+fn read() -> Result<Inputs, String> {
+    let (agents, restarts_24h, disk, now_ms) = {
+        let store = super::open_store()?;
+        let mut agents = store.fleet_board().map_err(super::err)?;
+        super::labels::label_fleet(&mut agents, &super::label_context(&store)?);
+        super::agent_status::with_status(&mut agents);
+        let health = store.fleet_health().map_err(super::err)?;
+        let disk = crate::disk::report(&store.host_disk().map_err(super::err)?);
+        let now = health["generated_at_ms"]
+            .as_i64()
+            .unwrap_or_else(super::now_ms);
+        let restarts = health["ladder_24h"]["liveness"].as_i64().unwrap_or(0);
+        (agents, restarts, disk, now)
+    };
+    Ok(Inputs {
+        now_ms,
+        supervised: crate::config::supervised(),
+        agents,
+        restarts_24h,
+        disk,
+        memory: crate::memory::report(),
+        nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
+        attention: super::attention::attention(),
+        missions: super::missions("summary=1"),
+        alerts: super::alerts("active=1"),
+        approvals: super::approvals::approvals().map(|mut answer| answer["items"].take()),
+    })
+}
+
+/// The answer from what was read.
+pub(super) fn build(inputs: &Inputs) -> Home {
+    let mut incomplete = Vec::new();
+    let mut take = |source: HomeSource, result: &Result<Value, String>| -> Option<Value> {
+        match result {
+            Ok(value) => Some(value.clone()),
+            Err(error) => {
+                incomplete.push(Incomplete {
+                    source,
+                    error: error.chars().take(ERROR_CHARS).collect(),
+                });
+                None
+            }
+        }
+    };
+    let nodes = take(HomeSource::Nodes, &inputs.nodes);
+    let attention = take(HomeSource::Attention, &inputs.attention);
+    let board = take(HomeSource::Missions, &inputs.missions);
+    let alerts = take(HomeSource::Alerts, &inputs.alerts);
+    let approvals = take(HomeSource::Approvals, &inputs.approvals);
+    let now = inputs.now_ms;
+    let context = fleet::Context::new(board.as_ref());
+    let rows = inputs.agents.as_array().map_or(&[][..], Vec::as_slice);
+    let cluster = fleet::cluster(nodes.as_ref(), now);
+    let supervisor = fleet::supervisor(rows, attention.as_ref(), inputs.supervised, now);
+    let always_on = fleet::always_on(rows, &context, inputs.supervised, inputs.restarts_24h);
+    let agents = fleet::agents(rows, &context);
+    let missions = missions::missions(board.as_ref(), now);
+    let action_required = actions::action_required(&actions::Sources {
+        rows,
+        attention: attention.as_ref(),
+        board: board.as_ref(),
+        alerts: alerts.as_ref(),
+        approvals: approvals.as_ref(),
+        now,
+    });
+    let host_resources = host_resources(&inputs.memory, &inputs.disk);
+    let mut reasons = Vec::new();
+    reasons.extend(outage_reason(alerts.as_ref(), rows));
+    reasons.extend(fleet::node_reasons(&cluster));
+    if let Some(halted) = missions.halted_refs() {
+        reasons.push(HealthReason::MissionHalted { missions: halted });
+    }
+    reasons.extend(fleet::supervisor_reason(
+        &supervisor.state,
+        inputs.supervised,
+    ));
+    reasons.extend(disk_reasons(&inputs.disk));
+    reasons.extend(always_on.resident_reason());
+    reasons.extend(agents.unreachable_reason());
+    if action_required.act_count > 0 {
+        reasons.push(HealthReason::HumanActionNeeded {
+            count: action_required.act_count,
+        });
+    }
+    if let Some(memory) = memory_reason(&inputs.memory) {
+        reasons.push(memory);
+    }
+    if !incomplete.is_empty() {
+        reasons.push(HealthReason::FreshnessStale {
+            sources: incomplete.iter().map(|failed| failed.source).collect(),
+        });
+    }
+    // Worst first; the order above within one tone.
+    reasons.sort_by_key(|reason| std::cmp::Reverse(reason.tone()));
+    let tone = reasons
+        .iter()
+        .map(HealthReason::tone)
+        .max()
+        .unwrap_or(SystemHealthTone::Healthy);
+    Home {
+        generated_at_ms: now,
+        freshness: HomeFreshness {
+            generated_at_ms: now,
+            stale_after_ms: STALE_AFTER_MS,
+            frozen_after_ms: FROZEN_AFTER_MS,
+            incomplete,
+        },
+        system_status: HomeSystemStatus {
+            tone,
+            reasons,
+            host_resources,
+        },
+        cluster,
+        supervisor,
+        always_on,
+        agents,
+        missions,
+        action_required,
+    }
+}
+
+/// Alert kinds that say a part of the infrastructure is out. A lost node is
+/// the node list's to say ([`HealthReason::NodeOffline`]), once.
+const OUTAGE_ALERT_KINDS: [&str; 3] = ["deploy_failed", "integrator_down", "judge_down"];
+
+fn outage_reason(alerts: Option<&Value>, rows: &[Value]) -> Option<HealthReason> {
+    let alerts: Vec<AlertRef> = actions::live_alerts(alerts, rows)
+        .filter(|alert| OUTAGE_ALERT_KINDS.contains(&text(alert, "kind").unwrap_or_default()))
+        .map(|alert| AlertRef {
+            key: text(alert, "key").unwrap_or_default().to_string(),
+            kind: text(alert, "kind").unwrap_or_default().to_string(),
+            subject: text(alert, "subject").unwrap_or_default().to_string(),
+        })
+        .collect();
+    (!alerts.is_empty()).then_some(HealthReason::OutageAlert { alerts })
+}
+
+fn host_resources(memory: &Value, disk: &Value) -> HostResources {
+    let memory = match (
+        bytes(memory, "available_bytes"),
+        bytes(memory, "total_bytes"),
+    ) {
+        (Some(available), Some(total)) => Some(Capacity {
+            available_bytes: available,
+            total_bytes: total,
+            low: bytes(memory, "warn_bytes").is_some_and(|warn| available < warn),
+        }),
+        _ => None,
+    };
+    let disk = places(disk)
+        .filter_map(|place| {
+            let free = bytes(place, "free_bytes")?;
+            Some(DiskCapacity {
+                label: text(place, "label").unwrap_or_default().to_string(),
+                available_bytes: free,
+                total_bytes: bytes(place, "total_bytes").unwrap_or(0),
+                low: bytes(place, "warn_bytes").is_some_and(|warn| free < warn),
+            })
+        })
+        .min_by_key(|place| place.available_bytes);
+    HostResources { memory, disk }
+}
+
+fn places(disk: &Value) -> impl Iterator<Item = &Value> {
+    disk.as_array().into_iter().flatten()
+}
+
+fn disk_reasons(disk: &Value) -> Vec<HealthReason> {
+    places(disk)
+        .filter_map(|place| {
+            let free = bytes(place, "free_bytes")?;
+            let label = text(place, "label").unwrap_or_default().to_string();
+            let floor = bytes(place, "floor_bytes").unwrap_or(0);
+            let warn = bytes(place, "warn_bytes").unwrap_or(0);
+            if free < floor {
+                Some(HealthReason::DiskFull {
+                    label,
+                    free_bytes: free,
+                    floor_bytes: floor,
+                })
+            } else if free < warn {
+                Some(HealthReason::LowDisk {
+                    label,
+                    free_bytes: free,
+                    warn_bytes: warn,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn memory_reason(memory: &Value) -> Option<HealthReason> {
+    let available = bytes(memory, "available_bytes")?;
+    let warn = bytes(memory, "warn_bytes")?;
+    (available < warn).then_some(HealthReason::LowMemory {
+        available_bytes: available,
+        warn_bytes: warn,
+    })
+}
+
+/// `value[key]` as text.
+pub(super) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// `value[key]` as a whole number.
+pub(super) fn int(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(Value::as_i64)
+}
+
+/// `value[key]` as a count of bytes.
+pub(super) fn bytes(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+/// `value[key]`'s items.
+pub(super) fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
