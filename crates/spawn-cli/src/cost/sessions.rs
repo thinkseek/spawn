@@ -48,8 +48,11 @@ pub(super) const MOST_BYTES: u64 = 1024 * 1024 * 1024;
 /// A pass starts no new file after this long.
 pub(super) const MOST_TIME: Duration = Duration::from_mins(5);
 
-/// The most messages one call to the store carries.
-const BATCH: usize = 500;
+/// The most messages one call to the store carries: each call holds the
+/// cost record's lock while it runs, and the loop's cost step waits for it,
+/// so a call is kept short over a remote database. A call with no message
+/// (a file's mark alone) takes no lock.
+const BATCH: usize = 200;
 
 /// The longest the counter waits between tries to reach the database.
 const MOST_WAIT: Duration = Duration::from_mins(5);

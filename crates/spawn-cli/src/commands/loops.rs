@@ -22,16 +22,25 @@
 //! - the liveness rule ([`supervise::keep_residents`],
 //!   [`supervise::keep_alive`]), which waits for the end of a failed
 //!   revival's backoff;
+//! - the resolver ([`crate::resolve::Resolver::step`]), each pass, inert
+//!   unless `SPAWN_AUTO_APPROVE=all`.
+//!
+//! The housekeeping runs beside the passes, on a thread of its own with its
+//! own connection ([`Housekeeping`]), so a slow statement or a wait for a
+//! lock there (a remote database, the cost record's lock) never holds up the
+//! Bridge's claims, deliveries and screens. It keeps the same rule on its
+//! own watermark read, once a pass interval:
+//!
 //! - the cost step ([`cost::record`]), which folds the Bridge's
 //!   `model.usage` records into each message's priced cost, and waits for
 //!   nothing but them (what only the transcript archive holds is
 //!   counted once at start, beside the passes: [`cost::archive::start`];
 //!   the other Claude Code sessions' transcripts, apart from the engines'
 //!   record, at start and hourly: [`cost::sessions::start`]);
-//! - the resolver ([`crate::resolve::Resolver::step`]), each pass, inert
-//!   unless `SPAWN_AUTO_APPROVE=all`;
 //! - the alerts ([`alerts::Monitor::check`]), which waits for its next host
-//!   reading (`SPAWN_ALERT_CHECK_SECS`, 30 s) or a bound's due time.
+//!   reading (`SPAWN_ALERT_CHECK_SECS`, 30 s) or a bound's due time;
+//! - the storage, Core lines and storage-bytes samples and agent grading's
+//!   upkeep, each on its own clock.
 //!
 //! What does not follow this rule is what no append announces: the Bridge's
 //! reading of each engine's screen and transcript runs every pass (objective
@@ -350,8 +359,6 @@ struct Schedule {
     dispatch: Step,
     residents: Step,
     alive: Step,
-    cost: Step,
-    alerts: Step,
 }
 
 impl Schedule {
@@ -363,13 +370,11 @@ impl Schedule {
             dispatch: Step::new(),
             residents: Step::new(),
             alive: Step::new(),
-            cost: Step::new(),
-            alerts: Step::new(),
         }
     }
 
     /// Every step, for the rules that hold for all of them.
-    fn steps(&self) -> [&Step; 8] {
+    fn steps(&self) -> [&Step; 6] {
         [
             &self.bridge,
             &self.observer,
@@ -377,8 +382,6 @@ impl Schedule {
             &self.dispatch,
             &self.residents,
             &self.alive,
-            &self.cost,
-            &self.alerts,
         ]
     }
 
@@ -542,7 +545,21 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
     // engines' record: at start, then hourly, read only, appended bytes only.
     cost::sessions::start(crate::config::home_dir(), root.as_deref(), &prices);
     let monitor = disk::Monitor::new(root.as_deref());
-    let sampler = crate::storage::Sampler::new(root.as_deref());
+    // The housekeeping, beside the passes: nothing it waits for holds up
+    // the Bridge.
+    Housekeeping {
+        storage: crate::storage::Sampler::new(root.as_deref()),
+        storage_bytes: crate::storage_bytes::Sampler::default(),
+        core_lines,
+        grading,
+        alerting,
+        prices,
+        workspace_root: root.clone(),
+        cost: Step::new(),
+        alerts: Step::new(),
+        interval: loop_interval(),
+    }
+    .start(Arc::clone(&stopping))?;
     let mut fleet = Fleet {
         runtime: runtime(flags)?,
         sessions: Sessions::Open,
@@ -554,10 +571,6 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         spawn: spawn_program(),
         workspace_root: root,
         disk: monitor,
-        storage: sampler,
-        storage_bytes: crate::storage_bytes::Sampler::default(),
-        core_lines,
-        grading,
         terminals: crate::config::terminal_host()?,
         config,
         recovery: crate::recover::Recovery::new(),
@@ -565,8 +578,6 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         pause: loop_interval(),
         bounds,
         waits,
-        alerting,
-        prices,
         interval: loop_interval(),
         steps_at: None,
         resolver: crate::resolve::Resolver::new(approve),
@@ -625,21 +636,6 @@ struct Fleet {
     spawn: String,
     workspace_root: Option<std::path::PathBuf>,
     disk: disk::Monitor,
-    /// The `host.storage` samples: at the loop's start, then hourly
-    /// ([`crate::storage::Sampler`]).
-    storage: crate::storage::Sampler,
-    /// The daily `host.storage_bytes` readings (objective 180): the real
-    /// bytes on disk of each storage source, read beside the passes and
-    /// outside every owner hold ([`crate::storage_bytes::Sampler`]).
-    storage_bytes: crate::storage_bytes::Sampler,
-    /// The `host.core_lines` samples (objective 090): at the loop's start,
-    /// then every `SPAWN_CORE_LINES_SAMPLE_SECS`, read beside the passes
-    /// ([`crate::core_lines_sample::Sampler`]).
-    core_lines: crate::core_lines_sample::Sampler,
-    /// Agent grading's upkeep (docs/agent-grading.md, "Upkeep"): calibration
-    /// applied and the presets due an anti-starvation re-probe listed, on
-    /// its own clock (`SPAWN_GRADING_UPKEEP_SECS`, [`crate::grading::Upkeep`]).
-    grading: crate::grading::Upkeep,
     /// The terminal host the recovery asks whether a native session's
     /// terminal server lives on (an end found with it gone is a host
     /// restart).
@@ -659,13 +655,6 @@ struct Fleet {
     /// `SPAWN_REISSUE_AFTER_SECS` and `SPAWN_DELIVERY_NOT_READY_MS` set
     /// ([`crate::deliver::Waits`]).
     waits: crate::deliver::Waits,
-    /// The loop's own alerts ([`alerts::Monitor`]): its records decide
-    /// whether this pass has anything to do, on the same watermark and
-    /// due-time rule as the other steps.
-    alerting: alerts::Monitor,
-    /// The prices the cost step records each model call at
-    /// (`SPAWN_MODEL_PRICES`, read once at start).
-    prices: cost::Prices,
     interval: Duration,
     /// The run-time resolver (`SPAWN_AUTO_APPROVE`, [`crate::resolve`]):
     /// a step each pass, which reads and submits nothing unless the switch
@@ -733,9 +722,6 @@ impl Fleet {
             if due {
                 self.steps_at = Some(std::time::Instant::now());
                 self.steps(&open, watermark, now, &mut lines, &mut errors);
-                // An agy at a version Spawn was not checked against: one
-                // notice per version, refusing nothing.
-                lines.extend(crate::serve::capabilities::alert_untested(&open));
             }
         }
         // The screens and transcripts the Bridge reads are not announced by
@@ -847,7 +833,8 @@ impl Fleet {
     /// The steps whose input is the store besides the Bridge's own reads:
     /// the Observer's judgements, the disk watch, the recovery, the
     /// dispatcher and the liveness rule. Each runs when the watermark moved
-    /// or its own time came, and records both.
+    /// or its own time came, and records both. The housekeeping is not
+    /// here: it runs beside the passes ([`Housekeeping`]).
     fn steps(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
@@ -877,34 +864,6 @@ impl Fleet {
                 .check(open)
                 .unwrap_or_else(|error| vec![format!("disk: {error}")]),
         );
-        // The storage sample never fails a pass either: one that could not
-        // be written is tried again a minute later.
-        match self.storage.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
-        // Nor the Core lines sample: its reading runs beside the passes and
-        // one that could not be read or written is tried a minute later.
-        match self.core_lines.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
-        // Nor the daily storage reading (objective 180): its script runs
-        // beside the passes, and a reading held off, or one that could not
-        // be taken or written, is looked at again ten minutes later.
-        match self
-            .storage_bytes
-            .check(open, self.workspace_root.as_deref(), now)
-        {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
-        // Nor agent grading's upkeep: bounded to one run a period, and a run
-        // that failed is said and tried again a minute later.
-        match self.grading.check(open, now) {
-            Ok(line) => lines.extend(line),
-            Err(error) => lines.push(error),
-        }
         // The recovery first of the rules that revive an agent: it records
         // every interruption once, with its cause and its evidence, and
         // takes the one way back that cause has. The dispatcher's
@@ -946,35 +905,6 @@ impl Fleet {
                     self.schedule.alive.ran(watermark, due);
                 }
                 Err(error) => Fleet::fail(errors, "supervise", &error),
-            }
-        }
-        // The cost step before the alerts, so a budget's reading sees the
-        // calls recorded so far. Only the Bridge's records give it work; it
-        // never fails a pass: an error is said and tried again at the next
-        // change of the log.
-        if self.schedule.cost.runs(watermark, now) {
-            match cost::record(open, &self.prices) {
-                Ok(line) => lines.extend(line),
-                Err(error) => lines.push(error),
-            }
-            self.schedule.cost.ran(watermark, None);
-        }
-        // The alerts never fail a pass either: an error is said and tried
-        // again at the next check, like the disk watch's.
-        if self.schedule.alerts.runs(watermark, now) {
-            match self.alerting.check(open) {
-                Ok(more) => {
-                    lines.extend(more);
-                    self.schedule
-                        .alerts
-                        .ran(watermark, Some(self.alerting.due_ms()));
-                }
-                Err(error) => {
-                    lines.push(format!("alerts: {error}"));
-                    self.schedule
-                        .alerts
-                        .ran(watermark, Some(self.alerting.due_ms()));
-                }
             }
         }
     }
@@ -1106,6 +1036,181 @@ impl Fleet {
     }
 }
 
+/// The loop's housekeeping: the steps that only record what happened (the
+/// cost step, the alerts, the storage, Core lines and storage-bytes samples,
+/// agent grading's upkeep, the untested-agy notice), none of which the
+/// Bridge, the recovery or the dispatcher waits for. They run beside the
+/// passes on a thread of their own, with a connection of their own
+/// ([`beside`]): a statement that takes minutes over a remote database, or a
+/// wait for the cost record's lock while the archive or the sessions are
+/// counted, holds up none of the passes' claims, deliveries and screens.
+/// Each keeps the rule it had: it runs when its own watermark read moved or
+/// its own time came, at most once a pass interval, and never fails a pass.
+struct Housekeeping {
+    /// The `host.storage` samples: at the loop's start, then hourly
+    /// ([`crate::storage::Sampler`]).
+    storage: crate::storage::Sampler,
+    /// The daily `host.storage_bytes` readings (objective 180): the real
+    /// bytes on disk of each storage source, read outside every owner hold
+    /// ([`crate::storage_bytes::Sampler`]).
+    storage_bytes: crate::storage_bytes::Sampler,
+    /// The `host.core_lines` samples (objective 090): at the loop's start,
+    /// then every `SPAWN_CORE_LINES_SAMPLE_SECS`
+    /// ([`crate::core_lines_sample::Sampler`]).
+    core_lines: crate::core_lines_sample::Sampler,
+    /// Agent grading's upkeep (docs/agent-grading.md, "Upkeep"): calibration
+    /// applied and the presets due an anti-starvation re-probe listed, on
+    /// its own clock (`SPAWN_GRADING_UPKEEP_SECS`, [`crate::grading::Upkeep`]).
+    grading: crate::grading::Upkeep,
+    /// The loop's own alerts ([`alerts::Monitor`]): its records decide
+    /// whether this pass has anything to do, on the same watermark and
+    /// due-time rule as the other steps.
+    alerting: alerts::Monitor,
+    /// The prices the cost step records each model call at
+    /// (`SPAWN_MODEL_PRICES`, read once at start).
+    prices: cost::Prices,
+    workspace_root: Option<std::path::PathBuf>,
+    cost: Step,
+    alerts: Step,
+    interval: Duration,
+}
+
+impl Housekeeping {
+    /// Run beside the passes until `stop` is set.
+    fn start(mut self, stop: Arc<AtomicBool>) -> Result<(), String> {
+        let interval = self.interval;
+        beside(
+            "loop-housekeeping",
+            stop,
+            interval,
+            || open_store().map(Arc::new),
+            move |open: &Arc<PostgresStore>| self.pass(open),
+        )
+        .map(drop)
+    }
+
+    /// One pass over `open`: its watermark read (an error ends the pass and
+    /// opens a new connection next time), then every step due. The lines
+    /// for the loop's log.
+    fn pass(&mut self, open: &Arc<PostgresStore>) -> Result<Vec<String>, String> {
+        let watermark = open
+            .watermark()
+            .map_err(|error| format!("watermark: {error}"))?;
+        let now = now_ms();
+        let mut lines = Vec::new();
+        // The storage sample never fails a pass either: one that could not
+        // be written is tried again a minute later.
+        match self.storage.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor the Core lines sample: its reading runs beside the passes and
+        // one that could not be read or written is tried a minute later.
+        match self.core_lines.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor the daily storage reading (objective 180): its script runs
+        // beside the passes, and a reading held off, or one that could not
+        // be taken or written, is looked at again ten minutes later.
+        match self
+            .storage_bytes
+            .check(open, self.workspace_root.as_deref(), now)
+        {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // Nor agent grading's upkeep: bounded to one run a period, and a run
+        // that failed is said and tried again a minute later.
+        match self.grading.check(open, now) {
+            Ok(line) => lines.extend(line),
+            Err(error) => lines.push(error),
+        }
+        // The cost step before the alerts, so a budget's reading sees the
+        // calls recorded so far. Only the Bridge's records give it work; an
+        // error is said and tried again at the next change of the log.
+        if self.cost.runs(watermark, now) {
+            match cost::record(open, &self.prices) {
+                Ok(line) => lines.extend(line),
+                Err(error) => lines.push(error),
+            }
+            self.cost.ran(watermark, None);
+        }
+        // The alerts: an error is said and tried again at the next check,
+        // like the disk watch's.
+        if self.alerts.runs(watermark, now) {
+            match self.alerting.check(open) {
+                Ok(more) => lines.extend(more),
+                Err(error) => lines.push(format!("alerts: {error}")),
+            }
+            self.alerts.ran(watermark, Some(self.alerting.due_ms()));
+        }
+        // An agy at a version Spawn was not checked against: one notice per
+        // version, refusing nothing.
+        lines.extend(crate::serve::capabilities::alert_untested(open));
+        Ok(lines)
+    }
+}
+
+/// Run `pass` on a thread named `name`, beside the loop's passes, until
+/// `stop` is set: over a connection `open` makes, once an `interval`, each
+/// line it returns printed for the loop's log. A pass that fails (or a
+/// connection that cannot be opened) is said, its connection dropped and
+/// opened again, after a pause that grows to [`MAX_OUTAGE_INTERVALS`]
+/// intervals. Returns once the thread runs: nothing `open` or `pass` waits
+/// for holds up the caller.
+fn beside<S: 'static>(
+    name: &str,
+    stop: Arc<AtomicBool>,
+    interval: Duration,
+    mut open: impl FnMut() -> Result<S, String> + Send + 'static,
+    mut pass: impl FnMut(&S) -> Result<Vec<String>, String> + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    let label = name.to_string();
+    std::thread::Builder::new()
+        .name(label.clone())
+        .spawn(move || {
+            let mut store: Option<S> = None;
+            let mut failures = 0_u32;
+            while !stop.load(Ordering::SeqCst) {
+                if store.is_none() {
+                    match open() {
+                        Ok(opened) => store = Some(opened),
+                        Err(error) => eprintln!("spawn loop: {label}: {error}"),
+                    }
+                }
+                let passed = match &store {
+                    Some(opened) => match pass(opened) {
+                        Ok(lines) => {
+                            for line in &lines {
+                                println!("{line}");
+                            }
+                            true
+                        }
+                        Err(error) => {
+                            eprintln!("spawn loop: {label}: {error}");
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if passed {
+                    failures = 0;
+                } else {
+                    store = None;
+                    failures = failures.saturating_add(1);
+                }
+                if pause_unless_stopped(
+                    backoff(interval, failures.min(MAX_OUTAGE_INTERVALS)),
+                    &stop,
+                ) {
+                    return;
+                }
+            }
+        })
+        .map_err(|error| format!("start the {name} thread: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1118,7 +1223,7 @@ mod tests {
     use spawn_core::time::SystemClock;
 
     use super::{
-        MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Schedule, Step, Waited, backoff,
+        MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Schedule, Step, Waited, backoff, beside,
         pause_unless_stopped, stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
@@ -1204,12 +1309,102 @@ mod tests {
             &mut schedule.dispatch,
             &mut schedule.residents,
             &mut schedule.alive,
-            &mut schedule.cost,
-            &mut schedule.alerts,
         ] {
             step.ran(watermark, None);
         }
         schedule
+    }
+
+    /// The housekeeping runs beside the passes: a pass of it that waits
+    /// (a lock held for minutes, a remote database) holds up neither its
+    /// start nor the loop, and the stop flag still ends it once the wait is
+    /// over.
+    #[test]
+    fn housekeeping_that_waits_holds_up_nothing() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let passes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&passes);
+        let started = Instant::now();
+        let thread = beside(
+            "test-housekeeping-waits",
+            Arc::clone(&stop),
+            Duration::from_millis(10),
+            || Ok(()),
+            move |_: &()| {
+                // Waits as a lock wait would, until the test lets it go.
+                held.recv().map_err(|error| error.to_string())?;
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            },
+        )
+        .expect("the thread starts");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "starting it waits for no pass"
+        );
+        // The caller's own work goes on while the housekeeping waits.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "still waiting");
+        assert!(!thread.is_finished());
+        release.send(()).expect("release");
+        let until = Instant::now() + Duration::from_secs(5);
+        while passes.load(Ordering::SeqCst) == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::SeqCst);
+        // The next pass waits again; a closed channel ends that wait.
+        drop(release);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thread.is_finished(), "the stop flag ends it");
+        thread.join().expect("joined");
+    }
+
+    /// A housekeeping pass that fails drops its connection and opens a new
+    /// one next time, as a connection that cannot be opened is tried again.
+    #[test]
+    fn housekeeping_that_fails_opens_its_connection_again() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let passes = Arc::new(AtomicUsize::new(0));
+        let (opened, counted, ended) = (Arc::clone(&opens), Arc::clone(&passes), Arc::clone(&stop));
+        let thread = beside(
+            "test-housekeeping-fails",
+            Arc::clone(&stop),
+            Duration::from_millis(1),
+            move || {
+                // The first open fails: no pass runs over no connection.
+                match opened.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err("unreachable".to_string()),
+                    n => Ok(n),
+                }
+            },
+            move |connection: &usize| {
+                let pass = counted.fetch_add(1, Ordering::SeqCst);
+                if pass == 2 {
+                    ended.store(true, Ordering::SeqCst);
+                }
+                // Each pass fails, so each opens a connection of its own.
+                Err(format!("pass {pass} over connection {connection}"))
+            },
+        )
+        .expect("the thread starts");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(thread.is_finished(), "the stop flag ends it");
+        thread.join().expect("joined");
+        assert_eq!(passes.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            4,
+            "one failed open, then one per failed pass"
+        );
     }
 
     /// A step that saw a moved watermark and had nothing to do keeps the
@@ -1734,9 +1929,6 @@ mod tests {
     fn fleet_over(runtime: crate::runtime::Runtime, root: &std::path::Path) -> super::Fleet {
         let (bounds, _) = super::dispatch::Bounds::from_env();
         let (waits, _) = crate::deliver::Waits::from_env();
-        let (alerting, _) = super::alerts::Monitor::from_env();
-        let (core_lines, _) = crate::core_lines_sample::Sampler::from_env();
-        let (grading, _) = crate::grading::Upkeep::from_env();
         let (approve, _) = crate::resolve::Mode::from_env();
         super::Fleet {
             runtime,
@@ -1749,10 +1941,6 @@ mod tests {
             spawn: "spawn".to_string(),
             workspace_root: Some(root.to_path_buf()),
             disk: super::disk::Monitor::new(Some(root)),
-            storage: crate::storage::Sampler::new(Some(root)),
-            storage_bytes: crate::storage_bytes::Sampler::default(),
-            core_lines,
-            grading,
             terminals: crate::config::terminal_host().expect("terminals"),
             config: crate::recover::Config::from_env().expect("recover config"),
             recovery: crate::recover::Recovery::new(),
@@ -1760,8 +1948,6 @@ mod tests {
             pause: crate::config::loop_interval(),
             bounds,
             waits,
-            alerting,
-            prices: super::cost::Prices::from_env().expect("prices"),
             interval: crate::config::loop_interval(),
             steps_at: None,
             resolver: crate::resolve::Resolver::new(approve),

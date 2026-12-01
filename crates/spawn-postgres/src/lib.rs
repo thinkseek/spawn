@@ -285,7 +285,8 @@ pub use coord_assign::{Assignment, Contracted};
 pub use coord_drift::{DriftTarget, MissionHandoff, PendingDrift};
 pub use coord_read::{BundleInputs, ContextRecord, HeldContract, TaskMerge};
 pub use cost::{
-    ArchiveCounted, ArchiveFile, ArchivedMessage, SessionCounted, SessionFile, SessionMessage,
+    ArchiveCounted, ArchiveFile, ArchiveState, ArchivedMessage, SessionCounted, SessionFile,
+    SessionMessage,
 };
 pub use d6_refs::{
     DbIdentity, RefKind, RefLogRow, RefRow, SnapshotRecordRow, SnapshotRow, SnapshotState,

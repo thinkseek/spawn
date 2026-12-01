@@ -3090,12 +3090,16 @@ create table if not exists spawn_cost_archive_files (
 -- it holds; one of an agent with no execution is not counted. The row's
 -- event mark is 0, so the cost step's fold still starts where it did.
 -- Returns `{counted, unplaced}`: the messages it added, and those of
--- agents with no execution.
+-- agents with no execution. A call none of whose messages has an execution
+-- to count for writes nothing, so it answers without the cost record's lock:
+-- it never waits for, nor holds up, the cost step or the sessions' record.
 create or replace function spawn_cost_archive_record(p_prices jsonb, p_messages jsonb)
 returns jsonb language plpgsql security definer as $$
 declare
     v_counted bigint;
     v_unplaced bigint;
+    v_given bigint;
+    v_placeable bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record costs', session_user using errcode = '42501';
@@ -3107,6 +3111,27 @@ begin
         raise exception 'the messages are a JSON array, not %', p_messages;
     end if;
     perform spawn_lock_migrate_shared();
+    -- The messages it was given, and how many of them have an agent with an
+    -- execution (`placed` below finds one for exactly those): read before
+    -- the lock, which only the writes below need.
+    with given as (
+        select distinct on (x.message_id) x.agent_id
+          from jsonb_to_recordset(p_messages)
+               as x(agent_id text, message_id text, model text, at_ms bigint)
+         where nullif(x.message_id, '') is not null and nullif(x.agent_id, '') is not null
+           and nullif(x.model, '') is not null and x.at_ms is not null
+         order by x.message_id, x.at_ms
+    )
+    select count(*),
+           count(*) filter (where exists (
+               select 1 from spawn_events s
+                where s.agent_id = g.agent_id and s.event_name = 'execution.started'
+                  and s.execution_id is not null))
+      into v_given, v_placeable
+      from given g;
+    if v_placeable = 0 then
+        return jsonb_build_object('counted', 0, 'unplaced', v_given);
+    end if;
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
     -- message is never taken by both sides at once.
@@ -3257,8 +3282,11 @@ begin
     perform spawn_lock_migrate_shared();
     -- The cost record's lock (cost coverage 1b): the engine folds and the
     -- sessions' record commit one after another on every connection, so a
-    -- message is never taken by both sides at once.
-    perform pg_advisory_xact_lock(1399957341);
+    -- message is never taken by both sides at once. A call with no message
+    -- (a file's mark alone) touches neither record, and takes no lock.
+    if jsonb_array_length(p_messages) > 0 then
+        perform pg_advisory_xact_lock(1399957341);
+    end if;
     with lines as (
         select x.project, x.session_id, x.message_id, x.model, x.at_ms,
                coalesce(x.input, 0) as input, coalesce(x.output, 0) as output,
