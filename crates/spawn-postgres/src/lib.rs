@@ -783,26 +783,31 @@ impl PostgresStore {
         // Invalid URL/passfile config or fatal SQL errors fail closed at once;
         // transient maintenance-DB unavailability retries boundedly and then
         // falls back to the idempotent catalog-race retry loop below.
-        let _server =
-            server_migration_lock(self.url.expose_secret(), self.options.passfile.as_deref())?;
-        let mut attempt: u32 = 0;
-        loop {
-            match self.migrate_once() {
-                Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
-                    attempt += 1;
-                    std::thread::sleep(retry_pause(attempt));
-                }
-                // The node and remote execution indexes after the schema's
-                // transaction, built concurrently: appends never wait for
-                // them (nodes.rs).
-                result => {
-                    return result
-                        .map_err(|error| backend(&error))
-                        .and_then(|()| self.node_index())
-                        .and_then(|()| self.remote_execution_index());
+        {
+            let _server =
+                server_migration_lock(self.url.expose_secret(), self.options.passfile.as_deref())?;
+            let mut attempt: u32 = 0;
+            loop {
+                match self.migrate_once() {
+                    Err(error)
+                        if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(retry_pause(attempt));
+                    }
+                    result => break result.map_err(|error| backend(&error))?,
                 }
             }
         }
+        // The node and remote execution indexes after the schema's
+        // transaction, built concurrently: appends never wait for them
+        // (nodes.rs). The server's lock is released first: they touch no
+        // cluster-wide role or grant, and each is serialized by a lock of
+        // its own; a migration waiting for the server's lock in a statement
+        // holds a snapshot a concurrent build would wait for (the target
+        // database the maintenance one), while it waited for this one.
+        self.node_index()?;
+        self.remote_execution_index()
     }
 
     /// One migration, in one transaction: the schema takes the append lock

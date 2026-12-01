@@ -522,6 +522,10 @@ fn the_node_index_is_built_after_the_schema_and_again_when_invalid() {
 /// (`spawn_postgres::nodes::INDEX_LOCK`): its first key.
 const INDEX_LOCK: i32 = 1_399_957_405;
 
+/// The server's migration lock (`spawn_postgres`'s `MIGRATION_LOCK_KEY`),
+/// taken in the maintenance database.
+const SERVER_MIGRATION_LOCK: i64 = 1_399_957_400;
+
 /// The remote execution index of `schema`, found in that schema alone:
 /// its oid and whether it is valid.
 fn execution_index(client: &mut postgres::Client, schema: &str) -> Option<(u32, bool)> {
@@ -617,6 +621,23 @@ fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
     );
 }
 
+/// Whether a session named `application_name`, on any database of the
+/// server, holds or waits for the server's migration lock
+/// ([`SERVER_MIGRATION_LOCK`], a one-key lock: its key in `objid`).
+fn holds_server_lock(client: &mut postgres::Client, application_name: &str) -> bool {
+    client
+        .query_one(
+            "select exists (select 1 from pg_locks l
+                              join pg_stat_activity a on a.pid = l.pid
+                             where l.locktype = 'advisory' and l.objsubid = 1
+                               and l.classid = 0 and l.objid = $1::bigint::oid
+                               and a.application_name = $2)",
+            &[&SERVER_MIGRATION_LOCK, &application_name],
+        )
+        .expect("the locks")
+        .get(0)
+}
+
 /// The remote execution index's build is serialized across connections by
 /// its own advisory lock, tried between statements: a migration waiting on
 /// it holds no snapshot, so the lock's holder builds the index
@@ -624,12 +645,24 @@ fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
 /// and keeps it.
 #[test]
 fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild() {
-    let (store, schema) = store("nodes_remote_execution_lock");
+    let (made, schema) = store("nodes_remote_execution_lock");
     let mut client = admin(&schema);
     assert!(
         execution_index(&mut client, &schema).is_some_and(|(_, valid)| valid),
         "built by the migration"
     );
+    // The migrating store's sessions, its server lock's included (the
+    // maintenance connection keeps the URL's parameters), by a name of
+    // their own: the schema's is longer than a name keeps.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let name = format!("ixmig_{}_{nanos:x}", std::process::id());
+    let store = spawn_postgres::PostgresStore::connect_with_options(
+        &format!("{}&application_name={name}", schema_url(&schema)),
+        &spawn_postgres::testing::test_connect_options(),
+    )
+    .expect("the migrating store");
 
     // Another connection holds the build lock, and with it drops the index
     // and builds it concurrently while a migration tries for the lock. A
@@ -641,8 +674,8 @@ fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild(
             .batch_execute("drop index spawn_events_remote_execution")
             .expect("dropped by the lock's holder");
         let migration = scope.spawn(|| store.migrate());
-        // The migration's session (named after the schema) trying for the
-        // lock: seen on three polls running, past the node index's own.
+        // The migration's session trying for the lock: seen on three polls
+        // running, past the node index's own.
         let mut seen = 0;
         for _ in 0..600 {
             let trying: bool = client
@@ -651,7 +684,7 @@ fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild(
                                      where application_name = $1
                                        and pid <> pg_backend_pid()
                                        and query like 'select pg_try_advisory_lock(%')",
-                    &[&&*schema],
+                    &[&name],
                 )
                 .expect("the activity")
                 .get(0);
@@ -661,9 +694,16 @@ fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild(
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        // Meanwhile the migration neither holds nor waits for the server's
+        // migration lock: it let it go before its index builds.
+        let server_held = holds_server_lock(&mut client, &name);
+        // One statement each: two in one message run as one transaction
+        // block, which a concurrent build refuses.
+        lock.client
+            .batch_execute("set statement_timeout = '60s'")
+            .expect("statement timeout");
         let built = lock.client.batch_execute(
-            "set statement_timeout = '60s';
-             create index concurrently spawn_events_remote_execution
+            "create index concurrently spawn_events_remote_execution
                  on spawn_events (execution_id, id)
               where execution_id is not null
                 and (source = 'usage' or event_name = 'agent.observed')",
@@ -673,6 +713,7 @@ fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild(
         drop(lock);
         let migrated = migration.join().expect("no panic");
         assert!(seen >= 3, "the migration tries for the build lock");
+        assert!(!server_held, "the server's lock is not held over the build");
         built.expect("built by the lock's holder while the migration waits");
         assert!(waited, "the migration waits while the lock is held");
         migrated.expect("migrated once let through");
@@ -685,6 +726,8 @@ fn the_remote_execution_index_build_waits_without_blocking_a_concurrent_rebuild(
         Some(holders),
         "the holder's index kept"
     );
+    drop(store);
+    drop(made);
 }
 
 /// A store whose search path goes on past its schema to another that has
