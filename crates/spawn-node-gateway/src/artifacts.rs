@@ -56,7 +56,7 @@ pub fn manifest_of(bytes: &[u8], now: u64) -> Result<Vec<u8>, ManifestError> {
         return Err(invalid("over 1 MiB"));
     }
     let mut manifest: serde_json::Map<String, serde_json::Value> =
-        spawn_node_proto::json::parse(&bytes)
+        spawn_node_proto::json::parse(bytes)
             .map_err(|error| ManifestError::Invalid(error.to_string()))?;
     let registry_ok = manifest
         .get("registry")

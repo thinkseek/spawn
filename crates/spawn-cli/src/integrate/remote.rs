@@ -892,7 +892,8 @@ impl AdminBridge {
     }
 
     /// The status of a status line, strictly: `HTTP/1.1`, a space, exactly
-    /// three digits, then a space (and a reason) or the line's CRLF.
+    /// three digits, then a space (and a reason with no control byte: NUL,
+    /// DEL, CR, LF or any below a space but a tab) or the line's CRLF.
     fn status_line(line: &str) -> Option<u16> {
         let line = line.strip_suffix("\r\n")?;
         let rest = line.strip_prefix("HTTP/1.1 ")?;
@@ -900,7 +901,7 @@ impl AdminBridge {
         let after = rest.get(3..)?;
         if !code.bytes().all(|b| b.is_ascii_digit())
             || !(after.is_empty() || after.starts_with(' '))
-            || after.contains('\r')
+            || after.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t'))
         {
             return None;
         }
