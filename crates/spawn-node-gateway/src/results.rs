@@ -203,28 +203,52 @@ pub fn remove(dir: &Path) {
 /// file of every `<job>.<epoch>/`, but the [`UPLOAD_PARTS`] of the results
 /// in `uploading`, which their [`Reservation`]s count instead. Any other
 /// file, a `.part` of any other name included, counts as what it is: disk.
+/// An entry gone since the directory was listed (an upload renamed its
+/// part, the integrator reclaimed a result) holds nothing.
 fn disk_bytes(root: &Path, uploading: &HashSet<PathBuf>) -> io::Result<u64> {
     let mut total = 0_u64;
     for dir in result_dirs(root)? {
         let reserved = uploading.contains(&dir);
         for file in files(&dir)? {
-            let metadata = file.metadata()?;
-            let owned = reserved && UPLOAD_PARTS.iter().any(|name| file.file_name() == *name);
-            if metadata.is_file() && !owned {
-                total = total.saturating_add(metadata.len());
-            }
+            let bytes = entry_bytes(&file.file_name(), reserved, || {
+                file.metadata()
+                    .map(|metadata| metadata.is_file().then_some(metadata.len()))
+            })?;
+            total = total.saturating_add(bytes);
         }
     }
     Ok(total)
 }
 
+/// The bytes the entry `name` counts: none for an upload's own part while
+/// its directory is `reserved` (its length `len` never asked: the upload
+/// renames it at any moment), none for what is not a file (`len` answers
+/// `None`) or is gone, else its length.
+fn entry_bytes(
+    name: &std::ffi::OsStr,
+    reserved: bool,
+    len: impl FnOnce() -> io::Result<Option<u64>>,
+) -> io::Result<u64> {
+    if reserved && UPLOAD_PARTS.iter().any(|part| name == *part) {
+        return Ok(0);
+    }
+    match len() {
+        Ok(len) => Ok(len.unwrap_or(0)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
 /// The `<job>.<epoch>/` directories under `root` (none when it does not
-/// exist yet).
+/// exist yet; one gone since it was listed is left out).
 fn result_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for entry in files(root)? {
-        if entry.file_type()?.is_dir() {
-            dirs.push(entry.path());
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dirs.push(entry.path()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(dirs)
@@ -723,6 +747,46 @@ mod tests {
         let again = spool.reserve(&a, 40).unwrap();
         assert!(again.is_some(), "the directory was never taken");
         drop(again);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An upload's own part is skipped before its length is asked (the
+    /// upload may rename it at any moment); an entry gone since the listing
+    /// holds nothing; any other failure is the scan's.
+    #[test]
+    fn owned_parts_are_never_read_and_vanished_entries_hold_nothing() {
+        use std::ffi::OsStr;
+        let unread = || -> io::Result<Option<u64>> { panic!("an owned part was read") };
+        for part in UPLOAD_PARTS {
+            assert_eq!(entry_bytes(OsStr::new(part), true, unread).unwrap(), 0);
+        }
+        let gone = || Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(entry_bytes(OsStr::new(LOG_PART), false, gone).unwrap(), 0);
+        assert_eq!(
+            entry_bytes(OsStr::new("orphan.part"), true, gone).unwrap(),
+            0
+        );
+        assert_eq!(
+            entry_bytes(OsStr::new("orphan.part"), true, || Ok(Some(7))).unwrap(),
+            7,
+            "not an upload's own"
+        );
+        assert_eq!(entry_bytes(OsStr::new(LOG), false, || Ok(None)).unwrap(), 0);
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(entry_bytes(OsStr::new(LOG), false, denied).is_err());
+
+        // A result reclaimed between scans: the spool reads on.
+        let root = scratch("spool-vanish");
+        let spool = Spool::open(&root, 100);
+        let gone_dir = result_dir(&root, "agent-gone", 1);
+        std::fs::create_dir_all(&gone_dir).unwrap();
+        std::fs::write(gone_dir.join(LOG), [0_u8; 10]).unwrap();
+        assert_eq!(spool.used().unwrap(), 10);
+        remove(&gone_dir);
+        let a = result_dir(&root, "agent-a", 1);
+        let upload = spool.reserve(&a, 40).unwrap().expect("room");
+        assert_eq!(spool.used().unwrap(), 40);
+        drop(upload);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

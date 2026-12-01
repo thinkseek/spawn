@@ -3447,3 +3447,192 @@ fn a_kept_agent_fault_is_never_collected_or_judged_again() {
     );
     assert!(!store.remote_job_valid(id, 1).expect("a stale valid"));
 }
+
+/// Admission reads an agent job's engine and workspace as the strings the
+/// grant's inputs are, and every pool's charge as a positive integer below
+/// 2^53. jsonb keeps a number as its numeric: an exponent that is a whole
+/// number in range (`1.5e1`, `1e3`) is stored and sent as `15`, `1000`,
+/// and so taken; one that is not (`1e-1`, `1.5e0`, `1e16`) is refused.
+#[test]
+fn an_agent_jobs_inputs_and_every_charge_have_the_grants_types() {
+    type Change = fn(&mut RemoteJobSpec);
+    let (store, schema) = store("rj_agent_wire_types");
+    let cases: [(&str, Change); 4] = [
+        ("a numeric repo", |j| {
+            j.spec["inputs"]["workspace"]["repo"] = json!(123);
+        }),
+        ("a numeric base of 40 digits", |j| {
+            j.spec["inputs"]["workspace"]["base"] = json!(1e39);
+        }),
+        ("a numeric engine", |j| {
+            j.spec["inputs"]["engine"] = json!(123);
+            j.cost.remove("agent_claude");
+            j.cost.insert("agent_123".into(), 1);
+        }),
+        ("a negative extra charge", |j| {
+            j.cost.insert("gpu".into(), -1);
+        }),
+    ];
+    for (n, (case, change)) in cases.iter().enumerate() {
+        let mut bad = agent_job(&format!("agent-wiretype-{n:04}"), None);
+        change(&mut bad);
+        assert!(store.remote_job_enqueue(&bad).is_err(), "{case}");
+    }
+
+    // The cost as JSON text, exponents as written.
+    let mut client = admin(&schema);
+    let base = serde_json::to_value(agent_job("agent-wiretype-ok01", None)).expect("json");
+    let mut problem = |cost: &str| -> Option<String> {
+        client
+            .query_one(
+                "select spawn_remote_agent_job_problem(jsonb_set($1, '{cost}', $2::text::jsonb))",
+                &[&base, &cost],
+            )
+            .expect("checked")
+            .get(0)
+    };
+    for (cost, expected) in [
+        (r#"{"agent_claude": 1, "tmpfs_mb": 1e-1}"#, Some("tier")),
+        (r#"{"agent_claude": 1, "tmpfs_mb": 1.5e0}"#, Some("tier")),
+        (r#"{"agent_claude": 1, "tmpfs_mb": 1e16}"#, Some("tier")),
+        (r#"{"agent_claude": 1, "tmpfs_mb": 1.5e1}"#, None),
+        (r#"{"agent_claude": 1, "tmpfs_mb": 1e3}"#, None),
+        (
+            r#"{"agent_claude": 1, "tmpfs_mb": 8, "gpu": 1e-1}"#,
+            Some("cost"),
+        ),
+        (
+            r#"{"agent_claude": 1, "tmpfs_mb": 8, "gpu": 1e16}"#,
+            Some("cost"),
+        ),
+        (
+            r#"{"agent_claude": 1, "tmpfs_mb": 8, "gpu": 0}"#,
+            Some("cost"),
+        ),
+        (
+            r#"{"agent_claude": 1, "tmpfs_mb": 8, "gpu": "1"}"#,
+            Some("cost"),
+        ),
+        (r#"{"agent_claude": 1.0, "tmpfs_mb": 8}"#, Some("cost")),
+        (r#"{"agent_claude": 1, "tmpfs_mb": 8, "gpu": 1.5e1}"#, None),
+    ] {
+        assert_eq!(problem(cost).as_deref(), expected, "{cost}");
+    }
+}
+
+/// A result sent at epoch 1, as the gateway records it (the metadata line
+/// names its epoch; `digest` repeated is its line's SHA-256), with an
+/// agent's return when `agent`.
+fn result_at_1(digest: char, agent: bool) -> Value {
+    let mut body = result(0, digest);
+    body["lease_epoch"] = json!(1);
+    if agent {
+        body["agent_return"] = json!({"base": "c".repeat(40), "head": "d".repeat(40),
+                                      "bundle_bytes": 81, "bundle_sha256": "b".repeat(64),
+                                      "report": "done"});
+    }
+    body
+}
+
+/// Host disk GC keeps an agent job's result while it is completed and not
+/// yet judged (the integrator collects its bundle from it); judging it,
+/// valid or a kept fault, releases it.
+#[test]
+fn an_unjudged_agent_result_is_kept_from_gc_until_judged() {
+    let (store, _schema) = store("rj_agent_gc_refs");
+    let node = enroll_with(&store, "n252", 44, &agent_spec("n252"));
+    let (valid, kept) = ("agent-gcref-000001", "agent-gcref-000002");
+    for id in [valid, kept] {
+        store
+            .remote_job_enqueue(&agent_job(id, None))
+            .expect("enqueue");
+    }
+    let answer = beat_once(
+        &store,
+        &node,
+        &boot(1),
+        1,
+        &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+    );
+    assert_eq!(grants(&answer).len(), 2, "{answer}");
+    let refs = |store: &PostgresStore| store.active_remote_job_refs().expect("refs").job_ids;
+    assert_eq!(refs(&store), BTreeSet::from([valid.into(), kept.into()]));
+    for id in [valid, kept] {
+        let done = store
+            .node_gw_result(&node, id, 1, &result_at_1('a', true), |done| *done)
+            .expect("a result");
+        assert!(done.answer);
+    }
+    assert_eq!(
+        refs(&store),
+        BTreeSet::from([valid.into(), kept.into()]),
+        "completed, not judged: still in use"
+    );
+    assert!(store.remote_job_valid(valid, 1).expect("valid"));
+    assert_eq!(refs(&store), BTreeSet::from([kept.into()]));
+    store
+        .remote_job_fault(kept, 1, "unreadable_result", false, FaultNext::Keep)
+        .expect("kept");
+    assert_eq!(refs(&store), BTreeSet::<String>::new());
+}
+
+/// A node's result retry whose answer was lost is acknowledged even once
+/// the result was judged (valid or kept moves the epoch past it): the same
+/// result at its epoch is `true`, any other `false`. Gates, shadow gates
+/// and agents alike.
+#[test]
+fn a_result_retry_after_its_judging_is_acknowledged() {
+    let (store, _schema) = store("rj_result_retry_judged");
+    let node = enroll_with(&store, "n252", 45, &agent_spec("n252"));
+    let mut shadow = job("gate-retry-shadow-01", &[], &[("gate_sandbox", 1)]);
+    shadow.kind = RemoteJobKind::GateShadow;
+    let jobs = [
+        (
+            job("gate-retry-gate-0001", &[], &[("gate_sandbox", 1)]),
+            false,
+        ),
+        (shadow, false),
+        (agent_job("agent-retry-000001", None), true),
+        (agent_job("agent-retry-000002", None), true),
+    ];
+    let mut granted = Vec::new();
+    for (n, (spec, agent)) in jobs.iter().enumerate() {
+        store.remote_job_enqueue(spec).expect("enqueue");
+        let seq = i64::try_from(n).unwrap() + 1;
+        let answer = beat_once(
+            &store,
+            &node,
+            &boot(1),
+            seq,
+            &agent_beat("idle", &[], 8, 1_000_000, 0, &[]),
+        );
+        assert_eq!(grants(&answer), [(spec.job_id.clone(), 1)], "{answer}");
+        let done = store
+            .node_gw_result(&node, &spec.job_id, 1, &result_at_1('a', *agent), |d| *d)
+            .expect("a result");
+        assert!(done.answer);
+        granted.push((spec.job_id.as_str(), *agent));
+    }
+    // The last agent judged valid, every other kept.
+    for (n, (id, _)) in granted.iter().enumerate() {
+        if n == granted.len() - 1 {
+            assert!(store.remote_job_valid(id, 1).expect("valid"));
+        } else {
+            store
+                .remote_job_fault(id, 1, "unreadable_result", false, FaultNext::Keep)
+                .expect("kept");
+        }
+        assert_eq!(state(&store, id).lease_epoch, 2, "{id}");
+    }
+    for (id, agent) in granted {
+        let retry = |digest: char| {
+            store
+                .node_gw_result(&node, id, 1, &result_at_1(digest, agent), |d| *d)
+                .expect("a retry")
+                .answer
+        };
+        assert!(retry('a'), "{id}: the same result");
+        assert!(!retry('f'), "{id}: another result");
+        assert_eq!(state(&store, id).lease_epoch, 2, "{id}: nothing written");
+    }
+}

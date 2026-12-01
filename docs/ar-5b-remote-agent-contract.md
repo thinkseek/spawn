@@ -139,7 +139,8 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   The integrator lists the uncollected ones with
   `PostgresStore::remote_agent_jobs_completed` (still at the epoch their
   result was stored at; any judging, a valid run or a fault, kept or not,
-  moves the epoch, so a judged job is never listed again), fetches the bundle into the task's branch and
+  moves the epoch, so a judged job is never listed again; until then host
+  disk GC counts it in use, `active_remote_job_refs`), fetches the bundle into the task's branch and
   lands it through the ordinary node gate. No ref is ever pushed from a
   node.
 - **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
@@ -155,7 +156,11 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   a digest not `sha256:`, a size not an integer below 2^53, a URL neither a gateway
   path as `check_target` takes it nor `https://`), a grant over 8 KiB
   (bounded from above, those two included), no slot of its engine's pool,
-  a tier key not a positive integer below 2^53, both tiers, unattended (no `attended_on`) without
+  an engine, `workspace.repo` or `workspace.base` that is not a JSON
+  string, any charge in `cost` (a tier's or any other pool's) not a
+  positive integer below 2^53 (jsonb stores a number as its numeric, so
+  a whole exponent such as `1e3` is `1000` and taken; `1e-1`, `1.5e0`,
+  `1e16` are not), both tiers, unattended (no `attended_on`) without
   `oneshot` or the reverse, an unattended engine outside `claude` and
   `codex` or charging no tier, an attended one charging L0.
 - **Placement.** A beat grants only while the node is ready
@@ -191,7 +196,11 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   counts toward the cap as disk. The gateway sweeps the three when it
   opens the spool. A retry whose metadata differs from
   the stored result is still checked in full (a corrupt body is
-  `bad_request`) before it is answered as a conflict.
+  `bad_request`) before it is answered as a conflict. A retry of the very
+  result stored (its answer lost) is acknowledged by the ledger even after
+  the result was judged valid or kept, which moves the epoch. An entry that
+  vanishes while the spool is scanned (a rename, a reclaim) counts as
+  nothing rather than failing the upload.
   Past it a result is answered `503 busy` and the node sends it again.
   The integrator deletes `<results>/<job>.<epoch>/` once it judged the
   result. Concurrent agents are bounded by the engines' pools and the

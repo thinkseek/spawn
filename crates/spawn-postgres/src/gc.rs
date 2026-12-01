@@ -115,7 +115,8 @@ pub struct GcSweepOutcome {
 /// Active remote jobs and referenced content-addressed artifact digests (`<algo>:<hex>`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveRemoteJobRefs {
-    /// Active job ids in states `queued`, `leased`, or `result_pending`.
+    /// Active job ids in states `queued`, `leased`, or `result_pending`, and
+    /// completed `agent` jobs not yet judged.
     pub job_ids: BTreeSet<String>,
     /// Normalized `<algo>:<64-hex>` artifact digests referenced by active remote jobs.
     pub artifact_digests: BTreeSet<String>,
@@ -181,7 +182,9 @@ impl PostgresStore {
     }
 
     /// Return active remote job IDs and referenced artifact digests (`queued`, `leased`,
-    /// `result_pending`) so host disk GC never deletes artifacts or results in flight.
+    /// `result_pending`, and an `agent` job completed but not yet judged: its bundle
+    /// and result wait for the integrator's collection) so host disk GC never deletes
+    /// artifacts or results in flight.
     pub fn active_remote_job_refs(&self) -> Result<ActiveRemoteJobRefs, StoreError> {
         let mut client = self
             .client
@@ -191,7 +194,10 @@ impl PostgresStore {
             .query(
                 "select job_id, spec, requires
                    from spawn_remote_jobs
-                  where state in ('queued', 'leased', 'result_pending')",
+                  where state in ('queued', 'leased', 'result_pending')
+                     -- Judging (valid or a fault, kept or not) moves the epoch past the result's.
+                     or (kind = 'agent' and state = 'completed'
+                         and result ->> 'lease_epoch' = lease_epoch::text)",
                 &[],
             )
             .map_err(|err| backend(&err))?;
