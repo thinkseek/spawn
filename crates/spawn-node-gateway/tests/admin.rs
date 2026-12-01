@@ -843,3 +843,67 @@ fn the_bridge_round_trip_over_the_ledger() {
     assert_eq!(done.status, 200, "{}", done.json());
     read_back_and_reclaim(&harness, addr, JOB, &line, &log);
 }
+
+/// An artifact's algorithm or shard directory that is a symlink is never
+/// walked: `HEAD` is `404` and leaves what the link names untouched (its
+/// mtime too), and a `PUT` writes nothing through it.
+#[test]
+fn a_symlinked_shard_directory_is_never_walked() {
+    let harness = Harness::start("admin_shard_link", no_database());
+    let addr = harness.admin(TOKEN);
+    let content = b"behind a linked shard".to_vec();
+    let digest = spawn_cas::sha256_of(&content);
+    let outside = harness.results.join("elsewhere");
+    std::fs::create_dir_all(&outside).unwrap();
+    let target = outside.join(digest.hex());
+    std::fs::write(&target, &content).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let algo = harness.artifacts.join("sha256");
+    std::fs::create_dir_all(&algo).unwrap();
+    std::os::unix::fs::symlink(&outside, algo.join(digest.shard())).unwrap();
+
+    assert_eq!(
+        admin(addr, "HEAD", &artifact_target(&digest), None).status,
+        404
+    );
+    assert!(
+        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_secs(60),
+        "the linked file's mtime is untouched"
+    );
+    let put = admin(
+        addr,
+        "PUT",
+        &artifact_target(&digest),
+        Some(content.as_slice()),
+    );
+    assert_eq!(put.status, 503, "{:?}", String::from_utf8_lossy(&put.body));
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        1,
+        "nothing written through the link"
+    );
+    let left: Vec<_> = std::fs::read_dir(harness.artifacts.join(".tmp"))
+        .unwrap()
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A linked algorithm directory, too.
+    let other = Harness::start("admin_algo_link", no_database());
+    let other_addr = other.admin(TOKEN);
+    std::fs::create_dir_all(&other.artifacts).unwrap();
+    std::os::unix::fs::symlink(
+        &harness.artifacts.join("sha256"),
+        other.artifacts.join("sha256"),
+    )
+    .unwrap();
+    assert_eq!(
+        admin(other_addr, "HEAD", &artifact_target(&digest), None).status,
+        404
+    );
+}

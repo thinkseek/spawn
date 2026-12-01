@@ -652,7 +652,9 @@ fn next_request(
 ) -> io::Result<bool> {
     let until = Instant::now() + idle;
     loop {
-        if !stop.waits(first) {
+        // Past a drain's cut-off nothing more is read: an idle connection
+        // closes now, not when the grace ends.
+        if !stop.waits(first) || stop.cut().is_some_and(|cut| Instant::now() >= cut) {
             return Ok(false);
         }
         let left = until.saturating_duration_since(Instant::now());
@@ -1289,6 +1291,26 @@ mod tests {
             "{answer:?}"
         );
         assert_eq!(handled.load(Ordering::Acquire), 1, "the first, in time");
+    }
+
+    /// A connection that sent nothing is closed at the drain's cut-off, not
+    /// left looping until the grace ends.
+    #[test]
+    fn an_idle_connection_closes_at_the_drain_cut_off() {
+        let stop = Arc::new(Stop::default());
+        let (mut idle, handled, serving) = served_against(&stop);
+        let asked = Instant::now();
+        // A 4 s grace: reads stop 1 s before it ends.
+        stop.ask(asked + Duration::from_secs(4));
+        let rest = answered(&mut idle);
+        let closed = asked.elapsed();
+        serving.join().expect("no panic");
+        assert!(rest.is_empty(), "{rest:?}");
+        assert_eq!(handled.load(Ordering::Acquire), 0);
+        assert!(
+            closed < Duration::from_millis(3600),
+            "closed at the cut-off (3 s), not the grace's end: {closed:?}"
+        );
     }
 
     #[test]

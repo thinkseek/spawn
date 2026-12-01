@@ -32,6 +32,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, TcpListener};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,7 +110,8 @@ impl AdminToken {
     }
 
     /// The token of `path`, read from one descriptor: opened without
-    /// following a symlink, a regular file of mode exactly 0400 or 0600, at
+    /// following a symlink, a regular file of mode exactly 0400 or 0600 (no
+    /// setuid, setgid or sticky bit), at
     /// most [`MAX_TOKEN_FILE`] bytes, its trimmed content at least
     /// [`MIN_TOKEN`] visible ASCII bytes.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -125,7 +127,8 @@ impl AdminToken {
         if !meta.file_type().is_file() {
             return Err(format!("admin token file {shown} must be a regular file"));
         }
-        let mode = meta.permissions().mode() & 0o777;
+        // Setuid, setgid and sticky bits count too: exactly 0400 or 0600.
+        let mode = meta.permissions().mode() & 0o7777;
         if mode != 0o400 && mode != 0o600 {
             return Err(format!(
                 "admin token file {shown} has mode {mode:o}: must be 0400 or 0600"
@@ -189,19 +192,82 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Renamed to `target` (atomically, same filesystem), then the
-    /// directory holding it synced so the rename survives a crash.
-    fn persist(mut self, target: &Path) -> io::Result<()> {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::rename(&self.path, target)?;
+    /// Renamed to `name` in the directory `dir` (atomically, same
+    /// filesystem), then `dir` synced so the rename survives a crash.
+    fn persist(mut self, dir: &OwnedFd, name: &str) -> io::Result<()> {
+        rustix::fs::renameat(CWD, self.path.as_path(), dir, name)?;
         self.kept = true;
-        match target.parent() {
-            Some(parent) => File::open(parent)?.sync_all(),
-            None => Ok(()),
-        }
+        rustix::fs::fsync(dir)?;
+        Ok(())
     }
+}
+
+/// The directory `name` under `at`, opened without following a symlink
+/// (`ELOOP`/`ENOTDIR` when it is one).
+fn open_dir(at: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        at,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// The directory `name` under `at`, made when missing (and `at` synced, so
+/// the new entry survives a crash), then opened without following a
+/// symlink.
+fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    match rustix::fs::mkdirat(at, name, mode) {
+        Ok(()) => rustix::fs::fsync(at)?,
+        Err(errno) if errno == Errno::EXIST => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    open_dir(at, name)
+}
+
+/// Holds `<artifacts>/.tmp/.admin.lock` (an exclusive `flock`) while it
+/// lives: one gateway's bridge owns the scratch directory, and only it
+/// sweeps it.
+#[derive(Debug)]
+pub struct ScratchLock {
+    _held: File,
+}
+
+/// The lock file's name under `<artifacts>/.tmp/` (never swept: it does not
+/// start with the scratch prefix).
+const LOCK_NAME: &str = ".admin.lock";
+
+/// The scratch directory claimed: its lock taken (refused at once, nothing
+/// touched, while another gateway's bridge holds it), then what a crash
+/// left of the bridge's scratch files swept. The lock, held for the
+/// bridge's life, and how many files went.
+pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
+    let dir = artifacts.join(".tmp");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(LOCK_NAME);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(no_follow())
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{} is held by another gateway's admin bridge",
+                    path.display()
+                ),
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let swept = sweep_scratch(&dir)?;
+    Ok((ScratchLock { _held: file }, swept))
 }
 
 impl Drop for Scratch {
@@ -212,11 +278,11 @@ impl Drop for Scratch {
     }
 }
 
-/// Remove what a crash left of the bridge's scratch files (its own, by
-/// name) under `<artifacts>/.tmp/`: how many went.
-pub fn sweep_scratch(artifacts: &Path) -> io::Result<usize> {
-    let dir = artifacts.join(".tmp");
-    let entries = match std::fs::read_dir(&dir) {
+/// Remove what a crash left of the bridge's scratch files (its own regular
+/// files, by name; never the lock) in `dir`: how many went. Only under
+/// the lock ([`claim_scratch`]).
+fn sweep_scratch(dir: &Path) -> io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
@@ -227,7 +293,7 @@ pub fn sweep_scratch(artifacts: &Path) -> io::Result<usize> {
         let ours = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(SCRATCH_PREFIX));
+            .is_some_and(|name| name.starts_with(SCRATCH_PREFIX) && name != LOCK_NAME);
         if ours && entry.file_type()?.is_file() {
             std::fs::remove_file(entry.path())?;
             removed += 1;
@@ -339,18 +405,35 @@ impl Admin {
         error(404, "not_found")
     }
 
-    /// `HEAD`: the artifact opened once (no symlink followed), its mtime
-    /// set to now on that descriptor (as a reused artifact's is on the
-    /// integrator's side, so a sweep of old artifacts never takes one a job
-    /// is about to name) and its size read from it. `200` only when the
-    /// mtime was set.
+    /// The artifacts' root (a configured path: followed), opened.
+    fn root(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::fs::openat(
+            CWD,
+            self.artifacts.as_path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    }
+
+    /// `HEAD`: the artifact reached by `openat` from the root, through its
+    /// algorithm and shard directories and to the file, none of them a
+    /// symlink (a symlink anywhere is `404`, and nothing it names is
+    /// touched); its mtime set to now on that descriptor (as a reused
+    /// artifact's is on the integrator's side, so a sweep of old artifacts
+    /// never takes one a job is about to name) and its size read from it.
+    /// `200` only when the mtime was set.
     fn head_artifact(&self, digest: &Digest) -> Response {
-        let path = artifacts::artifact_path(&self.artifacts, digest);
-        let file = match OpenOptions::new()
-            .write(true)
-            .custom_flags(no_follow())
-            .open(&path)
-        {
+        let opened = self.root().and_then(|root| {
+            let algo = open_dir(&root, digest.algo().name())?;
+            let shard = open_dir(&algo, digest.shard())?;
+            Ok(File::from(rustix::fs::openat(
+                &shard,
+                digest.hex(),
+                OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        });
+        let file = match opened {
             Ok(file) => file,
             Err(why) if absent(&why) => return error(404, "not_found"),
             Err(why) => return self.fault("open", &why),
@@ -364,6 +447,15 @@ impl Admin {
             return self.fault("mtime", &why);
         }
         Response::bytes(200, Vec::new()).header(HEADER_ARTIFACT_SIZE, meta.len().to_string())
+    }
+
+    /// The shard directory an artifact goes in: the algorithm and shard
+    /// directories made when missing (each new entry synced into its
+    /// parent), none of them a symlink.
+    fn shard_dir(&self, digest: &Digest) -> io::Result<OwnedFd> {
+        let root = self.root()?;
+        let algo = make_dir(&root, digest.algo().name())?;
+        make_dir(&algo, digest.shard())
     }
 
     /// A new scratch file on the artifacts' filesystem (created here, so a
@@ -399,8 +491,10 @@ impl Admin {
         if got != digest.hex() {
             return error(400, "digest_mismatch");
         }
-        let target = artifacts::artifact_path(&self.artifacts, digest);
-        if let Err(why) = scratch.persist(&target) {
+        let placed = self
+            .shard_dir(digest)
+            .and_then(|shard| scratch.persist(&shard, digest.hex()));
+        if let Err(why) = placed {
             return self.fault("rename", &why);
         }
         json(
@@ -434,7 +528,10 @@ impl Admin {
                 &serde_json::json!({"error": "bad_manifest", "why": why}),
             );
         }
-        if let Err(why) = scratch.persist(&self.artifacts.join(REGISTRY_MANIFEST)) {
+        let placed = self
+            .root()
+            .and_then(|root| scratch.persist(&root, REGISTRY_MANIFEST));
+        if let Err(why) = placed {
             return self.fault("manifest", &why);
         }
         json(200, &serde_json::json!({"ok": true, "size": len}))
@@ -638,8 +735,13 @@ mod tests {
         assert!(AdminToken::load(&path).unwrap().matches(secret.as_bytes()));
         mode(0o400);
         assert!(AdminToken::load(&path).is_ok());
-        for loose in [0o644, 0o640, 0o700, 0o604] {
+        for loose in [0o644, 0o640, 0o700, 0o604, 0o1600, 0o2600, 0o4600] {
             mode(loose);
+            let set = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            if set != loose {
+                // This system would not set that bit: nothing to refuse.
+                continue;
+            }
             let refused = AdminToken::load(&path).unwrap_err();
             assert!(refused.contains("mode"), "{loose:o}: {refused}");
             assert!(!refused.contains(secret), "never the token");
@@ -699,20 +801,46 @@ mod tests {
     }
 
     #[test]
-    fn a_start_sweeps_only_the_bridges_own_scratch_files() {
+    fn one_bridge_owns_the_scratch_directory_and_sweeps_only_its_own_files() {
         let dir = scratch_dir("sweep");
-        assert_eq!(sweep_scratch(&dir).unwrap(), 0, "no .tmp yet");
+        let (held, swept) = claim_scratch(&dir).unwrap();
+        assert_eq!(swept, 0, "nothing to sweep yet");
         let tmp = dir.join(".tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(scratch_name("artifact")), b"half").unwrap();
-        std::fs::write(tmp.join(scratch_name("manifest")), b"half").unwrap();
+        let abandoned = [
+            tmp.join(scratch_name("artifact")),
+            tmp.join(scratch_name("manifest")),
+        ];
+        for file in &abandoned {
+            std::fs::write(file, b"half").unwrap();
+        }
         std::fs::write(tmp.join(".copy-1-2-3"), b"the integrator's").unwrap();
-        assert_eq!(sweep_scratch(&dir).unwrap(), 2);
-        let left: Vec<_> = std::fs::read_dir(&tmp)
+
+        // A second bridge while the first holds the lock: refused, nothing
+        // swept.
+        let refused = claim_scratch(&dir).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+        assert!(
+            abandoned.iter().all(|file| file.exists()),
+            "nothing removed"
+        );
+
+        // Once it is gone, the next start sweeps the bridge's own files,
+        // never the lock or anyone else's.
+        drop(held);
+        let (_held, swept) = claim_scratch(&dir).unwrap();
+        assert_eq!(swept, 2);
+        let mut left: Vec<_> = std::fs::read_dir(&tmp)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(left, [std::ffi::OsString::from(".copy-1-2-3")]);
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                std::ffi::OsString::from(".admin.lock"),
+                std::ffi::OsString::from(".copy-1-2-3"),
+            ]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
