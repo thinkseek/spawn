@@ -581,6 +581,7 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         waits,
         interval: loop_interval(),
         steps_at: None,
+        watermark_held: false,
         resolver: crate::resolve::Resolver::new(approve),
     };
     let mut housekeeping = housekeeping.start()?;
@@ -589,12 +590,9 @@ pub(crate) fn resident_loop(flags: &Flags) -> Result<i32, String> {
         if fleet.wait(&stopping) {
             // The housekeeping first (its storage-bytes script killed, its
             // thread drained), then the fleet's own pending pushes.
-            if !housekeeping.stop_within(DRAIN) {
-                eprintln!(
-                    "spawn loop: loop-housekeeping: still in a call after {} s; left to the exit",
-                    DRAIN.as_secs()
-                );
-            }
+            // A thread still in a call is said and left: the drop below
+            // waits for it no more.
+            let _ = housekeeping.stop_within(DRAIN);
             eprintln!("spawn loop: stopping; pending pushes are made first");
             return Ok(0);
         }
@@ -675,6 +673,11 @@ struct Fleet {
     /// notifications inside one interval is one pass's work, not one run per
     /// event.
     steps_at: Option<std::time::Instant>,
+    /// The last pass read a watermark an open transaction held back: an
+    /// event committed meanwhile (a command's acceptance) is under it as
+    /// soon as that transaction ends, so the wait is short
+    /// ([`WATERMARK_HELD_WAIT`]); a notification may already have come.
+    watermark_held: bool,
 }
 
 impl Fleet {
@@ -707,9 +710,15 @@ impl Fleet {
             }
             self.listener = None;
         }
+        // The watermark, and whether an open transaction holds it back
+        // (the wait after this pass is short then: [`WATERMARK_HELD_WAIT`]).
+        self.watermark_held = false;
         let watermark = match &self.store {
-            Some(open) => match open.watermark() {
-                Ok(watermark) => Some(watermark),
+            Some(open) => match open.watermark_status() {
+                Ok(status) => {
+                    self.watermark_held = status.held;
+                    Some(status.watermark)
+                }
                 Err(error) => {
                     Fleet::fail(&mut errors, "watermark", &error.to_string());
                     None
@@ -805,9 +814,10 @@ impl Fleet {
     /// it runs whenever the watermark moved or its lease says so, never
     /// behind the pass interval the heavier steps keep to.
     ///
-    /// A cost fold beside the passes never holds the watermark back (it
-    /// marks itself as writing no event: `spawn_mark_non_event_tx`), so a
-    /// command committed while one runs is claimed at the next pass.
+    /// A transaction open beside the passes (a cost fold that wrote) holds
+    /// the watermark back, fail-closed; a command committed meanwhile is
+    /// claimed at the first pass after it commits, which comes
+    /// [`WATERMARK_HELD_WAIT`] after a pass that saw the watermark held.
     fn bridge_work(
         &mut self,
         open: &std::sync::Arc<PostgresStore>,
@@ -1041,6 +1051,7 @@ impl Fleet {
                 ))
             })
         };
+        let pause = held_wait(pause, self.watermark_held);
         // A notification on the log ends the wait at once: a hint that the
         // watermark moved, never the record that it did. Without a listener
         // the wait is the interval, and the watermark is still read every
@@ -1108,6 +1119,22 @@ fn bridge_due(round: Worked, lease: Option<Option<i64>>, interval: Duration) -> 
             }
         }
         Some(due) => due,
+    }
+}
+
+/// The longest wait after a pass whose watermark an open transaction held
+/// back (a cost fold, any writer): the event it holds back is read this soon
+/// after that transaction commits, not a pass interval later, and the
+/// notification that announced it, already spent, is not waited for.
+const WATERMARK_HELD_WAIT: Duration = Duration::from_millis(100);
+
+/// The wait after a pass: `pause`, at most [`WATERMARK_HELD_WAIT`] when the
+/// watermark was `held`.
+fn held_wait(pause: Duration, held: bool) -> Duration {
+    if held {
+        pause.min(WATERMARK_HELD_WAIT)
+    } else {
+        pause
     }
 }
 
@@ -1380,7 +1407,9 @@ struct Running {
 
 impl Running {
     /// Stop it and wait, at most `bound`, for its thread to end. True when
-    /// it ended (or had ended); false when it is still in a call.
+    /// it ended (or had ended, or was already left); false when it is still
+    /// in a call: said once, and the thread left to the process's exit, so
+    /// no later stop (the drop) waits for it again.
     fn stop_within(&mut self, bound: Duration) -> bool {
         self.stop.store(true, Ordering::SeqCst);
         (self.cancel)();
@@ -1390,7 +1419,11 @@ impl Running {
         let until = std::time::Instant::now() + bound;
         while !thread.is_finished() {
             if std::time::Instant::now() >= until {
-                self.thread = Some(thread);
+                eprintln!(
+                    "spawn loop: {}: still in a call after {} ms; left to the exit",
+                    self.name,
+                    bound.as_millis()
+                );
                 return false;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1404,13 +1437,8 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.stop_within(DRAIN) {
-            eprintln!(
-                "spawn loop: {}: still in a call after {} s; left to the exit",
-                self.name,
-                DRAIN.as_secs()
-            );
-        }
+        // Said by `stop_within` when the thread is left.
+        let _ = self.stop_within(DRAIN);
     }
 }
 
@@ -1493,8 +1521,8 @@ mod tests {
 
     use super::{
         Beside, COST_RETRY_MS, MAX_FAILURES, MAX_OUTAGE_INTERVALS, Pace, Passed, Schedule, Step,
-        Waited, Worked, backoff, beside, bridge_due, cost_step, pause_unless_stopped, said,
-        stop_on_signal, tick_bridge, wait_unless_stopped,
+        WATERMARK_HELD_WAIT, Waited, Worked, backoff, beside, bridge_due, cost_step, held_wait,
+        pause_unless_stopped, said, stop_on_signal, tick_bridge, wait_unless_stopped,
     };
 
     /// A watch a unit test makes ready or permanently failing.
@@ -1765,9 +1793,28 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(2), "bounded");
         assert!(cancelled.load(Ordering::SeqCst), "cancelled at once");
         assert!(!finished.load(Ordering::SeqCst));
+        // Left once: the drop waits for it no more (not a second bound).
+        let dropped = Instant::now();
+        drop(running);
+        assert!(
+            dropped.elapsed() < Duration::from_millis(100),
+            "the drop did not wait again: {:?}",
+            dropped.elapsed()
+        );
+        // Once its call returns, the thread ends and finishes what it began.
         release.send(()).expect("release");
-        assert!(running.stop_within(Duration::from_secs(10)), "it ends");
-        assert!(finished.load(Ordering::SeqCst), "and finishes");
+        assert!(within(|| finished.load(Ordering::SeqCst)), "and finishes");
+    }
+
+    /// After a pass whose watermark an open transaction held back, the
+    /// wait is [`WATERMARK_HELD_WAIT`] at most; otherwise the pause stands.
+    #[test]
+    fn a_held_watermark_shortens_the_wait() {
+        let interval = Duration::from_millis(500);
+        assert_eq!(held_wait(interval, true), WATERMARK_HELD_WAIT);
+        assert_eq!(held_wait(interval, false), interval);
+        let short = Duration::from_millis(20);
+        assert_eq!(held_wait(short, true), short, "never longer than it was");
     }
 
     /// A cost fold that failed keeps the step's mark: the next pass, on the
@@ -2414,6 +2461,7 @@ mod tests {
             waits,
             interval: crate::config::loop_interval(),
             steps_at: None,
+            watermark_held: false,
             resolver: crate::resolve::Resolver::new(approve),
         }
     }
@@ -2471,12 +2519,12 @@ mod tests {
     }
 
     /// Review H1 of PR #391: a cost fold held open beside the passes (a
-    /// real `spawn_cost_record`, marked as writing no event) holds the
-    /// committed watermark back no longer: a command submitted after it
-    /// moves the watermark and is claimed by `Bridge::work` before the fold
-    /// commits.
+    /// real `spawn_cost_record`) holds the committed watermark back,
+    /// fail-closed, and the pass says so (`watermark_status().held`); the
+    /// wait after it is short, and once the fold commits the command
+    /// submitted meanwhile is read and claimed by `Bridge::work`.
     #[test]
-    fn a_command_is_claimed_while_a_cost_fold_is_open() {
+    fn a_command_is_claimed_soon_after_a_cost_fold_commits() {
         use spawn_core::command::{CommandAction, Submission};
         use spawn_core::event::{ENGINE, EventKind, ModelProfile, NewEvent, Source};
         use spawn_core::id::{
@@ -2557,7 +2605,8 @@ mod tests {
         );
         assert!(errors.is_empty(), "{errors:?}");
 
-        // The cost fold, open.
+        let before = store.watermark().expect("watermark");
+        // The cost fold, open: it holds the watermark back, fail-closed.
         let mut held = fold.transaction().expect("begin");
         let folded: i32 = held
             .query_one(
@@ -2595,18 +2644,39 @@ mod tests {
                 .get(0)
         };
         assert_eq!(pending(&mut watch), 1);
-        let after = store.watermark().expect("watermark");
-        assert!(after > before, "the open fold holds nothing back");
+        let status = store.watermark_status().expect("status");
+        assert!(status.held, "the open fold holds the watermark back");
+        assert_eq!(status.watermark, before, "and nothing past it is read");
+
+        // The pass that saw it held waits a short while, not an interval.
+        fleet.interval = Duration::from_secs(5);
+        fleet.watermark_held = status.held;
+        let stop = AtomicBool::new(false);
+        let waited = Instant::now();
+        assert!(!fleet.wait(&stop));
+        assert!(
+            waited.elapsed() < Duration::from_secs(2),
+            "a short wait: {:?}",
+            waited.elapsed()
+        );
+
+        // The fold commits: the next pass reads past it and claims.
+        held.commit().expect("commit");
+        let status = store.watermark_status().expect("status");
+        assert!(!status.held, "nothing holds it now");
+        assert!(
+            status.watermark > before,
+            "the command's acceptance is read"
+        );
         fleet.bridge_work(
             &store,
-            after,
+            status.watermark,
             super::now_ms(),
             (&mut warnings, &mut notes),
             &mut errors,
         );
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(pending(&mut watch), 0, "claimed before the fold commits");
-        held.commit().expect("commit");
+        assert_eq!(pending(&mut watch), 0, "claimed once the fold committed");
         std::fs::remove_dir_all(&root).expect("remove the root");
     }
 }

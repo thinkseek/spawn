@@ -516,6 +516,35 @@ fn the_script_is_run_bounded_and_stoppable() {
     assert!(begun.elapsed() < Duration::from_secs(20));
 }
 
+/// Review round 3 of #391: a script that starts a process of its own (which
+/// inherits its input pipe) and waits for it, given more than a pipe holds,
+/// is stopped at once with everything it started.
+#[test]
+fn a_script_with_a_child_holding_its_input_is_still_stopped_at_once() {
+    let dir = Scratch(scratch("fake-extents-forks"));
+    let forks = fake(
+        &dir,
+        "forks.py",
+        "import os, subprocess\nsubprocess.Popen(['sleep', '30'])\nos.wait()\n",
+    );
+    let input = json!({"bound_secs": 5, "padding": "x".repeat(8 * 1024 * 1024), "sources": []});
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    let stopped = run_script(&forks, &input, Duration::from_mins(1), &stop);
+    let _ = setter.join();
+    assert_eq!(stopped, Err("stopped by a hold".to_string()));
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "stopped well under its limit: {:?}",
+        begun.elapsed()
+    );
+}
+
 /// Review M4 of PR #391: a script that never reads its input, given more
 /// than a pipe holds, is still stopped at once: its input is written beside
 /// the watch of its stop, never before it.

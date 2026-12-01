@@ -889,10 +889,12 @@ mod tests {
         }
     }
 
-    /// Review M4 and L6 of PR #391: an agent skipped for want of an
-    /// execution whose first execution starts while the count runs, its
-    /// files unchanged, is counted before the count ends; an agent with no
-    /// execution whose files hold no message is marked, and not read again.
+    /// Review M4 and L6 of PR #391 (and round 3): agents skipped for want of
+    /// an execution whose first execution starts while the count runs are
+    /// counted before it ends, over as many rounds as it takes (at most
+    /// RECHECKS), each from its files as they are then (a file written after
+    /// the first scan counts); an agent with no execution whose files hold
+    /// no message is marked, and not read again.
     #[test]
     fn an_execution_started_during_the_count_is_counted_before_it_ends() {
         let url = std::env::var("SPAWN_TEST_DATABASE_URL").expect(
@@ -917,24 +919,50 @@ mod tests {
             let empty = root.join("agent_empty_3");
             std::fs::create_dir_all(&empty).expect("dir");
             write(&empty.join("e.jsonl"), "not json\n");
+            let late = root.join("agent_late_4");
+            std::fs::create_dir_all(&late).expect("dir");
+            write(
+                &late.join("n4.jsonl"),
+                &line("m-z", "x", "2026-11-10T10:40:00.000Z", [7, 0, 0, 0]),
+            );
+            let stranger = root.join("agent_none_2");
 
             let mut reads = 0_usize;
             let lines = count_with(&store, &root, &prices, |names| {
                 reads += 1;
                 let state = store.cost_archive_state(names);
-                if reads == 1 {
-                    // Its first execution starts after the first read.
-                    started(&mut client, "agent_none_2", "exec_x", ten);
-                } else {
-                    assert_eq!(names, ["agent_none_2".to_string()], "the skipped alone");
+                match reads {
+                    1 => {
+                        // After the first read: agent_none_2's first
+                        // execution, and a file the first scan never saw.
+                        started(&mut client, "agent_none_2", "exec_x", ten);
+                        write(
+                            &stranger.join("n2.1.jsonl"),
+                            &line("m-y", "x", "2026-11-10T10:35:00.000Z", [3, 0, 0, 0]),
+                        );
+                    }
+                    2 => {
+                        // Round 1 asks about both, finds agent_none_2;
+                        // agent_late_4's execution starts after it read.
+                        assert_eq!(
+                            names,
+                            ["agent_late_4".to_string(), "agent_none_2".to_string()]
+                        );
+                        started(&mut client, "agent_late_4", "exec_z", ten);
+                    }
+                    3 => {
+                        // Round 2: agent_late_4 alone, found now.
+                        assert_eq!(names, ["agent_late_4".to_string()]);
+                    }
+                    _ => panic!("no round after none is left"),
                 }
                 state
             });
-            assert_eq!(reads, 2, "read once more for the skipped agent");
+            assert_eq!(reads, 3, "the first read and two rounds");
             assert_eq!(
                 timed(lines).0,
-                vec!["cost: counted 4 archived model calls".to_string()],
-                "nothing left skipped"
+                vec!["cost: counted 6 archived model calls".to_string()],
+                "3 of the worker, m-x and m-y (its new file), m-z; nothing skipped"
             );
             let marked: Vec<(String, i64)> = store
                 .cost_archive_files("agent_empty_3")

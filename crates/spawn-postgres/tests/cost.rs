@@ -1427,9 +1427,10 @@ fn called_aside(
 }
 
 /// A call that has nothing to write to the cost record takes no lock: the
-/// archive's messages of an agent with no execution, and a sessions' file
-/// mark with no message, answer while another connection holds the lock.
-/// One with a message to place still waits for it.
+/// archive's messages of an agent with no execution, and a sessions' call
+/// with nothing in it, answer while another connection holds the lock. One
+/// with a message to place, and a sessions' file mark alone (it takes the
+/// lock before a file's row, as every sessions' call does), wait for it.
 #[test]
 fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
     let (store, schema) = store("cost_lock_free");
@@ -1470,14 +1471,19 @@ fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
     let (answer, thread) = called_aside(
         &schema,
         "select spawn_cost_session_record($1, '[]'::jsonb, $2)",
-        (json!({}), mark),
+        (json!({}), json!([])),
     );
     let done = answer
         .recv_timeout(wait)
         .expect("answered while the lock is held")
-        .expect("mark");
+        .expect("nothing");
     thread.join().expect("thread");
     assert_eq!(done["counted"], json!(0), "{done}");
+    let (marked, marking) = called_aside(
+        &schema,
+        "select spawn_cost_session_record($1, '[]'::jsonb, $2)",
+        (json!({}), mark),
+    );
 
     // A message to place: it waits for the lock, then counts.
     let placed = serde_json::to_value([archived(&worker.agent, "msg_c", "model-x", now, 7)])
@@ -1493,6 +1499,10 @@ fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
             .is_err(),
         "no answer while the lock is held"
     );
+    assert!(
+        marked.try_recv().is_err(),
+        "the mark alone waits for the lock too"
+    );
     held.commit().expect("release");
     let done = answer
         .recv_timeout(wait)
@@ -1500,6 +1510,9 @@ fn a_call_with_nothing_to_record_never_waits_for_the_cost_lock() {
         .expect("archive");
     thread.join().expect("thread");
     assert_eq!(done, json!({"counted": 1, "unplaced": 0}));
+    let done = marked.recv_timeout(wait).expect("answered").expect("mark");
+    marking.join().expect("thread");
+    assert_eq!(done["counted"], json!(0), "{done}");
     assert_eq!(
         store
             .cost_session_files()
@@ -1527,18 +1540,26 @@ fn appended(client: &mut impl postgres::GenericClient, session: &str, text: &str
         .get(0)
 }
 
-/// Review H1 of #391, at its root: a cost fold held open
-/// (`spawn_mark_non_event_tx`) writes no event, so the commit watermark,
-/// the global read and the queue's claim go past it at once: an event and
-/// a command committed after it began are read and claimed before it
-/// commits.
-#[test]
-fn a_cost_fold_held_open_holds_back_no_event_and_no_claim() {
-    use spawn_core::command::{CommandAction, Submission};
+/// Whether the global read after `after` returns event `id`.
+fn read_has(store: &PostgresStore, after: i64, id: i64) -> bool {
     use spawn_core::event::GlobalPosition;
-    use spawn_core::id::{IdempotencyKey, Principal};
-    use spawn_core::port::CommandQueue;
+    store
+        .read_global(
+            GlobalPosition(u64::try_from(after).expect("position")),
+            1_000,
+        )
+        .expect("read")
+        .iter()
+        .any(|record| record.position.0 == u64::try_from(id).expect("id"))
+}
 
+/// Review round 3 of #391: an open cost fold that wrote holds the commit
+/// watermark back, fail-closed (an event committed after it began is not
+/// read), and `watermark_status` says it is held; once it commits, the
+/// watermark is past that event, nothing holds it, and the global read
+/// returns it.
+#[test]
+fn an_open_cost_fold_holds_the_watermark_until_it_commits() {
     let (store, schema) = store("cost_fold_watermark");
     let (_mission, _task, worker) = one_task(&store);
     let now = store.database_now_ms().expect("now");
@@ -1560,114 +1581,63 @@ fn a_cost_fold_held_open_holds_back_no_event_and_no_claim() {
         .get(0);
     assert_eq!(folded, 1, "the fold wrote, and holds its transaction open");
 
-    // Committed after the fold began, on other connections.
     let mut other = admin(&schema);
     let event = appended(&mut other, "session_after_fold", "after the fold");
-    let command = store
-        .submit(
-            &Principal::new("human").expect("principal"),
-            &Submission {
-                agent_id: AgentId::new("agent_after_fold").expect("agent"),
-                session_id: SessionId::new("session_after_fold").expect("session"),
-                idempotency_key: IdempotencyKey::new("after-fold-1").expect("key"),
-                action: CommandAction::Input {
-                    text: "hello".to_string(),
-                    tags: Vec::new(),
-                },
-            },
-        )
-        .expect("submit");
-
-    let after = store.watermark().expect("watermark");
-    assert!(
-        after >= event && after > before,
-        "the open fold holds nothing back: {before} -> {after}, event {event}"
-    );
-    let read = store
-        .read_global(
-            GlobalPosition(u64::try_from(before).expect("position")),
-            1_000,
-        )
-        .expect("read");
-    assert!(
-        read.iter()
-            .any(|record| record.position.0 == u64::try_from(event).expect("id")),
-        "the global read returns it at once"
-    );
-    let claimed = store
-        .claim("worker-after-fold", std::time::Duration::from_secs(30))
-        .expect("claim")
-        .expect("a command to claim");
+    let status = store.watermark_status().expect("status");
+    assert!(status.held, "{status:?}");
     assert_eq!(
-        claimed.command_id, command,
-        "claimed before the fold commits"
+        status.watermark, before,
+        "fail-closed: nothing past the fold"
     );
+    assert!(!read_has(&store, before, event), "not read while held");
+
     open.commit().expect("commit");
+    let status = store.watermark_status().expect("status");
+    assert!(!status.held, "{status:?}");
+    assert!(status.watermark >= event, "{status:?} {event}");
+    assert!(read_has(&store, before, event), "read once it committed");
 }
 
-/// The non-event mark holds the transaction to it: an append after the
-/// mark is refused, after a savepoint rolled back too. A mark rolled back
-/// with its own savepoint leaves an ordinary transaction (it may append,
-/// and is held back as any writer).
+/// An idle cost pass (no usage event in its window) and an archive call
+/// of agents with no execution write nothing: they take no transaction id,
+/// so they hold the watermark back for no one.
 #[test]
-fn a_transaction_marked_non_event_may_not_append() {
-    let (store, schema) = store("cost_non_event_append");
+fn an_idle_cost_pass_takes_no_transaction_id() {
+    let (store, schema) = store("cost_idle_pass");
+    let now = store.database_now_ms().expect("now");
     let mut client = admin(&schema);
     let mut open = client.transaction().expect("begin");
-    open.execute("select spawn_mark_non_event_tx()", &[])
-        .expect("mark");
-    open.batch_execute("savepoint s; select 1; rollback to savepoint s")
-        .expect("savepoint");
-    let refused = open
+    let folded: i32 = open
+        .query_one("select spawn_cost_record($1)", &[&prices(3.0)])
+        .expect("fold")
+        .get(0);
+    assert_eq!(folded, 0);
+    let nobody = serde_json::to_value([archived("agent_nobody_9", "msg_a", "model-x", now, 5)])
+        .expect("messages");
+    let archived_now: Value = open
         .query_one(
-            "select out_id from spawn_append_trusted('agent_x', 'session_x', null, 'bridge',
-                                                     null, $1)",
-            &[&json!({"name": "session.noted", "detail": {"text": "no"}})],
+            "select spawn_cost_archive_record($1, $2)",
+            &[&prices(3.0), &nobody],
         )
-        .expect_err("refused");
-    assert_eq!(
-        refused.code().map(postgres::error::SqlState::code),
-        Some("55000"),
-        "{refused}"
-    );
-    open.rollback().expect("rollback");
-
-    // The mark inside a savepoint rolled back: an ordinary transaction.
-    let before = store.watermark().expect("watermark");
-    let mut open = client.transaction().expect("begin");
-    open.batch_execute("savepoint s; select spawn_mark_non_event_tx(); rollback to savepoint s")
-        .expect("mark rolled back");
-    appended(&mut open, "session_ordinary", "allowed");
-    let mut other = admin(&schema);
-    let later = appended(&mut other, "session_later", "later");
+        .expect("archive")
+        .get(0);
+    assert_eq!(archived_now, json!({"counted": 0, "unplaced": 1}));
+    let idle: Value = open
+        .query_one(
+            "select spawn_cost_session_record($1, '[]'::jsonb, '[]'::jsonb)",
+            &[&prices(3.0)],
+        )
+        .expect("sessions")
+        .get(0);
+    assert_eq!(idle["counted"], json!(0));
+    let xid: Option<String> = open
+        .query_one("select pg_current_xact_id_if_assigned()::text", &[])
+        .expect("xid")
+        .get(0);
+    assert_eq!(xid, None, "no transaction id was taken");
     assert!(
-        store.watermark().expect("watermark") < later,
-        "an ordinary writer holds the watermark back"
-    );
-    assert_eq!(store.watermark().expect("watermark"), before);
-    open.commit().expect("commit");
-    assert!(store.watermark().expect("watermark") >= later);
-}
-
-/// A transaction that wrote an event before it was marked is not
-/// released: the watermark waits for its commit.
-#[test]
-fn a_transaction_that_appended_then_marked_still_holds_the_watermark() {
-    let (store, schema) = store("cost_append_then_mark");
-    let before = store.watermark().expect("watermark");
-    let mut client = admin(&schema);
-    let mut open = client.transaction().expect("begin");
-    let first = appended(&mut open, "session_mixed", "first");
-    open.execute("select spawn_mark_non_event_tx()", &[])
-        .expect("mark");
-    let mut other = admin(&schema);
-    let later = appended(&mut other, "session_mixed_later", "later");
-    assert!(first < later);
-    assert_eq!(
-        store.watermark().expect("watermark"),
-        before,
-        "held back until it commits"
+        !store.watermark_status().expect("status").held,
+        "an idle pass holds nothing back"
     );
     open.commit().expect("commit");
-    assert!(store.watermark().expect("watermark") >= later);
 }
