@@ -262,6 +262,9 @@ fn rows_below(below: &str) -> (usize, Range<usize>) {
     let mut rows = below.split('\n');
     let line = rows.next().unwrap_or_default();
     let (inline, beyond) = beside_marker(line, false);
+    if matches!(beyond, Beyond::End) {
+        return (inline, 0..0);
+    }
     let (mut taken, mut count) = (0, 0);
     for row in rows {
         let length = key_row(row).map_or(0, str::len);
@@ -285,10 +288,11 @@ fn rows_below(below: &str) -> (usize, Range<usize>) {
 /// then the full rows above, each with the newline after it. The row touching
 /// the `END` may be the key's short last row, and directly above a `PRIVATE
 /// KEY BLOCK`'s `END` (`block`) an OpenPGP checksum line may sit between them:
-/// `=` and a CRC-24's four base64 characters, nothing else but gutter. Past
-/// gutter alone the rows join the marker's cut, the line's gutter too; past
-/// other text, which stays, they go only [`KEY_RUN`] or more together, in
-/// their own cut (the range).
+/// `=` and a CRC-24's four base64 digits ([`base64_digit`]; three bytes need
+/// no padding), nothing else but gutter. Past gutter alone the rows join the
+/// marker's cut, the line's gutter too; past other text, which stays, they go
+/// only [`KEY_RUN`] or more together (the checksum line is no row), in their
+/// own cut (the range).
 fn rows_above(above: &str, block: bool) -> (usize, Range<usize>) {
     let (rows, line) = above.rsplit_once('\n').unwrap_or(("", above));
     let (inline, beyond) = beside_marker(line, true);
@@ -297,8 +301,7 @@ fn rows_above(above: &str, block: bool) -> (usize, Range<usize>) {
         block
             && unnumbered(row.trim_end_matches(gutter))
                 .strip_prefix('=')
-                .and_then(bare_base64)
-                .is_some_and(|crc| crc.len() == 4)
+                .is_some_and(|crc| crc.len() == 4 && crc.bytes().all(base64_digit))
     };
     let mut taken = rows.next_if(checksum).map_or(0, |row| row.len() + 1);
     let mut count = 0;
@@ -407,14 +410,17 @@ fn key_row(row: &str) -> Option<&str> {
     bare_base64(unnumbered(row.trim_end_matches(gutter)))
 }
 
-/// `token` if it is base64 and nothing else: `A-Za-z0-9+/`, then at most two
-/// `=` (PEM pads the end only).
+/// `token` if it is base64 and nothing else: base64 digits ([`base64_digit`]),
+/// then at most two `=` (PEM pads the end only).
 fn bare_base64(token: &str) -> Option<&str> {
     let data = token.trim_end_matches('=');
-    let base64 = data
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte));
+    let base64 = data.bytes().all(base64_digit);
     (base64 && !data.is_empty() && token.len() - data.len() <= 2).then_some(token)
+}
+
+/// A base64 digit: `A-Za-z0-9+/`. The padding `=` is none.
+fn base64_digit(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"+/".contains(&byte)
 }
 
 /// `row` without the gutter at its start, line numbers and all.
@@ -1523,14 +1529,21 @@ mod tests {
             // On a marker's own line a token of 8 with its padding is full.
             (format!("AKj34G== {end}"), r.to_string()),
             (format!("{begin} AKj34G=="), r.to_string()),
-            // OpenPGP's checksum line, `=` and four characters (digits too),
-            // sits between the key's rows and its END; `=` and five is no
+            // OpenPGP's checksum line, `=` and four base64 digits (`+`, `/`
+            // and digits too), sits between the key's rows and its END, and
+            // is no row of a run past other text; `=` and three or five is no
             // checksum, nor `=` and a space, nor a line above an RSA key's END.
             (
                 format!("Done\nAKj34Gkx\nQQ==\n=HCeX\n{pgp}"),
                 format!("Done\n{r}"),
             ),
             (format!("Done\nQQ==\n=2026\n{pgp}"), format!("Done\n{r}")),
+            (format!("Done\nQQ==\n=HC+/\n{pgp}"), format!("Done\n{r}")),
+            (
+                format!("Deployment\n=HCeX\nA PGP key ends with {pgp} here."),
+                format!("Deployment\n=HCeX\nA PGP key ends with {r} here."),
+            ),
+            (format!("Done\n=abc\n{pgp}"), format!("Done\n=abc\n{r}")),
             (format!("Done\n=HCeXY\n{pgp}"), format!("Done\n=HCeXY\n{r}")),
             (format!("Done\n= 2026\n{pgp}"), format!("Done\n= 2026\n{r}")),
             (format!("Done\n=2026\n{end}"), format!("Done\n=2026\n{r}")),
@@ -1793,6 +1806,17 @@ mod tests {
             (format!("{end}\n$ ls\n{block}"), format!("{r}\n$ ls\n{r}")),
         ] {
             assert_eq!(redact(&text), stored);
+        }
+    }
+
+    #[test]
+    fn pr357_review_padded_output_is_not_a_checksum() {
+        for value in ["=QUI=", "=QQ=="] {
+            let text = format!(
+                "Deployment\nOK\n{value}\nA PGP key ends with -----END PGP PRIVATE KEY BLOCK----- here."
+            );
+            let expected = format!("Deployment\nOK\n{value}\nA PGP key ends with [redacted] here.");
+            assert_eq!(crate::redact::redact(&text), expected);
         }
     }
 }
