@@ -194,14 +194,34 @@ struct Scratch {
     dir: OwnedFd,
     /// Its name there.
     name: String,
-    /// Its path (only to read it back: [`artifacts::manifest_body`]).
-    path: PathBuf,
     kept: bool,
 }
 
 impl Scratch {
     /// Renamed to `name` in the directory `dir` (atomically, same
     /// filesystem), then `dir` synced so the rename survives a crash.
+    /// The file read back whole (at most `most` bytes, and one more to
+    /// tell it was over), opened by `openat` on the scratch directory's
+    /// descriptor (never by its path), not following a symlink and a
+    /// regular file.
+    fn read_back(&self, most: u64) -> io::Result<Vec<u8>> {
+        let file = File::from(rustix::fs::openat(
+            &self.dir,
+            self.name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the scratch file is not a regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(most + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     fn persist(mut self, dir: &OwnedFd, name: &str) -> io::Result<()> {
         rustix::fs::renameat(&self.dir, self.name.as_str(), dir, name)?;
         self.kept = true;
@@ -244,10 +264,38 @@ fn make_dir(at: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     open_dir(at, name)
 }
 
+/// Whether `path` names its directory itself: not empty, no `.` or `..`
+/// component and no trailing `/` (each of which would make the last
+/// component opened something other than the directory named, and walk a
+/// symlink `O_NOFOLLOW` is meant to refuse: `artifacts-link/.`).
+pub fn plain_dir(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = path.as_os_str().as_bytes();
+    !bytes.is_empty()
+        && !bytes.ends_with(b"/")
+        && bytes
+            .split(|&b| b == b'/')
+            .all(|segment| segment != b"." && segment != b"..")
+}
+
 /// The artifacts' root `artifacts`, opened as a directory that is not
-/// itself a symlink (its parents are the configuration's, followed).
+/// itself a symlink (its parents are the configuration's, followed); a
+/// path that does not name it itself ([`plain_dir`]) is refused.
 fn open_root(artifacts: &Path) -> io::Result<OwnedFd> {
+    plain_root(artifacts)?;
     open_dir(CWD, artifacts)
+}
+
+/// [`plain_dir`] of the artifacts' root, as an error.
+fn plain_root(artifacts: &Path) -> io::Result<()> {
+    if plain_dir(artifacts) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the artifacts' directory has a `.` or `..` component or a trailing /",
+        ))
+    }
 }
 
 /// The scratch directory's name under the artifacts' root.
@@ -271,6 +319,8 @@ const LOCK_NAME: &str = ".admin.lock";
 /// bridge holds it), then what a crash left of the bridge's scratch files
 /// swept. The lock, held for the bridge's life, and how many files went.
 pub fn claim_scratch(artifacts: &Path) -> io::Result<(ScratchLock, usize)> {
+    // Before anything is made: a path through `.` or `..` makes nothing.
+    plain_root(artifacts)?;
     std::fs::create_dir_all(artifacts)?;
     let root = open_root(artifacts)?;
     let tmp = make_dir(&root, SCRATCH_DIR)?;
@@ -490,12 +540,10 @@ impl Admin {
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
         )?);
-        let path = self.artifacts.join(SCRATCH_DIR).join(&name);
         Ok((
             Scratch {
                 dir,
                 name,
-                path,
                 kept: false,
             },
             file,
@@ -534,7 +582,9 @@ impl Admin {
     }
 
     /// `PUT` of the registry manifest: checked by the very
-    /// [`artifacts::manifest_body`] that serves it, then renamed into place.
+    /// [`artifacts::manifest_body`] that serves it (read back through the
+    /// scratch directory's descriptor, never its path), then renamed into
+    /// place.
     fn put_manifest(&self, request: &mut Request<'_>, len: u64) -> Response {
         if len > MAX_MANIFEST {
             return error(413, "too_large");
@@ -548,7 +598,11 @@ impl Admin {
             Ok(None) => return error(400, "short_body"),
             Err(why) => return self.fault("manifest", &why),
         }
-        if let Err(refused) = artifacts::manifest_body(&scratch.path, 0) {
+        let bytes = match scratch.read_back(MAX_MANIFEST) {
+            Ok(bytes) => bytes,
+            Err(why) => return self.fault("manifest", &why),
+        };
+        if let Err(refused) = artifacts::manifest_of(&bytes, 0) {
             let why = match refused {
                 artifacts::ManifestError::Invalid(why) => why,
                 artifacts::ManifestError::Missing => "not a regular file".to_string(),
@@ -717,7 +771,11 @@ pub fn spawn_with(
             format!("the admin bridge listens on loopback only, not {local}"),
         ));
     }
-    http::spawn(listener, WORKERS, timeouts, || Worker(Arc::clone(admin)))
+    // Only the bridge's drains stop reading early: an upload still
+    // streaming is cut off in time for its scratch file to be removed.
+    http::spawn_cutting_early(listener, WORKERS, timeouts, http::DRAIN_HEADROOM, || {
+        Worker(Arc::clone(admin))
+    })
 }
 
 /// Whether a request target of the nodes' listener names an admin route:
@@ -883,6 +941,16 @@ mod tests {
         let _ = std::fs::remove_file(&linked);
         std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
         assert!(claim_scratch(&linked).is_err(), "a symlinked root");
+        // Nor through it by a `.`, a `..` or a trailing slash.
+        for through in [
+            linked.join("."),
+            linked.join("sub").join(".."),
+            PathBuf::from(format!("{}/", linked.display())),
+        ] {
+            assert!(!plain_dir(&through), "{}", through.display());
+            assert!(claim_scratch(&through).is_err(), "{}", through.display());
+        }
+        assert!(plain_dir(&dir) && plain_dir(Path::new("/srv/a")));
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
         assert!(!elsewhere.join(LOCK_NAME).exists());
         std::fs::remove_file(&linked).unwrap();

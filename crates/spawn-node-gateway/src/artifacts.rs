@@ -46,6 +46,12 @@ pub fn manifest_body(path: &Path, now: u64) -> Result<Vec<u8>, ManifestError> {
     File::open(path)
         .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes))
         .map_err(|error| ManifestError::Invalid(error.to_string()))?;
+    manifest_of(&bytes, now)
+}
+
+/// [`manifest_body`] of a manifest's bytes already read (at most 1 MiB).
+pub fn manifest_of(bytes: &[u8], now: u64) -> Result<Vec<u8>, ManifestError> {
+    let invalid = |why: &str| ManifestError::Invalid(why.to_string());
     if bytes.len() as u64 > MAX_MANIFEST {
         return Err(invalid("over 1 MiB"));
     }

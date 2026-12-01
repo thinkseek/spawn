@@ -852,8 +852,38 @@ impl AdminBridge {
                 return Err(bad("a header line"));
             }
             let (name, value) = text.split_once(':').ok_or_else(|| bad("a header line"))?;
-            headers.push((name.trim().to_string(), value.trim().to_string()));
+            // A field name is a token, exactly (RFC 9110 §5.1): no space
+            // before the colon, none around it, never trimmed into one.
+            if name.is_empty() || !name.bytes().all(Self::tchar) {
+                return Err(bad("a header's name"));
+            }
+            headers.push((
+                name.to_string(),
+                value.trim_matches([' ', '\t']).to_string(),
+            ));
         }
+    }
+
+    /// Whether `b` may be in a token (RFC 9110 `tchar`).
+    fn tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
     }
 
     /// The status of a status line, strictly: `HTTP/1.1`, a space, exactly
@@ -3406,6 +3436,11 @@ impl Primary {
                     eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
                 }
                 self.reclaim_if_settled(row, &settled, stopped);
+                // A stop seen while the result was reclaimed: settled, but
+                // no verdict returned.
+                if stopped() {
+                    return Settled::Stopped;
+                }
             }
             let word = if verdict.accepted {
                 "accepted"
@@ -3437,6 +3472,9 @@ impl Primary {
         }
         let settled = settle(store, row, &judged);
         self.reclaim_if_settled(row, &settled, stopped);
+        if stopped() {
+            return Settled::Stopped;
+        }
         match &settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \

@@ -247,7 +247,7 @@ impl Config {
             database_url,
             key_file: required(ENV_KEY_FILE)?.into(),
             listen,
-            artifacts: required(ENV_ARTIFACTS)?.into(),
+            artifacts: artifacts_dir(required(ENV_ARTIFACTS)?)?,
             results: required(ENV_RESULTS)?.into(),
             cells,
             public_prefix: normalize_prefix(&public_prefix)?,
@@ -392,6 +392,23 @@ fn is_cell_id(cell: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// [`ENV_ARTIFACTS`]'s directory as given, but never through a `.` or `..`
+/// component or a trailing `/` ([`crate::admin::plain_dir`]): its last
+/// component is opened without following a symlink, which such a path
+/// would defeat (`artifacts-link/.` walks the link). The error names the
+/// setting, never its value.
+fn artifacts_dir(value: String) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if crate::admin::plain_dir(&path) {
+        Ok(path)
+    } else {
+        Err(format!(
+            "{ENV_ARTIFACTS} must name its directory itself: no `.` or `..` component, no \
+             trailing /"
+        ))
+    }
+}
+
 /// A prefix as the gateway strips it: empty, or `/seg/seg` of the target
 /// grammar's path characters, no trailing `/`, no `.` or `..` segment, and
 /// not `/internal` or under it (the admin bridge's routes, which the nodes'
@@ -443,6 +460,33 @@ mod tests {
         (ENV_ARTIFACTS, "/a"),
         (ENV_RESULTS, "/r"),
     ];
+
+    /// The artifacts' directory is named by itself: a `.` or `..`
+    /// component (`artifacts-link/.` would walk a symlink the gateway opens
+    /// without following) or a trailing `/` is refused.
+    #[test]
+    fn the_artifacts_directory_is_named_by_itself() {
+        for refused in [
+            "/srv/artifacts-link/.",
+            "/srv/artifacts-link/..",
+            "/srv/./artifacts",
+            "/srv/../artifacts",
+            "/srv/artifacts/",
+            "artifacts-link/.",
+            ".",
+            "",
+        ] {
+            let mut pairs = BASE.to_vec();
+            pairs.retain(|(name, _)| *name != ENV_ARTIFACTS);
+            pairs.push((ENV_ARTIFACTS, refused));
+            let error = Config::from_env(env(&pairs), &[])
+                .err()
+                .unwrap_or_else(|| panic!("{refused:?} taken"));
+            assert!(error.contains(ENV_ARTIFACTS), "{refused:?}: {error}");
+        }
+        let config = Config::from_env(env(&BASE), &[]).unwrap();
+        assert_eq!(config.artifacts, PathBuf::from("/a"));
+    }
 
     #[test]
     fn defaults_and_overrides() {
