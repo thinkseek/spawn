@@ -98,7 +98,9 @@ pub struct Gateway {
     connector: Connector,
     keys: KeyCache,
     limiter: Limiter,
-    in_flight: InFlight,
+    /// Shared with the admin bridge: a result is never removed while a
+    /// node uploads it.
+    in_flight: Arc<InFlight>,
     db_calls: AtomicU64,
 }
 
@@ -240,7 +242,7 @@ impl Gateway {
             connector: settings.connector,
             keys: KeyCache::default(),
             limiter: Limiter::default(),
-            in_flight: InFlight::default(),
+            in_flight: Arc::new(InFlight::default()),
             db_calls: AtomicU64::new(0),
         }
     }
@@ -265,6 +267,12 @@ impl Gateway {
     /// called).
     pub fn db_calls(&self) -> u64 {
         self.db_calls.load(Ordering::SeqCst)
+    }
+
+    /// The results being uploaded right now, for the admin bridge
+    /// ([`crate::admin::Admin`]) to respect.
+    pub fn in_flight(&self) -> Arc<InFlight> {
+        Arc::clone(&self.in_flight)
     }
 
     /// The key cache.

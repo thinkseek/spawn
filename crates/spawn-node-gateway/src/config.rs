@@ -393,8 +393,10 @@ fn is_cell_id(cell: &str) -> bool {
 }
 
 /// A prefix as the gateway strips it: empty, or `/seg/seg` of the target
-/// grammar's path characters, no trailing `/`, no `.` or `..` segment.
-/// The error names the setting, never its value.
+/// grammar's path characters, no trailing `/`, no `.` or `..` segment, and
+/// not `/internal` or under it (the admin bridge's routes, which the nodes'
+/// listener never serves: such a prefix would shadow every route). The
+/// error names the setting, never its value.
 pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
@@ -408,7 +410,12 @@ pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
         && prefix[1..]
             .split('/')
             .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
-    if ok {
+    if ok && crate::admin::is_internal(prefix) {
+        Err(format!(
+            "{ENV_PUBLIC_PREFIX} (or --public-prefix) must not be /internal or under it: \
+             those are the admin bridge's routes, never served to nodes"
+        ))
+    } else if ok {
         Ok(prefix.to_string())
     } else {
         Err(format!(
@@ -482,6 +489,12 @@ mod tests {
         for bad in ["gw", "/a/../b", "/a//b", "/a%2f"] {
             assert!(normalize_prefix(bad).is_err(), "{bad}");
         }
+        for internal in ["/internal", "/internal/", "/internal/v1", "/internal/gw"] {
+            let error = normalize_prefix(internal).expect_err(internal);
+            assert!(error.contains("/internal"), "{internal}: {error}");
+        }
+        assert_eq!(normalize_prefix("/internals").unwrap(), "/internals");
+        assert_eq!(normalize_prefix("/gw/internal").unwrap(), "/gw/internal");
         let mut pairs = BASE.to_vec();
         pairs.push((ENV_CELLS, "c0,"));
         assert!(Config::from_env(env(&pairs), &[]).is_err());

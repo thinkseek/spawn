@@ -221,23 +221,57 @@ pub(super) enum Spool {
     Bridge(AdminBridge),
 }
 
+/// Why a node's stored result was not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unread {
+    /// Missing, or not the whole result it says it is: the node's fault
+    /// (`unreadable_result`).
+    Unreadable(String),
+    /// The admin bridge could not be read before the judging's deadline (a
+    /// tunnel down, the gateway busy): nobody's fault, nothing settled.
+    Unreached(String),
+}
+
 impl Spool {
-    /// A node's stored result for `job_id` at `lease_epoch` ([`read_stored`]).
-    pub(super) fn read_stored(&self, job_id: &str, lease_epoch: i64) -> Result<Stored, String> {
+    /// A node's stored result for `job_id` at `lease_epoch`
+    /// ([`read_stored`]); through the bridge, transient trouble is tried
+    /// again until `deadline` ([`AdminBridge::read_stored`]).
+    pub(super) fn read_stored(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        deadline: Instant,
+    ) -> Result<Stored, Unread> {
         match self {
-            Self::Shared { results, .. } => read_stored(results, job_id, lease_epoch),
-            Self::Bridge(bridge) => bridge.read_stored(job_id, lease_epoch),
+            Self::Shared { results, .. } => {
+                read_stored(results, job_id, lease_epoch).map_err(Unread::Unreadable)
+            }
+            Self::Bridge(bridge) => bridge.read_stored(job_id, lease_epoch, deadline),
         }
     }
 
-    /// A result read whole: through the bridge its directory on the
-    /// gateway is removed (nothing else there reclaims it); a shared one is
+    /// A result whose judging the ledger has settled: through the bridge
+    /// its directory on the gateway is removed (nothing else there reclaims
+    /// it; a transient failure is tried again a few times); a shared one is
     /// left to `spawn gc`. A failure is said, never the judging's.
     pub(super) fn reclaim(&self, job_id: &str, lease_epoch: i64) {
-        if let Self::Bridge(bridge) = self
-            && let Err(error) = bridge.delete_result(job_id, lease_epoch)
-        {
-            eprintln!("integrate: {error}");
+        let Self::Bridge(bridge) = self else {
+            return;
+        };
+        let mut pause = ADMIN_RETRY_FIRST;
+        for attempt in 1..=ADMIN_RECLAIM_TRIES {
+            match bridge.delete_result(job_id, lease_epoch, Instant::now() + ADMIN_IO) {
+                Ok(()) => return,
+                Err(BridgeFault::Transient(why)) if attempt < ADMIN_RECLAIM_TRIES => {
+                    eprintln!("integrate: {why}; tried again");
+                    std::thread::sleep(pause);
+                    pause *= 2;
+                }
+                Err(fault) => {
+                    eprintln!("integrate: {fault}; the result is left on the gateway");
+                    return;
+                }
+            }
         }
     }
 }
@@ -246,13 +280,115 @@ impl Spool {
 const ADMIN_CONNECT: Duration = Duration::from_secs(10);
 /// How long one read or write on the admin bridge may wait.
 const ADMIN_IO: Duration = Duration::from_mins(2);
+/// How long a `PUT` waits for `100 Continue` (or an early refusal) before
+/// its body is sent anyway.
+const ADMIN_CONTINUE: Duration = Duration::from_secs(3);
 /// The largest answer body read from the bridge (a result's log is at most
 /// 32 MiB).
 const ADMIN_MAX_ANSWER: u64 = 64 * 1024 * 1024;
 /// The fewest bytes of an admin token, as the gateway requires.
 const ADMIN_MIN_TOKEN: usize = 16;
+/// The most bytes of an admin token file.
+const ADMIN_MAX_TOKEN_FILE: u64 = 4096;
 /// The response header of an artifact's size on a `HEAD` hit.
 const ADMIN_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
+/// The first pause before a transient failure is tried again; it doubles,
+/// up to [`ADMIN_RETRY_MOST`].
+const ADMIN_RETRY_FIRST: Duration = Duration::from_millis(500);
+/// The longest pause between two tries.
+const ADMIN_RETRY_MOST: Duration = Duration::from_secs(30);
+/// How many times a result's removal is tried.
+const ADMIN_RECLAIM_TRIES: u32 = 3;
+/// The bridge's error codes said in a diagnostic; anything else of its
+/// answer is never shown.
+const ADMIN_CODES: [&str; 16] = [
+    "unauthorized",
+    "transfer_encoding",
+    "content_length",
+    "unexpected_body",
+    "too_large",
+    "bad_digest",
+    "digest_mismatch",
+    "short_body",
+    "bad_manifest",
+    "bad_result",
+    "bad_result_file",
+    "not_found",
+    "method_not_allowed",
+    "upload_in_flight",
+    "io",
+    "bad_request",
+];
+
+/// Why the bridge gave no answer to use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BridgeFault {
+    /// The connection, the tunnel, a deadline, or the gateway's own
+    /// trouble (`503`, `409` while a node uploads): worth another try.
+    Transient(String),
+    /// An answer another try would not change: a refusal, a missing file,
+    /// a malformed answer, a result that is not whole.
+    Permanent(String),
+}
+
+impl std::fmt::Display for BridgeFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(why) | Self::Permanent(why) => f.write_str(why),
+        }
+    }
+}
+
+/// The socket under one absolute deadline: every read and write waits at
+/// most until it (and at most [`ADMIN_IO`] at a time).
+struct Deadlined<'a> {
+    stream: &'a TcpStream,
+    until: std::cell::Cell<Instant>,
+}
+
+impl<'a> Deadlined<'a> {
+    fn new(stream: &'a TcpStream, until: Instant) -> Self {
+        Self {
+            stream,
+            until: std::cell::Cell::new(until),
+        }
+    }
+
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.get().saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the deadline passed",
+            ))
+        } else {
+            Ok(left.min(ADMIN_IO))
+        }
+    }
+}
+
+impl std::io::Read for Deadlined<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        let mut stream = self.stream;
+        std::io::Read::read(&mut stream, buf)
+    }
+}
+
+impl std::io::Write for Deadlined<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        let mut stream = self.stream;
+        std::io::Write::write(&mut stream, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut stream = self.stream;
+        std::io::Write::flush(&mut stream)
+    }
+}
+
+type AdminReader<'a> = std::io::BufReader<Deadlined<'a>>;
 
 /// The gateway's loopback admin bridge as this host reaches it
 /// (`spawn_node_gateway::admin`): a loopback address (an IP literal: no
@@ -281,6 +417,16 @@ enum Upload<'a> {
     File(&'a Path),
 }
 
+/// What came first after a `PUT`'s head.
+enum Interim {
+    /// `100 Continue`: send the body.
+    Continue,
+    /// Nothing within [`ADMIN_CONTINUE`]: send the body anyway.
+    Silent,
+    /// A final answer (a refusal): no body is sent.
+    Final(AdminAnswer),
+}
+
 /// The bridge's answer.
 struct AdminAnswer {
     status: u16,
@@ -296,10 +442,49 @@ impl AdminAnswer {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The status and the start of the body, for an error.
+    /// The status, and the bridge's error code when it is one of
+    /// [`ADMIN_CODES`]: nothing else of the answer is ever shown.
     fn said(&self) -> String {
-        let body = String::from_utf8_lossy(&self.body[..self.body.len().min(200)]);
-        format!("{} {}", self.status, body.trim())
+        let code = serde_json::from_slice::<Value>(&self.body)
+            .ok()
+            .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+            .filter(|code| ADMIN_CODES.contains(&code.as_str()));
+        match code {
+            Some(code) => format!("{} {code}", self.status),
+            None => self.status.to_string(),
+        }
+    }
+
+    /// This answer as the fault of `what`: transient for the gateway's
+    /// own trouble, permanent otherwise.
+    fn fault(&self, what: &str) -> BridgeFault {
+        let why = format!("{what}: {}", self.said());
+        if matches!(self.status, 409 | 429 | 502 | 503 | 504) {
+            BridgeFault::Transient(why)
+        } else {
+            BridgeFault::Permanent(why)
+        }
+    }
+}
+
+/// An I/O failure of `what`: a malformed answer is permanent, anything else
+/// (a reset, a timeout, a refused connection) transient.
+fn io_fault(what: &str, error: &std::io::Error) -> BridgeFault {
+    let why = format!("{what}: {error}");
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        BridgeFault::Permanent(why)
+    } else {
+        BridgeFault::Transient(why)
+    }
+}
+
+/// A file removed when dropped: a staged artifact, however publishing it
+/// ends.
+struct Discard<'a>(&'a Path);
+
+impl Drop for Discard<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
     }
 }
 
@@ -329,29 +514,47 @@ impl AdminBridge {
         Ok(addr)
     }
 
-    /// The token of `path`: a regular file (not a symlink), nothing for
-    /// group or others, its trimmed content at least [`ADMIN_MIN_TOKEN`]
-    /// visible ASCII bytes. Errors name the file, never its content.
+    /// The token of `path`, read from one descriptor: opened without
+    /// following a symlink, a regular file of mode exactly 0400 or 0600, at
+    /// most [`ADMIN_MAX_TOKEN_FILE`] bytes, its trimmed content at least
+    /// [`ADMIN_MIN_TOKEN`] visible ASCII bytes. Errors name the file, never
+    /// its content.
     fn read_token(path: &Path) -> Result<String, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let shown = path.display();
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|error| format!("{ADMIN_TOKEN_FILE_ENV} {shown}: {error}"))?;
+        let fail = |error: std::io::Error| format!("{ADMIN_TOKEN_FILE_ENV} {shown}: {error}");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                    .bits()
+                    .cast_signed(),
+            )
+            .open(path)
+            .map_err(fail)?;
+        let meta = file.metadata().map_err(fail)?;
         if !meta.file_type().is_file() {
             return Err(format!(
                 "{ADMIN_TOKEN_FILE_ENV} {shown} must be a regular file"
             ));
         }
         let mode = meta.mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if mode != 0o400 && mode != 0o600 {
             return Err(format!(
                 "{ADMIN_TOKEN_FILE_ENV} {shown} has mode {mode:o}: must be 0400 or 0600"
             ));
         }
-        if meta.len() > 4096 {
-            return Err(format!("{ADMIN_TOKEN_FILE_ENV} {shown} is over 4096 bytes"));
+        let mut bytes = Vec::new();
+        file.take(ADMIN_MAX_TOKEN_FILE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(fail)?;
+        if bytes.len() as u64 > ADMIN_MAX_TOKEN_FILE {
+            return Err(format!(
+                "{ADMIN_TOKEN_FILE_ENV} {shown} is over {ADMIN_MAX_TOKEN_FILE} bytes"
+            ));
         }
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("{ADMIN_TOKEN_FILE_ENV} {shown}: {error}"))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{ADMIN_TOKEN_FILE_ENV} {shown} is not UTF-8"))?;
         let token = text.trim();
         if token.len() < ADMIN_MIN_TOKEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(format!(
@@ -362,56 +565,124 @@ impl AdminBridge {
         Ok(token.to_string())
     }
 
-    /// One request, its answer (`Connection: close`). A refusal the bridge
-    /// sends before the whole upload is taken is still read.
-    fn call(&self, method: &str, target: &str, upload: Upload<'_>) -> Result<AdminAnswer, String> {
+    /// One request, its answer (`Connection: close`), everything before
+    /// `deadline`. A `PUT` says `Expect: 100-continue` and sends its body
+    /// only after `100 Continue` (or a short silence); a refusal that comes
+    /// instead is the answer, and no body is sent. A body that cannot be
+    /// sent whole half-closes the connection, and the refusal the bridge
+    /// sent meanwhile is still read.
+    fn call(
+        &self,
+        method: &str,
+        target: &str,
+        upload: Upload<'_>,
+        deadline: Instant,
+    ) -> Result<AdminAnswer, BridgeFault> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
         let what = format!("the admin bridge {method} {target}");
-        let fail = |error: std::io::Error| format!("{what}: {error}");
         let (len, mut body): (Option<u64>, Box<dyn std::io::Read + '_>) = match upload {
             Upload::Empty => (None, Box::new(std::io::empty())),
             Upload::Bytes(bytes) => (Some(bytes.len() as u64), Box::new(bytes)),
             Upload::File(path) => {
-                let file = std::fs::File::open(path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                let len = file
-                    .metadata()
-                    .map_err(|error| format!("{}: {error}", path.display()))?
-                    .len();
+                let local = |error: std::io::Error| {
+                    BridgeFault::Permanent(format!("{}: {error}", path.display()))
+                };
+                let file = std::fs::File::open(path).map_err(local)?;
+                let len = file.metadata().map_err(local)?.len();
                 (Some(len), Box::new(file.take(len)))
             }
         };
-        let stream = TcpStream::connect_timeout(&self.addr, ADMIN_CONNECT).map_err(fail)?;
-        stream.set_read_timeout(Some(ADMIN_IO)).map_err(fail)?;
-        stream.set_write_timeout(Some(ADMIN_IO)).map_err(fail)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(BridgeFault::Transient(format!(
+                "{what}: its deadline passed"
+            )));
+        }
+        let stream = TcpStream::connect_timeout(&self.addr, ADMIN_CONNECT.min(left))
+            .map_err(|error| io_fault(&what, &error))?;
+        let mut writer = Deadlined::new(&stream, deadline);
+        let mut reader = std::io::BufReader::new(Deadlined::new(&stream, deadline));
         let mut head = format!(
             "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
              Connection: close\r\n",
             self.addr, self.token
         );
         if let Some(len) = len {
-            use std::fmt::Write as _;
-            let _ = write!(head, "Content-Length: {len}\r\n");
+            let _ = write!(head, "Content-Length: {len}\r\nExpect: 100-continue\r\n");
         }
         head.push_str("\r\n");
-        let sent = Self::send(&stream, &head, &mut body, len);
-        match (Self::answer(&stream, method == "HEAD"), sent) {
+        writer
+            .write_all(head.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| io_fault(&what, &error))?;
+        let Some(len) = len else {
+            return Self::answer(&mut reader, method == "HEAD")
+                .map_err(|error| io_fault(&what, &error));
+        };
+        match Self::interim(&mut reader, deadline) {
+            Ok(Interim::Final(answer)) => {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                return Ok(answer);
+            }
+            Ok(Interim::Continue | Interim::Silent) => {}
+            Err(error) => return Err(io_fault(&what, &error)),
+        }
+        let sent = Self::send(&mut writer, &mut body, len);
+        if sent.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        match (Self::answer(&mut reader, false), sent) {
             (Ok(answer), _) => Ok(answer),
-            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(fail(error)),
+            (Err(_), Err(error)) | (Err(error), Ok(())) => Err(io_fault(&what, &error)),
         }
     }
 
-    /// The request's head, then its body of `len` bytes.
+    /// What comes first after a `PUT`'s head, waiting at most
+    /// [`ADMIN_CONTINUE`] (within the deadline).
+    fn interim(reader: &mut AdminReader<'_>, deadline: Instant) -> std::io::Result<Interim> {
+        use std::io::BufRead as _;
+        reader
+            .get_ref()
+            .until
+            .set(deadline.min(Instant::now() + ADMIN_CONTINUE));
+        let waited = reader.fill_buf().map(<[u8]>::is_empty);
+        reader.get_ref().until.set(deadline);
+        match waited {
+            Ok(true) => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the bridge closed before answering",
+            )),
+            Ok(false) => {
+                let (status, headers) = Self::head(reader)?;
+                if status == 100 {
+                    Ok(Interim::Continue)
+                } else {
+                    Self::finish(reader, status, headers, false).map(Interim::Final)
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(Interim::Silent)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The body, exactly `len` bytes of it.
     fn send(
-        stream: &TcpStream,
-        head: &str,
+        writer: &mut Deadlined<'_>,
         body: &mut dyn std::io::Read,
-        len: Option<u64>,
+        len: u64,
     ) -> std::io::Result<()> {
         use std::io::Write as _;
-        let mut out = std::io::BufWriter::with_capacity(256 * 1024, stream);
-        out.write_all(head.as_bytes())?;
+        let mut out = std::io::BufWriter::with_capacity(256 * 1024, writer);
         let copied = std::io::copy(body, &mut out)?;
-        if len.is_some_and(|len| copied != len) {
+        if copied != len {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the upload changed while it was sent",
@@ -420,15 +691,18 @@ impl AdminBridge {
         out.flush()
     }
 
-    /// The answer on `stream`: its status line, headers and
-    /// `Content-Length` body (none for a `HEAD`).
-    fn answer(stream: &TcpStream, head_only: bool) -> std::io::Result<AdminAnswer> {
+    /// A status line and its headers.
+    fn head(reader: &mut AdminReader<'_>) -> std::io::Result<(u16, Vec<(String, String)>)> {
         use std::io::BufRead as _;
         let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
-        let mut reader = std::io::BufReader::new(stream);
+        let mut limited = std::io::Read::take(&mut *reader, 16 * 1024);
         let mut line = String::new();
-        let mut head = (&mut reader).take(16 * 1024);
-        head.read_line(&mut line)?;
+        if limited.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the bridge closed before answering",
+            ));
+        }
         let status: u16 = line
             .strip_prefix("HTTP/1.1 ")
             .or_else(|| line.strip_prefix("HTTP/1.0 "))
@@ -438,37 +712,74 @@ impl AdminBridge {
         let mut headers = Vec::new();
         loop {
             line.clear();
-            if head.read_line(&mut line)? == 0 {
+            if limited.read_line(&mut line)? == 0 {
                 return Err(bad("the answer's head ended early"));
             }
             let text = line.trim_end_matches(['\r', '\n']);
             if text.is_empty() {
-                break;
+                return Ok((status, headers));
             }
             let (name, value) = text.split_once(':').ok_or_else(|| bad("a header line"))?;
             headers.push((name.trim().to_string(), value.trim().to_string()));
         }
+    }
+
+    /// The final answer on `reader` (a stray `100 Continue` skipped).
+    fn answer(reader: &mut AdminReader<'_>, head_only: bool) -> std::io::Result<AdminAnswer> {
+        loop {
+            let (status, headers) = Self::head(reader)?;
+            if status != 100 {
+                return Self::finish(reader, status, headers, head_only);
+            }
+        }
+    }
+
+    /// An answer's body: framed by exactly one `Content-Length` of digits,
+    /// never by a `Transfer-Encoding`; none for a `HEAD`.
+    fn finish(
+        reader: &mut AdminReader<'_>,
+        status: u16,
+        headers: Vec<(String, String)>,
+        head_only: bool,
+    ) -> std::io::Result<AdminAnswer> {
+        let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+        let named = |name: &str| {
+            headers
+                .iter()
+                .filter(|(field, _)| field.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        if !named("Transfer-Encoding").is_empty() {
+            return Err(bad("an answer with a Transfer-Encoding"));
+        }
+        let lengths = named("Content-Length");
+        if lengths.len() > 1 {
+            return Err(bad("an answer with a repeated Content-Length"));
+        }
         let mut answer = AdminAnswer {
             status,
-            headers,
+            headers: Vec::new(),
             body: Vec::new(),
         };
-        if head_only {
-            return Ok(answer);
+        if !head_only {
+            let len: u64 = lengths
+                .first()
+                .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| bad("an answer without one Content-Length"))?;
+            if len > ADMIN_MAX_ANSWER {
+                return Err(bad("an answer over 64 MiB"));
+            }
+            std::io::Read::take(&mut *reader, len).read_to_end(&mut answer.body)?;
+            if answer.body.len() as u64 != len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the answer's body ended early",
+                ));
+            }
         }
-        let len: u64 = answer
-            .header("Content-Length")
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| bad("no Content-Length"))?;
-        if len > ADMIN_MAX_ANSWER {
-            return Err(bad("an answer over 64 MiB"));
-        }
-        let mut body = Vec::new();
-        (&mut reader).take(len).read_to_end(&mut body)?;
-        if body.len() as u64 != len {
-            return Err(bad("the answer's body ended early"));
-        }
-        answer.body = body;
+        answer.headers = headers;
         Ok(answer)
     }
 
@@ -478,74 +789,141 @@ impl AdminBridge {
 
     /// The size of the gateway's artifact `digest` (its mtime refreshed
     /// there), or None when it holds none.
-    pub(super) fn head_artifact(&self, digest: &Digest) -> Result<Option<u64>, String> {
+    pub(super) fn head_artifact(
+        &self,
+        digest: &Digest,
+        deadline: Instant,
+    ) -> Result<Option<u64>, BridgeFault> {
         let target = Self::artifact_target(digest);
-        let answer = self.call("HEAD", &target, Upload::Empty)?;
+        let what = format!("the admin bridge HEAD {target}");
+        let answer = self.call("HEAD", &target, Upload::Empty, deadline)?;
         match answer.status {
             200 => answer
                 .header(ADMIN_ARTIFACT_SIZE)
+                .filter(|size| size.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|size| size.parse().ok())
                 .map(Some)
-                .ok_or_else(|| format!("the admin bridge HEAD {target}: no size")),
+                .ok_or_else(|| BridgeFault::Permanent(format!("{what}: no size"))),
             404 => Ok(None),
-            _ => Err(format!("the admin bridge HEAD {target}: {}", answer.said())),
+            _ => Err(answer.fault(&what)),
         }
     }
 
     /// `file` as the artifact `published`: skipped when the gateway holds
-    /// it whole already (a cache hit), uploaded otherwise.
+    /// it whole already (a cache hit), uploaded otherwise; within a
+    /// deadline of its size at 1 MiB/s at the least.
     pub(super) fn publish(&self, file: &Path, published: &Published) -> Result<(), String> {
-        if self.head_artifact(&published.digest)? == Some(published.size) {
+        let deadline =
+            Instant::now() + ADMIN_IO + Duration::from_secs(published.size / (1024 * 1024));
+        if self
+            .head_artifact(&published.digest, deadline)
+            .map_err(|fault| fault.to_string())?
+            == Some(published.size)
+        {
             return Ok(());
         }
         let target = Self::artifact_target(&published.digest);
-        let answer = self.call("PUT", &target, Upload::File(file))?;
+        let answer = self
+            .call("PUT", &target, Upload::File(file), deadline)
+            .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
             Ok(())
         } else {
-            Err(format!("the admin bridge PUT {target}: {}", answer.said()))
+            Err(answer
+                .fault(&format!("the admin bridge PUT {target}"))
+                .to_string())
         }
     }
 
     /// The registry manifest's bytes, put where the gateway serves them.
     pub(super) fn put_manifest(&self, bytes: &[u8]) -> Result<(), String> {
         let target = "/internal/v1/registry-manifest";
-        let answer = self.call("PUT", target, Upload::Bytes(bytes))?;
+        let answer = self
+            .call(
+                "PUT",
+                target,
+                Upload::Bytes(bytes),
+                Instant::now() + ADMIN_IO,
+            )
+            .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
             Ok(())
         } else {
-            Err(format!("the admin bridge PUT {target}: {}", answer.said()))
+            Err(answer
+                .fault(&format!("the admin bridge PUT {target}"))
+                .to_string())
         }
     }
 
     /// One file of a stored result.
-    fn result_file(&self, job_id: &str, lease_epoch: i64, file: &str) -> Result<Vec<u8>, String> {
+    fn result_file(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        file: &str,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, BridgeFault> {
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}/{file}");
-        let answer = self.call("GET", &target, Upload::Empty)?;
+        let answer = self.call("GET", &target, Upload::Empty, deadline)?;
         match answer.status {
             200 => Ok(answer.body),
-            _ => Err(format!("the admin bridge GET {target}: {}", answer.said())),
+            _ => Err(answer.fault(&format!("the admin bridge GET {target}"))),
         }
     }
 
-    /// [`read_stored`] over the bridge.
-    pub(super) fn read_stored(&self, job_id: &str, lease_epoch: i64) -> Result<Stored, String> {
-        let line = self.result_file(job_id, lease_epoch, "meta.json")?;
-        let meta = stored_meta(&line, job_id, lease_epoch)?;
-        let log = self.result_file(job_id, lease_epoch, "log")?;
-        bound_log(meta, log)
+    /// One try of [`read_stored`] over the bridge: a result that is not
+    /// whole is a permanent fault.
+    fn try_read_stored(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        deadline: Instant,
+    ) -> Result<Stored, BridgeFault> {
+        let line = self.result_file(job_id, lease_epoch, "meta.json", deadline)?;
+        let meta = stored_meta(&line, job_id, lease_epoch).map_err(BridgeFault::Permanent)?;
+        let log = self.result_file(job_id, lease_epoch, "log", deadline)?;
+        bound_log(meta, log).map_err(BridgeFault::Permanent)
+    }
+
+    /// [`read_stored`] over the bridge: transient trouble tried again (a
+    /// pause doubling from [`ADMIN_RETRY_FIRST`]) until `deadline`
+    /// ([`Unread::Unreached`] then); a missing or broken result is the
+    /// node's ([`Unread::Unreadable`]).
+    pub(super) fn read_stored(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        deadline: Instant,
+    ) -> Result<Stored, Unread> {
+        let mut pause = ADMIN_RETRY_FIRST;
+        loop {
+            match self.try_read_stored(job_id, lease_epoch, deadline) {
+                Ok(stored) => return Ok(stored),
+                Err(BridgeFault::Permanent(why)) => return Err(Unread::Unreadable(why)),
+                Err(BridgeFault::Transient(why)) => {
+                    if Instant::now() + pause >= deadline {
+                        return Err(Unread::Unreached(why));
+                    }
+                    eprintln!("integrate: {why}; read again in {} ms", pause.as_millis());
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(ADMIN_RETRY_MOST);
+                }
+            }
+        }
     }
 
     /// The gateway's directory of a result removed (gone already is fine).
-    pub(super) fn delete_result(&self, job_id: &str, lease_epoch: i64) -> Result<(), String> {
+    pub(super) fn delete_result(
+        &self,
+        job_id: &str,
+        lease_epoch: i64,
+        deadline: Instant,
+    ) -> Result<(), BridgeFault> {
         let target = format!("/internal/v1/results/{job_id}.{lease_epoch}");
-        let answer = self.call("DELETE", &target, Upload::Empty)?;
+        let answer = self.call("DELETE", &target, Upload::Empty, deadline)?;
         match answer.status {
             200 | 404 => Ok(()),
-            _ => Err(format!(
-                "the admin bridge DELETE {target}: {}",
-                answer.said()
-            )),
+            _ => Err(answer.fault(&format!("the admin bridge DELETE {target}"))),
         }
     }
 }
@@ -659,15 +1037,17 @@ impl Artifacts {
     /// unless the gateway holds it already (its `HEAD` refreshes the mtime
     /// there) and removed here.
     pub(super) fn put_file(&self, file: &Path) -> Result<Published, String> {
+        // Staged for the bridge, the file never stays: removed however
+        // hashing or publishing it ends.
+        let _staged = self.bridge.as_ref().map(|_| Discard(file));
         let (hex, size) =
             hash_file(file).map_err(|error| format!("{}: {error}", file.display()))?;
         let digest = Digest::parse(&format!("sha256:{hex}"))
             .map_err(|error| format!("digest: {error:?}"))?;
         if let Some(bridge) = &self.bridge {
             let published = Published { digest, size };
-            let sent = bridge.publish(file, &published);
-            let _ = std::fs::remove_file(file);
-            return sent.map(|()| published);
+            bridge.publish(file, &published)?;
+            return Ok(published);
         }
         let target = self.path_of(&digest);
         if let Some(parent) = target.parent() {
@@ -707,7 +1087,7 @@ impl Artifacts {
         let digest = Digest::parse(words.next()?).ok()?;
         let size: u64 = words.next()?.parse().ok()?;
         if let Some(bridge) = &self.bridge {
-            return match bridge.head_artifact(&digest) {
+            return match bridge.head_artifact(&digest, Instant::now() + ADMIN_IO) {
                 Ok(Some(present)) if present == size => {
                     let _ = touch_mtime(&cache_path);
                     Some(Published { digest, size })
@@ -2717,7 +3097,14 @@ impl Primary {
                         ),
                     };
                 }
-                Look::Completed => match self.completed(store, task, &row, given, test_database) {
+                Look::Completed => match self.completed(
+                    store,
+                    task,
+                    &row,
+                    given,
+                    test_database,
+                    started + self.settings.limit,
+                ) {
                     Settled::Believed(outcome) => return outcome,
                     Settled::Requeued => since = Instant::now(),
                     Settled::Local(why) => return PrimaryOutcome::Local { why },
@@ -2747,6 +3134,9 @@ impl Primary {
     /// does not believe is a valid run, judged again here; anything else
     /// is settled on the ledger (strike, exclusion, poison pill) and
     /// either waits for another node or is judged here.
+    /// `deadline` bounds the reading of the stored result (the judging's
+    /// own); the gateway's copy of it is reclaimed only once the ledger
+    /// confirms the run settled ([`Self::reclaim_if_settled`]).
     pub(super) fn completed(
         &self,
         store: &PostgresStore,
@@ -2754,22 +3144,12 @@ impl Primary {
         row: &RemoteJob,
         given: &Value,
         test_database: bool,
+        deadline: Instant,
     ) -> Settled {
         let job_id = &row.job_id;
-        let stored = match self.settings.spool.read_stored(job_id, row.lease_epoch) {
-            Ok(stored) => {
-                // Read whole: what the gateway keeps of it is no longer
-                // needed (the bridge's spool is reclaimed now).
-                self.settings.spool.reclaim(job_id, row.lease_epoch);
-                stored
-            }
-            Err(error) => {
-                let unread = Judged::unreadable(error.clone());
-                if let Err(error) = settle(store, row, &unread) {
-                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
-                }
-                return Settled::Local(format!("{job_id}'s result cannot be read: {error}"));
-            }
+        let stored = match self.stored_of(store, task, row, deadline) {
+            Ok(stored) => stored,
+            Err(settled) => return settled,
         };
         let judged = judge_stored(&stored, given);
         let node = node_name_of(store, row, &stored);
@@ -2790,8 +3170,12 @@ impl Primary {
                         "node {node}'s rejection on {job_id} names no failure of the work's"
                     ));
                 }
-            } else if let Err(error) = settle(store, row, &judged) {
-                eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
+            } else {
+                let settled = settle(store, row, &judged);
+                if let Err(error) = &settled {
+                    eprintln!("integrate: task {task}'s node gate {job_id} on {node}: {error}");
+                }
+                self.reclaim_if_settled(row, &settled);
             }
             let word = if verdict.accepted {
                 "accepted"
@@ -2819,6 +3203,7 @@ impl Primary {
             };
         }
         let settled = settle(store, row, &judged);
+        self.reclaim_if_settled(row, &settled);
         match &settled {
             Ok(Some(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: task {task}'s node gate {job_id} on {node}: {} ({}): strike {}, \
@@ -2845,6 +3230,51 @@ impl Primary {
                 "node {node} gave no verdict to believe on {job_id}: {} ({})",
                 judged.evidence, judged.reason
             )),
+        }
+    }
+
+    /// `row`'s stored result, or what its absence comes to: a result that
+    /// is missing or not whole is the node's fault (settled so); one the
+    /// admin bridge could not deliver before `deadline` is nobody's (nothing
+    /// settled, the node not struck), and judged here.
+    fn stored_of(
+        &self,
+        store: &PostgresStore,
+        task: i64,
+        row: &RemoteJob,
+        deadline: Instant,
+    ) -> Result<Stored, Settled> {
+        let job_id = &row.job_id;
+        match self
+            .settings
+            .spool
+            .read_stored(job_id, row.lease_epoch, deadline)
+        {
+            Ok(stored) => Ok(stored),
+            Err(Unread::Unreadable(error)) => {
+                let settled = settle(store, row, &Judged::unreadable(error.clone()));
+                if let Err(error) = &settled {
+                    eprintln!("integrate: task {task}'s node gate {job_id}: {error}");
+                }
+                self.reclaim_if_settled(row, &settled);
+                Err(Settled::Local(format!(
+                    "{job_id}'s result cannot be read: {error}"
+                )))
+            }
+            Err(Unread::Unreached(error)) => Err(Settled::Local(format!(
+                "{job_id}'s result could not be fetched through the admin bridge before the \
+                 judging's deadline (its node is not struck): {error}"
+            ))),
+        }
+    }
+
+    /// The gateway's copy of `row`'s result reclaimed once the ledger
+    /// confirmed the run settled (its valid run recorded, or its fault
+    /// applied): never before, so a crash or a ledger error loses no result
+    /// the epoch still needs.
+    fn reclaim_if_settled(&self, row: &RemoteJob, settled: &Result<Option<FaultOutcome>, String>) {
+        if matches!(settled, Ok(None | Some(FaultOutcome::Applied { .. }))) {
+            self.settings.spool.reclaim(&row.job_id, row.lease_epoch);
         }
     }
 

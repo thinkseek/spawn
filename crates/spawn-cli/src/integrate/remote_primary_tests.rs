@@ -1988,6 +1988,19 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
     }
     let open = text(open);
     let missing = text(dir.0.join("missing.token"));
+    // Owner-executable, a link to a good token, one byte over the most.
+    let exec = dir.0.join("exec.token");
+    std::fs::write(&exec, format!("{ADMIN_TOKEN}\n")).unwrap();
+    let link = dir.0.join("link.token");
+    std::os::unix::fs::symlink(token, &link).unwrap();
+    let huge = dir.0.join("huge.token");
+    std::fs::write(&huge, "x".repeat(4097)).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (exec, link, huge) = (text(exec), text(link), text(huge));
     let mut refused: Vec<Vec<(&'static str, &'static str)>> = Vec::new();
     for url in [
         "http://0.0.0.0:18097",
@@ -2024,7 +2037,7 @@ fn the_primary_path_reaches_a_remote_gateway_through_its_admin_bridge_only_whole
     );
     refused.push([bridge(url), vec![(remote::RESULTS_ENV, "/r")]].concat());
     // A token file that is not one.
-    for file in ["relative.token", short, open, missing] {
+    for file in ["relative.token", short, open, missing, exec, link, huge] {
         refused.push(vec![
             ("SPAWN_GATE_REMOTE", "node"),
             (remote::ADMIN_URL_ENV, url),
@@ -2068,39 +2081,48 @@ struct BridgeState {
     calls: Vec<(String, String, bool)>,
     artifacts: std::collections::HashMap<String, Vec<u8>>,
     manifest: Option<Vec<u8>>,
-    /// `<job>.<epoch>/<file>` to its bytes.
-    results: std::collections::BTreeMap<String, Vec<u8>>,
+    /// The next this many result reads are answered `503` (the gateway
+    /// busy, a tunnel's blip).
+    busy_reads: usize,
 }
 
 /// A loopback admin bridge answering as the gateway's does (a real HTTP
-/// listener on 127.0.0.1), recording every request.
+/// listener on 127.0.0.1, `100 Continue` included), its results a real
+/// directory as the gateway's spool is, recording every request.
 struct FakeBridge {
     url: String,
+    results: PathBuf,
     state: Arc<std::sync::Mutex<BridgeState>>,
     server: Arc<tiny_http::Server>,
     serving: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FakeBridge {
-    fn start() -> Self {
+    fn start(results: PathBuf) -> Self {
+        std::fs::create_dir_all(&results).expect("the results directory");
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("listen"));
         let addr = server.server_addr().to_ip().expect("an IP address");
         let state = Arc::new(std::sync::Mutex::new(BridgeState::default()));
-        let (listening, shared) = (Arc::clone(&server), Arc::clone(&state));
+        let (listening, shared, spool) = (Arc::clone(&server), Arc::clone(&state), results.clone());
         let serving = std::thread::spawn(move || {
             for request in listening.incoming_requests() {
-                Self::answer(&shared, request);
+                Self::answer(&shared, &spool, request);
             }
         });
         Self {
             url: format!("http://{addr}"),
+            results,
             state,
             server,
             serving: Some(serving),
         }
     }
 
-    fn answer(state: &std::sync::Mutex<BridgeState>, mut request: tiny_http::Request) {
+    fn answer(
+        state: &std::sync::Mutex<BridgeState>,
+        spool: &Path,
+        mut request: tiny_http::Request,
+    ) {
         use std::io::Read as _;
         use tiny_http::{Header, Response};
         let method = request.method().as_str().to_string();
@@ -2113,6 +2135,7 @@ impl FakeBridge {
             .collect::<Vec<_>>()
             == [format!("Bearer {ADMIN_TOKEN}")];
         let mut body = Vec::new();
+        // Says `100 Continue` to a client that expects it.
         let _ = request.as_reader().read_to_end(&mut body);
         let mut state = state.lock().unwrap();
         state
@@ -2140,23 +2163,21 @@ impl FakeBridge {
             status(200)
         } else if let Some(rest) = target.strip_prefix("/internal/v1/results/") {
             match (method.as_str(), rest.split_once('/')) {
-                ("GET", Some(_)) => match state.results.get(rest) {
+                ("GET", Some(_)) if state.busy_reads > 0 => {
+                    state.busy_reads -= 1;
+                    Response::from_data(b"{\"error\":\"io\"}".to_vec()).with_status_code(503)
+                }
+                ("GET", Some((name, file))) => match std::fs::read(spool.join(name).join(file)) {
                     // Content-Length framed, as the gateway answers.
-                    Some(bytes) => Response::from_data(bytes.clone())
+                    Ok(bytes) => Response::from_data(bytes)
                         .with_status_code(200)
                         .with_chunked_threshold(usize::MAX),
-                    None => status(404),
+                    Err(_) => status(404),
                 },
-                ("DELETE", None) => {
-                    let prefix = format!("{rest}/");
-                    let before = state.results.len();
-                    state.results.retain(|key, _| !key.starts_with(&prefix));
-                    status(if state.results.len() < before {
-                        200
-                    } else {
-                        404
-                    })
-                }
+                ("DELETE", None) => match std::fs::remove_dir_all(spool.join(rest)) {
+                    Ok(()) => status(200),
+                    Err(_) => status(404),
+                },
                 _ => status(400),
             }
         } else {
@@ -2169,8 +2190,7 @@ impl FakeBridge {
     /// The requests since the last look, as `METHOD target`; every one
     /// carried the token.
     fn take_calls(&self) -> Vec<String> {
-        let mut state = self.state.lock().unwrap();
-        let calls = std::mem::take(&mut state.calls);
+        let calls = std::mem::take(&mut self.state.lock().unwrap().calls);
         calls
             .into_iter()
             .map(|(method, target, authorized)| {
@@ -2178,6 +2198,10 @@ impl FakeBridge {
                 format!("{method} {target}")
             })
             .collect()
+    }
+
+    fn bridge(&self, dir: &Path) -> remote::AdminBridge {
+        remote::AdminBridge::new(&self.url, &token_file(dir, ADMIN_TOKEN)).expect("the bridge")
     }
 }
 
@@ -2194,6 +2218,26 @@ fn core_sha256(bytes: &[u8]) -> String {
     spawn_core::node_proto::codec::sha256_hex(bytes)
 }
 
+/// A long deadline for a test's read.
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+/// A node's stored result for `job` at `epoch` in the spool `results`.
+fn store_one(results: &Path, job: &str, epoch: i64) -> (ResultMeta, Vec<u8>) {
+    let (meta, log) = fixtures::meta(
+        job,
+        epoch,
+        Some(0),
+        Some(fixtures::verdict_on("accepted", fixtures::BASE, fixtures::CANDIDATE).as_str()),
+        "| out\n",
+        "warn\n",
+        Some(&fixtures::job_inputs()),
+    );
+    fixtures::store_result(results, &meta, &log);
+    (meta, log)
+}
+
 /// The integrator's side of the bridge against a real loopback listener:
 /// an artifact is uploaded once (a second publication is one `HEAD`, the
 /// cache hit), nothing stays staged here, the registry manifest is put, a
@@ -2202,13 +2246,12 @@ fn core_sha256(bytes: &[u8]) -> String {
 #[test]
 fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     let dir = Scratch::new("admin-bridge");
-    let fake = FakeBridge::start();
-    let bridge =
-        remote::AdminBridge::new(&fake.url, &token_file(&dir.0, ADMIN_TOKEN)).expect("the bridge");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let bridge = fake.bridge(&dir.0);
     let staging = dir.0.join("staging");
     let artifacts = remote::Artifacts::bridged(staging.clone(), bridge.clone());
 
-    // An artifact: a miss, so uploaded.
+    // An artifact: a miss, so uploaded (after 100 Continue).
     let source = dir.0.join("package-lock.json");
     let content: Vec<u8> = (0..200_000_u32).map(|n| (n % 247) as u8).collect();
     std::fs::write(&source, &content).unwrap();
@@ -2267,27 +2310,18 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
 
     // A node's result, read back over the bridge and reclaimed.
     let job = "gate-0123456789ab-k3x9q2ma";
-    let (meta, log) = fixtures::meta(
-        job,
-        3,
-        Some(0),
-        Some(fixtures::verdict_on("accepted", fixtures::BASE, fixtures::CANDIDATE).as_str()),
-        "| out\n",
-        "warn\n",
-        Some(&fixtures::job_inputs()),
-    );
-    let mut line = meta.to_bytes();
-    line.push(b'\n');
-    {
-        let mut state = fake.state.lock().unwrap();
-        state.results.insert(format!("{job}.3/meta.json"), line);
-        state.results.insert(format!("{job}.3/log"), log.clone());
-    }
+    let (meta, log) = store_one(&fake.results, job, 3);
     let spool = remote::Spool::Bridge(bridge);
-    let stored = spool.read_stored(job, 3).expect("read back");
+    let stored = spool.read_stored(job, 3, soon()).expect("read back");
     assert_eq!(stored.meta, meta);
     assert_eq!(stored.log, log);
-    assert!(spool.read_stored(job, 2).is_err(), "another epoch");
+    assert!(
+        matches!(
+            spool.read_stored(job, 2, soon()),
+            Err(remote::Unread::Unreadable(_))
+        ),
+        "another epoch: missing, the node's"
+    );
     spool.reclaim(job, 3);
     assert_eq!(
         fake.take_calls(),
@@ -2298,18 +2332,274 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
             format!("DELETE /internal/v1/results/{job}.3"),
         ]
     );
-    assert!(fake.state.lock().unwrap().results.is_empty(), "reclaimed");
-    assert!(spool.read_stored(job, 3).is_err(), "gone");
+    assert!(!fake.results.join(format!("{job}.3")).exists(), "reclaimed");
+    assert!(spool.read_stored(job, 3, soon()).is_err(), "gone");
     spool.reclaim(job, 3);
     let _ = fake.take_calls();
 
     // Another token: refused, and said without the token.
     let other = "another-token-of-enough-length";
     let wrong = remote::AdminBridge::new(&fake.url, &token_file(&dir.0, other)).unwrap();
-    let refused = wrong.head_artifact(&first.digest).expect_err("401");
+    let refused = wrong.head_artifact(&first.digest, soon()).expect_err("401");
+    assert!(matches!(refused, remote::BridgeFault::Permanent(_)));
+    let refused = refused.to_string();
     assert!(refused.contains("401"), "{refused}");
     assert!(!refused.contains(other) && !refused.contains(ADMIN_TOKEN));
     let calls = std::mem::take(&mut fake.state.lock().unwrap().calls);
     assert_eq!(calls.len(), 1);
     assert!(!calls[0].2, "sent without the bridge's token");
+}
+
+/// A gateway busy (`503`) or a tunnel's blip while a result is read is
+/// tried again within the judging's deadline, never the node's fault; past
+/// the deadline it is [`remote::Unread::Unreached`], and nothing is
+/// removed.
+#[test]
+fn transient_bridge_trouble_is_tried_again_and_never_the_nodes_fault() {
+    let dir = Scratch::new("admin-retry");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let (meta, _) = store_one(&fake.results, job, 1);
+    fake.state.lock().unwrap().busy_reads = 2;
+    let stored = spool
+        .read_stored(job, 1, soon())
+        .expect("read on the third try");
+    assert_eq!(stored.meta, meta);
+    let calls = fake.take_calls();
+    let meta_reads = format!("GET /internal/v1/results/{job}.1/meta.json");
+    assert_eq!(
+        calls.iter().filter(|call| **call == meta_reads).count(),
+        3,
+        "{calls:?}"
+    );
+
+    fake.state.lock().unwrap().busy_reads = usize::MAX;
+    let started = Instant::now();
+    let unread = spool.read_stored(job, 1, Instant::now() + Duration::from_millis(1200));
+    assert!(
+        matches!(unread, Err(remote::Unread::Unreached(_))),
+        "{unread:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "within its deadline"
+    );
+    assert!(
+        fake.take_calls()
+            .iter()
+            .all(|call| call.starts_with("GET ")),
+        "nothing removed"
+    );
+    assert!(fake.results.join(format!("{job}.1")).exists());
+
+    // Nobody listening at all: transient too.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        remote::Spool::Bridge(
+            remote::AdminBridge::new(&format!("http://{addr}"), &token_file(&dir.0, ADMIN_TOKEN))
+                .unwrap(),
+        )
+    };
+    let unread = gone.read_stored(job, 1, Instant::now() + Duration::from_millis(700));
+    assert!(
+        matches!(unread, Err(remote::Unread::Unreached(_))),
+        "{unread:?}"
+    );
+}
+
+/// A loopback server answering each connection in turn with the next of
+/// its scripted answers as soon as the request's head is in, then keeping
+/// what else the client sent (a body sent after a refusal would show).
+struct Scripted {
+    url: String,
+    seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    serving: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Scripted {
+    fn start(answers: Vec<String>) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
+        let serving = std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(answer.as_bytes());
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let mut rest = Vec::new();
+                let _ = stream.read_to_end(&mut rest);
+                kept.lock().unwrap().push(rest);
+            }
+        });
+        Self {
+            url,
+            seen,
+            serving: Some(serving),
+        }
+    }
+
+    /// What came after each request's head, once every answer is given.
+    fn finish(mut self) -> Vec<Vec<u8>> {
+        if let Some(serving) = self.serving.take() {
+            serving.join().unwrap();
+        }
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+/// An answer of `status` with a JSON body.
+fn scripted_answer(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Whatever\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// What the client believes of the bridge's answers: a refusal sent
+/// before a `PUT`'s body ends it with no body sent; an answer framed two
+/// ways, or by a repeated length, is malformed (permanent); only an
+/// allowlisted error code of an answer is ever shown.
+#[test]
+fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
+    let dir = Scratch::new("admin-answers");
+    let staged = dir.0.join("staged");
+    std::fs::write(&staged, vec![1_u8; 4 * 1024 * 1024]).unwrap();
+    let digest = spawn_cas::Digest::parse(&format!(
+        "sha256:{}",
+        core_sha256(&std::fs::read(&staged).unwrap())
+    ))
+    .unwrap();
+    let published = remote::Published {
+        digest,
+        size: 4 * 1024 * 1024,
+    };
+
+    // HEAD misses; the PUT is refused as soon as its head is in.
+    let script = Scripted::start(vec![
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        scripted_answer(413, r#"{"error":"too_large"}"#),
+    ]);
+    let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+    let started = Instant::now();
+    let refused = bridge.publish(&staged, &published).expect_err("413");
+    assert!(refused.contains("413 too_large"), "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "no wait for a body"
+    );
+    let seen = script.finish();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].is_empty(), "no body byte after the refusal");
+
+    let job = "gate-0123456789ab-k3x9q2ma";
+    let secret = "do-not-show-0123456789";
+    for (answer, permanent, shown) in [
+        (
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_string(),
+            true,
+            None,
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_string(),
+            true,
+            None,
+        ),
+        (
+            scripted_answer(400, &format!(r#"{{"error":"{secret}"}}"#)),
+            true,
+            Some("400"),
+        ),
+        (
+            scripted_answer(400, r#"{"error":"bad_result"}"#),
+            true,
+            Some("400 bad_result"),
+        ),
+    ] {
+        let script = Scripted::start(vec![answer.clone()]);
+        let bridge =
+            remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
+        let unread = bridge.read_stored(job, 1, soon());
+        let why = match (&unread, permanent) {
+            (Err(remote::Unread::Unreadable(why)), true) => why.clone(),
+            other => panic!("{answer:?}: {other:?}"),
+        };
+        assert!(!why.contains(secret), "{why}");
+        if let Some(shown) = shown {
+            assert!(why.contains(shown), "{why}");
+        }
+        script.finish();
+    }
+}
+
+/// Through the bridge, a node's verdict is judged and settled on the ledger
+/// first; only then is its result removed from the gateway (the last
+/// request), the artifacts having gone up through the bridge too.
+#[test]
+fn a_result_through_the_bridge_is_removed_only_once_its_run_is_settled() {
+    let mut world = Fixture::new("bridge_settle", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let mut node = world.node("n1");
+    let results = fake.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+        let verdict = verdict_for("accepted", &grant);
+        node.finish(&results, &grant, Some(0), Some(&verdict), "| ok\n", |_| {});
+        grant
+    });
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| false);
+    let grant = ran.join().expect("the node");
+    assert!(believed(outcome).verdict.accepted);
+    let name = format!(
+        "{}.{}",
+        grant["job_id"].as_str().unwrap(),
+        grant["lease_epoch"].as_i64().unwrap()
+    );
+    let calls = fake.take_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("PUT /internal/v1/artifacts/")),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"PUT /internal/v1/registry-manifest".to_string()));
+    assert_eq!(
+        calls[calls.len() - 3..],
+        [
+            format!("GET /internal/v1/results/{name}/meta.json"),
+            format!("GET /internal/v1/results/{name}/log"),
+            format!("DELETE /internal/v1/results/{name}"),
+        ]
+    );
+    assert!(!fake.results.join(&name).exists(), "reclaimed once settled");
+    assert_eq!(
+        world.ledger.strikes("n1"),
+        (0, false),
+        "its valid run settled"
+    );
+    assert!(
+        !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
+        "nothing staged is kept"
+    );
 }

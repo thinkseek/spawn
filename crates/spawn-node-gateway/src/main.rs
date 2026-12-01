@@ -133,7 +133,7 @@ fn run() -> Result<(), ConfigError> {
     let server =
         spawn(listener, &gateway, config.workers).map_err(|error| fail(error.to_string()))?;
     let admin_server = match (&config.admin, admin_token) {
-        (Some(settings), Some(token)) => Some(start_admin(settings, &config, token)?),
+        (Some(settings), Some(token)) => Some(start_admin(settings, &config, token, &gateway)?),
         _ => None,
     };
     let addr = server.addr();
@@ -149,22 +149,35 @@ fn run() -> Result<(), ConfigError> {
 }
 
 /// The admin bridge on its own loopback listener, over the gateway's
-/// directories.
+/// directories and respecting its uploads in flight; what a crash left of
+/// its scratch files is swept first.
 fn start_admin(
     settings: &AdminConfig,
     config: &Config,
     token: AdminToken,
+    gateway: &Gateway,
 ) -> Result<Server, ConfigError> {
     let fail = |message: String| ConfigError {
         message,
         exit_code: 1,
     };
+    match admin::sweep_scratch(&config.artifacts) {
+        Ok(0) => {}
+        Ok(swept) => {
+            eprintln!("spawn-node-gateway: admin bridge: {swept} abandoned scratch file(s) removed")
+        }
+        Err(error) => eprintln!(
+            "spawn-node-gateway: admin bridge: {}/.tmp not swept: {error}",
+            config.artifacts.display()
+        ),
+    }
     let listener = TcpListener::bind(settings.listen)
         .map_err(|error| fail(format!("admin bridge on {}: {error}", settings.listen)))?;
     let bridge = Arc::new(Admin::new(
         config.artifacts.clone(),
         config.results.clone(),
         token,
+        gateway.in_flight(),
     ));
     let server =
         admin::spawn(listener, &bridge).map_err(|error| fail(format!("admin bridge: {error}")))?;
