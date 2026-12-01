@@ -327,6 +327,7 @@ fn expecting(target: &str, token: &str, len: u64) -> String {
 /// to continue and then stored.
 #[test]
 fn a_put_expecting_100_continue_is_refused_at_once_or_told_to_continue() {
+    use std::io::{Read as _, Write as _};
     let harness = Harness::start("admin_expect", no_database());
     let addr = harness.admin(TOKEN);
     let content = b"bytes sent only after 100 Continue".to_vec();
@@ -369,7 +370,6 @@ fn a_put_expecting_100_continue_is_refused_at_once_or_told_to_continue() {
     assert!(!answer.contains("100 Continue"), "{answer:?}");
 
     // Accepted: 100 Continue first, then the body, then 200.
-    use std::io::{Read as _, Write as _};
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -583,7 +583,7 @@ fn put_and_fetch(harness: &Harness, addr: SocketAddr, node: &NodeSigner, seq: u6
     assert_eq!(std::fs::read(&path).unwrap(), content);
 
     // A hit refreshes the mtime, as the integrator's own reuse does.
-    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let old = SystemTime::now() - Duration::from_hours(720);
     std::fs::File::options()
         .write(true)
         .open(&path)
@@ -595,10 +595,7 @@ fn put_and_fetch(harness: &Harness, addr: SocketAddr, node: &NodeSigner, seq: u6
     assert_eq!(hit.header(HEADER_ARTIFACT_SIZE), Some("300000"));
     assert!(hit.body.is_empty());
     let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(
-        modified > old + Duration::from_secs(3600),
-        "mtime refreshed"
-    );
+    assert!(modified > old + Duration::from_hours(1), "mtime refreshed");
 
     // The same bytes again: accepted, the file still whole.
     assert_eq!(
@@ -866,7 +863,7 @@ fn a_symlinked_shard_directory_is_never_walked() {
     std::fs::create_dir_all(&outside).unwrap();
     let target = outside.join(digest.hex());
     std::fs::write(&target, &content).unwrap();
-    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let old = SystemTime::now() - Duration::from_hours(720);
     std::fs::File::options()
         .write(true)
         .open(&target)
@@ -882,7 +879,7 @@ fn a_symlinked_shard_directory_is_never_walked() {
         404
     );
     assert!(
-        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_secs(60),
+        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_mins(1),
         "the linked file's mtime is untouched"
     );
     let put = admin(
@@ -901,7 +898,7 @@ fn a_symlinked_shard_directory_is_never_walked() {
     // file, and with `Expect: 100-continue`, a 503 at once, never told to
     // continue.
     let left: Vec<_> = std::fs::read_dir(harness.artifacts.join(".tmp"))
-        .map(|entries| entries.collect())
+        .map(Iterator::collect)
         .unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");
     let answer = exchange(addr, &expecting(&artifact_target(&digest), TOKEN, 1 << 30));
@@ -913,7 +910,7 @@ fn a_symlinked_shard_directory_is_never_walked() {
     let other_addr = other.admin(TOKEN);
     std::fs::create_dir_all(&other.artifacts).unwrap();
     std::os::unix::fs::symlink(
-        &harness.artifacts.join("sha256"),
+        harness.artifacts.join("sha256"),
         other.artifacts.join("sha256"),
     )
     .unwrap();
@@ -938,7 +935,7 @@ fn a_symlinked_artifacts_root_or_scratch_directory_is_never_walked() {
     std::fs::create_dir_all(&shard).unwrap();
     let target = shard.join(digest.hex());
     std::fs::write(&target, &content).unwrap();
-    let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let old = SystemTime::now() - Duration::from_hours(720);
     std::fs::File::options()
         .write(true)
         .open(&target)
@@ -953,7 +950,7 @@ fn a_symlinked_artifacts_root_or_scratch_directory_is_never_walked() {
         404
     );
     assert!(
-        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_secs(60),
+        std::fs::metadata(&target).unwrap().modified().unwrap() < old + Duration::from_mins(1),
         "the linked file's mtime is untouched"
     );
     let other = b"another artifact".to_vec();
@@ -1043,4 +1040,34 @@ fn a_public_prefix_of_internal_serves_the_nodes_routes_beneath_it() {
         assert_eq!(reply.status, status, "{target}");
         assert!(reply.header("Spawn-Primary-Sig").is_some(), "{target}");
     }
+}
+
+/// The results' spool itself missing (or not a directory) is the
+/// gateway's trouble, `503`, never a missing result: only a result missing
+/// under a live spool is `404`, which the integrator takes as the node's.
+#[test]
+fn a_missing_results_spool_is_503_never_404() {
+    let harness = Harness::start("admin_results_root", no_database());
+    let addr = harness.admin(TOKEN);
+    let log = "/internal/v1/results/gate-1.1/log";
+    let result = "/internal/v1/results/gate-1.1";
+    assert_eq!(admin(addr, "GET", log, None).status, 404, "a live spool");
+    assert_eq!(admin(addr, "DELETE", result, None).status, 404);
+
+    std::fs::remove_dir_all(&harness.results).unwrap();
+    for (method, target) in [("GET", log), ("DELETE", result)] {
+        let reply = admin(addr, method, target, None);
+        assert_eq!(reply.status, 503, "{method} {target}: no spool");
+        assert_eq!(reply.json()["error"], "io");
+    }
+    std::fs::write(&harness.results, b"not a directory").unwrap();
+    for (method, target) in [("GET", log), ("DELETE", result)] {
+        assert_eq!(
+            admin(addr, method, target, None).status,
+            503,
+            "{method} {target}"
+        );
+    }
+    std::fs::remove_file(&harness.results).unwrap();
+    std::fs::create_dir_all(&harness.results).unwrap();
 }

@@ -358,8 +358,7 @@ fn the_primary_path_on_needs_its_directories_and_m3b_is_its_own_switch() {
     assert!(!on.believe_reject, "M3a by default");
     assert_eq!(on.queue_wait, Duration::from_secs(30));
     assert_eq!(on.cargo_home, PathBuf::from("/h/.cargo"));
-    assert_eq!(on.artifacts, PathBuf::from("/a"));
-    assert_eq!(on.results, PathBuf::from("/r"));
+    assert_eq!(shared(&on), (PathBuf::from("/a"), PathBuf::from("/r")));
     let m3b = remote::primary_settings(env(&[
         ("SPAWN_GATE_REMOTE", "node"),
         ("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "1"),
@@ -487,10 +486,8 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
     }
     let manifest: Value = serde_json::from_slice(
         &std::fs::read(
-            world
-                .primary
-                .settings
-                .artifacts
+            shared(&world.primary.settings)
+                .0
                 .join(remote::REGISTRY_MANIFEST),
         )
         .expect("the registry's manifest"),
@@ -1069,7 +1066,10 @@ fn a_job_no_node_leases_in_its_wait_is_taken_back_and_judged_here() {
 #[test]
 fn a_take_back_that_loses_to_a_lease_waits_for_the_nodes_result() {
     let world = Fixture::new("race", false, Duration::ZERO);
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     let job_id = remote::enqueue(&world.ledger.store, &job).expect("queued");
     // The integrator read it queued, past its wait ...
     let stale = world
@@ -1120,7 +1120,10 @@ fn follow(world: &Fixture, job: &GateJob) -> PrimaryOutcome {
 #[test]
 fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let world = Fixture::new("stopped", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let since = Instant::now();
     let stop = || since.elapsed() > Duration::from_millis(200);
@@ -1142,7 +1145,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let leased = Fixture::new("stopped_leased", false, Duration::from_secs(30));
     let job = leased
         .primary
-        .publish(&leased.request())
+        .publish(&leased.request(), &|| false)
         .expect("published");
     remote::enqueue(&leased.ledger.store, &job).expect("queued");
     let mut node = leased.node("n1");
@@ -1167,7 +1170,10 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
 #[test]
 fn a_lease_fenced_back_to_the_queue_is_waited_for_again() {
     let world = Fixture::new("fenced", false, Duration::from_millis(1500));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut first = world.node("na");
     assert_eq!(first.beat().len(), 1);
@@ -1204,7 +1210,10 @@ fn a_lease_fenced_back_to_the_queue_is_waited_for_again() {
 #[test]
 fn a_predecessors_queued_gate_job_is_taken_back_at_the_first_pass() {
     let world = Fixture::new("orphans", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     let id = remote::enqueue(&world.ledger.store, &job).expect("queued");
     let off = Integrator::new(
         world.dir.0.join("host-off"),
@@ -1237,7 +1246,10 @@ fn a_predecessors_queued_gate_job_is_taken_back_at_the_first_pass() {
     // Once: a job queued later is this integrator's own business.
     let later = remote::enqueue(
         &world.ledger.store,
-        &world.primary.publish(&world.request()).expect("published"),
+        &world
+            .primary
+            .publish(&world.request(), &|| false)
+            .expect("published"),
     )
     .expect("queued");
     on.pass_on(&world.ledger.store).expect("the next pass");
@@ -1728,7 +1740,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
     let world = Fixture::new("repack_gate_script", false, Duration::from_secs(30));
     let first = world
         .primary
-        .publish(&world.request())
+        .publish(&world.request(), &|| false)
         .expect("first publish");
     let pack_digest = |job: &remote::GateJob| -> String {
         job.artifacts
@@ -1746,7 +1758,7 @@ fn primary_publish_repacks_when_gate_script_changes_with_same_controller_commit(
 
     let second = world
         .primary
-        .publish(&world.request())
+        .publish(&world.request(), &|| false)
         .expect("second publish");
     let second_pack = pack_digest(&second);
     assert_eq!(first.inputs["controller"], second.inputs["controller"]);
@@ -2125,7 +2137,6 @@ impl FakeBridge {
         spool: &Path,
         mut request: tiny_http::Request,
     ) {
-        use std::io::Read as _;
         use tiny_http::{Header, Response};
         let method = request.method().as_str().to_string();
         let target = request.url().to_string();
@@ -2258,7 +2269,7 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     let source = dir.0.join("package-lock.json");
     let content: Vec<u8> = (0..200_000_u32).map(|n| (n % 247) as u8).collect();
     std::fs::write(&source, &content).unwrap();
-    let first = artifacts.put_copy(&source).expect("published");
+    let first = artifacts.put_copy(&source, &|| false).expect("published");
     let target = format!("/internal/v1/artifacts/{}", first.digest);
     assert_eq!(first.size, content.len() as u64);
     assert_eq!(
@@ -2275,7 +2286,9 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
         "the exact bytes"
     );
     // Again: the gateway holds it, so a HEAD and no upload.
-    let second = artifacts.put_copy(&source).expect("published again");
+    let second = artifacts
+        .put_copy(&source, &|| false)
+        .expect("published again");
     assert_eq!(first, second);
     assert_eq!(fake.take_calls(), [format!("HEAD {target}")]);
     // Nothing kept here but the scratch directory.
@@ -2285,7 +2298,9 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
 
     // The registry: its pack uploaded, the manifest put.
     let cargo = cargo_home(&dir.0);
-    let manifest = artifacts.registry_manifest(&cargo).expect("the manifest");
+    let manifest = artifacts
+        .registry_manifest(&cargo, &|| false)
+        .expect("the manifest");
     let pack = format!("/internal/v1/artifacts/{}", manifest.pack.digest);
     assert_eq!(
         fake.take_calls(),
@@ -2302,7 +2317,10 @@ fn artifacts_and_results_go_through_a_loopback_admin_bridge() {
     assert!(!staging.join(remote::REGISTRY_MANIFEST).exists());
     // Again: the cached pack is still on the gateway (a HEAD), the
     // manifest put again.
-    assert_eq!(artifacts.registry_manifest(&cargo).unwrap(), manifest);
+    assert_eq!(
+        artifacts.registry_manifest(&cargo, &|| false).unwrap(),
+        manifest
+    );
     assert_eq!(
         fake.take_calls(),
         [
@@ -2520,7 +2538,9 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
     ]);
     let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
     let started = Instant::now();
-    let refused = bridge.publish(&staged, &published).expect_err("413");
+    let refused = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("413");
     assert!(refused.contains("413 too_large"), "{refused}");
     assert!(
         started.elapsed() < Duration::from_secs(3),
@@ -2782,7 +2802,9 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
     );
     let bridge = remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
     let started = Instant::now();
-    let failed = bridge.publish(&staged, &published).expect_err("stalled");
+    let failed = bridge
+        .publish(&staged, &published, &|| false)
+        .expect_err("stalled");
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(2500) && took < Duration::from_secs(8),
@@ -2812,7 +2834,7 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
         let script = Scripted::start(vec![miss.to_string(), interim.to_string()]);
         let bridge =
             remote::AdminBridge::new(&script.url, &token_file(&dir.0, ADMIN_TOKEN)).unwrap();
-        let failed = bridge.publish(&staged, &published);
+        let failed = bridge.publish(&staged, &published, &|| false);
         assert!(failed.is_err(), "{interim:?}");
         let seen = script.finish();
         assert_eq!(seen.len(), 2, "{interim:?}");
@@ -2884,7 +2906,10 @@ fn a_result_is_kept_on_the_gateway_unless_its_settlement_closed_the_epoch() {
     world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
     // The first judging's reclaim refused: the result stays.
     fake.state.lock().unwrap().refuse_deletes = true;
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut node = world.node("n1");
     let results = fake.results.clone();
@@ -2989,7 +3014,10 @@ fn a_stop_as_the_read_ends_returns_no_result() {
 #[test]
 fn a_stop_after_the_read_settles_nothing() {
     let world = Fixture::new("stopped_late", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut node = world.node("n1");
     let grant = node.lease(Duration::from_secs(30)).expect("a grant");
@@ -3061,7 +3089,10 @@ fn a_stop_during_the_reclaim_returns_no_verdict() {
     let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
     bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
     world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut node = world.node("n1");
     let grant = node.lease(Duration::from_secs(30)).expect("a grant");
@@ -3143,7 +3174,10 @@ fn a_head_answers_length_is_checked_too() {
 #[test]
 fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
     let world = Fixture::new("stopped_unreadable", false, Duration::from_secs(30));
-    let job = world.primary.publish(&world.request()).expect("published");
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
     remote::enqueue(&world.ledger.store, &job).expect("queued");
     let mut node = world.node("n1");
     let grant = node.lease(Duration::from_secs(30)).expect("a grant");
@@ -3182,5 +3216,65 @@ fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
     );
     assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
     assert_ne!(world.job(), row, "its unreadable result was settled first");
+    world.no_task_record();
+}
+
+/// A judging stopped before or while its artifacts go up through the
+/// bridge ends [`PrimaryOutcome::Stopped`]: the upload is cut short and no
+/// job is queued, so no node runs it for nothing.
+#[test]
+fn a_judging_stopped_while_it_publishes_queues_nothing() {
+    let mut world = Fixture::new("bridge_stop_publish", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let jobs = || -> i64 {
+        world
+            .ledger
+            .admin()
+            .query_one("select count(*) from spawn_remote_jobs", &[])
+            .expect("count")
+            .get(0)
+    };
+
+    // Stopped before anything: nothing sent, nothing queued.
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| true);
+    assert!(matches!(outcome, PrimaryOutcome::Stopped), "{outcome:?}");
+    assert!(fake.take_calls().is_empty(), "nothing uploaded");
+    assert_eq!(jobs(), 0);
+
+    // Stopped once the first upload was asked for: cut short, the rest
+    // never sent, nothing queued.
+    let state = Arc::clone(&fake.state);
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(method, _, _)| method == "PUT")
+    };
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &stop);
+    assert!(matches!(outcome, PrimaryOutcome::Stopped), "{outcome:?}");
+    let calls = fake.take_calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.starts_with("PUT ")).count(),
+        1,
+        "no upload after the stop: {calls:?}"
+    );
+    assert!(
+        !calls.contains(&"PUT /internal/v1/registry-manifest".to_string()),
+        "{calls:?}"
+    );
+    assert_eq!(jobs(), 0, "nothing queued");
+    assert!(
+        !world.dir.0.join("work-bridge/.artifacts/sha256").exists(),
+        "nothing staged is kept"
+    );
     world.no_task_record();
 }

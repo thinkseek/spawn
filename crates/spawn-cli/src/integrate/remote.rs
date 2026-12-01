@@ -481,6 +481,7 @@ impl std::fmt::Debug for AdminBridge {
 }
 
 /// A request body for the bridge.
+#[derive(Clone, Copy)]
 enum Upload<'a> {
     Empty,
     Bytes(&'a [u8]),
@@ -764,7 +765,7 @@ impl AdminBridge {
             .until
             .set(deadline.min(Instant::now() + ADMIN_CONTINUE));
         let waited = match reader.fill_buf() {
-            Ok(bytes) if bytes.is_empty() => Err(std::io::Error::new(
+            Ok([]) => Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the bridge closed before answering",
             )),
@@ -985,9 +986,19 @@ impl AdminBridge {
         digest: &Digest,
         deadline: Instant,
     ) -> Result<Option<u64>, BridgeFault> {
+        self.head_artifact_while(digest, deadline, &never_stopped)
+    }
+
+    /// [`Self::head_artifact`], ended at once by a stop.
+    fn head_artifact_while(
+        &self,
+        digest: &Digest,
+        deadline: Instant,
+        stopped: Stopped<'_>,
+    ) -> Result<Option<u64>, BridgeFault> {
         let target = Self::artifact_target(digest);
         let what = format!("the admin bridge HEAD {target}");
-        let answer = self.call("HEAD", &target, Upload::Empty, deadline, &never_stopped)?;
+        let answer = self.call("HEAD", &target, Upload::Empty, deadline, stopped)?;
         match answer.status {
             200 => answer
                 .header(ADMIN_ARTIFACT_SIZE)
@@ -1003,11 +1014,16 @@ impl AdminBridge {
     /// `file` as the artifact `published`: skipped when the gateway holds
     /// it whole already (a cache hit), uploaded otherwise; within a
     /// deadline of its size at 1 MiB/s at the least.
-    pub(super) fn publish(&self, file: &Path, published: &Published) -> Result<(), String> {
+    pub(super) fn publish(
+        &self,
+        file: &Path,
+        published: &Published,
+        stopped: Stopped<'_>,
+    ) -> Result<(), String> {
         let deadline =
             Instant::now() + ADMIN_IO + Duration::from_secs(published.size / (1024 * 1024));
         if self
-            .head_artifact(&published.digest, deadline)
+            .head_artifact_while(&published.digest, deadline, stopped)
             .map_err(|fault| fault.to_string())?
             == Some(published.size)
         {
@@ -1015,7 +1031,7 @@ impl AdminBridge {
         }
         let target = Self::artifact_target(&published.digest);
         let answer = self
-            .call("PUT", &target, Upload::File(file), deadline, &never_stopped)
+            .call("PUT", &target, Upload::File(file), deadline, stopped)
             .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
             Ok(())
@@ -1027,7 +1043,7 @@ impl AdminBridge {
     }
 
     /// The registry manifest's bytes, put where the gateway serves them.
-    pub(super) fn put_manifest(&self, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn put_manifest(&self, bytes: &[u8], stopped: Stopped<'_>) -> Result<(), String> {
         let target = "/internal/v1/registry-manifest";
         let answer = self
             .call(
@@ -1035,7 +1051,7 @@ impl AdminBridge {
                 target,
                 Upload::Bytes(bytes),
                 Instant::now() + ADMIN_IO,
-                &never_stopped,
+                stopped,
             )
             .map_err(|fault| fault.to_string())?;
         if answer.status == 200 {
@@ -1253,7 +1269,7 @@ impl Artifacts {
     /// refreshes to now on reuse. Through the bridge, `file` is uploaded
     /// unless the gateway holds it already (its `HEAD` refreshes the mtime
     /// there) and removed here.
-    pub(super) fn put_file(&self, file: &Path) -> Result<Published, String> {
+    pub(super) fn put_file(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
         // Staged for the bridge, the file never stays: removed however
         // hashing or publishing it ends.
         let _staged = self.bridge.as_ref().map(|_| Discard(file));
@@ -1263,7 +1279,7 @@ impl Artifacts {
             .map_err(|error| format!("digest: {error:?}"))?;
         if let Some(bridge) = &self.bridge {
             let published = Published { digest, size };
-            bridge.publish(file, &published)?;
+            bridge.publish(file, &published, stopped)?;
             return Ok(published);
         }
         let target = self.path_of(&digest);
@@ -1279,13 +1295,13 @@ impl Artifacts {
     /// A copy of `file` as an artifact (the file itself stays where it is):
     /// what a node fetches by a digest the job names, such as the
     /// controller's `web/package-lock.json` for `requires.web_lock`.
-    pub(super) fn put_copy(&self, file: &Path) -> Result<Published, String> {
+    pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
         let scratch = self.scratch("copy")?;
         if let Err(error) = std::fs::copy(file, &scratch) {
             let _ = std::fs::remove_file(&scratch);
             return Err(format!("{}: {error}", file.display()));
         }
-        self.put_file(&scratch)
+        self.put_file(&scratch, stopped)
     }
 
     fn cache_path(&self, kind: &str, key: &str) -> PathBuf {
@@ -1399,6 +1415,7 @@ impl Artifacts {
         repo: &Path,
         refs: &[(&str, &str)],
         args: &[&str],
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         let dir = self.refs_repo(repo, refs)?;
         let out = self.scratch("bundle");
@@ -1413,7 +1430,7 @@ impl Artifacts {
                     .stdout(Stdio::null()),
                 "git bundle create",
             )?;
-            self.put_file(&out)
+            self.put_file(&out, stopped)
         });
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -1427,6 +1444,7 @@ impl Artifacts {
         repo: &Path,
         base: &str,
         candidate: &str,
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         if base == candidate {
             return Err("the candidate is the base: no delta to ship".to_string());
@@ -1435,16 +1453,27 @@ impl Artifacts {
             repo,
             &[("refs/gate/candidate", candidate)],
             &["refs/gate/candidate", &format!("^{base}")],
+            stopped,
         )
     }
 
     /// The `baseline_bundle`: the base's whole history
     /// (`refs/gate/base`), made once per base and cached.
-    pub(super) fn baseline_bundle(&self, repo: &Path, base: &str) -> Result<Published, String> {
+    pub(super) fn baseline_bundle(
+        &self,
+        repo: &Path,
+        base: &str,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
         if let Some(published) = self.cached("baseline", base) {
             return Ok(published);
         }
-        let published = self.bundle(repo, &[("refs/gate/base", base)], &["refs/gate/base"])?;
+        let published = self.bundle(
+            repo,
+            &[("refs/gate/base", base)],
+            &["refs/gate/base"],
+            stopped,
+        )?;
         self.remember("baseline", base, &published);
         Ok(published)
     }
@@ -1482,6 +1511,7 @@ impl Artifacts {
         ledger: &dyn RefLedger,
         refs: &[(&str, &str)],
         args: &[&str],
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         let dir = self.refs_repo_from_d6(cas, ledger, refs)?;
         let out = self.scratch("bundle");
@@ -1496,7 +1526,7 @@ impl Artifacts {
                     .stdout(Stdio::null()),
                 "git bundle create",
             )?;
-            self.put_file(&out)
+            self.put_file(&out, stopped)
         });
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -1510,6 +1540,7 @@ impl Artifacts {
         ledger: &dyn RefLedger,
         base: &str,
         candidate: &str,
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         if base == candidate {
             return Err("the candidate is the base: no delta to ship".to_string());
@@ -1519,6 +1550,7 @@ impl Artifacts {
             ledger,
             &[("refs/gate/base", base), ("refs/gate/candidate", candidate)],
             &["refs/gate/candidate", &format!("^{base}")],
+            stopped,
         )
     }
 
@@ -1529,6 +1561,7 @@ impl Artifacts {
         cas: &CasMerkleStore,
         ledger: &dyn RefLedger,
         base: &str,
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         if let Some(published) = self.cached("baseline", base) {
             return Ok(published);
@@ -1538,6 +1571,7 @@ impl Artifacts {
             ledger,
             &[("refs/gate/base", base)],
             &["refs/gate/base"],
+            stopped,
         )?;
         self.remember("baseline", base, &published);
         Ok(published)
@@ -1555,6 +1589,7 @@ impl Artifacts {
         scenarios: &Path,
         scenarios_at: &Path,
         key: Option<&str>,
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         if scenarios_at.is_absolute()
             || scenarios_at
@@ -1571,7 +1606,7 @@ impl Artifacts {
             return Ok(published);
         }
         let stage = self.scratch("pack")?;
-        let result = self.stage_and_pack(controller, scenarios, scenarios_at, &stage);
+        let result = self.stage_and_pack(controller, scenarios, scenarios_at, &stage, stopped);
         remove_tree(&stage);
         let published = result?;
         if let Some(key) = key {
@@ -1586,6 +1621,7 @@ impl Artifacts {
         scenarios: &Path,
         scenarios_at: &Path,
         stage: &Path,
+        stopped: Stopped<'_>,
     ) -> Result<Published, String> {
         let copy = |from: &Path, to: &Path| -> Result<(), String> {
             if let Some(parent) = to.parent() {
@@ -1623,12 +1659,17 @@ impl Artifacts {
             .stderr(Stdio::null())
             .status();
         members.sort();
-        self.pack(stage, &members)
+        self.pack(stage, &members, stopped)
     }
 
     /// A deterministic ustar of `members` (relative to `dir`) written as
     /// an artifact.
-    fn pack(&self, dir: &Path, members: &[PathBuf]) -> Result<Published, String> {
+    fn pack(
+        &self,
+        dir: &Path,
+        members: &[PathBuf],
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
         let out = self.scratch("tar")?;
         let result = ran(
             Command::new("tar")
@@ -1651,7 +1692,7 @@ impl Artifacts {
                 .args(members),
             "tar",
         )
-        .and_then(|_| self.put_file(&out));
+        .and_then(|_| self.put_file(&out, stopped));
         if result.is_err() {
             let _ = std::fs::remove_file(&out);
         }
@@ -1661,7 +1702,11 @@ impl Artifacts {
     /// The registry's manifest: `tree_sha256_v1` of `$CARGO_HOME/registry`
     /// and `$CARGO_HOME/git` ([`registry_sha256`]) and its pack (cached per
     /// digest), written to [`REGISTRY_MANIFEST`] in the directory.
-    pub(super) fn registry_manifest(&self, cargo_home: &Path) -> Result<RegistryManifest, String> {
+    pub(super) fn registry_manifest(
+        &self,
+        cargo_home: &Path,
+        stopped: Stopped<'_>,
+    ) -> Result<RegistryManifest, String> {
         let registry = registry_sha256(cargo_home)
             .map_err(|error| format!("{}: {error}", cargo_home.display()))?;
         let pack = if let Some(pack) = self.cached("registry", &registry) {
@@ -1678,14 +1723,14 @@ impl Artifacts {
                     cargo_home.display()
                 ));
             }
-            let pack = self.pack(cargo_home, &members)?;
+            let pack = self.pack(cargo_home, &members, stopped)?;
             self.remember("registry", &registry, &pack);
             pack
         };
         let manifest = RegistryManifest { registry, pack };
         let text = format!("{}\n", manifest.to_json());
         if let Some(bridge) = &self.bridge {
-            bridge.put_manifest(text.as_bytes())?;
+            bridge.put_manifest(text.as_bytes(), stopped)?;
             return Ok(manifest);
         }
         let scratch = self.scratch("manifest")?;
@@ -2609,6 +2654,7 @@ pub(super) enum Settlement {
 
 impl Settlement {
     /// The fault judged, if any.
+    #[cfg(test)]
     pub(super) fn fault(self) -> Option<FaultOutcome> {
         match self {
             Self::Fault(outcome) => Some(outcome),
@@ -3054,7 +3100,7 @@ impl Primary {
 
     /// The registry's manifest (and [`REGISTRY_MANIFEST`] written), read
     /// again after [`PRIMARY_REGISTRY_EVERY`].
-    fn registry(&self) -> Result<RegistryManifest, String> {
+    fn registry(&self, stopped: Stopped<'_>) -> Result<RegistryManifest, String> {
         let mut cached = self
             .registry
             .lock()
@@ -3066,7 +3112,7 @@ impl Primary {
         }
         let manifest = self
             .artifacts
-            .registry_manifest(&self.settings.cargo_home)?;
+            .registry_manifest(&self.settings.cargo_home, stopped)?;
         *cached = Some((Instant::now(), manifest.clone()));
         Ok(manifest)
     }
@@ -3079,6 +3125,7 @@ impl Primary {
         &self,
         controller: &Path,
         registry: String,
+        stopped: Stopped<'_>,
     ) -> Result<BTreeMap<String, String>, String> {
         let mut requires = BTreeMap::from([
             ("registry".to_string(), registry),
@@ -3087,7 +3134,7 @@ impl Primary {
         if let Some(lock) = web_lock(controller) {
             let published = self
                 .artifacts
-                .put_copy(&controller.join("web/package-lock.json"))?;
+                .put_copy(&controller.join("web/package-lock.json"), stopped)?;
             if published.digest.hex() != lock {
                 return Err("web/package-lock.json changed while it was published".to_string());
             }
@@ -3102,6 +3149,7 @@ impl Primary {
     fn publish_bundles(
         &self,
         request: &PrimaryRequest<'_>,
+        stopped: Stopped<'_>,
     ) -> Result<(Published, Published), String> {
         if let Some((cas, ledger)) = &request.d6_border {
             Ok((
@@ -3110,15 +3158,25 @@ impl Primary {
                     ledger.as_ref(),
                     request.base,
                     request.candidate,
+                    stopped,
                 )?,
-                self.artifacts
-                    .baseline_bundle_from_d6(cas, ledger.as_ref(), request.base)?,
+                self.artifacts.baseline_bundle_from_d6(
+                    cas,
+                    ledger.as_ref(),
+                    request.base,
+                    stopped,
+                )?,
             ))
         } else {
             Ok((
+                self.artifacts.delta_bundle(
+                    request.repo,
+                    request.base,
+                    request.candidate,
+                    stopped,
+                )?,
                 self.artifacts
-                    .delta_bundle(request.repo, request.base, request.candidate)?,
-                self.artifacts.baseline_bundle(request.repo, request.base)?,
+                    .baseline_bundle(request.repo, request.base, stopped)?,
             ))
         }
     }
@@ -3127,7 +3185,12 @@ impl Primary {
     /// baseline bundles, the controller pack of a snapshot of the gate
     /// directory (so `scenarios_sha256` is the set the node receives), the
     /// registry's pack and manifest; its inputs the five a verdict binds.
-    pub(super) fn publish(&self, request: &PrimaryRequest<'_>) -> Result<GateJob, String> {
+    /// Through the bridge, `stopped` ends an upload at once.
+    pub(super) fn publish(
+        &self,
+        request: &PrimaryRequest<'_>,
+        stopped: Stopped<'_>,
+    ) -> Result<GateJob, String> {
         let scenarios = request.scenarios;
         let controller = super::inputs::controller_of(scenarios)
             .ok_or_else(|| format!("{} has no controller above it", scenarios.display()))?;
@@ -3141,7 +3204,7 @@ impl Primary {
             .strip_prefix(&controller)
             .map_err(|_| format!("{} is not inside its controller", scenarios.display()))?
             .to_path_buf();
-        let registry = self.registry()?;
+        let registry = self.registry(stopped)?;
         std::fs::create_dir_all(&self.work)
             .map_err(|error| format!("{}: {error}", self.work.display()))?;
         let snapshot = self.work.join(unique(&format!("task-{}", request.task)));
@@ -3175,12 +3238,13 @@ impl Primary {
                     .ok()
                 })
                 .as_deref(),
+            stopped,
         );
         remove_tree(&snapshot);
         let pack = pack?;
         let scenarios_sha256 = scenarios_sha256
             .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
-        let (delta, baseline) = self.publish_bundles(request)?;
+        let (delta, baseline) = self.publish_bundles(request, stopped)?;
         let inputs = json!({
             "base": request.base,
             "candidate": request.candidate,
@@ -3191,7 +3255,7 @@ impl Primary {
                 .and_then(Path::file_name)
                 .map(|name| name.to_string_lossy().to_string()),
         });
-        let requires = self.requires_of(&controller, registry.registry)?;
+        let requires = self.requires_of(&controller, registry.registry, stopped)?;
         let repo = request
             .repo
             .file_name()
@@ -3237,7 +3301,13 @@ impl Primary {
         stopped: &dyn Fn() -> bool,
     ) -> PrimaryOutcome {
         let task = request.task;
-        let job = match self.publish(request) {
+        // A stop before, during or right after the artifacts are
+        // published: nothing is queued, so no node runs it for nothing.
+        if stopped() {
+            return PrimaryOutcome::Stopped;
+        }
+        let job = match self.publish(request, stopped) {
+            _ if stopped() => return PrimaryOutcome::Stopped,
             Ok(job) => job,
             Err(error) => {
                 return PrimaryOutcome::Local {
@@ -4230,7 +4300,9 @@ pub(super) mod tests {
         let dir = Scratch::new("bundles");
         let (repo, base, candidate) = repository(&dir.0);
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
-        let delta = artifacts.delta_bundle(&repo, &base, &candidate).unwrap();
+        let delta = artifacts
+            .delta_bundle(&repo, &base, &candidate, &|| false)
+            .unwrap();
         let path = artifacts.path_of(&delta.digest);
         assert!(path.starts_with(dir.0.join("artifacts/sha256")));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), delta.size);
@@ -4241,7 +4313,7 @@ pub(super) mod tests {
         assert!(text.contains(&format!("-{base}")));
         assert!(text.contains(&format!("{candidate} refs/gate/candidate")));
         // A mirror that fetched the baseline takes it.
-        let baseline = artifacts.baseline_bundle(&repo, &base).unwrap();
+        let baseline = artifacts.baseline_bundle(&repo, &base, &|| false).unwrap();
         let mirror = dir.0.join("mirror.git");
         std::fs::create_dir_all(&mirror).unwrap();
         git(&mirror, &["init", "-q", "--bare"]);
@@ -4265,10 +4337,17 @@ pub(super) mod tests {
         assert_eq!(git(&mirror, &["rev-parse", "refs/c"]), candidate);
         // Cached per base: the same artifact, not made again.
         std::fs::remove_dir_all(dir.0.join("artifacts/.tmp")).unwrap();
-        assert_eq!(artifacts.baseline_bundle(&repo, &base).unwrap(), baseline);
+        assert_eq!(
+            artifacts.baseline_bundle(&repo, &base, &|| false).unwrap(),
+            baseline
+        );
         assert!(!dir.0.join("artifacts/.tmp").exists());
         // No delta when there is nothing past the base.
-        assert!(artifacts.delta_bundle(&repo, &base, &base).is_err());
+        assert!(
+            artifacts
+                .delta_bundle(&repo, &base, &base, &|| false)
+                .is_err()
+        );
     }
 
     /// A controller: scripts, a scenario set and a web lockfile.
@@ -4323,7 +4402,7 @@ pub(super) mod tests {
         let scenarios = ctl.join("rsi/scenarios");
         let at = Path::new("rsi/scenarios");
         let first = artifacts
-            .controller_pack(&ctl, &scenarios, at, None)
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
             .unwrap();
         // Touched files, a later time: the same bytes.
         std::thread::sleep(Duration::from_millis(1100));
@@ -4332,7 +4411,7 @@ pub(super) mod tests {
             std::fs::write(ctl.join(file), text).unwrap();
         }
         let second = artifacts
-            .controller_pack(&ctl, &scenarios, at, None)
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
             .unwrap();
         assert_eq!(first, second);
         let listing = tar_list(&artifacts.path_of(&first.digest));
@@ -4366,29 +4445,29 @@ pub(super) mod tests {
             .unwrap();
         assert!(copied.success());
         let from_snapshot = artifacts
-            .controller_pack(&ctl, &snapshot, at, None)
+            .controller_pack(&ctl, &snapshot, at, None, &|| false)
             .unwrap();
         assert_eq!(from_snapshot, first);
         // Another set, another pack; a key caches it.
         std::fs::write(snapshot.join("check-new.sh"), "exit 0\n").unwrap();
         let keyed = artifacts
-            .controller_pack(&ctl, &snapshot, at, Some("k1"))
+            .controller_pack(&ctl, &snapshot, at, Some("k1"), &|| false)
             .unwrap();
         assert_ne!(keyed, first);
         assert_eq!(
             artifacts
-                .controller_pack(&ctl, &scenarios, at, Some("k1"))
+                .controller_pack(&ctl, &scenarios, at, Some("k1"), &|| false)
                 .unwrap(),
             keyed
         );
         assert!(
             artifacts
-                .controller_pack(&ctl, &scenarios, Path::new("../x"), None)
+                .controller_pack(&ctl, &scenarios, Path::new("../x"), None, &|| false)
                 .is_err()
         );
         assert!(
             artifacts
-                .controller_pack(&ctl, &scenarios, Path::new("/abs"), None)
+                .controller_pack(&ctl, &scenarios, Path::new("/abs"), None, &|| false)
                 .is_err()
         );
         assert_eq!(toolchain_channel(&ctl).as_deref(), Some("1.95.0"));
@@ -4403,7 +4482,7 @@ pub(super) mod tests {
         let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
         let key = controller_pack_key(ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
         let published = artifacts
-            .controller_pack(ctl, &scenarios, at, Some(&key))
+            .controller_pack(ctl, &scenarios, at, Some(&key), &|| false)
             .unwrap();
         (key, published)
     }
@@ -4439,7 +4518,7 @@ pub(super) mod tests {
             assert!(!seen.contains(&key), "{what}: a key already seen");
             assert_ne!(published, last, "{what}: a stale pack");
             let fresh = artifacts
-                .controller_pack(&ctl, &ctl.join("rsi/scenarios"), at, None)
+                .controller_pack(&ctl, &ctl.join("rsi/scenarios"), at, None, &|| false)
                 .unwrap();
             assert_eq!(published, fresh, "{what}: not what packing gives");
             seen.push(key);
@@ -4538,10 +4617,10 @@ pub(super) mod tests {
 
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
         let pack1 = artifacts
-            .controller_pack(&ctl, &scenarios, at, Some(&key1))
+            .controller_pack(&ctl, &scenarios, at, Some(&key1), &|| false)
             .unwrap();
         let pack1_again = artifacts
-            .controller_pack(&ctl, &scenarios, at, Some(&key1))
+            .controller_pack(&ctl, &scenarios, at, Some(&key1), &|| false)
             .unwrap();
         assert_eq!(pack1, pack1_again);
 
@@ -4552,7 +4631,7 @@ pub(super) mod tests {
             controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &scenarios_digest).expect("key2");
         assert_ne!(key2, key1);
         let pack2 = artifacts
-            .controller_pack(&ctl, &scenarios, at, Some(&key2))
+            .controller_pack(&ctl, &scenarios, at, Some(&key2), &|| false)
             .unwrap();
         assert_ne!(pack2, pack1);
         let extracted = Command::new("tar")
@@ -4653,7 +4732,7 @@ pub(super) mod tests {
         std::fs::write(home.join("registry/.package-cache-mutate"), "x").unwrap();
         assert_eq!(registry_sha256(&home).unwrap(), digest);
         let artifacts = Artifacts::new(dir.0.join("artifacts"));
-        let manifest = artifacts.registry_manifest(&home).unwrap();
+        let manifest = artifacts.registry_manifest(&home, &|| false).unwrap();
         assert_eq!(manifest.registry, digest);
         // The name the gateway serves (S3's artifacts.rs).
         assert!(dir.0.join("artifacts/registry-manifest.json").is_file());
@@ -4680,10 +4759,14 @@ pub(super) mod tests {
                 .all(|name| !name.starts_with("bin") && name != "config.toml")
         );
         std::fs::write(home.join("registry/cache/x/b-1.0.crate"), "new").unwrap();
-        let moved = artifacts.registry_manifest(&home).unwrap();
+        let moved = artifacts.registry_manifest(&home, &|| false).unwrap();
         assert_ne!(moved.registry, digest);
         assert_ne!(moved.pack, manifest.pack);
-        assert!(artifacts.registry_manifest(&dir.0.join("none")).is_err());
+        assert!(
+            artifacts
+                .registry_manifest(&dir.0.join("none"), &|| false)
+                .is_err()
+        );
     }
 
     /// A ledger in a schema of its own, with nodes a test enrolls and
@@ -5258,26 +5341,26 @@ pub(super) mod tests {
         let cand_oid = cand_git_oid.to_hex();
 
         let baseline = artifacts
-            .baseline_bundle_from_d6(&cas, ledger.as_ref(), &base_oid)
+            .baseline_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &|| false)
             .unwrap();
         let baseline_path = artifacts.path_of(&baseline.digest);
         assert!(baseline_path.is_file());
         // Cached hit returns identical Published metadata.
         assert_eq!(
             artifacts
-                .baseline_bundle_from_d6(&cas, ledger.as_ref(), &base_oid)
+                .baseline_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &|| false)
                 .unwrap(),
             baseline
         );
 
         let delta = artifacts
-            .delta_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &cand_oid)
+            .delta_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &cand_oid, &|| false)
             .unwrap();
         let delta_path = artifacts.path_of(&delta.digest);
         assert!(delta_path.is_file());
         assert!(
             artifacts
-                .delta_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &base_oid)
+                .delta_bundle_from_d6(&cas, ledger.as_ref(), &base_oid, &base_oid, &|| false)
                 .is_err()
         );
 
@@ -5381,7 +5464,9 @@ pub(super) mod tests {
 
         let scratch_1 = artifacts.scratch("first").expect("scratch 1");
         std::fs::write(&scratch_1, b"reused-artifact-bytes").expect("write scratch 1");
-        let pub_1 = artifacts.put_file(&scratch_1).expect("put_file 1");
+        let pub_1 = artifacts
+            .put_file(&scratch_1, &|| false)
+            .expect("put_file 1");
         let blob_path = artifacts.path_of(&pub_1.digest);
         std::fs::OpenOptions::new()
             .write(true)
@@ -5392,7 +5477,9 @@ pub(super) mod tests {
 
         let scratch_2 = artifacts.scratch("second").expect("scratch 2");
         std::fs::write(&scratch_2, b"reused-artifact-bytes").expect("write scratch 2");
-        let pub_2 = artifacts.put_file(&scratch_2).expect("put_file 2");
+        let pub_2 = artifacts
+            .put_file(&scratch_2, &|| false)
+            .expect("put_file 2");
         assert_eq!(pub_1, pub_2);
         let after_put = std::fs::metadata(&blob_path)
             .expect("blob meta")

@@ -634,9 +634,15 @@ impl Admin {
         if !RESULT_FILES.contains(&file) {
             return error(400, "bad_result_file");
         }
+        // The spool itself missing or unusable is the gateway's trouble
+        // (503), never a missing result (404).
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
         let opened = rustix::fs::openat(
-            CWD,
-            self.results.join(name).as_path(),
+            &root,
+            name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -681,6 +687,9 @@ impl Admin {
         let Some(_claim) = self.in_flight.claim(name) else {
             return error(409, "upload_in_flight");
         };
+        if let Err(why) = self.results_root() {
+            return self.fault("results", &why);
+        }
         let dir = self.results.join(name);
         let removed = match std::fs::symlink_metadata(&dir) {
             Err(why) if why.kind() == io::ErrorKind::NotFound => return error(404, "not_found"),
@@ -694,6 +703,18 @@ impl Admin {
             Err(why) if why.kind() == io::ErrorKind::NotFound => error(404, "not_found"),
             Err(why) => self.fault("delete", &why),
         }
+    }
+
+    /// The results' spool (a configured path: followed), opened as a
+    /// directory; missing or not one is an error, which the handlers answer
+    /// `503`: only a result missing under a live spool is `404`.
+    fn results_root(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::fs::openat(
+            CWD,
+            self.results.as_path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
     }
 
     fn fault(&self, what: &str, why: &io::Error) -> Response {
