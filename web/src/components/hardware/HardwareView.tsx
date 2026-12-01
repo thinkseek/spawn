@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Activity, Coins, Cpu, MemoryStick, Server } from "lucide-react";
 
-import { readApi, usePoll } from "../../api";
+import { peekApi, readApi, usePoll } from "../../api";
 import {
   HARDWARE_WINDOWS,
   diskSpace,
@@ -188,11 +188,13 @@ function NodeCard({
   selected,
   locale,
   onPick,
+  onWarm,
 }: {
   node: HardwareNode;
   selected: boolean;
   locale: Locale;
   onPick: () => void;
+  onWarm: () => void;
 }) {
   const tone = stateTone(node.state);
   const disk = diskSpace(node.disk_free_bytes, node.disk_total_bytes);
@@ -210,6 +212,8 @@ function NodeCard({
       type="button"
       aria-pressed={selected}
       onClick={onPick}
+      onPointerEnter={onWarm}
+      onFocus={onWarm}
       title={
         selected
           ? tr(locale, "再次点击回到全部节点", "Click again for all nodes")
@@ -297,12 +301,24 @@ function NodeCard({
   );
 }
 
-function ScopePill({ on, onClick, children }: { on: boolean; onClick: () => void; children: ReactNode }) {
+function ScopePill({
+  on,
+  onClick,
+  onWarm,
+  children,
+}: {
+  on: boolean;
+  onClick: () => void;
+  onWarm: () => void;
+  children: ReactNode;
+}) {
   return (
     <button
       type="button"
       aria-pressed={on}
       onClick={onClick}
+      onPointerEnter={onWarm}
+      onFocus={onWarm}
       className={cx(
         "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
         on ? "bg-surface text-foreground shadow-btn" : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -313,6 +329,23 @@ function ScopePill({ on, onClick, children }: { on: boolean; onClick: () => void
   );
 }
 
+/** Read the default window ahead of a click (routePrefetch.ts). */
+export async function warmHardware(): Promise<void> {
+  await readApi(hardwareUrl("24h", null), new AbortController().signal, normalizeHardware);
+}
+
+/** When each hardware URL was last warmed: a pointer resting on a card or
+ * pill reads its answer once, ahead of the click, not on every pass. */
+const warmedAt = new Map<string, number>();
+const WARM_MS = 10_000;
+
+function warmUrl(url: string): void {
+  const now = Date.now();
+  if (now - (warmedAt.get(url) ?? 0) < WARM_MS) return;
+  warmedAt.set(url, now);
+  readApi(url, new AbortController().signal, normalizeHardware).catch(() => warmedAt.delete(url));
+}
+
 /**
  * `#/hardware`: every node's specs and live load, and one chart of CPU %,
  * memory % and tokens over 1h | 6h | 24h | 7d. The server does the work
@@ -320,7 +353,9 @@ function ScopePill({ on, onClick, children }: { on: boolean; onClick: () => void
  * core-weighted CPU, the summary. The page only draws it. A node card or
  * pill filters the CPU/memory lines to that node; tokens stay fleet-wide
  * (`tokens_scope`), and the chart says so. Switching window or node keeps
- * the last answer on screen, dimmed, until the new one arrives.
+ * the last answer on screen until the new one arrives (a hover or focus
+ * reads it ahead, and every window of the scope is read in the background,
+ * so a click usually paints at once).
  */
 export function HardwareView() {
   const { locale } = useLocale();
@@ -330,7 +365,10 @@ export function HardwareView() {
     `hardware:${windowSpan}:${selectedNode ?? "all"}`,
     (signal) => readApi(hardwareUrl(windowSpan, selectedNode), signal, normalizeHardware),
     POLL_MS,
-    { live: ["nodes"] },
+    {
+      live: ["nodes"],
+      initial: () => peekApi(hardwareUrl(windowSpan, selectedNode), normalizeHardware),
+    },
   );
   const [shown, setShown] = useState<HardwareResponse | null>(null);
   useEffect(() => {
@@ -339,6 +377,20 @@ export function HardwareView() {
   const data = poll.data ?? shown;
   const switching = poll.data === null && shown !== null;
   const pick = (name: string | null) => setSelectedNode((prev) => (name === null || prev === name ? null : name));
+  // The scope a click on `name` would show, read ahead on hover or focus.
+  const warmScope = (name: string | null) =>
+    warmUrl(hardwareUrl(windowSpan, name === null || selectedNode === name ? null : name));
+  // Once the scope has its answer, read the other windows of it in the
+  // background (4 small reads, answered from the server's short cache), so
+  // a window switch paints at once.
+  const scopeLoaded = poll.data !== null;
+  useEffect(() => {
+    if (!scopeLoaded) return;
+    const timer = window.setTimeout(() => {
+      for (const w of HARDWARE_WINDOWS) if (w !== windowSpan) warmUrl(hardwareUrl(w, selectedNode));
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [scopeLoaded, windowSpan, selectedNode]);
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -352,11 +404,16 @@ export function HardwareView() {
             aria-label={tr(locale, "节点范围", "Node scope")}
             className="flex min-w-0 max-w-full flex-wrap items-center gap-0.5 rounded-[18px] bg-inset p-0.5 shadow-hairline"
           >
-            <ScopePill on={selectedNode === null} onClick={() => pick(null)}>
+            <ScopePill on={selectedNode === null} onClick={() => pick(null)} onWarm={() => warmScope(null)}>
               {tr(locale, "全部节点", "All nodes")}
             </ScopePill>
             {data.nodes.map((node) => (
-              <ScopePill key={node.name} on={selectedNode === node.name} onClick={() => pick(node.name)}>
+              <ScopePill
+                key={node.name}
+                on={selectedNode === node.name}
+                onClick={() => pick(node.name)}
+                onWarm={() => warmScope(node.name)}
+              >
                 {node.name}
               </ScopePill>
             ))}
@@ -380,10 +437,7 @@ export function HardwareView() {
       </PageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
         {data ? (
-          <div
-            aria-busy={switching}
-            className={cx("flex min-w-0 flex-col gap-4 transition-opacity duration-200", switching && "opacity-60")}
-          >
+          <div aria-busy={switching} className="flex min-w-0 flex-col gap-4">
             <Summary data={data} locale={locale} />
             <Card>
               {/* Own header row: the title never shrinks; the scope line wraps
@@ -393,9 +447,19 @@ export function HardwareView() {
                   <Activity size={14} className="text-faint-foreground" />
                   {tr(locale, "CPU · 内存 · Token 趋势", "CPU · Memory · Tokens")}
                 </h2>
-                <span className="tnum ml-auto min-w-0 text-caption text-muted-foreground">
-                  {data.selected_node ?? tr(locale, "全部节点", "All nodes")} · {tr(locale, `近 ${data.window}`, `last ${data.window}`)} ·{" "}
-                  {stepWords(data.step_ms, locale)}
+                <span className="tnum ml-auto flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
+                  {/* Switching scope or window: the last chart stays, undimmed,
+                      and a small dot says the next one is on its way. */}
+                  {switching && (
+                    <span
+                      aria-hidden="true"
+                      className="inline-block size-1.5 shrink-0 animate-spawn-pulse rounded-full bg-info"
+                    />
+                  )}
+                  <span className="min-w-0 truncate">
+                    {data.selected_node ?? tr(locale, "全部节点", "All nodes")} · {tr(locale, `近 ${data.window}`, `last ${data.window}`)} ·{" "}
+                    {stepWords(data.step_ms, locale)}
+                  </span>
                 </span>
               </header>
               <div className="px-3 pb-3 pt-3 sm:px-4">
@@ -427,6 +491,7 @@ export function HardwareView() {
                       locale={locale}
                       selected={selectedNode === node.name}
                       onPick={() => pick(node.name)}
+                      onWarm={() => warmScope(node.name)}
                     />
                   ))}
                 </div>
