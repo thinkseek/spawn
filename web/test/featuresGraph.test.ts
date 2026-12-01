@@ -1283,7 +1283,7 @@ test("mind map gestures: a finger landing or lifting moves nothing, a third fing
   assert.equal(panned.scale, pinched.viewport.scale);
 });
 
-test("mind map gestures: another device leaves a drag alone, and a new press drops one whose release was missed", () => {
+test("mind map gestures belong to the device that began them; a new press of that device drops one whose release was missed", () => {
   // A finger on a card while the mouse drags: the drag neither stops nor
   // pinches, and the mouse's release ends it.
   const start = { x: 0, y: 0, scale: 1 };
@@ -1296,14 +1296,20 @@ test("mind map gestures: another device leaves a drag alone, and a new press dro
   assert.deepEqual(gesturePointerUp(still.gesture, 1), IDLE);
   assert.equal(gesturePointerUp(still.gesture, 9), still.gesture, "the finger was never part of it");
 
-  // A press whose release the canvas never saw is replaced by the next
-  // press, of any device; only a second finger of the pressing device pinches.
-  const stale = gesturePointerDown(IDLE, mouse(300, 300), true, start);
-  assert.deepEqual(gesturePointerDown(stale, finger(5, 400, 400), true, start), { kind: "press", pointer: finger(5, 400, 400), from: { x: 400, y: 400 } });
-  assert.deepEqual(gesturePointerDown(stale, mouse(310, 310), true, start), { kind: "press", pointer: mouse(310, 310), from: { x: 310, y: 310 } });
+  // A press belongs to its device too: a mouse press on a card while a
+  // finger presses leaves the finger's press (its click is its own).
   const fingerPress = gesturePointerDown(IDLE, finger(5, 400, 400), true, start);
+  assert.equal(gesturePointerDown(fingerPress, mouse(310, 310), true, start), fingerPress);
+  const stillDrags = drive(fingerPress, start, [finger(5, 420, 400)]);
+  assert.deepEqual(stillDrags.viewport, { x: 20, y: 0, scale: 1 });
+  // Only a second finger of the pressing device pinches. A new primary
+  // pointer of the same device means the old press's release was never seen:
+  // it is a new press. (A press whose element lost its pointer is ended by
+  // the canvas before the next pointer goes down.)
   assert.equal(gesturePointerDown(fingerPress, finger(6, 500, 400), false, start).kind, "move");
-  assert.equal(gesturePointerDown(fingerPress, finger(6, 500, 400), true, start).kind, "press");
+  assert.deepEqual(gesturePointerDown(fingerPress, finger(6, 500, 400), true, start), { kind: "press", pointer: finger(6, 500, 400), from: { x: 500, y: 400 } });
+  const mousePress = gesturePointerDown(IDLE, mouse(300, 300), true, start);
+  assert.deepEqual(gesturePointerDown(mousePress, mouse(310, 310), true, start), { kind: "press", pointer: mouse(310, 310), from: { x: 310, y: 310 } });
 });
 
 test("mind map zoom keeps the point it zooms about still, within the limits", () => {
