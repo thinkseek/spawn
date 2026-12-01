@@ -1898,6 +1898,36 @@ fn counts_past_a_bigint_together_and_times_at_its_ends_read_cleanly() {
         .expect("the token trend");
     assert!(tokens.to_string().contains(combined), "{tokens}");
 
+    // An unpriced session message past a bigint together: recorded, read
+    // whole, and recorded again unchanged (its held total compared in
+    // numeric, as is the new one's).
+    let huge = [session_message(
+        "msg_session_huge",
+        "model-unpriced",
+        now,
+        [i64::MAX, 1, 0, 0],
+    )];
+    let first = store
+        .cost_session_record(&prices(3.0), &huge, &[])
+        .expect("the session record");
+    assert_eq!(
+        (first.counted, first.changed, first.invalid),
+        (1, 0, 0),
+        "recorded"
+    );
+    let sessions = store
+        .cost_sessions(now - DAY_MS, now + 1000)
+        .expect("the sessions");
+    assert!(sessions.to_string().contains(combined), "{sessions}");
+    let again = store
+        .cost_session_record(&prices(3.0), &huge, &[])
+        .expect("the same message again");
+    assert_eq!(
+        (again.counted, again.changed, again.invalid),
+        (0, 0, 0),
+        "the same message again changes nothing"
+    );
+
     // Times at a bigint's ends, and one past each.
     let mut writer = admin(&schema);
     let execution: String = writer

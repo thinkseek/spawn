@@ -581,8 +581,12 @@ pub(crate) trait World {
     fn holds(&mut self) -> Result<Value, String>;
     /// The Core lines file's settings.
     fn settings(&mut self) -> Result<StorageBytesSettings, String>;
-    /// Start a reading with these settings.
-    fn start(&mut self, settings: &StorageBytesSettings) -> Flight;
+    /// The plan of a reading with these settings: its sources, found on
+    /// disk. Made before [`Cancel::launch`] takes its lock, so a cancel never
+    /// waits on the disk.
+    fn prepare(&mut self, settings: &StorageBytesSettings) -> Plan;
+    /// Start a reading of `plan`: a thread spawned, nothing more.
+    fn start(&mut self, plan: Plan) -> Flight;
     /// The live database's entry.
     fn live_database(&mut self) -> Value;
     /// Record a reading; its event's id.
@@ -610,8 +614,12 @@ impl World for StoreWorld<'_> {
         crate::serve::core_lines::storage_bytes_settings()
     }
 
-    fn start(&mut self, settings: &StorageBytesSettings) -> Flight {
-        start(plan(self.root, settings))
+    fn prepare(&mut self, settings: &StorageBytesSettings) -> Plan {
+        plan(self.root, settings)
+    }
+
+    fn start(&mut self, plan: Plan) -> Flight {
+        start(plan)
     }
 
     fn live_database(&mut self) -> Value {
@@ -683,6 +691,8 @@ impl Cancel {
     /// starts). The check, the start and the record of its stop flag are one
     /// step under the lock: a cancel waits for a start it raced (a thread
     /// spawned, quickly) and then stops it, and none starts after a cancel.
+    /// `start` only spawns: its plan is made before, outside the lock
+    /// ([`World::prepare`]).
     fn launch(&self, start: impl FnOnce() -> Flight) -> Option<Flight> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.cancelled {
@@ -809,9 +819,11 @@ impl Sampler {
                 ));
             }
         }
-        // The loop may have stopped while the gate was read: then nothing
-        // starts.
-        let Some(flight) = self.cancel.launch(|| world.start(&settings)) else {
+        // The plan reads the disk, so it is made outside the cancel's lock;
+        // the loop may have stopped while the gate was read or the plan made:
+        // then nothing starts.
+        let plan = world.prepare(&settings);
+        let Some(flight) = self.cancel.launch(|| world.start(plan)) else {
             return Ok(None);
         };
         self.reading = Some(InFlight {
