@@ -521,7 +521,9 @@ fn the_node_index_is_built_after_the_schema_and_again_when_invalid() {
 /// The remote execution index (AR-5C: a remotely delivered task's
 /// activity) is built as the node index is: after the schema's
 /// transaction, concurrently, valid; a second migration leaves the very
-/// index there; an invalid or missing one is built again.
+/// index there; an invalid or missing one is built again. Its build is
+/// serialized across connections by its own advisory lock: a migration
+/// waiting on it, once let through, finds the index valid and keeps it.
 #[test]
 fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
     let (store, schema) = store("nodes_remote_execution_index");
@@ -546,21 +548,59 @@ fn the_remote_execution_index_is_built_after_the_schema_and_kept() {
         Some(built),
         "a second migration: the same index"
     );
+
+    // A build cut short leaves it invalid: the next migration builds anew.
     client
         .batch_execute(
             "update pg_index set indisvalid = false
               where indexrelid = to_regclass('spawn_events_remote_execution')",
         )
-        .ok();
-    if index(&mut client).is_some_and(|(_, valid)| !valid) {
-        store.migrate().expect("migrated again");
-        assert!(index(&mut client).is_some_and(|(_, valid)| valid));
-    }
-    client
-        .batch_execute("drop index spawn_events_remote_execution")
-        .expect("dropped");
+        .expect("mark invalid");
+    assert_eq!(index(&mut client), Some((built.0, false)));
     store.migrate().expect("migrated again");
-    assert!(index(&mut client).is_some_and(|(_, valid)| valid));
+    let rebuilt = index(&mut client).expect("built again");
+    assert!(
+        rebuilt.1 && rebuilt.0 != built.0,
+        "{rebuilt:?} after {built:?}"
+    );
+
+    // Another connection holds the index's lock: a migration waits on it,
+    // then finds the index valid and keeps it.
+    let lock = "pg_advisory_lock(1399957405,
+                                 hashtext(current_schema() || '.spawn_events_remote_execution'))";
+    client
+        .batch_execute(&format!("select {lock}"))
+        .expect("the index's lock");
+    std::thread::scope(|scope| {
+        let migration = scope.spawn(|| store.migrate());
+        let mut waiting = false;
+        for _ in 0..600 {
+            waiting = client
+                .query_one(
+                    "select exists (select 1 from pg_locks
+                                     where locktype = 'advisory' and classid = 1399957405
+                                       and objsubid = 2 and not granted)",
+                    &[],
+                )
+                .expect("the locks")
+                .get(0);
+            if waiting {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(waiting, "the migration waits on the index's lock");
+        assert!(!migration.is_finished());
+        assert_eq!(index(&mut client), Some(rebuilt), "untouched while held");
+        client
+            .batch_execute(&format!(
+                "select {}",
+                lock.replace("pg_advisory_lock", "pg_advisory_unlock")
+            ))
+            .expect("released");
+        migration.join().expect("no panic").expect("migrated");
+    });
+    assert_eq!(index(&mut client), Some(rebuilt), "the same valid index");
 }
 
 /// A join reached over tcp or udp: `endpoint` instead of `ssh`.

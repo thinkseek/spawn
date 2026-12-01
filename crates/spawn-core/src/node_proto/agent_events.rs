@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::event::EventKind;
-use crate::redact::{redact_event, safe_key};
+use crate::redact::{redact, redact_event, redacted_key, safe_key};
 use crate::tui::TerminalAddress;
 
 use super::json as proto_json;
@@ -175,12 +175,10 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
-        // The entry's key as kept: the node's may embed a message id (the
-        // Go emitter's `n:<boot8>:<terminal>:usage:<message_id>:<hex12>`),
-        // and with it a credential ([`safe_key`]).
-        let key = safe_key(&entry.source_event_id);
         // Checked as sent, then redacted: no secret reaches the usage.
-        if let Some(mut model_usage) = super::agent::model_usage(&entry.kind)? {
+        let raw_usage = super::agent::model_usage(&entry.kind)?;
+        let key = entry_key(&entry.source_event_id, raw_usage.as_ref());
+        if let Some(mut model_usage) = raw_usage {
             redact_event(&mut model_usage);
             if let EventKind::ModelUsage {
                 message_id, model, ..
@@ -206,6 +204,28 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
         }));
     }
     Ok(json!({ "events": items, "usage": usage }))
+}
+
+/// The key an entry is kept under. The node's may embed a message id
+/// (the Go emitter's `n:<boot8>:<terminal>:usage:<message_id>:<hex12>`),
+/// and with it a credential a whole-text pass does not see: a key run of
+/// base64 is one only standing alone. So when the entry's own usage
+/// carries a credential (in its message id or model), or any `:` segment
+/// of the key does, or the whole key does, it is kept as
+/// [`redacted_key`] of itself; otherwise as [`safe_key`] keeps it.
+fn entry_key(source_event_id: &str, raw_usage: Option<&EventKind>) -> String {
+    let changed = |text: &str| redact(text) != text;
+    let usage_credential = match raw_usage {
+        Some(EventKind::ModelUsage {
+            message_id, model, ..
+        }) => changed(message_id) || changed(model),
+        _ => false,
+    };
+    if usage_credential || source_event_id.split(':').any(changed) || changed(source_event_id) {
+        redacted_key(source_event_id)
+    } else {
+        safe_key(source_event_id)
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +560,75 @@ mod tests {
                 "msg_01".to_string()
             )
         );
+    }
+
+    /// A message id that is a run of 64 base64 characters of both cases (a
+    /// key row only when it stands alone) is redacted in the usage and the
+    /// entry, and the Go emitter's key that embeds it is kept as a digest:
+    /// no stretch of it reaches the payload; two ids, two keys; a retry,
+    /// the same keys.
+    #[test]
+    fn a_usage_key_embedding_a_base64_row_is_kept_as_a_digest() {
+        let entry = |message_id: &str| {
+            let key = format!("n:deadbeef:t7:usage:{message_id}:0123456789ab");
+            NodeAgentEventEntry {
+                source_event_id: key,
+                kind: EventKind::AgentObserved {
+                    terminal_address: "t7".to_string(),
+                    managed_session_id: None,
+                    engine: Some("claude".to_string()),
+                    native_session_id: None,
+                    fidelity: "session_enriched".to_string(),
+                    origins: vec!["native_session".to_string()],
+                    event_kind: super::super::agent::MODEL_USAGE.to_string(),
+                    summary: None,
+                    observed_at_ms: Some(1_764_400_000_000),
+                    metadata: json!({"message_id": message_id, "model": "claude-opus-5-5",
+                                     "input_tokens": 1, "output_tokens": 1,
+                                     "cache_write_tokens": 0, "cache_read_tokens": 0}),
+                },
+            }
+        };
+        let rows = [
+            "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz+/",
+            "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210ZyXwVuTsRqPoNmLkJiHgFeDcBa/+",
+        ];
+        let mut seen = Vec::new();
+        for row in rows {
+            assert_eq!(row.len(), 64);
+            assert_ne!(redact(row), row, "a key row standing alone");
+            let payload = ledger_payload(&[entry(row)]).expect("a payload");
+            let text = payload.to_string();
+            for window in row.as_bytes().windows(12) {
+                let window = std::str::from_utf8(window).unwrap();
+                assert!(!text.contains(window), "{window} in {text}");
+            }
+            let keys = (
+                payload["events"][0]["source_event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                payload["usage"][0]["source_event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                payload["usage"][0]["kind"]["detail"]["message_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+            assert_eq!(keys.0, keys.1);
+            assert!(
+                keys.0.starts_with(&format!("{REDACTED}:sha256:")),
+                "{}",
+                keys.0
+            );
+            let again = ledger_payload(&[entry(row)]).unwrap();
+            assert_eq!(again, payload, "a retry, the same payload");
+            seen.push(keys);
+        }
+        assert_ne!(seen[0].0, seen[1].0, "two ids, two keys");
+        assert_ne!(seen[0].2, seen[1].2, "two ids, two message ids");
     }
 
     /// `len` bytes no compressor shrinks much (a xorshift stream as hex).

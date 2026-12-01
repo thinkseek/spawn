@@ -190,6 +190,11 @@ create index concurrently if not exists spawn_events_node
                      (kind -> 'detail' -> 'record' ->> 'name'), session_seq)
     where session_id = 'session_control' and event_name = 'node.recorded'";
 
+/// The advisory lock namespace (the first key) under which
+/// [`PostgresStore::concurrent_index`] builds an index; the second key is
+/// `hashtext('<schema>.<index>')`. No other lock of the schema uses it.
+pub(crate) const INDEX_LOCK: i32 = 1_399_957_405;
+
 /// A remote agent job's own events (AR-5C), found by its execution without
 /// reading the rest: its usage (source `usage`) and its node's
 /// `agent.observed` entries, which tell a remotely delivered task's activity
@@ -289,22 +294,45 @@ impl PostgresStore {
 
     /// The index `name` of the schema, built by `ddl` (a `create index
     /// concurrently if not exists`) when it is not there, or not valid
-    /// (dropped concurrently first).
+    /// (dropped concurrently first). Under a session lock of its own
+    /// ([`INDEX_LOCK`], per schema and index; neither the append lock nor
+    /// the server's migration lock): two migrations never both find an
+    /// index invalid, nor one drop what the other just built.
     fn concurrent_index(&self, name: &str, ddl: &str) -> Result<(), postgres::Error> {
         let mut client = self.lock();
-        let valid: Option<bool> = client
-            .query_opt(
-                "select i.indisvalid from pg_index i where i.indexrelid = to_regclass($1)",
-                &[&name],
-            )?
-            .map(|row| row.get(0));
-        match valid {
-            Some(true) => return Ok(()),
-            Some(false) => {
-                client.batch_execute(&format!("drop index concurrently if exists {name}"))?;
-            }
-            None => {}
-        }
-        client.batch_execute(ddl)
+        client.execute(
+            "select pg_advisory_lock($1, hashtext(current_schema() || '.' || $2))",
+            &[&INDEX_LOCK, &name],
+        )?;
+        let built = build_index(&mut client, name, ddl);
+        // Released whatever the build came to (the session outlives it).
+        let _ = client.execute(
+            "select pg_advisory_unlock($1, hashtext(current_schema() || '.' || $2))",
+            &[&INDEX_LOCK, &name],
+        );
+        built
     }
+}
+
+/// [`PostgresStore::concurrent_index`]'s work, under its lock: `name`
+/// checked, dropped when invalid, built when absent.
+fn build_index(
+    client: &mut postgres::Client,
+    name: &str,
+    ddl: &str,
+) -> Result<(), postgres::Error> {
+    let valid: Option<bool> = client
+        .query_opt(
+            "select i.indisvalid from pg_index i where i.indexrelid = to_regclass($1)",
+            &[&name],
+        )?
+        .map(|row| row.get(0));
+    match valid {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            client.batch_execute(&format!("drop index concurrently if exists {name}"))?;
+        }
+        None => {}
+    }
+    client.batch_execute(ddl)
 }
