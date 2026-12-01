@@ -16,6 +16,17 @@
 #        it starts, before it makes its database. An empty prefix sweeps
 #        every database's logins only, never a database (by hand, once).
 #
+# The Rust test guard `spawn_postgres::testing::TestDatabase` names its
+# per-test databases `spawn_db_<pid>_<subsec_nanos_hex>_<ordinal_hex>_<case>`
+# and the migration provisions four cluster-wide logins per database,
+# `spawn_supervisor_<db>`, `spawn_reader_<db>`, `spawn_human_<db>` and
+# `spawn_node_gateway_<db>`. Its panic-safe Drop bounds and performs the same
+# drop as `drop` below; a killed test binary or gate skips it, so
+# `rsi/scenarios/check-tests.sh` runs `sweep spawn_db_` at startup. A manual
+# remedy on a shared server is `sh scripts/blackbox/scenario-db.sh sweep
+# spawn_db_` (set SPAWN_SCENARIO_DB_SWEEP_MINUTES=0 to sweep immediately, for
+# a kill test).
+#
 # Every drop is bounded (objective 237): each statement this script sends
 # runs under statement_timeout, SPAWN_SCENARIO_DB_DROP_SECS seconds (default
 # 60; a setting that is not a whole number from 1 to 3600 is refused, exit 2).

@@ -41,6 +41,16 @@
 # test may keep its scratch to say where it is), and the logins and
 # databases a test makes, which belong to the whole server that other runs
 # share.
+#
+# Before the run, the scenario sweeps the two database classes its own test
+# guards make on the shared server: `check_tests_` (this run's predecessor
+# databases) and `spawn_db_` (the per-test databases of
+# spawn_postgres::testing::TestDatabase, each with four cluster-wide logins
+# `spawn_<base>_spawn_db_*`). A gate timeout or SIGKILL skips the guards'
+# Drop and this script's EXIT trap, so the startup sweep is what reaps the
+# accumulation; the sweep's age and no-connection guards protect a live
+# parallel run, and scripts/blackbox/drop-logins.sql never drops a login
+# whose database still exists.
 set -eu
 : "${SPAWN_TEST_DATABASE_URL:?the database tests need SPAWN_TEST_DATABASE_URL; they do not skip}"
 harness() {
@@ -77,6 +87,14 @@ trap 'exit 130' INT TERM
 # Not $$ alone: the gate's PID namespace makes it the same small number.
 name="check_tests_$$_$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 sh "$controller/scripts/blackbox/scenario-db.sh" sweep "check_tests_" >/dev/null 2>&1 || true
+# The Rust TestDatabase guard (crates/spawn-postgres/src/testing.rs) makes
+# spawn_db_<pid>_<nanos>_<ordinal>_<case> databases plus the four
+# cluster-wide spawn_<base>_<db> logins per stress/unit test. Its Drop is
+# panic-safe but cannot run when the gate is killed (timeout/SIGKILL); sweep
+# that class too. The generic sweep reaps old, connection-free databases and
+# then the logins whose databases are gone (drop-logins.sql), so a live
+# parallel run's fresh spawn_db_* databases are protected by the age guard.
+sh "$controller/scripts/blackbox/scenario-db.sh" sweep "spawn_db_" >/dev/null 2>&1 || true
 psql -d postgres -qtAc "create database $name" >/dev/null 2>"$log" ||
     harness "cannot create the run's database: $(head -c 300 "$log")"
 db=$name
