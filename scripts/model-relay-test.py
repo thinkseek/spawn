@@ -123,6 +123,20 @@ class Upstream:
                     self.send_header("Location", request["redirect"])
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                elif request.get("echo_auth"):
+                    # An error quoting the credentials it was sent, as a
+                    # careless upstream does.
+                    echoed = {
+                        "type": "error",
+                        "error": {
+                            "type": "authentication_error",
+                            "message": "bad key: "
+                            + self.headers.get("Authorization", "")
+                            + " / "
+                            + self.headers.get("x-api-key", ""),
+                        },
+                    }
+                    self._json(request.get("echo_status", 401), echoed)
                 elif request.get("unauthorized"):
                     self._json(401, {"type": "error", "error": {"type": "authentication_error"}})
                 elif request.get("hang_up"):
@@ -793,8 +807,8 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.getheader("Content-Type"), "application/json")
         body = response.read()
-        self.assertEqual(body, b'{"ok":true}')
-        self.assertEqual(json.loads(body), {"ok": True})
+        self.assertEqual(body, b'{"ok":true,"ccr_ready":false}')
+        self.assertEqual(json.loads(body), {"ok": True, "ccr_ready": False})
         connection.request("POST", "/healthz", body=b"{}", headers={"Content-Length": "2"})
         response = connection.getresponse()
         self.assertEqual(response.status, 404)
@@ -816,8 +830,12 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(relay.key_from(both), (FAKE_KEY, None))
             credential.write_text(FAKE_KEY + "\n", encoding="utf-8")
             self.assertEqual(relay.key_from(both), (FAKE_KEY, None))
+            # A second newline is inside the key: a control character, so no key.
             credential.write_text(FAKE_KEY + "\n\n", encoding="utf-8")
-            self.assertEqual(relay.key_from(both), (FAKE_KEY + "\n", None))
+            self.assertEqual(
+                relay.key_from(both),
+                ("", "the credential deepseek.api-key holds a control character"),
+            )
             credential.write_text(" " + FAKE_KEY + " ", encoding="utf-8")
             self.assertEqual(relay.key_from(both), (" " + FAKE_KEY + " ", None))
 
@@ -978,7 +996,7 @@ class RelayTest(unittest.TestCase):
             conn.request("GET", "/healthz")
             health = conn.getresponse()
             self.assertEqual(health.status, 200)
-            self.assertEqual(json.loads(health.read()), {"ok": True})
+            self.assertEqual(json.loads(health.read()), {"ok": True, "ccr_ready": False})
             self.assertEqual(self.deepseek.requests, [])
             self.assertEqual(self.gateway.requests, [])
 
@@ -1005,7 +1023,7 @@ class RelayTest(unittest.TestCase):
         conn.request("GET", "/healthz")
         health = conn.getresponse()
         self.assertEqual(health.status, 200)
-        self.assertEqual(json.loads(health.read()), {"ok": True})
+        self.assertEqual(json.loads(health.read()), {"ok": True, "ccr_ready": False})
         self.assertEqual(self.deepseek.requests, [])
         body = json.dumps({"model": "deepseek-flash", "max_tokens": 1}).encode()
         conn.request(
@@ -1316,13 +1334,18 @@ class RelayTest(unittest.TestCase):
         for model in ("seed/x", "ep-2026"):
             status, payload = self.post("/v1/messages", {"model": model}, server=server)
             self.assertEqual(json.loads(payload)["from"], "ccr", model)
+        # The defaults stay CCR's whatever is set: never the gateway's.
         self.post("/v1/messages", {"model": "model_api/x"}, server=server)
-        self.assertEqual(len(ccr.requests), 2)
-        self.assertEqual(len(self.gateway.requests), 1)
-        # Unset or naming none: the defaults.
-        for value in (None, "", " , "):
+        self.post("/v1/messages", {"model": "ark/x"}, server=server)
+        self.assertEqual(len(ccr.requests), 4)
+        self.assertEqual(self.gateway.requests, [])
+        for value in (None, "", " , ", "model_api/", "ark/,model_api/"):
             env = {} if value is None else {"CCR_MODEL_PREFIXES": value}
             self.assertEqual(relay.ccr_prefixes(env), ("model_api/", "ark/"), value)
+        self.assertEqual(
+            relay.ccr_prefixes({"CCR_MODEL_PREFIXES": "seed/,ark/"}),
+            ("model_api/", "ark/", "seed/"),
+        )
 
     def test_every_model_goes_to_ccr_as_its_model_with_only_the_model_rewritten(self):
         ccr, server = self.ccr_relay(every_model_as="model_api/seed-serving-dev-test-20261128")
@@ -1358,11 +1381,26 @@ class RelayTest(unittest.TestCase):
         warning = relay.normalize_every_model_override(settings)
         self.assertEqual(settings["every_model_as"], "")
         self.assertIn("CCR_ANTHROPIC_URL", warning)
+        # A URL without a usable key is no CCR route either.
+        for key in ("", "two\nlines"):
+            settings = relay.config(
+                {
+                    **good,
+                    "MODEL_RELAY_EVERY_MODEL_AS": "model_api/seed-x",
+                    "CCR_ANTHROPIC_URL": "http://ccr.invalid/",
+                    "CCR_API_KEY": key,
+                }
+            )
+            warning = relay.normalize_every_model_override(settings)
+            self.assertEqual(settings["every_model_as"], "", repr(key))
+            self.assertIn("CCR key", warning)
+            self.assertNotIn("two", warning)
         settings = relay.config(
             {
                 **good,
                 "MODEL_RELAY_EVERY_MODEL_AS": "model_api/seed-x",
                 "CCR_ANTHROPIC_URL": "http://ccr.invalid/",
+                "CCR_API_KEY": CCR_KEY,
             }
         )
         self.assertIsNone(relay.normalize_every_model_override(settings))
@@ -1383,6 +1421,124 @@ class RelayTest(unittest.TestCase):
             self.assertNotIn(CCR_KEY, line)
             self.assertNotIn(FAKE_KEY, line)
 
+
+    def test_every_model_as_a_ccr_model_without_a_ccr_key_keeps_the_gateway_serving(self):
+        ccr, server = self.ccr_relay(
+            {"CCR_API_KEY": ""}, every_model_as="model_api/seed-serving-dev-test-20261128"
+        )
+        status, payload = self.post("/v1/messages", {"model": "claude-x"}, server=server)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(payload)["from"], "gateway")
+        self.assertEqual(ccr.requests, [])
+
+    def test_healthz_says_whether_ccr_is_ready_and_nothing_else(self):
+        cases = (
+            ({}, True),
+            ({"CCR_API_KEY": ""}, False),
+            ({"CCR_API_KEY": "bad\x00key"}, False),
+            ({"CCR_ANTHROPIC_URL": ""}, False),
+        )
+        for env, ready in cases:
+            _, server = self.ccr_relay(env)
+            connection = self.connect(server)
+            connection.request("GET", "/healthz")
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(body), {"ok": True, "ccr_ready": ready}, env)
+            self.assertNotIn(CCR_KEY.encode(), body)
+            self.assertNotIn(b"127.0.0.1", body)
+
+    def test_a_key_with_a_control_character_is_no_key_and_never_shown(self):
+        for bad in ("ccr-secret\nInjected: 1", "ccr-se\rcret", "ccr\x00secret", "ccr\x7fsecret"):
+            key, why = relay.ccr_key_from({"CCR_API_KEY": bad})
+            self.assertEqual((key, why), ("", "CCR_API_KEY holds a control character"))
+        key, why = relay.key_from({"DEEPSEEK_API_KEY": "ds\nsecret"})
+        self.assertEqual((key, why), ("", "DEEPSEEK_API_KEY holds a control character"))
+        self.assertIsNotNone(
+            relay.refusal(
+                relay.config(
+                    {"DEEPSEEK_API_KEY": "ds\nsecret", "MODEL_RELAY_UPSTREAM": "http://g"}
+                )
+            )
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, relay.CCR_CREDENTIAL).write_text(
+                "ccr-sec\nret\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                relay.ccr_key_from({"CREDENTIALS_DIRECTORY": directory}),
+                ("", "the credential ccr.api-key holds a control character"),
+            )
+        ccr, server = self.ccr_relay({"CCR_API_KEY": "ccr-secret\nInjected: 1"})
+        with self.relay_log() as log:
+            status, payload = self.post("/v1/messages", {"model": "ark/x"}, server=server)
+            self.logged(log, "-> ccr 503")
+        self.assertEqual(status, 503)
+        self.assertIn(b"control character", payload)
+        self.assertNotIn(b"ccr-secret", payload)
+        self.assertNotIn("ccr-secret", log.getvalue())
+        self.assertEqual(ccr.requests, [])
+
+    def test_an_upstream_error_quoting_the_key_reaches_no_client_and_no_log(self):
+        ccr, server = self.ccr_relay()
+        cases = (("ark/x", 401, CCR_KEY), ("model_api/y", 500, CCR_KEY),
+                 ("deepseek-flash", 401, FAKE_KEY), ("deepseek-flash", 403, FAKE_KEY))
+        with self.relay_log() as log:
+            for model, code, key in cases:
+                status, payload = self.post(
+                    "/v1/messages",
+                    {"model": model, "echo_auth": True, "echo_status": code},
+                    server=server,
+                )
+                self.assertEqual(status, code, model)
+                self.assertNotIn(key.encode(), payload, model)
+                self.assertIn(b"[REDACTED]", payload, model)
+                # The body is whole: its length is the redacted one.
+                self.assertEqual(json.loads(payload)["type"], "error")
+            self.logged(log, "-> deepseek 403")
+        for key in (CCR_KEY, FAKE_KEY):
+            self.assertNotIn(key, log.getvalue())
+        self.assertIn("[REDACTED]", log.getvalue())
+        # What the upstream got still was the key itself.
+        self.assertEqual(ccr.requests[0]["headers"]["authorization"], f"Bearer {CCR_KEY}")
+
+    def test_redact_replaces_every_key_in_text_and_bytes(self):
+        settings = {"key": FAKE_KEY, "ccr_key": CCR_KEY}
+        text = f"URLError(Invalid header value b'Bearer {CCR_KEY}') {FAKE_KEY}"
+        self.assertEqual(
+            relay.redact(text, settings),
+            "URLError(Invalid header value b'Bearer [REDACTED]') [REDACTED]",
+        )
+        self.assertEqual(relay.redact(text.encode(), settings).count(b"[REDACTED]"), 2)
+        self.assertEqual(relay.redact("plain", {"key": "", "ccr_key": ""}), "plain")
+
+    def test_with_model_changes_only_the_top_level_model_byte_for_byte(self):
+        raw = (
+            b'{ "temperature" : 1e400, "top_p":0.1000000000000000000000000001,'
+            b'"max_tokens":12345678901234567890123,"model" : "claude-opus-5-5",'
+            b'"metadata":{"model":"inner"},"messages":[{"role":"user","content":"h\\u00e9 \xc3\xa9"}]}'
+        )
+        sent = relay.with_model(raw, "model_api/seed-x")
+        self.assertEqual(sent, raw.replace(b'"claude-opus-5-5"', b'"model_api/seed-x"'))
+        self.assertNotIn(b"Infinity", sent)
+        # Duplicate top-level models are all replaced (JSON takes the last).
+        twice = relay.with_model(b'{"model":"a","x":[1,2],"model":"b"}', "ark/z")
+        self.assertEqual(twice, b'{"model":"ark/z","x":[1,2],"model":"ark/z"}')
+        for bad in (b"[]", b'{"model":"a",}', b'{"model" "a"}'):
+            with self.assertRaises(ValueError):
+                relay.with_model(bad, "ark/z")
+
+    def test_every_model_as_ccr_keeps_numbers_exact_on_the_wire(self):
+        ccr, server = self.ccr_relay(every_model_as="model_api/seed-x")
+        raw = b'{"model":"claude-x","temperature":1e400,"top_p":0.12345678901234567890123}'
+        status, _ = self.post("/v1/messages", raw, server=server)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            ccr.requests[0]["body"],
+            b'{"model":"model_api/seed-x","temperature":1e400,"top_p":0.12345678901234567890123}',
+        )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

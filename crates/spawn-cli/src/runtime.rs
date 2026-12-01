@@ -1026,6 +1026,29 @@ impl ModelPreflightMode {
 
 /// Whether `SPAWN_CHEAP_MODEL` should safely fall back to the default/direct path when
 /// `SPAWN_MODEL_RELAY` fails startup health preflight (`warn` mode).
+/// The warning for an unreachable relay kept at startup because `ccr` is
+/// enabled: `ccr` runs only through the relay, and cleared here it would
+/// stay down until a restart while the capability probe saw it come back.
+/// Kept, every start checks it again; Claude Code's default profile falls
+/// back per start as it would.
+fn kept_for_ccr(target: &str) -> String {
+    format!(
+        "spawn preflight warning: slot=model_relay action=keep_relay_for_ccr target={target} \
+         hint=\"ccr is enabled (SPAWN_ENGINES) and runs only through the model relay; every \
+         start checks it again\""
+    )
+}
+
+/// Whether `SPAWN_ENGINES` names `ccr`, which runs only through the model
+/// relay.
+fn ccr_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("SPAWN_ENGINES").is_some_and(|named| {
+        named
+            .split(',')
+            .any(|name| name.trim() == spawn_core::driver::CCR_ID)
+    })
+}
+
 fn cheap_fallback_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     !matches!(
         lookup("SPAWN_CHEAP_FALLBACK")
@@ -1396,7 +1419,7 @@ fn engines_for(
             continue;
         }
         let engine_home = if name == spawn_core::driver::CCR_ID {
-            ccr_home(&lookup)
+            ccr_home(&lookup)?
         } else if name == spawn_core::driver::CODEX_ID {
             let codex_home = lookup("SPAWN_CODEX_HOME").unwrap_or_else(|| {
                 let user = lookup("HOME").unwrap_or_else(|| "/root".to_string());
@@ -1465,19 +1488,33 @@ fn engines_for(
 /// Where `ccr` (Claude Code on Seed Serving) lives: Claude Code's program
 /// unless `SPAWN_CCR_PROGRAM` names another, Claude Code's transcripts (in
 /// the same configuration directory as Claude Code's own engines), and the
-/// host's label for it (`SPAWN_CCR_MODEL`, blank for none).
-fn ccr_home(lookup: impl Fn(&str) -> Option<String>) -> spawn_core::driver::EngineHome {
-    spawn_core::driver::EngineHome {
+/// host's label for it (`SPAWN_CCR_MODEL`, blank for none; one that is no
+/// Seed Serving label stops `spawn loop`, said, since it would reach another
+/// provider through the relay).
+fn ccr_home(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<spawn_core::driver::EngineHome, String> {
+    let model = lookup("SPAWN_CCR_MODEL")
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty());
+    if let Some(model) = model
+        .as_deref()
+        .filter(|model| !spawn_core::driver::is_ccr_model_label(model))
+    {
+        return Err(format!(
+            "SPAWN_CCR_MODEL names {model:?}, which is no Seed Serving model label ({}…)",
+            spawn_core::driver::CCR_MODEL_PREFIXES.join("…, ")
+        ));
+    }
+    Ok(spawn_core::driver::EngineHome {
         program: lookup("SPAWN_CCR_PROGRAM")
             .or_else(|| lookup("SPAWN_CLAUDE_PROGRAM"))
             .unwrap_or_else(|| "claude".to_string()),
         sessions: resolve_claude_projects(&lookup),
-        model: lookup("SPAWN_CCR_MODEL")
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty()),
+        model,
         data_dir: None,
         isolate_brain: false,
-    }
+    })
 }
 
 /// The filesystem view policy (`SPAWN_ENGINE_VIEW`) for the engines
@@ -1560,6 +1597,15 @@ pub(crate) fn engine_view_with(
         .collect();
     if claude_sandbox && !sandboxed.contains(&spawn_core::driver::DEFAULT) {
         sandboxed.push(spawn_core::driver::DEFAULT);
+    }
+    // Claude Code on Seed Serving (`ccr`) is Claude Code: sandboxed with it.
+    if claude_sandbox
+        && enabled
+            .iter()
+            .any(|(id, _)| id == spawn_core::driver::CCR_ID)
+        && !sandboxed.contains(&spawn_core::driver::CCR_ID)
+    {
+        sandboxed.push(spawn_core::driver::CCR_ID);
     }
     if sandboxed.is_empty() {
         return (
@@ -1686,7 +1732,9 @@ fn preflight_model_endpoints_with(
                 ModelPreflightMode::Strict => strict_errors.push(msg),
                 ModelPreflightMode::Warn => {
                     warnings.push(msg);
-                    if cheap_fallback_enabled(lookup) {
+                    if ccr_enabled(lookup) {
+                        warnings.push(kept_for_ccr(&health.target));
+                    } else if cheap_fallback_enabled(lookup) {
                         let fallback_display = relay_cfg
                             .default_model
                             .clone()
@@ -2460,6 +2508,53 @@ mod tests {
         assert_eq!(made.get(), 1);
     }
 
+    /// `SPAWN_CLAUDE_SANDBOX=1` sandboxes an enabled `ccr` with Claude
+    /// Code: the view is made for both, and when it cannot be, both are
+    /// said not to start.
+    #[test]
+    fn claude_sandbox_covers_an_enabled_ccr() {
+        use super::engine_view_with;
+        use spawn_core::bridge::EngineViewPolicy;
+        let with_ccr = engines(environment(&[
+            ("HOME", "/home/a"),
+            ("SPAWN_ENGINES", "claude,ccr"),
+        ]))
+        .expect("ccr");
+        let sandbox = environment(&[("SPAWN_CLAUDE_SANDBOX", "1")]);
+        let no_ctr = |_: &dyn Fn(&str) -> Option<String>| Err("no container".to_string());
+        let works = |_: &dyn Fn(&str) -> Option<String>| {
+            Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
+        };
+        let (policy, said) = engine_view_with(&sandbox, &with_ccr, works, no_ctr);
+        assert!(
+            matches!(policy, EngineViewPolicy::Required(Ok(_))),
+            "{policy:?}"
+        );
+        assert_eq!(said, None);
+
+        let fails = |_: &dyn Fn(&str) -> Option<String>| Err("bwrap is not installed".to_string());
+        let (policy, said) = engine_view_with(&sandbox, &with_ccr, fails, no_ctr);
+        assert!(
+            matches!(policy, EngineViewPolicy::Required(Err(_))),
+            "{policy:?}"
+        );
+        let said = said.expect("said");
+        assert!(said.contains("claude, ccr will not start"), "{said}");
+
+        // Without the sandbox, ccr keeps its deny rules and needs no view.
+        let made = std::cell::Cell::new(0);
+        let counted = |_: &dyn Fn(&str) -> Option<String>| {
+            made.set(made.get() + 1);
+            Ok(Arc::new(NoView) as Arc<dyn spawn_core::port::EngineView>)
+        };
+        let (policy, _) = engine_view_with(&environment(&[]), &with_ccr, counted, no_ctr);
+        assert!(
+            matches!(policy, EngineViewPolicy::Required(Err(_))),
+            "{policy:?}"
+        );
+        assert_eq!(made.get(), 0);
+    }
+
     #[test]
     fn container_engine_view_falls_back_only_on_container_namespace_block_and_fails_closed_otherwise()
      {
@@ -2658,6 +2753,16 @@ mod tests {
         assert_eq!(own[0].1.model, None, "a blank label is none");
         assert_eq!(own[0].1.sessions, "/mnt/transcripts");
         assert_eq!(own[1].0, "agy");
+
+        // A host label that is no Seed Serving label is refused at start.
+        for label in ["claude-opus-5-5", "deepseek-flash", "model_api/", "ark/x y"] {
+            let refused = engines_for(
+                environment(&[("SPAWN_ENGINES", "ccr"), ("SPAWN_CCR_MODEL", label)]),
+                true,
+            )
+            .expect_err(label);
+            assert!(refused.contains("SPAWN_CCR_MODEL"), "{refused}");
+        }
     }
 
     #[test]
@@ -2988,6 +3093,53 @@ mod tests {
         .expect("warn with keep-relay succeeds");
         assert_eq!(kept.model_relay, Some(relay_keep));
         assert!(!kept.cheap_fell_back_to_default);
+    }
+
+    /// With `ccr` enabled an unreachable relay is kept at startup (warned),
+    /// so the Bridge and the capability probe both check it again and agree
+    /// once it is back; without it, the cheap fallback clears it as before.
+    #[test]
+    fn model_preflight_keeps_the_relay_when_ccr_is_enabled() {
+        use super::{preflight_model_endpoints_with, resolve_model_relay};
+        let down_probe = |url: &str, _timeout: std::time::Duration| spawn_jev::EndpointHealth {
+            status: spawn_jev::EndpointStatus::Unreachable,
+            target: spawn_jev::sanitize_endpoint_target(url),
+            http_status: None,
+            latency_ms: 4,
+            detail: Some("connection refused".to_string()),
+        };
+        // With ccr enabled the relay is kept, so the Bridge and the
+        // capability probe both check it again and agree once it is back.
+        for engines in ["claude,ccr", " ccr "] {
+            let ccr_env = environment(&[
+                ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
+                ("SPAWN_ENGINES", engines),
+            ]);
+            let relay_ccr = resolve_model_relay(&ccr_env).expect("relay");
+            let kept = preflight_model_endpoints_with(
+                Some(relay_ccr.clone()),
+                None,
+                &ccr_env,
+                &down_probe,
+            )
+            .expect("warn with ccr succeeds");
+            assert_eq!(kept.model_relay, Some(relay_ccr), "{engines}");
+            assert!(!kept.cheap_fell_back_to_default);
+            let joined = kept.warnings.join("\n");
+            assert!(joined.contains("keep_relay_for_ccr"), "{joined}");
+            assert!(!joined.contains("cheap_fallback_to_default"), "{joined}");
+        }
+        // Without it, the fallback stands.
+        let claude_env = environment(&[
+            ("SPAWN_MODEL_RELAY", "http://127.0.0.1:8791"),
+            ("SPAWN_ENGINES", "claude,agy"),
+        ]);
+        let relay_claude = resolve_model_relay(&claude_env).expect("relay");
+        let cleared =
+            preflight_model_endpoints_with(Some(relay_claude), None, &claude_env, &down_probe)
+                .expect("warn succeeds");
+        assert_eq!(cleared.model_relay, None);
+        assert!(cleared.cheap_fell_back_to_default);
     }
 
     #[test]

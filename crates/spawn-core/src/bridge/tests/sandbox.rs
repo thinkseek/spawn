@@ -143,3 +143,130 @@ fn claude_sandbox_views_the_fleet_owned_claude_directory() {
         launch.arguments
     );
 }
+
+/// A `ccr` start (Claude Code on Seed Serving) on `store`, with its pane
+/// ready, and a config that enables ccr through a relay that listens.
+fn ccr_start(
+    store: &Arc<MemoryStore>,
+) -> (crate::id::CommandId, BridgeConfig, std::net::TcpListener) {
+    use crate::command::{CommandAction, Submission};
+    use crate::id::{AgentId, ExecutionId, IdempotencyKey, Principal, SessionId, TerminalName};
+    use crate::port::CommandQueue;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let id = store
+        .submit(
+            &Principal::new("tester").expect("principal"),
+            &Submission {
+                agent_id: AgentId::new("agent_ccr").expect("agent"),
+                session_id: SessionId::new("session_ccr").expect("session"),
+                idempotency_key: IdempotencyKey::new("start-ccr").expect("key"),
+                action: CommandAction::Start {
+                    engine: crate::driver::CCR_ID.to_string(),
+                    prompt: "hello seed".to_string(),
+                    parent_session_id: None,
+                    from: None,
+                    model: None,
+                    charter: None,
+                    model_label: Some("model_api/seed-serving-dev-test-20261128".to_string()),
+                },
+            },
+        )
+        .expect("submit");
+    store.set_pane(
+        &TerminalName::for_execution(&ExecutionId::for_command(id)),
+        READY,
+    );
+    let mut config = BridgeConfig::new("tester");
+    config.claude_projects = "/home/tester/.claude/projects".to_string();
+    config.claude_sandbox = true;
+    config.model_relay = Some(crate::bridge::ModelRelay {
+        url: format!("http://{}", listener.local_addr().expect("address")),
+        ..crate::bridge::ModelRelay::default()
+    });
+    config.engines = vec![(
+        crate::driver::CCR_ID.to_string(),
+        crate::driver::EngineHome {
+            program: "/opt/claude/bin/claude".to_string(),
+            sessions: "/home/tester/.claude/projects".to_string(),
+            model: None,
+            data_dir: None,
+            isolate_brain: false,
+        },
+    )];
+    (id, config, listener)
+}
+
+/// `SPAWN_CLAUDE_SANDBOX=1` covers `ccr`, which is Claude Code: its launch
+/// is wrapped in the view, asked for as Claude Code's, with Claude Code's
+/// home.
+#[test]
+fn claude_sandbox_wraps_a_ccr_launch_as_claude_codes() {
+    let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+    let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+    let (id, mut config, _listener) = ccr_start(&store);
+    let view = Arc::new(FakeView::default());
+    config.engine_view = EngineViewPolicy::Required(Ok(view.clone()));
+    let mut bridge = Bridge::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        config,
+    )
+    .with_clock(clock);
+    drive_work(&mut bridge, &store, || {
+        command_outcome(&store, id).is_some()
+    });
+    assert_eq!(command_outcome(&store, id), Some(Outcome::Succeeded));
+    let launch = store.launches().pop().expect("launched");
+    assert_eq!(launch.program, "/usr/bin/bwrap");
+    assert!(
+        launch
+            .arguments
+            .iter()
+            .any(|arg| arg == "/opt/claude/bin/claude"),
+        "{:?}",
+        launch.arguments
+    );
+    let asked = view.asked.lock().expect("asked");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "claude");
+    assert_eq!(asked[0].2, "/home/tester/.claude");
+}
+
+/// With `SPAWN_CLAUDE_SANDBOX=1` and no view on the host, a `ccr` start is
+/// refused as `engine_unavailable`, never launched outside the view.
+#[test]
+fn claude_sandbox_refuses_a_ccr_start_without_a_view() {
+    for policy in [
+        EngineViewPolicy::unconfigured(),
+        EngineViewPolicy::Required(Err("bwrap is not installed".to_string())),
+    ] {
+        let clock = Arc::new(ManualClock::new(Timestamp(1_000)));
+        let store = Arc::new(MemoryStore::new("shop", clock.clone()));
+        let (id, mut config, _listener) = ccr_start(&store);
+        config.engine_view = policy;
+        let mut bridge = Bridge::new(
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            store.clone(),
+            config,
+        )
+        .with_clock(clock);
+        drive_work(&mut bridge, &store, || {
+            command_outcome(&store, id).is_some()
+        });
+        match command_outcome(&store, id) {
+            Some(Outcome::Failed(why)) => {
+                assert!(why.starts_with(super::ENGINE_UNAVAILABLE), "{why}");
+                assert!(why.contains("engine ccr"), "{why}");
+            }
+            other => panic!("refused, not {other:?}"),
+        }
+        assert!(
+            store.launches().is_empty(),
+            "never launched outside the view"
+        );
+    }
+}

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::active::{Active, Begin};
-use super::config::{ENGINE_UNAVAILABLE, EngineViewPolicy};
+use super::config::{ENGINE_UNAVAILABLE, EngineViewPolicy, ModelRelay};
 use super::follow::{Binding, Follow};
 use super::mounts::{MOUNT_POLL_RETRY, MountProgress};
 use super::prompt_state::PreparedStart;
@@ -163,11 +163,12 @@ impl Bridge {
     }
 
     /// Whether launches of `driver` must be wrapped in [`BridgeConfig::engine_view`](super::config::BridgeConfig::engine_view):
-    /// true for `Guard::Sandbox` engines (`agy`) and for Claude Code when
+    /// true for `Guard::Sandbox` engines (`agy`) and for Claude Code (on
+    /// its own models or Seed Serving's, `ccr`) when
     /// `BridgeConfig::claude_sandbox` is enabled (`SPAWN_CLAUDE_SANDBOX=1`).
     pub(super) fn uses_engine_view(&self, driver: &dyn AgentDriver) -> bool {
         driver.traits().guard == crate::driver::Guard::Sandbox
-            || (driver.id() == crate::driver::DEFAULT && self.config.claude_sandbox)
+            || (crate::driver::runs_claude_code(driver.id()) && self.config.claude_sandbox)
     }
 
     /// Workspace ID rewritten to [`EngineView::canonical_workspace`](crate::port::EngineView::canonical_workspace) when active
@@ -314,22 +315,8 @@ impl Bridge {
             Err(why) => return Ok(Err(why)),
         };
         let ccr = driver.id() == crate::driver::CCR_ID;
-        // Seed Serving's labels reach CCR only through the relay: without
-        // one they would go to Claude Code's own gateway, which does not
-        // serve them, so no start is made.
-        if ccr && relay.is_none() {
-            return Ok(Err(format!(
-                "engine {} needs the model relay (SPAWN_MODEL_RELAY), which is {}",
-                driver.id(),
-                self.config.model_relay.as_ref().map_or_else(
-                    || "not configured".to_string(),
-                    |relay| format!(
-                        "unreachable at {}",
-                        LaunchSummary::relay_origin(&relay.url)
-                            .unwrap_or_else(|| "(address withheld)".to_string())
-                    )
-                )
-            )));
+        if ccr && let Some(why) = self.ccr_refusal(label.as_deref(), relay.as_ref()) {
+            return Ok(Err(why));
         }
         // An engine told its model at launch runs on no relay of Claude
         // Code's: its launch summary is the model it runs, which a resume
@@ -337,17 +324,19 @@ impl Bridge {
         // Code on Seed Serving (`ccr`) keeps its relay and configuration
         // directory, and runs its label in every slot.
         if label.is_some() {
-            launch = if ccr {
-                LaunchSummary {
-                    model: label.clone(),
-                    small_model: label.clone(),
-                    ..launch
-                }
+            let base = if ccr {
+                launch
             } else {
-                LaunchSummary {
-                    model: label.clone(),
-                    ..LaunchSummary::default()
-                }
+                LaunchSummary::default()
+            };
+            launch = LaunchSummary {
+                model: label.clone(),
+                small_model: if ccr {
+                    label.clone()
+                } else {
+                    base.small_model.clone()
+                },
+                ..base
             };
         }
         let fork = match self.ensure_branch(claimed, branch, from, report) {
@@ -367,6 +356,50 @@ impl Bridge {
         self.prepared.insert(claimed.command_id, prepared.clone());
         Ok(Ok(prepared))
     }
+}
+
+impl Bridge {
+    /// Why a `ccr` start on `label` through `relay` (the reachable one) is
+    /// not made: its label is no Seed Serving label (any other would reach
+    /// another provider through the relay), or there is no relay (Seed
+    /// Serving's labels would go to Claude Code's own gateway, which does
+    /// not serve them).
+    fn ccr_refusal(&self, label: Option<&str>, relay: Option<&ModelRelay>) -> Option<String> {
+        if let Some(named) = label.filter(|named| !crate::driver::is_ccr_model_label(named)) {
+            return Some(ccr_label_refused(named));
+        }
+        if relay.is_some() {
+            return None;
+        }
+        let state = self.config.model_relay.as_ref().map_or_else(
+            || "not configured".to_string(),
+            |configured| {
+                format!(
+                    "unreachable at {}",
+                    LaunchSummary::relay_origin(&configured.url)
+                        .unwrap_or_else(|| "(address withheld)".to_string())
+                )
+            },
+        );
+        Some(format!(
+            "engine {} needs the model relay (SPAWN_MODEL_RELAY), which is {state}",
+            crate::driver::CCR_ID
+        ))
+    }
+}
+
+/// Why a `ccr` start on `label` is refused: not a Seed Serving model label.
+fn ccr_label_refused(label: &str) -> String {
+    format!(
+        "engine {} runs only Seed Serving model labels ({}), not {label:?}: another would \
+         reach another provider through the model relay",
+        crate::driver::CCR_ID,
+        crate::driver::CCR_MODEL_PREFIXES
+            .iter()
+            .map(|prefix| format!("{prefix}…"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// What a resume resumes: `native` and its transcript's length, or nothing

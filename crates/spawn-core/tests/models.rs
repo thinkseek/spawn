@@ -1182,6 +1182,19 @@ fn a_ccr_start_without_its_label_engine_or_relay_fails_and_starts_nothing() {
     assert!(failure.contains("engine ccr is not enabled"), "{failure}");
     assert!(fleet.store.launches().is_empty());
 
+    // Another provider's label, the start's or the host's, never runs on ccr.
+    for (start, host) in [
+        (Some("claude-opus-5-5"), None),
+        (Some("deepseek-flash"), Some(SEED)),
+        (None, Some("claude-opus-5-5")),
+    ] {
+        let mut fleet = ccr_fleet(Some(relay(&up)), host);
+        start_ccr(&mut fleet, start);
+        let failure = fleet.failure().expect("refused");
+        assert!(failure.contains("Seed Serving model labels"), "{failure}");
+        assert!(fleet.store.launches().is_empty());
+    }
+
     for (relay, said) in [
         (None, "not configured"),
         (Some(relay(&closed())), "unreachable"),
