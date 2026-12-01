@@ -6,7 +6,7 @@ Every route `spawn serve` answers under `/api/`, on one page. The router is
 dispatch on one table, `ROUTES`; what each answer holds is documented on its
 handler there. Words are as in the [glossary](./glossary.md).
 
-`main` serves 33 GET route patterns and 9 POST routes. (Before issue 98's
+`main` serves 34 GET route patterns and 9 POST routes. (Before issue 98's
 canonical names it was 28 GET patterns: a session's commands and
 judgements were one pattern, `/api/fleet/<session>/<view>`, and are two
 routes now.) A `<name>` in a path is one non-empty segment: `<id>` a
@@ -42,8 +42,9 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | Method | Path | Answers | CLI twin | Read by |
 | --- | --- | --- | --- | --- |
 | GET | `/api/overview` | Every session's state and judgement, without the judgement's evidence | – | web (`api.ts`) |
-| GET | `/api/fleet` | The fleet board: every session with its judgement, activity and label, plus the host's health, the decision ladder and gate-room waits | `spawn fleet`: the sessions alone, without the health | web (Fleet, Home) |
-| GET | `/api/attention` | The Escalations queue, computed by the dispatcher's own code; the supervisor's question and "For the owner:" lines | – | web (Fleet, Home, sidebar) |
+| GET | `/api/home` | Home's one read model, every figure worked out on the server: `system_status` (a tone and every reason behind it), `cluster` (control plane and enrolled workers), `supervisor` (always present, one closed state, its notes), `always_on`, `agents` (one bucket each), `missions`, `action_required` (one folded queue, `act_count` is the sidebar badge) and `freshness`; kept 2 s for every reader ("Home" below, [`serve/home.rs`](../crates/spawn-cli/src/serve/home.rs)) | – | web (Home, sidebar badge: `homeApi.ts`) |
+| GET | `/api/fleet` | The fleet board: every session with its judgement, activity and label, plus the host's health, the decision ladder, gate-room waits and `nodes` (`/api/nodes`' list) | `spawn fleet`: the sessions alone, without the health | web (Agents, Show, agent detail) |
+| GET | `/api/attention` | The Escalations queue, computed by the dispatcher's own code; the supervisor's question and "For the owner:" lines | – | web (Agents: who is escalated); `/api/home` reads it |
 | GET | `/api/missions` | The mission board: missions, each task with its stages, last gate verdict, native grading/preset fields (`difficulty`, `routed_difficulty`, `preset_id`, `first_preset_id`, `tier_role`, `quality_rejections`, `engine_label`, `model_label`, `execution_profile`, `rework_step_up`), and the owner's holds; texts as first lines | `spawn mission list [--limit N] [--json \| --table]` (same board; route adds labels); `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (episode replay & parity) | web (Missions) |
 | GET | `/api/events` | The whole log in log order, a page at a time: `?after=<position>` or `?since_ms=<ms>` (alias `?since=<ms>`), `?limit=` (200, at most 1000), and `next` | – | web (Show) |
 | GET | `/api/sessions/<id>` | One session: state, executions (with `restart_of`), its events after `?after=`, `reassigned_to` and `reassigned_from` | `spawn tail --session <id>` (overlapping) | web (agent detail) |
@@ -58,7 +59,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/scorecard` | Every dimension of the fleet at once; `?mission=&since=&until=` | `spawn scorecard --json` with the same flags: the same JSON | web (Scorecard) |
 | GET | `/api/scorecard/fleet` | How the fleet decides over a window; `?window=24h\|7d\|30d\|90d&until=<RFC 3339>` | – | web (Scorecard) |
 | GET | `/api/interventions` | The north star (human interventions per agent-hour) and the interventions behind it; `?window=24h\|7d&until=` | – | web (Home, Fleet) |
-| GET | `/api/alerts` | The alerts raised, notices folded (including `source_main_advanced` and `source_main_synced` repo-main tracking notices); `?since=<span>` (alias `?window=<span>`) (the configured window when empty) | `spawn alerts --once --json` with the same flag: the same array | web (Home, sidebar) |
+| GET | `/api/alerts` | The alerts raised, notices folded (including `source_main_advanced` and `source_main_synced` repo-main tracking notices); `?since=<span>` (alias `?window=<span>`) (the configured window when empty) | `spawn alerts --once --json` with the same flag: the same array | `/api/home` reads it |
 | GET | `/api/cost` | What the model calls cost per model, mission, task, agent and execution, and per landing; `?window=24h\|7d` | – | web (Cost) |
 | GET | `/api/core-lines` | The core lines the owner steers by, each figure with its value, range and state | – | web (Home) |
 | GET | `/api/verifications` | What is landed and verified or not | `spawn verify list` (the same, ages aside) | no web page; nightly scenario 133 |
@@ -69,7 +70,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 | GET | `/api/features/coverage` | The feature registry's file coverage (`docs/feature-map/registry.json`): wild files, stale references, features; `?mission=<id>` for that mission's project | `spawn features scan --json` | web (Coverage) |
 | GET | `/api/features/coverage/projects` | Every project the Coverage page can read, over all open objective missions | – | web (Coverage) |
 | GET | `/api/stream` | The log as Server-Sent Events, live: `event: ready`, then one frame per event (its `/api/events` row), a comment probe `:` every 500 ms of quiet (a page gone, a reset included, frees its slot within a few probes) and `: keepalive` in its place every 15 s; catch-up of at most 500 events after `Last-Event-ID` or `?after=<id>`, else `event: resync`; established `ReadOnlyViewer` streams close automatically at token expiry, and a device's (`sd1.`) 5 minutes after it opens, measured on the monotonic clock, so setting the system's time does not lengthen it (the page reconnects from its cursor and is verified again, against the store itself and never the verification cache, so a revoked device receives nothing past that); the deadline is the connection's, held by the listener itself: a stream with nothing still on its way to its page at the deadline ends in order (the chunked end, then the close), and one whose page had not been handed everything by then (it had stopped reading: a frame still waits for it at the listener, or a write still waits to send one) is reset there and then, with no end in order, so no such frame reaches the page afterwards, whenever it reads again ([`serve/transport.rs`](../crates/spawn-cli/src/serve/transport.rs)); on 64 slots of its own, at most 16 per client address that is not loopback (503 when all are taken, or that address's are), no `ETag` ([`serve/stream.rs`](../crates/spawn-cli/src/serve/stream.rs)) | – | web (`stream.ts`: live invalidation of Home's boards, one stream shared among tabs) |
-| GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and halted missions; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | web (Home, `approvals.ts`: the approvals queue) |
+| GET | `/api/approvals` | The prompts a person must answer, read from the live panes (numbered choices, permission buttons, yes/no, confirm), sessions whose judgement asks for a person, and halted missions; each item's `id` is its `approval_id` ([`serve/approvals.rs`](../crates/spawn-cli/src/serve/approvals.rs)); a session's item also carries `auto: {state, answered, breaker}`, what the run-time resolver did and may do there ("Automatic answers" below) | – | `/api/home` folds it into `action_required` |
 | GET | `/api/context/digest` | The fleet in one small answer: states, nodes with power and the low-battery soft drain, open missions with their last gate failure, pending approvals, the supervisor's notes for the owner, and a Markdown `digest_text` under 4000 bytes ([`serve/digest.rs`](../crates/spawn-cli/src/serve/digest.rs)) | – | web (Home, `digest.ts`: the digest line and drawer) |
 | GET | `/api/prov/who` | Who made a file as the last recorded first-parent commit of `main` that touched it left it: that `land` or `import` Change, its entry, the `edit` revision the content came from (`origin`) and the path's history, oldest first; `?path=` (required), `?source=` (the domain `git:<source>`; every domain when empty); a `line` is 400 (a line's blame needs the repository) ([`serve/prov.rs`](../crates/spawn-cli/src/serve/prov.rs), [provenance](./provenance.md)) | `spawn prov who <path>[:<line>] --source <source>` (file-level from git's `main`, and a line's blame) | no web page yet |
 | GET | `/api/prov/change/<id>` | Every revision of a Change (`<id>` its `change_id`), every Change of a task (digits) or the Change recorded for a commit (40 hex characters, read through the commit map both ways), each with its entries and edges; `{changes: []}` when none is recorded | `spawn prov show <id>`: the same JSON | no web page yet |
@@ -77,7 +78,7 @@ to a second ago ([`serve/answers.rs`](../crates/spawn-cli/src/serve/answers.rs))
 
 ### Out-of-table read-only endpoints
 
-These contract-locked read-only endpoints are dispatched directly before `ROUTES` (so `ROUTES` stays 33 GET + 9 POST patterns; they execute on the `reads` pool as `spawn_reader`, return `405` with `Allow: GET` on non-`GET`/`HEAD`, and keep weak `ETag` / `304` validation):
+These contract-locked read-only endpoints are dispatched directly before `ROUTES` (so `ROUTES` stays 34 GET + 9 POST patterns; they execute on the `reads` pool as `spawn_reader`, return `405` with `Allow: GET` on non-`GET`/`HEAD`, and keep weak `ETag` / `304` validation):
 
 - **`GET|HEAD /api/episodes[?mission=<id>]`**: Replays `session_control` into typed `TaskEpisode`s and reports parity against SQL projections: `{mission, episodes, summary, parity_ok, warnings, drift_count}` (weak `ETag` / `304`, no wall clock in body). CLI twin: `spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json]` (`--verify-parity` exits `0` on match, `1` on drift). Read by web (`#/grading` episode replay panel).
 - **`GET|HEAD /api/features/truth[?project=<name>|?mission=<id>]`**: Evaluates real code-graph dependency and purity truth against `docs/feature-map/registry.json` (bounded LRU cache, weak `ETag`): `{root, registry_path, git_head, today, projection, counts, enforced_violations, findings, purity}`. CLI twin: `spawn features check --deps report|enforce --purity report|enforce`. Read by web (`#/features`).
@@ -87,7 +88,7 @@ These contract-locked read-only endpoints are dispatched directly before `ROUTES
 
 ### Out-of-table global Agent Runtime endpoints (Wave-AR AR-2 / AR-4A)
 
-These four out-of-table endpoints expose zero-invasion global Herdr terminal discovery, screen-only snapshots, fused PTY + native-session event feeds, and guard-checked TUI control (`ROUTES` remains 33 GET + 9 POST patterns):
+These four out-of-table endpoints expose zero-invasion global Herdr terminal discovery, screen-only snapshots, fused PTY + native-session event feeds, and guard-checked TUI control (`ROUTES` remains 34 GET + 9 POST patterns):
 
 - **`GET|HEAD /api/agents[?all=true|false|1|0]`**: Discovers visible Herdr terminals and returns `{agents, count}` with weak `ETag` / `304` validation (`400` on invalid `all` query flag, `405` with `Allow: GET` on non-`GET`/`HEAD`). `LocalOwner` and `AdminToken` receive both `spawn_managed` and `external` terminals across local/federated sockets (including auto-discovered native `session` attachments and `/proc` + discovery `telemetry`: `process_count`, `child_count`, `total_rss_kib`, `active_command`, `discovery_status`, `session_bytes`, `session_mtime_ms`); `ReadOnlyViewer` sees `spawn_managed` terminals only (even with `?all=true`; `external` non-Spawn terminals are filtered out before reading screens or scanning `/proc` FDs/session logs). Anonymous/invalid/expired tokens return `401`. CLI twin: `spawn agent ls [--all] [--socket <path>] [--json]`.
 - **`GET|HEAD /api/agents/<addr>/snapshot`**: Captures a non-invasive visible-screen `TuiSnapshot` JSON payload (including `guard`, `snapshot_hash`, `fidelity`, `live_state`, `choices`, and `plain_lines`) for `<addr>` (where `<addr>` may be `<terminal>` or `<machine>/<terminal>` / `%2F`-encoded, `400` on malformed address, `404` when not found, weak `ETag` / `304`, `405` with `Allow: GET` on non-`GET`/`HEAD`). `LocalOwner` and `AdminToken` may snapshot both `spawn_managed` and `external` terminals; `ReadOnlyViewer` may snapshot `spawn_managed` terminals only and fails closed with `403 Forbidden` on `external` non-Spawn terminals before any screen capture (anonymous/invalid/expired tokens return `401`). CLI twin: `spawn agent snapshot <addr> [--socket <path>] [--json]`.
@@ -96,7 +97,7 @@ These four out-of-table endpoints expose zero-invasion global Herdr terminal dis
 
 ### Out-of-table persistent device authentication endpoints
 
-These six out-of-table endpoints implement persistent per-device authentication (`sd1.<device_id>.<secret>`) stored as SHA-256 hashes in PostgreSQL (`spawn_device_tokens`, which no restricted login selects: the reader verifies a hash through `spawn_verify_device_token(text)` and the human login manages devices through `spawn_human_device_tokens(text, jsonb)`), 10-year `HttpOnly` cookie binding (`spawn_device_token`), CSRF origin enforcement for cookie-backed mutations (including `POST /api/master/message`: the `Origin` must name the request's `Host`, and over HTTPS, as `X-Forwarded-Proto` or `Forwarded` says, it must be an `https://` origin), and single-device revocation without affecting `ROUTES` (`33 GET` + `9 POST` patterns). A revoked device is refused on its next request (a verification is cached for at most 5 s, and every device change this server makes empties the cache). Opening or reconnecting `/api/stream` always asks the store itself, so a device revoked by another process (the CLI, a second server) is refused there at once, and its open stream ends within 5 minutes of opening. A device cookie the store has refused is cleared; one the store could not be asked about (the database is down) is answered `401` and kept. Which requests are HTTPS, and what a TLS proxy in front of `serve` must do with these two headers, is [Behind a TLS proxy](#behind-a-tls-proxy). A verification that asked the store before a device was refused or changed, and got its answer afterwards, is used for its own request and never cached, so it cannot put a revoked device back for the requests after it. A pairing link carries the token in its fragment (`/#token=sd1.…`), which no request sends to the server; the page takes it out of the address at once (`/?token=…` is still read). The page, its files and every JSON answer carry `Referrer-Policy: no-referrer`.
+These six out-of-table endpoints implement persistent per-device authentication (`sd1.<device_id>.<secret>`) stored as SHA-256 hashes in PostgreSQL (`spawn_device_tokens`, which no restricted login selects: the reader verifies a hash through `spawn_verify_device_token(text)` and the human login manages devices through `spawn_human_device_tokens(text, jsonb)`), 10-year `HttpOnly` cookie binding (`spawn_device_token`), CSRF origin enforcement for cookie-backed mutations (including `POST /api/master/message`: the `Origin` must name the request's `Host`, and over HTTPS, as `X-Forwarded-Proto` or `Forwarded` says, it must be an `https://` origin), and single-device revocation without affecting `ROUTES` (`34 GET` + `9 POST` patterns). A revoked device is refused on its next request (a verification is cached for at most 5 s, and every device change this server makes empties the cache). Opening or reconnecting `/api/stream` always asks the store itself, so a device revoked by another process (the CLI, a second server) is refused there at once, and its open stream ends within 5 minutes of opening. A device cookie the store has refused is cleared; one the store could not be asked about (the database is down) is answered `401` and kept. Which requests are HTTPS, and what a TLS proxy in front of `serve` must do with these two headers, is [Behind a TLS proxy](#behind-a-tls-proxy). A verification that asked the store before a device was refused or changed, and got its answer afterwards, is used for its own request and never cached, so it cannot put a revoked device back for the requests after it. A pairing link carries the token in its fragment (`/#token=sd1.…`), which no request sends to the server; the page takes it out of the address at once (`/?token=…` is still read). The page, its files and every JSON answer carry `Referrer-Policy: no-referrer`.
 
 - **`GET|HEAD /api/auth/session`**: Returns `{authenticated, principal, role, can_mutate, persistent, expires_at_ms, cookie_bound, device}` (`Cache-Control: no-store`).
 - **`POST /api/auth/device/bind`**: Binds an existing `sd1.` credential (`reused: true`) or mints a new persistent `sd1.` device credential (`role` defaults to `operator`, permitting `POST /api/master/message` and all operator writes; `201`), setting `Set-Cookie: spawn_device_token=...; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000` (with `; Secure` over HTTPS) when `set_cookie` is omitted/`true`. The answer is `{device, reused, cookie_bound}`, `cookie_bound` saying whether `Set-Cookie` was sent; the raw token of a new device is in the cookie alone when it is bound, and in the answer (`token`, once) only when it is not (`set_cookie: false, mint_new: true` mints portable onboarding credentials). The page clears a saved bearer token only after `GET /api/auth/session` with no `Authorization` header answers as that device by its cookie; when the browser kept no cookie it revokes the device it had just minted and stays on its token. Protected against cross-origin CSRF when called with a device cookie; blocked for `sv1.` `ReadOnlyViewer` (`403`). CLI twin: `spawn serve device-token [--label <name>] [--role operator|viewer] [--json]`.
@@ -456,6 +457,111 @@ supervisor digests and `/api/alerts` notices (`notice: true`):
   `owner_requests`, and in-flight `accepted`/`landing` candidate heads. Active
   `source_main_advanced` notices feed `Why::MainAdvanced` in supervisor digests,
   deduplicated per notice via `missions main-advanced-<id>` tags.
+
+## Home (`GET /api/home`)
+
+Home's one read model ([`serve/home.rs`](../crates/spawn-cli/src/serve/home.rs)):
+every count Home shows is worked out here, once, from the reads
+`/api/fleet`, `/api/nodes`, `/api/attention`, `/api/missions?summary=1`,
+`/api/alerts?active=1` and `/api/approvals` make, so the page only draws
+it. States are closed sums (`kind` tags), facts are products; one answer is
+kept 2 s and shared by every reader. A read that fails leaves its part
+empty and is named in `freshness.incomplete`; it never fails the answer.
+
+```text
+{
+  "generated_at_ms": 1793957840898,
+  "freshness": {"generated_at_ms", "stale_after_ms": 180000, "frozen_after_ms": 600000,
+                "incomplete": [{"source": "nodes"|"attention"|"missions"|"alerts"|"approvals", "error"}]},
+  "system_status": {
+    "tone": "healthy" | "attention" | "degraded",      // the worst reason's, healthy with none
+    "reasons": [                                        // worst first
+        {"kind": "outage_alert", "alerts": [{"key", "kind", "subject"}]}        // degraded
+      | {"kind": "node_offline", "nodes": ["n252"]}                             // degraded
+      | {"kind": "mission_halted", "missions": [{"id", "name"}]}                // degraded
+      | {"kind": "supervisor_down", "cause": "unreachable"|"no_session"|"ended"} // degraded
+      | {"kind": "disk_full", "label", "free_bytes", "floor_bytes"}             // degraded
+      | {"kind": "resident_missing", "residents": ["Supply PA"]}                // attention
+      | {"kind": "node_degraded", "nodes": [...]}                               // attention
+      | {"kind": "agents_unreachable", "count"}                                 // attention
+      | {"kind": "human_action_needed", "count"}                                // attention
+      | {"kind": "low_memory", "available_bytes", "warn_bytes"}                 // attention
+      | {"kind": "low_disk", "label", "free_bytes", "warn_bytes"}               // attention
+      | {"kind": "freshness_stale", "sources": ["approvals"]}                   // attention
+    ],
+    "host_resources": {"memory": null | {"available_bytes", "total_bytes", "low"},
+                       "disk": null | {"label", "available_bytes", "total_bytes", "low"}}
+  },
+  "cluster": {
+    "topology": {"kind": "single_host"}                 // no worker node enrolled
+              | {"kind": "cluster", "control_plane_online", "workers_online",
+                 "workers_degraded", "workers_offline", "total_nodes"}
+              | {"kind": "unknown"},                    // the node list could not be read
+    "nodes": [{"name": "control-plane", "kind": "control_plane" | "worker",
+               "state": "live" | "degraded" | "lost", "last_seen_ms"}]
+  },
+  "supervisor": {
+    "state": {"kind": "active", "session_id", "agent_id", "host", "last_seen_ms", "since_ms", "task_label", "summary"}
+           | {"kind": "idle", "session_id", "agent_id", "host", "last_seen_ms", "since_ms", "summary"}
+           | {"kind": "needs_human", ..., "reason_code": "permission"|"question"|"end_stalled", "question": its own words or null, "summary"}
+           | {"kind": "unreachable", "session_id", "agent_id", "host", "last_seen_ms", "reason": "not_watched"}
+           | {"kind": "not_started", "reason": {"kind": "not_configured"} | {"kind": "no_session"}
+                                             | {"kind": "ended", "how", "at_ms"}},
+    "latest_notes": [{"text", "at_ms", "standing": "current"|"earlier"|"settled", "tasks": [{"id", "state"}]}],
+    "all_notes": [...], "all_notes_count": 3
+  },
+  "always_on": {"running", "expected", "restarts_24h",
+                "missing": [{"id", "role": "supervisor"|"resident", "name",
+                             "reason": "no_session"|"ended"|"unreachable"}]},
+  "agents": {"running", "idle", "waiting_human", "unreachable", "total",
+             "items": [{"session_id", "agent_id", "role": {"kind": "supervisor"|"worker"} | {"kind": "resident", "name"},
+                        "bucket": "running"|"waiting_human"|"idle"|"unreachable", "since_ms", "label",
+                        "task": null | {"mission_id", "mission_name", "task_id", "title", "state_label"},
+                        "doing": {"kind": "tool", "tool", "summary"} | {"kind": "job", "job_kind"}
+                               | {"kind": "task_step", "state_label"} | {"kind": "status"}}]},
+  "missions": {"active", "halted", "paused", "idle", "completed", "total",
+               "tasks": {"total", "completed", "in_flight", "blocked", "landed_today", "completion_pct"},
+               "items": [{"id", "name", "total_tasks", "completed_tasks", "in_flight_tasks", "blocked_tasks",
+                          "completion_pct", "landed_today", "last_rejection",
+                          "in_flight": [{"task_id", "title", "state_label", "since_ms", "conflicts", "earlier_conflicts"}],
+                          "status": {"kind": "halted", "reason", "at_ms", "halt_event", "gone"}
+                                  | {"kind": "active"} | {"kind": "paused", "reason"} | {"kind": "idle"}}]},
+  "action_required": {"act_count", "know_count",
+    "items": [{"key", "tone": "act" | "know", "since_ms", "session_id", "agent_id",
+               "subject": {"kind": "supervisor_question" | "escalation" | "mission_halted" | "source_held"
+                                 | "alert" | "prompt" | "agent_waiting", ...},
+               "capability": {"kind": "choices", "approval_id", "session_id", "options": [{"id", "label", "action", "keys", "danger"}]}
+                           | {"kind": "inline_text", "session_id", "command"}
+                           | {"kind": "resume_mission", "mission", "halt"}
+                           | {"kind": "read_only", "command"}
+                           | {"kind": "info_only"}}]}
+}
+```
+
+Invariants the server keeps: `agents.running + idle + waiting_human +
+unreachable == total` (every agent that has not ended, in the one bucket
+its `status` says); `always_on.running + missing.length == expected` (the
+supervisor when this host runs one, and every approved resident, or one not
+retired that has a session); `missions.active + halted + paused + idle +
+completed == total`; `cluster.topology` is `single_host` only when neither
+the P1 joins nor the `spawn-node` v1 enrolments name a node (a revoked v1
+node is none); `action_required.act_count` counts the items whose `tone` is
+`act`, and is the sidebar's badge. Each fact is one reason: a lost node is
+`node_offline` (never also an `outage_alert`), a down supervisor is
+`supervisor_down` (never also `resident_missing`), an unreachable always-on
+agent is its own reason (never `agents_unreachable`).
+
+`action_required` folds each thing once: a halted mission is its mission's
+item (resumed from the page when its halt event is known, else by its
+command), and both the approvals' item and the `mission_halted` alert for it
+go; a session showing a prompt is the prompt's item (`choices`), and another
+item about the session goes; an approval that only says a session waits
+goes when another item already names that session. Alerts are the open ones
+that still apply, of a kind worth acting on or naming their command, never a
+low-signal kind (`mission_idle`, `admission_wait`, `backup_stale`,
+`validator_defect`, `message_not_taken`, `source_away`,
+`guardrail_out_of_range`); the dispatcher's escalations not told yet are
+`act`, told ones `know`.
 
 ## An agent's status (`GET /api/fleet` `agents[].status`)
 

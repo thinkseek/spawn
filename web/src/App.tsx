@@ -3,8 +3,6 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "rea
 
 import {
   bindCurrentDeviceCookie,
-  fetchActiveAlerts,
-  fetchApprovals,
   fetchAttention,
   fetchAuthSession,
   fetchOverview,
@@ -13,7 +11,6 @@ import {
   getServeToken,
   live,
   logoutCurrentDevice,
-  peekActiveAlerts,
   peekApi,
   peekAttention,
   peekOverview,
@@ -26,7 +23,6 @@ import {
 } from "./api";
 import { PAGE_EVENTS } from "./sessionWindow";
 import type { PollResult, SessionTail } from "./api";
-import { actionCount, mergeActions } from "./approvals";
 import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, LocaleSwitch, Sidebar, ThemeSwitch } from "./components/Sidebar";
@@ -41,15 +37,16 @@ import {
   type SessionRole,
 } from "./token";
 import { FleetView } from "./components/fleet/FleetView";
-import { DrawerFrame, PageFrame, tr, useLocale, useNow } from "./components/ui";
+import { DrawerFrame, PageFrame, tr, useLocale } from "./components/ui";
 import { getLocale, navLabel } from "./i18n";
 import type { Fleet } from "./fleet";
 import { fetchFleet, peekFleet } from "./fleet";
 import type { Missions } from "./missions";
 import { fetchMissions, fetchMissionsSummary, normalizeMissions } from "./missions";
 import { hashFor, routeFromHash, type NavView, type Route } from "./navigation";
-import { fleetContext, missingAlwaysOn } from "./ordering";
-import { actionableHomeNeeds, agentNames, needsYou } from "./home";
+import { fleetContext } from "./ordering";
+import { agentNames } from "./home";
+import { fetchHome, peekHome } from "./homeApi";
 import { registerDataWarmers, registerRouteLoaders, scheduleIdlePrefetch } from "./routePrefetch";
 
 // Only Overview (FleetView) stays in the main entry chunk; every secondary,
@@ -412,12 +409,20 @@ function DashboardShell({
       initial: peekOverview,
     },
   );
-  // Both polled in every view: the sidebar shows what is escalated, which is
-  // the dispatcher's view (/api/attention), never a judge's flag. Views that
-  // show the board read every few seconds; the others only keep the badge
-  // true, so they read 5x slower, and the live stream's events still read
-  // at once.
-  const boardShown = view === "fleet" || view === "agents" || view === "show";
+  // Home's one read model (`GET /api/home`): Home draws it, and the
+  // sidebar's badge is its `act_count`, so the two never disagree. Polled in
+  // every view, fast while Home shows; the live stream's events read it at
+  // once.
+  const home = usePoll("home", fetchHome, view === "fleet" ? 5_000 : 15_000, {
+    live: ["fleet", "attention", "missions", "nodes", "approvals", "alerts"],
+    checked: true,
+    initial: peekHome,
+  });
+  // The board and the dispatcher's view (which agents are escalated) are
+  // read fast only where they are shown: the Agents and Show views, and
+  // Home's agent drawer. Elsewhere they keep the names and marks true, 5x
+  // slower.
+  const boardShown = view === "agents" || view === "show" || (view === "fleet" && route.detail !== null);
   const fleetPoll = usePoll("fleet", fetchFleet, boardShown ? 3_000 : 15_000, {
     live: ["fleet"],
     checked: true,
@@ -426,11 +431,6 @@ function DashboardShell({
   const attention = usePoll("attention", fetchAttention, boardShown ? 3_000 : 15_000, {
     live: ["attention"],
     initial: peekAttention,
-  });
-  // The open alerts: Home's "Needs you" (and so the badge) folds them in.
-  const alerts = usePoll("alerts:active", fetchActiveAlerts, boardShown ? 5_000 : 25_000, {
-    live: ["alerts"],
-    initial: peekActiveAlerts,
   });
   const needs = useMemo(
     () => (attention.data ? needsHuman(attention.data, fleetPoll.data?.agents ?? null) : null),
@@ -549,43 +549,15 @@ function DashboardShell({
     { live: ["missions"], checked: true, initial: missionsInitial },
   );
   const context = useMemo(() => fleetContext(missions.data), [missions.data]);
-  // The Home badge counts what needs the owner's action: the home page's
-  // "Needs you" items to act on, nothing it only reports.
-  const missing = useMemo(
-    () => missingAlwaysOn(fleetPoll.data?.agents ?? [], context),
-    [fleetPoll.data, context],
-  );
-  // "Needs you" is computed here, once: the Home card lists these items and
-  // the Home badge counts their actions, so the two never disagree.
-  // To the minute: a hold's expiry moves once a minute, not each render.
-  const minute = useNow(60_000);
   // One name per agent (design §4.5), unique across the board.
   const pollNames = useMemo(() => agentNames(fleetPoll.data?.agents ?? [], context), [fleetPoll.data, context]);
-  const needItems = useMemo(
-    () =>
-      needsYou({
-        attention: attention.data,
-        missions: missions.data,
-        alerts: alerts.data,
-        agents: fleetPoll.data?.agents ?? null,
-        health: fleetPoll.data?.health ?? null,
-        missingAlwaysOn: missing.length,
-        now: minute,
-        locale,
-        nameOf: (session) => pollNames.get(session) ?? null,
-      }),
-    [attention.data, missions.data, alerts.data, fleetPoll.data, missing, minute, locale, pollNames],
-  );
-  const homeNeeds = useMemo(() => actionableHomeNeeds(needItems), [needItems]);
-  // The approvals queue, read once here: Home's Action Required card shows it
-  // folded with the needs, and the badge counts the same folded list.
-  const approvals = usePoll("approvals", fetchApprovals, boardShown ? 10_000 : 30_000, { live: ["approvals"] });
+  // The badge: what Home's queue asks the owner to act on, the server's count.
   const humanCount = useMemo(
     () => ({
-      count: actionCount(mergeActions(homeNeeds, approvals.data?.items ?? [])),
-      error: attention.data ? null : attention.error,
+      count: home.data?.action_required.act_count ?? 0,
+      error: home.data ? null : home.error,
     }),
-    [homeNeeds, approvals.data, attention.data, attention.error],
+    [home.data, home.error],
   );
   const setView = useCallback((next: View) => setRoute({ view: next, detail: null }), []);
   const showAgents = useCallback(() => setView("agents"), [setView]);
@@ -684,14 +656,12 @@ function DashboardShell({
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {view === "fleet" ? (
         <FleetView
+          home={home}
           fleet={fleet}
-          attention={attention}
           context={context}
-          missions={missions.data}
-          actionableNeeds={homeNeeds}
-          approvals={approvals}
           onShowMissions={showMissions}
           onShowAgents={showAgents}
+          onOpenMaster={openMaster}
           selectedId={route.detail}
           onSelect={selectFleetAgent}
           onOpenTimeline={openTimeline}

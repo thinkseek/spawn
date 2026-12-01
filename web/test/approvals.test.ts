@@ -6,9 +6,7 @@ import {
   actBody,
   actUrl,
   actVerdict,
-  actionCount,
   kindText,
-  mergeActions,
   normalizeApprovals,
   probeWritable,
   resumeVerdict,
@@ -251,28 +249,6 @@ test("the probe says whether this page may answer", () => {
   assert.equal(probeWritable(200, { writable: false }).writable, false);
 });
 
-test("Action Required says each thing once: a halted mission and a waiting session are the need's, a prompt is the queue's", () => {
-  const read = normalizeApprovals(ANSWER);
-  const needs = [
-    // The halted mission 7, with its reason and Resume.
-    { key: "halted:7", session: null, resume: { mission: 7, halt: 4412 } },
-    // The judge's "waits for a person" session b.
-    { key: "question:b", session: "session_worker_b", resume: null },
-    // An alert about session a, which shows a prompt to answer.
-    { key: "alert:a", session: "session_worker_a", resume: null },
-    // A need about nothing the queue holds.
-    { key: "disk", session: null, resume: null },
-  ];
-  const merged = mergeActions(needs, read.items);
-  assert.deepEqual(merged.approvals.map((item) => item.id), ["session_worker_a:3f2c00000000beef"]);
-  assert.deepEqual(merged.needs.map((need) => need.key), ["halted:7", "question:b", "disk"]);
-  // The badge and the card count the same: every kept approval, and needs to act on.
-  const toned = needs.map((need) => ({ ...need, tone: need.key === "disk" ? "know" : "act" }));
-  assert.equal(actionCount(mergeActions(toned, read.items)), 1 + 2);
-  // With no needs, the queue is shown whole.
-  assert.equal(mergeActions([], read.items).approvals.length, read.items.length);
-});
-
 test("an attention item carries what its agent waits on and reads in words, never as a reason code", () => {
   const raw = (extra: Record<string, unknown>) => ({
     items: [{ id: "session_supervisor:1", kind: "attention", session_id: "session_supervisor", agent_id: "agent_supervisor",
@@ -304,12 +280,12 @@ test("textActBody types a reply to a session under one key, and nothing empty", 
 test("Home replies to an attention item in place, and its Open agent puts the reply box in focus", () => {
   const card = readFileSync(new URL("../src/components/home/ActionRequired.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(card, /请打开 Agent 回复|open the agent to reply/, "no dead end");
-  assert.match(card, /<QuickReply\s+to=\{item\.agent_id \?\? item\.session_id\}/);
-  assert.match(card, /<QuickReply\s+to=\{item\.title\}/, "a need that asks the owner to act on a session is answered in place too");
+  // Every item the server says is answered by a typed reply (a waiting
+  // agent, the supervisor's question, an escalation) is answered in place.
+  assert.match(card, /capability\.kind === "inline_text" && item\.tone === "act" && \(\s*<QuickReply\s+to=\{words\.title\}/);
   assert.match(card, /textActBody\(session, text, key\)/);
-  assert.match(card, /reply=\{item\.kind === "attention"\}/);
+  assert.match(card, /reply=\{capability\.kind === "inline_text"\}/);
   assert.match(card, /if \(reply\) requestReplyFocus\(session\);/);
-  assert.match(card, /attentionText\(item, locale\)/);
 
   const detail = readFileSync(new URL("../src/components/fleet/AgentDetail.tsx", import.meta.url), "utf8");
   const reply = detail.indexOf('data-agent-reply="true"');

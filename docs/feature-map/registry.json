@@ -3517,6 +3517,11 @@
         "crates/spawn-cli/src/serve/feature_map/values.rs",
         "crates/spawn-cli/src/serve/gzip.rs",
         "crates/spawn-cli/src/serve/hardware.rs",
+        "crates/spawn-cli/src/serve/home.rs",
+        "crates/spawn-cli/src/serve/home/actions.rs",
+        "crates/spawn-cli/src/serve/home/fleet.rs",
+        "crates/spawn-cli/src/serve/home/missions.rs",
+        "crates/spawn-cli/src/serve/home/tests.rs",
         "crates/spawn-cli/src/serve/ipc/admit.rs",
         "crates/spawn-cli/src/serve/ipc/events.rs",
         "crates/spawn-cli/src/serve/ipc/http.rs",
@@ -4150,7 +4155,12 @@
         "web/test/coreLines.test.ts",
         "web/test/home.test.ts",
         "web/test/keptAnswer.test.ts",
-        "web/test/resources.test.ts"
+        "web/test/resources.test.ts",
+        "web/src/homeApi.ts",
+        "web/src/homeLegacy.ts",
+        "web/src/homeModel.ts",
+        "web/test/homeModel.test.ts",
+        "web/test/fixtures/home-answer.json"
       ],
       "relations": [
         {
@@ -4649,6 +4659,7 @@
         "web/e2e/fixture-server.mjs",
         "web/e2e/fixtures.mjs",
         "web/e2e/geometry.mjs",
+        "web/e2e/home-answers.json",
         "web/e2e/journeys.mjs",
         "web/test/e2eGeometry.test.ts"
       ],

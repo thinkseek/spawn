@@ -167,12 +167,19 @@ const REASON_WORDS: Record<string, { zh: string; en: string }> = {
  * code (`WAITING_FOR_USER_INPUT`) put in words, never shown raw. */
 export function attentionText(item: Approval, locale: Locale): string {
   if (item.ask) return askWords(item.ask, locale).reason;
-  const label = item.label.trim();
-  if (/^[A-Z][A-Z0-9_]+$/.test(label)) {
-    const words = REASON_WORDS[label];
+  return labelWords(item.label, locale);
+}
+
+/** An approval's label in the reader's words: a reason code an older
+ * server put there (`WAITING_FOR_USER_INPUT`) in words, never raw; any
+ * other label as it is. */
+export function labelWords(label: string, locale: Locale): string {
+  const trimmed = label.trim();
+  if (/^[A-Z][A-Z0-9_]+$/.test(trimmed)) {
+    const words = REASON_WORDS[trimmed];
     return words ? words[locale] : tr(locale, "它在等你处理", "It waits for you");
   }
-  return label;
+  return trimmed;
 }
 
 /** The act's URL for a session. */
@@ -255,47 +262,4 @@ const KIND_TEXT: Record<ApprovalKind, { zh: string; en: string }> = {
 /** How an item reads in a word or two. */
 export function kindText(kind: ApprovalKind, locale: "zh" | "en" = "en"): string {
   return KIND_TEXT[kind][locale];
-}
-
-/** What "Action Required" needs of a Home "Needs you" item to fold it
- * against the approvals queue (home.ts NeedItem). */
-export interface ActionNeed {
-  session: string | null;
-  resume?: { mission: number; halt: number } | null;
-}
-
-/**
- * Home's one "Action Required" list from its two sources, each thing said
- * once. A halted mission is the need's (its reason and its Resume), so the
- * queue's `mission_halted` item for the same mission goes. A session the
- * judge says waits for a person (`attention`, no prompt to press) is the
- * need's too (its question and Open). A session showing a prompt with
- * answers is the queue's: the answers are the action, so a need about the
- * same session goes.
- */
-export function mergeActions<N extends ActionNeed>(
-  needs: readonly N[],
-  approvals: readonly Approval[],
-): { needs: N[]; approvals: Approval[] } {
-  const haltedNeeds = new Set(needs.flatMap((need) => (need.resume ? [need.resume.mission] : [])));
-  const needSessions = new Set(needs.flatMap((need) => (need.session ? [need.session] : [])));
-  const prompts = new Set(
-    approvals.flatMap((item) =>
-      item.session_id !== null && item.options.length > 0 && item.kind !== "mission_halted" ? [item.session_id] : [],
-    ),
-  );
-  const keptApprovals = approvals.filter((item) => {
-    if (item.resume) return !haltedNeeds.has(item.resume.mission);
-    if (item.options.length === 0 && item.session_id !== null) return !needSessions.has(item.session_id);
-    return true;
-  });
-  const keptNeeds = needs.filter((need) => need.resume || !need.session || !prompts.has(need.session));
-  return { needs: keptNeeds, approvals: keptApprovals };
-}
-
-/** How many merged items ask the owner to act: every approval left after
- * the fold, and each need whose tone is "act". The sidebar badge and the
- * card's header both read this, so they never disagree. */
-export function actionCount<N extends ActionNeed & { tone: string }>(merged: { needs: readonly N[]; approvals: readonly Approval[] }): number {
-  return merged.approvals.length + merged.needs.filter((need) => need.tone === "act").length;
 }
