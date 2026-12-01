@@ -119,6 +119,13 @@ impl<L: RefLedger + ?Sized> RefLedger for DynLedgerBridge<'_, L> {
         self.0.get_snapshot_by_oid(git_oid)
     }
 
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, crate::cas_merkle::LedgerSnapshot>, D6StoreError> {
+        self.0.recorded_snapshots(git_oids)
+    }
+
     fn cas_ref(
         &self,
         project: &str,
