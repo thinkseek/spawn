@@ -806,22 +806,23 @@ impl PostgresStore {
             maintenance_db,
             self.options.passfile.as_deref(),
         )?;
-        let database = DatabaseMigrationLock::take(self)?;
+        let mut database = DatabaseMigrationLock::take(self)?;
+        let client: &mut Client = &mut database.client;
         let migrated = self
-            .migrate_schema()
-            .and_then(|()| self.node_index())
-            .and_then(|()| self.remote_execution_index());
+            .migrate_schema(client)
+            .and_then(|()| Self::node_index(client))
+            .and_then(|()| Self::remote_execution_index(client));
         let released = database.release();
         drop(server);
         migrated.and(released)
     }
 
-    /// The schema's transaction ([`Self::migrate_once`]), again after a
-    /// lost catalog race, boundedly.
-    fn migrate_schema(&self) -> Result<(), StoreError> {
+    /// The schema's transaction ([`Self::migrate_once`]) on `client`, again
+    /// after a lost catalog race, boundedly.
+    fn migrate_schema(&self, client: &mut Client) -> Result<(), StoreError> {
         let mut attempt: u32 = 0;
         loop {
-            match self.migrate_once() {
+            match self.migrate_once(client) {
                 Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
                     attempt += 1;
                     std::thread::sleep(retry_pause(attempt));
@@ -834,8 +835,7 @@ impl PostgresStore {
     /// One migration, in one transaction: the schema takes the append lock
     /// first, so the migrations of one database (which share its logins)
     /// set the logins one at a time. Dropped on failure, it rolls back.
-    fn migrate_once(&self) -> Result<(), postgres::Error> {
-        let mut client = self.lock();
+    fn migrate_once(&self, client: &mut Client) -> Result<(), postgres::Error> {
         let mut transaction = client.transaction()?;
         transaction.batch_execute(SCHEMA)?;
         // No owner password (peer or trust login, PGPASSWORD): a password
@@ -919,19 +919,21 @@ pub(crate) fn try_lock_until<E>(
 /// ([`DATABASE_MIGRATION_LOCK_KEY`]), on the store's own session, taken by
 /// every migration after the server's (when it had it): migrations of one
 /// database go one at a time, those whose maintenance database was out of
-/// reach included. The store's connection is locked for each statement only, never across the
-/// migration. Released when dropped (a panic's unwinding included);
-/// [`Self::release`] answers whether the release worked.
+/// reach included. It pins the session: the store's connection stays
+/// locked (`client`) from the first try to the release, so the migration
+/// runs on it and no reconnect replaces or closes the session that holds
+/// the lock meanwhile. Released when dropped (a panic's unwinding
+/// included); [`Self::release`] answers whether the release worked.
 struct DatabaseMigrationLock<'a> {
-    store: &'a PostgresStore,
+    client: MutexGuard<'a, Client>,
     held: bool,
 }
 
 impl<'a> DatabaseMigrationLock<'a> {
     fn take(store: &'a PostgresStore) -> Result<Self, StoreError> {
+        let mut client = store.lock();
         let had = try_lock_until(MIGRATION_LOCK_WAIT, || {
-            store
-                .lock()
+            client
                 .query_one(
                     "select pg_try_advisory_lock($1)",
                     &[&DATABASE_MIGRATION_LOCK_KEY],
@@ -940,7 +942,7 @@ impl<'a> DatabaseMigrationLock<'a> {
         })
         .map_err(|error| backend(&error))?;
         if had {
-            Ok(Self { store, held: true })
+            Ok(Self { client, held: true })
         } else {
             Err(StoreError::Backend(
                 "timed out waiting for the database's migration lock".to_string(),
@@ -955,8 +957,7 @@ impl<'a> DatabaseMigrationLock<'a> {
     fn unlock(&mut self) -> Result<(), StoreError> {
         self.held = false;
         let released: bool = self
-            .store
-            .lock()
+            .client
             .query_one(
                 "select pg_advisory_unlock($1)",
                 &[&DATABASE_MIGRATION_LOCK_KEY],

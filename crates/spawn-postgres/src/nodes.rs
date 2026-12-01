@@ -286,14 +286,18 @@ impl PostgresStore {
     /// cut short leaves an invalid one, dropped and built again):
     /// concurrently, outside any transaction, so no append waits for it.
     /// A second migration finds it and does nothing.
-    pub(crate) fn node_index(&self) -> Result<(), StoreError> {
-        self.concurrent_index("spawn_events_node", NODE_INDEX)
+    pub(crate) fn node_index(client: &mut postgres::Client) -> Result<(), StoreError> {
+        Self::concurrent_index(client, "spawn_events_node", NODE_INDEX)
     }
 
     /// Build the remote execution index ([`REMOTE_EXECUTION_INDEX`]) as
     /// [`Self::node_index`] builds its own.
-    pub(crate) fn remote_execution_index(&self) -> Result<(), StoreError> {
-        self.concurrent_index("spawn_events_remote_execution", REMOTE_EXECUTION_INDEX)
+    pub(crate) fn remote_execution_index(client: &mut postgres::Client) -> Result<(), StoreError> {
+        Self::concurrent_index(
+            client,
+            "spawn_events_remote_execution",
+            REMOTE_EXECUTION_INDEX,
+        )
     }
 
     /// The index `name` of the session's schema, on its `spawn_events` by
@@ -311,8 +315,11 @@ impl PostgresStore {
     /// runs. Not had within [`INDEX_LOCK_WAIT`]: an error. Released however
     /// the build ends; a release that fails is the answer when the build
     /// did not fail first.
-    fn concurrent_index(&self, name: &str, spec: &str) -> Result<(), StoreError> {
-        let mut client = self.lock();
+    fn concurrent_index(
+        client: &mut postgres::Client,
+        name: &str,
+        spec: &str,
+    ) -> Result<(), StoreError> {
         // No schema on the search path: NULL, refused as not a string.
         let schema: String = client
             .query_one("select current_schema()::text", &[])
@@ -334,7 +341,7 @@ impl PostgresStore {
                 INDEX_LOCK_WAIT.as_secs()
             )));
         }
-        let built = build_index(&mut client, &schema, name, spec).map_err(|error| backend(&error));
+        let built = build_index(client, &schema, name, spec).map_err(|error| backend(&error));
         let released = client
             .query_one(
                 "select pg_advisory_unlock($1, hashtext($2))",

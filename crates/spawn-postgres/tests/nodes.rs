@@ -655,6 +655,31 @@ fn seen_trying(client: &mut postgres::Client, name: &str, try_sql: &str) -> bool
     false
 }
 
+/// Whether a session named `name` holds the one-key advisory lock `key`
+/// (its key in `objid`), on any database of the server.
+fn holds_lock(client: &mut postgres::Client, name: &str, key: i64) -> bool {
+    client
+        .query_one(
+            "select exists (select 1 from pg_locks l
+                              join pg_stat_activity a on a.pid = l.pid
+                             where l.locktype = 'advisory' and l.objsubid = 1
+                               and l.classid = 0 and l.objid = $1::bigint::oid
+                               and l.granted and a.application_name = $2)",
+            &[&key, &name],
+        )
+        .expect("the locks")
+        .get(0)
+}
+
+/// The database `client` is in: a maintenance database the test login
+/// reaches, so a migration naming it holds the server's lock there.
+fn current_database(client: &mut postgres::Client) -> String {
+    client
+        .query_one("select current_database()::text", &[])
+        .expect("the database")
+        .get(0)
+}
+
 /// Whether a session named `name` holds or waits for a lock on
 /// `<schema>.spawn_events`.
 fn locks_events(client: &mut postgres::Client, schema: &str, name: &str) -> bool {
@@ -844,6 +869,7 @@ fn a_fallback_migration_waits_for_a_normal_migrations_index_build() {
     use spawn_postgres::testing::migrate_with_maintenance_db;
     let (first, schema) = store("nodes_migrate_fallback");
     let mut client = admin(&schema);
+    let database = current_database(&mut client);
     let name = session_name();
     let second = named_store(&schema, &name);
 
@@ -851,7 +877,7 @@ fn a_fallback_migration_waits_for_a_normal_migrations_index_build() {
         .batch_execute("drop index spawn_events_remote_execution")
         .expect("dropped");
     std::thread::scope(|scope| {
-        let normal = scope.spawn(|| first.migrate());
+        let normal = scope.spawn(|| migrate_with_maintenance_db(&first, &database));
         let fallback = scope.spawn(|| migrate_with_maintenance_db(&second, NO_MAINTENANCE_DB));
         normal
             .join()
@@ -908,6 +934,7 @@ fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
     use spawn_postgres::testing::migrate_with_maintenance_db;
     let (made, schema) = store("nodes_normal_blocks_fallback");
     let mut client = admin(&schema);
+    let database = current_database(&mut client);
     let normal_name = session_name();
     let fallback_name = format!("{normal_name}_fb");
     let first = named_store(&schema, &normal_name);
@@ -915,7 +942,7 @@ fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
 
     std::thread::scope(|scope| {
         let build_lock = HeldLock::build(&schema);
-        let normal = scope.spawn(|| first.migrate());
+        let normal = scope.spawn(|| migrate_with_maintenance_db(&first, &database));
         let at_index = seen_trying(
             &mut client,
             &normal_name,
@@ -929,10 +956,22 @@ fn a_normal_migration_blocks_a_fallback_migration_during_its_index_build() {
         );
         let touching = locks_events(&mut client, &schema, &fallback_name);
         let held_back = !fallback.is_finished();
+        // Paused at its index build, the normal migration holds both the
+        // server's lock and the database's.
+        let has_server_lock = holds_lock(&mut client, &normal_name, MIGRATION_LOCK);
+        let has_db_lock = holds_lock(&mut client, &normal_name, DATABASE_MIGRATION_LOCK);
         drop(build_lock);
         let normal_res = normal.join().expect("no panic");
         let fallback_res = fallback.join().expect("no panic");
         assert!(at_index, "the normal migration reached its index build");
+        assert!(
+            has_server_lock,
+            "the normal migration holds the server's lock"
+        );
+        assert!(
+            has_db_lock,
+            "the normal migration holds the database's lock"
+        );
         assert!(waiting, "the fallback migration waits on the database lock");
         assert!(
             !touching,
