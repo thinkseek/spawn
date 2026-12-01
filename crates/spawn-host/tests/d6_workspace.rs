@@ -247,6 +247,7 @@ impl RefLedger for PgRefLedger {
 fn setup_accepted_task(
     store: &PostgresStore,
     source: &str,
+    project: &str,
     base_oid: &GitOid,
     candidate_oid: &GitOid,
 ) -> i64 {
@@ -275,6 +276,7 @@ fn setup_accepted_task(
             "verdict": "accepted",
             "base": base_oid.to_hex(),
             "candidate": candidate_oid.to_hex(),
+            "project": project,
         }))
         .expect("integrator_record accepted");
     task
@@ -381,6 +383,7 @@ fn d6_workspace_pg_full_lifecycle_layer0_hold_merge_set_aside_and_discard() {
     let task1 = setup_accepted_task(
         &ledger.pg,
         "/tmp/proj-d6-seed.git",
+        "proj-d6",
         &main0.git_oid,
         &seed_git_oid,
     );
@@ -552,6 +555,7 @@ fn d6_workspace_pg_full_lifecycle_layer0_hold_merge_set_aside_and_discard() {
     let task2 = setup_accepted_task(
         &ledger.pg,
         "/tmp/proj-d6-main2.git",
+        "proj-d6",
         &seed_git_oid,
         &main2_oid,
     );
@@ -689,7 +693,7 @@ fn seed_l1_main_with_blob(
     ledger
         .record_snapshot(&snap_id, &git_oid, &tree, &snap.parents, project, ts_ms)
         .expect("record snap");
-    let task_id = setup_accepted_task(&ledger.pg, source, &main0.git_oid, &git_oid);
+    let task_id = setup_accepted_task(&ledger.pg, source, project, &main0.git_oid, &git_oid);
     store
         .land_main_snapshot(Some(&main0.id), &snap_id, Some(task_id), "seed l1 main")
         .expect("land main");
@@ -954,6 +958,7 @@ fn advance_concurrent_main_steps(
         let task_id = setup_accepted_task(
             &coord_ledger.pg,
             &format!("/tmp/proj-conc-{step}.git"),
+            "proj-conc",
             &main_now.git_oid,
             &goid,
         );
@@ -1253,6 +1258,7 @@ fn local_workspace_store_d6_native_lifecycle_and_l1_tmpfs() {
     let task_id = setup_accepted_task(
         &ledger_pg.pg,
         "/tmp/local-d6-main.git",
+        "proj-local-d6",
         &main_now.git_oid,
         &oid,
     );
@@ -1407,6 +1413,7 @@ fn d6_workspace_pg_host_and_pg_restart_recovery_with_gc_fence_and_journal() {
     let live_task = setup_accepted_task(
         &live_pg.pg,
         "/tmp/restart-proj.git",
+        "restart-proj",
         &main0_git_oid,
         &main1_git_oid,
     );
@@ -1502,6 +1509,7 @@ fn d6_workspace_pg_host_and_pg_restart_recovery_with_gc_fence_and_journal() {
     let backup_task = setup_accepted_task(
         &restored_pg.pg,
         "/tmp/restart-proj.git",
+        "restart-proj",
         &main0_git_oid,
         &main1_git_oid,
     );
@@ -2531,6 +2539,7 @@ fn publish_test_v2_main(
     let task_id = setup_accepted_task(
         &ledger.pg,
         "/tmp/proj-native-v2.git",
+        "proj-native-v2",
         &main0.git_oid,
         &pre_main_oid,
     );

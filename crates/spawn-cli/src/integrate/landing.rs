@@ -454,22 +454,21 @@ fn materialize_before_ancestry(
 /// moved through the accepted landing path). Idempotent: a main already at
 /// the candidate, or already containing it, is left alone; a task id on a
 /// mission whose candidate is not the project's fails the SQL authorization.
-/// A landing whose source push already happened is not failed by this: what
-/// went wrong is said, and the next pass (the task is still `landing` until
-/// its record) can retry.
+/// A failure here keeps the task `landing`: it is never recorded landed
+/// while D6's main is behind the source's, and the next pass retries.
 fn advance_d6_main(
     store: &std::sync::Arc<PostgresStore>,
     root: &Path,
     mirror: &Path,
     task: &Task,
     candidate: &str,
-) {
-    if let Err(error) = land_d6_main(store, root, mirror, task, candidate) {
-        eprintln!(
-            "integrate: task {}: D6 main was not advanced to {candidate}: {error}",
+) -> Result<(), String> {
+    land_d6_main(store, root, mirror, task, candidate).map_err(|error| {
+        format!(
+            "task {}: D6 main was not advanced to {candidate}: {error}",
             task.id
-        );
-    }
+        )
+    })
 }
 
 fn land_d6_main(
@@ -492,6 +491,49 @@ fn land_d6_main(
         // project owns no D6 main to advance.
         return Ok(());
     };
+    let task_base = task
+        .base
+        .as_deref()
+        .ok_or_else(|| format!("landing task {} has no base to land", task.id))?;
+    let base_oid = spawn_cas::GitOid::parse_hex(task_base)
+        .map_err(|error| format!("landing base {task_base}: {error}"))?;
+    // The gate may have judged a main that D6 has not imported yet (the
+    // source moved on first): import the source's main here, so the landed
+    // task's base is a row `spawn_ref_land_main` can place.
+    if d6
+        .ledger()
+        .get_snapshot_by_oid(&base_oid)
+        .map_err(|error| error.to_string())?
+        .is_none()
+    {
+        spawn_host::GitBorderAdapter::new()
+            .import_bare_repo(
+                d6.store(),
+                d6.ledger().as_ref(),
+                d6.project_name(),
+                mirror,
+                "landing base",
+            )
+            .map_err(|error| {
+                format!(
+                    "import the landed task {} base {task_base} into D6 project {}: {error}",
+                    task.id,
+                    d6.project_name()
+                )
+            })?;
+        if d6
+            .ledger()
+            .get_snapshot_by_oid(&base_oid)
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "the landed task {} base {task_base} has no snapshot row in D6 project {}",
+                task.id,
+                d6.project_name()
+            ));
+        }
+    }
     let refs = d6
         .ledger()
         .list_refs(Some(d6.project_name()))
@@ -710,7 +752,9 @@ pub(super) fn land(
             candidate,
         ]);
     }
-    advance_d6_main(store, root, mirror, task, candidate);
+    // Recorded landed only once D6's main is the git main that landed: a
+    // failure here leaves the task `landing`, to be retried by the next pass.
+    advance_d6_main(store, root, mirror, task, candidate)?;
     let event = record_id(
         store,
         &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),
@@ -831,7 +875,7 @@ fn land_held(
              hold {hold}",
             task.id
         );
-        advance_d6_main(store, root, mirror, task, candidate);
+        advance_d6_main(store, root, mirror, task, candidate)?;
         let event = record_id(
             store,
             &json!({"type": "task.landed", "id": task.id, "from": base, "to": candidate}),

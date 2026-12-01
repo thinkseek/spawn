@@ -5305,6 +5305,10 @@ impl Judge {
                                           "revision": task.revisions, "base": main,
                                           "scenarios": count,
                                           "scenario_names": mission.scenarios_now});
+            // The project whose snapshots the gate judged: `spawn_ref_land_main`
+            // lands only that project's main, so an accepted verdict for one
+            // mission's task can never advance another mission's main.
+            record_value["project"] = json!(repo.d6_workspace().project_name());
             if let (Some(target), Some(extra)) = (record_value.as_object_mut(), extra.as_object()) {
                 target.extend(extra.clone());
             }
