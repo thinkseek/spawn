@@ -24,6 +24,9 @@ pub const EDGE_COALESCE_MS: u64 = 500;
 pub const MAX_BATTERY_PCT: u8 = 100;
 /// Maximum remaining battery estimate in minutes (matches PG 9-digit limit).
 pub const MAX_REMAINING_MINS: u32 = 999_999_999;
+/// The largest scratch budget a beat states, in MiB: 2^43 − 1, the most
+/// bytes an `int64` counts (Go `proto.MaxTmpfsBudgetMB`).
+pub const MAX_SCRATCH_BUDGET_MB: u64 = (1 << 43) - 1;
 /// The most `disks` a beat lists (Go `proto.MaxBeatDisks`).
 pub const MAX_BEAT_DISKS: usize = 8;
 /// The longest disk mount point, in bytes (Go `proto.MaxMountPointLen`).
@@ -369,7 +372,7 @@ impl Beat {
     /// The §1.4 fields, as strictly as the Go node's checks (and the
     /// ledger's `spawn_node_beat_valid`): the memory block whole or absent,
     /// budget ≤ available ≤ total; the scratch budget's free within its
-    /// total; the unready reasons; the disks; the misuse advisory.
+    /// total, at most [`MAX_SCRATCH_BUDGET_MB`]; the unready reasons; the disks; the misuse advisory.
     pub fn validate_hardware(&self) -> Result<(), Error> {
         match (
             self.mem_total_bytes,
@@ -380,10 +383,9 @@ impl Beat {
             (Some(total), Some(avail), Some(budget)) if budget <= avail && avail <= total => {}
             _ => return Err(Error::Body("memory")),
         }
-        if self
-            .scratch_budget_mb
-            .is_some_and(|scratch| scratch.free > scratch.total)
-        {
+        if self.scratch_budget_mb.is_some_and(|scratch| {
+            scratch.free > scratch.total || scratch.total > MAX_SCRATCH_BUDGET_MB
+        }) {
             return Err(Error::Body("scratch_budget_mb"));
         }
         if self.unready_reasons.len() > MAX_UNREADY_REASONS
@@ -757,6 +759,22 @@ mod tests {
             |b| b.scratch_budget_mb = Some(Pool { free: 6, total: 5 }),
             "scratch_budget_mb",
         );
+        refused(
+            |b| {
+                b.scratch_budget_mb = Some(Pool {
+                    free: 0,
+                    total: MAX_SCRATCH_BUDGET_MB + 1,
+                });
+            },
+            "scratch_budget_mb",
+        );
+        let mut widest = hardware_beat();
+        widest.scratch_budget_mb = Some(Pool {
+            free: MAX_SCRATCH_BUDGET_MB,
+            total: MAX_SCRATCH_BUDGET_MB,
+        });
+        assert_eq!(widest.validate(), Ok(()));
+        assert_eq!(MAX_SCRATCH_BUDGET_MB, 8_796_093_022_207);
         refused(
             |b| b.unready_reasons = vec!["mem_low".into()],
             "unready_reasons",

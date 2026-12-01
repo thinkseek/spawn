@@ -174,6 +174,14 @@ pub struct AgentInputs {
     pub herdr_session: Option<String>,
 }
 
+/// The engines that run without an operator (Go `unattendedEngine`).
+pub const UNATTENDED_ENGINES: [&str; 3] = ["claude", "ccr", "codex"];
+
+/// An agent's L0 charge (tmpfs, MiB) in a grant's `cost`.
+pub const TMPFS_MB: &str = "tmpfs_mb";
+/// An agent's L1 charge (data disk, MiB) in a grant's `cost`.
+pub const SCRATCH_MB: &str = "scratch_mb";
+
 /// `^[a-z0-9][a-z0-9_-]{0,31}$` (Go `proto.ValidEngine`).
 pub fn is_engine(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -200,6 +208,13 @@ impl AgentInputs {
         }
         if let Some(workspace) = &self.workspace {
             workspace.validate()?;
+            if self
+                .working_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.is_empty())
+            {
+                return Err(Error::Grant("agent workspace and working_dir"));
+            }
         }
         let resumes = self.prompt_mode == Some(PromptMode::Resume);
         match (resumes, self.resume_native_session_id.as_deref()) {
@@ -331,6 +346,9 @@ impl Grant {
         match (self.kind, &self.inputs) {
             (JobKind::Agent, Some(GrantInputs::Agent(inputs))) => {
                 inputs.validate()?;
+                if inputs.workspace.is_some() {
+                    self.check_runtime2_charge(inputs)?;
+                }
                 if let Some(name) = self
                     .env
                     .iter()
@@ -357,6 +375,30 @@ impl Grant {
             if !url_ok {
                 return Err(Error::Grant("artifact url"));
             }
+        }
+        Ok(())
+    }
+
+    /// Agent runtime 2 (a grant with a `workspace`) as Go's
+    /// `startRuntime2` admits it: never both tiers charged; a `oneshot`
+    /// session is unattended, so its engine is one of
+    /// [`UNATTENDED_ENGINES`] and it charges exactly one tier.
+    fn check_runtime2_charge(&self, inputs: &AgentInputs) -> Result<(), Error> {
+        let charge = |key: &str| {
+            self.cost
+                .as_ref()
+                .and_then(|cost| cost.get(key))
+                .is_some_and(|mb| *mb > 0)
+        };
+        let (l0, l1) = (charge(TMPFS_MB), charge(SCRATCH_MB));
+        if l0 && l1 {
+            return Err(Error::Grant("agent tier"));
+        }
+        let charged = l0 || l1;
+        if inputs.prompt_mode == Some(PromptMode::Oneshot)
+            && (!charged || !UNATTENDED_ENGINES.contains(&inputs.engine.as_str()))
+        {
+            return Err(Error::Grant("agent unattended"));
         }
         Ok(())
     }

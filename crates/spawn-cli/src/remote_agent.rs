@@ -185,6 +185,13 @@ mod tests {
                 format!(r#""base":"{BASE}""#).as_str(),
                 r#""base":"5f0c2a9""#,
             ),
+            // Runtime 2 as Go admits it: a workspace or a working_dir, one
+            // tier charged, and an unattended (oneshot) session charges one
+            // and runs an engine that needs no operator.
+            (r#""prompt_mode""#, r#""working_dir":"spawn","prompt_mode""#),
+            (r#""tmpfs_mb":32768"#, r#""scratch_mb":1,"tmpfs_mb":32768"#),
+            (r#","tmpfs_mb":32768"#, ""),
+            (r#""engine":"claude""#, r#""engine":"gemini""#),
         ] {
             let bytes = AGENT_GRANT_V2.replace(from, to);
             assert_ne!(bytes, AGENT_GRANT_V2);
@@ -196,6 +203,11 @@ mod tests {
                 "{to}"
             );
         }
+        // An attended session charges no tier.
+        let attended = AGENT_GRANT_V2
+            .replace(r#","tmpfs_mb":32768"#, "")
+            .replace(r#""oneshot""#, r#""interactive""#);
+        assert!(agent::read_grant(attended.as_bytes()).is_ok());
     }
 
     /// An agent's result: the metadata line, its log, then its bundle; the
@@ -369,9 +381,13 @@ mod tests {
     /// operator's own disk: no tmpfs).
     fn agent_job(job_id: &str, attended_on: Option<&str>) -> RemoteJobSpec {
         let mut cost = std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]);
-        if attended_on.is_none() {
+        // Unattended exactly when oneshot, charging its L0.
+        let mode = if attended_on.is_none() {
             cost.insert("tmpfs_mb".to_string(), 32_768);
-        }
+            "oneshot"
+        } else {
+            "interactive"
+        };
         RemoteJobSpec {
             job_id: job_id.to_string(),
             kind: RemoteJobKind::Agent,
@@ -383,7 +399,7 @@ mod tests {
             spec: json!({"timeout_s": 14_400,
                          "inputs": {"engine": "claude", "terminal": job_id,
                                     "workspace": {"repo": "spawn", "base": BASE},
-                                    "prompt_mode": "oneshot",
+                                    "prompt_mode": mode,
                                     "initial_prompt": "Fix the failing test"}}),
             requires: std::collections::BTreeMap::new(),
             cost,
@@ -519,17 +535,20 @@ mod tests {
                 let attendance = attended_on
                     .map_or(Attendance::Unattended, |node| Attendance::Attended { node });
                 let rust = agent::eligible(spec, "claude", attendance);
-                let sql: bool = admin
+                // The placement, and the 5A filter the beat's scan applies
+                // before its limit.
+                let answer = admin
                     .query_one(
-                        "select p.o_cost is not null
+                        "select p.o_cost is not null, spawn_node_admits($1, $2, j)
                            from spawn_remote_jobs j
                           cross join lateral spawn_node_place($1, $2, $3, '{}'::text[], 0, j) p
                           where j.job_id = $4",
                         &[&spec.name, &spec_json, &avail, &job_id],
                     )
-                    .expect("spawn_node_place")
-                    .get(0);
-                assert_eq!(sql, rust.is_ok(), "{row}, {job_id}: Rust says {rust:?}");
+                    .expect("spawn_node_place");
+                let (placed, admitted): (bool, bool) = (answer.get(0), answer.get(1));
+                assert_eq!(placed, rust.is_ok(), "{row}, {job_id}: Rust says {rust:?}");
+                assert_eq!(admitted, rust.is_ok(), "{row}, {job_id}: admits");
                 checked += 1;
             }
         }
@@ -636,15 +655,15 @@ mod tests {
             .store
             .remote_job_enqueue(&agent_job("agent-0123456789ab-fourth01", None))
             .expect("enqueue");
-        let mut none = full;
-        none["scratch_budget_mb"]["free"] = json!(0);
-        none["leases"]
+        let mut exhausted = full;
+        exhausted["scratch_budget_mb"]["free"] = json!(0);
+        exhausted["leases"]
             .as_array_mut()
             .unwrap()
             .push(json!({"job_id": "agent-0123456789ab-third001", "lease_epoch": 1}));
         let third = ledger
             .store
-            .node_gw_beat(&node, BOOT, 4, &none, |_| true)
+            .node_gw_beat(&node, BOOT, 4, &exhausted, |_| true)
             .expect("a beat")
             .answer;
         assert_eq!(grants(&third), []);
@@ -717,17 +736,30 @@ mod tests {
                 ("model.usage".to_string(), job),
             ]
         );
-        ledger.store.cost_record(&json!({})).expect("the cost fold");
-        let folded: Vec<(String, Option<i64>, String)> = admin
+        // Priced: 1200 in, 340 out, 5000 cache written, 80000 cache read
+        // at 15 / 75 / 18.75 / 1.5 USD a million tokens is 257 250 µUSD.
+        let prices = json!({"claude-opus-5-5": {"input": 15, "output": 75,
+                                                "cache_write": 18.75, "cache_read": 1.5}});
+        ledger.store.cost_record(&prices).expect("the cost fold");
+        let folded: Vec<(String, Option<i64>, String, Option<i64>)> = admin
             .query(
-                "select message_id, task_id, execution_id from spawn_cost_messages",
+                "select message_id, task_id, execution_id, (usd * 1000000)::bigint
+                   from spawn_cost_messages",
                 &[],
             )
             .unwrap()
             .iter()
-            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
             .collect();
-        assert_eq!(folded, [("msg_01".to_string(), Some(42), JOB.to_string())]);
+        assert_eq!(
+            folded,
+            [(
+                "msg_01".to_string(),
+                Some(42),
+                JOB.to_string(),
+                Some(257_250)
+            )]
+        );
 
         // A malformed usage entry is refused whole, before anything is written.
         let mut bad = payload;

@@ -42,6 +42,17 @@ pub struct ResultInputs {
 /// `result.WrapAgentDrained`).
 pub const AGENT_DRAINED: &str = "agent_drained";
 
+/// The `wrapper_error` of a job the node's watchdog stopped because its
+/// L0 (the RAM tier) ran out (Go `result.WrapTmpfsBudgetExceeded`): the
+/// job's own footprint, which the ledger requeues on the same node's L1
+/// (W3, `spawn_remote_job_fault`).
+pub const TMPFS_BUDGET_EXCEEDED: &str = "tmpfs_budget_exceeded";
+
+/// The `wrapper_error` of an L1 job the node's watchdog stopped because
+/// its data mount ran low (Go `result.WrapScratchBudgetExceeded`): the
+/// node's disk, so the job goes to another node.
+pub const SCRATCH_BUDGET_EXCEEDED: &str = "scratch_budget_exceeded";
+
 /// Where a drained agent session can resume (Go `result.AgentHandoff` at
 /// `spawn-node@94e5bc16`): only an agent job's metadata line carries it, so
 /// [`ResultMeta`] does not; [`AgentHandoff::of_line`] reads it. Each field

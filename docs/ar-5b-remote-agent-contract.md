@@ -85,13 +85,13 @@ A thin plane must not start until those are closed, or until it runs with
 | Item | Rust (`spawn-core::node_proto`) | Go |
 | --- | --- | --- |
 | kind tag | `JobKind::Agent` → `"agent"` | `proto.JobKindAgent` |
-| grant `inputs` | `GrantInputs::Agent(AgentInputs)`, an untagged union with `Gate(GateInputs)`; `Grant::validate` refuses any kind/inputs mismatch and an agent grant without inputs; `resume_native_session_id` is non-empty under `resume` and absent (not `""`) otherwise. Runtime 2 (decision D3): `workspace: {repo, base}` (a slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` without `..`, and 40 hex) replaces `workspace_ref` and `snapshot_digest`; `terminal` is the job id | `AgentGrantInputs` (`engine` required; terminal grammar; `prompt_mode ∈ {interactive, oneshot, resume}`; `Workspace{Repo,Base}`) |
+| grant `inputs` | `GrantInputs::Agent(AgentInputs)`, an untagged union with `Gate(GateInputs)`; `Grant::validate` refuses any kind/inputs mismatch and an agent grant without inputs; `resume_native_session_id` is non-empty under `resume` and absent (not `""`) otherwise. Runtime 2 (decision D3): `workspace: {repo, base}` (a slug `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` without `..`, and 40 hex) replaces `workspace_ref` and `snapshot_digest`, and excludes a non-empty `working_dir`; `terminal` is the job id (`build_grant` refuses an agent grant whose terminal is not its job). With a workspace, `Grant::validate` refuses both tiers charged, and a `oneshot` (unattended) grant that charges no tier or runs an engine outside `UNATTENDED_ENGINES` (`claude`, `ccr`, `codex`) | `AgentGrantInputs` (`engine` required; terminal grammar; `prompt_mode ∈ {interactive, oneshot, resume}`; `Workspace{Repo,Base}`); `startRuntime2`, `tiers.Of` |
 | grant `env` | `AGENT_GRANT_ENV` (11 names); no `*DATABASE_URL*`, `PGPASSWORD`, `PGPASSFILE`; `NODE_OWNED_ENV` refused | `AllowedAgentGrantEnv`, `CheckGrantEnvForKind` |
 | grant `cost` | the ledger's chosen cost: `{"agent_<engine>": 1, "tmpfs_mb": N}` on L0, or `{"agent_<engine>": 1, "scratch_mb": N}` spilled to L1 (attended: `{"agent_<engine>": 1}`), ≤ 8 KiB; the gateway's `build_grant` maps `"agent"` to `JobKind::Agent` and validates it; `agent_grant` reads its own bytes back with `read_grant` | `Executor.reserve` routes by key: `tmpfs_mb` and `scratch_mb` to the tiers, the rest to the pools |
 | events | `POST /node/v1/agent-events`, `NodeAgentEventsPush` (≤ 200 entries, ≤ 256 KiB, `agent.observed` only) | `proto.AgentEventsPush` |
 | usage | an `agent.observed` entry with `event_kind: "model_usage"`, metadata exactly `{message_id, model, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens}` and `observed_at_ms`; `agent_events::ledger_payload` (gateway and IPC alike) adds one `model.usage` entry keyed `<source_event_id>:usage` (keys ≤ 250 bytes; a malformed entry refuses the push) | emitted from the transcript, key `n:<boot8>:<term>:usage:<message_id>:<hex12>` |
 | result | `ResultMeta.agent_return: {base, head, bundle_bytes, bundle_sha256, report}` (`deny_unknown_fields`; bundle ≤ 64 MiB, 0 exactly when `head == base`, then the empty SHA-256; report ≤ 64 KiB); the body is the line, the log, the bundle; `wrapper_error: "agent_drained"` (`AGENT_DRAINED`); `AgentHandoff::of_line` reads `agent_handoff`, without `workspace_snapshot_digest` | `result.Meta.AgentReturn`, `AgentHandoff`, `WrapAgentDrained`, `WrapScratchBudgetExceeded` |
-| heartbeat | `Beat`: `scratch_budget_mb {free,total}`, `load1_milli`, `unready_reasons` (≤ 8 names `^[a-z][a-z0-9_]{0,31}$`, sorted, distinct, only on a `draining` beat), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none, budget ≤ avail ≤ total), `disks` (≤ 8 `{mount_point, fs_type, role: root\|data\|memory\|other, read_only?, total_bytes, avail_bytes, used_pct}`), `root_disk_misuse`; no `mem_available_mb`; the ledger's `spawn_node_beat_valid` checks the same | `proto.Heartbeat`, `proto/health.go` (O55 #4) |
+| heartbeat | `Beat`: `scratch_budget_mb {free,total}`, `load1_milli`, `unready_reasons` (≤ 8 names `^[a-z][a-z0-9_]{0,31}$`, sorted, distinct, only on a `draining` beat), `mem_total_bytes`/`mem_avail_bytes`/`ephemeral_ram_budget_bytes` (all or none, budget ≤ avail ≤ total), `disks` (≤ 8 `{mount_point, fs_type, role: root\|data\|memory\|other, read_only?, total_bytes, avail_bytes, used_pct}`), `root_disk_misuse`; `scratch_budget_mb.total` ≤ 2^43 − 1 MiB (`MAX_SCRATCH_BUDGET_MB`); no `mem_available_mb`; the ledger's `spawn_node_beat_valid` checks the same | `proto.Heartbeat`, `proto/health.go` (O55 #4) |
 | IPC fixture | `testdata/spawn-ipc-v1/MANIFEST.sha256` already byte-equal (route `/ipc/v1/node/agent-events`) | same file |
 
 **Byte fixtures.** `remote_agent.rs` pins `AGENT_GRANT_V2` (the grant
@@ -113,8 +113,10 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
 - **DB-blind.** A node never receives a database URL; sections 1 and 3
   enforce this. Everything flows through the signed gateway.
 - **Execution and cost.** The control plane names the terminal after the
-  job (`inputs.terminal = job_id`). `spawn_node_gw_agent_events` finds the
-  `agent` job of that id this node holds (or held: `excluded_nodes`) and
+  job (`inputs.terminal = job_id`; `spawn_remote_job_enqueue` refuses an
+  agent job otherwise). `spawn_node_gw_agent_events` finds the `agent` job
+  of that id this node holds or ever held (`holders`, every node a lease
+  of the job was granted to, kept through a fence and a W3 requeue) and
   records the terminal's events, and the payload's `usage`, with
   `execution_id = job_id`. `spawn_cost_record` gives a message of such an
   execution the job's `task_id` first. Usage of a terminal that is no
@@ -131,8 +133,17 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   result was stored at), fetches the bundle into the task's branch and
   lands it through the ordinary node gate. No ref is ever pushed from a
   node.
+- **Admission.** `spawn_remote_job_enqueue` refuses an agent job that
+  agent runtime 2 would refuse (`spawn_remote_agent_job_problem`): its
+  terminal not its job, no workspace or a `working_dir`, no slot of its
+  engine's pool, both tiers, unattended (no `attended_on`) without
+  `oneshot` or the reverse, an unattended engine outside `claude`, `ccr`,
+  `codex` or charging no tier, an attended one charging L0.
 - **Placement.** A beat grants only while the node is ready
-  (`spawn_node_ready`: not draining, no `unready_reasons`).
+  (`spawn_node_ready`: not draining, no `unready_reasons`). Its candidate
+  scan (32 rows) takes only jobs the node may run at all
+  (`spawn_node_admits`, decision 5A) before the limit, so jobs pinned to
+  another node never starve the ones behind them.
   `spawn_node_place` gives each queued job the cost to grant and a rank:
   L0 (`tmpfs_mb`) when it fits the beat's free RAM tier, else spilled to
   L1 (`scratch_mb`, the same size) when that fits, else nothing. Ranks
@@ -141,11 +152,17 @@ harness checks that `94e5bc16` accepts them and its parent refuses them.
   ranks strictly better. A spill at placement is not stored. A job the
   node's watchdog stopped for its RAM tier (`tmpfs_budget_exceeded`) is
   queued again spilled: `spawn_remote_job_fault` rewrites its `tmpfs_mb`
-  to `scratch_mb`, gives it one more attempt and does not exclude the node.
+  to `scratch_mb`, gives it one more attempt, does not exclude the node and
+  clears the completion fields (a queued row). The integrator's collector
+  keeps the kill's name as the fault's evidence, unstruck
+  (`scratch_budget_exceeded`, the data mount's, is struck).
   A change of readiness is recorded once, as `node.ready` or
   `node.unready`.
-- **23 GiB Vultr disk.** The gateway's results spool holds at most 4 GiB;
-  past it a result is answered `503 busy` and the node sends it again.
+- **23 GiB Vultr disk.** The gateway's results spool holds at most 4 GiB:
+  each upload reserves its whole result (metadata line, log, bundle) under
+  the cap until it ends (`results::Spool`), so uploads at once never pass
+  it together, and a retry of a stored result is credited what it holds.
+  Past it a result is answered `503 busy` and the node sends it again.
   The integrator deletes `<results>/<job>.<epoch>/` once it judged the
   result. Concurrent agents are bounded by the engines' pools and the
   L0/L1 budgets (decision D2), not a fixed lease count.
