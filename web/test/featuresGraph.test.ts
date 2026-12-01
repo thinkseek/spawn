@@ -16,6 +16,7 @@ import {
   buildFileIndex,
   buildRelationIndex,
   defaultExpandedIds,
+  gestureEnd,
   gesturePointerDown,
   gesturePointerMove,
   gesturePointerUp,
@@ -1168,7 +1169,7 @@ function twoFingers(viewport: MindMapViewport, at = { x: 500, y: 300 }, apart = 
 
 test("mind map press: a click until it moves past the tap slop (3 px mouse, 10 px finger or pen), then a drag", () => {
   const pressed = down(NO_GESTURES, mouse(300, 300), true, AT_HALF);
-  assert.deepEqual(pressed.mouse, { kind: "press", pointer: mouse(300, 300), from: { x: 300, y: 300 }, view: seen(AT_HALF) });
+  assert.deepEqual(pressed.mouse, { kind: "press", pointer: mouse(300, 300), from: { x: 300, y: 300 } });
   const wobble = gesturePointerMove(pressed, mouse(302, 301), seen(AT_HALF));
   assert.equal(wobble.viewport, null);
   assert.deepEqual(wobble.gestures.mouse, { ...pressed.mouse, pointer: mouse(302, 301) });
@@ -1205,20 +1206,14 @@ test("mind map drag: a canvas that moves mid-drag, or a map that a fit moved, ca
   assert.deepEqual(drive(after.gestures, fitted, [mouse(322, 308)], { x: 0, y: 0 }).viewport, { x: 90, y: 45, scale: 0.3 });
 });
 
-test("mind map press: if the map changes under a press, the press starts again where its pointer is", () => {
-  // A mouse is held on a leaf while Collapse refits the map; then it moves
-  // 120 px in one go. It does not drag from where it went down.
+test("mind map press: a press that passes its slop after the map moved drags the map as it is, as far as the pointer went", () => {
+  // A mouse is held while Collapse refits the map; then it moves 120, 80 in
+  // one go. The map moves 120, 80 from where the fit put it.
   const held = down(NO_GESTURES, mouse(300, 300), true, AT_HALF);
   const fitted = { x: 90, y: 40, scale: 0.4 };
-  const moved = gesturePointerMove(held, mouse(420, 380), seen(fitted));
-  assert.equal(moved.viewport, null, "the map stays where the fit put it");
-  assert.deepEqual(moved.gestures.mouse, { kind: "press", pointer: mouse(420, 380), from: { x: 420, y: 380 }, view: seen(fitted) });
-  // From there it is a press like any other.
-  assert.deepEqual(drive(moved.gestures, fitted, [mouse(440, 390)]).viewport, { x: 110, y: 50, scale: 0.4 });
-  // The canvas moving on the page (fullscreen ends) changes the map the same way.
-  const shifted = gesturePointerMove(held, mouse(330, 300), seen(AT_HALF, { x: 0, y: 0 }));
-  assert.equal(shifted.viewport, null);
-  assert.deepEqual(shifted.gestures.mouse, { kind: "press", pointer: mouse(330, 300), from: { x: 330, y: 300 }, view: seen(AT_HALF, { x: 0, y: 0 }) });
+  assert.deepEqual(gesturePointerMove(held, mouse(420, 380), seen(fitted)).viewport, { x: 210, y: 120, scale: 0.4 });
+  // So does a press whose canvas moved on the page (fullscreen ended).
+  assert.deepEqual(gesturePointerMove(held, mouse(330, 300), seen(AT_HALF, { x: 0, y: 0 })).viewport, { x: 54, y: 24, scale: 0.5 });
 });
 
 test("mind map pinch: two fingers zoom by how far they spread, keep the content between them, in one move or many", () => {
@@ -1287,6 +1282,21 @@ test("mind map pinch: moves that arrive one finger at a time zoom as the pair di
   }
 });
 
+test("mind map pinch: fingers that meet zoom out to the limit; a hold taken where they meet pinches once they part", () => {
+  // Only synthetic contacts meet; fingers stay apart. Measured from the hold,
+  // a spread of 0 asks for a zoom of 0, which shows as the min zoom.
+  const start = { x: 24, y: 24, scale: 1 };
+  const met = drive(twoFingers(start, { x: 500, y: 300 }, 90), start, [finger(2, 455, 300)]);
+  assert.equal(met.viewport.scale, MIND_MAP_MIN_ZOOM);
+  near(drive(met.gestures, met.viewport, [finger(2, 545, 300)]).viewport.scale, 1, "90 px apart again: the zoom it began with");
+  // Fit moves the map while they meet, so the pinch takes hold at one point.
+  // The first move that parts them gives the spread the pinch goes from.
+  const fitted = { x: 100, y: 60, scale: 0.5 };
+  const parted = drive(met.gestures, fitted, [finger(2, 485, 300), finger(2, 515, 300)]).viewport;
+  near(parted.scale, 0.5 * (60 / 30), "30 px apart to 60");
+  near(contentAt(parted, { x: 285, y: 200 }).x, contentAt({ x: 115, y: 60, scale: 0.5 }, { x: 270, y: 200 }).x, "about the fingers' centre");
+});
+
 test("mind map pinch: a first finger's wobble inside the slop does not count once a second lands", () => {
   // The first finger wobbles 9 px, the second lands 100 px from where the
   // first is now, and both move 20 px right together.
@@ -1316,7 +1326,7 @@ test("mind map pinch: a wheel or a fit mid-pinch is where the pinch carries on f
   near(contentAt(spread, { x: 300, y: 200 }).x, contentAt(fitted, { x: 300, y: 200 }).x, "about the fingers' centre, where Fit put it");
 });
 
-test("mind map pinch: a finger that lifts and lands again starts a new pinch from the zoom the map shows", () => {
+test("mind map pinch: a finger landing or lifting starts a new pinch from the zoom the map shows", () => {
   const cases: Array<[number, number, number, number, number]> = [
     // At the max zoom: 70 px apart spread to 350, then a new pinch closes 110 -> 70.
     [MIND_MAP_MAX_ZOOM, 70, 350, 110, 70],
@@ -1337,6 +1347,12 @@ test("mind map pinch: a finger that lifts and lands again starts a new pinch fro
     const { viewport } = drive(landed, panned.viewport, [finger(3, left + 24 + to, 312)]);
     near(viewport.scale, (scale * to) / again, `a new pinch from ${scale}`);
   }
+  // A third finger landing takes hold too: after a pinch past the max zoom,
+  // the pair closing from 600 px to 200 zooms out from the max at once.
+  const past = drive(twoFingers(AT_HALF), AT_HALF, [finger(2, 1050, 300)]);
+  assert.equal(past.viewport.scale, MIND_MAP_MAX_ZOOM);
+  const third = down(past.gestures, finger(3, 500, 500), false, past.viewport);
+  near(drive(third, past.viewport, [finger(2, 650, 300)]).viewport.scale, MIND_MAP_MAX_ZOOM * (200 / 600), "from the max zoom");
 });
 
 test("mind map gestures: a finger landing or lifting moves nothing, a third finger does not zoom, the rest carry on", () => {
@@ -1365,7 +1381,7 @@ test("mind map gestures: a finger landing or lifting moves nothing, a third fing
   assert.equal(panned.scale, pinched.viewport.scale);
 });
 
-test("mind map gestures: each device has its own; a new press of a device replaces one whose release was missed", () => {
+test("mind map gestures: a device's press disturbs no other gesture, and the device that moves last holds the map", () => {
   const start = { x: 0, y: 0, scale: 1 };
   // A finger lands on a card while the mouse drags: the drag carries on, and
   // the finger's press is its own.
@@ -1380,25 +1396,67 @@ test("mind map gestures: each device has its own; a new press of a device replac
   assert.equal(fingerUp.mouse, still.gestures.mouse);
   assert.deepEqual(up(fingerUp, mouse(330, 310), still.viewport), NO_GESTURES);
 
-  // A finger resting on the canvas keeps no one out: the mouse drags. The map
-  // moved under the finger's press, so it starts again where the finger is,
-  // and then drags too.
+  // A finger drags while the mouse drags. Once past its slop the finger
+  // holds the map, the mouse's drag ends there, and its moves do nothing.
+  const taken = drive(touched, drag.viewport, [finger(9, 520, 410)]);
+  assert.deepEqual(taken.viewport, { x: 40, y: 10, scale: 1 });
+  assert.equal(taken.gestures.mouse.kind, "idle");
+  assert.deepEqual(drive(taken.gestures, taken.viewport, [mouse(400, 400)]).viewport, taken.viewport);
+  assert.deepEqual(drive(taken.gestures, taken.viewport, [finger(9, 530, 420)]).viewport, { x: 50, y: 20, scale: 1 });
+
+  // The other way round: the mouse presses while a finger drags, and the
+  // finger keeps moving the map. The mouse's press counts from where it went
+  // down, so its first move past the slop takes the map.
+  let both = drive(down(NO_GESTURES, finger(5, 400, 400), true, start), start, [finger(5, 424, 400)]).gestures;
+  both = down(both, mouse(300, 300), true, start);
+  let map: MindMapViewport = { x: 24, y: 0, scale: 1 };
+  for (let i = 1; i <= 4; i++) {
+    ({ gestures: both, viewport: map } = drive(both, map, [finger(5, 424 + 16 * i, 400), mouse(300, 300 + 18 * i)]));
+  }
+  assert.equal(both.touch.kind, "idle", "the mouse took the map at its first move");
+  assert.deepEqual(map, { x: 40, y: 72, scale: 1 }, "the finger's 24 and 16 px, then the mouse's 72");
+
+  // A resting finger keeps no one out, and drags later from where it went down.
   const resting = down(NO_GESTURES, finger(5, 400, 400), true, start);
   const mouseDrag = drive(down(resting, mouse(300, 300), true, start), start, [mouse(340, 320)]);
   assert.deepEqual(mouseDrag.viewport, { x: 40, y: 20, scale: 1 });
   const released = up(mouseDrag.gestures, mouse(340, 320), mouseDrag.viewport);
-  assert.deepEqual(drive(released, mouseDrag.viewport, [finger(5, 401, 400), finger(5, 431, 400)]).viewport, { x: 70, y: 20, scale: 1 });
+  assert.deepEqual(drive(released, mouseDrag.viewport, [finger(5, 401, 400), finger(5, 431, 400)]).viewport, { x: 71, y: 20, scale: 1 });
   // Nor does a mouse holding a press: a finger drags, and the press is untouched.
   const mouseHeld = down(NO_GESTURES, mouse(300, 300), true, start);
   const fingerDrag = drive(down(mouseHeld, finger(7, 500, 400), true, start), start, [finger(7, 530, 420)]);
   assert.deepEqual(fingerDrag.viewport, { x: 30, y: 20, scale: 1 });
   assert.equal(fingerDrag.gestures.mouse, mouseHeld.mouse);
+});
 
-  // A second finger joins its device's gesture and pinches. A primary
-  // pointer is a new press: the old gesture's release was never seen.
-  assert.equal(down(resting, finger(6, 500, 400), false, start).touch.kind, "move");
-  assert.deepEqual(down(resting, finger(6, 500, 400), true, start).touch, { kind: "press", pointer: finger(6, 500, 400), from: { x: 500, y: 400 }, view: seen(start) });
-  assert.deepEqual(down(drag.gestures, mouse(310, 310), true, drag.viewport).mouse, { kind: "press", pointer: mouse(310, 310), from: { x: 310, y: 310 }, view: seen(drag.viewport) });
+test("mind map gestures: two fingers that land during a mouse drag take the map, so the mouse cannot bend their zoom", () => {
+  // At each zoom limit, a mouse drags; two fingers land 100 px apart; the
+  // left finger moves 20 px past the limit, the mouse moves, then the right
+  // finger moves 20 px: the fingers are 100 px apart again, and the zoom is
+  // where it was.
+  for (const [scale, dx] of [[MIND_MAP_MAX_ZOOM, -20], [MIND_MAP_MIN_ZOOM, 20]]) {
+    const start = { x: 24, y: 24, scale };
+    const drag = drive(down(NO_GESTURES, mouse(300, 300), true, start), start, [mouse(320, 300)]);
+    const pinch = down(down(drag.gestures, finger(1, 450, 300), true, drag.viewport), finger(2, 550, 300), false, drag.viewport);
+    assert.equal(pinch.mouse.kind, "idle", "the second finger took the map");
+    const { viewport } = drive(pinch, drag.viewport, [finger(1, 450 + dx, 300), mouse(325, 316), finger(2, 550 + dx, 300)]);
+    near(viewport.scale, scale, `the zoom at ${scale}`);
+    near(viewport.x, drag.viewport.x + dx, "and the pan is the fingers'");
+  }
+});
+
+test("mind map gestures: a gesture ends without a release when its pointer pressed elsewhere or its card left", () => {
+  const start = { x: 0, y: 0, scale: 1 };
+  const press = down(NO_GESTURES, mouse(300, 300), true, start);
+  const ended = gestureEnd(press, "mouse");
+  assert.deepEqual(ended, NO_GESTURES);
+  assert.deepEqual(drive(ended, start, [mouse(370, 360)]).viewport, start, "a later move with the button held does nothing");
+  assert.equal(gestureEnd(NO_GESTURES, "pen"), NO_GESTURES);
+  // A new primary pointer of a device on the canvas is a new press.
+  const drag = drive(press, start, [mouse(320, 300)]);
+  assert.deepEqual(down(drag.gestures, mouse(310, 310), true, drag.viewport).mouse, { kind: "press", pointer: mouse(310, 310), from: { x: 310, y: 310 } });
+  // A second finger joins its device's gesture and pinches.
+  assert.equal(down(down(NO_GESTURES, finger(5, 400, 400), true, start), finger(6, 500, 400), false, start).touch.kind, "move");
 });
 
 test("mind map zoom keeps the point it zooms about still, within the limits", () => {
@@ -1477,14 +1535,18 @@ test("feature map: fullscreen shell, one-line mission head, decluttered spine, m
   assert.doesNotMatch(mindMap, /closest\("button, input, a, \[data-mindmap-node='true'\]"\)/);
   assert.match(mindMap, /const MindMapScene = memo\(function MindMapScene/);
   assert.match(mindMap, /onSelectNode=\{onSelectNode\}\s*onToggleExpand=\{toggleExpand\}\s*onHoverNode=\{setHoveredNodeId\}/);
-  // A gesture starts with a press on the canvas; then the page reports its
-  // pointers in the capture phase, a cancelled pointer ends like a released
-  // one, and only a pointer that moves the map is captured (a press captures
-  // nothing, so its click lands where the browser puts it).
-  assert.match(mindMap, /onPointerDown=\{handlePointerDown\}\s*onClickCapture=\{handleClickCapture\}/);
-  assert.match(mindMap, /window\.addEventListener\("pointermove", move, true\);\s*window\.addEventListener\("pointerup", end, true\);\s*window\.addEventListener\("pointercancel", end, true\)/);
-  assert.equal((mindMap.match(/setPointerCapture\(/g) ?? []).length, 1, "one capture: a pointer moving the map");
+  // The page reports every pointer in the capture phase: a press on the
+  // canvas starts a gesture, a press anywhere else ends one whose release was
+  // missed, and a cancelled pointer ends like a released one.
+  assert.match(mindMap, /data-mindmap-canvas="true"\s*onClickCapture=\{handleClickCapture\}/);
+  assert.match(mindMap, /window\.addEventListener\("pointerdown", down, true\);\s*window\.addEventListener\("pointermove", move, true\);\s*window\.addEventListener\("pointerup", end, true\);\s*window\.addEventListener\("pointercancel", end, true\)/);
+  // Two captures: a press on the map itself (a card or a button keeps its
+  // own click), and a pointer that moves the map.
+  assert.equal((mindMap.match(/setPointerCapture\(/g) ?? []).length, 2);
+  assert.match(mindMap, /if \(!control\) canvas\.setPointerCapture\(pointer\.id\)/);
   assert.match(mindMap, /gesture\.kind === "move" &&\s*gesture\.pointers\.some\(\(held\) => held\.id === pointer\.id\)/);
+  // The map counts as moved by hand only once a gesture moves it.
+  assert.match(mindMap, /if \(moved\.viewport\) \{\s*userTransformedRef\.current = true;/);
   assert.match(mindMap, /new ResizeObserver\(/);
   assert.match(mindMap, /requestAnimationFrame\(\(\) => fitToView\(\)\)/);
   assert.match(mindMap, /Minimize2/);

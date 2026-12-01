@@ -37,6 +37,7 @@ import type {
   MindMapLayout,
   MindMapRelationEdge,
   MindMapViewport,
+  PointerDevice,
   PositionedMindMapNode,
   RelationIndex,
 } from "../../featuresGraph";
@@ -47,6 +48,7 @@ import {
   allBranchIds,
   ancestorsOf,
   defaultExpandedIds,
+  gestureEnd,
   gesturePointerDown,
   gesturePointerMove,
   gesturePointerUp,
@@ -94,6 +96,9 @@ function canvasView(canvas: HTMLElement, viewport: MindMapViewport): CanvasView 
   return { viewport, corner: { x: rect.left, y: rect.top } };
 }
 
+// What a press on the map can click: a card or one of its buttons.
+const CONTROLS = "button, input, a, [data-mindmap-node='true']";
+
 /** Interactive Mind-Map canvas: drag (from anywhere, cards included) or
  * pinch with mouse, touch or pen, wheel/button zoom, expand/collapse
  * branches, live search with ancestor auto-expansion, and curved directed
@@ -125,9 +130,11 @@ export function FeatureMindMap({
   const transformRef = useRef<MindMapViewport>(transform);
   const [dragging, setDragging] = useState(false);
   const gesturesRef = useRef<CanvasGestures>(NO_GESTURES);
-  // The click that ends a drag is not a click on what the drag began on: the
-  // pointer whose release ended the drag, until that pointer presses again.
-  const swallowPointerRef = useRef<number | null>(null);
+  // What each device's press holds: the control it pressed, or the canvas.
+  const pressTargetsRef = useRef<Partial<Record<PointerDevice, Element>>>({});
+  // The click that ends a drag is not a click on what the drag began on: each
+  // pointer whose drag ended, until that pointer presses again.
+  const swallowPointersRef = useRef(new Set<number>());
 
   const setViewport = useCallback((next: MindMapViewport) => {
     transformRef.current = next;
@@ -339,15 +346,23 @@ export function FeatureMindMap({
   }, [setViewport]);
 
   // Drag and pinch. The canvas is `touch-action: none`, so a finger reaches
-  // it instead of scrolling the page. A gesture starts with a press on the
-  // canvas; after that the page reports its pointers (window listeners), so
-  // a pointer that leaves the canvas, or whose card leaves the page, is
-  // still followed and its release is seen. A press captures nothing, so its
-  // click lands where the browser puts it. What the pointers do is
-  // `CanvasGestures` (featuresGraph.ts); here it meets the DOM: capture, the
-  // dragging state, and the viewport.
+  // it instead of scrolling the page. The page reports every pointer
+  // (window listeners, capture phase), so a pointer that leaves the canvas,
+  // or whose card leaves the page, is still followed, and a release or a new
+  // press elsewhere is seen. What the pointers do is `CanvasGestures`
+  // (featuresGraph.ts); here it meets the DOM: capture, clicks, the dragging
+  // state, and the viewport.
   const follow = useCallback((canvas: HTMLElement, next: CanvasGestures, pointer: CanvasPointer) => {
+    const before = gesturesRef.current;
     gesturesRef.current = next;
+    for (const device of Object.keys(next) as PointerDevice[]) {
+      const was = before[device];
+      // A drag that ended, released or taken over: its pointers' next clicks
+      // are the drag's own.
+      if (was.kind === "move" && next[device].kind === "idle") {
+        for (const held of was.pointers) swallowPointersRef.current.add(held.id);
+      }
+    }
     const gesture = next[pointer.device];
     // A pointer that moves the map is captured by the canvas: its release and
     // its click land on the canvas, not on the card it began on, and the
@@ -359,50 +374,66 @@ export function FeatureMindMap({
     ) {
       canvas.setPointerCapture(pointer.id);
     }
-    const moving = Object.values(next).some((each) => each.kind === "move");
-    if (moving) userTransformedRef.current = true;
-    setDragging(moving);
+    setDragging(Object.values(next).some((each) => each.kind === "move"));
   }, []);
 
-  const handlePointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      if (swallowPointerRef.current === event.pointerId) swallowPointerRef.current = null;
-      const canvas = event.currentTarget;
-      const pointer = canvasPointer(event);
-      const view = canvasView(canvas, transformRef.current);
-      follow(canvas, gesturePointerDown(gesturesRef.current, pointer, event.isPrimary, view), pointer);
-    },
-    [follow],
-  );
-
   useEffect(() => {
+    const down = (event: PointerEvent) => {
+      const canvas = viewportRef.current;
+      if (!canvas) return;
+      const pointer = canvasPointer(event);
+      const target = event.target instanceof Element && canvas.contains(event.target) ? event.target : null;
+      let next: CanvasGestures;
+      if (target && event.button === 0) {
+        next = gesturePointerDown(gesturesRef.current, pointer, event.isPrimary, canvasView(canvas, transformRef.current));
+        const pressed = next[pointer.device];
+        if (pressed.kind === "press" && pressed.pointer === pointer) {
+          const control = target.closest(CONTROLS);
+          pressTargetsRef.current[pointer.device] = control ?? canvas;
+          // A press on the map itself is held by the canvas, as on main, so
+          // its moves arrive even past the window's edge. A press on a card
+          // or a button keeps its own click.
+          if (!control) canvas.setPointerCapture(pointer.id);
+        }
+      } else {
+        // A primary pointer goes down only when its device's earlier
+        // pointers are up: a gesture still going missed its release.
+        next = event.isPrimary ? gestureEnd(gesturesRef.current, pointer.device) : gesturesRef.current;
+      }
+      follow(canvas, next, pointer);
+      swallowPointersRef.current.delete(pointer.id);
+    };
     const end = (event: PointerEvent) => {
       const canvas = viewportRef.current;
       const pointer = canvasPointer(event);
-      const gestures = gesturesRef.current;
-      if (!canvas || gestures[pointer.device].kind === "idle") return;
-      const next = gesturePointerUp(gestures, pointer, canvasView(canvas, transformRef.current));
-      if (gestures[pointer.device].kind === "move" && next[pointer.device].kind === "idle") {
-        swallowPointerRef.current = pointer.id;
-      }
-      follow(canvas, next, pointer);
+      if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
+      follow(canvas, gesturePointerUp(gesturesRef.current, pointer, canvasView(canvas, transformRef.current)), pointer);
     };
     const move = (event: PointerEvent) => {
       const canvas = viewportRef.current;
       const pointer = canvasPointer(event);
-      if (!canvas || gesturesRef.current[pointer.device].kind === "idle") return;
+      const gesture = gesturesRef.current[pointer.device];
+      if (!canvas || gesture.kind === "idle") return;
       // Released where no release reached the page.
       if (event.buttons === 0) return end(event);
+      // The card or button it pressed has left the page: the press is over.
+      if (gesture.kind === "press" && !pressTargetsRef.current[pointer.device]?.isConnected) {
+        return follow(canvas, gestureEnd(gesturesRef.current, pointer.device), pointer);
+      }
       const moved = gesturePointerMove(gesturesRef.current, pointer, canvasView(canvas, transformRef.current));
       follow(canvas, moved.gestures, pointer);
-      if (moved.viewport) setViewport(moved.viewport);
+      if (moved.viewport) {
+        userTransformedRef.current = true;
+        setViewport(moved.viewport);
+      }
     };
     // Capture phase: nothing on the page can stop these from arriving.
+    window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointermove", move, true);
     window.addEventListener("pointerup", end, true);
     window.addEventListener("pointercancel", end, true);
     return () => {
+      window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointermove", move, true);
       window.removeEventListener("pointerup", end, true);
       window.removeEventListener("pointercancel", end, true);
@@ -412,8 +443,7 @@ export function FeatureMindMap({
   const handleClickCapture = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
     // A click names the pointer that made it; a keyboard click names none.
     const { pointerId } = event.nativeEvent as Partial<PointerEvent>;
-    if (swallowPointerRef.current === null || pointerId !== swallowPointerRef.current) return;
-    swallowPointerRef.current = null;
+    if (pointerId === undefined || !swallowPointersRef.current.delete(pointerId)) return;
     event.stopPropagation();
     event.preventDefault();
   }, []);
@@ -651,7 +681,6 @@ export function FeatureMindMap({
       <div
         ref={viewportRef}
         data-mindmap-canvas="true"
-        onPointerDown={handlePointerDown}
         onClickCapture={handleClickCapture}
         className={cx(
           "relative min-w-0 flex-1 touch-none overflow-hidden select-none bg-page-canvas",
