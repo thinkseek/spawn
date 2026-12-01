@@ -775,39 +775,59 @@ impl PostgresStore {
     /// Install or refresh the schema, and set the logins' passwords.
     /// Idempotent: every process of one install derives the same ones.
     pub fn migrate(&self) -> Result<(), StoreError> {
-        // Roles and grants are cluster-wide, so migrations of two databases
-        // (or schemas) on one server race on them ("tuple concurrently
-        // updated"). Advisory locks belong to one database, so migrations
-        // take theirs in the server's maintenance database, which every
-        // database on the server shares: one migration at a time per server.
-        // Invalid URL/passfile config or fatal SQL errors fail closed at once;
-        // transient maintenance-DB unavailability retries boundedly and then
-        // falls back to the idempotent catalog-race retry loop below.
-        {
-            let _server =
-                server_migration_lock(self.url.expose_secret(), self.options.passfile.as_deref())?;
-            let mut attempt: u32 = 0;
-            loop {
-                match self.migrate_once() {
-                    Err(error)
-                        if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) =>
-                    {
-                        attempt += 1;
-                        std::thread::sleep(retry_pause(attempt));
-                    }
-                    result => break result.map_err(|error| backend(&error))?,
+        self.migrate_in("postgres")
+    }
+
+    /// [`Self::migrate`] with `maintenance_db` as the server's maintenance
+    /// database (a test names the target database itself).
+    ///
+    /// Roles and grants are cluster-wide, so migrations of two databases
+    /// (or schemas) on one server race on them ("tuple concurrently
+    /// updated"). Advisory locks belong to one database, so migrations take
+    /// theirs in the server's maintenance database, which every database on
+    /// the server shares: one migration at a time per server. Invalid
+    /// URL/passfile config or fatal SQL errors fail closed at once;
+    /// transient maintenance-DB unavailability retries boundedly, and a
+    /// maintenance database out of reach falls back to the lock in the
+    /// target database itself ([`DatabaseMigrationLock`]).
+    ///
+    /// The lock is held over the schema's transaction and the indexes built
+    /// concurrently after it (nodes.rs): no other migration alters
+    /// `spawn_events` while one is built. Every wait for it is tried between
+    /// statements ([`try_lock_until`]), never in one: a waiting statement
+    /// holds a snapshot, which a concurrent index build waits for.
+    pub(crate) fn migrate_in(&self, maintenance_db: &str) -> Result<(), StoreError> {
+        let server = server_migration_lock_in(
+            self.url.expose_secret(),
+            maintenance_db,
+            self.options.passfile.as_deref(),
+        )?;
+        let fallback = match &server {
+            ServerMigrationLock::Held(_) => None,
+            ServerMigrationLock::Fallback(_) => Some(DatabaseMigrationLock::take(self)?),
+        };
+        let migrated = self
+            .migrate_schema()
+            .and_then(|()| self.node_index())
+            .and_then(|()| self.remote_execution_index());
+        let released = fallback.map_or(Ok(()), DatabaseMigrationLock::release);
+        drop(server);
+        migrated.and(released)
+    }
+
+    /// The schema's transaction ([`Self::migrate_once`]), again after a
+    /// lost catalog race, boundedly.
+    fn migrate_schema(&self) -> Result<(), StoreError> {
+        let mut attempt: u32 = 0;
+        loop {
+            match self.migrate_once() {
+                Err(error) if attempt < MIGRATE_ATTEMPTS && concurrent_catalog_update(&error) => {
+                    attempt += 1;
+                    std::thread::sleep(retry_pause(attempt));
                 }
+                result => return result.map_err(|error| backend(&error)),
             }
         }
-        // The node and remote execution indexes after the schema's
-        // transaction, built concurrently: appends never wait for them
-        // (nodes.rs). The server's lock is released first: they touch no
-        // cluster-wide role or grant, and each is serialized by a lock of
-        // its own; a migration waiting for the server's lock in a statement
-        // holds a snapshot a concurrent build would wait for (the target
-        // database the maintenance one), while it waited for this one.
-        self.node_index()?;
-        self.remote_execution_index()
     }
 
     /// One migration, in one transaction: the schema takes the append lock
@@ -850,8 +870,102 @@ impl PostgresStore {
     }
 }
 
-/// Key of the server-wide migration lock (an arbitrary constant).
+/// Key of the server-wide migration lock (an arbitrary constant). A
+/// one-key lock: apart from every two-key lock of the schema, the
+/// schema's own `(1399957400, <schema>)` included.
 const MIGRATION_LOCK_KEY: i64 = 1_399_957_400;
+
+/// How long a migration tries for the migration lock before it gives up:
+/// every migration of the server queues on it (a test suite's hundreds).
+const MIGRATION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The pauses between tries of a session lock ([`try_lock_until`]): from
+/// the first, doubled up to the last.
+const LOCK_PAUSES: (std::time::Duration, std::time::Duration) = (
+    std::time::Duration::from_millis(25),
+    std::time::Duration::from_millis(200),
+);
+
+/// `try_once` (a `pg_try_advisory_lock`) until it answers `true`, for at
+/// most `wait`: whether it did. Between tries no statement runs, so the
+/// session waiting holds no snapshot: a statement waiting for a lock holds
+/// one, which a concurrent index build by the lock's holder would wait for.
+pub(crate) fn try_lock_until<E>(
+    wait: std::time::Duration,
+    mut try_once: impl FnMut() -> Result<bool, E>,
+) -> Result<bool, E> {
+    let started = std::time::Instant::now();
+    let mut pause = LOCK_PAUSES.0;
+    loop {
+        if try_once()? {
+            return Ok(true);
+        }
+        if started.elapsed() >= wait {
+            return Ok(false);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(LOCK_PAUSES.1);
+    }
+}
+
+/// The migration lock taken in the target database itself, on the store's
+/// own session, when the server's maintenance database is out of reach:
+/// two stores' migrations of one database still go one at a time. The
+/// store's connection is locked for each statement only, never across the
+/// migration. Released when dropped (a panic's unwinding included);
+/// [`Self::release`] answers whether the release worked.
+struct DatabaseMigrationLock<'a> {
+    store: &'a PostgresStore,
+    held: bool,
+}
+
+impl<'a> DatabaseMigrationLock<'a> {
+    fn take(store: &'a PostgresStore) -> Result<Self, StoreError> {
+        let had = try_lock_until(MIGRATION_LOCK_WAIT, || {
+            store
+                .lock()
+                .query_one("select pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+                .map(|row| row.get::<_, bool>(0))
+        })
+        .map_err(|error| backend(&error))?;
+        if had {
+            Ok(Self { store, held: true })
+        } else {
+            Err(StoreError::Backend(
+                "timed out waiting for the database's migration lock".to_string(),
+            ))
+        }
+    }
+
+    fn release(mut self) -> Result<(), StoreError> {
+        self.unlock()
+    }
+
+    fn unlock(&mut self) -> Result<(), StoreError> {
+        self.held = false;
+        let released: bool = self
+            .store
+            .lock()
+            .query_one("select pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY])
+            .map_err(|error| backend(&error))?
+            .get(0);
+        if released {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(
+                "the database's migration lock was not held at its release".to_string(),
+            ))
+        }
+    }
+}
+
+impl Drop for DatabaseMigrationLock<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let _ = self.unlock();
+        }
+    }
+}
 
 /// Maximum bounded attempts to acquire the server-wide migration lock when the
 /// maintenance database (`postgres`) is transiently unreachable or saturated.
@@ -873,7 +987,7 @@ enum ServerMigrationLock<C = Client> {
     Fallback(MigrationLockFallback),
 }
 
-/// Classification of one maintenance-DB connect or `pg_advisory_lock` failure.
+/// Classification of one maintenance-DB connect or `pg_try_advisory_lock` failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LockAttemptFailure {
     Transient,
@@ -986,16 +1100,11 @@ where
     ))
 }
 
-/// The migration lock, held in the server's `postgres` database until the
-/// returned connection drops, failing closed on invalid configuration or fatal
-/// SQL errors.
-fn server_migration_lock(
-    url: &str,
-    passfile: Option<&std::path::Path>,
-) -> Result<ServerMigrationLock<Client>, StoreError> {
-    server_migration_lock_in(url, "postgres", passfile)
-}
-
+/// The migration lock, held in the server's maintenance database
+/// `maintenance_db` until the returned connection drops, tried between
+/// statements ([`try_lock_until`]); failing closed on invalid
+/// configuration, fatal SQL errors, or no lock within
+/// [`MIGRATION_LOCK_WAIT`].
 fn server_migration_lock_in(
     url: &str,
     maintenance_db: &str,
@@ -1010,10 +1119,19 @@ fn server_migration_lock_in(
             let mut client = config
                 .connect(NoTls)
                 .map_err(|error| classify_maintenance_connect_error(&error))?;
-            client
-                .execute("select pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
-                .map_err(|error| classify_lock_query_error(&error))?;
-            Ok(client)
+            let had = try_lock_until(MIGRATION_LOCK_WAIT, || {
+                client
+                    .query_one("select pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+                    .map(|row| row.get::<_, bool>(0))
+            })
+            .map_err(|error| classify_lock_query_error(&error))?;
+            if had {
+                Ok(client)
+            } else {
+                Err(LockAttemptFailure::Fatal(
+                    "timed out waiting for server migration lock".to_string(),
+                ))
+            }
         },
         |attempt| std::thread::sleep(retry_pause(attempt)),
     )
