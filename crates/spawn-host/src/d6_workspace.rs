@@ -737,24 +737,167 @@ impl<L: RefLedger> D6Workspace<L> {
     }
 
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`],
-    /// returning `Ok(None)` solely when the commit/ref is absent from `RefLedger` and propagating real ledger errors.
+    /// returning `Ok(None)` solely when the commit/ref is absent from `RefLedger` (or the commit is
+    /// not this project's) and propagating real ledger errors.
     pub fn try_resolve_snapshot(
         &self,
         rev: &str,
     ) -> Result<Option<LedgerSnapshot>, WorkspaceError> {
         if let Ok(oid) = GitOid::parse_hex(rev) {
-            return self.ledger.get_snapshot_by_oid(&oid).map_err(map_store_err);
+            let Some(snap) = self
+                .ledger
+                .get_snapshot_by_oid(&oid)
+                .map_err(map_store_err)?
+            else {
+                return Ok(None);
+            };
+            // A recorded row is shared content, not a grant: only the
+            // project's own refs and its own source history (the mirror's
+            // commits) may name it.
+            if !self.project_authorizes(&snap)? {
+                return Ok(None);
+            }
+            self.require_snapshot_object(&snap, rev)?;
+            return Ok(Some(snap));
+        }
+        if let Ok(digest) = Digest::parse(rev) {
+            let Some(snap) = self.ledger.get_snapshot(&digest).map_err(map_store_err)? else {
+                return Ok(None);
+            };
+            if !self.project_authorizes(&snap)? {
+                return Ok(None);
+            }
+            self.require_snapshot_object(&snap, rev)?;
+            return Ok(Some(snap));
         }
         let branch = rev.strip_prefix("refs/heads/").unwrap_or(rev);
         if let Some(snap) = self.branch_snapshot(branch)? {
+            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         if branch != rev
             && let Some(snap) = self.branch_snapshot(rev)?
         {
+            self.require_snapshot_object(&snap, rev)?;
             return Ok(Some(snap));
         }
         Ok(None)
+    }
+
+    /// Whether this project may name `snap` by OID or digest: a row this
+    /// project recorded itself (a checkpoint, or a landing candidate named
+    /// before any ref does), or one reachable (ancestor or tip) from one of
+    /// its own roots. Content recorded by another project is storage, not an
+    /// authorization: it is nameable only through this project's refs and
+    /// source history.
+    fn project_authorizes(&self, snap: &LedgerSnapshot) -> Result<bool, WorkspaceError> {
+        if snap.project == self.project.as_str() {
+            return Ok(true);
+        }
+        self.project_reaches(&snap.id)
+    }
+
+    /// Whether `target` is one of this project's ref tips or an ancestor of
+    /// one, walked over ledger rows. The roots are its D6 refs and the refs
+    /// of its own source mirror (the history it imported, including a source
+    /// `main` that moved after the mirror's D6 main was last landed).
+    fn project_reaches(&self, target: &Digest) -> Result<bool, WorkspaceError> {
+        let refs = self
+            .ledger
+            .list_refs(Some(self.project.as_str()))
+            .map_err(map_store_err)?;
+        let mut roots: Vec<Digest> = refs.into_iter().map(|row| row.snapshot).collect();
+        for oid in self.mirror_ref_oids() {
+            if let Some(row) = self
+                .ledger
+                .get_snapshot_by_oid(&oid)
+                .map_err(map_store_err)?
+            {
+                roots.push(row.id);
+            }
+        }
+        self.walk_to(&roots, target)
+    }
+
+    /// Walk ledger parents from `roots`, returning whether `target` is hit.
+    fn walk_to(&self, roots: &[Digest], target: &Digest) -> Result<bool, WorkspaceError> {
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for id in roots {
+            if id == target {
+                return Ok(true);
+            }
+            if seen.insert(id.clone()) {
+                queue.push_back(id.clone());
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(row) = self.ledger.get_snapshot(&id).map_err(map_store_err)? {
+                for parent in row.parents {
+                    if &parent == target {
+                        return Ok(true);
+                    }
+                    if seen.insert(parent.clone()) {
+                        queue.push_back(parent);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The commits named by the project mirror's refs, read from the bare
+    /// repository's `refs/` tree and `packed-refs` (child processes are
+    /// forbidden in this module; the mirror is only ever written by the Git
+    /// border, whose ref backend is the files backend).
+    fn mirror_ref_oids(&self) -> HashSet<GitOid> {
+        let mirror = Path::new(self.project.as_str());
+        let mut oids = HashSet::new();
+        if !mirror.join("HEAD").is_file() {
+            return oids;
+        }
+        collect_ref_files(&mirror.join("refs"), &mut oids);
+        if let Ok(text) = fs::read_to_string(mirror.join("packed-refs")) {
+            for line in text.lines() {
+                let line = line.trim_end();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                if let Some((hex, _name)) = line.split_once(' ')
+                    && let Ok(oid) = GitOid::parse_hex(hex)
+                {
+                    oids.insert(oid);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(mirror.join("HEAD")) {
+            let text = text.trim();
+            if !text.starts_with("ref:")
+                && let Ok(oid) = GitOid::parse_hex(text)
+            {
+                oids.insert(oid);
+            }
+        }
+        oids
+    }
+
+    /// Refuse to use a snapshot whose CAS envelope is absent, naming the
+    /// project, the revision, the Git OID and the missing digest: a fresh
+    /// root sharing a ledger can record a native checkpoint's row whose
+    /// `spawn-commit-v2` object only the old root had.
+    fn require_snapshot_object(
+        &self,
+        snap: &LedgerSnapshot,
+        reference: &str,
+    ) -> Result<(), WorkspaceError> {
+        if self.store.cas().has(&snap.id) {
+            return Ok(());
+        }
+        Err(WorkspaceError::Unavailable(format!(
+            "snapshot {} of project {} (Git commit {}, named by {reference}) has no CAS object; \
+             the original object must be recovered before it can be used",
+            snap.id, self.project, snap.git_oid
+        )))
     }
 
     /// Resolve `rev` (40-hex commit OID, `refs/heads/<branch>`, or `<branch>`) to its [`LedgerSnapshot`].
@@ -2178,18 +2321,28 @@ impl<L: RefLedger> D6Workspace<L> {
                         .ledger
                         .get_snapshot_by_oid(&oid)
                         .map_err(map_store_err)?;
-                    if let Some(snap) = found
-                        && snap.project == self.project
-                    {
+                    if let Some(snap) = found {
+                        if !self.project_authorizes(&snap)? {
+                            return Err(refused(format!(
+                                "commit {commit} is not reachable from {}",
+                                self.project
+                            )));
+                        }
+                        self.require_snapshot_object(&snap, commit.as_str())?;
                         return Ok(snap);
                     }
                     return Err(refused(format!("no commit {commit} in {}", self.project)));
                 }
                 if let Ok(digest) = Digest::from_parts(Algo::Sha256, commit.as_str()) {
                     let found = self.ledger.get_snapshot(&digest).map_err(map_store_err)?;
-                    if let Some(snap) = found
-                        && snap.project == self.project
-                    {
+                    if let Some(snap) = found {
+                        if !self.project_authorizes(&snap)? {
+                            return Err(refused(format!(
+                                "snapshot {commit} is not reachable from {}",
+                                self.project
+                            )));
+                        }
+                        self.require_snapshot_object(&snap, commit.as_str())?;
                         return Ok(snap);
                     }
                 }
@@ -3111,7 +3264,7 @@ impl<L: RefLedger> D6Workspace<L> {
         start: Option<&str>,
     ) -> Result<LedgerSnapshot, WorkspaceError> {
         let resolved = if let Some(spec) = start {
-            if let Ok(digest) = Digest::parse(spec) {
+            let resolved = if let Ok(digest) = Digest::parse(spec) {
                 self.ledger
                     .get_snapshot(&digest)
                     .map_err(map_store_err)?
@@ -3132,7 +3285,20 @@ impl<L: RefLedger> D6Workspace<L> {
                     code: "NoSuchFrom".to_string(),
                     message: format!("invalid set_aside start {spec:?}"),
                 });
+            };
+            // A set-aside start the caller names by digest or OID must be
+            // this project's, exactly like a fork.
+            if !self.project_authorizes(&resolved)? {
+                return Err(WorkspaceError::Refused {
+                    code: "NoSuchFrom".to_string(),
+                    message: format!(
+                        "set_aside start {spec} is not reachable from {}",
+                        self.project
+                    ),
+                });
             }
+            self.require_snapshot_object(&resolved, spec)?;
+            resolved
         } else {
             let main_snap = self.main_snapshot()?.ok_or_else(|| {
                 WorkspaceError::Unavailable("project main snapshot missing".to_string())
@@ -4378,6 +4544,31 @@ fn map_store_err(err: D6StoreError) -> WorkspaceError {
 #[expect(clippy::needless_pass_by_value)]
 fn map_cas_err(err: spawn_cas::CasError) -> WorkspaceError {
     WorkspaceError::Unavailable(err.to_string())
+}
+
+/// Collect the commit OIDs named by ref files under `dir` (the files ref
+/// backend of a bare mirror; symbolic refs are followed by the reader that
+/// resolves them, not here).
+fn collect_ref_files(dir: &Path, oids: &mut HashSet<GitOid>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            collect_ref_files(&path, oids);
+        } else if let Ok(text) = fs::read_to_string(&path) {
+            let text = text.trim();
+            if !text.starts_with("ref:")
+                && let Ok(oid) = GitOid::parse_hex(text)
+            {
+                oids.insert(oid);
+            }
+        }
+    }
 }
 
 fn sanitize_actor_token(raw: &str, fallback: &str) -> String {
@@ -5677,5 +5868,121 @@ MemAvailable:   2087943188 kB
                 && sym_dot_git_err.to_string().contains("symlink"),
             "{sym_dot_git_err}"
         );
+    }
+
+    /// D1: a row recorded by another project is storage, not a grant. Its
+    /// OID and digest are invisible to a project whose refs do not reach it,
+    /// for a fork, a direct lookup and a set-aside start alike.
+    #[test]
+    fn a_project_cannot_name_another_projects_commit_by_oid_or_digest() {
+        let scratch = Scratch::new("d6-ws-other-project");
+        let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let a = D6Workspace::new(
+            "proj-a",
+            scratch.join("a"),
+            cas.clone(),
+            ledger.clone(),
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let _b = D6Workspace::new(
+            "proj-b",
+            scratch.join("b"),
+            cas.clone(),
+            ledger.clone(),
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let a_branch = BranchName::new("agent_a").expect("branch");
+        a.ensure_branch(&a_branch, None).expect("a main/branch");
+        let a_head = a.branch_snapshot("agent_a").expect("head").expect("head");
+
+        let other_id = sha256_of(b"another project's commit");
+        let foreign_oid = GitOid::parse_hex(&"ab".repeat(20)).expect("oid");
+        let other_tree = sha256_of(b"another project's tree");
+        ledger
+            .record_snapshot(&other_id, &foreign_oid, &other_tree, &[], "proj-b", 1)
+            .expect("record B's row in the shared ledger");
+
+        assert!(
+            a.try_resolve_snapshot(&foreign_oid.to_hex())
+                .expect("oid lookup")
+                .is_none(),
+            "another project's OID is not visible"
+        );
+        assert!(
+            a.try_resolve_snapshot(&format!("sha256:{}", other_id.hex()))
+                .expect("digest lookup")
+                .is_none(),
+            "another project's digest is not visible"
+        );
+        let forked = a
+            .resolve_from(&foreign_oid.to_hex())
+            .expect_err("fork refuses");
+        assert!(
+            matches!(&forked, WorkspaceError::Refused { code, .. } if code == "NoSuchFrom"),
+            "{forked:?}"
+        );
+        // A fork names a digest as its 64 hex digits; a set-aside start
+        // names it with the algorithm prefix (each entry point's syntax).
+        let other_hex = other_id.hex();
+        let forked = a.resolve_from(other_hex).expect_err("digest fork refuses");
+        assert!(
+            matches!(&forked, WorkspaceError::Refused { code, .. } if code == "NoSuchFrom"),
+            "{forked:?}"
+        );
+        let digest_rev = format!("sha256:{}", other_id.hex());
+        let aside = a
+            .set_aside_start("agent_a", &a_head, Some(&digest_rev))
+            .expect_err("set-aside start refuses");
+        assert!(
+            matches!(&aside, WorkspaceError::Refused { code, .. } if code == "NoSuchFrom"),
+            "{aside:?}"
+        );
+    }
+
+    /// D3: a row whose CAS envelope is absent fails at the point of use with
+    /// the project, the revision, the Git OID and the missing digest (a
+    /// fresh root sharing a ledger can hold another root's native v2 row).
+    #[test]
+    fn a_missing_cas_envelope_names_the_project_reference_oid_and_digest() {
+        let scratch = Scratch::new("d6-ws-missing-envelope");
+        let cas = Arc::new(CasMerkleStore::open(scratch.join("cas")).expect("open cas"));
+        let ledger = Arc::new(InMemoryRefLedger::new());
+        let ws = D6Workspace::new(
+            "fresh-project",
+            scratch.join("work"),
+            cas,
+            ledger.clone(),
+            crate::workspace_rules::DEFAULT_MAX_FILE_BYTES,
+        );
+        let digest = sha256_of(b"a native v2 envelope this root does not have");
+        let oid = GitOid::parse_hex(&"cd".repeat(20)).expect("oid");
+        ledger
+            .record_snapshot(&digest, &oid, &sha256_of(b"tree"), &[], "old-project", 1)
+            .expect("the ledger's row");
+        ledger
+            .cas_ref(
+                "fresh-project",
+                "agent_x",
+                D6RefKind::Branch,
+                None,
+                &digest,
+                "native checkpoint",
+            )
+            .expect("the project's own ref names the row");
+
+        let full = format!("sha256:{}", digest.hex());
+        let error = ws
+            .resolve_snapshot("agent_x")
+            .expect_err("no envelope, no use");
+        let message = error.to_string();
+        assert!(message.contains("fresh-project"), "{message}");
+        assert!(message.contains("agent_x"), "{message}");
+        assert!(message.contains(&oid.to_hex()), "{message}");
+        assert!(message.contains(&full), "{message}");
+        let by_oid = ws
+            .resolve_snapshot(&oid.to_hex())
+            .expect_err("the OID fails the same way");
+        assert!(by_oid.to_string().contains(&full), "{by_oid}");
     }
 }

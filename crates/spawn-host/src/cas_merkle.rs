@@ -118,6 +118,18 @@ pub enum D6StoreError {
         /// Captured stderr or diagnostic.
         detail: String,
     },
+    /// A recorded snapshot's CAS object is absent (a fresh root sharing a
+    /// ledger, a native `spawn-commit-v2` Git cannot rebuild).
+    MissingSnapshotObject {
+        /// Project whose import or use needs the object.
+        project: String,
+        /// Git ref or revision that names the commit.
+        reference: String,
+        /// Deterministic 40-hex Git commit OID.
+        git_oid: String,
+        /// Recorded `sha256:<64 hex>` snapshot digest with no CAS envelope.
+        snapshot: String,
+    },
 }
 
 impl fmt::Display for D6StoreError {
@@ -141,6 +153,17 @@ impl fmt::Display for D6StoreError {
             Self::GitBorder { command, detail } => {
                 write!(f, "git border {command} failed: {detail}")
             }
+            Self::MissingSnapshotObject {
+                project,
+                reference,
+                git_oid,
+                snapshot,
+            } => write!(
+                f,
+                "snapshot {snapshot} recorded for {project} (Git commit {git_oid}, reached by \
+                 {reference}) has no CAS object; the original object must be recovered before \
+                 that history can be used"
+            ),
         }
     }
 }
@@ -203,7 +226,9 @@ pub struct LedgerSnapshot {
     pub tree: Digest,
     /// Parent snapshot digests in Git first-parent order.
     pub parents: Vec<Digest>,
-    /// Project name.
+    /// The project whose import recorded this content. The row is shared
+    /// storage: it grants nothing, and each caller is authorized against
+    /// its own project (refs, source history, task binding).
     pub project: String,
     /// Creation timestamp in Unix epoch milliseconds.
     pub created_at_ms: i64,
@@ -286,6 +311,27 @@ pub trait RefLedger {
     /// Returns the number of retired live refs.
     fn retire_project_refs(&self, _project: &str, _reason: &str) -> Result<usize, D6StoreError> {
         Ok(0)
+    }
+
+    /// The snapshots among `git_oids` already recorded, by Git OID.
+    ///
+    /// A projected Git OID names the content, and a snapshot is recorded
+    /// once however many projects' refs name it: the project a row was
+    /// first recorded for does not keep another project from reusing it.
+    /// An import asks this once for a whole repository; a ledger with a
+    /// batched query overrides it, so the answer never costs a round trip
+    /// per commit.
+    fn recorded_snapshots(
+        &self,
+        git_oids: &[GitOid],
+    ) -> Result<HashMap<GitOid, LedgerSnapshot>, D6StoreError> {
+        let mut recorded = HashMap::with_capacity(git_oids.len());
+        for oid in git_oids {
+            if let Some(row) = self.get_snapshot_by_oid(oid)? {
+                recorded.insert(*oid, row);
+            }
+        }
+        Ok(recorded)
     }
 }
 
