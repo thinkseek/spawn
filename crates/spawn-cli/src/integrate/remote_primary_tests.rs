@@ -2585,6 +2585,23 @@ fn the_bridges_answers_are_framed_strictly_and_said_without_their_bodies() {
             false,
             None,
         ),
+        // A header's name with a space before its colon, or around it: no
+        // token, so no length (never a 404 read as one).
+        (
+            "HTTP/1.1 404 Not Found\r\nContent-Length : 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\n Content-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
+        (
+            "HTTP/1.1 404 Not Found\r\n: 0\r\nContent-Length: 0\r\n\r\n".to_string(),
+            false,
+            None,
+        ),
         // Not the protocol spoken.
         (
             "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string(),
@@ -2757,6 +2774,8 @@ fn an_interim_answer_is_bounded_and_frames_no_body() {
         "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         "HTTP/1.1 100 Continue\r\nContent-Length: 5\r\n\r\nhello",
+        // A header's name that is no token: malformed, no Continue.
+        "HTTP/1.1 100 Continue\r\nContent-Length : 0\r\n\r\n",
         // Cut off at a lone CR, then the end of the stream: no Continue.
         "HTTP/1.1 100 Continue\r",
         "HTTP/1.1 100 Continue\r\n",
@@ -3002,4 +3021,67 @@ fn a_stop_ends_a_results_reclaim_at_once() {
         "one try, then stopped in its pause"
     );
     assert!(fake.results.join(format!("{job}.1")).exists());
+}
+
+/// A stop seen while a settled result is removed from the gateway returns
+/// no verdict: the run is settled on the ledger, but the judging ends
+/// [`remote::Settled::Stopped`].
+#[test]
+fn a_stop_during_the_reclaim_returns_no_verdict() {
+    let mut world = Fixture::new("bridge_stop_reclaim", false, Duration::from_secs(30));
+    let fake = FakeBridge::start(world.dir.0.join("gateway-results"));
+    let mut bridged = settings(&world.dir.0, false, Duration::from_secs(30));
+    bridged.spool = remote::Spool::Bridge(fake.bridge(&world.dir.0));
+    world.primary = Primary::new(bridged, world.dir.0.join("work-bridge"));
+    let job = world.primary.publish(&world.request()).expect("published");
+    remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let mut node = world.node("n1");
+    let grant = node.lease(Duration::from_secs(30)).expect("a grant");
+    let verdict = verdict_for("accepted", &grant);
+    node.finish(
+        &fake.results,
+        &grant,
+        Some(0),
+        Some(&verdict),
+        "| ok\n",
+        |_| {},
+    );
+    let row = world.job();
+    assert_eq!(row.state(), RemoteJobState::Completed);
+    let _ = fake.take_calls();
+    let state = Arc::clone(&fake.state);
+    // Stopped once the result's DELETE was asked for.
+    let stop = move || {
+        state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|(method, _, _)| method == "DELETE")
+    };
+    let settled = world.primary.completed(
+        &world.ledger.store,
+        7,
+        &row,
+        &job.inputs,
+        false,
+        soon(),
+        &stop,
+    );
+    assert!(matches!(settled, remote::Settled::Stopped), "{settled:?}");
+    let calls = fake.take_calls();
+    assert_eq!(
+        calls.last(),
+        Some(&format!(
+            "DELETE /internal/v1/results/{}.{}",
+            row.job_id, row.lease_epoch
+        )),
+        "{calls:?}"
+    );
+    assert_ne!(
+        world.job().lease_epoch,
+        row.lease_epoch,
+        "its valid run settled before the stop was seen"
+    );
+    world.no_task_record();
 }
