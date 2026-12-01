@@ -545,6 +545,11 @@
 
 set -eu
 
+# A transient spawn-gate unit (systemd-run --user --unit=spawn-gate-*) starts at the user manager's soft RLIMIT_NOFILE of 1024, and check-tests' thousand-connection stress tests open more (EMFILE in a destructor aborted the test binary).
+# Raise the soft limit to the hard one here: every child the gate starts (scenarios, cargo test, the bwrap sandboxes) inherits rlimits.
+# shellcheck disable=SC3045 # dash's ulimit implements -n/-H (POSIX's ulimit names only -f)
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || :
+
 # A gate whose own tree the sandbox empties cannot judge: toolchain() reads
 # scripts/pg-url.sh through `$(dirname "$0")/..` inside the sandbox, and from
 # a root the sandbox empties there it finds nothing. Those roots are /tmp,
