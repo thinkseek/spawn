@@ -1611,7 +1611,33 @@ flat `crates/spawn-cli/src/alerts.rs` no longer exists):
   spawn-node v1 node's liveness is its `spawn_node_state`), `postgres_crash` (a `terminated by signal`, `No space
   left` or `could not resize` line in a database's log, cleared by the
   first `database system is ready to accept connections` line after it or by
-  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `memory_low`
+  `SPAWN_ALERT_PG_QUIET_SECS` of silence, default 900), `server_error`
+  (issue #444: `spawn serve` and `spawn-node-gateway` append every HTTP
+  answer at status `>= 500` — the serve JSON (`json_response`) and board
+  (`answers::respond`) boundaries, the gateway's central handler boundary
+  and its accept-loop backlog-overload 503 — plus every panic caught at a
+  request boundary, which is recorded with its message and site and answered
+  with a safe generic 500, as one JSON line to the spool named by
+  `SPAWN_SERVER_ERRORS_LOG`, default
+  `$HOME/.local/share/spawn-rsi/server-errors.jsonl`; every summary passes
+  through the shared `spawn_core::redact` before serialization, and the
+  deterministic 16-hex `fingerprint` hashes the status with a normalized
+  route and summary in which UUIDs, ISO timestamps, long hex runs and digit
+  runs become one placeholder, so errors differing only by a generated id fold
+  to one shape; the spool rotates once it reaches 1 MiB into `<file>.1` and
+  every write is best effort, so a full disk or a bad path can never change
+  an HTTP answer; the alert key is
+  `server_error:<service>:<fingerprint>` with service slug `serve` or
+  `node-gateway`; the key fires once per alert-store lifetime and later
+  records of the shape update the open alert with `count`, `first_at_ms`,
+  `last_at_ms`, `route`, `status`, the redacted bounded `sample` and the
+  newest `build_sha`; it clears after
+  `SPAWN_ALERT_SERVER_ERROR_QUIET_SECS` (default 1800) with no new record
+  for the shape, or when that service's spool names a newer build SHA whose
+  record postdates the shape's last occurrence; `spawn alerts --once` and
+  `GET /api/alerts` show the condition through the same Monitor/PG path as
+  every other kind, while the local JSONL spool keeps capturing with the
+  least-privilege roles and when PostgreSQL is unavailable), `memory_low`
   (MemAvailable under `SPAWN_ALERT_MEMORY_LOW_MB`, default 4096; clears at
   `SPAWN_ALERT_MEMORY_OK_MB`, default 8192), `tmpfs_high` (the used space of
   the filesystem holding `SPAWN_ALERT_TMPFS_PATH`, default `/tmp`, over
