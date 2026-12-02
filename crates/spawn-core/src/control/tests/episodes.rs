@@ -340,3 +340,104 @@ fn legacy_imported_episodes_read_through_closed_views() {
         })
     );
 }
+
+const REMOTE_JOB: &str = "agent-111111111111-k3x9q2ma";
+
+/// AR-5C: a task delivered to an agent on a node names its job instead of
+/// a command, and is read so in every mode; a delivery naming neither, or
+/// both, is refused in every mode.
+#[test]
+fn a_remote_delivery_names_its_job_and_is_read_in_every_mode() {
+    let remote = json!({"type": "task.delivered", "id": 10, "remote_job": REMOTE_JOB});
+    let strict = ControlRecord::from_value_strict(&remote).expect("strict");
+    let ControlRecord::TaskDelivered(record) = &strict else {
+        panic!("{strict:?}");
+    };
+    assert_eq!(
+        record.delivery(),
+        Ok(crate::control::TaskDelivery::Remote(REMOTE_JOB))
+    );
+    assert_eq!(record.command_id, None);
+    assert_eq!(strict.to_value().expect("the wire"), remote);
+    let compat = ControlRecord::from_value_compat(&remote).expect("compat");
+    assert!(matches!(compat, super::CompatControlRecord::Known(_)));
+    let local = json!({"type": "task.delivered", "id": 10, "command_id": "7"});
+    let compat = ControlRecord::from_value_compat(&local).expect("a legacy command id");
+    assert!(matches!(compat, super::CompatControlRecord::Known(_)));
+    for bad in [
+        json!({"type": "task.delivered", "id": 10}),
+        json!({"type": "task.delivered", "id": 10, "command_id": 7, "remote_job": REMOTE_JOB}),
+        json!({"type": "task.delivered", "id": 10, "remote_job": " "}),
+    ] {
+        assert!(ControlRecord::from_value(&bad).is_err(), "{bad}");
+        assert!(ControlRecord::from_value_strict(&bad).is_err(), "{bad}");
+        assert!(ControlRecord::from_value_compat(&bad).is_err(), "{bad}");
+    }
+}
+
+/// A task delivered to a node, sent back, and delivered to its session
+/// here: each delivery is read as the one it was.
+#[test]
+fn an_episode_delivered_to_a_node_reads_its_job_and_then_its_command() {
+    let mut entries = vec![
+        (
+            1,
+            100,
+            json!({"type": "mission.added", "id": 1, "text": "m", "sources": []}),
+        ),
+        (
+            2,
+            110,
+            json!({"type": "task.assigned", "id": 10, "mission_id": 1, "kind": "ephemeral",
+                   "agent_id": "agent_a", "session_id": "session_a", "brief": "remote task",
+                   "created_by": "human"}),
+        ),
+        (
+            3,
+            120,
+            json!({"type": "task.delivered", "id": 10, "remote_job": REMOTE_JOB}),
+        ),
+    ];
+    let episodes = replay_task_episodes(&parse_stream(&entries));
+    let view = episodes[0].view().expect("a remote delivery's view");
+    let delivered = EpisodeDelivery::Delivered {
+        command_id: None,
+        at_ms: 120,
+        count: 1,
+    };
+    assert_eq!(view.delivery, delivered);
+    assert_eq!(episodes[0].last_remote_job.as_deref(), Some(REMOTE_JOB));
+    entries.extend([
+        (
+            4,
+            130,
+            json!({"type": "task.reported", "id": 10, "report": "v0", "commit": "sha0"}),
+        ),
+        (
+            5,
+            140,
+            json!({"type": "task.reviewed", "id": 10, "accepted": false, "note": "fix"}),
+        ),
+        (
+            6,
+            150,
+            json!({"type": "task.delivered", "id": 10, "command_id": 7}),
+        ),
+    ]);
+    let episodes = replay_task_episodes(&parse_stream(&entries));
+    let view = episodes[0].view().expect("a local delivery's view");
+    let delivered = EpisodeDelivery::Delivered {
+        command_id: Some(7),
+        at_ms: 150,
+        count: 2,
+    };
+    assert_eq!(view.delivery, delivered);
+    assert_eq!(episodes[0].last_remote_job, None);
+    // Not vacuous: an episode delivered with neither is refused.
+    let mut neither = episodes[0].clone();
+    neither.last_command_id = None;
+    assert!(neither.delivery().is_err());
+    let mut both = episodes[0].clone();
+    both.last_remote_job = Some(REMOTE_JOB.to_string());
+    assert!(both.delivery().is_err());
+}

@@ -4474,6 +4474,8 @@ fn v1_node_json(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) -> 
         "cores": hw.cores,
         "mem_total": hw.mem_total_bytes,
         "disk_total": hw.disk_total_bytes,
+        "disk_free": hw.disk_free_bytes,
+        "disks": hw.disks,
         "gpu": hw.gpu,
         "heartbeat": heartbeat,
         "cpu_pct": hw.cpu_pct,
@@ -12121,6 +12123,7 @@ mod tests {
             deliveries: 1,
             reports: 1,
             last_command_id: Some(task_id),
+            last_remote_job: None,
             last_report: Some("done".to_string()),
             last_report_commit: None,
             review_note: None,
@@ -12355,6 +12358,8 @@ mod tests {
             root_disk_misuse: false,
             scratch_free_mb: None,
             scratch_total_mb: None,
+            ephemeral_ram_budget_bytes: None,
+            disks: Vec::new(),
         }
     }
 

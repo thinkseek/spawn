@@ -151,8 +151,8 @@ fn holds(controller: &Path, cargo: &Path) -> Value {
     json!({
         "registry": remote::registry_sha256(cargo).expect("the registry's digest"),
         "pg": remote::PG_MAJOR,
-        "web_lock": remote::web_lock(controller).expect("a web lock"),
-        "toolchain": remote::toolchain_channel(controller).expect("a toolchain"),
+        "web_lock": remote::web_lock(controller).expect("read").expect("a web lock"),
+        "toolchain": remote::toolchain_channel(controller).expect("read").expect("a toolchain"),
     })
 }
 
@@ -196,7 +196,10 @@ impl Fixture {
 
     fn request(&self) -> PrimaryRequest<'_> {
         PrimaryRequest {
-            task: 7,
+            task: Some(7),
+            whose: "task 7".to_string(),
+            priority: None,
+            prefix: "gate",
             judging_id: Some("0123456789ab0123456789abcdef".to_string()),
             repo: &self.repo,
             base: &self.base,
@@ -440,6 +443,7 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
         env,
         belief,
         job_id,
+        ..
     } = believed(outcome);
     assert!(verdict.accepted);
     assert_eq!(belief, "M3a");
@@ -498,6 +502,37 @@ fn m3a_an_acceptance_on_the_jobs_own_inputs_is_believed() {
     assert!(!grant["spec"]["env"].to_string().contains("postgres"));
     world.no_task_record();
     assert!(world.ledger.records("remote_job.host_fault").is_empty());
+}
+
+/// A node's run gets the whole run budget from its lease: a job that
+/// waited most of its queue wait is not cut off sooner for it (the time
+/// in the queue is the queue wait's, never the run's).
+#[test]
+fn the_queue_wait_never_eats_a_nodes_run_budget() {
+    let mut world = Fixture::new("budget_from_lease", false, Duration::from_secs(30));
+    let tight = PrimarySettings {
+        queue_wait: Duration::from_secs(3),
+        limit: Duration::from_secs(2),
+        ..world.primary.settings.clone()
+    };
+    world.primary = Primary::new(tight, world.dir.0.join("work-tight"));
+    let mut node = world.node("n1");
+    let results = world.results();
+    let ran = std::thread::spawn(move || {
+        // Leased after 1.5 s in the queue, done 1.2 s later: 2.7 s after
+        // the job was queued, past the 2 s budget counted from then.
+        std::thread::sleep(Duration::from_millis(1500));
+        let grant = node.lease(Duration::from_secs(10)).expect("a grant");
+        std::thread::sleep(Duration::from_millis(1200));
+        let verdict = verdict_for("accepted", &grant);
+        node.finish(&results, &grant, Some(0), Some(&verdict), "| ok\n", |_| {});
+    });
+    let outcome = world
+        .primary
+        .judge(&world.ledger.store, &world.request(), &|| false);
+    ran.join().expect("the node");
+    let remote::Believed { verdict, .. } = believed(outcome);
+    assert!(verdict.accepted);
 }
 
 /// M3a: exit 0 `rejected` on the job's own inputs is a valid run (no
@@ -1060,6 +1095,34 @@ fn a_job_no_node_leases_in_its_wait_is_taken_back_and_judged_here() {
     assert_eq!(remote::queue_wait(None), Duration::from_secs(30));
 }
 
+/// A candidate that is its base (an owner's judging of a commit already
+/// on main) is published without a delta bundle: the baseline brings the
+/// node the candidate, and the job queues.
+#[test]
+fn a_candidate_that_is_its_base_publishes_without_a_delta() {
+    use spawn_core::node_proto::grant::ArtifactRole;
+    let mut world = Fixture::new("no_delta", false, Duration::ZERO);
+    world.candidate.clone_from(&world.base);
+    let job = world
+        .primary
+        .publish(&world.request(), &|| false)
+        .expect("published");
+    let roles: Vec<ArtifactRole> = job.artifacts.iter().map(|url| url.role).collect();
+    assert_eq!(
+        roles,
+        [ArtifactRole::BaselineBundle, ArtifactRole::ControllerPack]
+    );
+    assert_eq!(job.inputs["candidate"], world.base.as_str());
+    let job_id = remote::enqueue(&world.ledger.store, &job).expect("queued");
+    let row = world
+        .ledger
+        .store
+        .remote_job(&job_id)
+        .expect("read")
+        .expect("the job");
+    assert_eq!(row.state(), RemoteJobState::Queued);
+}
+
 /// The take-back races a node's grant: the node wins, so the take-back
 /// fails ([`Look::Raced`], never a local judging) and the primary waits
 /// for the node's result, which it believes.
@@ -1106,7 +1169,7 @@ fn a_take_back_that_loses_to_a_lease_waits_for_the_nodes_result() {
 fn follow(world: &Fixture, job: &GateJob) -> PrimaryOutcome {
     world.primary.follow(
         &world.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1129,7 +1192,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let stop = || since.elapsed() > Duration::from_millis(200);
     let outcome = world.primary.follow(
         &world.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1154,7 +1217,7 @@ fn a_judging_stopped_while_it_waits_takes_its_queued_job_back() {
     let stop = || since.elapsed() > Duration::from_millis(200);
     let outcome = leased.primary.follow(
         &leased.ledger.store,
-        7,
+        "task 7",
         &job.job_id,
         &job.inputs,
         false,
@@ -1895,9 +1958,10 @@ fn node_required_with_a_setting_refused_judges_nothing_here() {
 }
 
 /// `node-required` with M3b: a node's believed rejection of a real merge
-/// would re-judge the head alone; that re-judging is refused (an abort
-/// naming remote_required and the head), never a gate on this host. Under
-/// `node` the same rejection re-judges the head here and finds the work
+/// re-judges the head alone on a node too (AR-5C §3.3 item 12); with no
+/// node to take it, that re-judging is refused (an abort naming
+/// remote_required and the head), never a gate on this host. Under `node`
+/// the same rejection re-judges the head here and finds the work
 /// `incompatible`, so the merge is a real one.
 #[test]
 fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
@@ -1907,6 +1971,8 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
                 PrimarySettings {
                     fallback,
                     believe_reject: true,
+                    // The head's job waits this long for a node no one runs.
+                    queue_wait: Duration::from_secs(2),
                     ..settings
                 },
                 work,
@@ -1938,6 +2004,644 @@ fn node_required_refuses_the_heads_rejudging_after_a_believed_rejection() {
     assert!(reason.contains("judging the head"), "{reason}");
     assert!(gated[0]["head_base"].is_string(), "{gated:?}");
     assert!(required.ledger.records("task.landed").is_empty());
+}
+
+/// `node-required` with M3b: when the head's re-judging on a node finds
+/// the head's own base red, or a check failing on the head and on that
+/// base, on the job's own inputs, the merge's rejection stands
+/// (`rejected`, the head `unjudged`), as a re-judging here leaves it.
+#[test]
+fn node_required_keeps_the_rejection_when_the_heads_base_fails_on_a_node() {
+    let both = r#"{"v":1,"host_fault":true,"scenario":"check-a.sh","on":"candidate and base","runs":"1, 1","reason":"r"}"#;
+    for (case, fact) in [
+        ("required_head_red", NODE_RED),
+        ("required_head_both", both),
+    ] {
+        let world = World::build(case, &noting_gate("accepted"), |i, settings, work| {
+            i.with_remote_primary(
+                PrimarySettings {
+                    fallback: remote::Fallback::RemoteRequired,
+                    believe_reject: true,
+                    queue_wait: Duration::from_secs(30),
+                    ..settings
+                },
+                work,
+            )
+        });
+        world.advance_main();
+        let mut node = world.node("n1");
+        let results = world.results.clone();
+        let ran = std::thread::spawn(move || {
+            let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+            let verdict = verdict_for("rejected", &grant);
+            node.finish(
+                &results,
+                &grant,
+                Some(0),
+                Some(&verdict),
+                "| node gate\n",
+                |_| {},
+            );
+            let head = node
+                .lease(Duration::from_mins(1))
+                .expect("the head's grant");
+            node.finish(
+                &results,
+                &head,
+                Some(6),
+                Some(&on_grant(fact, &head)),
+                "| node gate\n",
+                |_| {},
+            );
+        });
+        world.pass();
+        ran.join().expect("the node");
+        assert_eq!(world.local_runs(), 0, "{case}: no gate on this host");
+        let gated = world.gated();
+        assert_eq!(gated.len(), 1, "{case}: {gated:?}");
+        assert_eq!(gated[0]["verdict"], "rejected", "{case}: {gated:?}");
+        assert_eq!(gated[0]["head_verdict"], "unjudged", "{case}: {gated:?}");
+        assert!(world.ledger.records("task.landed").is_empty(), "{case}");
+    }
+}
+
+// ---- node-required: nothing of a gate on this host (AR-5C §3.1–§3.3). ----
+
+impl World {
+    /// The tripwires' runs: each `cargo` or `rustc` a gate of this host
+    /// started ([`with_tripwire`]).
+    fn tripped(&self) -> usize {
+        std::fs::read_to_string(self.dir.0.join("tripwire")).map_or(0, |runs| runs.lines().count())
+    }
+}
+
+/// `integrator` with a tripwire `cargo` and `rustc` first on its gates'
+/// `PATH`, beside the world whose primary work directory is `work`: any
+/// build this host starts for a gate notes itself in `tripwire`.
+fn with_tripwire(mut integrator: Integrator, work: &Path) -> Integrator {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = work
+        .parent()
+        .and_then(Path::parent)
+        .expect("the world's directory");
+    let bin = dir.join("tripwire-bin");
+    std::fs::create_dir_all(&bin).expect("the tripwire's directory");
+    for tool in ["cargo", "rustc"] {
+        let path = bin.join(tool);
+        let marker = dir.join("tripwire");
+        let script = format!(
+            "#!/bin/sh\necho {tool} >>\"{}\"\nexit 1\n",
+            marker.display()
+        );
+        std::fs::write(&path, script).expect("a tripwire");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("0755");
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    integrator.judge.gate_env.retain(|(name, _)| name != "PATH");
+    integrator
+        .judge
+        .gate_env
+        .push(("PATH".to_string(), format!("{}:{path}", bin.display())));
+    integrator
+}
+
+/// A world judging under `node-required`, M3b, a lease awaited `wait`, its
+/// gates' builds tripwired.
+fn required_world(case: &str, wait: Duration) -> World {
+    World::build(case, &noting_gate("accepted"), |i, settings, work| {
+        with_tripwire(i, &work).with_remote_primary(
+            PrimarySettings {
+                fallback: remote::Fallback::RemoteRequired,
+                believe_reject: true,
+                queue_wait: wait,
+                ..settings
+            },
+            work,
+        )
+    })
+}
+
+/// Its only verdict: an abort naming remote_required, and nothing judged,
+/// built or landed here.
+fn judged_nothing_here(world: &World, case: &str) {
+    assert_eq!(world.local_runs(), 0, "{case}: no gate on this host");
+    assert_eq!(world.tripped(), 0, "{case}: no build on this host");
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{case}: {gated:?}");
+    assert_eq!(gated[0]["verdict"], "aborted", "{case}: {gated:?}");
+    let reason = gated[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("remote_required"), "{case}: {reason}");
+    assert!(world.ledger.records("task.landed").is_empty(), "{case}");
+}
+
+/// AR-5C §3.1 item 4 and §3.3 item 9: a `SPAWN_GATE_REMOTE` that is no
+/// mode, and `node-required` with M3a asked for, are settings refused:
+/// every judging is, and nothing is queued, judged or built here.
+#[test]
+fn node_required_with_an_unknown_mode_or_m3a_judges_nothing_here() {
+    let unknown = [("SPAWN_GATE_REMOTE", "node-requird")];
+    let m3a = [
+        ("SPAWN_GATE_REMOTE", "node-required"),
+        ("SPAWN_GATE_REMOTE_BELIEVE_REJECT", "0"),
+    ];
+    for (case, pairs) in [
+        ("required_unknown", &unknown[..]),
+        ("required_m3a", &m3a[..]),
+    ] {
+        let world = World::build(case, &noting_gate("accepted"), |i, _, work| {
+            with_tripwire(i, &work).with_remote_primary_from(lookup(pairs))
+        });
+        assert!(
+            matches!(world.integrator.judge.remote, remote::Route::Refused(_)),
+            "{case}: refused"
+        );
+        world.pass();
+        assert!(world.gate_jobs().is_empty(), "{case}: nothing queued");
+        judged_nothing_here(&world, case);
+    }
+}
+
+/// AR-5C §3.1 item 1: under `node-required` a red main's gate is queued
+/// for a node with its base check (`SPAWN_GATE_BASE_CHECK` in the grant);
+/// the node's pass on the base finds main green again, and nothing runs
+/// here.
+#[test]
+fn node_required_sends_a_red_mains_base_check_to_a_node_and_finds_it_green() {
+    let mut world = required_world("required_red", Duration::from_secs(30));
+    let main =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main")
+            .trim()
+            .to_string();
+    world
+        .ledger
+        .store
+        .integrator_record(&json!({
+            "type": "source.main_red", "source": world.source, "main": main,
+            "scenario": "check-tests.sh", "runs": "1, 1",
+            "failures": [{"test": "api::tests::adds", "message": "m", "class": "work"}],
+            "task": world.task, "mission": world.mission,
+        }))
+        .expect("main is red");
+    world.integrator.red_probe_ms = 1;
+    std::thread::sleep(Duration::from_millis(5));
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let mut verdict: Value =
+            serde_json::from_str(&verdict_for("accepted", &grant)).expect("a verdict");
+        verdict["base_check"] = json!("check-tests.sh");
+        let verdict = verdict.to_string();
+        node.finish(
+            &results,
+            &grant,
+            Some(0),
+            Some(&verdict),
+            "| node gate\n",
+            |_| {},
+        );
+        grant
+    });
+    world.pass();
+    let grant = ran.join().expect("the node");
+    assert_eq!(
+        grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"],
+        "check-tests.sh"
+    );
+    assert_eq!(world.local_runs(), 0, "no gate on this host");
+    assert_eq!(world.tripped(), 0, "no build on this host");
+    let greens = world.ledger.records("source.main_green");
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    assert_eq!(greens[0]["scenario"], "check-tests.sh");
+    let gated = world.gated();
+    assert_eq!(gated.len(), 1, "{gated:?}");
+    assert_eq!(gated[0]["verdict"], "accepted");
+    assert_eq!(gated[0]["env"]["runner"], "node:n1");
+}
+
+/// A node gate's fact that main is red on `check-tests.sh` (exit 6, `on`
+/// `main`), failing on the work's own test.
+const NODE_RED: &str = r#"{"v":1,"host_fault":true,"on":"main","scenario":"check-tests.sh","runs":"1, 1","failures":[{"test":"api::tests::adds","message":"assertion failed"}]}"#;
+
+/// The gate's `fact` as gate.sh leaves it for `grant`: naming the grant's
+/// base and candidate, as every fact in its verdict file does.
+fn on_grant(fact: &str, grant: &Value) -> String {
+    let given = granted_inputs(grant);
+    let mut fact: Value = serde_json::from_str(fact).expect("a fact");
+    fact["base"] = given["base"].clone();
+    fact["candidate"] = given["candidate"].clone();
+    fact.to_string()
+}
+
+/// Under `node-required` a red main a node's gate found on the job's own
+/// inputs is the source's, recorded as a local gate's is
+/// (`source.main_red`, the task's `host_fault` with evidence `main_red`),
+/// with nothing run here; stated on other inputs (in its result, or in
+/// its verdict file) it is no fact of this main, and the judging is
+/// refused.
+#[test]
+fn node_required_records_a_red_main_a_node_found_on_the_jobs_own_inputs() {
+    for (case, own) in [
+        ("req_node_red", "own"),
+        ("req_node_red_other", "inputs"),
+        ("req_node_red_fact", "fact"),
+    ] {
+        let world = required_world(case, Duration::from_secs(30));
+        let mut node = world.node("n1");
+        let results = world.results.clone();
+        let ran = std::thread::spawn(move || {
+            let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+            let mut fact: Value =
+                serde_json::from_str(&on_grant(NODE_RED, &grant)).expect("a fact");
+            if own == "fact" {
+                fact["candidate"] = json!("9".repeat(40));
+            }
+            node.finish(
+                &results,
+                &grant,
+                Some(6),
+                Some(&fact.to_string()),
+                "| node gate\n",
+                |meta| {
+                    if own == "inputs"
+                        && let Some(inputs) = meta.inputs.as_mut()
+                    {
+                        inputs.candidate = Some("9".repeat(40));
+                    }
+                },
+            );
+        });
+        world.pass();
+        ran.join().expect("the node");
+        assert_eq!(world.local_runs(), 0, "{case}: no gate on this host");
+        assert_eq!(world.tripped(), 0, "{case}: no build on this host");
+        let reds = world.ledger.records("source.main_red");
+        if own == "own" {
+            assert_eq!(reds.len(), 1, "{case}: {reds:?}");
+            assert_eq!(reds[0]["scenario"], "check-tests.sh");
+            let gated = world.gated();
+            assert_eq!(gated.len(), 1, "{case}: {gated:?}");
+            assert_eq!(gated[0]["verdict"], "host_fault", "{case}: {gated:?}");
+            assert_eq!(gated[0]["evidence"], "main_red", "{case}: {gated:?}");
+        } else {
+            assert!(reds.is_empty(), "{case}: {reds:?}");
+            judged_nothing_here(&world, case);
+        }
+    }
+}
+
+/// Under `node-required` a red check a node's gate passed on the base
+/// before the candidate finds main green again even when the candidate
+/// then ends without a verdict (a host fault on the base): the source's
+/// `source.main_green`, and the judging refused.
+#[test]
+fn node_required_keeps_a_base_check_passed_before_a_run_without_a_verdict() {
+    let mut world = required_world("req_green_unjudged", Duration::from_secs(30));
+    let main =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main")
+            .trim()
+            .to_string();
+    world
+        .ledger
+        .store
+        .integrator_record(&json!({
+            "type": "source.main_red", "source": world.source, "main": main,
+            "scenario": "check-tests.sh", "runs": "1, 1",
+            "failures": [{"test": "api::tests::adds", "message": "m", "class": "work"}],
+            "task": world.task, "mission": world.mission,
+        }))
+        .expect("main is red");
+    world.integrator.red_probe_ms = 1;
+    std::thread::sleep(Duration::from_millis(5));
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let fault = r#"{"v":1,"host_fault":true,"scenario":"check-a.sh","on":"base","runs":"2","reason":"r","base_check":"check-tests.sh"}"#;
+        node.finish(
+            &results,
+            &grant,
+            Some(6),
+            Some(&on_grant(fault, &grant)),
+            "| node gate\n",
+            |_| {},
+        );
+        grant
+    });
+    world.pass();
+    let grant = ran.join().expect("the node");
+    assert_eq!(
+        grant["spec"]["env"]["SPAWN_GATE_BASE_CHECK"],
+        "check-tests.sh"
+    );
+    let greens = world.ledger.records("source.main_green");
+    assert_eq!(greens.len(), 1, "{greens:?}");
+    assert_eq!(greens[0]["scenario"], "check-tests.sh");
+    judged_nothing_here(&world, "green_unjudged");
+}
+
+/// AR-5C §3.2 item 5: a judging an earlier integrator left with its gate
+/// is never adopted under `node-required`: it is abandoned, and its task
+/// judged afresh on a node (here none takes it: refused).
+#[test]
+fn node_required_stops_a_left_gate_instead_of_adopting_it() {
+    let world = required_world("required_left", Duration::from_millis(300));
+    let root = world.dir.0.join("host");
+    std::fs::create_dir_all(&root).expect("the integrator's root");
+    let main =
+        crate::sources::test_git(&["--git-dir", &world.source, "rev-parse", "refs/heads/main"])
+            .expect("main")
+            .trim()
+            .to_string();
+    let judging = super::judging::Judging::create(
+        &root,
+        &json!({"kind": "task", "mission": world.mission, "task": world.task, "revision": 0,
+                "source": world.source, "base": main, "count": 0,
+                "shares_server": false, "jobs": null, "gate": "/nonexistent/gate.sh",
+                "scenarios": world.controller.join("rsi/scenarios"), "probe": false,
+                "candidate": main, "branch": main}),
+        true,
+    )
+    .expect("a judging");
+    let directory = judging.directory().to_path_buf();
+    let private = directory.join(format!("spawn-gate-{}-left-1", std::process::id()));
+    std::fs::create_dir(&private).expect("its gate's directory");
+    let mut child = std::process::Command::new("true").spawn().expect("true");
+    let gone = spawn_host::process::ProcessId::of(child.id());
+    child.wait().expect("gone");
+    std::fs::write(
+        private.join("runner.json"),
+        json!({"unit": format!("spawn-gate-{}-left-1.service", std::process::id()),
+               "runner": gone.record(), "started_ms": super::now_ms(), "limit_s": 7200})
+        .to_string(),
+    )
+    .expect("runner.json");
+    world.pass();
+    assert!(!directory.exists(), "the left judging is abandoned");
+    judged_nothing_here(&world, "left");
+}
+
+/// AR-5C §3.1 item 3: a control plane that judges no gate warms no base
+/// after a landing; a host that judges does.
+#[test]
+fn node_required_warms_no_base_after_a_landing() {
+    let dir = Scratch::new("required-warm");
+    let integrator = |tag: &str| {
+        Integrator::new(
+            dir.0.join(format!("host-{tag}")),
+            dir.0.join("gate.sh"),
+            Vec::new(),
+            room_to_spare(),
+            super::DEFAULT_GATES,
+        )
+    };
+    let required = integrator("required")
+        .with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node-required")]))
+        .with_warm(dir.0.join("warm-required"));
+    assert!(
+        required.warms.borrow().is_none(),
+        "no warm under node-required"
+    );
+    let here = integrator("here").with_warm(dir.0.join("warm-here"));
+    assert!(here.warms.borrow().is_some(), "a host that judges warms");
+}
+
+/// AR-5C §3.1 item 3: a control plane that judges no gate writes no gate
+/// environment for a deploy (whose base-only gate would run here); a host
+/// that judges does.
+#[test]
+fn node_required_gives_a_deploy_no_gate_environment() {
+    let dir = Scratch::new("required-gate-env");
+    let integrator = |tag: &str| {
+        Integrator::new(
+            dir.0.join(format!("host-{tag}")),
+            dir.0.join("gate.sh"),
+            vec![("LANG".to_string(), "C.UTF-8".to_string())],
+            room_to_spare(),
+            super::DEFAULT_GATES,
+        )
+    };
+    let required = integrator("required")
+        .with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node-required")]));
+    let file = dir.0.join("gate-env-required");
+    let path = file.to_string_lossy().to_string();
+    assert!(!super::give_deploy_gate_env(&required, Some(&path), 4242));
+    assert!(!file.exists(), "no gate environment under node-required");
+    let here = integrator("here");
+    let file = dir.0.join("gate-env-here");
+    let path = file.to_string_lossy().to_string();
+    assert!(super::give_deploy_gate_env(&here, Some(&path), 4242));
+    let written = std::fs::read(&file).expect("written");
+    assert!(
+        written.starts_with(b"SPAWN_INTEGRATE_PID=4242\0"),
+        "{written:?}"
+    );
+    assert!(
+        !super::give_deploy_gate_env(&here, None, 4242),
+        "no file named"
+    );
+}
+
+/// AR-5C §3.1: a control plane that judges no gate here spends neither its
+/// cores nor its test server on its gates (their nodes' are spent), so
+/// `--gates 2` on a one-core control plane starts two at once; a host that
+/// judges counts both.
+#[test]
+fn node_required_admits_gates_without_this_hosts_cores_or_test_server() {
+    let dir = Scratch::new("required-admission");
+    std::fs::create_dir_all(dir.0.join("scenarios")).expect("scenarios");
+    let cpu = crate::gate::Cpu::from_env(|_| None, 1).expect("one core");
+    let test_url = ["postgres", "://", "gate@127.0.0.1:1/t"].concat();
+    let integrator = |pairs: &[(&str, &str)]| {
+        Integrator::new(
+            dir.0.join("host"),
+            dir.0.join("gate.sh"),
+            vec![("SPAWN_TEST_DATABASE_URL".to_string(), test_url.clone())],
+            room_to_spare(),
+            2,
+        )
+        .with_cpu(cpu.clone())
+        .with_remote_primary_from(lookup(pairs))
+    };
+    let required = integrator(&[("SPAWN_GATE_REMOTE", "node-required")]);
+    assert!(required.cpu_here().is_none(), "no local CPU budget");
+    assert!(!required.shares_server_here(&dir.0.join("scenarios")));
+    assert_eq!(required.room_for_owner(false, 1, 2), Ok(None));
+    let here = integrator(&[]);
+    assert_eq!(here.cpu_here(), Some(&cpu));
+    assert!(here.shares_server_here(&dir.0.join("scenarios")));
+}
+
+/// AR-5C §3.1 item 3: a control plane that judges no gate still stops the
+/// base warm a predecessor (one that judged here) left running, and starts
+/// none of its own.
+#[test]
+fn node_required_stops_a_predecessors_warm() {
+    use std::os::unix::process::CommandExt as _;
+    let dir = Scratch::new("required-warm-stop");
+    let gate = dir.0.join("gate.sh");
+    std::fs::write(&gate, "sleep 30\n").expect("gate");
+    let commit = "abc777";
+    let mut left = std::process::Command::new("sh")
+        .arg(&gate)
+        .args(["--base-only", "/mirror.git", commit, "/live/rsi/scenarios"])
+        .process_group(0)
+        .spawn()
+        .expect("a predecessor's warm");
+    let pid = left.id();
+    let start = super::warm::start_ticks(pid).expect("its start");
+    let warm_dir = dir.0.join("warm");
+    std::fs::create_dir_all(&warm_dir).expect("warm dir");
+    let record = format!(
+        "pid {pid}\nstart {start}\ncommit {commit}\nsource /src\nscenarios /live/rsi/scenarios\n"
+    );
+    std::fs::write(warm_dir.join(super::warm::PID_FILE), record).expect("pid file");
+    let required = Integrator::new(
+        dir.0.join("host"),
+        gate,
+        Vec::new(),
+        room_to_spare(),
+        super::DEFAULT_GATES,
+    )
+    .with_remote_primary_from(lookup(&[("SPAWN_GATE_REMOTE", "node-required")]))
+    .with_warm(warm_dir.clone());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        if let Some(status) = left.try_wait().expect("its status") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if ended.is_none() {
+        let _ = left.kill();
+        let _ = left.wait();
+    }
+    assert!(ended.is_some(), "the predecessor's warm is stopped");
+    assert!(!warm_dir.join(super::warm::PID_FILE).exists());
+    assert!(required.warms.borrow().is_none(), "and none of its own");
+}
+
+/// AR-5C §3.2 item 8: under `node-required` a node's rejection naming only
+/// test-database errors (no failure of the work's) is refused, never
+/// judged again here.
+#[test]
+fn node_required_refuses_a_rejection_naming_no_failure_of_the_work() {
+    let world = required_world("required_no_work", Duration::from_secs(30));
+    let mut node = world.node("n1");
+    let results = world.results.clone();
+    let ran = std::thread::spawn(move || {
+        let grant = node.lease(Duration::from_mins(1)).expect("a grant");
+        let given = granted_inputs(&grant);
+        let verdict = json!({"v": 1, "verdict": "rejected",
+                             "reason": crate::integrate::host::CHECK_TESTS_REGRESSION,
+                             "base": given["base"], "candidate": given["candidate"]})
+        .to_string();
+        node.finish(
+            &results,
+            &grant,
+            Some(0),
+            Some(&verdict),
+            DB_ONLY_STDOUT,
+            |_| {},
+        );
+    });
+    world.pass();
+    ran.join().expect("the node");
+    judged_nothing_here(&world, "no work failure");
+    let reason = world.gated()[0]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        reason.contains("names no failure of the work's"),
+        "{reason}"
+    );
+}
+
+/// AR-5C §3.1 item 2: an owner's landing gate under `node-required` is
+/// queued for a node first, ahead of the tasks' gates (`owner-…`, priority
+/// 10, no task), and with no node's verdict it ends refused; nothing of it
+/// (its web dependencies, the room check, the gate) runs here. A setting
+/// refused refuses it at once.
+#[test]
+fn node_required_queues_an_owners_landing_gate_on_a_node_and_never_here() {
+    let world = Fixture::new("owner_required", true, Duration::from_millis(300));
+    let marker = world.dir.0.join("owner-gate-ran");
+    let gate_script = world.dir.0.join("owner-gate.sh");
+    std::fs::write(
+        &gate_script,
+        format!("#!/bin/sh\necho ran >>\"{}\"\n", marker.display()),
+    )
+    .expect("a tripwire gate");
+    let request: super::owner::Request = serde_json::from_value(json!({
+        "request": 4242, "source": "/nowhere/source.git", "commit": world.candidate,
+    }))
+    .expect("a request");
+    let gate = super::owner::OwnerGate {
+        mirror: &world.repo,
+        main: &world.base,
+        candidate: &world.candidate,
+        scenarios: &world.scenarios,
+        gate_env: &[],
+        test_database: false,
+    };
+    let integrator = |tag: &str| {
+        Integrator::new(
+            world.dir.0.join(format!("host-{tag}")),
+            gate_script.clone(),
+            Vec::new(),
+            room_to_spare(),
+            super::DEFAULT_GATES,
+        )
+    };
+    let store = &world.ledger.store;
+    let mode = [("SPAWN_GATE_REMOTE", "node-required")];
+    let refused = integrator("refused").with_remote_primary_from(lookup(&mode));
+    match refused.judge.owner_on_node(store, &request, &gate) {
+        Some(Err(why)) => assert!(why.contains("SPAWN_"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    let work = world.dir.0.join("owner-work");
+    match refused
+        .judge
+        .owner_gate_here(store, &request, &world.controller, &work, &gate)
+    {
+        Err(Ok(super::owner::Judged::NoVerdict(why))) => {
+            assert!(why.contains("remote_required"), "{why}");
+        }
+        other => panic!("judged here: {other:?}"),
+    }
+    let required = integrator("required").with_remote_primary(
+        PrimarySettings {
+            fallback: remote::Fallback::RemoteRequired,
+            ..world.primary.settings.clone()
+        },
+        world.dir.0.join("owner-node"),
+    );
+    match required.judge.owner_on_node(store, &request, &gate) {
+        Some(Err(why)) => assert!(why.contains("no node leased"), "{why}"),
+        other => panic!("not refused: {other:?}"),
+    }
+    let jobs = world
+        .ledger
+        .admin()
+        .query(
+            "select job_id, priority, task_id, state from spawn_remote_jobs where kind = 'gate'",
+            &[],
+        )
+        .expect("jobs");
+    assert_eq!(jobs.len(), 1, "one owner's gate queued");
+    let job_id: String = jobs[0].get(0);
+    assert!(job_id.starts_with("owner-"), "{job_id}");
+    assert_eq!(jobs[0].get::<_, i32>(1), remote::OWNER_PRIORITY);
+    assert_eq!(jobs[0].get::<_, Option<i64>>(2), None);
+    assert_eq!(jobs[0].get::<_, String>(3), "fallback_local");
+    assert!(!marker.exists(), "no gate on this host");
 }
 
 // ---- The gateway on another host: its loopback admin bridge. ----
@@ -2099,6 +2803,58 @@ struct BridgeState {
     busy_reads: usize,
     /// Every `DELETE` answered `503`, nothing removed.
     refuse_deletes: bool,
+    /// The most names one page of the listing holds (the gateway's 1000
+    /// when `None`).
+    page_limit: Option<usize>,
+    /// Every page of the listing but the first answered `503`.
+    refuse_later_pages: bool,
+    /// The `next_after` every page of the listing names instead of its
+    /// own (a gateway gone wrong).
+    forged_next: Option<String>,
+}
+
+/// The fake gateway's listing (`GET /internal/v1/results[?<query>]`): the
+/// results' directories under `spool`, sorted, a page at a time (those
+/// after `after`, `page_limit` at most), as `state` has it answer.
+fn listing(
+    spool: &Path,
+    state: &BridgeState,
+    query: &str,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let after = query
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("after="));
+    if after.is_some() && state.refuse_later_pages {
+        return tiny_http::Response::from_data(b"{\"error\":\"io\"}".to_vec())
+            .with_status_code(503);
+    }
+    let mut names: Vec<String> = std::fs::read_dir(spool)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.retain(|name| after.is_none_or(|after| name.as_str() > after));
+    let limit = state.page_limit.unwrap_or(1000);
+    let mut next = None;
+    if names.len() > limit {
+        names.truncate(limit);
+        next = names.last().cloned();
+    }
+    if let Some(forged) = &state.forged_next {
+        next = Some(forged.clone());
+    }
+    tiny_http::Response::from_data(
+        json!({ "results": names, "next_after": next })
+            .to_string()
+            .into_bytes(),
+    )
+    .with_status_code(200)
 }
 
 /// A loopback admin bridge answering as the gateway's does (a real HTTP
@@ -2172,6 +2928,11 @@ impl FakeBridge {
                 }
                 _ => status(400),
             }
+        } else if let Some(query) = target
+            .strip_prefix("/internal/v1/results")
+            .filter(|rest| method == "GET" && (rest.is_empty() || rest.starts_with('?')))
+        {
+            listing(spool, &state, query)
         } else if target == "/internal/v1/registry-manifest" && method == "PUT" {
             state.manifest = Some(body);
             status(200)
@@ -2442,6 +3203,634 @@ fn transient_bridge_trouble_is_tried_again_and_never_the_nodes_fault() {
     assert!(
         matches!(unread, Err(remote::Unread::Unreached(_))),
         "{unread:?}"
+    );
+}
+
+/// A remote agent's result through the admin bridge (AR-5C §3.5): one the
+/// gateway does not hold is unreadable (a completed job's result is
+/// stored before its completion, so it was lost); a stored one is listed,
+/// its metadata, log and bundle staged here whole, the bundle streamed to
+/// a file; once settled, it is removed from the gateway's spool (`DELETE`)
+/// and no longer listed. A bundle the gateway no longer has is none
+/// staged, which the bundle's check refuses.
+#[test]
+fn an_agent_result_is_read_through_the_bridge_and_removed_once_settled() {
+    let dir = Scratch::new("admin-agent");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let spool = remote::Spool::Bridge(fake.bridge(&dir.0));
+    let job = "agent-0123456789ab-k3x9q2ma";
+    let staging = dir.0.join("staging");
+    let lost = spool.agent_result(job, 1, &staging);
+    assert!(
+        matches!(lost, Err(remote::Unread::Unreadable(_))),
+        "{lost:?}"
+    );
+    let bundle = b"# v2 git bundle\nthe agent's work\n".to_vec();
+    let (mut meta, log) = fixtures::meta(job, 1, Some(0), None, "| session\n", "", None);
+    meta.agent_return = Some(spawn_core::node_proto::result::AgentReturn {
+        base: fixtures::BASE.to_string(),
+        head: fixtures::CANDIDATE.to_string(),
+        bundle_bytes: bundle.len() as u64,
+        bundle_sha256: core_sha256(&bundle),
+        report: "done".to_string(),
+    });
+    fixtures::store_result(&fake.results, &meta, &log);
+    let stored = fake.results.join(format!("{job}.1"));
+    std::fs::write(stored.join("bundle"), &bundle).expect("the bundle");
+    let listed = spool.agent_results_left().expect("listed");
+    assert_eq!(listed, [(job.to_string(), 1)]);
+    fake.take_calls();
+    let read = spool.agent_result(job, 1, &staging).expect("read");
+    assert_eq!(read, staging);
+    assert_eq!(
+        std::fs::read(staging.join("bundle")).expect("staged"),
+        bundle
+    );
+    assert_eq!(std::fs::read(staging.join("log")).expect("staged"), log);
+    let mut line = meta.to_bytes();
+    line.push(b'\n');
+    assert_eq!(
+        std::fs::read(staging.join("meta.json")).expect("staged"),
+        line
+    );
+    let results = format!("/internal/v1/results/{job}.1");
+    assert_eq!(
+        fake.take_calls(),
+        [
+            format!("GET {results}/meta.json"),
+            format!("GET {results}/log"),
+            format!("GET {results}/bundle"),
+        ]
+    );
+    assert!(spool.remove_agent_result(job, 1), "removed");
+    assert!(!stored.exists(), "removed from the gateway's spool");
+    assert_eq!(fake.take_calls(), [format!("DELETE {results}")]);
+    assert!(spool.agent_results_left().expect("listed").is_empty());
+
+    fixtures::store_result(&fake.results, &meta, &log);
+    std::fs::remove_dir_all(&staging).expect("a fresh staging");
+    let read = spool.agent_result(job, 1, &staging).expect("read");
+    assert_eq!(read, staging);
+    assert!(!staging.join("bundle").exists(), "no bundle staged");
+}
+
+/// The integrator's sweep of the remote agents' results through the admin
+/// bridge (AR-5C): it lists what the gateway's spool holds and removes each
+/// agent result whose job has moved past its epoch (here with no copy of
+/// the result left in the ledger, as after a spill to L1), leaving the
+/// current epoch's and every gate's; a removal the gateway refused is
+/// tried again on the next pass.
+#[test]
+fn the_bridge_sweep_removes_settled_agent_results_and_retries_a_refused_delete() {
+    let ledger = Ledger::new("agent_sweep_bridge");
+    let dir = Scratch::new("agent-sweep-bridge");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-k3x9q2ma";
+    let spec = spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    };
+    ledger.store.remote_job_enqueue(&spec).expect("queued");
+    // Its result at epoch 1 was judged and the job moved on to epoch 2,
+    // with no copy of that result left in the ledger.
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 2, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    let gate = "gate-0123456789ab-k3x9q2ma.1";
+    for name in [format!("{job}.1"), format!("{job}.2"), gate.to_string()] {
+        std::fs::create_dir_all(fake.results.join(&name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().refuse_deletes = true;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(
+        fake.results.join(format!("{job}.1")).exists(),
+        "refused: kept"
+    );
+    let calls = fake.take_calls();
+    assert!(
+        calls.contains(&"GET /internal/v1/results".to_string()),
+        "{calls:?}"
+    );
+    let delete = format!("DELETE /internal/v1/results/{job}.1");
+    assert!(calls.contains(&delete), "{calls:?}");
+    fake.state.lock().unwrap().refuse_deletes = false;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    assert!(!fake.results.join(format!("{job}.1")).exists(), "swept");
+    assert!(
+        fake.results.join(format!("{job}.2")).exists(),
+        "its current epoch"
+    );
+    assert!(
+        fake.results.join(gate).exists(),
+        "a gate's is the gate path's"
+    );
+    assert!(fake.take_calls().contains(&delete));
+}
+
+/// The admin bridge's listing read a page at a time (AR-5C §3.5): the
+/// client follows `next_after` until the gateway names none, so a spool
+/// holding more results than one page lists every one of them once, in
+/// order; a page of one ends the walk on its own.
+#[test]
+fn the_bridge_lists_every_stored_result_a_page_at_a_time() {
+    let dir = Scratch::new("admin-pages");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let stored = [
+        "agent-a.1",
+        "agent-b.1",
+        "agent-b.2",
+        "agent-c.4",
+        "gate-1.3",
+    ];
+    for name in stored {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(2);
+    let bridge = fake.bridge(&dir.0);
+    let listed = bridge
+        .list_results(Instant::now() + Duration::from_secs(10), &|| false)
+        .expect("listed");
+    assert_eq!(listed, stored, "every result once, in order");
+    assert_eq!(
+        fake.take_calls(),
+        [
+            "GET /internal/v1/results",
+            "GET /internal/v1/results?after=agent-b.1",
+            "GET /internal/v1/results?after=agent-c.4",
+        ]
+    );
+    fake.state.lock().unwrap().page_limit = Some(stored.len());
+    let whole = bridge
+        .list_results(Instant::now() + Duration::from_secs(10), &|| false)
+        .expect("listed");
+    assert_eq!(whole, stored);
+    assert_eq!(fake.take_calls(), ["GET /internal/v1/results"], "one page");
+}
+
+/// The integrator's sweep over a listing longer than one page: the stale
+/// epochs of an agent job named on the later pages are removed as those
+/// on the first are, its current epoch and a gate's result kept.
+#[test]
+fn the_bridge_sweep_removes_settled_results_named_past_the_first_page() {
+    let ledger = Ledger::new("agent_sweep_pages");
+    let dir = Scratch::new("agent-sweep-pages");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-p4g3s5wk";
+    let spec = spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    };
+    ledger.store.remote_job_enqueue(&spec).expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 4, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    let gate = "gate-0123456789ab-k3x9q2ma.1";
+    let mut stored: Vec<String> = (1..=4).map(|epoch| format!("{job}.{epoch}")).collect();
+    stored.push(gate.to_string());
+    for name in &stored {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    let calls = fake.take_calls();
+    for epoch in 1..=3 {
+        assert!(
+            !fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: swept"
+        );
+        let delete = format!("DELETE /internal/v1/results/{job}.{epoch}");
+        assert!(calls.contains(&delete), "{calls:?}");
+    }
+    assert!(
+        fake.results.join(format!("{job}.4")).exists(),
+        "its current epoch"
+    );
+    assert!(
+        fake.results.join(gate).exists(),
+        "a gate's is the gate path's"
+    );
+    for after in &stored[..stored.len() - 1] {
+        let page = format!("GET /internal/v1/results?after={after}");
+        assert!(calls.contains(&page), "{page}: {calls:?}");
+    }
+}
+
+/// An agent job of task 42 attended on Mac24, as a delivery queues it.
+fn attended_agent_job(job: &str) -> spawn_postgres::RemoteJobSpec {
+    spawn_postgres::RemoteJobSpec {
+        job_id: job.to_string(),
+        kind: RemoteJobKind::Agent,
+        cell_id: None,
+        priority: None,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(42),
+        spec: json!({"timeout_s": 14_400,
+                     "inputs": {"engine": "claude", "terminal": job,
+                                "workspace": {"repo": "spawn", "base": "c".repeat(40)},
+                                "prompt_mode": "interactive"}}),
+        requires: std::collections::BTreeMap::new(),
+        cost: std::collections::BTreeMap::from([("agent_claude".to_string(), 1)]),
+        base_commit: Some("c".repeat(40)),
+        max_attempts: None,
+        queue_wait_ms: None,
+        attended_on: Some("mac24".to_string()),
+    }
+}
+
+/// The gateway's spool lock and listing page as this crate names them
+/// (it does not depend on the gateway's crate): the very names the gateway
+/// declares.
+#[test]
+fn the_spool_lock_and_page_are_the_gateways() {
+    let results = include_str!("../../../spawn-node-gateway/src/results.rs");
+    let admin = include_str!("../../../spawn-node-gateway/src/admin.rs");
+    assert!(results.contains(&format!(
+        "pub const SPOOL_LOCK: &str = \"{}\";",
+        remote::SPOOL_LOCK
+    )));
+    assert!(admin.contains(&format!(
+        "pub const RESULTS_PAGE: usize = {};",
+        remote::RESULTS_PAGE
+    )));
+}
+
+/// A listing page whose next name is no result's name, or does not move
+/// past the page it follows, or is not the page's last name (an empty
+/// page naming one included), is the gateway's fault (permanent): never
+/// followed, so a sweep never loops, skips or asks for a forged target.
+#[test]
+fn a_listing_page_naming_no_result_or_no_progress_is_never_followed() {
+    let dir = Scratch::new("admin-forged");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    for name in ["agent-a.1", "agent-b.1", "agent-c.1"] {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    let bridge = fake.bridge(&dir.0);
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    for (after, forged) in [
+        (None, "agent-a"),
+        (None, "../agent-a.1"),
+        (None, "agent-a.01"),
+        (None, "agent a.1"),
+        (Some("agent-b.1"), "agent-a.1"),
+        (Some("agent-b.1"), "agent-b.1"),
+        (None, "agent-b.1"),
+        (Some("agent-c.1"), "agent-d.1"),
+    ] {
+        fake.state.lock().unwrap().forged_next = Some(forged.to_string());
+        let page = bridge.list_results_page(after, deadline(), &|| false);
+        assert!(
+            matches!(page, Err(remote::BridgeFault::Permanent(_))),
+            "{after:?} then {forged:?}: {page:?}"
+        );
+    }
+    fake.state.lock().unwrap().forged_next = Some("agent-c.1".to_string());
+    let page = bridge
+        .list_results_page(Some("agent-b.1"), deadline(), &|| false)
+        .expect("a page");
+    assert_eq!(page.next_after.as_deref(), Some("agent-c.1"));
+}
+
+/// A sweep that stops at its page cap resumes on the next pass where it
+/// stopped (its cursor kept under the integrator's root), so settled
+/// results behind ones that cannot be removed yet are reached; once a pass
+/// reaches the end of the listing the cursor is removed and the next pass
+/// starts from the first name again.
+#[test]
+fn a_sweep_capped_by_its_pages_resumes_where_it_stopped() {
+    let ledger = Ledger::new("agent_sweep_cursor");
+    let dir = Scratch::new("agent-sweep-cursor");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    // First in the listing, a job still at its epoch: never removed.
+    let running = "agent-0123456789ab-aaaaaaaa";
+    let settled = "agent-0123456789ab-zzzzzzzz";
+    for (job, epoch) in [(running, 1_i64), (settled, 5)] {
+        ledger
+            .store
+            .remote_job_enqueue(&attended_agent_job(job))
+            .expect("queued");
+        ledger
+            .admin()
+            .execute(
+                "update spawn_remote_jobs set lease_epoch = $2 where job_id = $1",
+                &[&job, &epoch],
+            )
+            .expect("its epoch");
+    }
+    let names: Vec<String> = std::iter::once(format!("{running}.1"))
+        .chain((1..=3).map(|epoch| format!("{settled}.{epoch}")))
+        .collect();
+    for name in &names {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    let cursor = root.join(".remote-agent").join("sweep.cursor");
+    let read_cursor = || {
+        std::fs::read_to_string(&cursor)
+            .ok()
+            .map(|text| text.trim().to_string())
+    };
+    // One page a pass: the running job's result, then one settled each.
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+    assert_eq!(read_cursor().as_deref(), Some(names[0].as_str()));
+    for (pass, name) in names[1..].iter().enumerate() {
+        crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+        assert!(
+            !fake.results.join(name).exists(),
+            "pass {pass}: {name} swept"
+        );
+    }
+    assert!(
+        fake.results.join(&names[0]).exists(),
+        "the running job's kept"
+    );
+    assert_eq!(read_cursor(), None, "the end reached: the cursor removed");
+    // From the first name again.
+    fake.take_calls();
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 1);
+    assert_eq!(fake.take_calls(), ["GET /internal/v1/results"]);
+}
+
+/// A cursor the listing fails from, no page read, is kept with its count
+/// of failed passes; at the third in a row it is dropped, and the next
+/// pass lists from the first name, reaching the settled results before it.
+/// A pass that read a page before its listing failed counts none.
+#[test]
+fn a_cursor_the_listing_keeps_failing_from_is_dropped_after_three_passes() {
+    let ledger = Ledger::new("agent_sweep_failures");
+    let dir = Scratch::new("agent-sweep-failures");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let settled = "agent-0123456789ab-aaaaaaaa";
+    ledger
+        .store
+        .remote_job_enqueue(&attended_agent_job(settled))
+        .expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 5 where job_id = $1",
+            &[&settled],
+        )
+        .expect("its epoch");
+    let early = fake.results.join(format!("{settled}.1"));
+    std::fs::create_dir_all(&early).expect("a stored result");
+    fake.state.lock().unwrap().refuse_later_pages = true;
+    let cursor = root.join(".remote-agent").join("sweep.cursor");
+    std::fs::create_dir_all(cursor.parent().expect("its directory")).expect("the directory");
+    let past = "agent-0123456789ab-mmmmmmmm.1";
+    std::fs::write(&cursor, format!("{past}\n")).expect("a cursor of one line");
+    for failures in 1..=2 {
+        crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+        assert_eq!(
+            std::fs::read_to_string(&cursor).ok(),
+            Some(format!("{past}\n{failures}\n")),
+            "kept, counted"
+        );
+        assert!(early.exists(), "never reached from the cursor");
+    }
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert!(!cursor.exists(), "dropped at the third failed pass");
+    assert!(early.exists());
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert!(!early.exists(), "swept from the first name");
+    assert!(!cursor.exists(), "the end reached");
+
+    // A page read, then the listing failed: the cursor kept, no failure.
+    let names = [
+        "agent-0123456789ab-bbbbbbbb.1",
+        "agent-0123456789ab-cccccccc.1",
+    ];
+    for name in names {
+        std::fs::create_dir_all(fake.results.join(name)).expect("a stored result");
+    }
+    fake.state.lock().unwrap().page_limit = Some(1);
+    crate::agent_jobs::sweep_up_to(&ledger.store, &root, &results, 4);
+    assert_eq!(
+        std::fs::read_to_string(&cursor).ok(),
+        Some(format!("{}\n", names[0]))
+    );
+}
+
+/// A listing page is believed only whole: result names, strictly
+/// ascending, past the cursor, and a next name that is exactly its last
+/// (none on an empty page, none past a name it did not list).
+#[test]
+fn a_listing_page_is_believed_only_ascending_past_its_cursor_to_its_last_name() {
+    let names = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let ok = [
+        (None, names(&[]), None),
+        (None, names(&["agent-a.1", "agent-b.1"]), Some("agent-b.1")),
+        (Some("agent-a.1"), names(&["agent-b.1", "gate-1.2"]), None),
+    ];
+    for (after, page, next) in ok {
+        assert_eq!(
+            remote::page_problem(after, &page, next),
+            None,
+            "{after:?} {page:?} {next:?}"
+        );
+    }
+    let refused = [
+        (
+            None,
+            names(&[]),
+            Some("agent-a.1"),
+            "an empty page naming a next",
+        ),
+        (
+            None,
+            names(&["agent-a.1", "agent-b.1"]),
+            Some("agent-c.1"),
+            "a next past its last name",
+        ),
+        (
+            None,
+            names(&["agent-a.1", "agent-b.1"]),
+            Some("agent-a.1"),
+            "a next before its last name",
+        ),
+        (None, names(&["agent-b.1", "agent-a.1"]), None, "unsorted"),
+        (None, names(&["agent-a.1", "agent-a.1"]), None, "repeated"),
+        (
+            Some("agent-b.1"),
+            names(&["agent-a.1"]),
+            None,
+            "behind its cursor",
+        ),
+        (
+            Some("agent-b.1"),
+            names(&["agent-b.1"]),
+            None,
+            "at its cursor",
+        ),
+        (None, names(&["agent-a"]), None, "no result's name"),
+        (None, names(&["../agent-a.1"]), None, "no result's name"),
+    ];
+    for (after, page, next, case) in refused {
+        assert!(
+            remote::page_problem(after, &page, next).is_some(),
+            "{case}: {after:?} {page:?} {next:?}"
+        );
+    }
+}
+
+/// The sweep removes each page's settled results before it asks for the
+/// next: a later page the gateway fails leaves the first page's removed
+/// and the rest for the next pass, which removes them.
+#[test]
+fn the_bridge_sweep_removes_each_pages_settled_results_before_a_later_page_fails() {
+    let ledger = Ledger::new("agent_sweep_fail");
+    let dir = Scratch::new("agent-sweep-fail");
+    let fake = FakeBridge::start(dir.0.join("gateway-results"));
+    let token = token_file(&dir.0, ADMIN_TOKEN)
+        .to_string_lossy()
+        .to_string();
+    let url = fake.url.clone();
+    let lookup = move |name: &str| match name {
+        remote::ADMIN_URL_ENV => Some(url.clone()),
+        remote::ADMIN_TOKEN_FILE_ENV => Some(token.clone()),
+        _ => None,
+    };
+    let root = dir.0.join("host");
+    let results = super::AgentResults::configured(&root, &lookup)
+        .expect("the settings")
+        .expect("a spool");
+    let job = "agent-0123456789ab-f7r2n4qe";
+    ledger
+        .store
+        .remote_job_enqueue(&attended_agent_job(job))
+        .expect("queued");
+    ledger
+        .admin()
+        .execute(
+            "update spawn_remote_jobs set lease_epoch = 4, result = null where job_id = $1",
+            &[&job],
+        )
+        .expect("moved on");
+    for epoch in 1..=4 {
+        std::fs::create_dir_all(fake.results.join(format!("{job}.{epoch}")))
+            .expect("a stored result");
+    }
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.page_limit = Some(1);
+        state.refuse_later_pages = true;
+    }
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    let calls = fake.take_calls();
+    assert!(
+        !fake.results.join(format!("{job}.1")).exists(),
+        "the first page's: removed"
+    );
+    assert!(calls.contains(&format!("DELETE /internal/v1/results/{job}.1")));
+    assert!(calls.contains(&format!("GET /internal/v1/results?after={job}.1")));
+    for epoch in 2..=3 {
+        assert!(
+            fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: past the failed page, kept for the next pass"
+        );
+    }
+    fake.state.lock().unwrap().refuse_later_pages = false;
+    assert!(crate::agent_jobs::collect(&ledger.store, &root, &results).is_empty());
+    for epoch in 2..=3 {
+        assert!(
+            !fake.results.join(format!("{job}.{epoch}")).exists(),
+            "epoch {epoch}: swept on the next pass"
+        );
+    }
+    assert!(
+        fake.results.join(format!("{job}.4")).exists(),
+        "its current epoch"
     );
 }
 
@@ -2938,7 +4327,7 @@ fn a_result_is_kept_on_the_gateway_unless_its_settlement_closed_the_epoch() {
     old.lease_epoch = epoch;
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &old,
         &job.inputs,
         false,
@@ -3038,7 +4427,7 @@ fn a_stop_after_the_read_settles_nothing() {
     let strikes = world.ledger.strikes("n1");
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,
@@ -3123,7 +4512,7 @@ fn a_stop_during_the_reclaim_returns_no_verdict() {
     };
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,
@@ -3210,7 +4599,7 @@ fn a_stop_while_an_unreadable_result_is_settled_ends_the_judging() {
     };
     let settled = world.primary.completed(
         &world.ledger.store,
-        7,
+        "task 7",
         &row,
         &job.inputs,
         false,

@@ -20,7 +20,10 @@ impl ReplayState {
         if let Some(ep) = self.episodes.get_mut(&r.id) {
             ep.state = TaskState::Delivered;
             ep.deliveries += 1;
-            ep.last_command_id = Some(r.command_id);
+            // The latest delivery is one of the two: a command here, or a
+            // remote agent job.
+            ep.last_command_id = r.command_id;
+            ep.last_remote_job.clone_from(&r.remote_job);
             ep.delivered_at_ms = Some(at_ms);
             ep.updated_at_ms = at_ms;
             ep.stages.push(EpisodeStage {

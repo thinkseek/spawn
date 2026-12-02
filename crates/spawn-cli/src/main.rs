@@ -63,6 +63,7 @@
 
 mod ack;
 mod agent_cmd;
+mod agent_jobs;
 mod alerts;
 mod auth;
 mod backup;

@@ -177,8 +177,8 @@ pub(super) fn react(
                             tags: Vec::new(),
                         },
                     );
-                    submit(store, principal, order)
-                        .map(|()| format!("dispatch: {key} -> {}", drift.session_id))
+                    submit(store, principal, order, None)
+                        .map(|_sent| format!("dispatch: {key} -> {}", drift.session_id))
                 });
                 lines.push(line.unwrap_or_else(|error| {
                     format!("dispatch: {key}: {error}; tried again next pass")

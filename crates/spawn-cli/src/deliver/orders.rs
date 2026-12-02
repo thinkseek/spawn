@@ -230,13 +230,18 @@ pub(crate) fn next_due(work: &Work, rows: &[Facts], now_ms: i64) -> Option<i64> 
 /// The waiting tasks (assigned, or sent back) that are their session's
 /// turn ([`Turns`]: a revision first, then the oldest new task) with no
 /// open task of the session holding it ([`Work::blocked`]): the ones
-/// delivery tries now. Every other waiting task is queued behind one.
+/// delivery tries now. Every other waiting task is queued behind one. A
+/// task sent back from a node's work (AR-5C) is none of them: its revision
+/// is delivered to a node, never here.
 pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     let blocked = work.blocked();
     let mut turns = Turns::new(work);
     work.tasks
         .iter()
         .filter(|task| matches!(task.state, TaskState::Assigned | TaskState::Revise))
+        // Sent back from a node's work (AR-5C): its revision is a node's
+        // too, delivered by `spawn task remote`, never here.
+        .filter(|task| !(task.state == TaskState::Revise && task.remote_job.is_some()))
         .filter(|task| turns.take(task) && !blocked.contains(task.session_id.as_str()))
         // A paused mission's task waits for the owner's resume.
         .filter(|task| !work.paused(task.mission_id))
@@ -302,9 +307,9 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
             // A finished ephemeral worker is stopped, once: a stop that
             // fails is pursued from then on ([`crate::dispatch`]). A
             // reassigned task's worker is stopped under the reassign's key,
-            // so the recovery records its end `reassigned`.
-            _ if task.is_finished()
-                && task.kind == "ephemeral"
+            // so the recovery records its end `reassigned`. One delivered to
+            // a node had no worker here (AR-5C).
+            _ if task.retires_its_worker_here()
                 && found.is_some_and(|facts| facts.live_and_free() && !facts.stopping()) =>
             {
                 let key = match task.reassigned_as {
@@ -362,8 +367,13 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
 /// takes over: that worker still runs, and its Stop is not spent (a Stop
 /// pursued and escalated after its retries, `dispatch::stops`, holds the
 /// new task no longer: it starts from the old worker's last recorded
-/// checkpoint, so the task is never left with nobody carrying it).
+/// checkpoint, so the task is never left with nobody carrying it). A task
+/// taken over from a node's work (AR-5C) waits for nothing here: no worker
+/// here ran it, and none is stopped for it.
 pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> bool {
+    if task.reassign_from_job.is_some() {
+        return false;
+    }
     let Ok(Some(Predecessor::Reassign {
         from_session: Some(old),
         ..
@@ -383,10 +393,11 @@ pub(super) fn reassign_held(task: &TaskRow, facts: &BTreeMap<&str, &Facts>) -> b
 /// recorded that end, the same native session is resumed
 /// ([`restart_key`], once) with a prompt naming the restart and its reason.
 /// A worker that no longer ran when the restart was asked for is resumed at
-/// once.
+/// once. A task a remote agent works (AR-5C) gets neither, whatever restart
+/// it records: no session here runs it.
 fn restart_order(task: &TaskRow, restart: &Restart, facts: &Facts) -> Option<Order> {
     let resume = restart_key(task.id, restart.n);
-    if facts.sent(&resume).is_some() || facts.open_command {
+    if task.remote_job.is_some() || facts.sent(&resume).is_some() || facts.open_command {
         return None;
     }
     if facts.live {

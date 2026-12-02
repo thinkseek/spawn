@@ -14,6 +14,7 @@
 //! | `HEAD /internal/v1/artifacts/<algo:hex>` | `200` (mtime refreshed, `Spawn-Artifact-Size`) or `404` |
 //! | `PUT /internal/v1/artifacts/<algo:hex>` | streamed to `<artifacts>/.tmp/`, hashed, renamed into place: `200`; `400` on a digest mismatch |
 //! | `PUT /internal/v1/registry-manifest` | checked as `GET /node/v1/registry-manifest` checks it, written atomically: `200` |
+//! | `GET /internal/v1/results[?after=<name>&limit=<n>]` | `{"results":[…],"next_after":…}`: the stored results' names (`<job>.<epoch>`, sorted), each a directory under the spool, none followed; those after `after` (a result's name, else `400`), at most `limit` (1 to 1000, 1000 by default, else `400`); `next_after` the page's last name while more follow, else `null` |
 //! | `GET /internal/v1/results/<job>.<epoch>/<file>` | `meta.json`, `log`, `verdict` or `bundle`: the bytes, or `404` |
 //! | `DELETE /internal/v1/results/<job>.<epoch>` | the result's directory removed: `200`; `404` when absent; `409` while a node uploads it |
 //!
@@ -56,6 +57,12 @@ pub const PREFIX: &str = "/internal/";
 const ARTIFACTS: &str = "/internal/v1/artifacts/";
 const MANIFEST: &str = "/internal/v1/registry-manifest";
 const RESULTS: &str = "/internal/v1/results/";
+/// The listing of the stored results: an integrator removes the ones it
+/// settled whatever its own ledger kept of them.
+const RESULTS_LIST: &str = "/internal/v1/results";
+/// The most names one page of the results' listing holds, and how many it
+/// holds when the request names no `limit`.
+pub const RESULTS_PAGE: usize = 1000;
 /// The response header carrying an artifact's size on a `HEAD` hit.
 pub const HEADER_ARTIFACT_SIZE: &str = "Spawn-Artifact-Size";
 /// The largest artifact taken: a baseline bundle or a cargo registry pack.
@@ -403,6 +410,86 @@ fn framing(request: &Request<'_>) -> Result<Option<u64>, Response> {
     }
 }
 
+/// The query of a results' listing target: empty for the bare route,
+/// what follows `?` otherwise; `None` for any other target.
+fn results_query(target: &str) -> Option<&str> {
+    let rest = target.strip_prefix(RESULTS_LIST)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.strip_prefix('?')
+}
+
+/// One page of the results' listing: the names after `after` (from the
+/// first when `None`), at most `limit` of them.
+#[derive(Debug, PartialEq, Eq)]
+struct Page<'a> {
+    after: Option<&'a str>,
+    limit: usize,
+}
+
+impl<'a> Page<'a> {
+    /// `after=<name>` (a result's name, [`result_name`]) and
+    /// `limit=<n>` (1 to [`RESULTS_PAGE`], canonical decimal), each at
+    /// most once, in any order; anything else is refused with the word
+    /// the `400` carries.
+    fn parse(query: &'a str) -> Result<Self, &'static str> {
+        let mut page = Self {
+            after: None,
+            limit: RESULTS_PAGE,
+        };
+        let mut limited = false;
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            match pair.split_once('=') {
+                Some(("after", name)) if page.after.is_none() => {
+                    if result_name(name).is_none() {
+                        return Err("bad_after");
+                    }
+                    page.after = Some(name);
+                }
+                Some(("limit", count)) if !limited => {
+                    page.limit = parse_decimal(count)
+                        .ok()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .filter(|count| (1..=RESULTS_PAGE).contains(count))
+                        .ok_or("bad_limit")?;
+                    limited = true;
+                }
+                _ => return Err("bad_query"),
+            }
+        }
+        Ok(page)
+    }
+
+    /// The page of `names` (in any order), and the name the next page
+    /// starts after (`None` when none follow): sorted, those after
+    /// `after`, each one `keep` takes (a result's directory), at most
+    /// `limit`. `keep` is asked of the names in order, and of none past
+    /// the page's last: a page costs `limit` looks however many results
+    /// the spool holds, and none before `after`.
+    fn cut<E>(
+        &self,
+        mut names: Vec<String>,
+        mut keep: impl FnMut(&str) -> Result<bool, E>,
+    ) -> Result<(Vec<String>, Option<String>), E> {
+        names.sort_unstable();
+        let mut candidates = names
+            .into_iter()
+            .filter(|name| self.after.is_none_or(|after| name.as_str() > after));
+        let mut page = Vec::new();
+        while page.len() < self.limit {
+            let Some(name) = candidates.next() else {
+                return Ok((page, None));
+            };
+            if keep(&name)? {
+                page.push(name);
+            }
+        }
+        let next = candidates.next().and_then(|_| page.last().cloned());
+        Ok((page, next))
+    }
+}
+
 /// `<job>.<epoch>` checked part by part: a job id as the nodes' routes take
 /// it (up to 128 bytes), a canonical decimal epoch.
 fn result_name(name: &str) -> Option<(&str, u64)> {
@@ -466,6 +553,13 @@ impl Admin {
             return match (method.as_str(), len) {
                 ("PUT", Some(len)) => self.put_manifest(request, len),
                 ("PUT", None) => error(400, "content_length"),
+                _ => error(405, "method_not_allowed"),
+            };
+        }
+        if let Some(query) = results_query(&target) {
+            return match (method.as_str(), Page::parse(query)) {
+                ("GET", Ok(page)) => bodiless(&|| self.list_results(&page)),
+                ("GET", Err(refused)) => error(400, refused),
                 _ => error(405, "method_not_allowed"),
             };
         }
@@ -675,6 +769,45 @@ impl Admin {
             .header("Content-Type", "application/octet-stream"),
             Ok(_) => error(404, "not_found"),
             Err(why) => self.fault("result", &why),
+        }
+    }
+
+    /// `GET` of the stored results' names: every entry of the spool, read
+    /// from its descriptor, that is a result's name ([`result_name`]) and a
+    /// directory itself (a symlink, a file or any other name is left out,
+    /// and nothing is followed), sorted; one `page` of them ([`Page::cut`]),
+    /// so an answer stays small however many results a backlog left, and
+    /// only the names the page needs are looked at (`statat`).
+    fn list_results(&self, page: &Page<'_>) -> Response {
+        let root = match self.results_root() {
+            Ok(root) => root,
+            Err(why) => return self.fault("results", &why),
+        };
+        let listed = rustix::fs::Dir::read_from(&root).and_then(|dir| {
+            let mut names = Vec::new();
+            for entry in dir {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().to_str()
+                    && result_name(name).is_some()
+                {
+                    names.push(name.to_string());
+                }
+            }
+            page.cut(names, |name| {
+                match rustix::fs::statat(&root, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::Directory),
+                    // Gone meanwhile (reclaimed): not listed.
+                    Err(errno) if errno == Errno::NOENT => Ok(false),
+                    Err(errno) => Err(errno),
+                }
+            })
+        });
+        match listed {
+            Ok((names, next)) => json(
+                200,
+                &serde_json::json!({ "results": names, "next_after": next }),
+            ),
+            Err(errno) => self.fault("results", &errno.into()),
         }
     }
 
@@ -964,6 +1097,114 @@ mod tests {
         assert!(is_internal("/internal"));
         assert!(!is_internal("/internalx"));
         assert!(!is_internal("/node/v1/heartbeat"));
+    }
+
+    #[test]
+    fn a_results_page_names_a_result_to_start_after_and_a_bounded_limit() {
+        assert_eq!(results_query("/internal/v1/results"), Some(""));
+        assert_eq!(
+            results_query("/internal/v1/results?after=a.1"),
+            Some("after=a.1")
+        );
+        assert_eq!(results_query("/internal/v1/resultsx"), None);
+        assert_eq!(results_query("/internal/v1/results/a.1"), None);
+        let first = Page {
+            after: None,
+            limit: RESULTS_PAGE,
+        };
+        assert_eq!(Page::parse(""), Ok(first));
+        assert_eq!(
+            Page::parse("limit=2&after=agent-a.1"),
+            Ok(Page {
+                after: Some("agent-a.1"),
+                limit: 2
+            })
+        );
+        assert_eq!(
+            Page::parse("limit=1000"),
+            Ok(Page {
+                after: None,
+                limit: RESULTS_PAGE
+            })
+        );
+        for (query, refused) in [
+            ("after=..", "bad_after"),
+            ("after=a/b.1", "bad_after"),
+            ("after=", "bad_after"),
+            ("after=agent-a", "bad_after"),
+            ("limit=0", "bad_limit"),
+            ("limit=1001", "bad_limit"),
+            ("limit=02", "bad_limit"),
+            ("limit=", "bad_limit"),
+            ("after=a.1&after=b.1", "bad_query"),
+            ("limit=1&limit=2", "bad_query"),
+            ("before=a.1", "bad_query"),
+            ("after", "bad_query"),
+        ] {
+            assert_eq!(Page::parse(query), Err(refused), "{query}");
+        }
+
+        let names = || {
+            ["d.1", "b.1", "a.1", "c.1"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let every = |_: &str| Ok::<bool, ()>(true);
+        let page = |after, limit| Page { after, limit }.cut(names(), every).expect("cut");
+        assert_eq!(
+            page(None, 2),
+            (vec!["a.1".into(), "b.1".into()], Some("b.1".into()))
+        );
+        assert_eq!(
+            page(Some("b.1"), 2),
+            (vec!["c.1".into(), "d.1".into()], None),
+            "a page that holds the rest names no next"
+        );
+        assert_eq!(
+            page(Some("a.5"), 1),
+            (vec!["b.1".into()], Some("b.1".into())),
+            "after a name no longer stored: strictly greater"
+        );
+        assert_eq!(page(Some("d.1"), 2), (Vec::new(), None));
+        assert_eq!(page(None, RESULTS_PAGE).1, None);
+    }
+
+    #[test]
+    fn a_results_page_looks_at_no_name_before_after_or_past_its_last() {
+        let names: Vec<String> = (0..50).rev().map(|n| format!("job-{n:02}.1")).collect();
+        // Every third name is no directory (a file, a link): left out.
+        let mut looked = Vec::new();
+        let (page, next) = Page {
+            after: Some("job-09.1"),
+            limit: 4,
+        }
+        .cut(names.clone(), |name| {
+            looked.push(name.to_string());
+            Ok::<bool, ()>(!name.ends_with("2.1"))
+        })
+        .expect("cut");
+        assert_eq!(page, ["job-10.1", "job-11.1", "job-13.1", "job-14.1"]);
+        assert_eq!(next.as_deref(), Some("job-14.1"));
+        assert_eq!(
+            looked,
+            ["job-10.1", "job-11.1", "job-12.1", "job-13.1", "job-14.1"],
+            "five looks for a page of four, none before `after` or past its last"
+        );
+
+        // A look that fails ends the page with its error.
+        let failed = Page {
+            after: None,
+            limit: 10,
+        }
+        .cut(names, |name| {
+            if name == "job-03.1" {
+                Err("io")
+            } else {
+                Ok(true)
+            }
+        });
+        assert_eq!(failed, Err("io"));
     }
 
     #[test]

@@ -261,3 +261,108 @@ fn reading_again_gives_the_same_keys() {
     assert_eq!(keys(), keys());
     assert_eq!(keys().len(), 4);
 }
+
+#[test]
+fn agy_file_search_mcp_summaries_and_redacted_output_preview() {
+    let mut cursor = cursor();
+    let calls = line(
+        1,
+        "PLANNER_RESPONSE",
+        "DONE",
+        r#","tool_calls":[
+            {"name":"read_file","args":{"Path":"crates/spawn-cli/src/serve/hardware.rs","StartLine":1,"EndLine":80}},
+            {"name":"edit_file","args":{"Path":"crates/spawn-cli/src/serve/hardware.rs","Target":"a","Replacement":"b"}},
+            {"name":"write_file","args":{"Path":".spawn/notes.md","Content":"hi"}},
+            {"name":"grep_search","args":{"Query":"node_v1","SearchPath":"crates/spawn-postgres"}},
+            {"name":"list_dir","args":{"DirectoryPath":"crates/spawn-core/src/ingest"}},
+            {"name":"mcp_custom_tool","args":{"toolSummary":"Fetch PR review status"}}
+        ]"#,
+    );
+    let started_events = agy_line(&calls, &mut cursor);
+    assert_eq!(
+        kinds(&started_events),
+        [
+            "tool.started",
+            "tool.started",
+            "tool.started",
+            "tool.started",
+            "tool.started",
+            "tool.started",
+        ]
+    );
+    let summaries: Vec<(&str, Option<&str>, bool)> = started_events
+        .iter()
+        .map(|ev| match &ev.kind {
+            EventKind::ToolStarted {
+                tool_name,
+                summary,
+                summary_whole,
+                ..
+            } => (tool_name.as_str(), summary.as_deref(), *summary_whole),
+            other => panic!("expected ToolStarted, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            (
+                "read_file",
+                Some("crates/spawn-cli/src/serve/hardware.rs:1-80"),
+                true
+            ),
+            (
+                "edit_file",
+                Some("crates/spawn-cli/src/serve/hardware.rs"),
+                false
+            ),
+            ("write_file", Some(".spawn/notes.md"), false),
+            (
+                "grep_search",
+                Some("\"node_v1\" in crates/spawn-postgres"),
+                false
+            ),
+            ("list_dir", Some("crates/spawn-core/src/ingest"), true),
+            ("mcp_custom_tool", Some("Fetch PR review status"), false),
+        ]
+    );
+
+    // Output preview carries redacted & bounded file content while preserving tool.completed.
+    let long_prefix = "line ".repeat(420); // 2100 chars -> exceeds MAX_OUTPUT_PREVIEW_CHARS
+    let secret_crossing =
+        format!("{long_prefix}\nAuthorization: Bearer agy_secret_token_987654321");
+    let res1 = line(2, "GENERIC", "DONE", &content(&secret_crossing));
+    let ev1 = agy_line(&res1, &mut cursor);
+    assert_eq!(kinds(&ev1), ["tool.completed"]);
+    match &ev1[0].kind {
+        EventKind::ToolCompleted { output_preview, .. } => {
+            let preview = output_preview.as_deref().expect("output_preview");
+            assert!(
+                preview.chars().count() <= crate::ingest::MAX_OUTPUT_PREVIEW_CHARS,
+                "len={}",
+                preview.chars().count()
+            );
+            assert!(preview.ends_with('…'), "{preview}");
+            assert!(!preview.contains("agy_secret_token_987654321"));
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
+    }
+
+    // Secret in body within window is also redacted cleanly.
+    let res2 = line(
+        3,
+        "GENERIC",
+        "DONE",
+        &content("TOKEN=sk-0123456789abcdefghij\nok"),
+    );
+    let ev2 = agy_line(&res2, &mut cursor);
+    match &ev2[0].kind {
+        EventKind::ToolCompleted {
+            output_preview: Some(preview),
+            ..
+        } => {
+            assert!(!preview.contains("sk-0123456789abcdefghij"), "{preview}");
+            assert!(preview.contains("ok"), "{preview}");
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
+    }
+}

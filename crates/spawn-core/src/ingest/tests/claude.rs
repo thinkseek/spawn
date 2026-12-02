@@ -213,3 +213,61 @@ fn a_compact_boundary_line_is_session_compacted_once() {
     );
     assert!(claude_line(&sidechain).is_empty());
 }
+
+#[test]
+fn claude_tool_results_capture_redacted_and_bounded_output_preview() {
+    // 1) Plain string content with secret is redacted.
+    let ok_str = format!(
+        r#"{{"type":"user","uuid":"u10",{AT},"message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":"fn main() {{}}\nPGPASSWORD=secret_pw_xyz"}}]}}}}"#
+    );
+    let events = claude_line(&ok_str);
+    assert_eq!(events.len(), 1);
+    match &events[0].kind {
+        EventKind::ToolCompleted {
+            tool_use_id,
+            output_preview: Some(preview),
+            ..
+        } => {
+            assert_eq!(tool_use_id, "toolu_1");
+            assert!(preview.contains("fn main()"), "{preview}");
+            assert!(!preview.contains("secret_pw_xyz"), "{preview}");
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
+    }
+
+    // 2) Text block array with long text crossing MAX_OUTPUT_PREVIEW_CHARS is truncated cleanly,
+    // and whitespace-only / empty content yields None.
+    let filler = "a".repeat(1995);
+    let secret_tail = "sk-0123456789abcdefghijklmnop";
+    let combined = format!("{filler}{secret_tail}");
+    let ok_blocks = format!(
+        r#"{{"type":"user","uuid":"u11",{AT},"message":{{"content":[{{"type":"tool_result","tool_use_id":"toolu_2","content":[{{"type":"text","text":{}}}]}},{{"type":"tool_result","tool_use_id":"toolu_3","content":"   "}}]}}}} "#,
+        serde_json::to_string(&combined).expect("json")
+    );
+    let events = claude_line(&ok_blocks);
+    assert_eq!(events.len(), 2);
+    match &events[0].kind {
+        EventKind::ToolCompleted {
+            tool_use_id,
+            output_preview: Some(preview),
+            ..
+        } => {
+            assert_eq!(tool_use_id, "toolu_2");
+            assert_eq!(
+                preview.chars().count(),
+                crate::ingest::MAX_OUTPUT_PREVIEW_CHARS
+            );
+            assert!(preview.ends_with('…'));
+            assert!(!preview.contains("sk-0123456789"), "{preview}");
+        }
+        other => panic!("expected ToolCompleted, got {other:?}"),
+    }
+    assert_eq!(
+        events[1].kind,
+        EventKind::ToolCompleted {
+            tool_use_id: "toolu_3".to_string(),
+            duration_ms: None,
+            output_preview: None,
+        }
+    );
+}

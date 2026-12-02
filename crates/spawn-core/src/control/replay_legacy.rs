@@ -152,6 +152,7 @@ fn build_legacy_episode(
         deliveries: u32::from(delivered_at_ms.is_some()),
         reports: u32::from(last_report.is_some()),
         last_command_id: row.get("command_id").and_then(Value::as_i64),
+        last_remote_job: None,
         last_report,
         last_report_commit: None,
         review_note: legacy_opt_str(row, "review_note"),

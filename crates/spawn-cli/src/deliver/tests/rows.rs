@@ -20,11 +20,28 @@ fn delivery_row(fields: &serde_json::Value) -> TaskRow {
                          "reassigned_to_session": null, "restart": null,
                          "reissued_attempts": null, "mission_text": "m", "gated": false,
                          "mission_state": "open", "mission_halted": false,
-                         "charter": null, "resident": null});
+                         "charter": null, "resident": null, "reassign_from_job": null});
     for (key, value) in fields.as_object().expect("fields") {
         row[key] = value.clone();
     }
     serde_json::from_value(row).expect("a delivery row reads")
+}
+
+/// AR-5C: a task reassigned from a node's work waits for no worker here,
+/// even while the old task's session here runs: none here ran that task.
+/// Reassigned from work done here, the same task waits for that worker.
+#[test]
+fn a_task_reassigned_from_a_node_waits_for_no_worker_here() {
+    let mut old = super::worker(true, false);
+    old.session_id = "session_worker_task_7".to_string();
+    let facts = std::collections::BTreeMap::from([(old.session_id.as_str(), &old)]);
+    let here = delivery_row(&json!({"reassign_of": 7,
+                                   "reassign_from_session": "session_worker_task_7"}));
+    assert!(reassign_held(&here, &facts), "held by the worker here");
+    let from_node = delivery_row(&json!({"reassign_of": 7,
+                                        "reassign_from_session": "session_worker_task_7",
+                                        "reassign_from_job": "agent-0123456789ab-k3x9q2ma"}));
+    assert!(!reassign_held(&from_node, &facts), "held by nothing");
 }
 
 /// A first assignment, a re-issue (with its attempts, or a record
