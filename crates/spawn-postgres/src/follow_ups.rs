@@ -97,8 +97,10 @@ const LIST_ROWS_SQL: &str = "select id, session_id, key, due_ms, note, set_by, s
 
 /// The open rows for [`PostgresStore::open_follow_ups`], in the dispatcher's
 /// canonical `(due_ms, id)` order (the partial index supports exactly it).
-/// The `key` column rides along so the CLI's exact-replay validation can
-/// match the full idempotency identity without a second read (issue #440).
+/// The `key` column rides along verbatim (decoded as an opaque `String` on
+/// [`OpenFollowUp`], never re-validated at read) so the CLI and collector
+/// exact-replay validation can match the full idempotency identity without a
+/// second read (issue #440; R2 P1-2).
 const OPEN_ROWS_SQL: &str = "select id, session_id, key, due_ms, note \
                              from spawn_follow_ups \
                             where status = 'open' \
@@ -265,7 +267,13 @@ impl PostgresStore {
         for row in &rows {
             let id = FollowUpId::new(row.get::<_, i64>("id")).map_err(corrupt)?;
             let session_id = session_id(row, "session_id")?;
-            let key = FollowUpKey::new(row.get::<_, String>("key")).map_err(corrupt)?;
+            // Read face: preserve the key column verbatim as an opaque String
+            // instead of wrapping FollowUpKey. The SQL `[[:cntrl:]]` CHECK is
+            // locale dependent and admits C1 controls such as U+0080 in a
+            // C-locale database; strict Rust validation here would let one
+            // such row abort this whole scan for every session (R2 P1-2).
+            // Write inputs are still validated by Request::validate.
+            let key: String = row.get("key");
             let due_at = Timestamp(row.get::<_, i64>("due_ms"));
             let note_raw: String = row.get("note");
             let note = decode_stored_note(&note_raw).map_err(|error| corrupt(error.0))?;

@@ -617,7 +617,7 @@ impl Request {
         let due_at = self.when.candidate_due(now);
         let exact = open.iter().any(|row| {
             row.session_id() == session
-                && row.key().as_str() == key.as_str()
+                && row.key() == key.as_str()
                 && row.due_at() == due_at
                 && row.note() == &note
         });
@@ -763,26 +763,41 @@ pub const fn state(due_at: Timestamp, resolution: Resolution, now: Timestamp) ->
 
 /// One open follow-up row as the dispatcher reads it from the fold.
 ///
-/// All fields are validated newtypes; the only construction path is
-/// [`OpenFollowUp::new`] (or deserialization, which runs the same
-/// validation via the newtype `TryFrom` impls).
+/// The id, session and note fields are validated newtypes; the `key` field is
+/// deliberately an **opaque verbatim `String`** on this read face. The
+/// table CHECK and the `spawn_follow_up_set` definer reject control
+/// characters with the SQL regex `key ~ '[[:cntrl:]]'`, whose character
+/// class is locale dependent: in a `C`-locale database it is byte-wise and
+/// admits the UTF-8 encoding of non-ASCII C1 controls such as `U+0080`
+/// (`0xC2 0x80`, neither byte a C0/DEL control). A row carrying such a key is
+/// therefore SQL-valid even though [`FollowUpKey::new`] rejects it via
+/// `char::is_control`. Wrapping the decoded key in [`FollowUpKey`] here would
+/// let ONE such row make `open_follow_ups()` fail and abort the open-ledger
+/// scan for every unrelated session (dispatch, the CLI `set` count/replay
+/// read and the resident collector). Write inputs stay strict: every new
+/// request passes [`FollowUpKey::new`] through [`Request::validate`]; the
+/// replay match compares the validated candidate key against this verbatim
+/// stored string (issue #458 R2 P1-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenFollowUp {
     id: FollowUpId,
     session_id: SessionId,
-    key: FollowUpKey,
+    key: String,
     due_at: Timestamp,
     note: FollowUpNote,
 }
 
 impl OpenFollowUp {
-    /// Construct an open follow-up row from validated components.
+    /// Construct an open follow-up row from decoded components.
+    ///
+    /// `key` is the column value verbatim; the read face does not re-run
+    /// [`FollowUpKey`] validation (see the type docs).
     #[must_use]
     pub const fn new(
         id: FollowUpId,
         session_id: SessionId,
-        key: FollowUpKey,
+        key: String,
         due_at: Timestamp,
         note: FollowUpNote,
     ) -> Self {
@@ -807,9 +822,13 @@ impl OpenFollowUp {
         &self.session_id
     }
 
-    /// The caller-chosen idempotency key, unique within the session.
+    /// The caller-chosen idempotency key exactly as stored in the column.
+    ///
+    /// This is the opaque read-face value, not a validated [`FollowUpKey`];
+    /// callers that build a candidate key validate it separately and compare
+    /// the two strings.
     #[must_use]
-    pub fn key(&self) -> &FollowUpKey {
+    pub fn key(&self) -> &str {
         &self.key
     }
 
@@ -879,19 +898,19 @@ mod tests {
         OpenFollowUp::new(
             FollowUpId::new(id).expect("positive follow-up id"),
             session_id(),
-            FollowUpKey::new(format!("key-{id}")).expect("valid fixture key"),
+            format!("key-{id}"),
             Timestamp(due_ms),
             FollowUpNote::new(note).expect("valid plain note"),
         )
     }
 
     /// An open row with an explicit idempotency key, for replay-identity
-    /// tests.
+    /// tests. The key is stored verbatim on the read face.
     fn row_with_key(id: i64, key: &str, due_ms: i64, note: &str) -> OpenFollowUp {
         OpenFollowUp::new(
             FollowUpId::new(id).expect("positive follow-up id"),
             session_id(),
-            FollowUpKey::new(key).expect("valid fixture key"),
+            key.to_owned(),
             Timestamp(due_ms),
             FollowUpNote::new(note).expect("valid plain note"),
         )
@@ -1492,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn open_follow_up_deserialize_validates_every_field() {
+    fn open_follow_up_decodes_validated_fields_and_keeps_key_verbatim() {
         let wire = r#"{
             "id": 7,
             "session_id": "session_abc123",
@@ -1503,7 +1522,7 @@ mod tests {
         let open: OpenFollowUp = serde_json::from_str(wire).expect("valid open follow-up parses");
         assert_eq!(open.id(), FollowUpId::new(7).unwrap());
         assert_eq!(open.session_id().as_str(), "session_abc123");
-        assert_eq!(open.key().as_str(), "abc123-key");
+        assert_eq!(open.key(), "abc123-key");
         assert_eq!(open.due_at(), Timestamp(1_700_000_000_000));
         assert_eq!(open.note().as_str(), "remind the owner");
         let encoded = serde_json::to_string(&open).expect("open follow-up encodes");
@@ -1537,13 +1556,26 @@ mod tests {
             )
             .is_err()
         );
-        // A blank or control-char key is rejected by FollowUpKey.
-        assert!(
-            serde_json::from_str::<OpenFollowUp>(
-                r#"{"id":1,"session_id":"session_1","key":"   ","due_at":1,"note":"x"}"#
-            )
-            .is_err()
+        // The read-face `key` is opaque and verbatim: a blank key and a
+        // non-ASCII C1 control (U+0080, which the C-locale SQL
+        // `[[:cntrl:]]` CHECK admits) decode and round-trip instead of
+        // poisoning the whole open scan (issue #458 R2 P1-2).
+        let c1_key = "k\u{0080}c1";
+        let poisoned_wire = format!(
+            r#"{{"id":1,"session_id":"session_1","key":"{c1_key}","due_at":1,"note":"x"}}"#
         );
+        let poisoned: OpenFollowUp =
+            serde_json::from_str(&poisoned_wire).expect("opaque C1-control key decodes");
+        assert_eq!(poisoned.key(), c1_key);
+        let poisoned_encoded = serde_json::to_string(&poisoned).expect("poisoned row encodes");
+        let poisoned_back: OpenFollowUp =
+            serde_json::from_str(&poisoned_encoded).expect("poisoned row round-trips");
+        assert_eq!(poisoned_back.key(), c1_key);
+        let blank_key: OpenFollowUp = serde_json::from_str(
+            r#"{"id":1,"session_id":"session_1","key":"   ","due_at":1,"note":"x"}"#,
+        )
+        .expect("blank key is preserved verbatim on the read face");
+        assert_eq!(blank_key.key(), "   ");
         // A multiline note is rejected by FollowUpNote after JSON unescaping.
         assert!(
             serde_json::from_str::<OpenFollowUp>(
@@ -1565,19 +1597,65 @@ mod tests {
             .is_err()
         );
 
-        // The constructor accepts the same validated component types.
+        // The constructor takes the verbatim key string.
         let constructed = OpenFollowUp::new(
             FollowUpId::new(9).unwrap(),
             SessionId::new("session_z").unwrap(),
-            FollowUpKey::new("z-key").unwrap(),
+            "z-key".to_owned(),
             Timestamp(5),
             FollowUpNote::new("n").unwrap(),
         );
         assert_eq!(constructed.id().as_i64(), 9);
         assert_eq!(constructed.session_id().as_str(), "session_z");
-        assert_eq!(constructed.key().as_str(), "z-key");
+        assert_eq!(constructed.key(), "z-key");
         assert_eq!(constructed.due_at(), Timestamp(5));
         assert_eq!(constructed.note().as_str(), "n");
+    }
+
+    #[test]
+    fn replay_does_not_match_a_locale_poisoned_verbatim_key() {
+        // R2 P1-2: the snapshot may carry a SQL-valid C1-control key that no
+        // Rust write input can produce. The scan must still build the
+        // snapshot (the row is just data), while a candidate carrying the
+        // same raw key fails the strict FollowUpKey construction and can
+        // never ride the replay rescue; the original cap refusal stands.
+        let now = Timestamp(1_700_000_000_000);
+        let at = Timestamp(now.0 + 120_000);
+        let open = vec![OpenFollowUp::new(
+            FollowUpId::new(7).unwrap(),
+            session_id(),
+            "k\u{0080}c1".to_owned(),
+            at,
+            FollowUpNote::new("poison note").unwrap(),
+        )];
+        let poisoned_request = Request {
+            when: When::At(at),
+            note: "poison note".to_owned(),
+            key: "k\u{0080}c1".to_owned(),
+        };
+        assert_eq!(
+            poisoned_request.validate_with_open_replay(
+                now,
+                MAX_OPEN_PER_SESSION,
+                &session_id(),
+                &open
+            ),
+            Err(Refusal::TooManyOpen),
+            "a control-char candidate cannot match the verbatim row via replay"
+        );
+
+        // An unrelated session's ordinary request is unaffected by the
+        // poisoned row in the same snapshot.
+        let other_session = SessionId::new("session_other").unwrap();
+        let fresh = Request {
+            when: When::In(MIN_DELAY_MS),
+            note: "unrelated".to_owned(),
+            key: "normal-key".to_owned(),
+        };
+        let validated = fresh
+            .validate_with_open_replay(Timestamp(0), 0, &other_session, &open)
+            .expect("an unrelated session validates directly despite the poisoned row");
+        assert_eq!(validated.key().as_str(), "normal-key");
     }
 
     #[test]
