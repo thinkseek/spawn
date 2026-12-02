@@ -141,6 +141,54 @@ fn an_unpaused_missions_resident_is_resumed_once() {
     assert_eq!(resumes(&work, &worker(true, true)), 0);
 }
 
+/// AR-5C: a paused mission's resident whose task went to a node runs none
+/// of it here, so the pause sends it no Stop and the unpause no resume;
+/// one doing it here is still stopped and resumed.
+#[test]
+fn a_pause_neither_stops_nor_resumes_a_session_whose_task_went_to_a_node() {
+    let remote = |mut work: Work| {
+        work.tasks[0].remote_job = Some("agent-0123456789ab-k3x9q2ma".to_string());
+        work
+    };
+    let paused = paused_work(Some(50), None, core_held(1_000, false, false));
+    assert_eq!(
+        crate::deliver::orders(&paused, &[worker(true, true)], 5_000).len(),
+        1,
+        "here"
+    );
+    let paused = remote(paused);
+    assert!(paused.serves_a_node("session_resident_core"));
+    assert!(
+        crate::deliver::orders(&paused, &[worker(true, true)], 5_000).is_empty(),
+        "no Stop"
+    );
+    let unpaused = paused_work(None, Some((60, 2_000)), core_held(1_000, true, false));
+    let resumed = |work: &Work| {
+        crate::deliver::orders(work, &[worker(false, false)], 8_000)
+            .into_iter()
+            .filter(|order| order.session_id == "session_resident_core")
+            .count()
+    };
+    assert_eq!(resumed(&unpaused), 1, "here");
+    assert_eq!(resumed(&remote(unpaused)), 0, "no resume");
+}
+
+/// AR-5C: a finished ephemeral task that went to a node had no worker
+/// here doing it, so no worker here is retired for it.
+#[test]
+fn a_finished_task_that_went_to_a_node_retires_no_worker_here() {
+    let mut done = task(4, TaskState::Cancelled, "ephemeral");
+    done.resident = None;
+    assert_eq!(
+        orders(&work(vec![done.clone()]), &[worker(true, true)])[0].key,
+        "retire-task-4"
+    );
+    done.remote_job = Some("agent-0123456789ab-k3x9q2ma".to_string());
+    assert!(orders(&work(vec![done.clone()]), &[worker(true, true)]).is_empty());
+    done.reassigned_as = Some(9);
+    assert!(orders(&work(vec![done]), &[worker(true, true)]).is_empty());
+}
+
 /// Audit #3: a closed task's worker, or a retired resident, whose Stop
 /// failed is not planned the same Stop again: the pursuit owns it.
 #[test]

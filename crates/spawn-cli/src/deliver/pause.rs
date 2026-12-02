@@ -63,7 +63,8 @@ pub(crate) fn unpause_key(mission: i64, unpause: i64, session: &str) -> String {
 /// worker the pause stopped: its latest execution started before the
 /// unpause and its end was recorded final (a Stop's), and the unpause's
 /// resume was never sent. A worker already given an order this pass (a
-/// cancel's Stop or notice) gets none of these.
+/// cancel's Stop or notice), or holding a task delivered to a node (AR-5C:
+/// its session here runs none of it), gets none of these.
 pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<Order> {
     let mut orders = Vec::new();
     let retired: BTreeSet<&str> = work
@@ -76,6 +77,9 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
             let Some(facts) = facts.get(worker.session_id.as_str()) else {
                 continue;
             };
+            if work.serves_a_node(&worker.session_id) {
+                continue;
+            }
             if let Some(event) = pause.pause_event {
                 if facts.live_and_free() && !facts.stopping() {
                     let execution = facts.execution_id.as_deref().unwrap_or("none");
@@ -109,7 +113,9 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
                 continue;
             }
             let task = work.tasks.iter().find(|task| {
-                task.session_id == worker.session_id && task.state == TaskState::Delivered
+                task.session_id == worker.session_id
+                    && task.state == TaskState::Delivered
+                    && task.remote_job.is_none()
             });
             orders.push(Order {
                 agent_id: worker.agent_id.clone(),

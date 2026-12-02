@@ -1592,6 +1592,7 @@ fn a_remote_delivery_read_before_the_task_moved_on_is_never_queued() {
 #[test]
 fn a_revisions_prompt_carries_its_review_within_the_bound() {
     let facts = |brief: &str, note: Option<&str>| TaskFacts {
+        id: 7,
         mission_id: 3,
         state: "revise".to_string(),
         revisions: 1,
@@ -1885,6 +1886,151 @@ fn a_bundle_whose_pack_is_truncated_or_lacks_its_head_is_the_nodes() {
         let probes = world.root().join(".remote-agent").join("probe");
         let left = std::fs::read_dir(&probes).map_or(0, Iterator::count);
         assert_eq!(left, 0, "{case}: no probe left behind");
+    }
+}
+
+/// Only git's words about the bundle's own data make a refusal the node's
+/// ([`is_bundle_defect`]): its header, a prerequisite, its pack. A bundle
+/// that cannot be opened, a hook, a lock, a full, read-only or refused
+/// disk are this host's.
+#[test]
+fn only_words_about_the_bundles_data_are_a_bundle_defect() {
+    for defect in [
+        "git --git-dir: error: '/r/b.bundle' does not look like a v2 or v3 bundle file",
+        "git --git-dir: error: Repository lacks these prerequisite commits:\nerror: 1b75",
+        "git --git-dir: fatal: early EOF\nerror: index-pack died",
+        "git --git-dir: fatal: bad object 0c18\nerror: /r/b.bundle did not send all necessary objects",
+        "git --git-dir: fatal: Index-Pack Failed",
+    ] {
+        assert!(is_bundle_defect(defect), "{defect}");
+    }
+    for host in [
+        "git --git-dir: error: could not open '/r/b.bundle'",
+        "git --git-dir: fatal: ref updates aborted by hook",
+        "git --git-dir: error: cannot lock ref 'refs/x': Unable to create '/m/refs/x.lock': File exists.",
+        "git --git-dir: fatal: write error: No space left on device",
+        "git --git-dir: fatal: unable to create temporary file: Permission denied",
+        "git --git-dir: fatal: unable to write file: Read-only file system",
+        "",
+    ] {
+        assert!(!is_bundle_defect(host), "{host}");
+    }
+}
+
+/// A bundle this host cannot open (its staged copy unreadable), or a fetch
+/// a hook of the mirror refuses (the probe runs no hook and takes it), is
+/// this host's trouble, a later pass that moves nothing; a bundle whose
+/// header is no bundle's is the node's (`bundle_unreadable`).
+#[test]
+fn an_unopenable_bundle_or_a_hook_is_a_later_pass_and_a_bad_header_the_nodes() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = World::new("bundle_host", "Fix the parser.");
+    let (job, _, (base, head, bundle)) = world.delivered_and_worked();
+    let mirror = world.mirror().to_string_lossy().to_string();
+    let probes = world.dir.0.join("probe");
+    let fetched = |file: &Path| {
+        let fetch = Fetch {
+            mirror: &mirror,
+            bundle: file,
+            job: &job,
+            head: &head,
+            base: &base,
+        };
+        fetch_bundle(&fetch, &probes)
+    };
+    let scratch = format!("{RETURNS_REF}/{job}");
+
+    let locked = world.dir.0.join("locked.bundle");
+    std::fs::write(&locked, &bundle).expect("a copy");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    // A root run reads it anyway: nothing to judge then.
+    if std::fs::read(&locked).is_err() {
+        let unopened = fetched(&locked);
+        assert!(matches!(&unopened, Err(Stop::Later(_))), "{unopened:?}");
+    }
+
+    let hook = world.mirror().join("hooks").join("reference-transaction");
+    std::fs::create_dir_all(hook.parent().expect("hooks")).expect("the hooks");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("a hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let good = world.dir.0.join("good.bundle");
+    std::fs::write(&good, &bundle).expect("a copy");
+    let hooked = fetched(&good);
+    assert!(
+        matches!(&hooked, Err(Stop::Later(why)) if why.contains("a probe repository took the bundle")),
+        "{hooked:?}"
+    );
+    assert_eq!(world.mirror_ref(&scratch), None, "nothing fetched");
+    std::fs::remove_file(&hook).expect("the hook goes");
+    assert_eq!(fetched(&good).as_deref(), Ok(scratch.as_str()));
+
+    let garbage = world.dir.0.join("garbage.bundle");
+    std::fs::write(&garbage, b"hello world\n").expect("no bundle");
+    let unreadable = fetched(&garbage);
+    assert!(
+        matches!(&unreadable, Err(Stop::Fault(failure)) if failure.evidence == "bundle_unreadable"),
+        "{unreadable:?}"
+    );
+}
+
+/// A task cancelled or reassigned after its return was read and before it
+/// is published takes nothing: under the lock its report takes the
+/// publication finds it moved on, so `spawn/<agent>` is not pushed, no
+/// return is recorded, and the work stays at the job's scratch ref; the
+/// collection then judges the run valid with nothing reported.
+#[test]
+fn a_task_cancelled_or_reassigned_before_its_publication_publishes_nothing() {
+    for case in ["cancelled", "reassigned"] {
+        let world = World::new(&format!("publish_{case}"), "Fix the parser.");
+        let (job, epoch, (base, head, bundle)) = world.delivered_and_worked();
+        let returned = agent_return(&base, &head, &bundle, "done");
+        let (meta, log) = meta(&job, epoch, Some(returned.clone()));
+        world.finish(&meta, &log, &bundle);
+        let completed = world.completed().into_iter().next().expect("the job");
+        let facts = world.facts();
+        let source = facts.source.clone().expect("a source");
+        if case == "cancelled" {
+            world.store.task_cancel(world.task).expect("cancelled");
+        } else {
+            world
+                .store
+                .task_reassign(world.task, Some("to a fresh worker"))
+                .expect("reassigned");
+        }
+        let staged = StagedBundle::write(&world.root(), &completed, &bundle).expect("staged");
+        let published = deliver_work(
+            &world.store,
+            &world.root(),
+            &completed,
+            &facts,
+            &source,
+            &returned,
+            Some(staged.path()),
+        );
+        assert!(matches!(published, Ok(None)), "{case}: {published:?}");
+        assert_eq!(
+            world.agent_branch(),
+            None,
+            "{case}: spawn/<agent> untouched"
+        );
+        assert!(world.checkpoints().is_empty(), "{case}: no return recorded");
+        let scratch = format!("{RETURNS_REF}/{job}");
+        assert_eq!(
+            world.mirror_ref(&scratch).as_deref(),
+            Some(head.as_str()),
+            "{case}: the work kept"
+        );
+        let collected = world.collect();
+        let [(_, Collected::Unclaimed(_))] = collected.as_slice() else {
+            panic!("{case}: {collected:?}");
+        };
+        assert!(world.records("task.reported").is_empty(), "{case}");
+        assert_eq!(world.agent_branch(), None, "{case}");
+        assert_eq!(
+            world.mirror_ref(&scratch).as_deref(),
+            Some(head.as_str()),
+            "{case}"
+        );
     }
 }
 

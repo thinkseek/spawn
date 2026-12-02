@@ -392,9 +392,19 @@ impl One<'_> {
             action,
         };
         let principal = Principal::new(RECOVERER).map_err(|error| error.to_string())?;
-        self.store
-            .submit(&principal, &submission)
+        // Under the locks of its sessions' missions: a session whose task
+        // went to a node meanwhile (AR-5C) is not revived here.
+        let submitted = self
+            .store
+            .session_local_submit(&principal, &submission)
             .map_err(|error| format!("{key}: {error}"))?;
+        if submitted.is_none() {
+            self.lines.push(format!(
+                "recover: {} {key}: not sent, the session holds a task delivered to a node",
+                self.row.session_id
+            ));
+            return Ok(());
+        }
         self.lines
             .push(format!("recover: {} {key}: {note}", self.row.session_id));
         Ok(())

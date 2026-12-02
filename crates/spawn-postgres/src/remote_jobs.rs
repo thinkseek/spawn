@@ -168,6 +168,66 @@ pub struct DeliveryFence<'a> {
     pub session_id: &'a str,
 }
 
+/// A node's return of an agent job, as
+/// [`PostgresStore::remote_return_publish`] records it.
+#[derive(Debug)]
+pub struct NodeReturn<'a> {
+    /// The task the job is delivered as.
+    pub task: i64,
+    /// The task's worker's agent.
+    pub agent: &'a str,
+    /// The task's worker's session.
+    pub session: &'a str,
+    /// The job.
+    pub job_id: &'a str,
+    /// The epoch the job's result was stored at.
+    pub lease_epoch: i64,
+    /// The returned head on the agent's branch.
+    pub artifact: spawn_core::event::ArtifactRef,
+    /// The agent's report.
+    pub report: &'a str,
+}
+
+/// What [`PostgresStore::remote_return_publish`] came to.
+#[derive(Debug)]
+pub enum Publication<E> {
+    /// The task is no longer delivered as the job, or may not be reported:
+    /// nothing published, nothing recorded.
+    Stale,
+    /// The publication failed (its error): nothing recorded.
+    Unpublished(E),
+    /// Published and the return recorded as the agent's checkpoint; the
+    /// report's own outcome (`spawn_task_reported_remote`'s: taken, not
+    /// taken, or refused and rolled back alone).
+    Published(Result<bool, StoreError>),
+}
+
+/// The `artifact.committed` (reason `node_returned`) of agent job `job_id`
+/// at `lease_epoch`, under `agent`'s `session` and the job's execution
+/// (`exec_<job_id>`), keyed `node-return:<job_id>:<lease_epoch>`.
+fn node_return_event(
+    agent: &str,
+    session: &str,
+    job_id: &str,
+    lease_epoch: i64,
+    artifact: spawn_core::event::ArtifactRef,
+) -> Result<spawn_core::event::NewEvent, StoreError> {
+    use spawn_core::id::{AgentId, ExecutionId, SessionId};
+    let invalid = |error: spawn_core::id::InvalidLabel| StoreError::Backend(error.to_string());
+    Ok(spawn_core::event::NewEvent {
+        agent_id: AgentId::new(agent).map_err(invalid)?,
+        session_id: SessionId::new(session).map_err(invalid)?,
+        execution_id: Some(ExecutionId::new(format!("exec_{job_id}")).map_err(invalid)?),
+        source: spawn_core::event::Source::Bridge,
+        source_event_id: Some(format!("node-return:{job_id}:{lease_epoch}")),
+        kind: spawn_core::event::EventKind::ArtifactCommitted {
+            reason: spawn_core::event::CheckpointReason::NodeReturned,
+            artifact,
+            files: Vec::new(),
+        },
+    })
+}
+
 /// An `agent` job a node completed and nobody has consumed yet
 /// ([`PostgresStore::remote_agent_jobs_completed`]): its result waits in
 /// `<results>/<job_id>.<lease_epoch>/`, since judging it valid or a fault
@@ -1612,22 +1672,91 @@ impl PostgresStore {
         lease_epoch: i64,
         artifact: spawn_core::event::ArtifactRef,
     ) -> Result<bool, StoreError> {
-        use spawn_core::id::{AgentId, ExecutionId, SessionId};
         use spawn_core::port::EventLog as _;
-        let invalid = |error: spawn_core::id::InvalidLabel| StoreError::Backend(error.to_string());
-        let event = spawn_core::event::NewEvent {
-            agent_id: AgentId::new(agent).map_err(invalid)?,
-            session_id: SessionId::new(session).map_err(invalid)?,
-            execution_id: Some(ExecutionId::new(format!("exec_{job_id}")).map_err(invalid)?),
-            source: spawn_core::event::Source::Bridge,
-            source_event_id: Some(format!("node-return:{job_id}:{lease_epoch}")),
-            kind: spawn_core::event::EventKind::ArtifactCommitted {
-                reason: spawn_core::event::CheckpointReason::NodeReturned,
-                artifact,
-                files: Vec::new(),
-            },
-        };
+        let event = node_return_event(agent, session, job_id, lease_epoch, artifact)?;
         Ok(self.append(event)?.inserted)
+    }
+
+    /// Publish a node's return (`returned`) under the lock every delivery
+    /// and report of its task takes (`spawn_task_remote_return_lock`), in
+    /// one transaction (owner only, AR-5C): only while the task is still
+    /// delivered as the job and may be reported, `publish` runs (the push of
+    /// the returned head to the agent's branch), then the return is
+    /// recorded as the agent's checkpoint ([`Self::node_return_record`]'s
+    /// event) and the report (`spawn_task_reported_remote`) in a savepoint
+    /// of its own, all committed together. A cancel, a reassign or another
+    /// delivery waits for it, or comes first and nothing is published. The
+    /// store is held meanwhile: `publish` must not use it. A session the
+    /// server ends meanwhile (its idle-in-transaction timeout) records
+    /// nothing, and the next collection finds the head pushed already.
+    pub fn remote_return_publish<E>(
+        &self,
+        returned: NodeReturn<'_>,
+        publish: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Publication<E>, StoreError> {
+        let head = returned.artifact.commit.as_str().to_string();
+        let mut event = node_return_event(
+            returned.agent,
+            returned.session,
+            returned.job_id,
+            returned.lease_epoch,
+            returned.artifact,
+        )?;
+        spawn_core::redact::redact_event(&mut event.kind);
+        let kind = serde_json::to_value(&event.kind)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(|error| backend(&error))?;
+        let fresh: bool = tx
+            .query_one(
+                "select spawn_task_remote_return_lock($1, $2)",
+                &[&returned.task, &returned.job_id],
+            )
+            .map_err(|error| backend(&error))?
+            .get(0);
+        if !fresh {
+            return Ok(Publication::Stale);
+        }
+        if let Err(error) = publish() {
+            return Ok(Publication::Unpublished(error));
+        }
+        tx.query_one(
+            crate::event_log::APPEND,
+            &[
+                &event.agent_id.as_str(),
+                &event.session_id.as_str(),
+                &event
+                    .execution_id
+                    .as_ref()
+                    .map(spawn_core::id::ExecutionId::as_str),
+                &event.source.as_str(),
+                &event.source_event_id,
+                &kind,
+            ],
+        )
+        .map_err(|error| backend(&error))?;
+        let mut savepoint = tx.transaction().map_err(|error| backend(&error))?;
+        let reported = savepoint.query_one(
+            "select spawn_task_reported_remote($1, $2, $3, $4)",
+            &[
+                &returned.task,
+                &returned.job_id,
+                &crate::missions::masked(returned.report),
+                &head,
+            ],
+        );
+        let reported = match reported {
+            Ok(row) => {
+                savepoint.commit().map_err(|error| backend(&error))?;
+                Ok(row.get(0))
+            }
+            Err(error) => {
+                savepoint.rollback().map_err(|error| backend(&error))?;
+                Err(backend(&error))
+            }
+        };
+        tx.commit().map_err(|error| backend(&error))?;
+        Ok(Publication::Published(reported))
     }
 
     /// One remote job, or `None`.

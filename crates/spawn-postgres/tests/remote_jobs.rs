@@ -2551,7 +2551,7 @@ fn a_remotely_delivered_task_is_never_restarted_locally() {
         )
         .expect_err("refused");
     assert_eq!(
-        direct.code().map(|code| code.code()),
+        direct.code().map(postgres::error::SqlState::code),
         Some("55000"),
         "{direct}"
     );
@@ -2564,6 +2564,71 @@ fn a_remotely_delivered_task_is_never_restarted_locally() {
         .expect("the records")
         .get(0);
     assert_eq!(restarted, 0);
+}
+
+/// A session whose task went to a node runs none of it here:
+/// `spawn_session_local_submit` (the dispatcher's and the recovery's
+/// commands that deliver no task) sends it no stale Resume, Input or Start
+/// planned before the delivery, and submits nothing for it; a Stop still
+/// goes. Before the delivery the same session takes commands.
+#[test]
+fn a_session_whose_task_went_to_a_node_gets_no_stale_command() {
+    use spawn_core::command::{CommandAction, Submission};
+    use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
+    let (store, schema) = store("rj_session_local");
+    let mut client = admin(&schema);
+    let mission = store
+        .mission_add("Remote agents", &json!([]), "human")
+        .expect("a mission");
+    let task = store
+        .task_assign(mission, "ephemeral", "worker", "fix it remotely", "default")
+        .expect("a task");
+    let worker = worker_of(&store, task);
+    let principal = Principal::new("spawn-dispatch").expect("a principal");
+    let submit = |key: &str, action: Value| {
+        store
+            .session_local_submit(
+                &principal,
+                &Submission {
+                    agent_id: AgentId::new(worker.1.as_str()).expect("an agent"),
+                    session_id: SessionId::new(worker.2.as_str()).expect("a session"),
+                    idempotency_key: IdempotencyKey::new(key).expect("a key"),
+                    action: serde_json::from_value::<CommandAction>(action).expect("an action"),
+                },
+            )
+            .expect("submitted or refused")
+    };
+    let nudge = json!({"type": "input", "text": "continue"});
+    assert!(submit("before-1", nudge.clone()).is_some(), "before");
+    let mut agent = agent_job("agent-task-session1", None);
+    agent.task_id = Some(task);
+    agent.mission_id = Some(mission);
+    assert!(
+        store
+            .task_delivered_remote(task, &worker_fence(&worker), &agent)
+            .expect("delivered")
+    );
+    for (key, action) in [
+        ("stale-resume", json!({"type": "resume", "prompt": "go on"})),
+        ("stale-input", nudge),
+        ("stale-start", json!({"type": "start", "prompt": "begin"})),
+    ] {
+        assert_eq!(submit(key, action), None, "{key}");
+    }
+    assert!(
+        submit("stop-1", json!({"type": "stop"})).is_some(),
+        "a Stop"
+    );
+    let keys: Vec<String> = client
+        .query(
+            "select idempotency_key from spawn_commands where session_id = $1 order by id",
+            &[&worker.2],
+        )
+        .expect("the commands")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(keys, ["before-1", "stop-1"]);
 }
 
 /// A dead-lettered agent job its delivered task still waits on outlives

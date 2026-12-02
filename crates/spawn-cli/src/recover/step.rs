@@ -213,8 +213,10 @@ where
 }
 
 /// Whether the rule keeps this agent: the supervisor always, a resident
-/// always, an ephemeral worker while it holds a delivered task. An idle
-/// worker with no open task is not revived: nothing waits on it.
+/// always, an ephemeral worker while it holds a task delivered here. An
+/// idle worker with no open task is not revived: nothing waits on it, nor
+/// one whose task went to a node (AR-5C): its session here runs none of
+/// it.
 pub(super) fn kept(
     agent: &str,
     session: &str,
@@ -229,16 +231,22 @@ pub(super) fn kept(
     }
     agent.starts_with("agent_worker_")
         && (work.tasks.iter().any(|task| {
-            task.session_id == session && task.state == spawn_core::mission::TaskState::Delivered
+            task.session_id == session
+                && task.state == spawn_core::mission::TaskState::Delivered
+                && task.remote_job.is_none()
         }) || reassigned_away(session, work))
 }
 
 /// Whether `session` is an ephemeral worker whose task was reassigned
 /// (`spawn task reassign`): the recovery records its end (`reassigned`, by
 /// the reassign's Stop) and never revives it, whatever earlier record it
-/// has: its task went to a fresh worker.
+/// has: its task went to a fresh worker. A task last delivered to a node
+/// (AR-5C) never ran here, so its session here is not ended for it.
 pub(super) fn reassigned_away(session: &str, work: &Work) -> bool {
     work.tasks.iter().any(|task| {
-        task.session_id == session && task.kind == "ephemeral" && task.reassigned_as.is_some()
+        task.session_id == session
+            && task.kind == "ephemeral"
+            && task.reassigned_as.is_some()
+            && task.remote_job.is_none()
     })
 }

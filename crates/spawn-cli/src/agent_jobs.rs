@@ -55,7 +55,8 @@ use spawn_core::node_proto::result::{
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{
-    DeliveryFence, FaultNext, PostgresStore, RemoteAgentCompleted, RemoteJobKind, RemoteJobSpec,
+    DeliveryFence, FaultNext, NodeReturn, PostgresStore, Publication, RemoteAgentCompleted,
+    RemoteJobKind, RemoteJobSpec,
 };
 
 use crate::Flags;
@@ -303,6 +304,7 @@ fn check_inputs(spec: &RemoteJobSpec) -> Result<(), String> {
 /// (`PostgresStore::task_remote_facts`).
 #[derive(Debug, Clone, Deserialize)]
 struct TaskFacts {
+    id: i64,
     mission_id: i64,
     state: String,
     /// How many times it was sent back: its delivery is recorded only
@@ -784,7 +786,7 @@ fn collect_one(
         let why = format!("task {task}'s mission has no source");
         return valid(store, results, job, Collected::Unclaimed(why));
     };
-    match deliver_work(
+    let reported = match deliver_work(
         store,
         root,
         job,
@@ -793,28 +795,33 @@ fn collect_one(
         &returned,
         staged.as_ref().map(StagedBundle::path),
     ) {
-        Ok(()) => {}
+        Ok(Some(reported)) => reported,
+        Ok(None) => {
+            let why = format!(
+                "task {task} is no longer delivered as {} or may not be reported: nothing \
+                 published, its work kept at {RETURNS_REF}/{}",
+                job.job_id, job.job_id
+            );
+            return valid(store, results, job, Collected::Unclaimed(why));
+        }
         Err(Stop::Fault(failure)) => return fault(store, results, job, failure),
         Err(Stop::Later(why)) => return Collected::Later(why),
-    }
-    report(store, results, job, task, returned)
+    };
+    report(store, results, job, task, returned, reported)
 }
 
-/// The task's report of `returned`, only while the task is still delivered
-/// as `job` (`spawn_task_reported_remote`), then the run judged valid.
+/// What the report of `returned` came to (`reported`, recorded with its
+/// publication by [`deliver_work`]: only while the task is still delivered
+/// as `job`), then the run judged valid.
 fn report(
     store: &PostgresStore,
     results: &AgentResults,
     job: &RemoteAgentCompleted,
     task: i64,
     returned: AgentReturn,
+    reported: Result<bool, StoreError>,
 ) -> Collected {
-    let text = if returned.report.trim().is_empty() {
-        "(the remote agent wrote no report)"
-    } else {
-        returned.report.as_str()
-    };
-    match store.task_reported_remote(task, &job.job_id, text, &returned.head) {
+    match reported {
         Ok(true) => {
             let head = returned.head;
             valid(store, results, job, Collected::Reported { task, head })
@@ -889,9 +896,15 @@ fn alert_unreported(
 }
 
 /// The returned head on the agent's branch and on its record: fetched from
-/// `bundle` into the source's mirror (when there are commits), checked (a
-/// commit, on the job's base), pushed without force to `spawn/<agent>` (or
-/// found there already), and recorded as the agent's checkpoint.
+/// `bundle` into the source's mirror (when there are commits) and checked
+/// (a commit, on the job's base) before any lock; then, under the lock
+/// every delivery and report of the task takes and only while the task is
+/// still delivered as `job` ([`PostgresStore::remote_return_publish`]),
+/// pushed without force to `spawn/<agent>` (or found there already),
+/// recorded as the agent's checkpoint, and the report recorded: what the
+/// report came to. `None` when the task moved on first (cancelled,
+/// reassigned, delivered again): nothing pushed or recorded, the work kept
+/// at the job's scratch ref ([`RETURNS_REF`]).
 fn deliver_work(
     store: &PostgresStore,
     root: &Path,
@@ -900,7 +913,7 @@ fn deliver_work(
     source: &str,
     returned: &AgentReturn,
     bundle: Option<&Path>,
-) -> Result<(), Stop> {
+) -> Result<Option<Result<bool, StoreError>>, Stop> {
     let mirror = crate::sources::ensure_mirror(root, Some(source))
         .map_err(|error| Stop::Later(error.to_string()))?;
     let path = mirror.to_string_lossy().to_string();
@@ -929,10 +942,6 @@ fn deliver_work(
         }
         return Err(stop);
     }
-    push_head(&mirror, source, job, facts, returned, scratch.as_deref())?;
-    if let Some(scratch) = &scratch {
-        let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
-    }
     let agent = facts.agent_id.as_str();
     let artifact = ArtifactRef {
         project: crate::integrate::mirror_repo(&mirror),
@@ -940,16 +949,35 @@ fn deliver_work(
         commit: CommitId::new(returned.head.as_str())
             .map_err(|error| Stop::Later(error.to_string()))?,
     };
-    store
-        .node_return_record(
-            agent,
-            &facts.session_id,
-            &job.job_id,
-            job.lease_epoch,
-            artifact,
+    let text = if returned.report.trim().is_empty() {
+        "(the remote agent wrote no report)"
+    } else {
+        returned.report.as_str()
+    };
+    let published = store
+        .remote_return_publish(
+            NodeReturn {
+                task: facts.id,
+                agent,
+                session: &facts.session_id,
+                job_id: &job.job_id,
+                lease_epoch: job.lease_epoch,
+                artifact,
+                report: text,
+            },
+            || push_head(&mirror, source, job, facts, returned, scratch.as_deref()),
         )
-        .map(|_| ())
-        .map_err(|error| Stop::Later(format!("record {}'s return: {error}", job.job_id)))
+        .map_err(|error| Stop::Later(format!("publish {}'s return: {error}", job.job_id)))?;
+    match published {
+        Publication::Stale => Ok(None),
+        Publication::Unpublished(stop) => Err(stop),
+        Publication::Published(reported) => {
+            if let Some(scratch) = &scratch {
+                let _ = git(&["--git-dir", &path, "update-ref", "-d", scratch]);
+            }
+            Ok(Some(reported))
+        }
+    }
 }
 
 /// Whether `head` is work on `base` in `mirror`: a commit (never a tag,
@@ -1161,15 +1189,32 @@ struct Fetch<'a> {
 /// bundle's own defects are the node's: heads git cannot list, no ref at
 /// the head, a bundle `git bundle verify` refuses against a mirror that
 /// holds its base ([`ensure_base`] saw to that), or objects a probe
-/// repository cannot take either ([`fetch_refused`], in `probes`). A fetch
-/// the bundle is not to blame for, or a scratch ref that cannot be read
-/// back, is the mirror's trouble (its disk, a lock): a later pass.
+/// repository cannot take either ([`fetch_refused`], in `probes`), each
+/// only when git's words name the bundle's data ([`is_bundle_defect`]).
+/// Anything else (a bundle that cannot be opened, a hook, the mirror's
+/// disk or a lock), or a scratch ref that cannot be read back, is this
+/// host's trouble: a later pass.
 fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
     let (mirror, head) = (fetch.mirror, fetch.head);
     let file = fetch.bundle.to_string_lossy().to_string();
     let node = |evidence: &str, why: String| Stop::Fault(Failure::node(evidence, why));
-    let heads = git(&["--git-dir", mirror, "bundle", "list-heads", &file])
-        .map_err(|error| node("bundle_unreadable", error))?;
+    let unreadable = |what: &str, error: String| {
+        if is_bundle_defect(&error.replace(file.as_str(), "").replace(mirror, "")) {
+            node("bundle_unreadable", error)
+        } else {
+            Stop::Later(format!("{what} {file} in {mirror}: {error}"))
+        }
+    };
+    let heads = git(&[
+        "--git-dir",
+        mirror,
+        "-c",
+        NO_HOOKS,
+        "bundle",
+        "list-heads",
+        &file,
+    ])
+    .map_err(|error| unreadable("list the heads of", error))?;
     let name = heads
         .lines()
         .filter_map(|line| line.split_once(' '))
@@ -1181,8 +1226,17 @@ fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
                 format!("the bundle holds no ref at the returned head {head}"),
             )
         })?;
-    git(&["--git-dir", mirror, "bundle", "verify", "--quiet", &file])
-        .map_err(|error| node("bundle_unreadable", error))?;
+    // Not `--quiet`: git then names no missing prerequisite at all.
+    git(&[
+        "--git-dir",
+        mirror,
+        "-c",
+        NO_HOOKS,
+        "bundle",
+        "verify",
+        &file,
+    ])
+    .map_err(|error| unreadable("verify", error))?;
     let scratch = format!("{RETURNS_REF}/{}", fetch.job);
     git(&[
         "--git-dir",
@@ -1211,10 +1265,11 @@ fn fetch_bundle(fetch: &Fetch<'_>, probes: &Path) -> Result<String, Stop> {
 /// `bundle verify` reads only the bundle's header: its pack may still be
 /// truncated, or lack the head it names. So the bundle's ref `name` is
 /// fetched again into a fresh probe repository borrowing the mirror's
-/// objects ([`Probe`]): one it takes is the mirror's trouble (a lock, its
-/// disk), a later pass; one it refuses for its own storage's sake too
-/// ([`storage_failure`]); any other refusal is the bundle's own defect,
-/// the node's. A mirror without the base, or a probe that cannot be made,
+/// objects ([`Probe`], its hooks off): one it takes is the mirror's
+/// trouble (a lock, its disk), a later pass; one it refuses in words that
+/// name the bundle's data ([`is_bundle_defect`]) is the bundle's own
+/// defect, the node's; any other refusal (its disk, a permission) is a
+/// later pass. A mirror without the base, or a probe that cannot be made,
 /// is a later pass.
 fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> Stop {
     let later = |why: &str| {
@@ -1234,6 +1289,8 @@ fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> S
     let probed = git(&[
         "--git-dir",
         &probe.git_dir(),
+        "-c",
+        NO_HOOKS,
         "fetch",
         "--quiet",
         "--no-tags",
@@ -1243,26 +1300,68 @@ fn fetch_refused(fetch: &Fetch<'_>, name: &str, probes: &Path, error: &str) -> S
     ]);
     match probed {
         Ok(_) => later("a probe repository took the bundle: the mirror is at fault"),
-        Err(why) if storage_failure(&why) => later(&why),
-        Err(why) => Stop::Fault(Failure::node(
-            "bundle_unreadable",
-            format!("the bundle's objects: {why}"),
-        )),
+        Err(why)
+            if is_bundle_defect(
+                &why.replace(file.as_str(), "")
+                    .replace(probe.git_dir().as_str(), "")
+                    .replace(fetch.mirror, ""),
+            ) =>
+        {
+            Stop::Fault(Failure::node(
+                "bundle_unreadable",
+                format!("the bundle's objects: {why}"),
+            ))
+        }
+        Err(why) => later(&why),
     }
 }
 
-/// Whether git's `error` is its host's storage failing (a full or
-/// read-only disk, a quota, a permission, an I/O error), never the data's.
-fn storage_failure(error: &str) -> bool {
-    [
-        "No space left on device",
-        "Disk quota exceeded",
-        "Read-only file system",
-        "Permission denied",
-        "Input/output error",
-    ]
-    .iter()
-    .any(|failure| error.contains(failure))
+/// The hooks a bundle's check runs: none (`core.hooksPath`), so a hook of
+/// this host never decides whether a node's bundle is sound.
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
+
+/// What git says when a bundle's own data is unsound: a header it cannot
+/// read, a prerequisite the bundle lacks, a pack cut short or corrupt.
+/// Matched without case, against git's words alone (the caller removes the
+/// paths it named, which a job id could make look like one).
+const BUNDLE_DEFECTS: [&str; 27] = [
+    "does not look like a v2 or v3 bundle file",
+    "does not look like a git bundle",
+    "is not a git bundle",
+    "Repository lacks these prerequisite commits",
+    "The bundle requires this ref",
+    "Prerequisite ",
+    "unknown version",
+    "bad line",
+    "unrecognized header",
+    "early EOF",
+    "unexpected EOF",
+    "index-pack died",
+    "index-pack failed",
+    "pack has bad object",
+    "bad object",
+    "did not send all necessary objects",
+    "corrupt",
+    "invalid pack",
+    "non-monotonic index",
+    "bad pack",
+    "inflate returned",
+    "sha1 did not match",
+    "checksum mismatch",
+    "unresolved deltas",
+    "failed to read delta base",
+    "not a valid object",
+    "malformed",
+];
+
+/// Whether git's `error` says the bundle's own data is unsound
+/// ([`BUNDLE_DEFECTS`]): only then is a refusal the node's. Anything else
+/// (a full or read-only disk, a permission, a hook, a lock) is this host's.
+fn is_bundle_defect(error: &str) -> bool {
+    let error = error.to_lowercase();
+    BUNDLE_DEFECTS
+        .iter()
+        .any(|defect| error.contains(&defect.to_lowercase()))
 }
 
 /// A throwaway bare repository under `probes` that borrows a mirror's
@@ -1365,10 +1464,18 @@ fn sweep(store: &PostgresStore, root: &Path, results: &AgentResults) {
 
 /// Where a sweep that stopped before the end of the listing resumes: the
 /// last name it reached, kept under the integrator's root across passes
-/// (each pass reads the spool anew).
+/// (each pass reads the spool anew), then on a line of its own the passes
+/// in a row whose listing failed from there before any page was read (none
+/// written while there are none: a cursor of one line has none).
 fn sweep_cursor(root: &Path) -> PathBuf {
     remote_agent_dir(root).join("sweep.cursor")
 }
+
+/// The passes in a row whose listing fails from the sweep's cursor before
+/// any page is read, past which the cursor is dropped: the next pass lists
+/// from the first name, so a name the listing keeps refusing never stops
+/// the sweep forever.
+const SWEEP_CURSOR_MAX_FAILURES: u32 = 3;
 
 /// The judged results the gateway's spool still holds, removed: every
 /// agent result it lists ([`AgentResults::left_page`], either spool) whose
@@ -1379,8 +1486,10 @@ fn sweep_cursor(root: &Path) -> PathBuf {
 /// stopped ([`sweep_cursor`], a name that is no result's ignored), and to
 /// there the next pass resumes when this one stops before the end (the
 /// cursor removed once the end is reached), so results behind many unsettled
-/// ones are reached too. Nothing collects such a result again. A removal
-/// that fails stays listed, and a later pass tries again.
+/// ones are reached too; a cursor the listing failed from in
+/// [`SWEEP_CURSOR_MAX_FAILURES`] passes in a row, no page read, is dropped.
+/// Nothing collects such a result again. A removal that fails stays
+/// listed, and a later pass tries again.
 pub(crate) fn sweep_up_to(
     store: &PostgresStore,
     root: &Path,
@@ -1388,19 +1497,39 @@ pub(crate) fn sweep_up_to(
     max_pages: usize,
 ) {
     let cursor = sweep_cursor(root);
-    let mut after = std::fs::read_to_string(&cursor)
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|name| crate::integrate::is_result_name(name));
+    let kept = std::fs::read_to_string(&cursor).unwrap_or_default();
+    let mut lines = kept.lines().map(str::trim);
+    let mut after = lines
+        .next()
+        .filter(|name| crate::integrate::is_result_name(name))
+        .map(str::to_string);
+    let failures: u32 = lines
+        .next()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    let mut progressed = false;
     for _ in 0..max_pages {
         let page = match results.left_page(after.as_deref()) {
             Ok(page) => page,
             Err(error) => {
                 eprintln!("integrate: the remote agents' results left: {error}");
-                keep_cursor(&cursor, after.as_deref());
+                let failures = if progressed {
+                    0
+                } else {
+                    failures.saturating_add(1)
+                };
+                if failures >= SWEEP_CURSOR_MAX_FAILURES {
+                    eprintln!(
+                        "integrate: the sweep's cursor dropped after {failures} failed passes"
+                    );
+                    keep_cursor(&cursor, None, 0);
+                } else {
+                    keep_cursor(&cursor, after.as_deref(), failures);
+                }
                 return;
             }
         };
+        progressed = true;
         for (job, epoch) in page.agent_results() {
             let settled = match store.remote_job(&job) {
                 Ok(Some(row)) => row.lease_epoch > epoch,
@@ -1419,22 +1548,30 @@ pub(crate) fn sweep_up_to(
         match page.next_after {
             Some(next) => after = Some(next),
             None => {
-                keep_cursor(&cursor, None);
+                keep_cursor(&cursor, None, 0);
                 return;
             }
         }
     }
-    keep_cursor(&cursor, after.as_deref());
+    keep_cursor(&cursor, after.as_deref(), 0);
 }
 
-/// The sweep's `cursor` set to `after`, or removed when `None`; a failure
-/// is said, and the next pass then starts from the first name.
-fn keep_cursor(cursor: &Path, after: Option<&str>) {
+/// The sweep's `cursor` set to `after` with its `failures` ([`sweep_cursor`]),
+/// or removed when `None`; a failure is said, and the next pass then starts
+/// from the first name.
+fn keep_cursor(cursor: &Path, after: Option<&str>, failures: u32) {
     let kept = match after {
         Some(name) => cursor
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(cursor, format!("{name}\n"))),
+            .and_then(|()| {
+                let text = if failures == 0 {
+                    format!("{name}\n")
+                } else {
+                    format!("{name}\n{failures}\n")
+                };
+                std::fs::write(cursor, text)
+            }),
         None => match std::fs::remove_file(cursor) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             removed => removed,

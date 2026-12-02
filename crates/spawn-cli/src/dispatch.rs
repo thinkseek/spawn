@@ -842,7 +842,10 @@ fn now_ms() -> i64 {
 /// command succeeded. Its command is submitted only while the task still
 /// waits for a delivery, under the lock a delivery to a node takes
 /// (`PostgresStore::task_delivery_submit`, AR-5C): a delivery planned
-/// before the task went to a node is not sent.
+/// before the task went to a node is not sent. Any other order is
+/// submitted under the locks of the missions whose open tasks its session
+/// holds (`PostgresStore::session_local_submit`): while the session holds a
+/// task delivered to a node, only a stop or a discard reaches it.
 fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<bool, String> {
     let task = deliver::delivered_task(&order.key);
     let submission = Submission {
@@ -852,10 +855,10 @@ fn submit(store: &PostgresStore, principal: &Principal, order: Order) -> Result<
         action: order.action,
     };
     let Some(task) = task else {
-        store
-            .submit(principal, &submission)
+        let submitted = store
+            .session_local_submit(principal, &submission)
             .map_err(|error| error.to_string())?;
-        return Ok(true);
+        return Ok(submitted.is_some());
     };
     let submitted = store
         .task_delivery_submit(task, principal, &submission)
@@ -1338,6 +1341,7 @@ fn run_orders(
             continue;
         }
         let line = format!("dispatch: {} -> {}", order.key, order.session_id);
+        let delivers = deliver::delivered_task(&order.key).is_some();
         // Before the command exists, so the worker's report for it comes
         // after the mark (the mark decides which report is new).
         if let Some(mounts) = mounts
@@ -1347,9 +1351,13 @@ fn run_orders(
         }
         if submit(store, principal, order)? {
             lines.push(line);
-        } else {
+        } else if delivers {
             lines.push(format!(
                 "{line}: not sent, the task no longer waits for a delivery here"
+            ));
+        } else {
+            lines.push(format!(
+                "{line}: not sent, the session holds a task delivered to a node"
             ));
         }
     }
@@ -1932,6 +1940,58 @@ mod tests {
             }
         );
         assert!(plan.pending.is_empty());
+    }
+
+    /// AR-5C: a worker whose task went to a node does none of it here, so
+    /// its session here is between tasks: not nudged, not escalated. The
+    /// same worker doing the task here is nudged.
+    #[test]
+    fn a_worker_whose_task_went_to_a_node_is_not_nudged_here() {
+        let tasks = |remote_job: Option<&str>| Work {
+            tasks: serde_json::from_value(serde_json::json!([{
+                "id": 31, "mission_id": 1, "kind": "ephemeral",
+                "agent_id": "agent_worker_a", "session_id": "session_worker_a",
+                "brief": "brief 31", "state": "delivered", "revisions": 0,
+                "mission_text": "m", "remote_job": remote_job,
+            }]))
+            .expect("task rows"),
+            ..Work::default()
+        };
+        let idle = worker(judged(SemanticState::Waiting, 0.9));
+        let here = decide_with(
+            std::slice::from_ref(&idle),
+            &tasks(None),
+            &[],
+            false,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            here.orders
+                .iter()
+                .any(|order| order.key == "dispatch-nudge-session_worker_a-7"),
+            "{:?}",
+            here.orders
+        );
+        let remote = tasks(Some("agent-0123456789ab-k3x9q2ma"));
+        assert!(remote.in_flight().is_empty());
+        let there = decide_with(
+            std::slice::from_ref(&idle),
+            &remote,
+            &[],
+            false,
+            NOW,
+            "spawn",
+        );
+        assert!(
+            !there
+                .orders
+                .iter()
+                .any(|order| order.session_id == "session_worker_a"),
+            "{:?}",
+            there.orders
+        );
+        assert!(there.pending.is_empty(), "{:?}", there.pending);
     }
 
     #[test]

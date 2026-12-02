@@ -318,8 +318,9 @@ pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS,
     MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeEnroll, NodeFailoverPolicy,
-    NodeStatus, NodeV1, RemoteAgentCompleted, RemoteJob, RemoteJobKind, RemoteJobProgress,
-    RemoteJobResult, RemoteJobSpec, RemoteJobState, ResultPreflight, SweepOutcome,
+    NodeReturn, NodeStatus, NodeV1, Publication, RemoteAgentCompleted, RemoteJob, RemoteJobKind,
+    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, ResultPreflight,
+    SweepOutcome,
 };
 pub use replay_cache::{NoReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

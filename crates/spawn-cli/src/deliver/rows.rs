@@ -119,9 +119,10 @@ pub(crate) struct TaskRow {
     /// handoff is sealed against it ([`handoffs`](super::handoffs)).
     #[serde(default)]
     pub(crate) contract: Option<spawn_postgres::HeldContract>,
-    /// A delivered task's agent job, when its latest delivery went to a
-    /// node (AR-5C): its session here does not do its work, so nothing of
-    /// its workspace here is its report.
+    /// A task's agent job, when its latest delivery went to a node
+    /// (AR-5C), whatever its state since: its session here does none of
+    /// its work, so nothing of its workspace here is its report, and its
+    /// worker here is neither restarted, stopped nor retired for it.
     #[serde(default)]
     pub(crate) remote_job: Option<String>,
 }
@@ -228,6 +229,12 @@ impl TaskRow {
     pub(super) fn is_finished(&self) -> bool {
         matches!(self.state, TaskState::Cancelled | TaskState::Landed)
             || (self.state == TaskState::Accepted && !self.gated)
+    }
+
+    /// A finished ephemeral task whose worker here is retired (stopped):
+    /// one delivered to a node (AR-5C) had none here doing it.
+    pub(super) fn retires_its_worker_here(&self) -> bool {
+        self.is_finished() && self.kind == "ephemeral" && self.remote_job.is_none()
     }
 
     /// A spent delivery of this task is re-issued, not escalated: its first
