@@ -17,9 +17,9 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, Clocks, Connection, Door, Gate, Halt, Open, PeerTable, Pending, Relay,
-    SCRATCH, Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeOutcome,
-    UpgradeRefused, reset,
+    Ask, BoundServer, Clocks, Connection, Door, Gate, Halt, MAX_UPGRADE_TAIL, Open, PeerTable,
+    Pending, Relay, SCRATCH, Source, Step, StreamDeadline, TransportAbort, UpgradeGrantFilter,
+    UpgradeOutcome, UpgradeRefused, reset,
 };
 
 fn door() -> BoundServer {
@@ -1224,9 +1224,11 @@ fn upgrade_fails_when_bridge_ends_before_101() {
 }
 
 /// The real client hangs up while the handoff is in flight (before any 101
-/// is pumped): the poll wait reports the client source on the exceptional
-/// HUP event even with an empty interest mask, and the turn's liveness probe
-/// sees EOF and refuses the handoff `Severed`.
+/// is pumped): the idle Upgrading client is polled for `PollFlags::IN`, so a
+/// clean peer FIN makes the socket readable and `Relay::wait` reports the
+/// client source; the turn's bounded client drain reads `Ok(0)` and refuses
+/// the handoff `Severed`. (An interest mask of 0 would not surface that FIN
+/// on Linux.)
 #[test]
 fn upgrade_fails_when_client_hangs_up_during_handoff() {
     let (open, page, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -1290,8 +1292,10 @@ fn upgrade_fails_when_client_hangs_up_during_handoff() {
 }
 
 /// A client that sends one byte and then closes during the handoff: the
-/// probe keeps that byte as the frozen tail and the following EOF refuses
-/// `Severed` (the byte is not lost — it would have been the lease tail).
+/// bounded drain reads the byte into the frozen tail and then immediately
+/// sees the FIN (`Ok(0)`) in the SAME turn, so the handoff is refused
+/// `Severed` at once (R3.1 drain semantics replace the old one-byte probe
+/// that needed a second turn to observe EOF).
 #[test]
 fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
     let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -1317,27 +1321,247 @@ fn upgrade_probe_keeps_byte_before_hangup_then_refuses() {
         Ok(())
     );
 
-    // One byte followed by FIN.
+    // One byte followed by FIN. The drain loop keeps the byte and then reads
+    // EOF within the same turn.
     page.write_all(b"Z").expect("browser byte");
     drop(page);
 
-    // First probe reads the buffered byte and keeps it; the HUP remains.
     relay.turn(0, true, false, Instant::now());
-    let Some(Connection::Upgrading(up)) = relay.connections.remove(&0) else {
-        panic!("the first probe must not yet tear the handoff down");
-    };
-    assert_eq!(
-        up.open.up.bytes.as_slice(),
-        &b"Z"[..],
-        "the probed byte joins the frozen tail"
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the buffered byte plus the immediate FIN tear the handoff down in one turn"
     );
-    relay.connections.insert(0, Connection::Upgrading(up));
-
-    // Second probe sees EOF and refuses.
-    relay.turn(0, true, false, Instant::now());
-    assert!(!relay.connections.contains_key(&0));
     match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
         UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
         UpgradeOutcome::Granted(_) => panic!("must refuse after EOF"),
     }
+}
+
+/// A pipelining client sends more than MAX_UPGRADE_TAIL bytes while the
+/// handoff is still `Upgrading` (before any 101 is pumped). The bounded
+/// chunk drain accumulates the frozen tail across turns and trips the hard
+/// cap on the byte past it, refusing `Severed` immediately: the tail never
+/// grows unbounded and the relay never spins one byte per poll. A writer
+/// thread pushes the payload so loopback buffering cannot deadlock the test.
+#[test]
+fn upgrade_pipelined_tail_over_cap_is_refused_severed() {
+    let (open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .unwrap()
+        .insert(0, done_tx);
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    // Well over the 128 KiB cap (plus a margin so the trip is unambiguous).
+    let writer = std::thread::spawn(move || {
+        let payload = vec![b'Q'; MAX_UPGRADE_TAIL + 4096];
+        let _ = page.write_all(&payload);
+        // Hold the browser end open briefly so a FIN cannot race the cap
+        // verdict; the relay trips long before this sleep ends.
+        std::thread::sleep(Duration::from_millis(200));
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while relay.connections.contains_key(&0) && Instant::now() < deadline {
+        relay.turn(0, true, false, Instant::now());
+        if relay.connections.contains_key(&0) {
+            // Yield to the writer and to the kernel; the real loop blocks in
+            // `poll` between turns instead of busy-spinning.
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    writer.join().expect("pipeline writer thread");
+
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the over-cap pipeline must tear the handoff down within the deadline"
+    );
+    match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Refused(reason) => assert_eq!(reason, UpgradeRefused::Severed),
+        UpgradeOutcome::Granted(_) => panic!("an over-cap pipelined tail must be refused"),
+    }
+}
+
+/// Small pipelined client bytes (no FIN) drained during `Upgrading` are
+/// preserved in exact wire order as the grant lease trailing, and the grant
+/// still completes normally: the bounded drain reads chunks and sleeps on
+/// WouldBlock without losing or reordering a byte.
+#[test]
+fn upgrade_pipelined_small_tail_preserved_in_order_on_grant() {
+    // The client bytes go through the real socket pair (not a preloaded
+    // `Pending`) so the turn's bounded drain loop is what reads them.
+    let (open, mut page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let (begin_tx, begin_rx) = mpsc::channel::<Result<(), UpgradeRefused>>();
+    let (done_tx, done_rx) = mpsc::channel::<UpgradeOutcome>();
+    relay.door.begin_replies.lock().unwrap().insert(0, begin_tx);
+    relay
+        .door
+        .upgrade_replies
+        .lock()
+        .unwrap()
+        .insert(0, done_tx);
+    relay.asked(
+        0,
+        Ask::BeginUpgrade {
+            nonce: UPGRADE_GRANT_NONCE.to_owned(),
+        },
+        Instant::now(),
+    );
+    assert_eq!(
+        begin_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
+
+    // Two writes, deliberately separate, to pin order across read chunks.
+    page.write_all(b"first-pipeline-chunk-")
+        .expect("pipeline chunk 1");
+    page.write_all(b"second-pipeline-chunk")
+        .expect("pipeline chunk 2");
+
+    // tiny_http's 101 (grant last, production shape) arrives on the bridge.
+    backend
+        .write_all(&upgrade_wire_block(
+            UPGRADE_GRANT_NONCE,
+            UPGRADE_ACCEPT,
+            true,
+        ))
+        .expect("101 block");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while relay.connections.contains_key(&0) && Instant::now() < deadline {
+        relay.turn(0, true, true, Instant::now());
+        if relay.connections.contains_key(&0) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(
+        !relay.connections.contains_key(&0),
+        "the small-tail handoff must grant within the deadline"
+    );
+
+    let mut lease = match done_rx.recv_timeout(Duration::from_secs(5)).expect("done") {
+        UpgradeOutcome::Granted(lease) => lease,
+        UpgradeOutcome::Refused(reason) => panic!("small pipeline must grant: {reason:?}"),
+    };
+    assert_eq!(
+        lease.trailing, b"first-pipeline-chunk-second-pipeline-chunk",
+        "pipelined bytes keep exact order and content as the lease tail"
+    );
+
+    // The browser side receives the filtered 101 with the grant stripped.
+    let seen = read_until(&mut page, b"\r\n\r\n");
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.starts_with("HTTP/1.1 101"), "{text}");
+    assert!(
+        text.contains(&format!("Sec-WebSocket-Accept: {UPGRADE_ACCEPT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains("Sec-WebSocket-Protocol: spawn-terminal.v1"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("X-Spawn-Upgrade-Grant") && !text.contains(UPGRADE_GRANT_NONCE),
+        "the grant line and nonce must be stripped: {text}"
+    );
+
+    // The leased socket is the same pair the browser holds and remains live.
+    lease
+        .client
+        .set_nonblocking(false)
+        .expect("blocking lease socket");
+    page.write_all(b"after-grant")
+        .expect("browser write after grant");
+    let mut got = Vec::new();
+    let mut byte = [0_u8; 1];
+    while got.len() < b"after-grant".len() {
+        let n = lease.client.read(&mut byte).expect("lease read");
+        assert_eq!(n, 1);
+        got.push(byte[0]);
+    }
+    assert_eq!(got, b"after-grant");
+}
+
+/// A header line AFTER `X-Spawn-Upgrade-Grant` must not complete the filter
+/// on the grant line's own following CRLF: completion waits for the exact
+/// empty-line `\r\n` at a line start, and the trailing header is forwarded
+/// verbatim in order (R3.1 exact line termination).
+#[test]
+fn upgrade_grant_filter_waits_for_empty_line_after_trailing_header() {
+    let mut block = Vec::new();
+    block.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\n");
+    block.extend_from_slice(b"Sec-WebSocket-Accept: ");
+    block.extend_from_slice(UPGRADE_ACCEPT.as_bytes());
+    block.extend_from_slice(b"\r\n");
+    let grant = grant_line(UPGRADE_GRANT_NONCE, b"X-Spawn-Upgrade-Grant");
+    block.extend_from_slice(&grant);
+    let trailing = b"Sec-WebSocket-Protocol: spawn.attach.v1\r\n";
+    block.extend_from_slice(trailing);
+    block.extend_from_slice(b"\r\n"); // the empty line terminating the block
+
+    let mut expected = block.clone();
+    let at = expected
+        .windows(grant.len())
+        .position(|window| window == grant)
+        .expect("the grant line is in the block");
+    expected.drain(at..at + grant.len());
+
+    let mut filter = UpgradeGrantFilter::new(UPGRADE_GRANT_NONCE);
+    let mut output = Vec::new();
+    // Byte-by-byte feed pins the regression point: the LF ending the
+    // trailing header is at block.len()-3 (its CR at len-4); the old
+    // first-CRLF-after-grant automaton would already be Done there.
+    for (i, &byte) in block.iter().enumerate() {
+        output.extend_from_slice(&filter.feed(std::slice::from_ref(&byte)));
+        if i == block.len() - 3 {
+            assert!(
+                !filter.complete(),
+                "the trailing header's own CRLF must not complete the block"
+            );
+        }
+    }
+    assert!(
+        filter.complete(),
+        "only the final empty-line CRLF completes the filter"
+    );
+    assert_eq!(output, expected, "exactly the grant line is stripped");
+    assert!(
+        contains_bytes(&output, trailing),
+        "the trailing header is forwarded verbatim: {output:?}"
+    );
+    let mut expected_suffix = trailing.to_vec();
+    expected_suffix.extend_from_slice(b"\r\n");
+    assert!(
+        output.ends_with(&expected_suffix),
+        "the trailing header and the empty line survive in order: {output:?}"
+    );
+    assert!(
+        !contains_bytes(&output, b"X-Spawn-Upgrade-Grant"),
+        "the grant name is stripped"
+    );
+    assert!(
+        !contains_bytes(&output, UPGRADE_GRANT_NONCE.as_bytes()),
+        "the grant nonce is stripped"
+    );
+    // After completion every later byte passes through unchanged.
+    let payload = b"ws-frame-payload";
+    assert_eq!(filter.feed(payload), payload);
+    assert!(filter.complete());
 }

@@ -798,6 +798,11 @@ impl Pending {
         self.sent == self.bytes.len()
     }
 
+    /// Bytes read from one side that the other has not taken yet.
+    fn pending(&self) -> usize {
+        self.bytes.len() - self.sent
+    }
+
     /// Keep `rest`, which a write did not take. Only called when empty.
     fn keep(&mut self, rest: &[u8]) {
         if !rest.is_empty() {
@@ -1002,6 +1007,13 @@ const GRANT_NONCE_LEN: usize = 32;
 /// previous header line and is emitted even when the grant line is stripped.
 const GRANT_MARKER: &[u8] = b"\r\nx-spawn-upgrade-grant: ";
 
+/// Hard cap on client→bridge bytes drained from the real client while the
+/// ordered upgrade handoff is still `Upgrading` (before the grant lease).
+/// A pipelining client may send its first WebSocket frames together with the
+/// upgrade request; beyond this the handoff is refused fail-closed instead of
+/// growing the frozen `up` buffer without bound or spinning one byte per poll.
+const MAX_UPGRADE_TAIL: usize = 128 * 1024;
+
 /// Phase of the [`UpgradeGrantFilter`] byte automaton.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GrantPhase {
@@ -1011,24 +1023,39 @@ enum GrantPhase {
     Nonce,
     /// The nonce matched; matching the grant line's trailing CRLF.
     LineEnd,
-    /// The real grant line was stripped; forwarding while watching for the
-    /// header block's empty-line CRLF.
-    AfterGrant,
-    /// The header block is complete; every later byte passes through.
+    /// The real grant line was stripped; positioned at the start of the next
+    /// header line (or of the block's empty line).
+    AfterGrantLineStart,
+    /// At a line start after a `\r`: expecting the `\n` that ends an empty
+    /// line (-> [`GrantPhase::Done`]) or a trailing header line.
+    AfterGrantLineStartCr,
+    /// Inside a trailing header line that follows the grant line; forwarding
+    /// its bytes until its own CRLF.
+    AfterGrantTrailingHeader,
+    /// A trailing header line just saw its `\r`; expecting the terminating
+    /// `\n` to return to a line start.
+    AfterGrantTrailingHeaderCr,
+    /// The header block's empty line was seen; every later byte passes through.
     Done,
 }
 
 /// Streaming filter that removes the relay's own `X-Spawn-Upgrade-Grant`
 /// line from the `101` block before the bytes reach the real browser
-/// client (issue #452 2A, R3).
+/// client (issue #452 2A, R3; exact line termination in R3.1).
 ///
-/// The session thread adds the grant header LAST, so the wire tail is
-/// `…<previous header>\r\nX-Spawn-Upgrade-Grant: <nonce>\r\n\r\n`. The
-/// leading CRLF (the previous line's ending) is emitted; the grant name
-/// through its own trailing CRLF is stripped whole; the block's empty-line
-/// CRLF is forwarded and completes the filter. A candidate with a mismatched
-/// name or nonce is released verbatim and scanning resumes, so a spoofed or
-/// pipelined look-alike cannot desynchronize the stream.
+/// The session thread adds the grant header as the last header it writes, so
+/// the normal wire tail is `…<previous header>\r\nX-Spawn-Upgrade-Grant:
+/// <nonce>\r\n\r\n`. The automaton nevertheless tracks exact line state after
+/// the stripped grant line: any trailing header line that follows it (for
+/// example a `Sec-WebSocket-Protocol` emitted after the grant by another
+/// writer) is forwarded verbatim through its own CRLF, and the filter
+/// completes ONLY on the empty line's `\r\n` read at a line start. Finishing
+/// on the first CRLF after the grant would truncate such a block early. The
+/// grant's leading CRLF (the previous line's ending) is emitted; the grant
+/// name through its own trailing CRLF is stripped whole; the block's
+/// empty-line CRLF is forwarded and completes the filter. A candidate with a
+/// mismatched name or nonce is released verbatim and scanning resumes, so a
+/// spoofed or pipelined look-alike cannot desynchronize the stream.
 ///
 /// Matching is byte-wise across arbitrary chunk boundaries with a bounded
 /// holdback (at most the 25-byte marker + 32 nonce bytes + 2 line-ending
@@ -1044,8 +1071,8 @@ struct UpgradeGrantFilter {
     marker_at: usize,
     /// Matched nonce bytes while in [`GrantPhase::Nonce`].
     nonce_at: usize,
-    /// Matched trailing CRLF prefix in [`GrantPhase::LineEnd`], and the
-    /// block-terminator CRLF prefix in [`GrantPhase::AfterGrant`].
+    /// Matched trailing CRLF prefix in [`GrantPhase::LineEnd`]. The
+    /// post-grant line-state phases carry their own state in `phase`.
     end_at: usize,
 }
 
@@ -1083,7 +1110,10 @@ impl UpgradeGrantFilter {
     fn byte(&mut self, byte: u8, out: &mut Vec<u8>) {
         match self.phase {
             GrantPhase::Done => out.push(byte),
-            GrantPhase::AfterGrant => self.after_grant_byte(byte, out),
+            GrantPhase::AfterGrantLineStart
+            | GrantPhase::AfterGrantLineStartCr
+            | GrantPhase::AfterGrantTrailingHeader
+            | GrantPhase::AfterGrantTrailingHeaderCr => self.after_grant_byte(byte, out),
             GrantPhase::Scan => self.scan_byte(byte, out),
             GrantPhase::Nonce => self.nonce_byte(byte, out),
             GrantPhase::LineEnd => self.line_end_byte(byte, out),
@@ -1153,8 +1183,10 @@ impl UpgradeGrantFilter {
             1 if byte == b'\n' => {
                 // The real grant line is complete: the whole held span
                 // (name prefix + exact nonce + trailing CRLF) is stripped.
+                // The next byte starts either a trailing header line or the
+                // block's empty line; the exact line-state machine decides.
                 self.hold.clear();
-                self.phase = GrantPhase::AfterGrant;
+                self.phase = GrantPhase::AfterGrantLineStart;
                 self.end_at = 0;
             }
             _ => self.reject_candidate(byte, out),
@@ -1179,20 +1211,49 @@ impl UpgradeGrantFilter {
         }
     }
 
-    /// After the grant line: forward everything, detecting the header
-    /// block's empty-line CRLF at the current line start.
+    /// After the grant line: forward every byte verbatim while tracking the
+    /// exact line structure. The filter completes ONLY on an empty line
+    /// (`\r\n`) whose CR is read at a line start immediately after the grant
+    /// line or after a trailing header line's own CRLF. A header line that
+    /// follows the grant (e.g. `Sec-WebSocket-Protocol`) is consumed through
+    /// its terminating CRLF and returns to line start; finishing on the
+    /// first CRLF after the grant would truncate such a block early.
     fn after_grant_byte(&mut self, byte: u8, out: &mut Vec<u8>) {
         out.push(byte);
-        if self.end_at == 0 {
-            if byte == b'\r' {
-                self.end_at = 1;
+        match self.phase {
+            GrantPhase::AfterGrantLineStart => {
+                self.phase = if byte == b'\r' {
+                    GrantPhase::AfterGrantLineStartCr
+                } else {
+                    GrantPhase::AfterGrantTrailingHeader
+                };
             }
-        } else if byte == b'\n' {
-            self.phase = GrantPhase::Done;
-            self.end_at = 0;
-        } else {
-            // A partial CRLF prefix restarts at this byte if it is itself CR.
-            self.end_at = usize::from(byte == b'\r');
+            GrantPhase::AfterGrantLineStartCr => {
+                self.phase = if byte == b'\n' {
+                    GrantPhase::Done
+                } else {
+                    // A bare CR followed by a non-LF is the start of a
+                    // trailing header line (lenient line framing).
+                    GrantPhase::AfterGrantTrailingHeader
+                };
+            }
+            GrantPhase::AfterGrantTrailingHeader => {
+                if byte == b'\r' {
+                    self.phase = GrantPhase::AfterGrantTrailingHeaderCr;
+                }
+            }
+            GrantPhase::AfterGrantTrailingHeaderCr => {
+                self.phase = if byte == b'\n' {
+                    GrantPhase::AfterGrantLineStart
+                } else {
+                    // The CR was an interior byte of the header value; the
+                    // line continues.
+                    GrantPhase::AfterGrantTrailingHeader
+                };
+            }
+            GrantPhase::Scan | GrantPhase::Nonce | GrantPhase::LineEnd | GrantPhase::Done => {
+                unreachable!("after_grant_byte handles only post-grant phases")
+            }
         }
     }
 }
@@ -1434,8 +1495,9 @@ impl Relay {
                     // POLLIN with a zero read (an empty interest mask would
                     // NOT surface that FIN — verified against Linux poll
                     // semantics — and the handoff would stall to its
-                    // timeout). The turn's liveness probe reads the EOF or
-                    // the one byte a half-closed client still buffered.
+                    // timeout). The turn's bounded client drain reads the EOF
+                    // or the pipelined bytes a half-closed client still
+                    // buffered, capped at MAX_UPGRADE_TAIL.
                     // While a tail of the filtered `101` waits, the client
                     // is waited on for writability.
                     sources.push(Source::Client(id));
@@ -1820,12 +1882,14 @@ impl Relay {
         {
             return self.upgrade_fail(up, UpgradeRefused::Severed);
         }
-        // With nothing queued, a client-ready wake under the empty interest
-        // mask means POLLHUP/POLLERR (or data buffered before a hang-up):
-        // probe liveness before pumping the bridge. A clean EOF or socket
-        // error refuses the handoff immediately; the one byte a half-closed
-        // client may still have sent joins the frozen `up` tail and the
-        // lease trailing.
+        // With nothing queued, a client-ready wake means POLLIN data,
+        // POLLHUP/POLLERR or a clean FIN (an interest mask of 0 does not
+        // surface a Linux FIN). Probe the socket error first, then drain the
+        // client in a bounded chunk loop: every byte joins the frozen `up`
+        // tail, and the loop stops on WouldBlock so the outer `poll` blocks
+        // again instead of spinning one byte per syscall. A clean EOF (even
+        // after buffered bytes), any other read error, or more than
+        // MAX_UPGRADE_TAIL bytes refuses the handoff fail-closed.
         if client_ready && up.open.down.is_empty() {
             match sockopt::socket_error(&up.open.client) {
                 Ok(Ok(())) => {}
@@ -1833,14 +1897,27 @@ impl Relay {
                     return self.upgrade_fail(up, UpgradeRefused::Severed);
                 }
             }
-            let mut probe = [0_u8; 1];
-            match up.open.client.read(&mut probe) {
-                Ok(0) => return self.upgrade_fail(up, UpgradeRefused::Severed),
-                // The probe buffer is one byte, so any positive count is the
-                // single byte the half-closed client still had buffered.
-                Ok(_) => up.open.up.keep(&probe),
-                Err(error) if not_now(&error) => {}
-                Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
+            loop {
+                // Read one byte past the remaining cap (bounded by the
+                // scratch size) so an over-cap pipeline is observable and
+                // fails closed instead of being truncated silently.
+                let want = (MAX_UPGRADE_TAIL.saturating_sub(up.open.up.pending()) + 1)
+                    .min(self.scratch.len());
+                match up.open.client.read(&mut self.scratch[..want]) {
+                    Ok(0) => {
+                        // Clean FIN: detected immediately, including after
+                        // the pipelined bytes already drained into `up`.
+                        return self.upgrade_fail(up, UpgradeRefused::Severed);
+                    }
+                    Ok(n) if up.open.up.pending().saturating_add(n) > MAX_UPGRADE_TAIL => {
+                        return self.upgrade_fail(up, UpgradeRefused::Severed);
+                    }
+                    Ok(n) => {
+                        up.open.up.keep(&self.scratch[..n]);
+                    }
+                    Err(error) if not_now(&error) => break,
+                    Err(_) => return self.upgrade_fail(up, UpgradeRefused::Severed),
+                }
             }
         }
         // Read bridge output only with nothing queued to the client, keeping
