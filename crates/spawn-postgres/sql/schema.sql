@@ -10185,6 +10185,228 @@ begin
     );
 end $$;
 
+-- Issue #350: the control-plane half of fleet node auto-upgrade. Exactly one
+-- ledger row (id = 1) names the active release; no row means release off.
+-- `seq` comes from a monotonic sequence that survives `off` (the row is
+-- deleted on clear), so a stale `rolled_back` beat carrying an old seq can
+-- never halt a later release that reuses a small ordinal. `assets` maps the
+-- spawn-node release's GOOS/GOARCH platform keys (`linux/amd64`,
+-- `linux/arm64` — see thinkseek/spawn-node scripts/build-release.sh) to the
+-- content-addressed digest `sha256:<64 lowercase hex>` staged under
+-- `SPAWN_NODE_ARTIFACTS/sha256/<shard>/<hex>`.
+create sequence if not exists spawn_node_release_seq;
+
+create table if not exists spawn_node_release (
+    id integer primary key check (id = 1),
+    seq bigint not null check (seq >= 1),
+    tag text not null,
+    -- R3 P2 parity with Rust `is_release_tag`/`valid_tag`
+    -- (crates/spawn-node-proto/src/heartbeat.rs): one optional leading
+    -- lowercase `v`, then 1..=64 chars of [A-Za-z0-9._-]. The bare literal
+    -- "v" must be rejected: the regex alone accepts it by backtracking
+    -- (the optional `v?` matches empty and the body class consumes the v).
+    constraint spawn_node_release_tag_grammar_chk check (
+        tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$'),
+    build_sha text not null check (build_sha ~ '^[0-9a-f]{7,64}$'),
+    assets jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(assets) = 'object'),
+    updated_at_ms bigint not null default 0,
+    -- Issue #350 R2: the atomic fleet offer slot. `spawn_node_gw_beat`
+    -- takes this singleton row FOR UPDATE and records the one node that
+    -- holds the active offer BEFORE returning `release`; concurrent and
+    -- sequential beats then see the live reservation and the second gets
+    -- no offer. All three columns are null together (no slot) or set
+    -- together; the slot is cleared on target-SHA success, matching
+    -- rollback, lost/revoke sweep paths, and every new set/clear.
+    offer_node_id text,
+    offer_seq bigint,
+    offer_at_ms bigint,
+    -- Issue #350 R3 P1#1: release-scoped per-node unacked-offer cooldown
+    -- map: `node_id -> cooldown_expiry_ms`. When a reserved holder's offer
+    -- ages past the 180 s TTL WITHOUT a matching fresh `upgrading` beat,
+    -- that holder (a legacy node that claims but ignores `release`) is
+    -- entered here for another TTL and the slot is freed; cooldown-active
+    -- claimers are skipped unless their beat reports matching active
+    -- upgrade progress (which also clears their entry). Pruned on every
+    -- update; reset to `{}` by set_release/clear_release semantics.
+    offer_cooldowns jsonb not null default '{}'::jsonb
+        check (jsonb_typeof(offer_cooldowns) = 'object'),
+    constraint spawn_node_release_offer_triplet_chk check (
+        (offer_node_id is null and offer_seq is null and offer_at_ms is null)
+        or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
+            and offer_seq >= 1 and offer_at_ms >= 0))
+);
+revoke all on spawn_node_release from public;
+
+-- R2 idempotent migration for ledgers created by the R1 revision (the
+-- `create table if not exists` above does not add columns to an existing
+-- table). The named triplet constraint is created here only when the
+-- fresh-CREATE constraint of the same name is absent.
+alter table spawn_node_release add column if not exists offer_node_id text;
+alter table spawn_node_release add column if not exists offer_seq bigint;
+alter table spawn_node_release add column if not exists offer_at_ms bigint;
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_offer_triplet_chk'
+                      and conrelid = 'spawn_node_release'::regclass) then
+        alter table spawn_node_release
+            add constraint spawn_node_release_offer_triplet_chk check (
+                (offer_node_id is null and offer_seq is null and offer_at_ms is null)
+                or (offer_node_id is not null and offer_seq is not null and offer_at_ms is not null
+                    and offer_seq >= 1 and offer_at_ms >= 0));
+    end if;
+end $$;
+
+-- R3 idempotent migration: the per-node offer cooldown map and the tightened
+-- tag grammar. Pre-R3 tables carry the inline tag CHECK under Postgres'
+-- auto-generated name `spawn_node_release_tag_check` (whose regex accepts
+-- the bare literal "v" via backtracking); replace it with the named
+-- parity constraint. Fresh CREATEs already carry
+-- `spawn_node_release_tag_grammar_chk` and have no legacy constraint.
+alter table spawn_node_release add column if not exists offer_cooldowns jsonb
+    not null default '{}'::jsonb;
+do $$
+begin
+    if not exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_grammar_chk'
+                      and conrelid = 'spawn_node_release'::regclass) then
+        if exists (select 1 from pg_constraint
+                    where conname = 'spawn_node_release_tag_check'
+                      and conrelid = 'spawn_node_release'::regclass) then
+            alter table spawn_node_release
+                drop constraint spawn_node_release_tag_check;
+        end if;
+        alter table spawn_node_release
+            add constraint spawn_node_release_tag_grammar_chk check (
+                tag <> 'v' and tag ~ '^v?[A-Za-z0-9._-]{1,64}$');
+    end if;
+end $$;
+
+-- Owner side (never granted to the gateway): arm the active fleet release.
+-- The CLI stages every asset blob and writes this row LAST, so a failure
+-- while staging leaves the previous release (or no release) active.
+create or replace function spawn_node_set_release(
+    p_tag text, p_build_sha text, p_assets jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+    v_key text;
+    v_value jsonb;
+    v_count integer := 0;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner sets the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    -- R3 P2: reject the bare literal "v" so the RPC matches the table
+    -- CHECK and the Rust `is_release_tag` (strip one leading v, require a
+    -- 1..=64 body). The regex alone accepts "v" by backtracking.
+    if p_tag is null or p_tag = 'v' or p_tag !~ '^v?[A-Za-z0-9._-]{1,64}$' then
+        raise exception 'tag must be one optional leading v plus 1..=64 [A-Za-z0-9._-] chars (bare "v" is invalid)'
+            using errcode = '22023';
+    end if;
+    if p_build_sha is null or p_build_sha !~ '^[0-9a-f]{7,64}$' then
+        raise exception 'build_sha must be 7..64 lowercase hex' using errcode = '22023';
+    end if;
+    if jsonb_typeof(p_assets) is distinct from 'object' then
+        raise exception 'assets must be a JSON object of platform -> sha256:<hex>'
+            using errcode = '22023';
+    end if;
+    -- R2 P2#6a: iterate the JSON values (not `jsonb_each_text`, which
+    -- renders a JSON `null` as SQL NULL and lets the regex OR fall through
+    -- the 3-valued-logic IF). Every value must be a JSON string whose text
+    -- is exactly `sha256:<64 lowercase hex>`; null/number/object values and
+    -- missing fields are rejected with 22023.
+    for v_key, v_value in select key, value from jsonb_each(p_assets) loop
+        v_count := v_count + 1;
+        if jsonb_typeof(v_value) is distinct from 'string'
+           or v_key !~ '^[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,64}$'
+           or (v_value #>> '{}') !~ '^sha256:[0-9a-f]{64}$' then
+            raise exception 'asset % must be platform/arch -> sha256:<64 lowercase hex>', v_key
+                using errcode = '22023';
+        end if;
+    end loop;
+    if v_count not between 1 and 16 then
+        raise exception 'assets must contain 1..=16 platform entries (got %)', v_count
+            using errcode = '22023';
+    end if;
+    v_seq := nextval('spawn_node_release_seq');
+    insert into spawn_node_release (id, seq, tag, build_sha, assets, updated_at_ms)
+    values (1, v_seq, p_tag, p_build_sha, p_assets, v_now)
+    on conflict (id) do update
+       set seq = excluded.seq,
+           tag = excluded.tag,
+           build_sha = excluded.build_sha,
+           assets = excluded.assets,
+           updated_at_ms = excluded.updated_at_ms,
+           -- A new release invalidates every outstanding offer slot and
+           -- every per-node cooldown: the old holder's reservation and
+           -- cooldown entries belong to the previous seq.
+           offer_node_id = null,
+           offer_seq = null,
+           offer_at_ms = null,
+           offer_cooldowns = '{}'::jsonb;
+    return jsonb_build_object(
+        'seq', v_seq, 'tag', p_tag, 'build_sha', p_build_sha,
+        'assets', p_assets, 'updated_at_ms', v_now);
+end $$;
+
+-- Owner side: disarm the active release. Idempotent: with no row it returns
+-- cleared = true and seq = null. The monotonic sequence is not reset.
+create or replace function spawn_node_clear_release() returns jsonb
+language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_seq bigint;
+begin
+    perform spawn_lock_migrate_shared();
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner clears the node release; % may not', session_user
+            using errcode = '42501';
+    end if;
+    select seq into v_seq from spawn_node_release where id = 1;
+    delete from spawn_node_release where id = 1;
+    return jsonb_build_object('cleared', true, 'seq', v_seq, 'server_time_ms', v_now);
+end $$;
+
+-- The canonical release platform for a node's spec labels. NodeSpec carries
+-- no arch field; the labels are the same markers spawn-cli's
+-- `known_os`/`known_arch` read (serve/hardware.rs), canonicalized to the
+-- spawn-node release's GOOS/GOARCH keys. Null when no linux/amd64 or
+-- linux/arm64 marker pair is present, so the offer never matches.
+create or replace function spawn_node_platform(p_labels jsonb) returns text
+language sql immutable as $$
+    select case when jsonb_typeof(p_labels) = 'array' then
+        case
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('amd64', 'x86_64', 'arch:amd64', 'arch:x86_64'))
+                then 'linux/amd64'
+            when exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('linux', 'os:linux'))
+             and exists (select 1 from jsonb_array_elements_text(p_labels) l
+                          where l in ('arm64', 'aarch64', 'arch:arm64', 'arch:aarch64'))
+                then 'linux/arm64'
+        end
+    end
+$$;
+
+-- Whether a node-reported build SHA is the release target. Both must be
+-- 7..=64 lowercase hex; equality or a prefix in either direction accepts a
+-- short SHA against a full one (mirrors spawn-cli nodes/rollout.rs).
+create or replace function spawn_build_sha_same(p_reported text, p_target text)
+returns boolean language sql immutable as $$
+    select p_reported is not null and p_target is not null
+       and p_reported ~ '^[0-9a-f]{7,64}$' and p_target ~ '^[0-9a-f]{7,64}$'
+       and (p_reported = p_target
+            or p_target like p_reported || '%'
+            or p_reported like p_target || '%')
+$$;
+
 -- AR-5C placement (docs/ar-5b-remote-agent-contract.md §4). Pure helpers
 -- of spawn_node_gw_beat: closed to public, run as their caller's owner.
 
@@ -10324,6 +10546,32 @@ begin
             v_prev := v #>> '{}';
         end loop;
     end if;
+    -- Issue #350: the node's auto-upgrade progress (spawn-node-proto
+    -- `Upgrade`). Absent on older daemons. Strictly closed: one of two
+    -- states, a seq in 1..=2^53-1, a 7..64 lowercase-hex target SHA, and
+    -- the four closed reason words; `rolled_back` must carry a reason.
+    if p_beat ? 'upgrade' then
+        -- R2 P2#6a: every scalar field gets an explicit jsonb_typeof check.
+        -- `->> 'state'` on a JSON null yields SQL NULL, and `NULL not in (...)`
+        -- is NULL (not false), which the IF would treat as pass; the typeof
+        -- predicates make null/missing-typed values fail closed.
+        if jsonb_typeof(p_beat -> 'upgrade') is distinct from 'object'
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'seq') is distinct from 'number'
+           or (p_beat -> 'upgrade' ->> 'seq') !~ '^[0-9]{1,16}$'
+           or (p_beat -> 'upgrade' ->> 'seq')::numeric not between 1 and c_max
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'state') is distinct from 'string'
+           or (p_beat -> 'upgrade' ->> 'state') not in ('upgrading', 'rolled_back')
+           or jsonb_typeof(p_beat -> 'upgrade' -> 'build_sha') is distinct from 'string'
+           or (p_beat -> 'upgrade' ->> 'build_sha') !~ '^[0-9a-f]{7,64}$'
+           or (p_beat -> 'upgrade' ? 'reason'
+               and (jsonb_typeof(p_beat -> 'upgrade' -> 'reason') is distinct from 'string'
+                    or (p_beat -> 'upgrade' ->> 'reason') not in
+                        ('fetch_failed', 'verify_failed', 'crash_loop', 'no_beat')))
+           or ((p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
+               and not (p_beat -> 'upgrade' ? 'reason')) then
+            return false;
+        end if;
+    end if;
     return true;
 end $$;
 
@@ -10448,10 +10696,22 @@ declare
     v_load1 bigint;
     c_defer_ms constant bigint := 10000;
     c_fresh_ms constant bigint := 15000;
+    -- R2: an offer reservation (and an `upgrading` beat) stays authoritative
+    -- for this long. A slot older than the TTL is treated as stale and does
+    -- not block another node; the sweep's lost window (30 s default) clears
+    -- the slot explicitly once a node is recorded lost.
+    c_offer_ttl_ms constant bigint := 180000;
     v_grants jsonb := '[]'::jsonb;
     v_granted integer := 0;
     v_need_sync jsonb := '{}'::jsonb;
     v_facts jsonb := '[]'::jsonb;
+    v_release jsonb;
+    v_rel spawn_node_release;
+    -- R3 P1#1: progress-gated offer liveness and the release-scoped
+    -- per-node cooldown map (node_id -> expiry_ms).
+    v_progress boolean := false;
+    v_holder_progress boolean := false;
+    v_cooldowns jsonb := '{}'::jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000)
@@ -10646,6 +10906,194 @@ begin
            warm_bases = v_warm
      where name = v_n.name;
 
+    -- Issue #350 R2/R3 offer rule with an ATOMIC fleet slot. This node's
+    -- beat row was persisted just above, so its own fresh `upgrade` block is
+    -- visible to every predicate below. The singleton ledger row is locked
+    -- FOR UPDATE: concurrent beats first lock their own distinct node rows
+    -- and then serialize on this row; under READ COMMITTED the loser's
+    -- `select ... for update` re-reads the winner's committed reservation.
+    -- Sequential beats persist the same columns, so the guarantee covers
+    -- both races and ordinary ordering.
+    select * into v_rel from spawn_node_release r where r.id = 1 for update;
+    if found then
+        -- Reconcile a slot held by THIS node against the progress its
+        -- just-persisted beat reports: reaching the target SHA (success) or
+        -- a valid rolled_back for the reserved seq releases the slot.
+        if v_rel.offer_node_id = p_node_id
+           and v_rel.offer_seq = v_rel.seq then
+            if spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+               or (jsonb_typeof(p_beat -> 'upgrade') = 'object'
+                   and (p_beat -> 'upgrade' ->> 'state') = 'rolled_back'
+                   and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                   and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq) then
+                update spawn_node_release r
+                   set offer_node_id = null, offer_seq = null, offer_at_ms = null
+                 where r.id = 1;
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+            end if;
+        end if;
+
+        -- R3 P1#1: does THIS beat report active matching upgrade progress
+        -- for the live seq? The exact wire state is
+        -- `upgrade.state = 'upgrading'` (spawn-node-proto UpgradeState) and
+        -- the seq uses the same 1..=16-digit guard as beat validation.
+        -- ONLY this progress may advance offer_at_ms: an ordinary heartbeat
+        -- from the reserved holder (a legacy node that claims the offer but
+        -- ignores `release`) must not refresh the TTL, or the 180 s slot
+        -- never expires and upgrade-capable nodes are starved forever.
+        v_progress := jsonb_typeof(p_beat -> 'upgrade') = 'object'
+            and (p_beat -> 'upgrade' ->> 'state') = 'upgrading'
+            and (p_beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+            and (p_beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq;
+
+        -- R3 P1#1: an aged current-seq slot whose holder has no FRESH
+        -- matching upgrading progress expires into a release-scoped
+        -- per-node cooldown. The old holder is recorded for one more TTL
+        -- (so a legacy node beating first after expiry cannot immediately
+        -- re-claim ahead of a capable node), the triplet is freed, and
+        -- cooldown entries at or past v_now are pruned. A holder that IS
+        -- actively upgrading this seq keeps the slot; the progress branch
+        -- below extends its timestamp instead.
+        if v_rel.offer_node_id is not null
+           and v_rel.offer_seq = v_rel.seq
+           and v_rel.offer_at_ms is not null
+           and v_now - v_rel.offer_at_ms >= c_offer_ttl_ms then
+            select exists (
+                select 1 from spawn_node_state o
+                 where o.node_id = v_rel.offer_node_id
+                   and o.status = 'active'
+                   and not o.lost_recorded
+                   and o.beat -> 'upgrade' ->> 'state' = 'upgrading'
+                   and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                   and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq
+                   and o.last_beat_ms >= v_now - c_offer_ttl_ms
+            ) into v_holder_progress;
+            if not v_holder_progress then
+                select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+                  into v_cooldowns
+                  from jsonb_each(coalesce(v_rel.offer_cooldowns, '{}'::jsonb)) e(k, val)
+                 where (val #>> '{}') ~ '^[0-9]+$'
+                   and (val #>> '{}')::bigint > v_now;
+                v_cooldowns := v_cooldowns
+                    || jsonb_build_object(v_rel.offer_node_id, v_now + c_offer_ttl_ms);
+                update spawn_node_release r
+                   set offer_node_id = null,
+                       offer_seq = null,
+                       offer_at_ms = null,
+                       offer_cooldowns = v_cooldowns
+                 where r.id = 1;
+                v_rel.offer_node_id := null;
+                v_rel.offer_seq := null;
+                v_rel.offer_at_ms := null;
+                v_rel.offer_cooldowns := v_cooldowns;
+            end if;
+        end if;
+
+        -- R3 P1#1: a matching `upgrading` beat is real upgrade progress. It
+        -- alone refreshes the reservation timestamp (retaining the slot)
+        -- and clears the beating node's cooldown entry (a progress beat
+        -- proves the node is upgrade-capable). This runs after the expiry
+        -- reconciliation, so a backdated slot held by the progressing node
+        -- is extended rather than cooled.
+        if v_progress then
+            select coalesce(jsonb_object_agg(k, val), '{}'::jsonb)
+              into v_cooldowns
+              from jsonb_each(v_rel.offer_cooldowns) e(k, val)
+             where k <> p_node_id;
+            update spawn_node_release r
+               set offer_at_ms = case
+                       when r.offer_node_id = p_node_id and r.offer_seq = r.seq
+                       then v_now else r.offer_at_ms end,
+                   offer_cooldowns = v_cooldowns
+             where r.id = 1;
+            v_rel.offer_cooldowns := v_cooldowns;
+            if v_rel.offer_node_id = p_node_id and v_rel.offer_seq = v_rel.seq then
+                v_rel.offer_at_ms := v_now;
+            end if;
+        end if;
+
+        -- Evaluate the offer. All gates must hold:
+        --   (a) an asset exists for this node's canonical platform;
+        --   (b) the reported build SHA is not the release target;
+        --   (c) no LIVE, FRESH node beat reports `upgrading` for THIS seq
+        --       (R2 P1#2: lost/revoked nodes, stale upgrading beats and a
+        --       newer release seq no longer wedge the rollout);
+        --   (d) no node reports `rolled_back` for THIS seq (the per-release
+        --       circuit breaker; a new monotonic seq recovers);
+        --   (e) no FRESH reservation is held by a DIFFERENT live node — the
+        --       explicit one-slot claim that closes the concurrent race
+        --       before either racer persists `upgrading`. A slot held by
+        --       this same node does not block (it is re-offered; R3 stops
+        --       refreshing its timestamp on ordinary beats);
+        --   (f) R3 P1#1: this node has no ACTIVE cooldown for the release
+        --       unless its beat reports matching upgrade progress (the
+        --       progress branch above already cleared its entry).
+        select jsonb_build_object('seq', v_rel.seq, 'tag', v_rel.tag,
+                                  'build_sha', v_rel.build_sha, 'assets', v_rel.assets)
+          into v_release
+          from (select 1) as guard
+         where v_rel.assets ? spawn_node_platform(v_n.spec -> 'labels')
+           and not spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+           and not exists (select 1 from spawn_node_state o
+                            where o.beat -> 'upgrade' ->> 'state' = 'upgrading'
+                              and o.status = 'active'
+                              and not o.lost_recorded
+                              and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                              and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq
+                              and o.last_beat_ms >= v_now - c_offer_ttl_ms)
+           and not exists (select 1 from spawn_node_state o
+                            where o.beat -> 'upgrade' ->> 'state' = 'rolled_back'
+                              and (o.beat -> 'upgrade' ->> 'seq') ~ '^[0-9]{1,16}$'
+                              and (o.beat -> 'upgrade' ->> 'seq')::bigint = v_rel.seq)
+           and not exists (select 1 from spawn_node_release h
+                            where h.id = 1
+                              and h.offer_node_id is not null
+                              and h.offer_seq = h.seq
+                              and h.offer_at_ms >= v_now - c_offer_ttl_ms
+                              and h.offer_node_id <> p_node_id
+                              and exists (select 1 from spawn_node_state o
+                                            where o.node_id = h.offer_node_id
+                                              and o.status = 'active'
+                                              and not o.lost_recorded
+                                              and o.last_beat_ms >= v_now - c_offer_ttl_ms))
+           and (v_progress
+                or not (coalesce(v_rel.offer_cooldowns ->> p_node_id, '') ~ '^[0-9]+$'
+                        and (v_rel.offer_cooldowns ->> p_node_id)::bigint > v_now));
+
+        -- Atomic claim / same-holder re-offer. The singleton row lock held
+        -- since the SELECT FOR UPDATE makes this check-then-write serial
+        -- with every other beat; exactly one node per seq can arm the slot.
+        if v_release is not null then
+            if v_rel.offer_node_id is distinct from p_node_id
+               or v_rel.offer_seq is distinct from v_rel.seq then
+                -- Fresh claim (an empty slot, an expired-and-cooled slot, a
+                -- lost/revoked-cleared slot or a new seq): arm the triplet
+                -- at v_now and drop the claimer's cooldown entry — a
+                -- successful claim is itself a cooldown reset.
+                update spawn_node_release
+                   set offer_node_id = p_node_id,
+                       offer_seq = v_rel.seq,
+                       offer_at_ms = v_now,
+                       offer_cooldowns = v_rel.offer_cooldowns - p_node_id
+                 where id = 1;
+                v_rel.offer_node_id := p_node_id;
+                v_rel.offer_seq := v_rel.seq;
+                v_rel.offer_at_ms := v_now;
+                v_rel.offer_cooldowns := v_rel.offer_cooldowns - p_node_id;
+            else
+                -- Same holder + same seq on an ordinary beat: the answer
+                -- still carries `release` (the guard passed), but the
+                -- reservation timestamp is NOT advanced. Only the
+                -- `v_progress` branch refreshes offer_at_ms; otherwise a
+                -- release-ignoring legacy holder would re-arm the TTL on
+                -- every heartbeat and stall the rollout indefinitely.
+                null;
+            end if;
+        end if;
+    end if;
+
     -- Rows are done: the recorded transitions, under the append lock, last.
     if v_n.lost_recorded then
         v_facts := v_facts || jsonb_build_array(jsonb_build_object(
@@ -10683,7 +11131,12 @@ begin
         'next_beat_ms', 5000,
         'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', v_need_spec, 'need_sync', v_need_sync,
         'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', v_acked,
-        'grants', v_grants, 'drain', v_n.drained);
+        'grants', v_grants, 'drain', v_n.drained)
+        -- Absent key (not a null) when no offer: the golden heartbeat answer
+        -- and old-node parsers stay byte/shape stable.
+        || case when v_release is not null
+                then jsonb_build_object('release', v_release)
+                else '{}'::jsonb end;
 end $$;
 
 -- 3 of 4. POST /node/v1/spec: the node's labels, totals and what it holds.
@@ -11139,6 +11592,16 @@ begin
                                             'silent_ms', v_now - l.last_beat_ms))
                order by l.name), '[]'::jsonb)
       into v_lost from lost l;
+    -- R2 P1#1/P1#2: a node recorded lost (or already revoked) can no longer
+    -- hold the atomic offer slot; release it so the next live node claims
+    -- the same seq instead of waiting on the TTL.
+    update spawn_node_release r
+       set offer_node_id = null, offer_seq = null, offer_at_ms = null
+     where r.id = 1
+       and r.offer_node_id is not null
+       and exists (select 1 from spawn_node_state n
+                     where n.node_id = r.offer_node_id
+                       and (n.status = 'revoked' or n.lost_recorded));
     perform spawn_node_events(v_facts || v_lost);
     return jsonb_build_object('waiting', v_waiting, 'fenced', v_fenced,
                               'lost', jsonb_array_length(v_lost));
@@ -11254,6 +11717,11 @@ begin
            set status = 'revoked', revoked_at_ms = v_now, enroll_token_sha256 = null,
                enroll_expires_ms = null
          where name = p_name;
+        -- R2 P1#2: the revoked node's atomic offer slot is released at once;
+        -- a revoked node also returns `revoked` from every later beat.
+        update spawn_node_release r
+           set offer_node_id = null, offer_seq = null, offer_at_ms = null
+         where r.id = 1 and r.offer_node_id = v_n.node_id;
         -- An attended agent job runs on this node alone (spawn_node_admits),
         -- and a revoked name never comes back: every one not yet run is
         -- dead-lettered first, in one step, never queued for it again; the
@@ -11751,6 +12219,9 @@ begin
         'spawn_node_gw_result_preflight(text, text, bigint, text)',
         'spawn_node_gw_agent_events(text, text, text, jsonb)',
         'spawn_node_set_failover_policy(bigint, bigint, bigint)',
+        'spawn_node_set_release(text, text, jsonb)',
+        'spawn_node_clear_release()',
+        'spawn_node_platform(jsonb)', 'spawn_build_sha_same(text, text)',
         'spawn_node_sweep()', 'spawn_node_enroll_token(text, text, bytea, bigint)',
         'spawn_node_admin(text, text)', 'spawn_remote_job_enqueue(jsonb)',
         'spawn_remote_job_take_local(text, bigint)',
@@ -11773,9 +12244,11 @@ begin
         'spawn_node_gw_agent_events(text, text, text, jsonb)'] loop
         execute format('grant execute on function %s to %I', v_function, v_role);
     end loop;
-    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from public;
-    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy from %I', v_role);
+    revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy,
+        spawn_node_release from public;
+    execute format('revoke all on spawn_node_state, spawn_remote_jobs, spawn_node_failover_policy, spawn_node_release from %I', v_role);
     execute format('grant select on spawn_node_failover_policy to %I', spawn_login_role('spawn_reader'));
+    execute format('grant select on spawn_node_release to %I', spawn_login_role('spawn_reader'));
 end
 $$;
 -- spawn-node v1 ledger: end (PR S1).

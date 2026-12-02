@@ -34,7 +34,7 @@ use spawn_node_proto::envelope::{REQUEST_HEADERS, is_clock_skewed, strip_public_
 use spawn_node_proto::grant::{
     ArtifactRole, ArtifactUrl, Grant, GrantInputs, JobKind, SignedGrant,
 };
-use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef};
+use spawn_node_proto::heartbeat::{Ack, Beat, Fenced, LeaseRef, Release};
 use spawn_node_proto::json::{self, OrderedMap};
 use spawn_node_proto::response::{
     HEADER_PRIMARY_KEY, HEADER_PRIMARY_SIG, RefusalBody, RequestId, sign_response,
@@ -229,6 +229,25 @@ struct JobSpec {
     requires: Option<Holds>,
     #[serde(default)]
     artifact_urls: Option<Vec<ArtifactUrl>>,
+}
+
+/// Extract and validate the optional `release` offer from the ledger's
+/// heartbeat answer (issue #350). The ledger builds the object with an extra
+/// `updated_at_ms`; the protocol [`Release`] ignores unknown fields. A missing
+/// or null key means no offer. Validation uses the same grammar the node
+/// applies, so a malformed ledger answer fails the beat instead of reaching a
+/// node as a release it would refuse.
+fn release_from_answer(answer: &Value) -> Result<Option<Release>, String> {
+    let release = serde_json::from_value::<Option<Release>>(
+        answer.get("release").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|error| format!("release: {error}"))?;
+    if let Some(release) = &release {
+        release
+            .validate()
+            .map_err(|error| format!("release: {error:?}"))?;
+    }
+    Ok(release)
 }
 
 impl Gateway {
@@ -637,6 +656,9 @@ impl Gateway {
                 }
             })
             .collect();
+        // The ledger's offer (issue #350) is copied verbatim into the Ack;
+        // a missing key is `Null` and means no offer.
+        let release = release_from_answer(answer)?;
         let ack = Ack {
             v: VERSION,
             server_time_ms: now,
@@ -653,6 +675,7 @@ impl Gateway {
                 .map_err(|error| format!("acked_results: {error}"))?,
             grants,
             drain: answer["drain"] == true,
+            release,
         };
         Ok(ack.to_bytes())
     }
@@ -1264,5 +1287,110 @@ mod tests {
         let mut odd = lease(None);
         odd["kind"] = "mystery".into();
         assert!(build_grant(&odd, &node, 9).is_err());
+    }
+
+    fn ledger_release() -> Value {
+        json!({
+            "seq": 1,
+            "tag": "v0.7.0",
+            "build_sha": "0123456789abcdef0123456789abcdef01234567",
+            "assets": {
+                "linux/amd64": format!("sha256:{}", "a".repeat(64)),
+                "linux/arm64": format!("sha256:{}", "b".repeat(64)),
+            },
+            "updated_at_ms": 1_796_233_000_000i64
+        })
+    }
+
+    #[test]
+    fn the_ledger_release_offer_is_parsed_validated_and_order_preserved() {
+        let answer =
+            json!({"next_beat_ms": 30000, "lease_ttl_s": 300, "release": ledger_release()});
+        let release = release_from_answer(&answer)
+            .expect("valid offer")
+            .expect("release present");
+        assert_eq!(release.seq, 1);
+        assert_eq!(release.tag, "v0.7.0");
+        assert_eq!(release.build_sha.len(), 40);
+        assert_eq!(
+            release
+                .assets
+                .0
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>(),
+            vec!["linux/amd64", "linux/arm64"]
+        );
+        // The extra ledger timestamp is ignored by the protocol ADT.
+        assert!(release.validate().is_ok());
+
+        // Composed into the Ack wire shape exactly as `Gateway::ack` does:
+        // the key is present, ordered, and the node-side parser accepts it.
+        let ack = Ack {
+            v: VERSION,
+            server_time_ms: 1,
+            next_beat_ms: 30000,
+            lease_ttl_s: 300,
+            need_spec: false,
+            need_sync: Holds::default(),
+            renewed: vec![],
+            fenced: vec![],
+            acked_results: vec![],
+            grants: vec![],
+            drain: false,
+            release: Some(release),
+        };
+        let bytes = ack.to_bytes();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains(r#""release":{"seq":1,"tag":"v0.7.0""#));
+        let parsed = Ack::parse(&bytes).unwrap();
+        assert_eq!(parsed.release.unwrap().tag, "v0.7.0");
+    }
+
+    #[test]
+    fn a_missing_or_null_release_means_no_offer() {
+        let absent = json!({"next_beat_ms": 30000});
+        assert_eq!(release_from_answer(&absent).unwrap(), None);
+        let nulled = json!({"release": Value::Null});
+        assert_eq!(release_from_answer(&nulled).unwrap(), None);
+
+        // And an Ack without a release stays byte-stable-ish: the key is
+        // skipped, which keeps the golden heartbeat response shape.
+        let ack = Ack {
+            v: VERSION,
+            server_time_ms: 1,
+            next_beat_ms: 30000,
+            lease_ttl_s: 300,
+            need_spec: false,
+            need_sync: Holds::default(),
+            renewed: vec![],
+            fenced: vec![],
+            acked_results: vec![],
+            grants: vec![],
+            drain: false,
+            release: None,
+        };
+        let text = String::from_utf8(ack.to_bytes()).unwrap();
+        assert!(!text.contains("release"));
+        Ack::parse(ack.to_bytes().as_slice()).unwrap();
+    }
+
+    #[test]
+    fn a_malformed_ledger_release_is_rejected() {
+        let mut bad_seq = json!({"release": ledger_release()});
+        bad_seq["release"]["seq"] = 0.into();
+        assert!(release_from_answer(&bad_seq).is_err());
+
+        let mut bad_digest = json!({"release": ledger_release()});
+        bad_digest["release"]["assets"]["linux/amd64"] = "sha256:short".into();
+        assert!(release_from_answer(&bad_digest).is_err());
+
+        let mut bad_asset_platform = json!({"release": ledger_release()});
+        bad_asset_platform["release"]["assets"] =
+            json!({"linux": format!("sha256:{}", "a".repeat(64))});
+        assert!(release_from_answer(&bad_asset_platform).is_err());
+
+        let not_object = json!({"release": "nope"});
+        assert!(release_from_answer(&not_object).is_err());
     }
 }
