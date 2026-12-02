@@ -597,6 +597,21 @@ pub(crate) fn bwrap_option_positions(argv: &[OsString], has_cgroup: bool) -> Bwr
             bwrap_dashdash = Some(i);
             break;
         }
+        // Codex R8 P2-3: the bwrap option stream ends at the first token that
+        // is NOT an option word — the implicit workload command (e.g.
+        // `/bin/echo`) or a bare environment assignment (e.g. `FOO=bar`).
+        // bwrap accepts `bwrap [options] [--] COMMAND [ARGS...]` and the
+        // planner's own argv always separates the workload with `--`, but a
+        // synthetic/foreign argv (and the scanner's own unit fixtures) may
+        // omit it; without this break the scan would walk workload arguments
+        // and could mistake a trailing `--ro-bind <src> <dst>` meant for the
+        // workload itself for a bwrap mount slot (mask rewrite / cargo
+        // exception inference). This check precedes the `=` form so a bare
+        // `FOO=bar` assignment stops the scan instead of being parsed as a
+        // `--flag=value` candidate.
+        if !word.as_encoded_bytes().starts_with(b"-") {
+            break;
+        }
         // `--flag=value` is self-contained (one token); record the canonical
         // static option name when the flag part is a known bwrap option.
         if word.as_encoded_bytes().contains(&b'=') {
@@ -614,10 +629,14 @@ pub(crate) fn bwrap_option_positions(argv: &[OsString], has_cgroup: bool) -> Bwr
                 i += 1 + arity;
             }
             None => {
-                // Unknown option word: advance one token. All flags emitted by
-                // this crate and the spawn-host view are in the table; this
-                // keeps the scan linear and bounded for synthetic/foreign argv.
-                i += 1;
+                // Unknown option-like word (a dash-prefixed flag absent from
+                // the arity table). Every flag emitted by this crate and the
+                // spawn-host view is in the table; for synthetic/foreign argv
+                // we stop the scan here rather than guessing its value arity
+                // and possibly walking into later workload tokens (Codex R8
+                // P2-3 conservative boundary). The non-option break above is
+                // what stops at an implicit `/bin/echo` or `FOO=bar` command.
+                break;
             }
         }
     }
@@ -922,6 +941,25 @@ impl ExecutionPlan {
                 )?;
             }
         }
+        // Codex R8 P1-2: a cgroup-scoped plan whose outer program is still a
+        // BARE word (no path separator) and whose validated env omits PATH
+        // means `wrap_with_systemd` could not resolve the configured launcher
+        // through either the plan PATH or the hardcoded `/bin:/usr/bin`
+        // defpath. Spawning that bare word would let the ambient process PATH
+        // decide the executable (and would bypass the version-capability
+        // alignment); refuse BEFORE constructing the Command. A resolved
+        // launcher is always absolute (multiple components) and an explicit
+        // plan PATH is the caller's validated choice, so neither trips this.
+        if self.cgroup.is_some()
+            && self.program.components().count() <= 1
+            && !self.env.contains_key("PATH")
+        {
+            return Err(SandboxError::BackendValidation(
+                "scoped execution plan retains an unresolved bare launcher without PATH in plan env; \
+                 refusing launch without probed systemd version capability"
+                    .to_string(),
+            ));
+        }
         let mut command = std::process::Command::new(&self.program);
         command.args(&argv);
         command.env_clear();
@@ -954,6 +992,19 @@ impl ExecutionPlan {
         let mut argv = self.argv.clone();
         if self.cgroup.is_some() {
             remint_cgroup_unit(&mut argv);
+        }
+        // Codex R8 P1-2: same unresolved-bare-launcher fail-closed guard as
+        // `prepare_launch`, applied before `Command::new` so the no-FD command
+        // builder cannot spawn an ambient-PATH bare launcher either.
+        if self.cgroup.is_some()
+            && self.program.components().count() <= 1
+            && !self.env.contains_key("PATH")
+        {
+            return Err(SandboxError::BackendValidation(
+                "scoped execution plan retains an unresolved bare launcher without PATH in plan env; \
+                 refusing launch without probed systemd version capability"
+                    .to_string(),
+            ));
         }
         let mut command = std::process::Command::new(&self.program);
         command.args(&argv);
@@ -1668,6 +1719,370 @@ mod r7_backend_tests {
                 .parent()
                 .and_then(Path::parent)
                 .unwrap_or(&cargo_bin),
+        );
+    }
+}
+
+/// Codex R8 P1-2 launch-guard and P2-3 implicit-workload-boundary coverage.
+#[cfg(all(test, unix))]
+mod r8_backend_tests {
+    use super::*;
+
+    fn r8_os_words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(|word| OsString::from(*word)).collect()
+    }
+
+    fn r8_cgroup() -> CgroupV2Plan {
+        CgroupV2Plan {
+            scope_name: "r8-guard-scope".to_string(),
+            properties: Vec::new(),
+            delegated: false,
+            slice: None,
+        }
+    }
+
+    fn r8_legacy_cargo_dir(src: &str) -> AuditedDir {
+        AuditedDir {
+            src: PathBuf::from(src),
+            dst: PathBuf::from("/opt/r8-cargo/bin"),
+            kind: AuditedSourceKind::LegacyDirectory,
+            dev: 0,
+            ino: 0,
+            is_gate: true,
+            known_sockets: Vec::new(),
+            shield_roots: Vec::new(),
+            approved_root: None,
+            check_sockets: true,
+            allow_cargo_exception: None,
+        }
+    }
+
+    // ---- R8 P1-2: unresolved bare scoped launcher guard --------------------
+
+    #[test]
+    fn r8_p1_2_scoped_bare_unresolved_plan_is_rejected_by_both_builders() {
+        // A cgroup-scoped plan whose program is a bare word absent from the
+        // hardcoded defpath and whose env omits PATH must fail in BOTH command
+        // builders with BackendValidation BEFORE any Command is constructed.
+        let plan = ExecutionPlan {
+            program: PathBuf::from("nonexistent-systemd-run-r8"),
+            argv: r8_os_words(&["--user", "--scope", "--"]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: Some(r8_cgroup()),
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+
+        let build_err = plan
+            .build_command()
+            .expect_err("build_command must reject the unresolved bare scoped launcher");
+        let build_msg = build_err.to_string();
+        assert!(
+            build_msg.contains("unresolved bare launcher"),
+            "build_command error must name the guard: {build_msg}"
+        );
+
+        let prepare_err = plan
+            .prepare_launch()
+            .expect_err("prepare_launch must reject the unresolved bare scoped launcher");
+        let prepare_msg = prepare_err.to_string();
+        assert!(
+            prepare_msg.contains("unresolved bare launcher"),
+            "prepare_launch error must name the guard: {prepare_msg}"
+        );
+    }
+
+    #[test]
+    fn r8_p1_2_guard_does_not_fire_for_absolute_explicit_path_or_unscoped() {
+        // Positive controls pin the guard's exact conditions: an absolute
+        // resolved launcher, an explicit plan PATH (even without resolving the
+        // bare word here), or no cgroup scope all build successfully.
+        let absolute = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/systemd-run"),
+            argv: r8_os_words(&["--user", "--scope"]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: Some(r8_cgroup()),
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        assert!(absolute.build_command().is_ok(), "absolute program passes");
+        assert!(
+            absolute.prepare_launch().is_ok(),
+            "absolute program prepares"
+        );
+
+        let explicit_path = ExecutionPlan {
+            program: PathBuf::from("systemd-run"),
+            argv: r8_os_words(&["--user", "--scope"]),
+            env: BTreeMap::from([("PATH".to_string(), OsString::from("/usr/bin"))]),
+            workdir: None,
+            cgroup: Some(r8_cgroup()),
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        assert!(
+            explicit_path.build_command().is_ok(),
+            "an explicit plan PATH is the caller's validated choice"
+        );
+
+        let unscoped = ExecutionPlan {
+            program: PathBuf::from("bwrap"),
+            argv: r8_os_words(&["--die-with-parent"]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: Vec::new(),
+        };
+        assert!(
+            unscoped.build_command().is_ok(),
+            "unscoped bwrap plans are not subject to the systemd launcher guard"
+        );
+    }
+
+    // ---- R8 P2-3: scanner stops at the implicit workload boundary ----------
+
+    #[test]
+    fn r8_p2_3_scanner_stops_at_implicit_slash_command() {
+        // No explicit bwrap `--`: after the real `--ro-bind` triple the
+        // implicit workload command `/bin/echo` ends the option stream; the
+        // trailing `--ro-bind <same pair>` is a workload argument and must not
+        // be recorded as a bwrap option.
+        let argv = r8_os_words(&[
+            "--ro-bind",
+            "/r8/src",
+            "/r8/dst",
+            "/bin/echo",
+            "--ro-bind",
+            "/r8/src",
+            "/r8/dst",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, false);
+        let recorded: Vec<(usize, &str)> = scan
+            .options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect();
+        assert_eq!(recorded, vec![(0, "--ro-bind")]);
+        assert_eq!(scan.bwrap_dashdash, None);
+    }
+
+    #[test]
+    fn r8_p2_3_scanner_stops_at_bare_env_assignment() {
+        // A bare `FOO=bar` workload token (no leading dash) stops the scan
+        // BEFORE the `--flag=value` arm; the later `--ro-bind` is workload
+        // argv and is not recorded.
+        let argv = r8_os_words(&[
+            "--die-with-parent",
+            "FOO=bar",
+            "--ro-bind",
+            "/r8/src",
+            "/r8/dst",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, false);
+        let recorded: Vec<(usize, &str)> = scan
+            .options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect();
+        assert_eq!(recorded, vec![(0, "--die-with-parent")]);
+        assert_eq!(scan.bwrap_dashdash, None);
+    }
+
+    #[test]
+    fn r8_p2_3_scanner_boundary_works_after_systemd_separator() {
+        // Scoped layout: the scan starts after the systemd `--` + bwrap word;
+        // the implicit `/bin/echo` boundary still halts before the workload
+        // decoy `--ro-bind`.
+        let argv = r8_os_words(&[
+            "--unit",
+            "r8-scope",
+            "--",
+            "/usr/bin/bwrap",
+            "--ro-bind",
+            "/r8/src",
+            "/r8/dst",
+            "/bin/echo",
+            "--ro-bind",
+            "/r8/ws",
+            "/r8/wd",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, true);
+        let recorded: Vec<(usize, &str)> = scan
+            .options
+            .iter()
+            .map(|(index, name)| (*index, *name))
+            .collect();
+        assert_eq!(recorded, vec![(4, "--ro-bind")]);
+        assert_eq!(scan.bwrap_dashdash, None);
+    }
+
+    #[test]
+    fn r8_p2_3_scanner_unknown_option_halts_before_later_options() {
+        // Conservative None arm: an unknown dash option ends the scan rather
+        // than guessing its arity and reaching later known mount options.
+        let argv = r8_os_words(&[
+            "--die-with-parent",
+            "--totally-unknown-r8",
+            "--ro-bind",
+            "/r8/src",
+            "/r8/dst",
+        ]);
+        let scan = super::bwrap_option_positions(&argv, false);
+        let indices: Vec<usize> = scan.options.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, vec![0]);
+    }
+
+    #[test]
+    fn r8_p2_3_mask_rewrite_chooses_real_slot_before_echo_boundary() {
+        // The legacy index-less rewrite must match the LEADING real
+        // `--ro-bind` triple (the only one the scanner sees). The trailing
+        // identical triple after the implicit `/bin/echo` is a workload
+        // argument and must survive byte-for-byte; exactly one fd splice.
+        let src = PathBuf::from("/r8-p2-3/mask-src");
+        let dst = PathBuf::from("/r8-p2-3/mask-dst");
+        let mut argv = r8_os_words(&[
+            "--ro-bind",
+            "/r8-p2-3/mask-src",
+            "/r8-p2-3/mask-dst",
+            "/bin/echo",
+            "--ro-bind",
+            "/r8-p2-3/mask-src",
+            "/r8-p2-3/mask-dst",
+        ]);
+        super::rewrite_mask_slot_to_fd(&mut argv, &src, &dst, 42, false)
+            .expect("the leading real --ro-bind slot must rewrite");
+        let words: Vec<String> = argv
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(words[0], "--perms");
+        assert_eq!(words[1], "0444");
+        assert_eq!(words[2], "--ro-bind-data");
+        assert_eq!(words[3], "42");
+        assert_eq!(words[4], "/r8-p2-3/mask-dst");
+        // Implicit command and the trailing workload decoy triple intact.
+        assert_eq!(words[5], "/bin/echo");
+        assert_eq!(words[6], "--ro-bind");
+        assert_eq!(words[7], "/r8-p2-3/mask-src");
+        assert_eq!(words[8], "/r8-p2-3/mask-dst");
+        assert_eq!(
+            words
+                .iter()
+                .filter(|w| w.as_str() == "--ro-bind-data")
+                .count(),
+            1
+        );
+        assert_eq!(
+            words.iter().filter(|w| w.as_str() == "--ro-bind").count(),
+            1,
+            "only the trailing workload decoy --ro-bind may remain"
+        );
+    }
+
+    #[test]
+    fn r8_p2_3_mask_rewrite_stops_at_bare_assignment_boundary() {
+        // Same guarantee with a bare `FOO=bar` boundary token.
+        let src = PathBuf::from("/r8-p2-3/mask-src-2");
+        let dst = PathBuf::from("/r8-p2-3/mask-dst-2");
+        let mut argv = r8_os_words(&[
+            "--ro-bind",
+            "/r8-p2-3/mask-src-2",
+            "/r8-p2-3/mask-dst-2",
+            "FOO=bar",
+            "--ro-bind",
+            "/r8-p2-3/mask-src-2",
+            "/r8-p2-3/mask-dst-2",
+        ]);
+        super::rewrite_mask_slot_to_fd(&mut argv, &src, &dst, 7, false)
+            .expect("leading slot rewrites across the FOO=bar boundary");
+        let words: Vec<String> = argv
+            .iter()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(words[2], "--ro-bind-data");
+        assert_eq!(words[3], "7");
+        assert_eq!(words[5], "FOO=bar");
+        assert_eq!(words[6], "--ro-bind");
+        assert_eq!(
+            words
+                .iter()
+                .filter(|w| w.as_str() == "--ro-bind-data")
+                .count(),
+            1
+        );
+        assert_eq!(
+            words.iter().filter(|w| w.as_str() == "--ro-bind").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn r8_p2_3_cargo_exception_ignores_trailing_bind_after_echo() {
+        // Inference for a legacy (None flag) cargo dir sees only the leading
+        // read-only `--ro-bind`; the trailing writable `--bind <same src>`
+        // is a workload argument after the implicit `/bin/echo` and must not
+        // flip the inference to fail-closed false.
+        let src = "/r8-p2-3/cargo-bin-echo";
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv: r8_os_words(&[
+                "--ro-bind",
+                src,
+                "/opt/r8-cargo/bin",
+                "/bin/echo",
+                "--bind",
+                src,
+                "/workload/cargo-bin",
+            ]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: vec![r8_legacy_cargo_dir(src)],
+        };
+        let dir = &plan.audited_dirs[0];
+        assert!(
+            plan.effective_cargo_exception(dir),
+            "leading --ro-bind before /bin/echo grants the cargo exception; \
+             the trailing workload --bind must be ignored"
+        );
+    }
+
+    #[test]
+    fn r8_p2_3_cargo_exception_ignores_trailing_bind_after_assignment() {
+        // Same boundary via a bare `FOO=bar` token.
+        let src = "/r8-p2-3/cargo-bin-env";
+        let plan = ExecutionPlan {
+            program: PathBuf::from("/usr/bin/bwrap"),
+            argv: r8_os_words(&[
+                "--ro-bind",
+                src,
+                "/opt/r8-cargo/bin",
+                "FOO=bar",
+                "--bind",
+                src,
+                "/workload/cargo-bin",
+            ]),
+            env: BTreeMap::new(),
+            workdir: None,
+            cgroup: None,
+            notes: Vec::new(),
+            pinned_mounts: Vec::new(),
+            audited_dirs: vec![r8_legacy_cargo_dir(src)],
+        };
+        let dir = &plan.audited_dirs[0];
+        assert!(
+            plan.effective_cargo_exception(dir),
+            "leading --ro-bind before FOO=bar grants the cargo exception; \
+             the trailing workload --bind must be ignored"
         );
     }
 }

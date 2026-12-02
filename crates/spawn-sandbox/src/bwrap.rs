@@ -1267,20 +1267,22 @@ fn enforce_socket_mask(profile: &SandboxProfile) -> Result<Vec<AuditedDir>, Sand
         });
     }
 
-    // Codex R5 P1-3: the directory-identity set is PER BIND. Each generic
-    // bind independently walks its own source tree, adjudicates socket
+    // Codex R5 P1-3: the directory-identity tracker is PER BIND. Each
+    // generic bind independently walks its own source tree, adjudicates socket
     // coverage under its OWN destination, and stores the FULL set of
-    // discovered sockets on its record. Codex R6 P1-3: the set is the
+    // discovered sockets on its record. Codex R6 P1-3: the tracker is the
     // active-ancestor stack of the DFS event walk (insert on enter, remove on
     // exit), so the same `(dev, ino)` exposed through two non-ancestor paths
     // (submounts / hard-linked directory trees) is walked under every path.
     // Codex R7 P1-2: identity is the mount-aware triple `(mnt_id, dev, ino)`;
     // an ancestor bind of a directory onto its own descendant shares dev:ino
     // with the root frame but has a distinct mnt_id, so the anchor exposure
-    // is walked instead of being collapsed into the root frame.
+    // is walked instead of being collapsed into the root frame. Codex R8
+    // P1-1: a missing Linux mount id on a repeated `(dev, ino)` fails closed
+    // in the shared `ActiveAncestorDirs` helper.
     let mut audited_dirs = Vec::new();
     for bind in &dir_binds {
-        let mut active_ancestors: BTreeSet<(u64, u64, u64)> = BTreeSet::new();
+        let mut active_ancestors = ActiveAncestorDirs::new();
         if let Some(record) = audit_one_generic_bind(profile, bind, &mut active_ancestors, mask_on)?
         {
             audited_dirs.push(record);
@@ -1386,7 +1388,7 @@ fn earlier_tmpfs_shield_roots(profile: &SandboxProfile, bind_idx: usize) -> Vec<
 /// tree under THIS bind's destination, and return the rich [`AuditedDir`]
 /// record for every non-exempt bind (Codex R5 P1-4; R6 P1-3/P1-4/P1-5).
 ///
-/// `active_ancestors` is the per-bind DFS active-identity stack used by
+/// `active_ancestors` is the per-bind DFS active-identity tracker used by
 /// [`audit_tree_sockets`]. `socket_audit` is `false` for gate profiles whose
 /// `mask_host_sockets` is disabled: classification and launch records are
 /// still produced, but no socket walk/coverage adjudication runs.
@@ -1394,7 +1396,7 @@ fn earlier_tmpfs_shield_roots(profile: &SandboxProfile, bind_idx: usize) -> Vec<
 fn audit_one_generic_bind(
     profile: &SandboxProfile,
     bind: &DirBind,
-    active_ancestors: &mut BTreeSet<(u64, u64, u64)>,
+    active_ancestors: &mut ActiveAncestorDirs,
     socket_audit: bool,
 ) -> Result<Option<AuditedDir>, SandboxError> {
     let class = classify_generic_bind_source(bind)?;
@@ -2227,7 +2229,7 @@ fn verify_known_sockets(
     is_gate: bool,
 ) -> Result<(), SandboxError> {
     let _ = is_gate;
-    let mut visited = BTreeSet::new();
+    let mut visited = ActiveAncestorDirs::new();
     let current_sockets =
         audit_tree_sockets(walk_root, is_etc_subtree(identity_root), &mut visited)?;
     for socket in current_sockets {
@@ -2343,29 +2345,146 @@ fn socket_covered_by_later_mount(
     false
 }
 
-/// One event of the explicit-stack socket walk (Codex R6 P1-3).
+/// Decision from [`ActiveAncestorDirs::enter`] for one walked directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AncestorEnter {
+    /// The directory is a new active frame (or a proven distinct bind-mount
+    /// alias of an active `(dev, ino)`); its mount id was pushed and the
+    /// caller must schedule an [`ActiveAncestorDirs::exit`] on leave.
+    Proceed,
+    /// The repeated `(dev, ino)` carries a mount id equal to an active frame:
+    /// a proven same-mount cycle (submount loop); the branch must be skipped
+    /// and NO exit is scheduled (nothing was pushed for this Enter).
+    CycleSkip,
+}
+
+/// DFS active-ancestor tracker shared by the socket walk
+/// ([`audit_tree_sockets`]) and the credential-tree walk
+/// (`profile::scan_tree_for_secret_entries`); Codex R8 P1-1.
+///
+/// The map is keyed by `(st_dev, st_ino)`; each key holds the stack of mount
+/// ids (`Option<u64>`) of the currently-active ancestor directories that share
+/// that `(dev, ino)`. A `None` mount id means the kernel mount identity could
+/// not be obtained (`linux_directory_mount_id` returned `None`).
+///
+/// Adjudication on Enter for a repeated `(dev, ino)`:
+/// * current `Some(m)` and an active frame already holds `Some(m)` ->
+///   [`AncestorEnter::CycleSkip`] (proven same-mount cycle);
+/// * current `Some(m)` and EVERY active frame is a known `Some(prev)` with
+///   `prev != m` -> a distinct bind mount of the same `(dev, ino)` (e.g. an
+///   ancestor bind aliased onto a descendant): push and [`AncestorEnter::Proceed`];
+/// * on Linux, if the current mount id or any active frame is `None`, the
+///   topology is ambiguous between a same-mount cycle and a distinct
+///   non-recursive ancestor-bind exposure -> fail closed with
+///   [`SandboxError::BackendValidation`].
+///
+/// On non-Linux the identity helper synthesizes `Some(0)`, so `(dev, ino)`
+/// cycle breaking is preserved without a Linux mount-id source.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveAncestorDirs {
+    active: BTreeMap<(u64, u64), Vec<Option<u64>>>,
+}
+
+impl ActiveAncestorDirs {
+    /// Create an empty active-ancestor tracker.
+    pub(crate) fn new() -> Self {
+        Self {
+            active: BTreeMap::new(),
+        }
+    }
+
+    /// Record entering a directory with kernel identity `(mnt_id, dev, ino)`.
+    pub(crate) fn enter(
+        &mut self,
+        mnt_id: Option<u64>,
+        dev: u64,
+        ino: u64,
+    ) -> Result<AncestorEnter, SandboxError> {
+        let key = (dev, ino);
+        let Some(stack) = self.active.get_mut(&key) else {
+            // First active directory with this (dev, ino).
+            self.active.insert(key, vec![mnt_id]);
+            return Ok(AncestorEnter::Proceed);
+        };
+        if let Some(m) = mnt_id {
+            if stack.contains(&Some(m)) {
+                // A frame with the SAME mount id is already an active
+                // ancestor: a proven same-mount cycle.
+                return Ok(AncestorEnter::CycleSkip);
+            }
+            if stack
+                .iter()
+                .all(|active| matches!(active, Some(prev) if *prev != m))
+            {
+                // Every active frame is a KNOWN, DISTINCT mount id: this is a
+                // distinct bind mount sharing (dev, ino), not a cycle.
+                stack.push(Some(m));
+                return Ok(AncestorEnter::Proceed);
+            }
+        }
+        // Ambiguous repeated (dev, ino): the current mount id is unknown or
+        // an active frame's mount id is unknown. On Linux we cannot prove
+        // whether this is a same-mount cycle or a distinct ancestor-bind
+        // exposure; fail closed (Codex R8 P1-1).
+        #[cfg(target_os = "linux")]
+        {
+            Err(SandboxError::BackendValidation(format!(
+                "cannot adjudicate repeated directory identity (st_dev={dev}, st_ino={ino}) \
+                 among active ancestors: a Linux mount id is unavailable for the current or an \
+                 active directory; refusing to walk a potentially cyclic or ancestor-bind \
+                 topology without a proven mount identity"
+            )))
+        }
+        // Non-Linux production identities are always `Some(0)`; a `None` here
+        // is unreachable from the real stat path. Terminate conservatively as
+        // a cycle skip so the walk cannot loop.
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(AncestorEnter::CycleSkip)
+        }
+    }
+
+    /// Remove the most recent active frame for `(dev, ino)` (DFS leave).
+    pub(crate) fn exit(&mut self, dev: u64, ino: u64) {
+        let key = (dev, ino);
+        if let Some(stack) = self.active.get_mut(&key) {
+            stack.pop();
+            if stack.is_empty() {
+                self.active.remove(&key);
+            }
+        }
+    }
+}
+
+/// One event of the explicit-stack socket walk (Codex R6 P1-3; R8 P1-1
+/// depth bound and shared active-ancestor tracker).
 enum SocketWalkEvent {
-    /// Enter a directory path: stat it, join the active-ancestor set, and
-    /// enumerate its entries.
-    Enter(PathBuf),
-    /// Leave a directory whose kernel identity was inserted on enter; remove
-    /// that identity from the active-ancestor set so a later NON-ancestor
-    /// exposure of the same `(mnt_id, dev, ino)` (a sibling submount or a
-    /// second bind of the same tree) is walked again under its own path.
-    Exit(Option<(u64, u64, u64)>),
+    /// Enter a directory at the given depth from the walk root (root = 0):
+    /// stat it, adjudicate the active-ancestor identity, and enumerate entries.
+    Enter { path: PathBuf, depth: usize },
+    /// Leave a directory whose kernel identity was inserted on enter; pop the
+    /// matching `(dev, ino)` stack frame so a later NON-ancestor exposure of
+    /// the same identity (a sibling submount or a second bind of the same tree)
+    /// is walked again under its own path.
+    Exit { dev: u64, ino: u64 },
 }
 
 /// Recursively walk `root` with an explicit event stack (never following
 /// symlink directories) and return the host paths of every Unix domain
 /// socket inode.
 ///
-/// `active` is the DFS active-ancestor identity set `(mnt_id, st_dev,
-/// st_ino)`: a directory identity is inserted on Enter and removed on Exit,
-/// so true ancestor cycles (a directory reached again through a submount loop)
-/// are broken while distinct non-ancestor paths to the same identity within
-/// one bind are ALL visited under every exposed sandbox path (Codex R6 P1-3).
-/// The mount id disambiguates bind mounts that share `(dev, ino)` (Codex R7
-/// P1-2, e.g. an ancestor bind of a directory onto its own descendant).
+/// `active` is the DFS active-ancestor tracker shared with the credential
+/// tree walk: each entered directory is adjudicated by
+/// [`ActiveAncestorDirs::enter`] against `(mnt_id, st_dev, st_ino)` and its
+/// frame is removed on Exit, so true ancestor cycles (a directory reached
+/// again through a submount loop) are broken while distinct non-ancestor
+/// paths to the same identity within one bind are ALL visited under every
+/// exposed sandbox path (Codex R6 P1-3). The mount id disambiguates bind
+/// mounts that share `(dev, ino)` (Codex R7 P1-2, e.g. an ancestor bind of a
+/// directory onto its own descendant); when the Linux mount id is unavailable
+/// for a repeated `(dev, ino)` the walk fails closed (Codex R8 P1-1).
+/// Depth is bounded by [`crate::profile::MAX_AUDIT_TREE_DEPTH`] (256),
+/// matching the credential scan.
 /// The returned list is sorted and de-duplicated by path.
 ///
 /// Permission-denied handling (Codex R4 P1-3/P2-1):
@@ -2383,28 +2502,44 @@ enum SocketWalkEvent {
 fn audit_tree_sockets(
     root: &Path,
     etc_subtree: bool,
-    active: &mut BTreeSet<(u64, u64, u64)>,
+    active: &mut ActiveAncestorDirs,
 ) -> Result<Vec<PathBuf>, SandboxError> {
     let mut found = Vec::new();
-    let mut stack: Vec<SocketWalkEvent> = vec![SocketWalkEvent::Enter(root.to_path_buf())];
+    let mut stack: Vec<SocketWalkEvent> = vec![SocketWalkEvent::Enter {
+        path: root.to_path_buf(),
+        depth: 0,
+    }];
     while let Some(event) = stack.pop() {
         match event {
-            SocketWalkEvent::Exit(identity) => {
-                if let Some(identity) = identity {
-                    active.remove(&identity);
-                }
+            SocketWalkEvent::Exit { dev, ino } => {
+                active.exit(dev, ino);
             }
-            SocketWalkEvent::Enter(current) => {
+            SocketWalkEvent::Enter {
+                path: current,
+                depth,
+            } => {
+                if depth > crate::profile::MAX_AUDIT_TREE_DEPTH {
+                    return Err(SandboxError::BackendValidation(format!(
+                        "socket audit tree `{}` exceeds maximum depth {}; refusing to walk a \
+                         potentially cyclic bind-mount topology",
+                        current.display(),
+                        crate::profile::MAX_AUDIT_TREE_DEPTH
+                    )));
+                }
                 let identity = audit_directory_identity(&current)?;
-                if let Some(identity) = identity {
-                    if !active.insert(identity) {
-                        // Same kernel identity is already an active ancestor: a
-                        // real cycle (submount loop / directory hard-link loop);
-                        // skip this branch. No Exit event is pushed because this
-                        // Enter did not insert.
-                        continue;
+                if let Some((mnt_id, dev, ino)) = identity {
+                    match active.enter(mnt_id, dev, ino)? {
+                        AncestorEnter::Proceed => {
+                            stack.push(SocketWalkEvent::Exit { dev, ino });
+                        }
+                        AncestorEnter::CycleSkip => {
+                            // Same mount identity is already an active ancestor:
+                            // a real cycle (submount loop / directory hard-link
+                            // loop); skip this branch. No Exit event is pushed
+                            // because this Enter did not insert a frame.
+                            continue;
+                        }
                     }
-                    stack.push(SocketWalkEvent::Exit(Some(identity)));
                 }
                 let entries = match std::fs::read_dir(&current) {
                     Ok(entries) => entries,
@@ -2412,13 +2547,13 @@ fn audit_tree_sockets(
                         // `Ok(())` means the directory must be skipped (missing or
                         // un-traversable /etc subtree); any other outcome is fatal.
                         // The pushed Exit event still fires and releases the
-                        // active identity.
+                        // active frame.
                         audit_read_dir_error(&current, &error, etc_subtree)?;
                         continue;
                     }
                 };
                 for entry in entries {
-                    audit_socket_entry(entry, &current, &mut found, &mut stack)?;
+                    audit_socket_entry(entry, &current, depth, &mut found, &mut stack)?;
                 }
             }
         }
@@ -2428,17 +2563,20 @@ fn audit_tree_sockets(
     Ok(found)
 }
 
-/// Read the Linux mount ID of the mount that backs `path` (Codex R7 P1-2).
+/// Read the Linux mount ID of the mount that backs `path` (Codex R7 P1-2;
+/// R8 P1-1 makes absence explicit).
 ///
 /// The preferred path is `statx(STATX_MNT_ID)` (kernel >= 5.8); when the
 /// kernel/`statx` mask does not report the mount id (for example kernel
 /// 5.4.143 on the gate host, where `STATX_MNT_ID` is unknown), fall back to an
 /// `O_PATH|O_NOFOLLOW` open and parse `mnt_id:` from `/proc/self/fdinfo/<fd>`.
 /// The fallback uses only safe rustix wrappers (the crate forbids `unsafe`).
-/// Returns `0` when neither source is available; callers still keep the
-/// `(dev, ino)` pair so identity tracking degrades to the R6 behavior.
+/// Returns `Some(id)` when EITHER source yields a mount id; returns `None`
+/// when neither does. Callers (`ActiveAncestorDirs`) fail closed on a
+/// repeated `(dev, ino)` whose mount identity is unknown rather than
+/// collapsing distinct bind mounts onto a synthetic `0`.
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_directory_mount_id(path: &Path) -> u64 {
+pub(crate) fn linux_directory_mount_id(path: &Path) -> Option<u64> {
     if let Ok(stx) = rustix::fs::statx(
         rustix::fs::CWD,
         path,
@@ -2446,7 +2584,7 @@ pub(crate) fn linux_directory_mount_id(path: &Path) -> u64 {
         rustix::fs::StatxFlags::BASIC_STATS | rustix::fs::StatxFlags::MNT_ID,
     ) && stx.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0
     {
-        return stx.stx_mnt_id;
+        return Some(stx.stx_mnt_id);
     }
     if let Ok(fd) = rustix::fs::open(
         path,
@@ -2460,32 +2598,37 @@ pub(crate) fn linux_directory_mount_id(path: &Path) -> u64 {
                 if let Some(value) = line.strip_prefix("mnt_id:")
                     && let Ok(mount_id) = value.trim().parse::<u64>()
                 {
-                    return mount_id;
+                    return Some(mount_id);
                 }
             }
         }
     }
-    0
+    None
 }
 
-/// Non-Linux platforms have no mount-id source; the triple collapses to
-/// `(0, dev, ino)`.
+/// Non-Linux platforms have no Linux mount-id source; synthesize `Some(0)`
+/// so the shared tracker still breaks cycles on `(dev, ino)` without requiring
+/// a Linux mount id (Codex R8 P1-1).
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn linux_directory_mount_id(_path: &Path) -> u64 {
-    0
+pub(crate) fn linux_directory_mount_id(_path: &Path) -> Option<u64> {
+    Some(0)
 }
 
 /// Stat a walked directory and return its kernel identity triple
-/// `(mnt_id, st_dev, st_ino)` (Codex R7 P1-2).
+/// `(mnt_id, st_dev, st_ino)` (Codex R7 P1-2; R8 P1-1 `mnt_id` is
+/// `Option<u64>`).
 ///
 /// The mount id distinguishes bind mounts that share the same `(dev, ino)`
 /// (an ancestor bind of a directory onto its own descendant, or a sibling
-/// bind of one tree). Returns `None` when the path is missing, is not a
-/// directory, or the platform has no kernel identity tracking (non-Unix); the
-/// caller then walks the directory without active-cycle tracking.
+/// bind of one tree). `mnt_id` is `None` on Linux when neither `statx` nor
+/// `/proc/self/fdinfo` yields one; the shared active-ancestor tracker then
+/// fails closed if that identity repeats among active ancestors. Returns
+/// `None` for the whole identity when the path is missing, is not a directory,
+/// or the platform has no kernel identity tracking (non-Unix); the caller then
+/// walks the directory without active-cycle tracking.
 pub(crate) fn audit_directory_identity(
     current: &Path,
-) -> Result<Option<(u64, u64, u64)>, SandboxError> {
+) -> Result<Option<(Option<u64>, u64, u64)>, SandboxError> {
     match std::fs::symlink_metadata(current) {
         Ok(metadata) => {
             if !metadata.file_type().is_dir() {
@@ -2567,10 +2710,11 @@ fn audit_read_dir_error(
 
 /// Classify one directory entry: record socket inodes (including best-effort
 /// symlinks-to-sockets) and push real subdirectories onto the walk event
-/// stack.
+/// stack at `parent_depth + 1`.
 fn audit_socket_entry(
     entry: std::io::Result<std::fs::DirEntry>,
     current: &Path,
+    parent_depth: usize,
     found: &mut Vec<PathBuf>,
     stack: &mut Vec<SocketWalkEvent>,
 ) -> Result<(), SandboxError> {
@@ -2599,7 +2743,10 @@ fn audit_socket_entry(
         return Ok(());
     }
     if file_type.is_dir() {
-        stack.push(SocketWalkEvent::Enter(path));
+        stack.push(SocketWalkEvent::Enter {
+            path,
+            depth: parent_depth + 1,
+        });
     }
     Ok(())
 }
@@ -2687,11 +2834,16 @@ fn systemd_scope_prefix(
     prefix
 }
 
-/// Identity key for a probed launcher path (Codex R6 P2-1).
+/// Identity key for a probed launcher path (Codex R6 P2-1; R8 P2-1 adds the
+/// validated environment map).
 ///
 /// The probe cache must invalidate when the program at a path is replaced
 /// (same path, new inode/mtime), so entries are keyed by the path plus its
 /// `(dev, ino, mtime_nanos)` identity rather than the path spelling alone.
+/// Codex R8 P2-1 additionally keys by the exact `plan_env` handed to the
+/// probe: a wrapper script at a stable path may resolve a helper through
+/// `PATH`, so the same program identity probed with `PATH=/empty` and with
+/// `PATH=<helper-dir>` must be two distinct cache entries and re-probe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ProbeCacheKey {
     /// Program path the probe ran against.
@@ -2702,11 +2854,14 @@ struct ProbeCacheKey {
     ino: u64,
     /// Modification time in nanoseconds since the Unix epoch.
     mtime_nanos: u128,
+    /// Exact validated environment map used for the probe (R8 P2-1).
+    env: BTreeMap<String, OsString>,
 }
 
 impl ProbeCacheKey {
     /// Build the identity key for an existing regular program using FOLLOWING
-    /// metadata (Codex R7 P2-2).
+    /// metadata (Codex R7 P2-2), together with the probe environment (R8
+    /// P2-1).
     ///
     /// Returns `None` when the path cannot be stat'd or is not a regular
     /// file. Callers must never synthesize a zero-identity `(0, 0, 0)` key
@@ -2715,11 +2870,12 @@ impl ProbeCacheKey {
     /// resolved against the test/process CWD and usually fails), after which
     /// the probe spawned the bare word through the AMBIENT `PATH` and cached
     /// a key that no real resolved program could share.
-    fn try_for_path(path: &Path) -> Option<Self> {
+    fn try_for_path(path: &Path, plan_env: &BTreeMap<String, OsString>) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
         if !meta.is_file() {
             return None;
         }
+        let env = plan_env.clone();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2729,6 +2885,7 @@ impl ProbeCacheKey {
                 ino: meta.ino(),
                 mtime_nanos: u128::try_from(meta.mtime().max(0)).unwrap_or(0) * 1_000_000_000
                     + u128::try_from(meta.mtime_nsec().max(0)).unwrap_or(0),
+                env,
             })
         }
         #[cfg(not(unix))]
@@ -2744,6 +2901,7 @@ impl ProbeCacheKey {
                 dev: 0,
                 ino: 0,
                 mtime_nanos,
+                env,
             })
         }
     }
@@ -2776,7 +2934,7 @@ pub(crate) fn systemd_expand_environment_supported(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
 ) -> bool {
-    let Some(key) = ProbeCacheKey::try_for_path(program) else {
+    let Some(key) = ProbeCacheKey::try_for_path(program, plan_env) else {
         return false;
     };
     let cache = SYSTEMD_EXPAND_PROBE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
@@ -2792,8 +2950,41 @@ pub(crate) fn systemd_expand_environment_supported(
     supported
 }
 
+/// Resolve a bare program word by walking a byte-split `PATH`-style directory
+/// list, returning the canonicalized first regular executable file.
+#[cfg(unix)]
+fn resolve_bare_name_in_byte_dirs<'a>(
+    program: &Path,
+    mut dirs: impl Iterator<Item = &'a [u8]>,
+) -> Option<PathBuf> {
+    dirs.find_map(|dir_bytes| {
+        if dir_bytes.is_empty() {
+            // An empty PATH component is skipped (it must never mean CWD for
+            // the validated planner env).
+            return None;
+        }
+        let dir = Path::new(OsStr::from_bytes(dir_bytes));
+        let candidate = dir.join(program);
+        if let Ok(metadata) = std::fs::metadata(&candidate)
+            && metadata.is_file()
+            && metadata.mode() & 0o111 != 0
+        {
+            return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+        None
+    })
+}
+
+/// Hardcoded fallback default `PATH` for a bare launcher when the validated
+/// plan env omits `PATH` entirely (Codex R8 P1-2). It mirrors the historical
+/// libc `_PATH_DEFPATH` and is a compile-time constant: production code never
+/// reads the process environment (the env-boundary guard ratchets
+/// `std::env`).
+#[cfg(unix)]
+const BARE_PROGRAM_DEFPATH_DIRS: [&[u8]; 2] = [b"/bin", b"/usr/bin"];
+
 /// Resolve a configured launcher name against the validated outer
-/// environment's `PATH` (Codex R6 P2-1).
+/// environment's `PATH` (Codex R6 P2-1; R8 P1-2 defpath fallback).
 ///
 /// The planner never reads the process environment (the env-boundary guard
 /// forbids production `std::env` lookups); the only `PATH` consulted is the
@@ -2803,13 +2994,20 @@ pub(crate) fn systemd_expand_environment_supported(
 /// - A program word containing a path component separator is used as-is and
 ///   canonicalized when it exists (canonicalization failure keeps the raw
 ///   word).
-/// - A bare name is looked up left-to-right in the byte-split `PATH`; the
-///   first entry that is a regular file with any execute bit set wins and is
-///   canonicalized so the [`std::process::Command`] and the version probe hit
-///   the exact same inode.
+/// - A bare name with an explicit `PATH` entry in `plan_env` (including an
+///   empty string) is looked up LEFT-TO-RIGHT in that value ALONE: the
+///   validated env is authoritative and `PATH=""` / `PATH="/empty"` must not
+///   fall back to the system default directories.
+/// - A bare name with NO `PATH` key in `plan_env` is searched in the hardcoded
+///   [`BARE_PROGRAM_DEFPATH_DIRS`] (`/bin`, `/usr/bin`) so the default backend
+///   can resolve the host `systemd-run` without an ambient environment read.
+/// - The first entry that is a regular file with any execute bit set wins and
+///   is canonicalized so the [`std::process::Command`] and the version probe
+///   hit the exact same inode.
 ///
-/// Returns `None` when no usable executable is found; the caller then falls
-/// back to the configured program word (preserving the R5 behavior).
+/// Returns `None` when no usable executable is found; the caller then keeps
+/// the configured program word (preserving the R5/R7 fallback behavior and
+/// letting the launch guard reject an unresolved scoped bare launcher).
 pub(crate) fn resolve_program_in_env_path(
     program: &Path,
     plan_env: &BTreeMap<String, OsString>,
@@ -2817,25 +3015,19 @@ pub(crate) fn resolve_program_in_env_path(
     if program.components().count() > 1 {
         return Some(std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
     }
-    let path_value = plan_env.get("PATH")?;
     #[cfg(unix)]
     {
-        for dir_bytes in path_value.as_encoded_bytes().split(|&byte| byte == b':') {
-            if dir_bytes.is_empty() {
-                continue;
-            }
-            let dir = Path::new(OsStr::from_bytes(dir_bytes));
-            let candidate = dir.join(program);
-            if let Ok(metadata) = std::fs::metadata(&candidate)
-                && metadata.is_file()
-                && metadata.mode() & 0o111 != 0
-            {
-                return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
-            }
+        match plan_env.get("PATH") {
+            Some(path_value) => resolve_bare_name_in_byte_dirs(
+                program,
+                path_value.as_encoded_bytes().split(|&byte| byte == b':'),
+            ),
+            None => resolve_bare_name_in_byte_dirs(program, BARE_PROGRAM_DEFPATH_DIRS.into_iter()),
         }
     }
     #[cfg(not(unix))]
     {
+        let path_value = plan_env.get("PATH")?;
         for dir in path_value.to_string_lossy().split(':') {
             if dir.is_empty() {
                 continue;
@@ -2845,8 +3037,8 @@ pub(crate) fn resolve_program_in_env_path(
                 return Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
             }
         }
+        None
     }
-    None
 }
 
 /// Uncached probe implementation for [`systemd_expand_environment_supported`].
@@ -2941,13 +3133,13 @@ fn wrap_with_systemd(
 
 #[cfg(all(test, unix))]
 mod r4_bwrap_audit_tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::audit_tree_sockets;
+    use super::{ActiveAncestorDirs, AncestorEnter, audit_tree_sockets};
 
     static R4_INLINE_NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -2987,7 +3179,7 @@ mod r4_bwrap_audit_tests {
             mode: 0o700,
         };
 
-        let mut visited = BTreeSet::new();
+        let mut visited = ActiveAncestorDirs::new();
         let err = audit_tree_sockets(&root, true, &mut visited)
             .expect_err("searchable-but-unreadable /etc subtree must fail closed");
         let message = err.to_string();
@@ -3012,12 +3204,161 @@ mod r4_bwrap_audit_tests {
             mode: 0o700,
         };
 
-        let mut visited = BTreeSet::new();
+        let mut visited = ActiveAncestorDirs::new();
         let sockets = audit_tree_sockets(&root, true, &mut visited)
             .expect("a fully unsearchable /etc directory is tolerated");
         assert!(sockets.is_empty(), "{sockets:?}");
 
         drop(restore);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r8_p1_1_tracker_first_identity_and_exit_reuse() {
+        // Codex R8 P1-1: the first Enter for a fresh (dev, ino) always
+        // proceeds and records its mount id; after the matching Exit removes
+        // the frame the same identity may be entered again (a non-ancestor
+        // re-exposure of the tree under another path).
+        let mut tracker = ActiveAncestorDirs::new();
+        assert_eq!(
+            tracker
+                .enter(Some(100), 1, 200)
+                .expect("first enter proceeds"),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(1, 200);
+        assert_eq!(
+            tracker
+                .enter(Some(100), 1, 200)
+                .expect("re-enter after exit proceeds"),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(1, 200);
+    }
+
+    #[test]
+    fn r8_p1_1_tracker_matching_mount_id_is_cycle_skip() {
+        // Codex R8 P1-1: a repeated (dev, ino) whose current mount id equals
+        // an ACTIVE frame's mount id is a proven same-mount cycle ->
+        // CycleSkip, and the skip pushes no frame (so one Exit pops the outer
+        // frame and removes the key).
+        let mut tracker = ActiveAncestorDirs::new();
+        assert_eq!(
+            tracker.enter(Some(42), 7, 99).unwrap(),
+            AncestorEnter::Proceed
+        );
+        assert_eq!(
+            tracker.enter(Some(42), 7, 99).unwrap(),
+            AncestorEnter::CycleSkip
+        );
+        tracker.exit(7, 99);
+        assert_eq!(
+            tracker.enter(Some(42), 7, 99).unwrap(),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(7, 99);
+    }
+
+    #[test]
+    fn r8_p1_1_tracker_distinct_mount_ids_proceed_as_bind_alias() {
+        // Codex R8 P1-1: the same (dev, ino) reached through a DIFFERENT
+        // active mount id is a distinct bind mount (e.g. an ancestor bind
+        // aliased onto a descendant), not a cycle -> each distinct id pushes
+        // a Proceed frame; a later repeat of an already-active id skips.
+        let mut tracker = ActiveAncestorDirs::new();
+        assert_eq!(
+            tracker.enter(Some(100), 5, 500).unwrap(),
+            AncestorEnter::Proceed
+        );
+        assert_eq!(
+            tracker.enter(Some(200), 5, 500).unwrap(),
+            AncestorEnter::Proceed
+        );
+        assert_eq!(
+            tracker.enter(Some(300), 5, 500).unwrap(),
+            AncestorEnter::Proceed
+        );
+        assert_eq!(
+            tracker.enter(Some(200), 5, 500).unwrap(),
+            AncestorEnter::CycleSkip
+        );
+        // Three Proceed frames were pushed; LIFO exits release them all.
+        tracker.exit(5, 500);
+        tracker.exit(5, 500);
+        tracker.exit(5, 500);
+        assert_eq!(
+            tracker.enter(Some(100), 5, 500).unwrap(),
+            AncestorEnter::Proceed
+        );
+        tracker.exit(5, 500);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn r8_p1_1_tracker_none_current_mount_id_fails_closed_on_linux() {
+        // Codex R8 P1-1: on Linux a repeated (dev, ino) whose CURRENT mount
+        // id is unknown (None) while an active frame has a known id is
+        // ambiguous between a same-mount cycle and a distinct ancestor-bind
+        // exposure -> BackendValidation, never a silent walk.
+        let mut tracker = ActiveAncestorDirs::new();
+        assert_eq!(
+            tracker.enter(Some(100), 1, 2).unwrap(),
+            AncestorEnter::Proceed
+        );
+        let err = tracker
+            .enter(None, 1, 2)
+            .expect_err("unknown current mount id on a repeated identity must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("mount id is unavailable"),
+            "unexpected error message: {message}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn r8_p1_1_tracker_none_active_frame_mount_id_fails_closed_on_linux() {
+        // Codex R8 P1-1 (the other direction): an active frame whose mount id
+        // is None (identity unreadable at first enter) plus a known current
+        // id must also fail closed rather than assume the distinct bind path.
+        let mut tracker = ActiveAncestorDirs::new();
+        // A fresh key always inserts whatever mount id it was given, including
+        // None (the real walk only reaches the tracker after identity stat).
+        assert_eq!(tracker.enter(None, 3, 4).unwrap(), AncestorEnter::Proceed);
+        let err = tracker
+            .enter(Some(55), 3, 4)
+            .expect_err("unknown active mount id on a repeated identity must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("mount id is unavailable"),
+            "unexpected error message: {message}"
+        );
+    }
+
+    #[test]
+    fn r8_p1_1_socket_walk_rejects_tree_beyond_shared_depth_cap() {
+        // Codex R8 P1-1: the socket walk carries an explicit depth (root 0,
+        // child +1) and fails closed at `depth > MAX_AUDIT_TREE_DEPTH`
+        // (256), the SAME constant the credential scan uses. Build a chain
+        // of MAX+5 real nested directories; the directory at depth 257 trips
+        // the bound before enumeration.
+        let root = r4_inline_scratch("r8-depth");
+        let mut chain = root.clone();
+        for index in 0..(crate::profile::MAX_AUDIT_TREE_DEPTH + 5) {
+            chain = chain.join(format!("d{index:03}"));
+            fs::create_dir_all(&chain).expect("create nested depth fixture directory");
+        }
+        let err = audit_tree_sockets(&root, false, &mut ActiveAncestorDirs::new())
+            .expect_err("nesting beyond MAX_AUDIT_TREE_DEPTH must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("exceeds maximum depth"),
+            "expected depth-cap error, got: {message}"
+        );
+        assert!(
+            message.contains(&crate::profile::MAX_AUDIT_TREE_DEPTH.to_string()),
+            "error must name the shared cap: {message}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3257,12 +3598,15 @@ mod r6_p2_1_resolution_tests {
 
     #[test]
     fn r6_p2_1_resolve_without_usable_path_returns_none() {
-        // Codex R6 P2-1: missing PATH key, empty PATH, colon-only PATH, and
-        // PATH entries that contain no executable launcher all yield None so
-        // `wrap_with_systemd` falls back to the configured program word.
+        // Codex R6 P2-1 / R8 P1-2: an EXPLICIT empty/colon-only/missing/
+        // non-executable PATH yields None because the validated env is the
+        // exclusive search list. With the PATH key OMITTED, R8 falls back to
+        // the hardcoded `/bin:/usr/bin` defpath; a bare name absent from both
+        // still yields None (the real `systemd-run` defpath hit is covered by
+        // `r8_p1_2_omitted_path_resolves_defpath_systemd_run`).
         let no_path = BTreeMap::new();
         assert_eq!(
-            resolve_program_in_env_path(Path::new("systemd-run"), &no_path),
+            resolve_program_in_env_path(Path::new("n252-r8-no-defpath-launcher"), &no_path),
             None
         );
 
@@ -3389,17 +3733,22 @@ mod r6_p2_1_resolution_tests {
 
     #[test]
     fn r7_p2_2_bare_unresolvable_systemd_run_probes_nothing_and_keeps_raw_word() {
-        // Codex R7 P2-2: a bare `"systemd-run"` with an EMPTY validated env
-        // (no PATH key) cannot be resolved. The old code synthesized a zero
-        // identity cache key from the failed `symlink_metadata` and then
-        // spawned the bare word through the AMBIENT process PATH (which on a
-        // developer/CI host often contains a real systemd-run), producing a
-        // cached verdict under a bogus key and an expand flag the planner did
-        // not earn from the validated env. The new contract:
+        // Codex R7 P2-2 (updated by R8 P1-2): a bare `"systemd-run"` with an
+        // EXPLICIT empty validated `PATH` cannot be resolved — R8 makes an
+        // explicit `PATH` (even empty) the exclusive search list, so the
+        // hardcoded `/bin:/usr/bin` defpath is NOT consulted. The old code
+        // synthesized a zero identity cache key from the failed
+        // `symlink_metadata` and then spawned the bare word through the
+        // AMBIENT process PATH (which on a developer/CI host often contains a
+        // real systemd-run), producing a cached verdict under a bogus key and
+        // an expand flag the planner did not earn from the validated env. The
+        // contract now:
         //   * the probe predicate returns false immediately;
         //   * the process-wide cache gains NO key whose path is the bare word;
         //   * `wrap_with_systemd` returns the raw bare word as program and
         //     emits the scope prefix WITHOUT `--expand-environment=no`.
+        // (When the PATH key is entirely omitted, R8 P1-2 instead resolves the
+        // bare word through the hardcoded defpath — covered by the R8 tests.)
         let backend = super::BwrapBackend {
             systemd_run_program: PathBuf::from("systemd-run"),
             ..super::BwrapBackend::default()
@@ -3410,7 +3759,7 @@ mod r6_p2_1_resolution_tests {
             delegated: false,
             slice: None,
         };
-        let empty_env = BTreeMap::new();
+        let empty_env = BTreeMap::from([("PATH".to_string(), OsString::new())]);
         assert!(
             !systemd_expand_environment_supported(Path::new("systemd-run"), &empty_env),
             "bare unresolvable word must short-circuit to false"
@@ -3536,6 +3885,141 @@ mod r6_p2_1_resolution_tests {
             words[bwrap_pos + 1..].iter().any(|word| word == "--bind"),
             "bwrap args must follow the bwrap program word: {words:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r8_p1_2_omitted_path_resolves_defpath_systemd_run_and_matches_probe() {
+        // Codex R8 P1-2: when plan_env has NO PATH key, a bare
+        // `systemd-run` resolves through the hardcoded `/bin:/usr/bin`
+        // defpath to the real host binary (canonicalized), and the cached
+        // capability verdict equals the major version parsed directly from
+        // that same binary's `--version`.
+        let empty_env = BTreeMap::new();
+        let resolved = resolve_program_in_env_path(Path::new("systemd-run"), &empty_env)
+            .expect("omitted PATH must fall back to /bin:/usr/bin and find systemd-run");
+        assert!(
+            resolved == Path::new("/bin/systemd-run")
+                || resolved == Path::new("/usr/bin/systemd-run"),
+            "defpath resolution must be canonical under /bin or /usr/bin: {resolved:?}"
+        );
+        assert!(
+            resolved.ends_with("systemd-run"),
+            "resolved program must be the systemd-run launcher: {resolved:?}"
+        );
+
+        let output = std::process::Command::new(&resolved)
+            .arg("--version")
+            .env_clear()
+            .output()
+            .expect("run the real resolved systemd-run --version");
+        assert!(
+            output.status.success(),
+            "real systemd-run --version must succeed"
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        let major = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|token| token.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok())
+            .expect("parse the systemd major version from --version");
+        let expected_supported = major >= 254;
+        assert_eq!(
+            systemd_expand_environment_supported(&resolved, &empty_env),
+            expected_supported,
+            "probe verdict must match the real systemd major {major}"
+        );
+    }
+
+    #[test]
+    fn r8_p1_2_explicit_path_empty_or_missing_dir_never_uses_defpath() {
+        // Codex R8 P1-2: an explicit PATH key is the exclusive search list.
+        // `PATH=""` and `PATH="/nonexistent-r8-path-empty"` must NOT resolve
+        // the real `/usr/bin/systemd-run` (no defpath fallback), and the bare
+        // word must not create a probe-cache entry.
+        for path_value in ["", "/nonexistent-r8-path-empty"] {
+            let env = BTreeMap::from([("PATH".to_string(), OsString::from(path_value))]);
+            assert_eq!(
+                resolve_program_in_env_path(Path::new("systemd-run"), &env),
+                None,
+                "explicit PATH={path_value:?} must be the exclusive search list"
+            );
+            assert!(
+                !systemd_expand_environment_supported(Path::new("systemd-run"), &env),
+                "bare systemd-run under an exclusive non-usable PATH must short-circuit false"
+            );
+        }
+        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
+            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let guard = cache.lock().expect("probe cache lock");
+        assert!(
+            !guard.keys().any(|key| key.path == Path::new("systemd-run")),
+            "no cache key may be inserted for the unresolved bare word"
+        );
+    }
+
+    #[test]
+    fn r8_p2_1_probe_cache_key_rekeys_when_plan_env_changes_wrapper_helper() {
+        // Codex R8 P2-1: a FIXED wrapper path (same dev/ino/mtime) execs a
+        // helper resolved through the probe's PATH. With `PATH=<empty-dir>`
+        // the helper is absent so the wrapper exits non-zero and the verdict
+        // is false; with `PATH=<helper-dir>` the SAME wrapper finds the
+        // v255 helper and the verdict is true. Because ProbeCacheKey includes
+        // the exact env map, the second call is a cache miss and re-probes;
+        // an env-free key would have served the cached `false`.
+        let root = r6_resolve_scratch("env-key");
+        let wrapper_dir = root.join("wrapper-bin");
+        let empty_dir = root.join("empty-path");
+        let helper_dir = root.join("helper-bin");
+        fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+        fs::create_dir_all(&empty_dir).expect("empty path dir");
+        fs::create_dir_all(&helper_dir).expect("helper dir");
+
+        let helper = helper_dir.join("n252-r8-helper");
+        r6_write_stub(&helper, "systemd 255.4-1", 0o755);
+
+        let wrapper = wrapper_dir.join("systemd-run");
+        let wrapper_script = "#!/bin/sh\nexec n252-r8-helper \"$@\"\n";
+        fs::write(&wrapper, wrapper_script).expect("write env-sensitive wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper executable");
+
+        let env_no_helper = r6_path_env(&[&empty_dir]);
+        assert!(
+            !systemd_expand_environment_supported(&wrapper, &env_no_helper),
+            "wrapper without a PATH-found helper must probe false"
+        );
+
+        let env_with_helper = r6_path_env(&[&helper_dir]);
+        assert!(
+            systemd_expand_environment_supported(&wrapper, &env_with_helper),
+            "same wrapper with the helper dir on PATH must re-probe true (env is a cache key)"
+        );
+
+        // The cache must hold TWO distinct keys for the identical wrapper
+        // path (one per env map), carrying the two different verdicts.
+        let cache = super::SYSTEMD_EXPAND_PROBE_CACHE
+            .get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+        let guard = cache.lock().expect("probe cache lock");
+        let wrapper_keys: Vec<&super::ProbeCacheKey> =
+            guard.keys().filter(|key| key.path == wrapper).collect();
+        assert_eq!(
+            wrapper_keys.len(),
+            2,
+            "one cache entry per distinct plan_env for the same wrapper path: {wrapper_keys:?}"
+        );
+        let verdicts: Vec<bool> = wrapper_keys
+            .iter()
+            .map(|key| guard.get(*key).copied().expect("cached verdict"))
+            .collect();
+        assert!(
+            verdicts.contains(&false) && verdicts.contains(&true),
+            "the two env keys must carry the false and true verdicts: {verdicts:?}"
+        );
+        drop(guard);
 
         let _ = fs::remove_dir_all(&root);
     }
