@@ -29,40 +29,75 @@ export function defaultSessionView(): SessionView {
   };
 }
 
+/// R7 wire hygiene: a decoded JSON string must contain no NUL and no
+/// unpaired UTF-16 surrogate (lone high D800-DBFF or lone low DC00-DFFF).
+function wireStringOk(dslV: unknown): dslV is string {
+  if (typeof dslV !== "string") return false;
+  if (dslV.indexOf("\0") !== -1) return false;
+  for (let dslK = 0; dslK < dslV.length; dslK += 1) {
+    const dslC = dslV.charCodeAt(dslK);
+    if (dslC >= 0xd800 && dslC <= 0xdbff) {
+      if (dslK + 1 >= dslV.length) return false;
+      const dslL = dslV.charCodeAt(dslK + 1);
+      if (dslL < 0xdc00 || dslL > 0xdfff) return false;
+      dslK += 1;
+    } else if (dslC >= 0xdc00 && dslC <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// R7 whole-document hygiene for an already-parsed wire value: every string
+/// value and every object key passes `wireStringOk`; arrays/objects recurse.
+function wireDocOk(dslRaw: unknown): boolean {
+  if (typeof dslRaw === "string") return wireStringOk(dslRaw);
+  if (Array.isArray(dslRaw)) {
+    return dslRaw.every((dslItem) => wireDocOk(dslItem));
+  }
+  if (dslRaw !== null && typeof dslRaw === "object") {
+    const dslRec = dslRaw as Record<string, unknown>;
+    return Object.keys(dslRec).every((dslKey) =>
+      wireStringOk(dslKey) && wireDocOk(dslRec[dslKey]));
+  }
+  return true;
+}
+
 const KNOWN_SESSION_LIFECYCLE_KINDS = new Set<string>(["turn_started", "turn_completed", "stop_requested", "stop_confirmed"]);
 
 export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEvent {
+  if (!wireDocOk(raw)) return false;
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
   const rec = raw as Record<string, unknown>;
-  if (typeof rec.kind !== "string" || !KNOWN_SESSION_LIFECYCLE_KINDS.has(rec.kind)) return false;
-  switch (rec.kind) {
+  if (typeof rec["kind"] !== "string" || !KNOWN_SESSION_LIFECYCLE_KINDS.has(rec["kind"])) return false;
+  switch (rec["kind"]) {
     case "turn_started": {
       return (
-        typeof rec.session_id === "string" &&
-        typeof rec.turn === "number" && Number.isInteger(rec.turn) && Number.isSafeInteger(rec.turn) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
+        wireStringOk(rec["session_id"]) &&
+        typeof rec["turn"] === "number" && Number.isInteger(rec["turn"]) && Number.isSafeInteger(rec["turn"]) &&
+        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "turn_completed": {
       return (
-        typeof rec.session_id === "string" &&
-        typeof rec.turn === "number" && Number.isInteger(rec.turn) && Number.isSafeInteger(rec.turn) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
+        wireStringOk(rec["session_id"]) &&
+        typeof rec["turn"] === "number" && Number.isInteger(rec["turn"]) && Number.isSafeInteger(rec["turn"]) &&
+        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "stop_requested": {
       return (
-        typeof rec.session_id === "string" &&
-        typeof rec.command_id === "string" &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
+        wireStringOk(rec["session_id"]) &&
+        wireStringOk(rec["command_id"]) &&
+        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
       );
     }
     case "stop_confirmed": {
       return (
-        typeof rec.session_id === "string" &&
-        typeof rec.command_id === "string" &&
-        typeof rec.outcome === "string" && STOP_OUTCOME_VALUES.includes(rec.outcome) &&
-        typeof rec.at_ms === "number" && Number.isInteger(rec.at_ms) && Number.isSafeInteger(rec.at_ms)
+        wireStringOk(rec["session_id"]) &&
+        wireStringOk(rec["command_id"]) &&
+        typeof rec["outcome"] === "string" && STOP_OUTCOME_VALUES.includes(rec["outcome"]) &&
+        typeof rec["at_ms"] === "number" && Number.isInteger(rec["at_ms"]) && Number.isSafeInteger(rec["at_ms"])
       );
     }
     default:
@@ -70,32 +105,246 @@ export function isSessionLifecycleEvent(raw: unknown): raw is SessionLifecycleEv
   }
 }
 
+const dslNumSym: unique symbol = Symbol("dslExactNumber");
+type DslNumToken = { readonly [dslNumSym]: string };
+
+/// R7 PG17 numeric admission predicate (BigInt mirror of the Rust
+/// `dsl_r7_pg_number_ok`). Throws SyntaxError with the shared
+/// `exceeds the PostgreSQL numeric limits` diagnostic.
+function dslPgNumberOk(dslToken: string): void {
+  let dslP = 0;
+  if (dslToken.charCodeAt(dslP) === 45) dslP += 1; // '-'
+  const dslIntBegin = dslP;
+  const dslFirst = dslToken[dslP];
+  if (dslFirst === "0") {
+    dslP += 1;
+  } else if (dslFirst >= "1" && dslFirst <= "9") {
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+  } else {
+    throw new SyntaxError("invalid JSON number token: " + dslToken);
+  }
+  const dslIntLen = dslP - dslIntBegin;
+  if (dslIntLen > 1 && dslToken[dslIntBegin] === "0") {
+    throw new SyntaxError("invalid JSON number token: " + dslToken + " (leading zero)");
+  }
+  let dslFracLen = 0;
+  if (dslToken[dslP] === ".") {
+    dslP += 1;
+    const dslFracBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    dslFracLen = dslP - dslFracBegin;
+    if (dslFracLen === 0) {
+      throw new SyntaxError("invalid JSON number token: " + dslToken + " (digits required after '.')");
+    }
+  }
+  let dslExpMag = 0n;
+  let dslExpNeg = false;
+  if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+    dslP += 1;
+    if (dslToken[dslP] === "+") {
+      dslP += 1;
+    } else if (dslToken[dslP] === "-") {
+      dslExpNeg = true;
+      dslP += 1;
+    }
+    const dslExpBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+      // Saturate just above the admitted exponent cap so a million-digit
+      // exponent cannot drive quadratic BigInt growth; scanning still advances.
+      if (dslExpMag <= 1_073_741_823n) {
+        dslExpMag = dslExpMag * 10n + BigInt(dslToken.charCodeAt(dslP) - 48);
+        if (dslExpMag > 1_073_741_823n) dslExpMag = 1_073_741_824n;
+      }
+      dslP += 1;
+    }
+    if (dslP === dslExpBegin) {
+      throw new SyntaxError("invalid JSON number token: " + dslToken + " (exponent digits required)");
+    }
+  }
+  if (dslP !== dslToken.length) {
+    throw new SyntaxError("invalid JSON number token: " + dslToken + " (trailing characters)");
+  }
+  if (dslExpMag > 1_073_741_823n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (exponent)");
+  }
+  const dslExp = dslExpNeg ? -dslExpMag : dslExpMag;
+  const dslFracBig = BigInt(dslFracLen);
+  const dslDscale = dslFracBig - dslExp > 0n ? dslFracBig - dslExp : 0n;
+  if (dslDscale > 16_383n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (scale)");
+  }
+  let dslAllZero = true;
+  let dslLeadZeros = 0;
+  let dslSeenNonzero = false;
+  for (let dslIdx = dslIntBegin; dslIdx < dslIntBegin + dslIntLen; dslIdx += 1) {
+    if (dslToken[dslIdx] !== "0") {
+      dslAllZero = false;
+      dslSeenNonzero = true;
+    }
+    if (!dslSeenNonzero) dslLeadZeros += 1;
+  }
+  if (dslFracLen > 0) {
+    const dslDot = dslIntBegin + dslIntLen;
+    for (let dslIdx = dslDot + 1; dslIdx < dslDot + 1 + dslFracLen; dslIdx += 1) {
+      if (dslToken[dslIdx] !== "0") {
+        dslAllZero = false;
+        dslSeenNonzero = true;
+      }
+      if (!dslSeenNonzero) dslLeadZeros += 1;
+    }
+  }
+  if (dslAllZero) return;
+  const dslPMsd = dslExp + BigInt(dslIntLen) - 1n - BigInt(dslLeadZeros);
+  // Euclidean floor division by 4 (matches Rust i128::div_euclid).
+  const dslWeight = dslPMsd >= 0n ? dslPMsd / 4n : -((-dslPMsd + 3n) / 4n);
+  if (dslWeight < -32_768n || dslWeight > 32_767n) {
+    throw new SyntaxError("number token " + dslToken + " exceeds the PostgreSQL numeric limits (weight)");
+  }
+}
+
+/// Exact RFC 8259 decimal proof for integer-family fields: PG17 admission
+/// first, then integral normalization inside the safe-integer domain.
+function dslExactInt(dslToken: string): number {
+  dslPgNumberOk(dslToken);
+  let dslP = 0;
+  let dslNegative = false;
+  if (dslToken[dslP] === "-") {
+    dslNegative = true;
+    dslP += 1;
+  }
+  const dslIntBegin = dslP;
+  if (dslToken[dslP] === "0") {
+    dslP += 1;
+  } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+  } else {
+    throw new TypeError("invalid JSON number token: " + dslToken);
+  }
+  const dslIntLen = dslP - dslIntBegin;
+  let dslFracLen = 0;
+  if (dslToken[dslP] === ".") {
+    dslP += 1;
+    const dslFracBegin = dslP;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
+    dslFracLen = dslP - dslFracBegin;
+    if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
+  }
+  let dslExp = 0;
+  if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
+    dslP += 1;
+    let dslExpNegative = false;
+    if (dslToken[dslP] === "+") {
+      dslP += 1;
+    } else if (dslToken[dslP] === "-") {
+      dslExpNegative = true;
+      dslP += 1;
+    }
+    const dslExpBegin = dslP;
+    let dslE = 0;
+    while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
+      dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
+      if (dslE > 1_000_000) dslE = 1_000_000;
+      dslP += 1;
+    }
+    if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
+    dslExp = dslExpNegative ? -dslE : dslE;
+  }
+  if (dslP !== dslToken.length) {
+    throw new TypeError("trailing characters in number token: " + dslToken);
+  }
+
+  let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
+  if (dslFracLen > 0) {
+    const dslDot = dslIntBegin + dslIntLen;
+    dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
+  }
+  let dslScale = dslExp - dslFracLen;
+  const dslTrimmed = dslSig.replace(/^0+/, "");
+  if (dslTrimmed === "") return 0;
+  dslSig = dslTrimmed;
+  const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
+  if (dslTrailing > 0) {
+    dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
+    dslScale += dslTrailing;
+  }
+  const dslRange = "[-9007199254740991, 9007199254740991]";
+  if (dslScale < 0) {
+    throw new RangeError(
+      "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
+    );
+  }
+  if (dslScale > 16 || dslSig.length + dslScale > 16) {
+    throw new RangeError(
+      "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
+    );
+  }
+  let dslDigits = dslSig;
+  for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
+  const dslValue = Number(dslDigits);
+  if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
+    throw new RangeError(
+      "number token " + dslToken + " outside the safe-integer range " + dslRange,
+    );
+  }
+  return dslNegative ? -dslValue : dslValue;
+}
+
+function dslDecodeT0(dslNode: unknown): string {
+  if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
+  return dslNode;
+}
+
+function dslDecodeT1(dslNode: unknown): number {
+  if (typeof dslNode !== "object" || dslNode === null) {
+    throw new TypeError("expected an exact JSON number token");
+  }
+  if (!(dslNumSym in dslNode)) {
+    throw new TypeError("expected an exact JSON number token");
+  }
+  return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+}
+
+function dslDecodeT2(dslNode: unknown): number {
+  if (typeof dslNode !== "object" || dslNode === null) {
+    throw new TypeError("expected an exact JSON number token");
+  }
+  if (!(dslNumSym in dslNode)) {
+    throw new TypeError("expected an exact JSON number token");
+  }
+  return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
+}
+
+function dslDecodeT3(dslNode: unknown): StopOutcome {
+  if (typeof dslNode !== "string" || !STOP_OUTCOME_VALUES.includes(dslNode)) {
+    throw new RangeError("unknown StopOutcome variant: " + String(dslNode));
+  }
+  return dslNode as StopOutcome;
+}
+
 /// Strict JSON-text parser and exact safe-integer decoder for `SessionLifecycleEvent`.
 ///
 /// Hand-written RFC 8259 recursive-descent parser: number tokens are
-/// captured verbatim in a function-local `Symbol` wrapper and validated by
-/// `dslExactInt` (the TypeScript mirror of the Rust `dsl_r6_exact_int` and
-/// the SQL numeric boundary) before any JS number is produced. Throws
-/// `SyntaxError` for malformed JSON / non-object roots / missing fields and
+/// captured verbatim in a `Symbol` wrapper and validated by the allocated
+/// exact-int proof (PG17 admission first, then the safe-integer decimal
+/// proof mirroring the Rust emitter). Throws `SyntaxError` for malformed JSON
+/// / non-object roots / missing fields / PG-limit or nesting violations and
 /// `RangeError` for numbers outside the safe-integer domain.
 export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEvent {
-  const dslNumSym: unique symbol = Symbol("dslExactNumber");
-  type DslNumToken = { readonly [dslNumSym]: string };
-
-  let dslI = 0;
+  let dslPos = 0;
   const dslSrc: string = json;
+  let dslDepth = 0;
 
   function dslFail(dslMessage: string): never {
     throw new SyntaxError(
-      "FoldSpec JSON parse: " + dslMessage + " (position " + dslI + ")",
+      "FoldSpec JSON parse: " + dslMessage + " (position " + dslPos + ")",
     );
   }
 
   function dslSkipWs(): void {
-    while (dslI < dslSrc.length) {
-      const dslCode = dslSrc.charCodeAt(dslI);
+    while (dslPos < dslSrc.length) {
+      const dslCode = dslSrc.charCodeAt(dslPos);
       if (dslCode === 0x20 || dslCode === 0x09 || dslCode === 0x0a || dslCode === 0x0d) {
-        dslI += 1;
+        dslPos += 1;
       } else {
         break;
       }
@@ -103,188 +352,134 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
   }
 
   function dslParseString(): string {
-    dslI += 1; // opening quote
+    dslPos += 1; // opening quote
     let dslOut = "";
-    while (dslI < dslSrc.length) {
-      const dslCh = dslSrc[dslI];
+    while (dslPos < dslSrc.length) {
+      const dslCh = dslSrc[dslPos];
       if (dslCh === '"') {
-        dslI += 1;
+        dslPos += 1;
         return dslOut;
       }
       if (dslCh === "\\") {
-        dslI += 1;
-        if (dslI >= dslSrc.length) dslFail("unterminated escape");
-        const dslEsc = dslSrc[dslI];
+        dslPos += 1;
+        if (dslPos >= dslSrc.length) dslFail("unterminated escape");
+        const dslEsc = dslSrc[dslPos];
         if (dslEsc === '"') {
           dslOut += '"';
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "\\") {
           dslOut += "\\";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "/") {
           dslOut += "/";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "b") {
           dslOut += "\b";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "f") {
           dslOut += "\f";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "n") {
           dslOut += "\n";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "r") {
           dslOut += "\r";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "t") {
           dslOut += "\t";
-          dslI += 1;
+          dslPos += 1;
         } else if (dslEsc === "u") {
-          const dslHex = dslSrc.slice(dslI + 1, dslI + 5);
+          const dslHex = dslSrc.slice(dslPos + 1, dslPos + 5);
           if (!/^[0-9a-fA-F]{4}$/.test(dslHex)) dslFail("bad unicode escape");
-          dslOut += String.fromCharCode(parseInt(dslHex, 16));
-          dslI += 5;
+          const dslCode = parseInt(dslHex, 16);
+          if (dslCode >= 0xd800 && dslCode <= 0xdbff) {
+            // R7 P1 #2: a high surrogate escape must be immediately
+            // followed by a paired low surrogate escape \uDC00-\uDFFF.
+            if (dslPos + 11 > dslSrc.length) {
+              dslFail("unpaired high surrogate escape");
+            }
+            if (dslSrc[dslPos + 5] !== "\\" || dslSrc[dslPos + 6] !== "u") {
+              dslFail("unpaired high surrogate escape");
+            }
+            const dslLowHex = dslSrc.slice(dslPos + 7, dslPos + 11);
+            if (!/^[0-9a-fA-F]{4}$/.test(dslLowHex)) dslFail("bad unicode escape");
+            const dslLow = parseInt(dslLowHex, 16);
+            if (dslLow < 0xdc00 || dslLow > 0xdfff) {
+              dslFail("unpaired high surrogate escape");
+            }
+            dslOut += String.fromCharCode(dslCode, dslLow);
+            dslPos += 11;
+          } else if (dslCode >= 0xdc00 && dslCode <= 0xdfff) {
+            dslFail("unpaired low surrogate escape");
+          } else if (dslCode === 0x0000) {
+            dslFail("NUL character in JSON string literal");
+          } else {
+            dslOut += String.fromCharCode(dslCode);
+            dslPos += 5;
+          }
         } else {
           dslFail("invalid escape");
         }
       } else {
         if (dslCh.charCodeAt(0) < 0x20) dslFail("unescaped control character");
         dslOut += dslCh;
-        dslI += 1;
+        dslPos += 1;
       }
     }
     dslFail("unterminated string");
   }
 
-  // Exact RFC 8259 decimal normalization; returns a JS number only after
-  // proving the token is an integral value within +/- (2^53 - 1). Zero
-  // spellings (including `-0.0` and `0e999999999`) return the canonical +0.
-  function dslExactInt(dslToken: string): number {
-    let dslP = 0;
-    let dslNegative = false;
-    if (dslToken[dslP] === "-") {
-      dslNegative = true;
-      dslP += 1;
-    }
-    const dslIntBegin = dslP;
-    if (dslToken[dslP] === "0") {
-      dslP += 1;
-    } else if (dslToken[dslP] >= "1" && dslToken[dslP] <= "9") {
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
-    } else {
-      throw new TypeError("invalid JSON number token: " + dslToken);
-    }
-    const dslIntLen = dslP - dslIntBegin;
-    let dslFracLen = 0;
-    if (dslToken[dslP] === ".") {
-      dslP += 1;
-      const dslFracBegin = dslP;
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") dslP += 1;
-      dslFracLen = dslP - dslFracBegin;
-      if (dslFracLen === 0) throw new TypeError("invalid JSON number token: " + dslToken);
-    }
-    let dslExp = 0;
-    if (dslToken[dslP] === "e" || dslToken[dslP] === "E") {
-      dslP += 1;
-      let dslExpNegative = false;
-      if (dslToken[dslP] === "+") {
-        dslP += 1;
-      } else if (dslToken[dslP] === "-") {
-        dslExpNegative = true;
-        dslP += 1;
-      }
-      const dslExpBegin = dslP;
-      let dslE = 0;
-      while (dslToken[dslP] >= "0" && dslToken[dslP] <= "9") {
-        dslE = dslE * 10 + (dslToken.charCodeAt(dslP) - 48);
-        if (dslE > 1_000_000) dslE = 1_000_000;
-        dslP += 1;
-      }
-      if (dslP === dslExpBegin) throw new TypeError("invalid JSON exponent: " + dslToken);
-      dslExp = dslExpNegative ? -dslE : dslE;
-    }
-    if (dslP !== dslToken.length) {
-      throw new TypeError("trailing characters in number token: " + dslToken);
-    }
-
-    let dslSig = dslToken.slice(dslIntBegin, dslIntBegin + dslIntLen);
-    if (dslFracLen > 0) {
-      const dslDot = dslIntBegin + dslIntLen;
-      dslSig += dslToken.slice(dslDot + 1, dslDot + 1 + dslFracLen);
-    }
-    let dslScale = dslExp - dslFracLen;
-    const dslTrimmed = dslSig.replace(/^0+/, "");
-    if (dslTrimmed === "") return 0;
-    dslSig = dslTrimmed;
-    const dslTrailing = dslSig.length - dslSig.replace(/0+$/, "").length;
-    if (dslTrailing > 0) {
-      dslSig = dslSig.slice(0, dslSig.length - dslTrailing);
-      dslScale += dslTrailing;
-    }
-    const dslRange = "[-9007199254740991, 9007199254740991]";
-    if (dslScale < 0) {
-      throw new RangeError(
-        "number token " + dslToken + " is fractional; safe-integer range is " + dslRange,
-      );
-    }
-    if (dslScale > 16 || dslSig.length + dslScale > 16) {
-      throw new RangeError(
-        "number token " + dslToken + " exceeds the safe-integer range " + dslRange,
-      );
-    }
-    let dslDigits = dslSig;
-    for (let dslK = 0; dslK < dslScale; dslK += 1) dslDigits += "0";
-    const dslValue = Number(dslDigits);
-    if (!Number.isSafeInteger(dslValue) || dslValue > 9_007_199_254_740_991) {
-      throw new RangeError(
-        "number token " + dslToken + " outside the safe-integer range " + dslRange,
-      );
-    }
-    return dslNegative ? -dslValue : dslValue;
-  }
-
   function dslParseNumber(): DslNumToken {
-    const dslStart = dslI;
-    if (dslSrc[dslI] === "-") dslI += 1;
-    if (dslSrc[dslI] === "0") {
-      dslI += 1;
-    } else if (dslSrc[dslI] >= "1" && dslSrc[dslI] <= "9") {
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
+    const dslStart = dslPos;
+    if (dslSrc[dslPos] === "-") dslPos += 1;
+    if (dslSrc[dslPos] === "0") {
+      dslPos += 1;
+    } else if (dslSrc[dslPos] >= "1" && dslSrc[dslPos] <= "9") {
+      while (dslSrc[dslPos] >= "0" && dslSrc[dslPos] <= "9") dslPos += 1;
     } else {
       dslFail("invalid number start");
     }
-    if (dslSrc[dslI] === ".") {
-      dslI += 1;
-      const dslFracStart = dslI;
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
-      if (dslI === dslFracStart) dslFail("invalid fraction");
+    if (dslSrc[dslPos] === ".") {
+      dslPos += 1;
+      const dslFracStart = dslPos;
+      while (dslSrc[dslPos] >= "0" && dslSrc[dslPos] <= "9") dslPos += 1;
+      if (dslPos === dslFracStart) dslFail("invalid fraction");
     }
-    if (dslSrc[dslI] === "e" || dslSrc[dslI] === "E") {
-      dslI += 1;
-      if (dslSrc[dslI] === "+" || dslSrc[dslI] === "-") dslI += 1;
-      const dslExpStart = dslI;
-      while (dslSrc[dslI] >= "0" && dslSrc[dslI] <= "9") dslI += 1;
-      if (dslI === dslExpStart) dslFail("invalid exponent");
+    if (dslSrc[dslPos] === "e" || dslSrc[dslPos] === "E") {
+      dslPos += 1;
+      if (dslSrc[dslPos] === "+" || dslSrc[dslPos] === "-") dslPos += 1;
+      const dslExpStart = dslPos;
+      while (dslSrc[dslPos] >= "0" && dslSrc[dslPos] <= "9") dslPos += 1;
+      if (dslPos === dslExpStart) dslFail("invalid exponent");
     }
-    const dslToken = dslSrc.slice(dslStart, dslI);
+    const dslToken = dslSrc.slice(dslStart, dslPos);
+    // R7 P1 #1: the exact PG17 numeric admission predicate runs on EVERY
+    // number token before any safe-integer proof or JS number production.
+    dslPgNumberOk(dslToken);
     return { [dslNumSym]: dslToken };
   }
 
   function dslParseArray(): unknown[] {
-    dslI += 1;
+    dslPos += 1;
+    dslDepth += 1;
+    if (dslDepth > 128) {
+      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+    }
     const dslArr: unknown[] = [];
     dslSkipWs();
-    if (dslSrc[dslI] === "]") {
-      dslI += 1;
+    if (dslSrc[dslPos] === "]") {
+      dslPos += 1;
+      dslDepth -= 1;
       return dslArr;
     }
     for (;;) {
       dslArr.push(dslParseValue());
       dslSkipWs();
-      if (dslSrc[dslI] === ",") {
-        dslI += 1;
-      } else if (dslSrc[dslI] === "]") {
-        dslI += 1;
+      if (dslSrc[dslPos] === ",") {
+        dslPos += 1;
+      } else if (dslSrc[dslPos] === "]") {
+        dslPos += 1;
+        dslDepth -= 1;
         return dslArr;
       } else {
         dslFail("expected ',' or ']'");
@@ -293,26 +488,32 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
   }
 
   function dslParseObject(): Record<string, unknown> {
-    dslI += 1;
+    dslPos += 1;
+    dslDepth += 1;
+    if (dslDepth > 128) {
+      throw new SyntaxError("JSON nesting depth exceeded (max 128) at position " + dslPos);
+    }
     const dslObj = Object.create(null) as Record<string, unknown>;
     dslSkipWs();
-    if (dslSrc[dslI] === "}") {
-      dslI += 1;
+    if (dslSrc[dslPos] === "}") {
+      dslPos += 1;
+      dslDepth -= 1;
       return dslObj;
     }
     for (;;) {
       dslSkipWs();
-      if (dslSrc[dslI] !== '"') dslFail("object key must be a string");
+      if (dslSrc[dslPos] !== '"') dslFail("object key must be a string");
       const dslKey = dslParseString();
       dslSkipWs();
-      if (dslSrc[dslI] !== ":") dslFail("expected ':' after object key");
-      dslI += 1;
+      if (dslSrc[dslPos] !== ":") dslFail("expected ':' after object key");
+      dslPos += 1;
       dslObj[dslKey] = dslParseValue();
       dslSkipWs();
-      if (dslSrc[dslI] === ",") {
-        dslI += 1;
-      } else if (dslSrc[dslI] === "}") {
-        dslI += 1;
+      if (dslSrc[dslPos] === ",") {
+        dslPos += 1;
+      } else if (dslSrc[dslPos] === "}") {
+        dslPos += 1;
+        dslDepth -= 1;
         return dslObj;
       } else {
         dslFail("expected ',' or '}' in object");
@@ -322,21 +523,21 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
 
   function dslParseValue(): unknown {
     dslSkipWs();
-    const dslCh = dslSrc[dslI];
+    const dslCh = dslSrc[dslPos];
     if (dslCh === '"') return dslParseString();
     if (dslCh === "{") return dslParseObject();
     if (dslCh === "[") return dslParseArray();
     if (dslCh === "-" || (dslCh >= "0" && dslCh <= "9")) return dslParseNumber();
-    if (dslSrc.startsWith("true", dslI)) {
-      dslI += 4;
+    if (dslSrc.startsWith("true", dslPos)) {
+      dslPos += 4;
       return true;
     }
-    if (dslSrc.startsWith("false", dslI)) {
-      dslI += 5;
+    if (dslSrc.startsWith("false", dslPos)) {
+      dslPos += 5;
       return false;
     }
-    if (dslSrc.startsWith("null", dslI)) {
-      dslI += 4;
+    if (dslSrc.startsWith("null", dslPos)) {
+      dslPos += 4;
       return null;
     }
     dslFail("unexpected JSON character");
@@ -345,47 +546,15 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
   dslSkipWs();
   const dslRoot = dslParseValue();
   dslSkipWs();
-  if (dslI !== dslSrc.length) dslFail("trailing characters after JSON value");
+  if (dslPos !== dslSrc.length) dslFail("trailing characters after JSON value");
   if (typeof dslRoot !== "object" || dslRoot === null || Array.isArray(dslRoot)) {
     throw new SyntaxError("FoldSpec event JSON root must be a plain object");
   }
   const dslRec = dslRoot as Record<string, unknown>;
-  function dslDecodeT0(dslNode: unknown): string {
-    if (typeof dslNode !== "string") throw new TypeError("expected a JSON string");
-    return dslNode;
-  }
-
-  function dslDecodeT1(dslNode: unknown): number {
-    if (typeof dslNode !== "object" || dslNode === null) {
-      throw new TypeError("expected an exact JSON number token");
-    }
-    if (!(dslNumSym in dslNode)) {
-      throw new TypeError("expected an exact JSON number token");
-    }
-    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
-  }
-
-  function dslDecodeT2(dslNode: unknown): number {
-    if (typeof dslNode !== "object" || dslNode === null) {
-      throw new TypeError("expected an exact JSON number token");
-    }
-    if (!(dslNumSym in dslNode)) {
-      throw new TypeError("expected an exact JSON number token");
-    }
-    return dslExactInt((dslNode as DslNumToken)[dslNumSym]);
-  }
-
-  function dslDecodeT3(dslNode: unknown): StopOutcome {
-    if (typeof dslNode !== "string" || !STOP_OUTCOME_VALUES.includes(dslNode)) {
-      throw new RangeError("unknown StopOutcome variant: " + String(dslNode));
-    }
-    return dslNode as StopOutcome;
-  }
-
-  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec.kind !== "string") {
+  if (!Object.prototype.hasOwnProperty.call(dslRec, "kind") || typeof dslRec["kind"] !== "string") {
     throw new SyntaxError("missing string `kind` field");
   }
-  const dslKind: string = dslRec.kind;
+  const dslKind: string = dslRec["kind"];
   switch (dslKind) {
     case "turn_started": {
       if (!Object.prototype.hasOwnProperty.call(dslRec, "session_id")) {
@@ -479,7 +648,7 @@ export function parseSessionLifecycleEventJson(json: string): SessionLifecycleEv
 }
 /// Normalize integer reducer outputs: `n === 0` catches both `+0` and `-0`
 /// and returns the canonical positive zero, so state never carries negative
-/// zero across the Rust/SQL/TypeScript boundary (R6 P1 #2).
+/// zero across the Rust/SQL/TypeScript boundary (R7 P2a).
 function dslCanonInt(n: number): number {
   return n === 0 ? 0 : n;
 }
@@ -488,39 +657,39 @@ export function applySessionLifecycleEvent(
   state: SessionView,
   event: SessionLifecycleEvent,
 ): SessionView {
-  switch (event.kind) {
+  switch (event["kind"]) {
     case "turn_started": {
       return {
         ...state,
         phase: "working",
-        active_turn: dslCanonInt(event.turn),
-        updated_at_ms: dslCanonInt(event.at_ms),
+        active_turn: dslCanonInt(event["turn"]),
+        updated_at_ms: dslCanonInt(event["at_ms"]),
       };
     }
     case "turn_completed": {
-      if (!(state.phase === "working")) return state;
+      if (!(state["phase"] === "working")) return state;
       return {
         ...state,
         phase: "idle",
-        updated_at_ms: dslCanonInt(event.at_ms),
+        updated_at_ms: dslCanonInt(event["at_ms"]),
       };
     }
     case "stop_requested": {
       return {
         ...state,
         phase: "stopping",
-        last_stop_command_id: event.command_id,
-        updated_at_ms: dslCanonInt(event.at_ms),
+        last_stop_command_id: event["command_id"],
+        updated_at_ms: dslCanonInt(event["at_ms"]),
       };
     }
     case "stop_confirmed": {
-      if (!(event.outcome === "succeeded")) return state;
+      if (!(event["outcome"] === "succeeded")) return state;
       return {
         ...state,
         phase: "stopped",
-        last_stop_command_id: event.command_id,
-        last_stop_outcome: event.outcome,
-        updated_at_ms: dslCanonInt(event.at_ms),
+        last_stop_command_id: event["command_id"],
+        last_stop_outcome: event["outcome"],
+        updated_at_ms: dslCanonInt(event["at_ms"]),
       };
     }
   }

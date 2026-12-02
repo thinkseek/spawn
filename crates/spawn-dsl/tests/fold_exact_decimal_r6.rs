@@ -31,6 +31,18 @@ mod r1 {
     include!("../../../specs/generated/folds/r1_wire_edge.rs");
 }
 
+/// R7: the second committed FoldSpec artifact (two spec enums + the
+/// `SessionView` state with an `Option<StopOutcome>` field).
+mod session {
+    include!("../../../specs/generated/folds/session_lifecycle.rs");
+}
+
+/// R7: the third committed FoldSpec artifact (`CommitId` built-in + the
+/// `LandingView` state with `Option<CommitId>`).
+mod landing {
+    include!("../../../specs/generated/folds/task_landing.rs");
+}
+
 /// Same-scope collision proof inside the cargo test crate: these are the
 /// user-owned visitor/helper names that the pre-R6 emitter used to declare
 /// at the generated file's top level (and that produced E0428 when a user
@@ -386,43 +398,105 @@ fn r6_pinned_missing_field_diagnostics() {
 }
 
 #[test]
-fn r6_generated_artifact_has_no_column0_helper_items() {
-    let artifact = artifact_path();
-    let src = std::fs::read_to_string(&artifact)
-        .unwrap_or_else(|err| panic!("read {}: {err}", artifact.display()));
-    let offenders: Vec<&str> = src
-        .lines()
-        .filter(|line| {
-            line.starts_with("fn dsl_")
-                || line.starts_with("struct Dsl")
-                || line.starts_with("enum Dsl")
-                || line.starts_with("trait Dsl")
-        })
-        .collect();
-    assert!(
-        offenders.is_empty(),
-        "R6 generated artifact must nest all helpers inside deserialize; column-0 items: {offenders:?}"
-    );
-    // The new scheme markers must be present in the committed artifact.
-    assert!(src.contains("fn dsl_r6_exact_int(dsl_token: &str) -> Result<i64, String>"));
-    assert!(src.contains("fn dsl_r6_decode_t0(dsl_raw: &serde_json::value::RawValue)"));
-    assert!(src.contains("struct R1WireEdgeEventVisitor;"));
-    assert!(src.contains("BTreeMap<String, Box<serde_json::value::RawValue>>"));
-    // The old top-level visitor/wrapper families are absent.
-    for gone in [
-        "DslListVisitor",
-        "DslOptionVisitor",
-        "DslListSeed",
-        "DslSafeIntegerVisitor",
-        "dsl_deser_t",
-        "dsl_check_t",
-        "visit_f64",
-        "deserialize_with",
-    ] {
+fn r7_generated_artifacts_have_r7_markers_and_zero_top_level_use() {
+    // Every committed FoldSpec artifact must carry the R7 kit scheme and the
+    // P1#4 zero-top-level-`use` / fully-qualified-path hygiene.
+    let artifacts: &[(&str, &str, &[&str])] = &[
+        (
+            "../../specs/generated/folds/r1_wire_edge.rs",
+            "r1_wire_edge",
+            &["struct R1WireEdgeEventVisitor;", "struct WireBoardVisitor;"],
+        ),
+        (
+            "../../specs/generated/folds/session_lifecycle.rs",
+            "session_lifecycle",
+            &[
+                "struct SessionLifecycleEventVisitor;",
+                "struct SessionViewVisitor;",
+            ],
+        ),
+        (
+            "../../specs/generated/folds/task_landing.rs",
+            "task_landing",
+            &[
+                "struct TaskLandingEventVisitor;",
+                "struct LandingViewVisitor;",
+            ],
+        ),
+    ];
+    for (rel, label, visitors) in artifacts {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+
+        // P1#4: no column-0 `use` item. Function-local
+        // `use ::serde::de::Error as _;` lines are indented and allowed.
         assert!(
-            !src.contains(gone),
-            "old scheme marker `{gone}` must not appear"
+            !src.lines().any(|line| line.starts_with("use ")),
+            "{label}: a column-0 `use` item leaked into the artifact"
         );
+
+        // R7 kits/visitors are nested inside the hand-written Deserialize
+        // impls, so no column-0 helper items may appear.
+        let offenders: Vec<&str> = src
+            .lines()
+            .filter(|line| {
+                line.starts_with("fn dsl_")
+                    || line.starts_with("struct Dsl")
+                    || line.starts_with("enum Dsl")
+                    || line.starts_with("trait Dsl")
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "{label}: column-0 generated items: {offenders:?}"
+        );
+
+        // R7 canonical kit markers (event kit unsuffixed; the per-state kit
+        // is an allocator-suffixed duplicate such as `dsl_r7_pg_number_ok_0`).
+        assert!(
+            src.contains("fn dsl_r7_pg_number_ok("),
+            "{label}: missing R7 PG admission predicate"
+        );
+        assert!(
+            src.contains("fn dsl_r7_wire_scan("),
+            "{label}: missing R7 whole-document wire scan"
+        );
+        assert!(
+            src.contains("fn dsl_r7_exact_int("),
+            "{label}: missing R7 exact-int decoder (int family present)"
+        );
+        assert!(
+            src.contains("::serde_json::value::RawValue"),
+            "{label}: missing RawValue buffer kit"
+        );
+        assert!(
+            src.contains(
+                "::std::collections::BTreeMap<::std::string::String, \
+                 ::std::boxed::Box<::serde_json::value::RawValue>>"
+            ),
+            "{label}: missing fully-qualified field buffer map"
+        );
+        for visitor in *visitors {
+            assert!(src.contains(visitor), "{label}: missing {visitor}");
+        }
+
+        // The R6 marker scheme and the old top-level visitor families are
+        // gone.
+        for gone in [
+            "dsl_r6_exact_int",
+            "dsl_r6_decode_t",
+            "DslListVisitor",
+            "DslOptionVisitor",
+            "DslListSeed",
+            "DslSafeIntegerVisitor",
+            "dsl_deser_t",
+            "dsl_check_t",
+            "visit_f64",
+            "deserialize_with",
+        ] {
+            assert!(!src.contains(gone), "{label}: old marker `{gone}` survives");
+        }
     }
 }
 
@@ -592,4 +666,589 @@ fn main() {{
         verified,
         "bare rustc --edition 2024 collision probe failed for every rlib combo; last diagnostic:\n{last_diagnostic}"
     );
+}
+
+// ===========================================================================
+// R7 Codex R6 P1/P2 regressions (PR #449 R7): PG-first numeric admission,
+// whole-wire string hygiene, hand-written state Deserialize matrix, and the
+// three `rustc --edition 2024 -D warnings` artifact proofs.
+// ===========================================================================
+
+/// A workStarted payload with a raw number token embedded verbatim (the
+/// decoder never sees a JS/Number coercion).
+fn work_started_raw(token: &str) -> String {
+    format!(
+        r#"{{"kind":"workStarted","taskId":{token},"workLabel":"w","altLabel":null,"tags":[]}}"#
+    )
+}
+
+/// Create a unique scratch directory under the system temp dir.
+fn r7_temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create r7 temp dir");
+    dir
+}
+
+/// Resolve the spawn-dsl CLI binary. Cargo provides `CARGO_BIN_EXE_spawn-dsl`
+/// at compile time for this crate's integration tests; the workspace clippy
+/// config bans runtime `std::env::var` outside the config boundary.
+fn spawn_dsl_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_spawn-dsl"))
+}
+
+#[test]
+fn r7_pg_numeric_limits_predicate_runs_before_safe_integer() {
+    // P1#1: the exact PG17 numeric admission predicate is the FIRST stage
+    // on every number token. The three diagnostic suffixes mirror
+    // numeric.c's exponent/scale/weight limits.
+    for (token, suffix) in [
+        ("0e-16384", "(scale)"),
+        ("0.0e-16383", "(scale)"),
+        ("1e131072", "(weight)"),
+    ] {
+        let err = parse_event(&work_started_raw(token))
+            .err()
+            .unwrap_or_else(|| panic!("PG-reject token `{token}` must fail"));
+        assert!(
+            err.contains("exceeds the PostgreSQL numeric limits"),
+            "token `{token}`: {err}"
+        );
+        assert!(
+            err.contains(suffix),
+            "token `{token}` expected suffix {suffix:?} in: {err}"
+        );
+    }
+
+    // A million-digit significand with a huge negative exponent must be
+    // rejected by the saturating-cap predicate without quadratic growth.
+    let big = format!("1{}e-1000001", "0".repeat(1_000_000));
+    let err = parse_event(&work_started_raw(&big)).unwrap_err();
+    assert!(
+        err.contains("PostgreSQL numeric limits"),
+        "big1m token: {err}"
+    );
+
+    // The PG boundary zero (`dscale == 16383`) is accepted and canonical.
+    let ev = parse_event(&work_started_raw("0e-16383")).expect("0e-16383 is the PG boundary");
+    match ev {
+        r1::R1WireEdgeEvent::WorkStarted { task_id, .. } => assert_eq!(task_id, 0),
+        other => panic!("expected WorkStarted, got {other:?}"),
+    }
+
+    // `1e131071` passes the PG weight gate (weight 32767) but must die at the
+    // second-stage safe-integer proof.
+    let err = parse_event(&work_started_raw("1e131071")).unwrap_err();
+    assert!(
+        err.contains("safe-integer range"),
+        "1e131071 should reach stage two: {err}"
+    );
+
+    // The four R6 BAD_TOKENS are PG-admissible and still rejected by the
+    // exact safe-integer proof at every scalar site (helper covers all).
+    assert_bad_tokens_rejected(work_started_raw, "R7 PG-first ordering");
+
+    // Whole-document scan: an extreme number inside an ignored value of a
+    // fieldless event is still caught (the RawValue scan runs per buffer).
+    let err = parse_event(r#"{"kind":"clearLabel","ignored":0e-16384}"#).unwrap_err();
+    assert!(
+        err.contains("PostgreSQL numeric limits"),
+        "ignored-value scan: {err}"
+    );
+}
+
+#[test]
+fn r7_wire_string_hygiene_surrogates_and_nul() {
+    // P1#2: escaped NUL inside a string literal gets the R7 diagnostic.
+    let err = parse_event(r#"{"kind":"relabel","newLabel":"a\u0000b"}"#).unwrap_err();
+    assert!(err.contains("NUL character"), "escaped NUL string: {err}");
+
+    // Escaped NUL in an object key is checked explicitly.
+    let err = parse_event(r#"{"kind":"clearLabel","a\u0000b":1}"#).unwrap_err();
+    assert!(
+        err.contains("NUL character in JSON object key"),
+        "escaped NUL key: {err}"
+    );
+
+    // A literal NUL byte is fail-closed via serde_json's control-char check
+    // or the R7 scanner.
+    let literal_nul = "{\"kind\":\"relabel\",\"newLabel\":\"a\0b\"}";
+    let err = parse_event(literal_nul).unwrap_err();
+    assert!(
+        err.contains("NUL") || err.contains("control character"),
+        "literal NUL: {err}"
+    );
+
+    // Lone high/low surrogates and a high followed by a non-low escape can
+    // never decode into a Rust String.
+    for json in [
+        r#"{"kind":"relabel","newLabel":"\ud800"}"#,
+        r#"{"kind":"relabel","newLabel":"\udc00"}"#,
+        r#"{"kind":"relabel","newLabel":"\ud800A"}"#,
+    ] {
+        assert!(
+            parse_event(json).is_err(),
+            "lone surrogate must reject: {json}"
+        );
+    }
+
+    // A properly paired emoji surrogate decodes to the real Unicode char.
+    let ev = parse_event(r#"{"kind":"relabel","newLabel":"😀"}"#)
+        .expect("paired emoji surrogate must be accepted");
+    match ev {
+        r1::R1WireEdgeEvent::Relabel { new_label } => assert_eq!(new_label, "😀"),
+        other => panic!("expected Relabel, got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // three-state matrix with many mutation cases
+fn r7_three_state_structs_manual_deserialize_matrix() {
+    // P1#3: all three state structs lost `#[derive(Deserialize)]` and use
+    // hand-written visitors with the same buffer/key/value scan kit.
+
+    // --- WireBoard (r1) -------------------------------------------------
+    let board = r1::WireBoard::default();
+    let json = serde_json::to_string(&board).expect("WireBoard serialize");
+    let back: r1::WireBoard = serde_json::from_str(&json).expect("WireBoard default round trip");
+    assert_eq!(board, back);
+
+    let bad_scale = json.replacen("\"count\":0", "\"count\":0e-16384", 1);
+    assert_ne!(bad_scale, json, "mutation must apply");
+    let err = serde_json::from_str::<r1::WireBoard>(&bad_scale).unwrap_err();
+    assert!(
+        err.to_string().contains("PostgreSQL numeric limits"),
+        "WireBoard PG: {err}"
+    );
+
+    let boundary: r1::WireBoard =
+        serde_json::from_str(&json.replacen("\"count\":0", "\"count\":0e-16383", 1))
+            .expect("WireBoard count 0e-16383");
+    assert_eq!(boundary.count, 0);
+
+    let exact_one: r1::WireBoard =
+        serde_json::from_str(&json.replacen("\"count\":0", "\"count\":1.0", 1))
+            .expect("WireBoard count 1.0 -> 1");
+    assert_eq!(exact_one.count, 1);
+
+    let over_safe = serde_json::from_str::<r1::WireBoard>(&json.replacen(
+        "\"count\":0",
+        "\"count\":9007199254740992",
+        1,
+    ))
+    .unwrap_err();
+    assert!(
+        over_safe.to_string().contains("safe-integer range"),
+        "WireBoard safe-int: {over_safe}"
+    );
+
+    // Every state field is required: removing `count` yields the pinned
+    // missing-field diagnostic.
+    let count_pair = "\"count\":0,";
+    let mut stripped = json.clone();
+    let start = stripped
+        .find(count_pair)
+        .expect("default JSON contains the count pair");
+    stripped.replace_range(start..start + count_pair.len(), "");
+    let err = serde_json::from_str::<r1::WireBoard>(&stripped).unwrap_err();
+    assert!(
+        err.to_string().contains("missing field `count`"),
+        "WireBoard missing: {err}"
+    );
+
+    // A state deserialized through the manual visitor still drives apply.
+    let mut parsed_board: r1::WireBoard =
+        serde_json::from_str(&json).expect("reparse default board");
+    let started = parse_event(&work_started_raw("7")).expect("workStarted 7");
+    parsed_board.apply(&started);
+    assert_eq!(parsed_board.count, 7);
+    assert_eq!(parsed_board.p_count, 7);
+
+    // --- SessionView (session_lifecycle) -------------------------------
+    let view = session::SessionView::default();
+    let sj = serde_json::to_string(&view).expect("SessionView serialize");
+    let view_back: session::SessionView =
+        serde_json::from_str(&sj).expect("SessionView round trip");
+    assert_eq!(view, view_back);
+
+    let session_pg = sj.replacen("\"active_turn\":0", "\"active_turn\":0e-16384", 1);
+    assert!(
+        serde_json::from_str::<session::SessionView>(&session_pg).is_err(),
+        "SessionView active_turn PG gate"
+    );
+    let session_exact: session::SessionView =
+        serde_json::from_str(&sj.replacen("\"active_turn\":0", "\"active_turn\":1.0", 1))
+            .expect("SessionView active_turn 1.0");
+    assert_eq!(session_exact.active_turn, 1);
+
+    let phase_pair = "\"phase\":\"idle\",";
+    let mut session_stripped = sj.clone();
+    let pstart = session_stripped
+        .find(phase_pair)
+        .expect("default SessionView JSON contains phase idle");
+    session_stripped.replace_range(pstart..pstart + phase_pair.len(), "");
+    let err = serde_json::from_str::<session::SessionView>(&session_stripped).unwrap_err();
+    assert!(
+        err.to_string().contains("missing field `phase`"),
+        "SessionView missing phase: {err}"
+    );
+
+    let turn: session::SessionLifecycleEvent =
+        serde_json::from_str(r#"{"kind":"turn_started","session_id":"s1","turn":3,"at_ms":123}"#)
+            .expect("turn_started decodes");
+    let mut live_view = session::SessionView::default();
+    live_view.apply(&turn);
+    assert_eq!(live_view.active_turn, 3);
+    assert_eq!(live_view.updated_at_ms, 123);
+    assert!(matches!(live_view.phase, session::SessionPhase::Working));
+
+    // --- LandingView (task_landing) ------------------------------------
+    let landing = landing::LandingView::default();
+    let lj = serde_json::to_string(&landing).expect("LandingView serialize");
+    let landing_back: landing::LandingView =
+        serde_json::from_str(&lj).expect("LandingView round trip");
+    assert_eq!(landing, landing_back);
+
+    // Option<CommitId> accepts a real 40-hex SHA through the String hygiene
+    // decoder and round-trips as Some.
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let with_commit = lj.replacen(
+        "\"main_commit\":null",
+        &format!("\"main_commit\":\"{sha}\""),
+        1,
+    );
+    let landed_view: landing::LandingView =
+        serde_json::from_str(&with_commit).expect("LandingView with commit");
+    assert_eq!(landed_view.main_commit.as_deref(), Some(sha));
+
+    let landing_pg = lj.replacen("\"updated_at_ms\":0", "\"updated_at_ms\":1e131072", 1);
+    assert!(
+        serde_json::from_str::<landing::LandingView>(&landing_pg).is_err(),
+        "LandingView updated_at_ms PG gate"
+    );
+
+    let landed_event: landing::TaskLandingEvent = serde_json::from_str(
+        r#"{"kind":"checkpoint_recorded","task_id":1,"checkpoint_seq":5,"at_ms":99}"#,
+    )
+    .expect("checkpoint_recorded decodes");
+    let mut live_landing = landing::LandingView::default();
+    live_landing.apply(&landed_event);
+    assert_eq!(live_landing.latest_checkpoint_seq, 5);
+    assert_eq!(live_landing.updated_at_ms, 99);
+}
+
+/// Compile a generated artifact directly as a bare
+/// `rustc --edition 2024 -D warnings` library, trying newest-first warm
+/// serde/serde_json rlib pairs. Returns the last diagnostic on failure.
+fn bare_rustc_lib_deny_warnings(artifact: &Path, dir: &Path) -> Result<(), String> {
+    let deps_dir = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("test executable has a parent deps directory")
+        .to_path_buf();
+    let out = dir.join("r7_probe_lib.rlib");
+    let mut serde_json_candidates = glob_rlibs(&deps_dir, "libserde_json-");
+    let mut serde_candidates = glob_rlibs(&deps_dir, "libserde-");
+    sort_newest_first(&mut serde_json_candidates);
+    sort_newest_first(&mut serde_candidates);
+    if serde_json_candidates.is_empty() || serde_candidates.is_empty() {
+        return Err(format!("no serde rlibs under {}", deps_dir.display()));
+    }
+    let mut last_diagnostic = String::new();
+    for serde_json_rlib in &serde_json_candidates {
+        for serde_rlib in &serde_candidates {
+            let compiled = Command::new("rustc")
+                .args([
+                    "--edition",
+                    "2024",
+                    "-D",
+                    "warnings",
+                    "--crate-type",
+                    "lib",
+                    artifact.to_str().expect("artifact path utf8"),
+                    "-o",
+                    out.to_str().expect("lib output path utf8"),
+                    "-L",
+                    &format!("dependency={}", deps_dir.display()),
+                    "--extern",
+                    &format!("serde={}", serde_rlib.display()),
+                    "--extern",
+                    &format!("serde_json={}", serde_json_rlib.display()),
+                ])
+                .env("TMPDIR", dir)
+                .output()
+                .map_err(|err| format!("invoke rustc: {err}"))?;
+            if compiled.status.success() {
+                return Ok(());
+            }
+            last_diagnostic = String::from_utf8_lossy(&compiled.stderr).into_owned();
+        }
+    }
+    Err(last_diagnostic)
+}
+
+/// Write `source` (an include!-based crate root with `fn main`) and compile
+/// it with `rustc --edition 2024 -D warnings`; on success run the binary
+/// and require `marker` on stdout. Every warm rlib pair is tried.
+fn bare_rustc_include_probe_deny_warnings(
+    source: &str,
+    dir: &Path,
+    marker: &str,
+) -> Result<(), String> {
+    let deps_dir = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("test executable has a parent deps directory")
+        .to_path_buf();
+    let probe = dir.join("r7_include_probe.rs");
+    let bin = dir.join("r7_include_probe_bin");
+    std::fs::write(&probe, source).map_err(|err| format!("write probe: {err}"))?;
+
+    let mut serde_json_candidates = glob_rlibs(&deps_dir, "libserde_json-");
+    let mut serde_candidates = glob_rlibs(&deps_dir, "libserde-");
+    sort_newest_first(&mut serde_json_candidates);
+    sort_newest_first(&mut serde_candidates);
+
+    let mut last_diagnostic = String::new();
+    for serde_json_rlib in &serde_json_candidates {
+        for serde_rlib in &serde_candidates {
+            let compiled = Command::new("rustc")
+                .args([
+                    "--edition",
+                    "2024",
+                    "-D",
+                    "warnings",
+                    probe.to_str().expect("probe path utf8"),
+                    "-o",
+                    bin.to_str().expect("bin path utf8"),
+                    "-L",
+                    &format!("dependency={}", deps_dir.display()),
+                    "--extern",
+                    &format!("serde={}", serde_rlib.display()),
+                    "--extern",
+                    &format!("serde_json={}", serde_json_rlib.display()),
+                ])
+                .env("TMPDIR", dir)
+                .output()
+                .map_err(|err| format!("invoke rustc: {err}"))?;
+            if !compiled.status.success() {
+                last_diagnostic = String::from_utf8_lossy(&compiled.stderr).into_owned();
+                continue;
+            }
+            let ran = Command::new(&bin)
+                .output()
+                .map_err(|err| format!("run probe: {err}"))?;
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            if ran.status.success() && stdout.contains(marker) {
+                return Ok(());
+            }
+            last_diagnostic = format!(
+                "probe run failed (status {:?}): {}",
+                ran.status.code(),
+                String::from_utf8_lossy(&ran.stderr)
+            );
+        }
+    }
+    Err(last_diagnostic)
+}
+
+#[test]
+fn r7_bare_rustc_r1_artifact_compiles_edition2024_deny_warnings() {
+    // Proof 1 of 3: the committed, largest real artifact (all shape kits,
+    // three? — one state, two enums, ten events) is warning-free under the
+    // pinned toolchain's bare rustc with `-D warnings`.
+    let dir = r7_temp_dir("n252-r7-rustc-r1");
+    let artifact = artifact_path()
+        .canonicalize()
+        .expect("committed r1 artifact exists");
+    let result = bare_rustc_lib_deny_warnings(&artifact, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    result.expect("r1_wire_edge.rs must compile under rustc --edition 2024 -D warnings");
+}
+
+/// Synthetic spec that forces the Rust type-name allocator into a collision
+/// (`enum R7CollideEventVisitor` vs the event visitor base) and the TS
+/// token-type collision (covered by the web test).
+const R7_COLLISION_SPEC: &str = r"
+protocol R7Collide version 1 {
+    enum DslNumToken { Alpha, Beta }
+    enum R7CollideEventVisitor { One, Two }
+
+    event collideProbe {
+        n: Int;
+        tok: DslNumToken;
+    }
+
+    state CollideBoard {
+        count: Int = 0;
+        phase: R7CollideEventVisitor = R7CollideEventVisitor.One;
+    }
+
+    fold on collideProbe {
+        set count = event.n;
+    }
+}
+";
+
+#[test]
+#[allow(clippy::too_many_lines)] // CLI generation + two rustc stages + probe source
+fn r7_bare_rustc_synthetic_collision_spec_via_cli_deny_warnings() {
+    // Proof 2 of 3: a CLI-generated collision artifact renames the local
+    // visitor to the CamelCase-legal `R7CollideEventVisitor0`, compiles as
+    // a lib AND as an include! runtime probe under `-D warnings`, and the
+    // generated protocol still decodes/applies.
+    let dir = r7_temp_dir("n252-r7-rustc-collision");
+    let spec = dir.join("r7_name_collision.fold");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+    std::fs::write(&spec, R7_COLLISION_SPEC).expect("write collision spec");
+
+    let generated = Command::new(spawn_dsl_bin())
+        .args([
+            "fold",
+            "compile",
+            spec.to_str().expect("spec path utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+        ])
+        .output()
+        .expect("invoke spawn-dsl fold compile");
+    assert!(
+        generated.status.success(),
+        "CLI collision generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let artifact = out_dir.join("r7_name_collision.rs");
+    let src = std::fs::read_to_string(&artifact).expect("read generated collision rs");
+    assert!(
+        src.contains("pub enum R7CollideEventVisitor {"),
+        "spec enum keeps its declared name"
+    );
+    assert!(
+        src.contains("struct R7CollideEventVisitor0;"),
+        "colliding local visitor gets the CamelCase digit suffix"
+    );
+    assert!(
+        !src.contains("R7CollideEventVisitor_0"),
+        "underscore type suffix would trip non_camel_case_types"
+    );
+
+    bare_rustc_lib_deny_warnings(&artifact.canonicalize().expect("canon"), &dir)
+        .expect("collision artifact lib must pass rustc -D warnings");
+
+    let probe = format!(
+        r##"
+include!("{artifact}");
+
+fn main() {{
+    let ev: R7CollideEvent = serde_json::from_str(
+        r#"{{"kind":"collideProbe","n":42,"tok":"alpha"}}"#,
+    )
+    .expect("collideProbe decodes under bare rustc");
+    let mut board = CollideBoard::default();
+    board.apply(&ev);
+    assert_eq!(board.count, 42);
+    let en: R7CollideEventVisitor = serde_json::from_str(r#""one""#)
+        .expect("spec enum decodes");
+    assert!(matches!(en, R7CollideEventVisitor::One));
+    let pg_bad = serde_json::from_str::<R7CollideEvent>(
+        r#"{{"kind":"collideProbe","n":1e131072,"tok":"alpha"}}"#,
+    );
+    assert!(pg_bad.is_err());
+    assert!(pg_bad
+        .unwrap_err()
+        .to_string()
+        .contains("PostgreSQL numeric limits"));
+    println!("r7-collision-rustc-ok");
+}}
+"##,
+        artifact = artifact.display()
+    );
+    bare_rustc_include_probe_deny_warnings(&probe, &dir, "r7-collision-rustc-ok")
+        .expect("collision include probe must compile/run under -D warnings");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Synthetic no-Int spec: the conditional exact-int kit must be omitted.
+const R7_HEARTBEAT_SPEC: &str = r"
+protocol R7Heartbeat version 1 {
+    state Alive {
+        ok: Bool = false;
+    }
+
+    event ping {
+    }
+
+    fold on ping {
+        set ok = true;
+    }
+}
+";
+
+#[test]
+fn r7_bare_rustc_synthetic_heartbeat_conditional_kit_deny_warnings() {
+    // Proof 3 of 3: the Heartbeat spec has no Int/TimestampMs at any depth,
+    // so the emitter omits `dsl_r7_exact_int`; the artifact still compiles
+    // under bare `rustc --edition 2024 -D warnings` and the ping fold runs.
+    let dir = r7_temp_dir("n252-r7-rustc-heartbeat");
+    let spec = dir.join("r7_heartbeat.fold");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+    std::fs::write(&spec, R7_HEARTBEAT_SPEC).expect("write heartbeat spec");
+
+    let generated = Command::new(spawn_dsl_bin())
+        .args([
+            "fold",
+            "compile",
+            spec.to_str().expect("spec path utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("out dir utf8"),
+        ])
+        .output()
+        .expect("invoke spawn-dsl fold compile");
+    assert!(
+        generated.status.success(),
+        "CLI heartbeat generation failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let artifact = out_dir.join("r7_heartbeat.rs");
+    let src = std::fs::read_to_string(&artifact).expect("read generated heartbeat rs");
+    assert!(
+        !src.contains("dsl_r7_exact_int"),
+        "heartbeat must omit the conditional exact-int kit"
+    );
+    assert!(
+        src.contains("dsl_r7_pg_number_ok"),
+        "the PG predicate/wire scan kit is still emitted"
+    );
+
+    bare_rustc_lib_deny_warnings(&artifact.canonicalize().expect("canon"), &dir)
+        .expect("heartbeat artifact lib must pass rustc -D warnings");
+
+    let probe = format!(
+        r##"
+include!("{artifact}");
+
+fn main() {{
+    let ev: R7HeartbeatEvent = serde_json::from_str(r#"{{"kind":"ping"}}"#)
+        .expect("ping decodes under bare rustc");
+    let mut alive = Alive::default();
+    assert!(!alive.ok);
+    alive.apply(&ev);
+    assert!(alive.ok);
+    println!("r7-heartbeat-rustc-ok");
+}}
+"##,
+        artifact = artifact.display()
+    );
+    bare_rustc_include_probe_deny_warnings(&probe, &dir, "r7-heartbeat-rustc-ok")
+        .expect("heartbeat include probe must compile/run under -D warnings");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
