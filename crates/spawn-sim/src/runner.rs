@@ -12,8 +12,8 @@ use crate::faults::{FaultConfig, FaultEvent};
 use crate::invariants::{InvariantId, check_all_invariants};
 use crate::rng::SimRng;
 use crate::world::{
-    CasLanding, CommandKind, CommandStatus, GateRecord, LoopRole, SimCommand, SimEvent,
-    StopLifecycle, WorldState, event_names,
+    CasLanding, CommandKind, CommandStatus, GateRecord, INITIAL_TASK_ID, LoopRole, SimCommand,
+    SimEvent, StopLifecycle, WorldState, event_names,
 };
 
 /// Deliberate §14 anti-pattern injections used to verify simulator fault-finding.
@@ -175,7 +175,9 @@ impl Simulation {
     pub fn run(config: &SimConfig) -> SimReport {
         let mut rng = SimRng::new(config.seed);
         let mut world = WorldState::default();
-        world.task.task_id = 1;
+        // The first task is always task 1; the evidence replay anchors its
+        // reconstructed window at the same shared constant.
+        world.task.task_id = INITIAL_TASK_ID;
 
         let mut trace = Vec::new();
         let mut fault_log = Vec::new();
