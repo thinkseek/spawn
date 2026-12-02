@@ -210,14 +210,15 @@ pub struct ReturnWriter {
 /// (`spawn_remote_return_locks.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReturnState {
-    /// A push to a directory on this host, whose receiving side is killed
-    /// with it: the branch alone settles it.
+    /// No push of the head was ever started (one is marked
+    /// [`Self::Uncertain`] before it starts): the branch alone settles it.
     Publishing,
-    /// A push to a source elsewhere (ssh, https) was or may have been
-    /// started, whose receiving side may still take the head: only the
-    /// branch holding it, or a later push refused while the branch lacks
-    /// it, settles it.
-    UncertainRemote,
+    /// A push was or may have been started (a collector that dies mid-push
+    /// leaves its git running; a source elsewhere runs a receiving side no
+    /// kill here reaches), which may still take the head: only the branch
+    /// holding it, a push refused while the branch lacks it, or the first
+    /// push's own refusal by the receiving side settles it.
+    Uncertain,
 }
 
 impl ReturnState {
@@ -225,7 +226,7 @@ impl ReturnState {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "publishing" => Some(Self::Publishing),
-            "uncertain_remote" => Some(Self::UncertainRemote),
+            "uncertain" => Some(Self::Uncertain),
             _ => None,
         }
     }
@@ -1850,9 +1851,10 @@ impl PostgresStore {
 
     /// Mark `task`'s publication reservation of `job_id` at `lease_epoch`
     /// that `writer` holds uncertain (owner only,
-    /// `spawn_task_remote_return_uncertain`), before its head is pushed to
-    /// a source elsewhere: from then on only the branch holding the head,
-    /// or a later push refused while the branch lacks it, settles it
+    /// `spawn_task_remote_return_uncertain`), before its head is first
+    /// pushed, to any source: from then on only the branch holding the
+    /// head, a push refused while the branch lacks it, or the first push's
+    /// own refusal by the receiving side settles it
     /// ([`Self::remote_return_settled`]). True when the writer holds it.
     pub fn remote_return_uncertain(
         &self,

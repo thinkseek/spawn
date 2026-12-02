@@ -2055,7 +2055,7 @@ impl WorkspaceStore for MissionWorkspaces {
             if ref_commit(repo, &worker_ref).is_some() {
                 match crate::push::push_ref(repo, source, &worker_ref, &worker_ref) {
                     Pushed::Done => {}
-                    Pushed::Rejected(why) | Pushed::Failed(why) => {
+                    Pushed::Rejected(why) | Pushed::RemoteRejected(why) | Pushed::Failed(why) => {
                         eprintln!("sources: push {worker_ref}: {why}");
                     }
                 }
@@ -2691,7 +2691,7 @@ mod tests {
         assert!(
             matches!(
                 pusher.push_now(&mirror, &source, "agent_x"),
-                Pushed::Failed(_)
+                Pushed::RemoteRejected(_)
             ),
             "a lost lock is no refusal"
         );
@@ -3063,12 +3063,12 @@ mod tests {
         let (source, mirror) = published_source(&base);
         checkpoint(&mirror, "agent_x", "two.txt");
 
-        // Another push holds the ref's lock: a failure, retried.
+        // Another push holds the ref's lock: the receiving side refuses it, retried.
         let lock = Path::new(&source).join("refs/heads/spawn/agent_x.lock");
         std::fs::write(&lock, "").expect("lock");
         let pushed = push_branch(&mirror, &source, "agent_x");
         assert!(
-            matches!(&pushed, Pushed::Failed(why) if why.contains("[remote rejected]")),
+            matches!(&pushed, Pushed::RemoteRejected(why) if why.contains("[remote rejected]")),
             "{pushed:?}"
         );
         say(DECISION, format!("{pushed:?}"));
