@@ -1180,6 +1180,14 @@ impl<L: RefLedger> D6Workspace<L> {
                 target.git_oid
             )));
         }
+        if !is_real_directory(directory) {
+            return Err(WorkspaceError::Unavailable(format!(
+                "{branch}'s workspace {} is not a directory of its own (a link, or gone): not \
+                 fast-forwarded to {}",
+                directory.display(),
+                target.git_oid
+            )));
+        }
         let resumed =
             marker.filter(|marker| marker.from_head == head.id && marker.from_tree == head.tree);
         if let Some(marker) = resumed {
@@ -3597,7 +3605,9 @@ impl<L: RefLedger> D6Workspace<L> {
 
     /// [`Self::mounted_work_tree`], every path of the `tracked` trees taken
     /// as tracked too ([`CasMerkleStore::scan_workspace_tree_tracking`]):
-    /// read though an ignore rule matches it, and never taken for a leak.
+    /// read though an ignore rule matches it, or though it is an engine's
+    /// runtime file or build output main does not track, and never taken
+    /// for a leak. Only a fast-forward taken up again passes any.
     fn mounted_work_tree_tracking(
         &self,
         directory: &Path,
@@ -3612,7 +3622,7 @@ impl<L: RefLedger> D6Workspace<L> {
         };
         let scanned = self
             .store
-            .scan_workspace_tree_tracking(directory, &policy, tracked)
+            .scan_workspace_tree_tracking(directory, &policy, tracked, true)
             .map_err(map_store_err)?;
         let (filtered, oversized) =
             self.filter_oversized(directory, scanned, main_tree.as_ref(), None)?;
@@ -3622,7 +3632,9 @@ impl<L: RefLedger> D6Workspace<L> {
             .apply_mutations(head_tree, &mutations)
             .map_err(map_store_err)?;
         self.store
-            .verify_no_ignored_untracked_leaks_tracking(directory, &work_tree, &policy, tracked)
+            .verify_no_ignored_untracked_leaks_tracking(
+                directory, &work_tree, &policy, tracked, true,
+            )
             .map_err(map_store_err)?;
         Ok((work_tree, oversized))
     }
@@ -5619,6 +5631,10 @@ fn write_entry_from_cas(
         })?;
     }
     match entry.kind {
+        // A gitlink's directory already there (a pointer moved) is kept as
+        // it is, with what is in it: only a file or a link in its place is
+        // removed, and a directory made where there is none.
+        TreeEntryKind::Gitlink if is_real_directory(full) => {}
         TreeEntryKind::Gitlink => {
             remove_path_nofollow(full)?;
             fs::create_dir_all(full)
@@ -5703,10 +5719,13 @@ fn is_run_id(run: &str) -> bool {
     !run.is_empty() && run.len() <= 64 && run.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-/// `directory` joined with the relative `parent` when each of its
-/// components there is a directory and none a link, so a sweep never
-/// leaves the workspace through one; `None` otherwise.
+/// `directory` joined with the relative `parent` when `directory` itself
+/// and each component of `parent` there is a directory and none a link, so
+/// a sweep never leaves the workspace through one; `None` otherwise.
 fn real_directory_within(directory: &Path, parent: &Path) -> Option<PathBuf> {
+    if !is_real_directory(directory) {
+        return None;
+    }
     let mut at = directory.to_path_buf();
     for component in parent.components() {
         let std::path::Component::Normal(name) = component else {
@@ -5719,6 +5738,11 @@ fn real_directory_within(directory: &Path, parent: &Path) -> Option<PathBuf> {
         }
     }
     Some(at)
+}
+
+/// Whether `path` is a directory and not a link to one.
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
 /// Whether the entries trees hold at one path (`entries`) go between one
@@ -6589,6 +6613,165 @@ mod tests {
             "forced\n"
         );
         assert_eq!(store.fast_forward_marker("agent_ig").expect("read"), None);
+    }
+
+    /// Moving a gitlink's pointer keeps its directory as it is: a local
+    /// file in it stays, and the update succeeds.
+    #[test]
+    fn a_gitlink_pointer_update_keeps_its_directory_and_what_is_in_it() {
+        let (scratch, cas, _ledger, _store, _clock) = test_workspace();
+        let (readme, readme_len) = cas.put_bytes_blob(b"base\n").expect("put blob");
+        let tree = |oid: u8| {
+            cas.put_tree_cached(
+                &Tree::from_entries(vec![
+                    TreeEntry::file(b"README.md".to_vec(), &readme, readme_len),
+                    TreeEntry::gitlink(b"module".to_vec(), &[oid; 20]).expect("gitlink"),
+                ])
+                .expect("tree"),
+            )
+            .expect("put tree")
+        };
+        let (from, to) = (tree(0xAB), tree(0xCD));
+        let dir = scratch.join("gitlink-update");
+        fs::create_dir_all(dir.join("module")).expect("the gitlink's directory");
+        fs::write(dir.join("README.md"), "base\n").expect("write");
+        fs::write(dir.join("module/local.txt"), "mine\n").expect("a local file");
+        let changed = apply_two_tree_update(&cas, &dir, &from, &to).expect("updated");
+        assert_eq!(changed, vec!["module".to_string()]);
+        assert!(is_real_directory(&dir.join("module")));
+        assert_eq!(
+            fs::read_to_string(dir.join("module/local.txt")).expect("kept"),
+            "mine\n"
+        );
+    }
+
+    /// A fast-forward whose target tracks an engine's runtime file neither
+    /// the head nor main tracks (`.claude/settings.local.json`), cut short
+    /// after the file was written and before the ref moved, is taken up
+    /// again: the file is read as the target's, neither skipped nor
+    /// refused as a leak.
+    #[test]
+    fn a_fast_forward_cut_short_after_writing_a_tracked_runtime_file_converges() {
+        let (_scratch, cas, _ledger, store, _clock) = test_workspace();
+        let branch = BranchName::new("agent_rt").expect("branch");
+        store.ensure_branch(&branch, None).expect("ensure_branch");
+        let ws = store.mount(&branch).expect("mount");
+        let dir = PathBuf::from(ws.path());
+        fs::write(dir.join("README.md"), "C1\n").expect("write");
+        assert!(matches!(
+            store.checkpoint(&ws, "C1").expect("checkpoint"),
+            Commit::Created(_)
+        ));
+        let head = store
+            .branch_snapshot("agent_rt")
+            .expect("read")
+            .expect("C1");
+        let (settings, settings_len) = cas.put_bytes_blob(b"{}\n").expect("put blob");
+        let tree = cas
+            .apply_mutations(
+                &head.tree,
+                &[TreeMutation::Upsert {
+                    path: vec![b".claude".to_vec(), b"settings.local.json".to_vec()],
+                    kind: TreeEntryKind::File,
+                    id: settings.as_bytes(),
+                    size: settings_len,
+                }],
+            )
+            .expect("the target's tree");
+        let body = format_commit_body(
+            "spawn <s@l> 1700000020 +0000",
+            "spawn <s@l> 1700000020 +0000",
+            "runtime settings\n",
+        );
+        let snap = cas
+            .cas()
+            .put_merkle_snapshot(&Snapshot {
+                tree,
+                parents: vec![head.id.clone()],
+                commit_body: body,
+            })
+            .expect("put snap");
+        // A branch names it through main for a moment; main is put back,
+        // so neither the head nor main tracks the file.
+        let main0 = store.main_snapshot().expect("main").expect("present");
+        store
+            .land_main_snapshot(Some(&main0.id), &snap, Some(1), "test target")
+            .expect("land the target");
+        store
+            .ensure_branch(&BranchName::new("rt_target").expect("branch"), Some("main"))
+            .expect("the target's branch");
+        let landed = store.main_snapshot().expect("main").expect("present");
+        store
+            .land_main_snapshot(Some(&landed.id), &main0.id, Some(2), "test back")
+            .expect("main put back");
+        let target = store
+            .branch_snapshot("rt_target")
+            .expect("read")
+            .expect("the target");
+        let main_now = store.main_snapshot().expect("main").expect("present");
+        assert_eq!(main_now.id, main0.id);
+        let in_main = cas.flatten_tree(&main_now.tree).expect("flatten");
+        assert!(!in_main.contains_key(b".claude/settings.local.json".as_slice()));
+
+        store
+            .write_fast_forward(
+                "agent_rt",
+                &FastForward::over(&head, &target, "r1".to_string(), None),
+            )
+            .expect("marker");
+        fs::create_dir_all(dir.join(".claude")).expect(".claude");
+        fs::write(dir.join(".claude/settings.local.json"), "{}\n")
+            .expect("written, the ref not moved yet");
+        store.invalidate_stat_cache("agent_rt", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_rt", "rt_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        let now = store
+            .branch_snapshot("agent_rt")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, target.id);
+        assert_eq!(store.fast_forward_marker("agent_rt").expect("read"), None);
+    }
+
+    /// A workspace whose root is a link to a directory elsewhere is never
+    /// fast-forwarded nor swept: a file there named like the marked run's
+    /// temporary files stays, and nothing moves. Once the workspace is its
+    /// own directory again, the fast-forward is taken up.
+    #[test]
+    fn a_fast_forward_refuses_a_workspace_root_that_is_a_link() {
+        let (scratch, _cas, _ledger, store, _clock) = test_workspace();
+        let (ws, dir, head, target) = fast_forward_fixture(&store);
+        store
+            .write_fast_forward("agent_ff", &fast_forward_marker_of(&head, &target))
+            .expect("marker");
+        let outside = scratch.join("outside-root");
+        fs::create_dir_all(&outside).expect("outside");
+        let theirs = outside.join(format!("{WRITE_TEMP_PREFIX}r1-0"));
+        fs::write(&theirs, "outside\n").expect("a file outside");
+        let aside = scratch.join("workspace-aside");
+        fs::rename(&dir, &aside).expect("the workspace moved aside");
+        std::os::unix::fs::symlink(&outside, &dir).expect("a link for the root");
+        let refused = store.fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()));
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(theirs.exists(), "nothing removed through the link");
+        let now = store
+            .branch_snapshot("agent_ff")
+            .expect("read")
+            .expect("head");
+        assert_eq!(now.id, head.id, "nothing moved");
+
+        fs::remove_file(&dir).expect("unlink");
+        fs::rename(&aside, &dir).expect("the workspace back");
+        store.invalidate_stat_cache("agent_ff", Some(&dir));
+        assert!(
+            store
+                .fast_forward_branch("agent_ff", "ff_target", Some(&ws), &|| Ok(()))
+                .expect("taken up")
+        );
+        assert_fast_forwarded(&store, &dir, &target);
     }
 
     #[test]

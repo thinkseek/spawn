@@ -1332,19 +1332,28 @@ impl CasMerkleStore {
         policy: &TrackedSetPolicy<'_>,
         pending_main_tree: Option<&Digest>,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
-        self.scan_workspace_tree_tracking(workspace_dir, policy, pending_main_tree.as_slice())
+        self.scan_workspace_tree_tracking(
+            workspace_dir,
+            policy,
+            pending_main_tree.as_slice(),
+            false,
+        )
     }
 
     /// [`Self::scan_workspace_tree`], every path of the `tracked` trees
     /// taken as tracked too, as the base's are: scanned (and descended
     /// into) though an ignore rule matches it. A pending merge of main
     /// tracks main's tree so; a fast-forward taken up again after a crash
-    /// tracks the trees it was bringing the workspace to.
+    /// tracks the trees it was bringing the workspace to, and with
+    /// `tracked_runtime` a path one of them tracks is scanned though it is
+    /// an engine's runtime file or build output main does not track (the
+    /// target tracks it, so its entry is the target's).
     pub(crate) fn scan_workspace_tree_tracking(
         &self,
         workspace_dir: &Path,
         policy: &TrackedSetPolicy<'_>,
         tracked: &[&Digest],
+        tracked_runtime: bool,
     ) -> Result<Vec<ScannedEntry>, D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
         let pending_map = self.flatten_trees(tracked)?;
@@ -1354,6 +1363,7 @@ impl CasMerkleStore {
             base_map: &base_map,
             pending_map: &pending_map,
             main_map: &main_map,
+            tracked_runtime,
             matcher,
             entries: Vec::new(),
         };
@@ -1392,19 +1402,22 @@ impl CasMerkleStore {
             candidate_tree,
             policy,
             pending_main_tree.as_slice(),
+            false,
         )
     }
 
     /// [`Self::verify_no_ignored_untracked_leaks`], every path of the
     /// `tracked` trees taken as tracked too
     /// ([`Self::scan_workspace_tree_tracking`]): never a leak, though an
-    /// ignore rule matches it.
+    /// ignore rule matches it, nor, with `tracked_runtime`, though it is an
+    /// engine's runtime file or build output main does not track.
     pub(crate) fn verify_no_ignored_untracked_leaks_tracking(
         &self,
         workspace_dir: &Path,
         candidate_tree: &Digest,
         policy: &TrackedSetPolicy<'_>,
         tracked: &[&Digest],
+        tracked_runtime: bool,
     ) -> Result<(), D6StoreError> {
         let base_map = self.flatten_opt_tree(policy.base_tree)?;
         let pending_map = self.flatten_trees(tracked)?;
@@ -1420,7 +1433,8 @@ impl CasMerkleStore {
                 });
             }
             let in_base = base_map.contains_key(rel_bytes) || pending_map.contains_key(rel_bytes);
-            let in_both = in_base && main_map.contains_key(rel_bytes);
+            let in_both = (in_base && main_map.contains_key(rel_bytes))
+                || (tracked_runtime && pending_map.contains_key(rel_bytes));
             if matches_engine_runtime(rel_bytes) && !in_both {
                 return Err(D6StoreError::IgnoredLeak {
                     path: rel_str,
@@ -2121,6 +2135,10 @@ struct WorkspaceScanner<'a> {
     base_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     pending_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
     main_map: &'a BTreeMap<Vec<u8>, TreeEntry>,
+    /// Whether a path `pending_map` tracks is kept though it is an
+    /// engine's runtime file or build output main does not track
+    /// ([`CasMerkleStore::scan_workspace_tree_tracking`]).
+    tracked_runtime: bool,
     matcher: IgnoreMatcher,
     entries: Vec<ScannedEntry>,
 }
@@ -2173,8 +2191,9 @@ impl WorkspaceScanner<'_> {
 
                 let has_base_or_pending_dir = has_descendant(self.base_map, &rel_path)
                     || has_descendant(self.pending_map, &rel_path);
-                let in_both_dir =
-                    has_base_or_pending_dir && has_descendant(self.main_map, &rel_path);
+                let in_both_dir = (has_base_or_pending_dir
+                    && has_descendant(self.main_map, &rel_path))
+                    || (self.tracked_runtime && has_descendant(self.pending_map, &rel_path));
                 if (matches_engine_runtime(&rel_path) || matches_build_output(&rel_path))
                     && !in_both_dir
                 {
@@ -2189,7 +2208,7 @@ impl WorkspaceScanner<'_> {
             } else if ftype.is_symlink() {
                 let in_base = self.base_map.contains_key(&rel_path)
                     || self.pending_map.contains_key(&rel_path);
-                let in_both = in_base && self.main_map.contains_key(&rel_path);
+                let in_both = self.in_both(&rel_path, in_base);
                 if self.should_skip_leaf(&rel_path, in_base, in_both, parent_ignored) {
                     continue;
                 }
@@ -2200,7 +2219,7 @@ impl WorkspaceScanner<'_> {
             } else if ftype.is_file() {
                 let in_base = self.base_map.contains_key(&rel_path)
                     || self.pending_map.contains_key(&rel_path);
-                let in_both = in_base && self.main_map.contains_key(&rel_path);
+                let in_both = self.in_both(&rel_path, in_base);
                 if self.should_skip_leaf(&rel_path, in_base, in_both, parent_ignored) {
                     continue;
                 }
@@ -2225,6 +2244,15 @@ impl WorkspaceScanner<'_> {
             self.matcher.pop();
         }
         Ok(())
+    }
+
+    /// Whether `rel_path` (`in_base`: tracked by the base or a pending
+    /// tree) counts as tracked by both the base and main, as an engine's
+    /// runtime file or build output must be to be kept: or by a tracked
+    /// tree alone, when `tracked_runtime`.
+    fn in_both(&self, rel_path: &[u8], in_base: bool) -> bool {
+        (in_base && self.main_map.contains_key(rel_path))
+            || (self.tracked_runtime && self.pending_map.contains_key(rel_path))
     }
 
     fn should_skip_leaf(

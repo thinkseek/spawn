@@ -435,11 +435,20 @@ pub(crate) fn dispatch(
     bound_to(store, task, &facts.agent_id, source)?;
     let initial = task_prompt(task, &facts)?;
     // Read before the base is published: a return of the agent's recorded
-    // after it makes the base stale, and the delivery is refused.
-    let expected_gen = store
-        .agent_remote_return_gen(&facts.agent_id)
+    // after it makes the base stale, and the delivery is refused; the base
+    // must hold the one recorded now.
+    let returned = store
+        .agent_remote_return_head(&facts.agent_id)
         .map_err(|error| format!("task {task}: {error}"))?;
-    let base = crate::integrate::publish_agent_base(root, source, &facts.agent_id, revise, lookup)?;
+    let expected_gen = returned.as_ref().map_or(0, |(generation, _)| *generation);
+    let base = crate::integrate::publish_agent_base(
+        root,
+        source,
+        &facts.agent_id,
+        revise,
+        returned.as_ref().map(|(_, commit)| commit.as_str()),
+        lookup,
+    )?;
     let job_id = crate::integrate::agent_job_id(&base.base);
     let spec = job_spec(&Job {
         id: &job_id,
@@ -476,23 +485,29 @@ pub(crate) fn dispatch(
     }))
 }
 
-/// Refuse to deliver task `task` to a node when its agent's workspace is
-/// bound to another source than the task's mission (`source`): the agent's
-/// first task decides where its workspace comes from
-/// (`PostgresStore::agent_source`), so a resident on another repository, or
-/// on a scratch workspace, would have its node's return published to a
-/// repository its workspace never reads.
+/// Refuse to deliver task `task` to a node unless its agent's workspace is
+/// bound to the task's mission source (`source`): the agent's first task
+/// decides where its workspace comes from (`PostgresStore::agent_source`),
+/// so a resident on another repository, on a scratch workspace, or on the
+/// default repository (it ran before its first task) would have its
+/// node's return published to a repository its workspace never reads.
 fn bound_to(store: &PostgresStore, task: i64, agent: &str, source: &str) -> Result<(), String> {
-    match store
+    let bound = store
         .agent_source(agent)
-        .map_err(|error| format!("task {task}: {error}"))?
-    {
-        Some(bound) if bound.as_deref() != Some(source) => Err(format!(
-            "task {task}'s agent {agent} works on {}, not on its mission's source {source}: \
-             deliver it to a session on this host",
-            bound.as_deref().unwrap_or("a scratch workspace")
-        )),
-        _ => Ok(()),
+        .map_err(|error| format!("task {task}: {error}"))?;
+    match bound {
+        Some(Some(bound)) if bound == source => Ok(()),
+        other => {
+            let works_on = match &other {
+                Some(Some(other)) => other.as_str(),
+                Some(None) => "a scratch workspace",
+                None => "the default repository",
+            };
+            Err(format!(
+                "task {task}'s agent {agent} works on {works_on}, not on its mission's source \
+                 {source}: deliver it to a session on this host"
+            ))
+        }
     }
 }
 
