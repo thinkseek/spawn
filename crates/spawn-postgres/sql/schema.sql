@@ -11746,6 +11746,11 @@ declare
     v_existing_git_oid text;
     v_existing_tree text;
     v_existing_parents text[];
+    -- PR#399 R7 P1-1: the canonical row's lifecycle state. A checkpoint that
+    -- canonicalizes onto a `collected` snapshot must fail with 55000 (the
+    -- same `snapshot % is %, not live` contract as spawn_ref_cas) so the
+    -- checkpoint insert and its ref ledger writes roll back together.
+    v_existing_state text;
 begin
     perform spawn_lock_migrate_shared();
     select * into v_n from spawn_node_state where node_id = p_node_id for share;
@@ -11933,6 +11938,14 @@ begin
     -- canonical id (`v_ref_snapshot`); the checkpoint row keeps the
     -- gateway's own `v_snapshot`. A content collision raises 23505, which
     -- the gateway maps to a store backend error.
+    -- PR#399 R7 P1-1: take the same snapshot-canonicalization advisory xact
+    -- lock as spawn_ref_cas / spawn_ref_land_main / spawn_snapshot_mark_collected
+    -- immediately before touching spawn_snapshots. The lock is held to commit,
+    -- so the conflict selects below and the remote-ckpt ref writes are
+    -- serialized against a concurrent live -> collected transition: a row that
+    -- mark_collected commits first is observed `collected` and rejected with
+    -- 55000 instead of anchoring a dead snapshot.
+    perform pg_advisory_xact_lock(1399957360);
     insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms)
     values (
         v_snapshot,
@@ -11949,27 +11962,36 @@ begin
     if v_inserted_snapshot is not null then
         v_ref_snapshot := v_inserted_snapshot;
     else
-        select id, git_oid, tree, parents
-          into v_existing_id, v_existing_git_oid, v_existing_tree, v_existing_parents
+        select id, git_oid, tree, parents, state
+          into v_existing_id, v_existing_git_oid, v_existing_tree, v_existing_parents,
+               v_existing_state
           from spawn_snapshots
          where id = v_snapshot;
         if found then
             if v_existing_git_oid = v_git_oid
                and v_existing_tree = v_tree
                and v_existing_parents is not distinct from v_parents then
+                if v_existing_state <> 'live' then
+                    raise exception 'snapshot % is %, not live',
+                        v_existing_id, v_existing_state using errcode = '55000';
+                end if;
                 v_ref_snapshot := v_existing_id;
             else
                 raise exception 'checkpoint snapshot % is recorded already with different content',
                     v_snapshot using errcode = '23505';
             end if;
         else
-            select id, tree, parents
-              into v_existing_id, v_existing_tree, v_existing_parents
+            select id, tree, parents, state
+              into v_existing_id, v_existing_tree, v_existing_parents, v_existing_state
               from spawn_snapshots
              where git_oid = v_git_oid;
             if found then
                 if v_existing_tree = v_tree
                    and v_existing_parents is not distinct from v_parents then
+                    if v_existing_state <> 'live' then
+                        raise exception 'snapshot % is %, not live',
+                            v_existing_id, v_existing_state using errcode = '55000';
+                    end if;
                     v_ref_snapshot := v_existing_id;
                 else
                     raise exception 'git_oid % is recorded already as snapshot % with different content',
