@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// (task IDs are 1-based; `TaskState::default().task_id == 0` is only the
 /// blank projection before the runner initializes it). Evidence replays that
 /// reconstruct the active task window from the append-only log — notably
-/// [`crate::invariants::derive_task_fact_watermark`] — must anchor that window
+/// `derive_task_fact_watermark` — must anchor that window
 /// at this same constant. The anchor is never bootstrapped from an event's
 /// stamped task or a command row's owner: a leading record stamped with a
 /// later task (for example `TaskSuperseded { task_id: 2 }` or a task-2-owned
