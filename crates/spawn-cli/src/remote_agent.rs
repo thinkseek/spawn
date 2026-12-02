@@ -1,28 +1,692 @@
-//! Remote `JobKind::Agent`: the control plane's contract tests (AR-5B
-//! stage 1, AR-5C; `docs/ar-5b-remote-agent-contract.md`).
+//! Remote `JobKind::Agent` control plane: the `spawn remote-agent` CLI
+//! (`enqueue` / `status` / `recover`) together with the AR-5B/AR-5C
+//! contract tests that pin the agent grant, placement and cost fold against
+//! the Go node's own bytes and the live SQL.
+//!
+//! The CLI speaks the agent runtime-2 contract (`docs/ar-5b-remote-agent-
+//! contract.md`): the terminal name equals the job id, every job names a
+//! `workspace` repository plus a 40-hex base commit, and an unattended job
+//! charges an L0 (`tmpfs_mb`) or L1 (`scratch_mb`) tier while running under
+//! the namespace jail. Enqueue ranks the fleet with
+//! [`spawn_core::node_proto::recovery::rank_nodes_for_agent`] and pins the
+//! chosen node through `spec.target_node_id`; recover runs the closed
+//! [`spawn_core::node_proto::recovery::RemoteRecoveryPlan`] and asks the
+//! owner-only SQL `spawn_remote_job_recover` to fence the old lease, merge
+//! the durable checkpoint and requeue a pinned successor.
 //!
 //! The pure seam is `spawn_core::node_proto::agent`: who may run an agent
 //! job (`agent::eligible`, owner decision 5A, which the ledger's
-//! `spawn_node_place` decides alike), the grant (`agent::agent_grant`) and
-//! what a session's model calls cost (`agent::usage_of`). It lives in
-//! `spawn-core` because both of its callers share it: the gateway, which
-//! signs grants and ingests `/node/v1/agent-events`, and the integrator,
-//! which places jobs. Nothing in this binary dispatches an agent job yet
-//! (AR-5C PR-3), so this module holds tests only. They pin the contract
-//! against the Go node's own bytes and against the live SQL: the byte
-//! fixtures below are the ones spawn-node's golden tests pin too.
-//!
-//! Where stage 2 plugs in (the joints the Wave 2 splits cut along):
-//!
-//! - `integrate/remote.rs`: the placement. A thin control plane runs with
-//!   `SPAWN_GATE_REMOTE=node-required` (`Fallback::RemoteRequired`, owner
-//!   decision 3A) and compiles nothing. An agent job is queued with
-//!   `PostgresStore::task_delivered_remote` as `RemoteJobKind::Agent`, and
-//!   its result collected from `remote_agent_jobs_completed`.
-//! - `serve.rs`: reads only. `/api/cost` folds the `model.usage` events the
-//!   ledger records under the job's execution (`exec_<job_id>`).
-//! - `bridge.rs`: untouched. A remote session's transcript never reaches
-//!   this host; its events arrive already fused through `agent-events`.
+//! `spawn_node_admits`/`spawn_node_place` decide alike), the grant
+//! (`agent::agent_grant`) and what a session's model calls cost
+//! (`agent::usage_of`). It lives in `spawn-core` because both of its callers
+//! share it: the gateway, which signs grants and ingests
+//! `/node/v1/agent-events`, and this CLI, which places and recovers jobs.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+use spawn_core::node_proto::VERSION;
+use spawn_core::node_proto::agent::{Attendance, read_grant};
+use spawn_core::node_proto::codec::is_lower_hex;
+use spawn_core::node_proto::grant::{
+    AgentInputs, AgentWorkspace, Grant, GrantInputs, JobKind, PromptMode, TMPFS_MB, is_engine,
+};
+use spawn_core::node_proto::is_job_id;
+use spawn_core::node_proto::json::OrderedMap;
+use spawn_core::node_proto::recovery::{
+    HostHealth, NodeCandidate, RecoveryTarget, RemoteCheckpointState, RemoteRecoveryPlan,
+    plan_recovery, rank_nodes_for_agent,
+};
+use spawn_core::node_proto::spec::NodeSpec;
+use spawn_postgres::{
+    NodeStatus, NodeV1, PostgresStore, RemoteCheckpointRow, RemoteJobKind, RemoteJobProgress,
+    RemoteJobSpec,
+};
+
+use crate::open_store;
+use crate::verify::now_ms;
+
+pub(crate) const USAGE: &str = concat!(
+    "usage: spawn remote-agent enqueue --engine <engine> --base-commit <40-hex> [--workspace-repo <repo>] [--attendance unattended|attended] [--target-node <name-or-id>] [--model <model>] [--prompt <text>] [--json]\n",
+    "       spawn remote-agent status [--job-id <id>] [--json]\n",
+    "       spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--json]"
+);
+
+static JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Default L0 charge (tmpfs MiB) for an unattended agent workspace.
+const DEFAULT_TMPFS_MB: i64 = 32_768;
+
+/// Default workspace repository slug when `--workspace-repo` is absent.
+const DEFAULT_WORKSPACE_REPO: &str = "spawn";
+
+/// Input specification for enqueueing a remote agent job (`kind = 'agent'`).
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteAgentJobSpec {
+    pub(crate) job_id: String,
+    pub(crate) cell_id: Option<String>,
+    pub(crate) priority: Option<i32>,
+    pub(crate) mission_id: Option<i64>,
+    pub(crate) task_id: Option<i64>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    /// `None` for an unattended (jailed, oneshot, L0-charged) job;
+    /// `Some(node_name)` for an attended job pinned to that operator node.
+    pub(crate) attended_on: Option<String>,
+    pub(crate) timeout_s: u64,
+    pub(crate) inputs: AgentInputs,
+    pub(crate) env: OrderedMap<String>,
+    pub(crate) requires: BTreeMap<String, String>,
+    pub(crate) base_commit: Option<String>,
+    pub(crate) target_node_id: Option<String>,
+    pub(crate) max_attempts: Option<i32>,
+    pub(crate) queue_wait_ms: Option<i64>,
+    /// L0 tmpfs charge for unattended jobs (ignored when [`Self::attended_on`]
+    /// is set, because an attended job runs on the operator's own disk).
+    pub(crate) tmpfs_mb: i64,
+}
+
+/// Validates and enqueues a `kind = 'agent'` job into `spawn_remote_jobs`.
+pub(crate) fn enqueue_remote_agent_job(
+    store: &PostgresStore,
+    spec: &RemoteAgentJobSpec,
+) -> Result<String, String> {
+    if !is_job_id(&spec.job_id) {
+        return Err(format!("invalid remote job id {:?}", spec.job_id));
+    }
+    if spec.timeout_s == 0 {
+        return Err("invalid remote agent timeout_s 0".to_string());
+    }
+    if let Some(base) = spec.base_commit.as_deref()
+        && !is_lower_hex(base, 40)
+    {
+        return Err("base_commit must be 40 lowercase hex chars".to_string());
+    }
+    match &spec.inputs.workspace {
+        Some(workspace) => workspace.validate().map_err(|error| error.to_string())?,
+        None => {
+            return Err("agent inputs require a runtime-2 workspace {repo, base}".to_string());
+        }
+    }
+    if spec.inputs.terminal.as_deref() != Some(spec.job_id.as_str()) {
+        return Err("agent inputs.terminal must equal the job id (agent runtime 2)".to_string());
+    }
+    // The cost map the ledger stores and the gateway signs into the grant:
+    // one engine slot plus exactly one runtime-2 tier for an unattended
+    // workspace job (L0 tmpfs here; the SQL placer may spill L0 -> L1). An
+    // attended job runs on the operator's own disk and carries no tier.
+    let mut cost = BTreeMap::from([(format!("agent_{}", spec.inputs.engine), 1_i64)]);
+    if spec.attended_on.is_none() {
+        cost.insert(TMPFS_MB.to_string(), spec.tmpfs_mb.max(1));
+    }
+
+    // Validate the exact grant contract before writing anything to
+    // PostgreSQL: strict JSON, the inputs/env allowlists, JSON-integer
+    // safety, the 8 KiB wire cap and the AR-5C runtime-2 tier charge. The
+    // probe must carry the job's real cost: the engine-only `agent_grant`
+    // constructor is the pre-runtime-2 shape and its read-back validation
+    // rejects an unattended oneshot workspace grant. This mirrors the
+    // gateway's `build_grant` construction.
+    let probe = spawn_core::node_proto::agent::AgentLease {
+        job_id: &spec.job_id,
+        lease_epoch: 1,
+        attempt: 1,
+        node_id: "0000000000000000000000000000000000000000000000000000000000000000",
+        expires_ms: 1_800_000_000_000,
+    };
+    let grant_cost = cost
+        .iter()
+        .map(|(key, value)| {
+            u64::try_from(*value)
+                .map(|amount| (key.clone(), amount))
+                .map_err(|_| format!("agent cost {key} must be non-negative, got {value}"))
+        })
+        .collect::<Result<OrderedMap<u64>, String>>()?;
+    let probe_grant = Grant {
+        v: VERSION,
+        job_id: probe.job_id.to_string(),
+        lease_epoch: probe.lease_epoch,
+        node_id: probe.node_id.to_string(),
+        kind: JobKind::Agent,
+        expires_ms: probe.expires_ms,
+        attempt: Some(probe.attempt),
+        cost: Some(grant_cost),
+        timeout_s: Some(spec.timeout_s),
+        inputs: Some(GrantInputs::Agent(spec.inputs.clone())),
+        env: (!spec.env.is_empty()).then(|| spec.env.clone()),
+        requires: None,
+        artifact_urls: None,
+    };
+    let probe_bytes = probe_grant.to_bytes();
+    let read_back = read_grant(&probe_bytes).map_err(|error| error.to_string())?;
+    if read_back != probe_grant {
+        return Err("agent grant probe failed strict read-back equality".to_string());
+    }
+
+    let mut payload = json!({
+        "timeout_s": spec.timeout_s,
+        "inputs": spec.inputs,
+        "env": spec.env,
+        "requires": spec.requires,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let (Some(agent_id), Some(session_id)) = (&spec.agent_id, &spec.session_id) {
+            obj.insert("agent_id".to_string(), json!(agent_id));
+            obj.insert("session_id".to_string(), json!(session_id));
+        }
+        if let Some(target_node_id) = &spec.target_node_id {
+            obj.insert("target_node_id".to_string(), json!(target_node_id));
+        }
+    }
+
+    let remote_spec = RemoteJobSpec {
+        job_id: spec.job_id.clone(),
+        kind: RemoteJobKind::Agent,
+        cell_id: spec.cell_id.clone(),
+        priority: spec.priority,
+        judging_id: None,
+        mission_id: spec.mission_id,
+        task_id: spec.task_id,
+        spec: payload,
+        requires: spec.requires.clone(),
+        cost,
+        base_commit: spec.base_commit.clone(),
+        max_attempts: spec.max_attempts,
+        queue_wait_ms: spec.queue_wait_ms,
+        attended_on: spec.attended_on.clone(),
+    };
+    store
+        .remote_job_enqueue(&remote_spec)
+        .map_err(|error| error.to_string())
+}
+
+/// Converts a ledger [`NodeV1`] row into a [`NodeCandidate`] for `engine`.
+pub(crate) fn node_v1_to_candidate(node: &NodeV1, engine: &str) -> Option<NodeCandidate> {
+    let node_id = node.node_id.clone()?;
+    let spec_val = node.spec.clone()?;
+    let spec: NodeSpec = serde_json::from_value(spec_val).ok()?;
+    let pool = spawn_core::node_proto::agent::engine_pool(engine);
+    let free_engine_slots = node
+        .capacities
+        .as_ref()
+        .and_then(|caps| caps.get(pool.as_str()))
+        .and_then(|entry| entry.get("free"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| spec.capacities_total.get(&pool).copied().unwrap_or(0));
+    Some(NodeCandidate {
+        node_id,
+        name: node.name.clone(),
+        status_active: matches!(node.status, NodeStatus::Active),
+        drained: node.drained,
+        degraded: node.degraded,
+        spec,
+        warm_bases: node.warm_bases.clone(),
+        free_engine_slots,
+        load1_milli: node.load1_milli.unwrap_or(u64::MAX),
+        mem_available_mb: node.mem_available_mb.unwrap_or(0),
+    })
+}
+
+fn next_job_id(prefix: &str) -> String {
+    let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{:02x}", now_ms(), seq % 256)
+}
+
+fn take_flag_value(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .cloned()
+        .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
+}
+
+#[derive(Debug, Default)]
+struct EnqueueArgs {
+    engine: Option<String>,
+    /// `"unattended"` (default) or `"attended"`.
+    attendance: Option<String>,
+    /// Name-or-id of the operator node for an attended job.
+    target_node: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+    workspace_repo: Option<String>,
+    base_commit: Option<String>,
+    json_out: bool,
+}
+
+fn parse_enqueue_args(args: &[String]) -> Result<EnqueueArgs, String> {
+    let mut parsed = EnqueueArgs::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--engine" => parsed.engine = Some(take_flag_value(&mut iter, "--engine")?),
+            "--attendance" => {
+                let raw = take_flag_value(&mut iter, "--attendance")?;
+                if !matches!(raw.as_str(), "unattended" | "attended") {
+                    return Err(format!("invalid --attendance {raw:?}\n{USAGE}"));
+                }
+                parsed.attendance = Some(raw);
+            }
+            "--target-node" => {
+                parsed.target_node = Some(take_flag_value(&mut iter, "--target-node")?);
+            }
+            "--model" => parsed.model = Some(take_flag_value(&mut iter, "--model")?),
+            "--prompt" => parsed.prompt = Some(take_flag_value(&mut iter, "--prompt")?),
+            "--workspace-repo" => {
+                parsed.workspace_repo = Some(take_flag_value(&mut iter, "--workspace-repo")?);
+            }
+            "--base-commit" => {
+                parsed.base_commit = Some(take_flag_value(&mut iter, "--base-commit")?);
+            }
+            "--json" => parsed.json_out = true,
+            other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
+        }
+    }
+    let engine = parsed
+        .engine
+        .as_deref()
+        .ok_or_else(|| format!("--engine is required\n{USAGE}"))?;
+    if !is_engine(engine) {
+        return Err(format!("invalid engine {engine:?}"));
+    }
+    if let Some(base) = parsed.base_commit.as_deref()
+        && !is_lower_hex(base, 40)
+    {
+        return Err("--base-commit must be 40 lowercase hex chars".to_string());
+    }
+    if let Some(repo) = parsed.workspace_repo.as_deref() {
+        // Mirror `AgentWorkspace::validate`'s slug grammar for a clean CLI error.
+        let valid = !repo.is_empty()
+            && repo.len() <= 64
+            && repo
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !repo.contains("..");
+        if !valid {
+            return Err(format!("invalid --workspace-repo {repo:?}"));
+        }
+    }
+    Ok(parsed)
+}
+
+// The two attendance placement arms (rank-and-pin unattended vs. named
+// operator attended) plus the full runtime-2 spec construction are one
+// sequential enqueue orchestration; splitting them would scatter the
+// validation order that the CLI contract pins.
+#[allow(clippy::too_many_lines)]
+fn run_enqueue(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let parsed = parse_enqueue_args(args)?;
+    let engine = parsed.engine.as_deref().unwrap_or_default();
+    let attended = parsed.attendance.as_deref() == Some("attended");
+    // Runtime 2 requires a workspace commit; it feeds both `workspace.base`
+    // and the job row's `base_commit` warm-cache hint.
+    let base = parsed.base_commit.clone().ok_or_else(|| {
+        format!("--base-commit <40-hex> is required for the runtime-2 workspace\n{USAGE}")
+    })?;
+    let nodes = store.nodes_v1().map_err(|error| error.to_string())?;
+    let candidates: Vec<NodeCandidate> = nodes
+        .iter()
+        .filter_map(|node| node_v1_to_candidate(node, engine))
+        .collect();
+
+    let job_id = next_job_id("agent");
+
+    // Placement and pin differ by attendance class (AR-5C): an unattended job
+    // ranks namespace-jailed nodes and is pinned to the best; an attended job
+    // is pinned to the named operator node and needs no jail/tier.
+    let placement: (
+        Option<String>,
+        Option<String>,
+        PromptMode,
+        i64,
+        usize,
+        Option<RecoveryTarget>,
+    ) = if attended {
+        let wanted = parsed.target_node.as_deref().ok_or_else(|| {
+            format!("--attendance attended requires --target-node <name-or-id>\n{USAGE}")
+        })?;
+        let node = nodes
+            .iter()
+            .find(|node| node.name.as_str() == wanted || node.node_id.as_deref() == Some(wanted))
+            .ok_or_else(|| format!("target node {wanted:?} not found"))?;
+        let node_id = node
+            .node_id
+            .clone()
+            .ok_or_else(|| format!("target node {wanted:?} lacks a node id"))?;
+        let candidate = node_v1_to_candidate(node, engine)
+            .ok_or_else(|| format!("target node {wanted:?} has no parseable node spec"))?;
+        let ranked = rank_nodes_for_agent(
+            &[candidate],
+            engine,
+            Attendance::Attended { node: &node.name },
+            Some(&base),
+            None,
+        );
+        if ranked.is_empty() {
+            return Err(format!(
+                "node {:?} is not eligible for an attended {engine} job (needs spawn-hc, \
+                 agent-runtime 2 and a positive agent_{engine} capacity)",
+                node.name
+            ));
+        }
+        let chosen = ranked.into_iter().next();
+        (
+            Some(node.name.clone()),
+            Some(node_id),
+            PromptMode::Interactive,
+            0,
+            1,
+            chosen,
+        )
+    } else {
+        let ranked = rank_nodes_for_agent(
+            &candidates,
+            engine,
+            Attendance::Unattended,
+            Some(&base),
+            None,
+        );
+        let eligible_count = ranked.len();
+        let chosen = ranked.first().cloned();
+        let target_node_id = chosen.as_ref().map(|target| target.node_id.clone());
+        (
+            None,
+            target_node_id,
+            PromptMode::Oneshot,
+            DEFAULT_TMPFS_MB,
+            eligible_count,
+            chosen,
+        )
+    };
+    let (attended_on, target_node_id, prompt_mode, tmpfs_mb, eligible_count, preferred) = placement;
+
+    let spec = RemoteAgentJobSpec {
+        job_id: job_id.clone(),
+        cell_id: None,
+        priority: None,
+        mission_id: None,
+        task_id: None,
+        agent_id: None,
+        session_id: None,
+        attended_on: attended_on.clone(),
+        timeout_s: 3600,
+        inputs: AgentInputs {
+            engine: engine.to_string(),
+            // The runtime-2 contract ties the terminal's events to the job by
+            // the job id; the node derives its terminal name from it.
+            terminal: Some(job_id.clone()),
+            workspace: Some(AgentWorkspace {
+                repo: parsed
+                    .workspace_repo
+                    .unwrap_or_else(|| DEFAULT_WORKSPACE_REPO.to_string()),
+                base: base.clone(),
+            }),
+            // A non-empty working_dir is rejected once `workspace` is set.
+            working_dir: None,
+            prompt_mode: Some(prompt_mode),
+            initial_prompt: Some(
+                parsed
+                    .prompt
+                    .unwrap_or_else(|| "Run assigned task".to_string()),
+            ),
+            resume_native_session_id: None,
+            model: parsed.model,
+            turn_timeout_s: Some(900),
+            herdr_session: None,
+        },
+        env: OrderedMap::default(),
+        requires: BTreeMap::new(),
+        base_commit: Some(base),
+        target_node_id,
+        max_attempts: Some(2),
+        queue_wait_ms: Some(60_000),
+        tmpfs_mb,
+    };
+    enqueue_remote_agent_job(store, &spec)?;
+    if parsed.json_out {
+        println!(
+            "{}",
+            json!({
+                "job_id": job_id,
+                "engine": engine,
+                "attendance": if attended { "attended" } else { "unattended" },
+                "base_commit": spec.base_commit,
+                "workspace_repo": spec.inputs.workspace.as_ref().map(|workspace| workspace.repo.clone()),
+                "attended_on": attended_on,
+                "preferred_target": preferred,
+                "eligible_count": eligible_count,
+            })
+        );
+    } else {
+        let target_label = attended_on
+            .clone()
+            .or_else(|| preferred.as_ref().map(|target| target.name.clone()))
+            .unwrap_or_else(|| "any".to_string());
+        println!(
+            "enqueued {job_id} (engine={engine}, target={target_label}, eligible={eligible_count})"
+        );
+    }
+    Ok(0)
+}
+
+fn job_summary_json(job: &spawn_postgres::RemoteJob) -> Value {
+    json!({
+        "job_id": job.job_id,
+        "cell_id": job.cell_id,
+        "lease_epoch": job.lease_epoch,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "base_commit": job.base_commit,
+        "attended_on": job.attended_on,
+        "enqueued_at_ms": job.enqueued_at_ms,
+        "node_id": job.progress.node_id(),
+        "progress": format!("{:?}", job.progress),
+    })
+}
+
+fn run_status(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let mut job_id: Option<String> = None;
+    let mut json_out = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--job-id" => job_id = Some(take_flag_value(&mut iter, "--job-id")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
+        }
+    }
+    if let Some(id) = job_id {
+        let job = store.remote_job(&id).map_err(|error| error.to_string())?;
+        let ckpt = store
+            .remote_job_latest_checkpoint(&id)
+            .map_err(|error| error.to_string())?;
+        if json_out {
+            println!(
+                "{}",
+                json!({
+                    "job": job.as_ref().map(job_summary_json),
+                    "latest_checkpoint": ckpt,
+                })
+            );
+        } else if let Some(job) = job {
+            println!(
+                "{} epoch={} state={:?} ckpt_turn={}",
+                job.job_id,
+                job.lease_epoch,
+                job.progress,
+                ckpt.as_ref().map_or(0, |checkpoint| checkpoint.turn_seq)
+            );
+        } else {
+            return Err(format!("remote job {id:?} not found"));
+        }
+        return Ok(0);
+    }
+    let jobs = store
+        .remote_jobs_recent(RemoteJobKind::Agent, 20)
+        .map_err(|error| error.to_string())?;
+    let nodes = store.nodes_v1().map_err(|error| error.to_string())?;
+    if json_out {
+        println!(
+            "{}",
+            json!({
+                "jobs": jobs.iter().map(job_summary_json).collect::<Vec<_>>(),
+                "nodes": nodes.iter().map(|node| json!({
+                    "name": node.name,
+                    "node_id": node.node_id,
+                    "status": format!("{:?}", node.status),
+                    "drained": node.drained,
+                    "degraded": node.degraded,
+                })).collect::<Vec<_>>()
+            })
+        );
+    } else {
+        println!("{} recent agent jobs, {} v1 nodes", jobs.len(), nodes.len());
+    }
+    Ok(0)
+}
+
+fn checkpoint_row_to_state(row: &RemoteCheckpointRow) -> Result<RemoteCheckpointState, String> {
+    Ok(RemoteCheckpointState {
+        job_id: row.job_id.clone(),
+        lease_epoch: u64::try_from(row.lease_epoch).map_err(|_| "negative lease_epoch")?,
+        turn_seq: u64::try_from(row.turn_seq).map_err(|_| "negative turn_seq")?,
+        node_id: row.node_id.clone(),
+        snapshot_digest: row.snapshot_digest.clone(),
+        tree_digest: row.tree_digest.clone(),
+        context_bundle_digest: row.context_bundle_digest.clone(),
+        transcript_tail_digest: row.transcript_tail_digest.clone(),
+        native_session_id: row.native_session_id.clone(),
+        summary: row.summary.clone(),
+        recorded_at_ms: row.recorded_at_ms,
+    })
+}
+
+fn origin_health_for_job(
+    nodes: &[NodeV1],
+    origin_id: &str,
+    progress: &RemoteJobProgress,
+) -> HostHealth {
+    match nodes
+        .iter()
+        .find(|node| node.node_id.as_deref() == Some(origin_id))
+    {
+        Some(node) if node.drained => HostHealth::Drained,
+        Some(node) if !matches!(node.status, NodeStatus::Active) || node.lost_recorded => {
+            HostHealth::LostOrRevoked
+        }
+        Some(_)
+            if matches!(
+                progress,
+                RemoteJobProgress::Cancelled | RemoteJobProgress::Queued { .. }
+            ) =>
+        {
+            HostHealth::Fenced
+        }
+        Some(_) | None => HostHealth::LostOrRevoked,
+    }
+}
+
+fn run_recover(store: &PostgresStore, args: &[String]) -> Result<i32, String> {
+    let mut job_id: Option<String> = None;
+    let mut target_node: Option<String> = None;
+    let mut json_out = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--job-id" => job_id = Some(take_flag_value(&mut iter, "--job-id")?),
+            "--target-node" => target_node = Some(take_flag_value(&mut iter, "--target-node")?),
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag {other:?}\n{USAGE}")),
+        }
+    }
+    let old_job_id = job_id.ok_or_else(|| format!("--job-id is required\n{USAGE}"))?;
+    let old_job = store
+        .remote_job(&old_job_id)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("remote job {old_job_id:?} not found"))?;
+    let ckpt_row = store
+        .remote_job_latest_checkpoint(&old_job_id)
+        .map_err(|error| error.to_string())?;
+    let engine = old_job.spec["inputs"]["engine"]
+        .as_str()
+        .unwrap_or("claude");
+    // AR-5C attendance is the pinned operator node (`attended_on`); the
+    // recovery planner applies the matching eligibility gate.
+    let attendance = match old_job.attended_on.as_deref() {
+        Some(node_name) => Attendance::Attended { node: node_name },
+        None => Attendance::Unattended,
+    };
+    let nodes = store.nodes_v1().map_err(|error| error.to_string())?;
+    let candidates: Vec<NodeCandidate> = nodes
+        .iter()
+        .filter_map(|node| node_v1_to_candidate(node, engine))
+        .collect();
+    let ckpt_state = ckpt_row.as_ref().map(checkpoint_row_to_state).transpose()?;
+    let origin_id = ckpt_state
+        .as_ref()
+        .map(|checkpoint| checkpoint.node_id.as_str())
+        .or_else(|| old_job.progress.node_id())
+        .unwrap_or_default();
+    let origin_health = origin_health_for_job(&nodes, origin_id, &old_job.progress);
+    let plan = plan_recovery(
+        origin_id,
+        origin_health,
+        ckpt_state.as_ref(),
+        &candidates,
+        engine,
+        attendance,
+        old_job.base_commit.as_deref(),
+    );
+    let chosen_target_id = if let Some(ref wanted) = target_node {
+        nodes
+            .iter()
+            .find(|node| node.name == *wanted || node.node_id.as_deref() == Some(wanted.as_str()))
+            .and_then(|node| node.node_id.clone())
+            .ok_or_else(|| format!("target node {wanted:?} not found or lacks node_id"))?
+    } else {
+        match &plan {
+            RemoteRecoveryPlan::CrossHostCheckpointFailover { target, .. } => {
+                target.node_id.clone()
+            }
+            RemoteRecoveryPlan::SameHostNativeResume { node_id, .. }
+            | RemoteRecoveryPlan::SameHostHotAdopt { node_id, .. } => node_id.clone(),
+            RemoteRecoveryPlan::Unrecoverable { reason } => {
+                return Err(format!("job {old_job_id} unrecoverable: {reason:?}"));
+            }
+        }
+    };
+    let new_job_id = next_job_id("agent-rec");
+    let rec_spec = json!({ "recovery_plan": plan });
+    let outcome = store
+        .remote_job_recover(&old_job_id, &new_job_id, Some(&chosen_target_id), &rec_spec)
+        .map_err(|error| error.to_string())?;
+    if outcome["ok"] != true {
+        return Err(format!("recover rejected: {}", outcome["error"]));
+    }
+    if json_out {
+        println!("{}", json!({ "plan": plan, "recovery": outcome }));
+    } else {
+        println!("recovered {old_job_id} -> {new_job_id} on {chosen_target_id}");
+    }
+    Ok(0)
+}
+
+/// Entrypoint for `spawn remote-agent <enqueue|status|recover>`.
+pub(crate) fn command(args: &[String]) -> Result<i32, String> {
+    let Some((verb, rest)) = args.split_first() else {
+        return Err(USAGE.to_string());
+    };
+    let store = open_store()?;
+    match verb.as_str() {
+        "enqueue" => run_enqueue(&store, rest),
+        "status" => run_status(&store, rest),
+        "recover" => run_recover(&store, rest),
+        _ => Err(USAGE.to_string()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -890,6 +1554,186 @@ mod tests {
                 (format!("exec_{JOB}"), format!("remote:{JOB}:msg_01")),
                 (format!("exec_{OTHER}"), format!("remote:{OTHER}:msg_01")),
             ]
+        );
+    }
+
+    /// PR #400's CLI surface against the live ledger: parse the runtime-2
+    /// flags, enqueue an unattended job (the 40-hex base commit is required,
+    /// deterministic rank pins the first eligible node), read its status,
+    /// confirm recover fails closed without a durable checkpoint, and then
+    /// enqueue an attended job pinned by name to the named operator node
+    /// with no L0 tier charge.
+    /// flag parsing, the live-ledger enqueue/status/recover sequence and the
+    /// attended pin assertions in one scenario.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cli_parse_enqueue_status_and_recover_work_end_to_end() {
+        let parsed = super::parse_enqueue_args(&[
+            "--engine".into(),
+            "claude".into(),
+            "--base-commit".into(),
+            BASE.into(),
+            "--workspace-repo".into(),
+            "spawn".into(),
+            "--model".into(),
+            "claude-opus-5-5".into(),
+            "--prompt".into(),
+            "ship PR3".into(),
+            "--json".into(),
+        ])
+        .expect("parse enqueue args");
+        assert_eq!(parsed.engine.as_deref(), Some("claude"));
+        assert_eq!(parsed.base_commit.as_deref(), Some(BASE));
+        assert_eq!(parsed.workspace_repo.as_deref(), Some("spawn"));
+        assert_eq!(parsed.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(parsed.json_out);
+        assert!(super::parse_enqueue_args(&["--engine".into(), "BadCap".into()]).is_err());
+        assert!(
+            super::parse_enqueue_args(&[
+                "--engine".into(),
+                "claude".into(),
+                "--base-commit".into(),
+                "zzz".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            super::parse_enqueue_args(&[
+                "--engine".into(),
+                "claude".into(),
+                "--attendance".into(),
+                "bogus".into(),
+            ])
+            .is_err()
+        );
+
+        let ledger = Ledger::new("ra400_cli_e2e");
+        let versions = json!({
+            "spawn-node": "ar5c",
+            HERDR_VERSION: "0.5.0",
+            AGENT_RUNTIME: AGENT_RUNTIME_VERSION,
+            AGENT_JAIL: "bwrap 0.9.0",
+        });
+        let spec_a = json!({
+            "v": 1, "name": "cli-node-a", "cell_id": "c0",
+            "labels": ["os:linux", SANDBOX_LABEL],
+            "resources_total": {"cores": 32, "mem_mb": 128_000, "disk_mb": 1_000_000},
+            "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2},
+            "tmpfs_budget_mb": 16_384, "holds": {},
+            "versions": versions,
+        });
+        let spec_b = json!({
+            "v": 1, "name": "cli-node-b", "cell_id": "c0",
+            "labels": ["os:linux", SANDBOX_LABEL],
+            "resources_total": {"cores": 32, "mem_mb": 128_000, "disk_mb": 1_000_000},
+            "capacities_total": {SANDBOX_POOL: 4, "agent_claude": 2},
+            "tmpfs_budget_mb": 16_384, "holds": {},
+            "versions": versions,
+        });
+        let node_a = ledger.node_with("cli-node-a", 41, &spec_a);
+        let node_b = ledger.node_with("cli-node-b", 42, &spec_b);
+        assert_ne!(node_a, node_b);
+
+        // Runtime 2 requires the 40-hex base commit before any store write.
+        assert!(
+            super::run_enqueue(&ledger.store, &["--engine".into(), "claude".into()]).is_err(),
+            "base-commit required"
+        );
+
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("enqueue via cli"),
+            0
+        );
+        let recent = ledger
+            .store
+            .remote_jobs_recent(RemoteJobKind::Agent, 5)
+            .expect("recent agent jobs");
+        assert_eq!(recent.len(), 1);
+        let job_id = recent[0].job_id.clone();
+
+        let mut admin = ledger.admin();
+        let row: Value = admin
+            .query_one(
+                "select to_jsonb(j) as j from spawn_remote_jobs j where job_id = $1",
+                &[&job_id],
+            )
+            .unwrap()
+            .get("j");
+        assert_eq!(row["spec"]["inputs"]["terminal"], job_id);
+        assert_eq!(row["spec"]["inputs"]["workspace"]["base"], BASE);
+        assert_eq!(row["spec"]["inputs"]["workspace"]["repo"], "spawn");
+        assert_eq!(row["spec"]["inputs"]["prompt_mode"], "oneshot");
+        assert_eq!(row["cost"]["agent_claude"], 1);
+        assert_eq!(row["cost"]["tmpfs_mb"], 32_768);
+        // Equal profiles and beats: the deterministic name sort pins cli-node-a.
+        assert_eq!(
+            row["spec"]["target_node_id"].as_str(),
+            Some(node_a.as_str())
+        );
+        assert!(row["attended_on"].is_null());
+
+        assert_eq!(
+            super::run_status(
+                &ledger.store,
+                &["--job-id".into(), job_id.clone(), "--json".into()]
+            )
+            .expect("status single"),
+            0
+        );
+        assert!(
+            super::run_recover(&ledger.store, &["--job-id".into(), job_id.clone()]).is_err(),
+            "recover fails closed without a durable checkpoint"
+        );
+
+        // Attended dispatch is pinned by name to the operator node and
+        // carries no L0 tmpfs tier (the operator's own disk).
+        assert_eq!(
+            super::run_enqueue(
+                &ledger.store,
+                &[
+                    "--engine".into(),
+                    "claude".into(),
+                    "--base-commit".into(),
+                    BASE.into(),
+                    "--attendance".into(),
+                    "attended".into(),
+                    "--target-node".into(),
+                    "cli-node-b".into(),
+                    "--json".into(),
+                ],
+            )
+            .expect("attended enqueue via cli"),
+            0
+        );
+        let recent = ledger
+            .store
+            .remote_jobs_recent(RemoteJobKind::Agent, 5)
+            .expect("recent agent jobs");
+        assert_eq!(recent.len(), 2);
+        let attended_id = recent[0].job_id.clone(); // newest first
+        let row2: Value = admin
+            .query_one(
+                "select to_jsonb(j) as j from spawn_remote_jobs j where job_id = $1",
+                &[&attended_id],
+            )
+            .unwrap()
+            .get("j");
+        assert_eq!(row2["attended_on"], "cli-node-b");
+        assert_eq!(row2["spec"]["inputs"]["prompt_mode"], "interactive");
+        assert!(row2["cost"].get("tmpfs_mb").is_none());
+        assert_eq!(
+            row2["spec"]["target_node_id"].as_str(),
+            Some(node_b.as_str())
         );
     }
 }

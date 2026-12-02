@@ -10649,7 +10649,11 @@ language sql immutable as $$
 create or replace function spawn_node_admits(p_name text, p_spec jsonb, p_job spawn_remote_jobs)
 returns boolean language sql immutable as $$
     select p_job.kind <> 'agent' or coalesce(
-               coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
+               -- #400 engine identifier grammar: the capacity key suffix is
+               -- built from this value, so it must be a bounded safe token
+               -- (replaces the old fixed engine allowlist).
+               (p_job.spec #>> '{inputs,engine}') ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
+           and coalesce(p_spec #>> '{versions,spawn-hc}', '') <> ''
            and coalesce(p_spec #>> '{versions,agent-runtime}', '') = '2'
            and coalesce((p_spec -> 'capacities_total'
                          ->> ('agent_' || (p_job.spec #>> '{inputs,engine}')))::bigint, 0) > 0
@@ -10872,6 +10876,13 @@ begin
             select j.* from spawn_remote_jobs j
              where j.state = 'queued' and j.cell_id = v_n.cell_id
                and not (p_node_id = any(j.excluded_nodes))
+               -- PR #400 recovery/pin dispatch: a job carrying target_node_id
+               -- is only eligible for the pinned node (name-or-id resolved to
+               -- the node id by the CLI/recovery wrapper before enqueue).
+               and (j.spec ->> 'target_node_id' is null
+                    or j.spec ->> 'target_node_id' = p_node_id)
+               -- AR-5B/AR-5C generalized engine capability + sandbox gate
+               -- (includes the #400 engine-identifier grammar predicate).
                and spawn_node_admits(v_n.name, v_n.spec, j)
              order by j.priority desc, j.enqueued_at_ms
              for update skip locked
@@ -12712,6 +12723,143 @@ begin
                               'strikes', 0);
 end $$;
 
+-- Owner-only latest durable checkpoint lookup for a remote agent job.
+create or replace function spawn_remote_job_latest_checkpoint(p_job_id text)
+returns jsonb language plpgsql security definer as $$
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner reads remote job checkpoints; % may not', session_user
+            using errcode = '42501';
+    end if;
+    perform spawn_lock_migrate_shared();
+    return (
+        select to_jsonb(c)
+          from spawn_remote_checkpoints c
+         where c.job_id = p_job_id
+         order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+         limit 1
+    );
+end $$;
+
+-- Owner-only atomic task recovery: loads latest durable checkpoint, fences an
+-- active prior lease so the stale holder can no longer checkpoint or mutate CAS,
+-- and enqueues `p_new_job_id` carrying recovery checkpoint metadata and optional
+-- `target_node_id` pin.
+create or replace function spawn_remote_job_recover(
+    p_job_id text, p_new_job_id text, p_target_node_id text, p_recovery_spec jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_old spawn_remote_jobs;
+    v_ckpt spawn_remote_checkpoints;
+    v_origin_node text;
+    v_origin_name text := 'control';
+    v_fenced_epoch bigint;
+    v_spec jsonb;
+    v_excluded text[];
+    v_facts jsonb := '[]'::jsonb;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception 'only the owner recovers remote jobs; % may not', session_user
+            using errcode = '42501';
+    end if;
+    perform spawn_lock_migrate_shared();
+    if coalesce(p_new_job_id, '') = ''
+       or (p_recovery_spec is not null and jsonb_typeof(p_recovery_spec) is distinct from 'object') then
+        return jsonb_build_object('ok', false, 'error', 'bad_request');
+    end if;
+
+    select j.* into v_old from spawn_remote_jobs j where j.job_id = p_job_id for update;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'unknown_job');
+    end if;
+    select c.* into v_ckpt
+      from spawn_remote_checkpoints c
+     where c.job_id = p_job_id
+     order by c.recorded_at_ms desc, c.lease_epoch desc, c.turn_seq desc
+     limit 1;
+    if not found then
+        return jsonb_build_object('ok', false, 'error', 'no_checkpoint');
+    end if;
+
+    v_origin_node := v_old.node_id;
+    v_fenced_epoch := v_old.lease_epoch;
+    if v_origin_node is not null then
+        select n.name into v_origin_name from spawn_node_state n where n.node_id = v_origin_node;
+        v_origin_name := coalesce(v_origin_name, 'control');
+    end if;
+
+    if v_old.state in ('queued', 'leased', 'result_pending') then
+        v_fenced_epoch := v_old.lease_epoch + 1;
+        update spawn_remote_jobs
+           set state = 'cancelled',
+               lease_epoch = v_fenced_epoch,
+               finished_at_ms = v_now,
+               node_id = null,
+               boot_id = null,
+               lease_expires_ms = null,
+               grace_until_ms = null,
+               grant_seq = null
+         where job_id = p_job_id;
+        v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+            'name', v_origin_name,
+            'type', 'remote_job.lease_fenced',
+            'fields', jsonb_build_object(
+                'job_id', p_job_id, 'lease_epoch', v_fenced_epoch,
+                'reason', 'recovered', 'next', 'cancelled', 'kind', v_old.kind
+            ),
+            'key', 'remote_job:' || p_job_id || ':' || v_fenced_epoch || ':fenced'
+        ));
+    end if;
+
+    v_spec := coalesce(v_old.spec, '{}'::jsonb)
+              || coalesce(p_recovery_spec, '{}'::jsonb)
+              || jsonb_build_object(
+                  'recovered_from_job_id', p_job_id,
+                  'checkpoint', to_jsonb(v_ckpt)
+              );
+    if p_target_node_id is not null then
+        v_spec := v_spec || jsonb_build_object('target_node_id', p_target_node_id);
+    end if;
+
+    v_excluded := coalesce(v_old.excluded_nodes, '{}');
+    if v_origin_node is not null
+       and p_target_node_id is distinct from v_origin_node
+       and not (v_origin_node = any(v_excluded)) then
+        v_excluded := array_append(v_excluded, v_origin_node);
+    end if;
+
+    insert into spawn_remote_jobs (
+        job_id, kind, cell_id, priority, judging_id, mission_id, task_id,
+        spec, requires, cost, base_commit, excluded_nodes, max_attempts,
+        enqueued_at_ms, queue_deadline_ms, attended_on
+    ) values (
+        p_new_job_id, 'agent', v_old.cell_id, v_old.priority, null, v_old.mission_id, v_old.task_id,
+        v_spec, coalesce(v_old.requires, '{}'::jsonb), coalesce(v_old.cost, '{}'::jsonb),
+        v_old.base_commit, v_excluded, v_old.max_attempts, v_now, v_now + 60000, v_old.attended_on
+    );
+
+    v_facts := v_facts || jsonb_build_array(jsonb_build_object(
+        'name', coalesce((select n.name from spawn_node_state n where n.node_id = p_target_node_id), 'control'),
+        'type', 'remote_job.recovery_enqueued',
+        'fields', jsonb_build_object(
+            'old_job_id', p_job_id, 'new_job_id', p_new_job_id,
+            'target_node_id', p_target_node_id, 'snapshot_digest', v_ckpt.snapshot_digest,
+            'turn_seq', v_ckpt.turn_seq
+        ),
+        'key', 'remote_job:' || p_new_job_id || ':recovery'
+    ));
+    perform spawn_node_events(v_facts);
+
+    return jsonb_build_object(
+        'ok', true,
+        'old_job_id', p_job_id,
+        'new_job_id', p_new_job_id,
+        'fenced_epoch', v_fenced_epoch,
+        'checkpoint', to_jsonb(v_ckpt)
+    );
+end $$;
+
 -- The gateway's login (`spawn-node-gateway`): this database's
 -- `spawn_node_gateway_<db>`, made without login like the others
 -- (PostgresStore::migrate gives it one, and its timeouts: statement 5 s,
@@ -12764,7 +12912,9 @@ begin
         'spawn_node_avail(jsonb)', 'spawn_node_ready(jsonb)',
         'spawn_node_place(text, jsonb, jsonb, text[], bigint, spawn_remote_jobs)',
         'spawn_node_admits(text, jsonb, spawn_remote_jobs)',
-        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)'] loop
+        'spawn_remote_agent_job_problem(jsonb)', 'spawn_node_target_ok(text)',
+        'spawn_remote_job_latest_checkpoint(text)',
+        'spawn_remote_job_recover(text, text, text, jsonb)'] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_function, current_schema());
         execute format('revoke execute on function %s from public', v_function);
     end loop;

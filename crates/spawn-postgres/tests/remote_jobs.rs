@@ -6925,3 +6925,136 @@ fn gateway_checkpoint_r7_collected_git_oid_alias_raises_55000() {
         "the failed checkpoint must not insert the wire id"
     );
 }
+
+#[test]
+fn remote_job_latest_checkpoint_and_recover_pin_target_node_and_enforce_rbac() {
+    let (owner, schema) = store("rj_recover_pin");
+    let agent_spec_sha = "c".repeat(64);
+    let node_a = enroll_agent_sandbox_node(&owner, "n_rec_a", 30, &agent_spec_sha);
+    let node_b = enroll_agent_sandbox_node(&owner, "n_rec_b", 31, &agent_spec_sha);
+    let node_c = enroll_agent_sandbox_node(&owner, "n_rec_c", 32, &agent_spec_sha);
+
+    // Current-main AR-5C contract: an unattended agent job must use the
+    // `claude`/`codex` engine allowlist, a 40-hex workspace base, terminal
+    // == job id and one L0/L1 tier charge. The canonical `agent_job`
+    // fixture carries exactly that shape. The #400 generalized engine
+    // grammar remains covered by `spawn_node_admits`/placement and the
+    // recovery planner unit tests.
+    let seed_job = agent_job("agent-rec-0001", None);
+    owner
+        .remote_job_enqueue(&seed_job)
+        .expect("enqueue seed job");
+    assert_eq!(
+        owner
+            .remote_job_latest_checkpoint("agent-rec-0001")
+            .unwrap(),
+        None
+    );
+
+    let mut seed_beat = beat(&[], &[], 12, 1_048_576);
+    seed_beat["spec_sha256"] = json!(agent_spec_sha);
+    seed_beat["capacities"]["agent_claude"] = json!({"free": 8, "total": 8});
+    let epoch = grants(&beat_once(&owner, &node_a, &boot(1), 2, &seed_beat))[0].1;
+    let ckpt_payload = json!({
+        "turn_seq": 2,
+        "snapshot_digest": format!("sha256:{}", "aa".repeat(32)),
+        "tree_digest": format!("sha256:{}", "bb".repeat(32)),
+        // PR#399 R6: the direct SQL checkpoint path requires a mandatory
+        // 40-hex canonical Git OID (the HTTP gateway projects it itself).
+        "git_oid": "cc".repeat(20),
+        "source_event_id": "evt-rec-2",
+        "idempotency_key": "idem-rec-2",
+        "summary": "partial fix ready"
+    });
+    assert!(
+        owner
+            .node_gw_checkpoint(
+                &node_a,
+                &boot(1),
+                "agent-rec-0001",
+                epoch,
+                &ckpt_payload,
+                |v| { v["ok"] == true }
+            )
+            .unwrap()
+            .committed
+    );
+    let row = owner
+        .remote_job_latest_checkpoint("agent-rec-0001")
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.turn_seq, row.node_id.as_str()), (2, node_a.as_str()));
+
+    let rec = owner
+        .remote_job_recover(
+            "agent-rec-0001",
+            "agent-rec-0002",
+            Some(&node_b),
+            &json!({"recovery_mode": "cross_host"}),
+        )
+        .unwrap();
+    assert_eq!(
+        (rec["ok"].clone(), rec["fenced_epoch"].clone()),
+        (json!(true), json!(epoch + 1))
+    );
+    assert_eq!(
+        owner
+            .remote_jobs_recent(RemoteJobKind::Agent, 5)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_recovery_pinning_and_rbac(&owner, &schema, &node_a, &node_b, &node_c, &seed_beat);
+}
+
+fn enroll_agent_sandbox_node(
+    owner: &PostgresStore,
+    name: &str,
+    seed: u8,
+    spec_sha: &str,
+) -> String {
+    let node_id = enroll(owner, name, seed, &json!({}));
+    beat_once(owner, &node_id, &boot(1), 1, &beat(&[], &[], 0, 0));
+    // AR-5C runtime-2 capability spec (spawn-hc + agent-runtime "2" +
+    // non-empty jail + `sandbox:namespace` label, an `agent_claude` pool
+    // and a 1 TiB tmpfs budget), matching the seed beat's capacities.
+    let sandbox_spec = agent_spec(name);
+    let res = owner
+        .node_gw_spec(&node_id, &boot(1), spec_sha, &sandbox_spec, |v| {
+            v["ok"] == true
+        })
+        .expect("node_gw_spec");
+    assert!(res.committed, "spec committed: {}", res.answer);
+    node_id
+}
+
+fn assert_recovery_pinning_and_rbac(
+    owner: &PostgresStore,
+    schema: &common::Schema,
+    node_a: &str,
+    node_b: &str,
+    node_c: &str,
+    seed_beat: &Value,
+) {
+    assert!(grants(&beat_once(owner, node_a, &boot(1), 3, seed_beat)).is_empty());
+    assert!(grants(&beat_once(owner, node_c, &boot(1), 2, seed_beat)).is_empty());
+    assert_eq!(
+        grants(&beat_once(owner, node_b, &boot(1), 2, seed_beat)),
+        vec![("agent-rec-0002".to_string(), 1)]
+    );
+
+    let gw_url = spawn_postgres::role_url_with_passfile(
+        &common::schema_url(schema),
+        "spawn_node_gateway",
+        None,
+    )
+    .unwrap();
+    let gw =
+        PostgresStore::connect_with_options(&gw_url, &spawn_postgres::ConnectOptions::default())
+            .unwrap();
+    assert!(gw.remote_job_latest_checkpoint("agent-rec-0001").is_err());
+    assert!(
+        gw.remote_job_recover("agent-rec-0001", "agent-rec-0003", None, &json!({}))
+            .is_err()
+    );
+}
