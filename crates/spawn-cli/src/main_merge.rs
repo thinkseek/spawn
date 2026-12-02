@@ -318,6 +318,36 @@ pub(crate) fn merge_main_with_settings(
     merge
 }
 
+/// Bring the branch of the mission agent `agent` (session `session`) under
+/// `root` up to the work collected from a node onto the source's
+/// `spawn/<agent>` (AR-5C), its mounted workspace with it, before local
+/// work is admitted onto the branch
+/// ([`sources::MissionWorkspaces::reconcile_published`]): asked only while
+/// the agent is idle ([`ready_to_merge`]). Whether the branch moved; an
+/// error (the delivery waits for a later pass) when it could not be done
+/// now: a busy worker, a workspace with changes no checkpoint took, a
+/// branch diverged from the collected work, a source that cannot be read.
+pub(crate) fn reconcile_remote_work(
+    store: &Arc<PostgresStore>,
+    root: &Path,
+    agent: &str,
+    session: &str,
+) -> Result<bool, String> {
+    let settings = crate::config::WorkspaceSettings::from_env(root)?;
+    let source = match store.agent_source(agent) {
+        Ok(Some(Some(source))) => source,
+        Ok(_) => return Ok(false),
+        Err(error) => return Err(format!("mission source of {agent}: {error}")),
+    };
+    let mirror = sources::mirror_path(root, Some(&source)).map_err(|error| error.to_string())?;
+    let workspaces = settings.one_shot(&mirror, root, Arc::clone(store));
+    let workspace = mounted_for_settings(Some(&settings), root, agent);
+    let ready = || ready_to_merge(store, session);
+    workspaces
+        .reconcile_published(agent, workspace.as_ref(), &ready)
+        .map_err(|error| format!("{agent}'s branch to its collected work: {error}"))
+}
+
 /// The earlier task whose work an ephemeral objective task starts from
 /// (`PostgresStore::objective_fork`): its id and its last checkpoint.
 #[derive(Debug, Clone, serde::Deserialize)]

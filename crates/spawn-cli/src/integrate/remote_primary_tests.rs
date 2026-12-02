@@ -151,8 +151,8 @@ fn holds(controller: &Path, cargo: &Path) -> Value {
     json!({
         "registry": remote::registry_sha256(cargo).expect("the registry's digest"),
         "pg": remote::PG_MAJOR,
-        "web_lock": remote::web_lock(controller).expect("a web lock"),
-        "toolchain": remote::toolchain_channel(controller).expect("a toolchain"),
+        "web_lock": remote::web_lock(controller).expect("read").expect("a web lock"),
+        "toolchain": remote::toolchain_channel(controller).expect("read").expect("a toolchain"),
     })
 }
 

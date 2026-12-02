@@ -1339,6 +1339,63 @@ impl MissionWorkspaces {
         }
     }
 
+    /// Bring `agent`'s branch here up to the source's `spawn/<agent>` when
+    /// that holds work collected elsewhere (AR-5C: a node's return, pushed
+    /// there by the collection) the branch here lacks, before local work is
+    /// admitted onto it: a checkpoint made on the older head would fork it,
+    /// and its push be refused as a rewrite. The source's branch is read
+    /// into the mirror at `refs/heads/spawn/<agent>` (as a clone holds it)
+    /// within [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`]; when the branch
+    /// here already holds it (at it or past it, read in the mirror), or the
+    /// source has none, nothing changes. Otherwise the commit is imported
+    /// into D6 and the branch fast-forwarded to it, the mounted `workspace`
+    /// with it ([`spawn_host::D6Workspace::fast_forward_branch`]: refused
+    /// while `ready` refuses, or while the workspace holds changes no
+    /// checkpoint took; an error when the branch here has diverged), or,
+    /// for an agent with no branch here yet, the branch made at it; then
+    /// exported to the mirror. Whether the branch moved.
+    pub(crate) fn reconcile_published(
+        &self,
+        agent: &str,
+        workspace: Option<&WorkspaceId>,
+        ready: &dyn Fn() -> Result<(), String>,
+    ) -> Result<bool, WorkspaceError> {
+        let routed = self.route(agent)?;
+        let Some((repo, source)) = routed.mirror.clone() else {
+            return Ok(false);
+        };
+        Self::ensure_border(&self.root, &repo, &source)?;
+        let Some(published) = fetch_published(&repo, &source, agent)? else {
+            return Ok(false);
+        };
+        let d6 = routed.store.d6_workspace();
+        let head = d6
+            .branch_snapshot(agent)
+            .map_err(|error| unavailable(format!("read {agent} in D6: {error}")))?;
+        if let Some(head) = &head {
+            let here = head.git_oid.to_hex();
+            if here == published || mirror_is_ancestor(&repo, &published, &here) {
+                return Ok(false);
+            }
+        }
+        if d6.try_resolve_snapshot(&published)?.is_none() {
+            Self::import_source(&routed, &repo, &source)?;
+        }
+        let moved = if head.is_some() {
+            d6.fast_forward_branch(agent, &published, workspace, ready)?
+        } else {
+            let branch = BranchName::new(agent).map_err(|error| unavailable(error.to_string()))?;
+            routed
+                .store
+                .ensure_branch(&branch, Some(published.as_str()))?;
+            true
+        };
+        if moved {
+            Self::export_branch(&routed, &repo, &source, agent)?;
+        }
+        Ok(moved)
+    }
+
     /// Publish a one-shot change ([`Self::one_shot`]) now: its caller
     /// recorded the change, and a one-shot store queues no push of its own.
     pub(crate) fn publish_agent(&self, agent: &str) -> Result<Option<Pushed>, WorkspaceError> {
@@ -1621,6 +1678,81 @@ fn has_branch(repo: &Path, branch: &str) -> bool {
 pub(crate) fn receives_branches(source: &str) -> bool {
     let path = Path::new(source);
     !source.contains("://") && path.is_absolute() && path.is_dir()
+}
+
+/// The commit the source's `spawn/<agent>` names, read into the mirror
+/// `repo` at `refs/heads/spawn/<agent>` (where a clone of the source holds
+/// it) within [`crate::push::REMOTE_RETURN_PROBE_TIMEOUT`] per read (a
+/// fetch that timed out is not followed by an `ls-remote`; both read
+/// through the mirror): `None` when the source has no such branch (none of
+/// its refs is exactly it); an error when it could not be read.
+fn fetch_published(
+    repo: &Path,
+    source: &str,
+    agent: &str,
+) -> Result<Option<String>, WorkspaceError> {
+    let source = MissionSource::parse(source).map_err(unavailable)?;
+    let branch = format!("refs/heads/spawn/{agent}");
+    let path = repo.to_string_lossy().to_string();
+    let timeout = crate::push::REMOTE_RETURN_PROBE_TIMEOUT;
+    let wanted = format!("+{branch}:{branch}");
+    let fetched = crate::push::git_bounded(
+        &[
+            "--git-dir",
+            &path,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--",
+            source.as_str(),
+            &wanted,
+        ],
+        timeout,
+    );
+    if let Err(error) = fetched {
+        let unread = || {
+            unavailable(format!(
+                "read spawn/{agent} of {}: {error}",
+                source.as_str()
+            ))
+        };
+        // A source that did not answer the fetch is not asked again.
+        if matches!(error, crate::push::Unanswered::TimedOut(_)) {
+            return Err(unread());
+        }
+        let listed = crate::push::git_bounded(
+            &[
+                "--git-dir",
+                &path,
+                "ls-remote",
+                "--heads",
+                "--",
+                source.as_str(),
+                &branch,
+            ],
+            timeout,
+        )
+        .map_err(|listing| unavailable(format!("{}; {listing}", unread())))?;
+        let named = listed
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .any(|(_, name)| name.trim_end() == branch);
+        return if named { Err(unread()) } else { Ok(None) };
+    }
+    Ok(ref_commit(repo, &branch))
+}
+
+/// Whether `ancestor` is an ancestor of `of` (or it) in the mirror `repo`:
+/// `false` when git says no or cannot tell (a commit the mirror lacks).
+fn mirror_is_ancestor(repo: &Path, ancestor: &str, of: &str) -> bool {
+    controller_git()
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, of])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Whether `source` is the kind that receives branches, there now or not:
@@ -4765,6 +4897,176 @@ mod tests {
         assert!(!store.list_refs(None).expect("list_refs").is_empty());
 
         let _ = std::fs::remove_dir_all(&tmpfs_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A branch here behind the work collected from a node onto the
+    /// source's `spawn/<agent>` (AR-5C) takes it before local work is
+    /// admitted (`reconcile_published`): not while the worker is busy, nor
+    /// while its mounted workspace holds changes no checkpoint took; then
+    /// the branch and the mounted workspace move to the collected head, the
+    /// mirror with them, and the next local checkpoint descends from it and
+    /// is pushed to the source as a fast-forward. Once level, nothing moves.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_branch_here_takes_the_work_collected_onto_its_source_branch() {
+        use crate::config::{Probes, WorkspaceBackend, WorkspaceSettings};
+
+        let schema = spawn_postgres::testing::TestSchema::new("mw_reconcile");
+        let store = std::sync::Arc::new(schema.store());
+        let base = std::env::temp_dir().join(format!(
+            "spawn-sources-reconcile-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let git = |arguments: &[&str]| super::test_git(arguments).expect("git");
+        let commit_all = |directory: &str, message: &str| {
+            git(&["-C", directory, "add", "-A"]);
+            git(&[
+                "-C",
+                directory,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                message,
+            ]);
+        };
+        let seed = base.join("seed").to_string_lossy().to_string();
+        git(&["init", "-q", "--initial-branch=main", &seed]);
+        std::fs::write(base.join("seed/README.md"), "base\n").expect("write");
+        commit_all(&seed, "base");
+        let source = base.join("source.git").to_string_lossy().to_string();
+        git(&["clone", "-q", "--bare", &seed, &source]);
+
+        let root = base.join("d6-root");
+        let settings = WorkspaceSettings::resolve(
+            WorkspaceBackend::D6,
+            &root,
+            &Probes::host(),
+            spawn_host::DEFAULT_MAX_FILE_BYTES,
+        )
+        .expect("resolve");
+        settings.claim(&root).expect("claim d6");
+        let mission = store
+            .mission_add("reconcile", &serde_json::json!([source]), "human")
+            .expect("mission_add");
+        let agent = "agent_mw_reconcile";
+        store
+            .task_assign(mission, "ephemeral", agent, "local work", "default")
+            .expect("task_assign");
+        let factory = settings.factory(&root);
+        let workspaces = super::MissionWorkspaces::new(
+            &factory(&base.join("default.git")),
+            &root,
+            store.clone(),
+            factory,
+        );
+        let pusher = crate::push::shared(&source);
+        let branch = BranchName::new(agent).expect("branch");
+        let head = || {
+            workspaces
+                .branch_head(&branch)
+                .expect("read")
+                .expect("a head")
+                .as_str()
+                .to_string()
+        };
+        let spawn_ref = format!("refs/heads/spawn/{agent}");
+        let on_source = || git(&["--git-dir", &source, "rev-parse", &spawn_ref]);
+
+        // The branch here, mounted, at a checkpoint of its own (C1), pushed.
+        workspaces
+            .ensure_branch(&branch, None)
+            .expect("ensure_branch");
+        let ws = workspaces.mount_when(&branch, &|| Ok(())).expect("mount");
+        let view = Path::new(ws.path()).to_path_buf();
+        std::fs::write(view.join("local.txt"), "C1\n").expect("write");
+        assert!(matches!(
+            workspaces.commit(&ws, "C1").expect("commit"),
+            Commit::Created(_)
+        ));
+        let c1 = head();
+        assert_eq!(pusher.flush(), 0, "C1 pushed");
+        assert_eq!(on_source(), c1);
+
+        // A node's work on it (C2), collected onto the source's branch.
+        let node = base.join("node").to_string_lossy().to_string();
+        git(&["clone", "-q", &source, &node]);
+        git(&["-C", &node, "checkout", "-q", "-B", "work", &c1]);
+        std::fs::write(Path::new(&node).join("remote.txt"), "C2\n").expect("write");
+        commit_all(&node, "C2");
+        let c2 = git(&["-C", &node, "rev-parse", "HEAD"]);
+        git(&[
+            "-C",
+            &node,
+            "push",
+            "-q",
+            "origin",
+            &format!("HEAD:{spawn_ref}"),
+        ]);
+
+        let waits =
+            workspaces.reconcile_published(agent, Some(&ws), &|| Err("a turn runs".to_string()));
+        assert!(
+            matches!(&waits, Err(WorkspaceError::Refused { code, .. })
+                if code == spawn_core::port::MERGE_WAITS),
+            "{waits:?}"
+        );
+        std::fs::write(view.join("loose.txt"), "loose\n").expect("write");
+        let unsaved = workspaces.reconcile_published(agent, Some(&ws), &|| Ok(()));
+        assert!(
+            matches!(&unsaved, Err(error) if error.to_string().contains("no checkpoint took")),
+            "{unsaved:?}"
+        );
+        std::fs::remove_file(view.join("loose.txt")).expect("remove");
+        assert_eq!(head(), c1, "nothing moved while refused");
+
+        assert!(
+            workspaces
+                .reconcile_published(agent, Some(&ws), &|| Ok(()))
+                .expect("reconciled"),
+            "moved"
+        );
+        assert_eq!(head(), c2);
+        assert_eq!(
+            std::fs::read_to_string(view.join("remote.txt")).expect("the node's file"),
+            "C2\n"
+        );
+        let repo = super::mirror_path(&root, Some(&source)).expect("mirror");
+        assert_eq!(
+            super::ref_commit(&repo, &format!("refs/heads/{agent}")),
+            Some(c2.clone()),
+            "the mirror follows"
+        );
+        assert!(
+            !workspaces
+                .reconcile_published(agent, Some(&ws), &|| Ok(()))
+                .expect("level"),
+            "once level, nothing moves"
+        );
+
+        // The next local checkpoint descends from C2 and lands as a
+        // fast-forward of the source's branch.
+        std::fs::write(view.join("next.txt"), "C3\n").expect("write");
+        assert!(matches!(
+            workspaces.commit(&ws, "C3").expect("commit"),
+            Commit::Created(_)
+        ));
+        let c3 = head();
+        assert_eq!(pusher.flush(), 0, "C3 pushed");
+        assert_eq!(on_source(), c3);
+        assert_eq!(
+            git(&["--git-dir", &source, "rev-parse", &format!("{c3}^")]),
+            c2,
+            "C3 descends from the collected work"
+        );
+        workspaces.unmount_when(&ws, &|| Ok(())).expect("unmount");
         let _ = std::fs::remove_dir_all(&base);
     }
 

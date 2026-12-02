@@ -1630,12 +1630,16 @@ fn unique(tag: &str) -> String {
 
 /// The sha256 of a file, streamed, and its size.
 fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)?;
+    hash_reader(&mut std::fs::File::open(path)?)
+}
+
+/// The sha256 (hex) and size of what `reader` reads to its end.
+fn hash_reader(reader: &mut impl std::io::Read) -> std::io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut size = 0u64;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -1747,16 +1751,33 @@ impl Artifacts {
         Ok(Published { digest, size })
     }
 
-    /// A copy of `file` as an artifact (the file itself stays where it is):
-    /// what a node fetches by a digest the job names, such as the
-    /// controller's `web/package-lock.json` for `requires.web_lock`.
-    pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
+    /// A copy of what `file` reads (a descriptor its caller opened and
+    /// checked, [`open_regular_within`]) as an artifact: what a node fetches
+    /// by a digest the job names, such as the controller's
+    /// `web/package-lock.json` for `requires.web_lock`. The bytes published
+    /// are the ones that descriptor reads, never a path opened again, so
+    /// nothing swapped in after the check is published instead.
+    pub(super) fn put_open_copy(
+        &self,
+        file: &mut std::fs::File,
+        stopped: Stopped<'_>,
+    ) -> Result<Published, String> {
         let scratch = self.scratch("copy")?;
-        if let Err(error) = std::fs::copy(file, &scratch) {
+        let copied = std::fs::File::create(&scratch)
+            .and_then(|mut out| std::io::copy(file, &mut out).map(|_| ()));
+        if let Err(error) = copied {
             let _ = std::fs::remove_file(&scratch);
-            return Err(format!("{}: {error}", file.display()));
+            return Err(format!("{}: {error}", scratch.display()));
         }
         self.put_file(&scratch, stopped)
+    }
+
+    /// [`Self::put_open_copy`] of `file`, opened here.
+    #[cfg(test)]
+    pub(super) fn put_copy(&self, file: &Path, stopped: Stopped<'_>) -> Result<Published, String> {
+        let mut opened =
+            std::fs::File::open(file).map_err(|error| format!("{}: {error}", file.display()))?;
+        self.put_open_copy(&mut opened, stopped)
     }
 
     fn cache_path(&self, kind: &str, key: &str) -> PathBuf {
@@ -2113,8 +2134,8 @@ impl Artifacts {
         };
         std::fs::create_dir_all(stage).map_err(|error| format!("{}: {error}", stage.display()))?;
         let mut members: Vec<PathBuf> = Vec::new();
-        if controller.join("scripts").is_dir() {
-            copy(&controller.join("scripts"), &stage.join("scripts"))?;
+        if let Some(scripts) = controller_scripts(controller)? {
+            copy(&scripts, &stage.join("scripts"))?;
             members.push(PathBuf::from("scripts"));
         }
         if !scenarios.is_dir() {
@@ -2122,9 +2143,8 @@ impl Artifacts {
         }
         copy(scenarios, &stage.join(scenarios_at))?;
         members.push(scenarios_at.to_path_buf());
-        let lock = controller.join("web/package-lock.json");
-        if lock.is_file() {
-            copy(&lock, &stage.join("web/package-lock.json"))?;
+        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+            copy_open(&mut lock, &stage.join("web/package-lock.json"))?;
             members.push(PathBuf::from("web/package-lock.json"));
         }
         // A deployed controller is read-only and cp keeps the modes: the
@@ -2262,10 +2282,21 @@ fn walk(dir: &Path, relative: &Path, files: &mut Vec<(Vec<u8>, PathBuf)>) -> std
     Ok(())
 }
 
-/// The `channel` of a controller's `rust-toolchain.toml`, when it names one.
-pub(super) fn toolchain_channel(controller: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(controller.join("rust-toolchain.toml")).ok()?;
-    text.lines().find_map(|line| {
+/// The `channel` of a controller's `rust-toolchain.toml`, when it names
+/// one; read from the tree itself ([`open_regular_within`]): a symlink or a
+/// file that is not a regular one is an error, never followed.
+pub(super) fn toolchain_channel(controller: &Path) -> Result<Option<String>, String> {
+    let Some(mut file) = open_regular_within(controller, &["rust-toolchain.toml"])? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| {
+        format!(
+            "{}: {error}",
+            controller.join("rust-toolchain.toml").display()
+        )
+    })?;
+    Ok(text.lines().find_map(|line| {
         let value = line
             .trim()
             .strip_prefix("channel")?
@@ -2273,14 +2304,136 @@ pub(super) fn toolchain_channel(controller: &Path) -> Option<String> {
             .strip_prefix('=')?;
         let value = value.trim().trim_matches('"').trim();
         (!value.is_empty()).then(|| value.to_string())
-    })
+    }))
 }
 
-/// The sha256 of the controller's `web/package-lock.json`, when it has one.
-pub(super) fn web_lock(controller: &Path) -> Option<String> {
-    hash_file(&controller.join("web/package-lock.json"))
-        .ok()
-        .map(|(digest, _)| digest)
+/// The controller's web lockfile, as [`open_regular_within`] names it.
+const WEB_LOCK: [&str; 2] = ["web", "package-lock.json"];
+
+/// The sha256 of the controller's `web/package-lock.json`, when it has one
+/// ([`open_regular_within`]: a symlink is an error, never followed): what
+/// `requires.web_lock` names ([`Primary::requires_of`] publishes it).
+#[cfg(test)]
+pub(super) fn web_lock(controller: &Path) -> Result<Option<String>, String> {
+    let Some(mut file) = open_regular_within(controller, &WEB_LOCK)? else {
+        return Ok(None);
+    };
+    hash_reader(&mut file)
+        .map(|(digest, _)| Some(digest))
+        .map_err(|error| {
+            format!(
+                "{}: {error}",
+                controller.join("web/package-lock.json").display()
+            )
+        })
+}
+
+/// The controller's `scripts/` when it is a directory (what is packed),
+/// `None` when it is absent or something else; a symlink is an error,
+/// never followed to a tree outside the controller.
+fn controller_scripts(controller: &Path) -> Result<Option<PathBuf>, String> {
+    let scripts = controller.join("scripts");
+    match std::fs::symlink_metadata(&scripts) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symbolic link: not followed",
+            scripts.display()
+        )),
+        Ok(meta) if meta.is_dir() => Ok(Some(scripts)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", scripts.display())),
+    }
+}
+
+/// `components` under `root` opened as a regular file without following a
+/// symlink below `root`: each directory on the way, then the file, opened
+/// relative to the one before with `O_NOFOLLOW` (`root` itself may lie
+/// under a link, as a scratch directory does). What a candidate's
+/// controller tree names is read from the tree itself, never from where a
+/// link in it points. `None` when a component is absent, or one on the way
+/// is no directory (nothing there to read); an error, failing closed, when
+/// one is a symlink, the file is no regular file (a directory, a FIFO, a
+/// socket, a device), or a component cannot be opened for another reason.
+pub(super) fn open_regular_within(
+    root: &Path,
+    components: &[&str],
+) -> Result<Option<std::fs::File>, String> {
+    use rustix::fs::{Mode, OFlags};
+    let Some((last, parents)) = components.split_last() else {
+        return Err(format!("{}: no file named", root.display()));
+    };
+    let mut path = root.to_path_buf();
+    let mut dir = rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("{}: {error}", root.display()))?;
+    for part in parents {
+        path.push(part);
+        dir = match rustix::fs::openat(
+            &dir,
+            *part,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next) => next,
+            Err(error) => return unopened(&path, error),
+        };
+    }
+    path.push(last);
+    let file = match rustix::fs::openat(
+        &dir,
+        *last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(opened) => std::fs::File::from(opened),
+        Err(error) => return unopened(&path, error),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(Some(file))
+}
+
+/// What a component `path` that did not open (`error`) comes to
+/// ([`open_regular_within`]): absent, or no directory where one was
+/// needed, is nothing to read; a symlink (`ELOOP`, or `ENOTDIR` for a link
+/// where a directory was needed) or anything else is an error.
+fn unopened(path: &Path, error: rustix::io::Errno) -> Result<Option<std::fs::File>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symbolic link: not followed",
+            path.display()
+        )),
+        Ok(meta) if error == rustix::io::Errno::NOTDIR && !meta.is_dir() => Ok(None),
+        Err(missing)
+            if error == rustix::io::Errno::NOENT
+                && missing.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        _ => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// `file` (a descriptor its caller opened and checked) copied to `to`
+/// with its permission bits, as `cp` stages a file: the bytes staged are
+/// the ones that descriptor reads.
+fn copy_open(file: &mut std::fs::File, to: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fail = |error: std::io::Error| format!("{}: {error}", to.display());
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(fail)?;
+    }
+    let mode = file.metadata().map_err(fail)?.mode() & 0o777;
+    let mut out = std::fs::File::create(to).map_err(fail)?;
+    std::io::copy(file, &mut out).map_err(fail)?;
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(mode)).map_err(fail)
 }
 
 /// The cache key of a `controller_pack` ([`Artifacts::controller_pack`]):
@@ -2311,10 +2464,9 @@ pub(super) fn controller_pack_key(
     field(&mut key, controller_commit.as_bytes());
     field(&mut key, scenarios_at.as_os_str().as_bytes());
     field(&mut key, scenarios_sha256.as_bytes());
-    let scripts = controller.join("scripts");
-    // As `stage_and_pack` decides: packed when it is (or leads to) a
-    // directory.
-    if scripts.is_dir() {
+    // As `stage_and_pack` decides: packed when it is a directory, an error
+    // when it is a symlink.
+    if let Some(scripts) = controller_scripts(controller)? {
         field(&mut key, b"scripts:present");
         field(
             &mut key,
@@ -2328,14 +2480,11 @@ pub(super) fn controller_pack_key(
         &mut key,
         pack_tree_digest(scenarios, Path::new("scenarios"))?.as_bytes(),
     );
-    let lock = controller.join("web/package-lock.json");
-    if lock.is_file() {
-        let mode = std::fs::metadata(&lock)
-            .map_err(|error| format!("{}: {error}", lock.display()))?
-            .mode()
-            & 0o7777;
-        let (digest, size) =
-            hash_file(&lock).map_err(|error| format!("{}: {error}", lock.display()))?;
+    if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+        let shown = controller.join("web/package-lock.json");
+        let unread = |error: std::io::Error| format!("{}: {error}", shown.display());
+        let mode = lock.metadata().map_err(unread)?.mode() & 0o7777;
+        let (digest, size) = hash_reader(&mut lock).map_err(unread)?;
         field(&mut key, b"web-lock:present");
         field(&mut key, format!("{mode:o}\0{size}\0{digest}").as_bytes());
     } else {
@@ -3758,16 +3907,14 @@ impl Primary {
             ("registry".to_string(), registry),
             ("pg".to_string(), PG_MAJOR.to_string()),
         ]);
-        if let Some(lock) = web_lock(controller) {
-            let published = self
-                .artifacts
-                .put_copy(&controller.join("web/package-lock.json"), stopped)?;
-            if published.digest.hex() != lock {
-                return Err("web/package-lock.json changed while it was published".to_string());
-            }
-            requires.insert("web_lock".to_string(), lock);
+        // Read from one descriptor opened without following a link
+        // ([`open_regular_within`]): a symlinked lockfile, or one under a
+        // symlinked `web/`, fails the judging before any job is queued.
+        if let Some(mut lock) = open_regular_within(controller, &WEB_LOCK)? {
+            let published = self.artifacts.put_open_copy(&mut lock, stopped)?;
+            requires.insert("web_lock".to_string(), published.digest.hex().to_string());
         }
-        if let Some(channel) = toolchain_channel(controller) {
+        if let Some(channel) = toolchain_channel(controller)? {
             requires.insert("toolchain".to_string(), channel);
         }
         Ok(requires)
@@ -5218,9 +5365,9 @@ pub(super) mod tests {
                 .controller_pack(&ctl, &scenarios, Path::new("/abs"), None, &|| false)
                 .is_err()
         );
-        assert_eq!(toolchain_channel(&ctl).as_deref(), Some("1.95.0"));
-        assert_eq!(web_lock(&ctl).unwrap().len(), 64);
-        assert_eq!(web_lock(&dir.0), None);
+        assert_eq!(toolchain_channel(&ctl).unwrap().as_deref(), Some("1.95.0"));
+        assert_eq!(web_lock(&ctl).unwrap().unwrap().len(), 64);
+        assert_eq!(web_lock(&dir.0), Ok(None));
     }
 
     /// Pack `ctl` keyed as `Primary::publish` keys it; the key and what was
@@ -5233,6 +5380,95 @@ pub(super) mod tests {
             .controller_pack(ctl, &scenarios, at, Some(&key), &|| false)
             .unwrap();
         (key, published)
+    }
+
+    /// A candidate's controller tree is read from the tree itself: a
+    /// `web/package-lock.json` that is a symlink, one under a `web/` that is
+    /// a symlink, and a `rust-toolchain.toml` that is a symlink, each
+    /// pointing out of the controller, are errors, and so is a `scripts/`
+    /// that is a symlink or a lockfile that is no regular file; nothing
+    /// outside is hashed into a key, packed, or copied into the artifact
+    /// store.
+    #[test]
+    fn a_controller_entry_that_is_a_symlink_is_refused_never_followed() {
+        let dir = Scratch::new("ctl-links");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = b"{\"outside\":true}\n";
+        std::fs::write(outside.join("package-lock.json"), secret).unwrap();
+        std::fs::write(
+            outside.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"9.9.9\"\n",
+        )
+        .unwrap();
+        let (outside_hex, _) = hash_reader(&mut &secret[..]).unwrap();
+        let outside_digest = Digest::parse(&format!("sha256:{outside_hex}")).unwrap();
+        let artifacts = Artifacts::new(dir.0.join("artifacts"));
+        let at = Path::new("rsi/scenarios");
+        let refused = |ctl: &Path, what: &str| {
+            let scenarios = ctl.join("rsi/scenarios");
+            let error = web_lock(ctl).expect_err(what);
+            assert!(error.contains("symbolic link"), "{what}: {error}");
+            assert!(open_regular_within(ctl, &WEB_LOCK).is_err(), "{what}");
+            assert!(
+                controller_pack_key(ctl, CONTROLLER, &scenarios, at, "d").is_err(),
+                "{what}: no key"
+            );
+            assert!(
+                artifacts
+                    .controller_pack(ctl, &scenarios, at, None, &|| false)
+                    .is_err(),
+                "{what}: no pack"
+            );
+        };
+
+        let ctl = controller(&dir.0.join("lockfile"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("package-lock.json"),
+            ctl.join("web/package-lock.json"),
+        )
+        .unwrap();
+        refused(&ctl, "a symlinked lockfile");
+
+        let ctl = controller(&dir.0.join("web-dir"));
+        std::fs::remove_dir_all(ctl.join("web")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctl.join("web")).unwrap();
+        refused(&ctl, "a symlinked web/");
+
+        let ctl = controller(&dir.0.join("toolchain"));
+        std::fs::remove_file(ctl.join("rust-toolchain.toml")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("rust-toolchain.toml"),
+            ctl.join("rust-toolchain.toml"),
+        )
+        .unwrap();
+        let error = toolchain_channel(&ctl).expect_err("a symlinked toolchain");
+        assert!(error.contains("symbolic link"), "{error}");
+
+        let ctl = controller(&dir.0.join("scripts"));
+        std::fs::remove_dir_all(ctl.join("scripts")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctl.join("scripts")).unwrap();
+        let scenarios = ctl.join("rsi/scenarios");
+        assert!(controller_pack_key(&ctl, CONTROLLER, &scenarios, at, "d").is_err());
+        assert!(
+            artifacts
+                .controller_pack(&ctl, &scenarios, at, None, &|| false)
+                .is_err()
+        );
+
+        let ctl = controller(&dir.0.join("lock-dir"));
+        std::fs::remove_file(ctl.join("web/package-lock.json")).unwrap();
+        std::fs::create_dir(ctl.join("web/package-lock.json")).unwrap();
+        assert!(
+            open_regular_within(&ctl, &WEB_LOCK)
+                .is_err_and(|error| error.contains("not a regular file"))
+        );
+
+        assert!(
+            !artifacts.path_of(&outside_digest).exists(),
+            "nothing from outside the controller published"
+        );
     }
 
     #[test]

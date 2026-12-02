@@ -1322,6 +1322,18 @@ fn run_orders(
                 }
             }
         }
+        // A task delivered here to an agent that ran work on a node first
+        // takes that work into its branch here ([`reconcile_before`]); one
+        // that cannot yet waits for a later pass.
+        if let Some(root) = root {
+            match reconcile_before(store, root, &order) {
+                Ok(line) => lines.extend(line),
+                Err(held) => {
+                    lines.push(held);
+                    continue;
+                }
+            }
+        }
         // A task typed into a live worker starts from the source's main:
         // merged into its idle workspace first, and the brief says what the
         // merge did ([`crate::main_merge`]). A worker found busy at the
@@ -1658,6 +1670,41 @@ pub(crate) fn fork_before_within(
                 )),
             }
         }
+    }
+}
+
+/// Before a task is delivered here (a start, a resume or a typed task) to
+/// an agent that ran a task on a node (AR-5C), its branch here, and its
+/// mounted workspace, take the work collected onto the source's
+/// `spawn/<agent>` ([`crate::main_merge::reconcile_remote_work`]): a local
+/// checkpoint on the older head would fork the collected work. An agent
+/// that never ran one is not asked. A log line when the branch moved; an
+/// error (the log line) when the delivery waits for a later pass.
+fn reconcile_before(
+    store: &std::sync::Arc<PostgresStore>,
+    root: &Path,
+    order: &Order,
+) -> Result<Option<String>, String> {
+    let Some(task) = deliver::delivered_task(&order.key) else {
+        return Ok(None);
+    };
+    let agent = order.agent_id.as_str();
+    let held = |why: &str| format!("deliver: task #{task} waits: {why}; tried again next pass");
+    match store.agent_ran_remote_work(agent) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(error) => {
+            return Err(held(&format!(
+                "whether {agent} ran work on a node: {error}"
+            )));
+        }
+    }
+    match crate::main_merge::reconcile_remote_work(store, root, agent, &order.session_id) {
+        Ok(true) => Ok(Some(format!(
+            "deliver: task #{task}: {agent}'s branch here takes its work collected from a node"
+        ))),
+        Ok(false) => Ok(None),
+        Err(error) => Err(held(&error)),
     }
 }
 
