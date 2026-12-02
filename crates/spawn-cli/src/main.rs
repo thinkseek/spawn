@@ -102,7 +102,6 @@ mod objectives;
 mod provenance;
 mod push;
 mod recover;
-#[cfg(test)]
 mod remote_agent;
 mod resolve;
 mod rewrite_guard;
@@ -141,6 +140,9 @@ const MORE_USAGE: &str = concat!(
      spawn node revoke <name>\n       \
      spawn node release <tag> [--dir <path>] [--build-sha <sha>]\n       \
      spawn node release off\n       \
+     spawn remote-agent enqueue --engine <engine> --base-commit <40-hex> [--workspace-repo <repo>] [--attendance unattended|attended] [--target-node <name-or-id>] [--model <model>] [--prompt <text>] [--json]\n       \
+     spawn remote-agent status [--job-id <id>] [--json]\n       \
+     spawn remote-agent recover --job-id <id> [--target-node <name-or-id>] [--json]\n       \
      spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       \
      spawn alerts --follow [--json] [--since <event id>]\n       \
      spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \
@@ -311,6 +313,12 @@ const COMMANDS: &[Command] = &[
         aliases: &[],
         usage: &[nodes::USAGE],
         run: nodes::command,
+    },
+    Command {
+        name: "remote-agent",
+        aliases: &[],
+        usage: &[remote_agent::USAGE],
+        run: remote_agent::command,
     },
     Command {
         name: "fleet",
@@ -1035,7 +1043,7 @@ mod tests {
                 "{removed} stays an unknown command"
             );
         }
-        assert_eq!(COMMANDS.len(), 41, "the commands: {words:?}");
+        assert_eq!(COMMANDS.len(), 42, "the commands: {words:?}");
     }
 
     #[test]

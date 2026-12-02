@@ -486,6 +486,49 @@ impl RemoteJobProgress {
     }
 }
 
+/// Durable checkpoint row stored in `spawn_remote_checkpoints`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteCheckpointRow {
+    /// Remote job identifier owning this checkpoint.
+    pub job_id: String,
+    /// Monotonic lease epoch active when recorded.
+    pub lease_epoch: i64,
+    /// Monotonic turn sequence within `(job_id, lease_epoch)`.
+    pub turn_seq: i64,
+    /// Originating node identifier (`SHA-256` hex).
+    pub node_id: String,
+    /// Root `spawn-snapshot-v1` CAS digest (`sha256:<64hex>`).
+    pub snapshot_digest: String,
+    /// Verified root `spawn-tree-v1` CAS digest (`sha256:<64hex>`).
+    pub tree_digest: String,
+    /// Optional parent checkpoint snapshot digest.
+    #[serde(default)]
+    pub parent_snapshot_digest: Option<String>,
+    /// Optional recovery context bundle CAS digest.
+    #[serde(default)]
+    pub context_bundle_digest: Option<String>,
+    /// Optional redacted transcript tail CAS digest.
+    #[serde(default)]
+    pub transcript_tail_digest: Option<String>,
+    /// Optional engine-native session id for same-host resume.
+    #[serde(default)]
+    pub native_session_id: Option<String>,
+    /// Originating node event id.
+    pub source_event_id: String,
+    /// Idempotency key preventing duplicate checkpoint writes.
+    pub idempotency_key: String,
+    /// Checkpoint reason (`periodic`, `pre_drain`, `preempt`, `turn_end`, `final`, `manual`).
+    pub reason: String,
+    /// Optional human-readable progress summary.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional delta bytes transferred for this checkpoint.
+    #[serde(default)]
+    pub delta_bytes: Option<i64>,
+    /// Gateway Unix millisecond timestamp when committed.
+    pub recorded_at_ms: i64,
+}
+
 /// A remote job as the ledger holds it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "RawRemoteJob")]
@@ -512,6 +555,9 @@ pub struct RemoteJob {
     pub cost: Value,
     /// Baseline Git commit OID, if needed by the remote job.
     pub base_commit: Option<String>,
+    /// The operator node name an attended agent job is pinned to (AR-5C);
+    /// `None` for unattended jobs that run under the namespace jail.
+    pub attended_on: Option<String>,
     /// Nodes that may not be leased it again.
     pub excluded_nodes: Vec<String>,
     /// Nodes it faulted on.
@@ -560,6 +606,8 @@ struct RawRemoteJob {
     requires: Value,
     cost: Value,
     base_commit: Option<String>,
+    #[serde(default)]
+    attended_on: Option<String>,
     excluded_nodes: Vec<String>,
     fault_nodes: Vec<String>,
     node_id: Option<String>,
@@ -791,6 +839,7 @@ impl TryFrom<RawRemoteJob> for RemoteJob {
             requires: raw.requires,
             cost: raw.cost,
             base_commit: raw.base_commit,
+            attended_on: raw.attended_on,
             excluded_nodes: raw.excluded_nodes,
             fault_nodes: raw.fault_nodes,
             lease_epoch: raw.lease_epoch,
@@ -2539,6 +2588,55 @@ impl PostgresStore {
         )?
         .map(decode)
         .transpose()
+    }
+
+    /// Latest durable checkpoint for `job_id`, or `None` when none has committed (owner only).
+    pub fn remote_job_latest_checkpoint(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<RemoteCheckpointRow>, StoreError> {
+        let value: Option<Value> = self
+            .query_one("select spawn_remote_job_latest_checkpoint($1)", &[&job_id])?
+            .get(0);
+        value.map(decode).transpose()
+    }
+
+    /// Atomically fence `old_job_id`, load its latest checkpoint, and enqueue
+    /// `new_job_id` pinned to optional `target_node_id` (owner only).
+    pub fn remote_job_recover(
+        &self,
+        old_job_id: &str,
+        new_job_id: &str,
+        target_node_id: Option<&str>,
+        recovery_spec: &Value,
+    ) -> Result<Value, StoreError> {
+        self.query_json(
+            "select spawn_remote_job_recover($1, $2, $3, $4)",
+            &[&old_job_id, &new_job_id, &target_node_id, recovery_spec],
+        )
+    }
+
+    /// Recent remote jobs of `kind`, newest first, bounded by `limit`.
+    pub fn remote_jobs_recent(
+        &self,
+        kind: RemoteJobKind,
+        limit: i64,
+    ) -> Result<Vec<RemoteJob>, StoreError> {
+        let kind =
+            serde_json::to_value(kind).map_err(|error| StoreError::Backend(error.to_string()))?;
+        let kind = kind.as_str().unwrap_or_default().to_string();
+        let clamped = limit.clamp(1, 200);
+        decode(self.query_json(
+            "select coalesce(jsonb_agg(t.j order by t.enqueued_at_ms desc, t.job_id desc), '[]'::jsonb)
+               from (
+                   select to_jsonb(j) as j, j.enqueued_at_ms, j.job_id
+                     from spawn_remote_jobs j
+                    where j.kind = $1
+                    order by j.enqueued_at_ms desc, j.job_id desc
+                    limit $2
+               ) t",
+            &[&kind, &clamped],
+        )?)
     }
 }
 
